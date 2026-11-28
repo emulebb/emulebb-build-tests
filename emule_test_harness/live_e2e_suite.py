@@ -120,10 +120,12 @@ DEFAULT_GODZILLA_HARNESS_FILES = 400
 DEFAULT_GODZILLA_ADVERSE_KILL_CYCLES = 2
 DEFAULT_GODZILLA_ADVERSE_KILL_WARMUP_SECONDS = 45.0
 DEFAULT_GODZILLA_ADVERSE_RECOVERY_TIMEOUT_SECONDS = 300.0
+NATIVE_ED2K_FILE_METADATA_SUITE = "native-ed2k-file-metadata"
 ED2K_SERVER_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
     "native-download-slot-recycle",
     "multi-client-p2p-matrix",
+    NATIVE_ED2K_FILE_METADATA_SUITE,
     "godzilla-local-swarm",
     "local-ed2k-search-soak",
     "local-ed2k-chaos-mode",
@@ -219,6 +221,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-download-slot-recycle",
         "local-kad-swarm",
         "multi-client-p2p-matrix",
+        NATIVE_ED2K_FILE_METADATA_SUITE,
         "package-helper-integration",
         "preference-ui",
         "prowlarr-emulebb",
@@ -320,6 +323,13 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="multi-client-p2p-matrix",
+        script_name="multi-client-p2p-matrix.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name=NATIVE_ED2K_FILE_METADATA_SUITE,
         script_name="multi-client-p2p-matrix.py",
         category="protocol",
         network_scope="lan",
@@ -1319,6 +1329,14 @@ def build_suite_command(
     if spec.name == "multi-client-p2p-matrix" and multi_client_require_optional_clients:
         command.append("--require-optional-clients")
     native_matrix_selection = multi_client_native_sx2 or multi_client_native_size_boundary
+    if spec.name == NATIVE_ED2K_FILE_METADATA_SUITE:
+        command.extend([
+            "--fixture-size-bytes", "77824000",
+            "--verify-native-partial-threshold",
+            "--verify-native-large-file-status",
+            "--require-scenario", "rust-downloads-from-stock-emule",
+            "--require-scenario", "rust-downloads-from-amule-stable",
+        ])
     if spec.name == "multi-client-p2p-matrix" and native_matrix_selection is not None:
         command.append("--verify-native-sx2-callback" if multi_client_native_sx2 else "--verify-native-size-boundary")
         if native_matrix_selection in {"stock", "both"}:
