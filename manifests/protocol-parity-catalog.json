@@ -325,8 +325,8 @@
     {
       "coverageId": "lowid.buddy-callback",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
-      "reason": "Rust and MFC each accepted the same FINDBUDDY identity, attached the matching held buddy socket, received byte-identical KADEMLIA_CALLBACK_REQ traffic, and emitted byte-identical OP_CALLBACK relays at diagnostic sequences 27/29.",
-      "receiptIds": ["rust-mfc-transfer-20261102t084332z"],
+      "reason": "Rust and MFC each accepted the same FINDBUDDY identity, attached the matching held buddy socket, received byte-identical KADEMLIA_CALLBACK_REQ traffic, and emitted byte-identical OP_CALLBACK relays.",
+      "receiptIds": ["rust-mfc-transfer-20261102t084332z", "rust-mfc-transfer-20261128t211703z"],
       "verdict": "parity"
     },
     {
@@ -2486,6 +2486,28 @@
           "authorityId": "ed2k-server-dependency",
           "executableSha256": "4fdf82fbd26ab929c23ce321a729b5c676b3f027056a1b0ee5f2ecdf391d28c8",
           "sourceRevision": "57e425bdcd3c7f43795daed95413a1c8048bea0d"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261128T211703Z-emulebb-main-release-6740/native-ed2k-buddy-callback/deterministic-two-client-transfer-result.json",
+      "artifactSha256": "10075143d93eee6607f94e25a8702361e4b002d0a058eea964f330a05b297c27",
+      "coverageIds": ["lowid.buddy-callback"],
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-mfc-transfer-20261128t211703z",
+      "runnerPath": "scripts/deterministic-two-client-transfer.py",
+      "runnerRevision": "1c1b60f954505b9f1ddb4783800dc09b3f4e4a33",
+      "subjects": [
+        {
+          "authorityId": "mfc-oracle",
+          "executableSha256": "5f98ea9558289329c0e1e65a5e278fd5c39aadc5beb41d4226883d300525af4b",
+          "sourceRevision": "e85415047c6648a2ce40d1b1ec7689987f2612ea"
+        },
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "e10a55e9366a31af1690d48fc21bb8d43a525d6ebd7bed0347436eec12486091",
+          "sourceRevision": "31602779aa21433bd42c4c9543db79c4e8f7275a"
         }
       ]
     }
