@@ -94,19 +94,19 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
 
     assert report["valid"] is True
     assert report["coverage"] == {
-        "coveredGroupCount": 6,
-        "coveredIdCount": 36,
+        "coveredGroupCount": 7,
+        "coveredIdCount": 37,
         "groupVerdictCounts": {
-            "parity": 6,
+            "parity": 7,
             "divergence": 0,
-            "evidence-incomplete": 15,
+            "evidence-incomplete": 14,
             "not-observed": 0,
             "intentional-difference": 0,
         },
         "idVerdictCounts": {
-            "parity": 36,
+            "parity": 37,
             "divergence": 0,
-            "evidence-incomplete": 73,
+            "evidence-incomplete": 72,
             "not-observed": 0,
             "intentional-difference": 0,
         },
@@ -163,6 +163,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.connect.obfuscated",
         "server.connect.plaintext",
         "server.login.request",
+        "server.offer.legacy-soft-budget",
         "server.reply.callback",
         "server.reply.search",
         "server.reply.sources",
@@ -315,7 +316,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.login.request",
         "transfer.block.uncompressed",
     ]
-    assert len(payload["evidenceReceipts"]) == 29
+    assert len(payload["evidenceReceipts"]) == 30
     assert payload["evidenceReceipts"][21]["coverageIds"] == ["client-udp.queue-full"]
     assert payload["evidenceReceipts"][22]["coverageIds"] == [
         "client-udp.file-not-found"
@@ -330,6 +331,12 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
     assert [subject["authorityId"] for subject in recycle["subjects"]] == [
         "rust-product",
         "stock-instrumented",
+    ]
+    legacy_offers = payload["evidenceReceipts"][29]
+    assert legacy_offers["coverageIds"] == ["server.offer.legacy-soft-budget"]
+    assert [subject["authorityId"] for subject in legacy_offers["subjects"]] == [
+        "rust-product",
+        "ed2k-server-dependency",
     ]
     assert [
         subject["authorityId"]
@@ -463,7 +470,7 @@ def test_catalog_cli_json_report_is_machine_readable(
 
     report = json.loads(capsys.readouterr().out)
     assert report["schema"] == "emulebb-build-tests.protocol-parity-catalog-report"
-    assert report["coverage"]["coveredGroupCount"] == 6
+    assert report["coverage"]["coveredGroupCount"] == 7
 
 
 def test_stock_oracle_rejects_binary_digest_and_coverage_drift(tmp_path: Path) -> None:
