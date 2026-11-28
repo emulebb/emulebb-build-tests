@@ -2138,21 +2138,19 @@ def attach_stubbed_buddy_callback(
         "buddy_callback_buddy_udp": 35_102,
         "callback_requester_tcp": 35_103,
     }
-    rust_nodes = kad_nodes.encode_nodes_dat(
-        [
-            kad_nodes.BootstrapContact(
-                host,
-                ports["buddy_callback_buddy_tcp"],
-                ports["buddy_callback_buddy_tcp"],
-            )
-        ]
-    )
+    rust_bootstrap = json.dumps({
+        "status": "initialized",
+        "revision": 0,
+        "contactCount": 0,
+        "bootstrapEndpointCount": 1,
+        "bootstrapEndpoints": [f"{host}:{ports['buddy_callback_buddy_tcp']}"],
+    }, sort_keys=True).encode("utf-8")
     mfc_nodes = kad_nodes.encode_nodes_dat([])
     launch_dir = run_directory / "launch-inputs" / "buddy-callback-kad"
     launch_dir.mkdir(parents=True)
     launch_receipts: dict[str, object] = {}
     for label, name, payload in (
-        ("rustNodesDat", "rust-nodes.dat", rust_nodes),
+        ("rustKadBootstrap", "rust-kad-bootstrap.json", rust_bootstrap),
         ("mfcNodesDat", "mfc-nodes.dat", mfc_nodes),
     ):
         path = launch_dir / name

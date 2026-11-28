@@ -724,8 +724,10 @@ def test_lan_startup_profile_seeds_only_local_sqlite_endpoints(tmp_path):
         paths=paths, profile_dir=profile, spec=own, peer_spec=peer, lan_bind_addr="127.0.0.1",
         server_endpoint="127.0.0.1:24661", initial_reload=False, shared_root=None,
     )
-    assert report["discovery"]["kad"] == {"status": "initialized", "revision": 0,
-                                           "contactCount": 0, "bootstrapEndpointCount": 1}
+    assert report["discovery"]["kad"] == {
+        "status": "initialized", "revision": 0, "contactCount": 0,
+        "bootstrapEndpointCount": 1, "bootstrapEndpoints": ["127.0.0.1:24673"],
+    }
     with sqlite3.connect(profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE) as connection:
         assert connection.execute("SELECT endpoint FROM kad_bootstrap_endpoints").fetchall() == [("127.0.0.1:24673",)]
     _, settings = subject.rust_metadata.read_app_settings(profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE)
