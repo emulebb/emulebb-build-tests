@@ -9,6 +9,8 @@ import os
 import sqlite3
 import stat
 import subprocess
+import sys
+import tempfile
 import time
 from contextlib import ExitStack, closing
 from dataclasses import replace
@@ -27,6 +29,59 @@ def run_json(command: list[str], timeout: int) -> dict:
     if completed.returncode:
         raise RuntimeError(f"offline command failed ({completed.returncode}): {completed.stderr.strip()}")
     return json.loads(completed.stdout)
+
+
+def measure_import_test(binary: Path, case: str, scratch: Path, timeout: int, heaptrace: Path | None) -> dict:
+    """Measure one isolated importer regression without mixing test processes."""
+    cases = {
+        "maximum-geometry": "maximum_archive_geometry_does_not_hide_recovery_on_either_side_of_a_rejection",
+        "100k": "sqlite_import_streams_100k_aliases_without_payload_paths",
+    }
+    command = [str(binary.resolve(strict=True)), f"profile_import::tests::{cases[case]}", "--exact", "--nocapture"]
+    if os.name != "nt" and sys.platform != "linux":
+        raise ValueError("Importer memory measurements require Windows or Linux")
+    if heaptrace is not None:
+        if sys.platform != "linux":
+            raise ValueError("Heaptrack requires native Linux")
+        command = ["heaptrack", "-o", str(heaptrace.resolve()), *command]
+    with tempfile.TemporaryDirectory(dir=scratch) as owned_scratch:
+        environment = {**os.environ, "TMPDIR": owned_scratch, "TMP": owned_scratch, "TEMP": owned_scratch}
+        if os.name == "nt":
+            from . import live_process_monitor as monitor
+            started = time.monotonic()
+            peak = 0.0
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=owned_scratch) as output:
+                with subprocess.Popen(command, env=environment, stdout=output, stderr=subprocess.STDOUT) as process:
+                    handle = monitor.open_process(process.pid)
+                    try:
+                        while process.poll() is None:
+                            try:
+                                sample = monitor.sample_process_metrics(handle=handle, started_monotonic=started,
+                                                                       last_sample_monotonic=None, last_cpu_seconds=None)
+                                peak = max(peak, sample["peak_working_set_mb"])
+                            except OSError:
+                                if process.poll() is None:
+                                    raise
+                            if time.monotonic() - started > timeout:
+                                raise subprocess.TimeoutExpired(command, timeout)
+                            monitor.wait_for_process_exit(handle, 0.02)
+                    finally:
+                        monitor.close_handle(handle)
+                        if process.poll() is None:
+                            process.kill()
+                    output.seek(0)
+                    test_output = output.read()
+                exit_code = process.returncode
+        else:
+            import resource
+            completed = subprocess.run(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, timeout=timeout, check=False)
+            test_output, exit_code = completed.stdout, completed.returncode
+            peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
+    if exit_code or "1 passed; 0 failed" not in test_output or peak <= 0:
+        raise RuntimeError(f"isolated import test did not pass with memory evidence: {test_output}")
+    return {"case": case, "binarySha256": sha256_file(binary), "peakRssMiB": round(peak, 1),
+            "heaptrack": heaptrace is not None, "testOutput": test_output}
 
 
 def open_profile_snapshot(profile: Path) -> sqlite3.Connection:
@@ -393,8 +448,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prepare-windows-mounts", action="store_true",
                         help="Temporarily mount missing mapped Windows volumes read-only")
     parser.add_argument("--binary", type=Path)
+    parser.add_argument("--measure-import-test", choices=("maximum-geometry", "100k"),
+                        help="Measure one exact daemon unit test from --binary")
+    parser.add_argument("--scratch", type=Path, help="Owned test scratch directory for memory measurements")
+    parser.add_argument("--heaptrace", type=Path, help="Capture Linux allocation stacks for the selected test")
     parser.add_argument("--timeout", type=int, default=7200)
     args = parser.parse_args(argv)
+    if args.measure_import_test:
+        if args.binary is None or args.scratch is None:
+            parser.error("--measure-import-test requires --binary and --scratch")
+        print(json.dumps(measure_import_test(args.binary, args.measure_import_test, args.scratch,
+                                            args.timeout, args.heaptrace), indent=2))
+        return 0
     if args.create_fixture:
         print(json.dumps(create_import_fixture(args.create_fixture),indent=2))
         return 0
