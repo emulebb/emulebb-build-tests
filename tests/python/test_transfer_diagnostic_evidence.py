@@ -294,8 +294,16 @@ def complete_records() -> tuple[list[dict[str, object]], list[dict[str, object]]
     return rust, mfc
 
 
-def test_build_transfer_diagnostic_evidence_requires_complete_causal_chain() -> None:
+@pytest.mark.parametrize("initial_aich_known", [True, False])
+def test_build_transfer_diagnostic_evidence_requires_complete_causal_chain(
+    initial_aich_known: bool,
+) -> None:
     rust, mfc = complete_records()
+    if not initial_aich_known:
+        for records in (rust, mfc):
+            request = packet_named(records, "OP_MULTIPACKET_EXT2")
+            payload = bytes.fromhex(str(request["body"]["payloadHex"]))
+            replace_packet_payload(request, b"\x03" + payload[1:25] + payload[45:])
 
     report = evidence.build_transfer_diagnostic_evidence(
         file_hash=FILE_HASH.upper(),
@@ -310,6 +318,9 @@ def test_build_transfer_diagnostic_evidence_requires_complete_causal_chain() -> 
 
     assert report["ok"] is True
     assert report["fileHash"] == FILE_HASH
+    assert report["startupChecks"]["multipacketRequestSemantics"]["aichRoot"] == (
+        AICH_ROOT.hex() if initial_aich_known else None
+    )
     assert report["failures"] == []
     assert report["expectedTransportMode"] == "plaintext"
     assert report["expectedPayloadEncoding"] == "uncompressed"
