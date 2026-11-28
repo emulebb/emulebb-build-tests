@@ -250,7 +250,10 @@ def _decode_multipacket_request(
         expected_file_hash=expected_file_hash,
         expected_file_size=expected_file_size,
         require_size=not metadata_recovery_required,
-        require_aich=not metadata_recovery_required,
+        # The first metadata request can precede receiving the peer's AICH
+        # root. The reply, subsequent hashset exchange and persisted content
+        # still have to carry and agree on it.
+        require_aich=False,
     )
     if not remaining or remaining[0] != OP_REQUESTFILENAME:
         raise ValueError("OP_MULTIPACKET_EXT2 does not start with OP_REQUESTFILENAME")
