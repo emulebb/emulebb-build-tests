@@ -1,9 +1,11 @@
 from dataclasses import replace
 from contextlib import closing
+from pathlib import Path
 import json
 import os
 import sqlite3
 import tracemalloc
+import unicodedata
 
 import pytest
 
@@ -91,3 +93,63 @@ def test_exchange_streams_100k_aliases_with_bounded_python_memory(tmp_path,monke
     assert peak<32*1024*1024
     with closing(sqlite3.connect(job.output_manifest)) as db:
         assert db.execute('SELECT count(*) FROM known_files').fetchone()[0]==100_001
+
+def _normalization_library(tmp_path, monkeypatch):
+    job, config = job_fixture(tmp_path)
+    shared = tmp_path / "native"
+    shared.mkdir()
+    monkeypatch.setattr(export, "discover_shared_roots",
+                        lambda *_: [export.DiscoveredRoot(str(shared), "explicit")])
+    job = replace(job, target_platform="windows" if os.name == "nt" else "linux")
+    return job, config, shared
+
+
+def test_exchange_preserves_the_exact_target_spelling_for_nfc_hash_reuse(tmp_path, monkeypatch):
+    job, config, shared = _normalization_library(tmp_path, monkeypatch)
+    stock = "Café.bin"
+    native = unicodedata.normalize("NFD", stock)
+    entry = replace(known.parse_known_met(config / "known.met")[0], name=stock)
+    monkeypatch.setattr(known, "iter_known_met", lambda _: iter([entry]))
+    path = shared / native
+    path.write_bytes(b"x" * entry.size_bytes)
+    os.utime(path, (entry.modified_s, entry.modified_s))
+
+    result = write_exchange(job, hashes_only=True)
+    assert result["summary"]["exactMatchedPaths"] == 0
+    assert result["summary"]["normalizedMatchedPaths"] == 1
+    with closing(sqlite3.connect(job.output_manifest)) as db:
+        [(linked, record)] = db.execute(
+            "SELECT p.path,k.record FROM file_paths p JOIN known_files k ON k.id=p.known_file_id"
+        ).fetchall()
+    assert Path(linked).name == native
+    assert json.loads(record)["displayName"] == stock
+
+
+def test_exchange_rejects_conflicting_native_aliases_and_compatibility_only_names(tmp_path, monkeypatch):
+    job, config, shared = _normalization_library(tmp_path, monkeypatch)
+    entry = known.parse_known_met(config / "known.met")[0]
+    decomposed = unicodedata.normalize("NFD", "Café.bin")
+    alias = shared / "Different.bin"
+    path = shared / decomposed
+    path.write_bytes(b"x" * entry.size_bytes)
+    os.utime(path, (entry.modified_s, entry.modified_s))
+    try:
+        os.link(path, alias)
+    except OSError:
+        pytest.skip("filesystem does not expose hard links")
+    other = shared / "1.bin"
+    other.write_bytes(b"x" * entry.size_bytes)
+    os.utime(other, (entry.modified_s, entry.modified_s))
+    records = [
+        replace(entry, name="Café.bin"),
+        replace(entry, name=alias.name, ed2k_hash="22" * 16),
+        replace(entry, name="①.bin", ed2k_hash="33" * 16),
+    ]
+    monkeypatch.setattr(known, "iter_known_met", lambda _: iter(records))
+
+    result = write_exchange(job, hashes_only=True)
+    assert result["summary"]["matchedPaths"] == 0
+    assert result["summary"]["ambiguousPaths"] == 2
+    assert result["summary"]["unmatchedPaths"] == 1
+    with closing(sqlite3.connect(job.output_manifest)) as db:
+        assert db.execute("SELECT path FROM file_paths").fetchall() == []
