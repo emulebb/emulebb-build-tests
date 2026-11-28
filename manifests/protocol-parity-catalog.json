@@ -474,6 +474,13 @@
       "verdict": "parity"
     },
     {
+      "coverageId": "server.offer.legacy-soft-budget",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine"],
+      "reason": "With 1,000 catalog files and the server extension disabled, Rust sent 200 and then 150 wire records. The server indexed 350 files, and Rust sent no further offer for 62 seconds. The same limits and packet counts held after reconnect.",
+      "receiptIds": ["rust-ed2k-server-legacy-offers-20261128t195421z"],
+      "verdict": "parity"
+    },
+    {
       "coverageId": "server.reply.callback",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
       "reason": "Rust and MFC each decoded and applied the exact server callback reply at wire/application sequences 17/18 and 19/21, then emitted a callback HELLO matching its accepted LowID login identity.",
@@ -2457,6 +2464,28 @@
           "authorityId": "stock-instrumented",
           "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
           "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261128T195421Z-emulebb-main-release-13300/native-ed2k-legacy-offers/deterministic-two-client-transfer-result.json",
+      "artifactSha256": "ea42dee4923f32c9a268e2c83d5b2b6f0f5c7b2c7fe3ffaf8cbc68592f39a15e",
+      "coverageIds": ["server.offer.legacy-soft-budget"],
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine"],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-ed2k-server-legacy-offers-20261128t195421z",
+      "runnerPath": "scripts/deterministic-two-client-transfer.py",
+      "runnerRevision": "7ce728758e7bd318cafa0650a92e1e29ecfb5231",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "d65f03a7cafc5b294a026ceeebef587e0b339ac25584be843e699e3a9f41f877",
+          "sourceRevision": "c4d064e1005f7446970ca97182aec2783b25a6bd"
+        },
+        {
+          "authorityId": "ed2k-server-dependency",
+          "executableSha256": "4fdf82fbd26ab929c23ce321a729b5c676b3f027056a1b0ee5f2ecdf391d28c8",
+          "sourceRevision": "57e425bdcd3c7f43795daed95413a1c8048bea0d"
         }
       ]
     }
