@@ -1100,6 +1100,23 @@ def test_native_ed2k_file_metadata_requires_both_oracles_and_exact_eight_parts(t
     assert "--verify-native-large-file-status" in command
 
 
+def test_native_ed2k_legacy_offers_runs_existing_server_session(tmp_path: Path) -> None:
+    command = live_e2e_suite.build_suite_command(
+        spec=suite_spec("native-ed2k-legacy-offers"),
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5",
+    )
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert option_values(command, "--client2-identity") == ["stock_emule"]
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert "--verify-legacy-offer-budget" in command
+    assert "--verify-offerfiles-v1-stock-fallback" not in command
+
+
 def test_native_slot_recycle_uses_frozen_stock_and_owns_peer_binding(tmp_path: Path) -> None:
     mfc = tmp_path / "emulebb.exe"
     server = tmp_path / "server.exe"
