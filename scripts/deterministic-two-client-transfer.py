@@ -82,6 +82,10 @@ SUITE_NAME = "deterministic-two-client-transfer"
 API_KEY = "deterministic-two-client-transfer-key"
 DEFAULT_FIXTURE_SIZE_BYTES = 132 * 1024 * 1024
 DEFAULT_SERVER_PROTOCOL_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
+LEGACY_OFFER_CATALOG_COUNT = 1_000
+LEGACY_OFFER_BATCH_COUNTS = [200, 150]
+LEGACY_OFFER_SOFT_LIMIT = sum(LEGACY_OFFER_BATCH_COUNTS)
+LEGACY_OFFER_QUIET_SECONDS = 62.0
 NATIVE_BROWSE_MAX_BUCKETS = 271
 NATIVE_BROWSE_FILES_PER_BUCKET = 369
 NATIVE_BROWSE_READY_SECONDS = 900
@@ -269,6 +273,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--native-browse-buckets", type=int, default=0)
     parser.add_argument("--native-reverse-browse-buckets", type=int, default=0)
     parser.add_argument("--verify-offerfiles-v1-stock-fallback", action="store_true")
+    parser.add_argument("--verify-legacy-offer-budget", action="store_true")
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
     args = parser.parse_args(argv)
@@ -296,6 +301,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects unsupported deterministic transfer evidence combinations."""
+
+    if args.verify_legacy_offer_budget and (
+        args.verify_offerfiles_v1_stock_fallback
+        or args.transfer_scenario != FULL_METADATA_LINK
+    ):
+        raise ValueError("The legacy offer budget requires a full-link session with OFFERFILES v1 disabled.")
 
     if args.verify_download_slot_recycle and args.client2_identity != "stock_emule":
         raise ValueError("Download slot recycle comparison requires the stock eMule adapter")
@@ -429,6 +440,86 @@ def rust_diagnostics_child_env(diagnostics_dir: Path) -> dict[str, str]:
     child_env = os.environ.copy()
     child_env["EMULEBB_RUST_LOG_DIR"] = str(diagnostics_dir.resolve())
     return child_env
+
+
+def prepare_legacy_offer_catalog(
+    root: Path, base_url: str, api_key: str, timeout_seconds: float
+) -> None:
+    """Hydrate the complete synthetic catalog before the first server login."""
+    root.mkdir()
+    for index in range(LEGACY_OFFER_CATALOG_COUNT):
+        (root / f"sample-{index:04}.bin").write_bytes(index.to_bytes(4, "little"))
+    rust_local_ed2k.request_json(
+        base_url, "POST", "/api/v1/library/roots", api_key,
+        {"path": str(root), "watchEnabled": False},
+    )
+
+    def catalog_ready():
+        response = rust_local_ed2k.request_json(
+            base_url, "GET", "/api/v1/library/files?view=shared&limit=1&countTotal=true", api_key,
+        )
+        total = response["meta"]["total"]
+        if total > LEGACY_OFFER_CATALOG_COUNT:
+            raise RuntimeError(f"Legacy offer catalog has unexpected additional shares: {total}")
+        return total if total == LEGACY_OFFER_CATALOG_COUNT else None
+
+    rust_local_ed2k.wait_for(
+        catalog_ready, timeout_seconds=timeout_seconds, interval_seconds=0.25,
+        description="complete legacy offer catalog", retry_exceptions=(),
+    )
+
+
+def legacy_offer_packet_counts(records, server_endpoint: str) -> list[int]:
+    """Read exact row counts from outbound server packet payloads."""
+    packets = ed2k_tcp_packet_views(records)
+    return [
+        len(ed2k_wire.decode_offer_files(bytes.fromhex(packet["payload_hex"])))
+        for packet in packets
+        if packet["direction"] == "send"
+        and packet["flow"] == "server"
+        and packet["remote_addr"] == server_endpoint
+        and packet["opcode"] == ed2k_wire.OP_OFFERFILES
+    ]
+
+
+def observe_legacy_offer_budget(
+    *, base_url: str, api_key: str, server_endpoint: str,
+    server_control: ed2k_server.Ed2kServerControl, diagnostics_dir: Path,
+    process_id: int, timeout_seconds: float,
+) -> dict[str, object]:
+    """Require the same bounded legacy publication before and after a real reconnect."""
+    def counts():
+        capture = converged_live_wire.load_current_diag_capture(
+            diagnostics_dir, side="rust", process_id=process_id, allow_incomplete_active_tail=True,
+        )
+        return legacy_offer_packet_counts(capture.records, server_endpoint)
+
+    def require_epoch(expected: list[int]) -> dict[str, object]:
+        observed = server_control.wait_for_client_shared_files(
+            CLIENT01.nick, LEGACY_OFFER_SOFT_LIMIT, timeout_seconds,
+        )
+        if int(observed["shared_files"]) != LEGACY_OFFER_SOFT_LIMIT:
+            raise RuntimeError("Server observed more shares than its legacy soft limit")
+        # Allow another full 60-second legacy publication interval to elapse.
+        time.sleep(LEGACY_OFFER_QUIET_SECONDS)
+        actual = counts()
+        if actual != expected:
+            raise RuntimeError(f"Legacy OFFERFILES sequence differs: expected={expected}, observed={actual}")
+        return {"cumulativePacketCounts": actual, "serverIndexedFiles": int(observed["shared_files"])}
+
+    first = require_epoch(LEGACY_OFFER_BATCH_COUNTS)
+    rust_local_ed2k.request_json(base_url, "POST", "/api/v1/servers/operations/disconnect", api_key)
+    server_control.wait_for_client_absent(CLIENT01.nick, timeout_seconds)
+    rust_local_ed2k.request_json(base_url, "POST", "/api/v1/servers/operations/connect", api_key)
+    rust_local_ed2k.wait_for_ed2k_connected(base_url, api_key, timeout_seconds)
+    second = require_epoch(LEGACY_OFFER_BATCH_COUNTS * 2)
+    return {
+        "catalogFiles": LEGACY_OFFER_CATALOG_COUNT,
+        "advertisedSoftLimit": LEGACY_OFFER_SOFT_LIMIT,
+        "quietSecondsPerConnection": LEGACY_OFFER_QUIET_SECONDS,
+        "initial": first,
+        "reconnected": second,
+    }
 
 
 def collect_transfer_diagnostics(
@@ -4187,6 +4278,7 @@ def main(argv: list[str] | None = None) -> int:
                 else not native_sx2_callback
             ),
             offerfiles_v1=args.verify_offerfiles_v1_stock_fallback,
+            soft_limit_files=LEGACY_OFFER_SOFT_LIMIT if args.verify_legacy_offer_budget else 5_000,
             server_udp=(
                 protocol_case.server_udp if protocol_case is not None else True
             ),
@@ -5229,6 +5321,12 @@ def main(argv: list[str] | None = None) -> int:
             args.api_key,
             args.rest_ready_timeout_seconds,
         )
+        if args.verify_legacy_offer_budget:
+            current_phase = "prepare_legacy_offer_catalog"
+            prepare_legacy_offer_catalog(
+                paths.source_artifacts_dir / "legacy-offer-library", base_url,
+                args.api_key, args.server_publish_timeout_seconds,
+            )
         current_phase = "client1_server_connect"
         report["checks"]["client1_server_connect"] = rust_local_ed2k.request_json(
             base_url,
@@ -5243,6 +5341,14 @@ def main(argv: list[str] | None = None) -> int:
                 args.server_connect_timeout_seconds,
             )
         )
+        if args.verify_legacy_offer_budget:
+            current_phase = "observe_legacy_offer_budget"
+            report["checks"]["legacy_offer_budget"] = observe_legacy_offer_budget(
+                base_url=base_url, api_key=args.api_key,
+                server_endpoint=f"{server_address}:{ports['ed2k_tcp']}",
+                server_control=server_control, diagnostics_dir=rust_diagnostics_dir,
+                process_id=client1_process.pid, timeout_seconds=args.server_publish_timeout_seconds,
+            )
         report["checks"]["client1_server_client"] = server_control.wait_for_client(
             CLIENT01.nick,
             args.server_connect_timeout_seconds,
