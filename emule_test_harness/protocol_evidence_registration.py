@@ -2993,17 +2993,15 @@ def _derived_buddy_callback_coverage_ids(
         "network.buddyCallbackKadIsolation.launchInputs",
     )
     expected_launch_inputs = {
-        "rustNodesDat": (
-            run_directory / "launch-inputs" / "buddy-callback-kad" / "rust-nodes.dat",
-            kad_nodes.encode_nodes_dat(
-                [
-                    kad_nodes.BootstrapContact(
-                        host,
-                        topology_ports["buddy_callback_buddy_tcp"],
-                        topology_ports["buddy_callback_buddy_tcp"],
-                    )
-                ]
-            ),
+        "rustKadBootstrap": (
+            run_directory / "launch-inputs" / "buddy-callback-kad" / "rust-kad-bootstrap.json",
+            json.dumps({
+                "status": "initialized",
+                "revision": 0,
+                "contactCount": 0,
+                "bootstrapEndpointCount": 1,
+                "bootstrapEndpoints": [f"{host}:{topology_ports['buddy_callback_buddy_tcp']}"],
+            }, sort_keys=True).encode("utf-8"),
         ),
         "mfcNodesDat": (
             run_directory / "launch-inputs" / "buddy-callback-kad" / "mfc-nodes.dat",

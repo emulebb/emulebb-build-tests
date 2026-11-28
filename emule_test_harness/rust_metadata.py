@@ -180,7 +180,7 @@ def initialize_local_discovery(rust_repo: Path, db_path: Path) -> None:
 
 
 def read_discovery_snapshot(rust_repo: Path, db_path: Path) -> dict[str, object]:
-    """Read current-schema discovery state/counts coherently without creating files."""
+    """Read current-schema discovery status, counts and bootstrap endpoints."""
     expected = _schema_marker(rust_repo)
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         with conn:
@@ -193,12 +193,18 @@ def read_discovery_snapshot(rust_repo: Path, db_path: Path) -> dict[str, object]
             revision = conn.execute("SELECT revision FROM kad_routing_revision WHERE id=1").fetchone()
             if revision is None:
                 raise RuntimeError("discovery snapshot requires the Kad routing revision singleton")
+            bootstrap_endpoints = [
+                endpoint for (endpoint,) in conn.execute(
+                    "SELECT endpoint FROM kad_bootstrap_endpoints ORDER BY position"
+                )
+            ]
             return {
                 "servers": {"status": states["servers"], "count": conn.execute(
                     "SELECT count(*) FROM servers WHERE deleted_at_s IS NULL").fetchone()[0]},
                 "kad": {"status": states["kad"], "revision": revision[0], "contactCount": conn.execute(
-                    "SELECT count(*) FROM kad_routing_contacts").fetchone()[0], "bootstrapEndpointCount": conn.execute(
-                    "SELECT count(*) FROM kad_bootstrap_endpoints").fetchone()[0]},
+                    "SELECT count(*) FROM kad_routing_contacts").fetchone()[0],
+                    "bootstrapEndpointCount": len(bootstrap_endpoints),
+                    "bootstrapEndpoints": bootstrap_endpoints},
             }
 
 

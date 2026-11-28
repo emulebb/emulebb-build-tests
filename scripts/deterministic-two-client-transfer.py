@@ -1822,7 +1822,10 @@ def file_sha256(path: Path) -> str:
 def retain_launch_input(source: Path, destination: Path) -> dict[str, object]:
     """Retains one pre-launch input outside the client-mutated profile tree."""
 
-    payload = source.read_bytes()
+    return write_launch_input(source.read_bytes(), destination)
+
+
+def write_launch_input(payload: bytes, destination: Path) -> dict[str, object]:
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(payload)
     return {
@@ -4912,10 +4915,13 @@ def main(argv: list[str] | None = None) -> int:
                 launch_inputs = (
                     paths.source_artifacts_dir / "launch-inputs" / "buddy-callback-kad"
                 )
+                rust_discovery = rust_metadata.read_discovery_snapshot(
+                    rust_repo, rust_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
+                )
                 buddy_callback_kad_isolation["launchInputs"] = {
-                    "rustNodesDat": retain_launch_input(
-                        rust_profile / "nodes.dat",
-                        launch_inputs / "rust-nodes.dat",
+                    "rustKadBootstrap": write_launch_input(
+                        json.dumps(rust_discovery["kad"], sort_keys=True).encode("utf-8"),
+                        launch_inputs / "rust-kad-bootstrap.json",
                     ),
                     "mfcNodesDat": retain_launch_input(
                         Path(client2["config_dir"]) / "nodes.dat",

@@ -89,7 +89,8 @@ def test_discovery_snapshot_reads_current_initialization_and_counts(tmp_path):
     snapshot = rust_metadata.read_discovery_snapshot(rust_repo(), database)
     assert snapshot == {
         "servers": {"status": "initialized", "count": 1},
-        "kad": {"status": "initialized", "revision": 0, "contactCount": 0, "bootstrapEndpointCount": 1},
+        "kad": {"status": "initialized", "revision": 0, "contactCount": 0,
+                "bootstrapEndpointCount": 1, "bootstrapEndpoints": ["127.0.0.1:24672"]},
     }
 
 
