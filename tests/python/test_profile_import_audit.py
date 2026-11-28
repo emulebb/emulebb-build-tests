@@ -226,6 +226,22 @@ def binding_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return profile, job, database, payload
 
 
+def test_archive_link_prefers_the_exact_extended_windows_path():
+    extended = "\\\\?\\C:\\Shared\\Sample.bin"
+    ordinary = "C:\\Shared\\Sample.bin"
+    with sqlite3.connect(":memory:") as source:
+        source.executescript(
+            "CREATE TABLE known_files(id,record,md4,aich);"
+            "CREATE TABLE file_paths(path,known_file_id);"
+            "INSERT INTO known_files VALUES(1,'ordinary',X'',X''),(2,'extended',X'',X'');"
+        )
+        source.executemany("INSERT INTO file_paths VALUES(?,?)", [(ordinary, 1), (extended, 2)])
+        native = extended.encode("utf-16-le")
+        assert profile_import_audit._linked_archive_record(source, "windows", native)[0] == "extended"
+        source.execute("DELETE FROM file_paths WHERE path=?", (extended,))
+        assert profile_import_audit._linked_archive_record(source, "windows", native)[0] == "ordinary"
+
+
 def test_native_binding_validation_uses_actual_source_metadata(binding_profile) -> None:
     profile, job, _, _ = binding_profile
     result = profile_import_audit.validate_native_bindings(profile, job)

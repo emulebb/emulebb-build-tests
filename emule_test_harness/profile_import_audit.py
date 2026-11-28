@@ -347,6 +347,22 @@ def _audit_stock_binding_name(source, name, size, modified, record):
     return exact
 
 
+def _linked_archive_record(source, platform, native):
+    if platform == "windows":
+        spelling = native.decode("utf-16-le", "surrogatepass")
+        keys = (spelling, mfc_known_met.normal_windows_display_path(spelling))
+    else:
+        keys = (native.decode("utf-8", "surrogateescape"),)
+    for key in dict.fromkeys(keys):
+        record = source.execute(
+            "SELECT k.record,k.md4,k.aich FROM file_paths p JOIN known_files k ON k.id=p.known_file_id WHERE p.path=?",
+            (key,),
+        ).fetchone()
+        if record is not None:
+            return record
+    return None
+
+
 def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob, *,
                              host_mappings: tuple[emule_profile_export.PathMapping, ...] | None = None,
                              exchange: Path | None = None, allow_unrelated: bool = False,
@@ -382,12 +398,7 @@ def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob,
             "JOIN verified_local_content c ON c.known_file_id=k.id"
         )
         for platform, native, size, stored, content_id, file_hash, content_size, root, verified_root in rows:
-            display = (mfc_known_met.normal_windows_display_path(native.decode("utf-16-le", "surrogatepass"))
-                       if platform == "windows" else native.decode("utf-8", "surrogateescape"))
-            candidate = source.execute(
-                "SELECT k.record,k.md4,k.aich FROM file_paths p JOIN known_files k ON k.id=p.known_file_id WHERE p.path=?",
-                (display,),
-            ).fetchone()
+            candidate = _linked_archive_record(source, platform, native)
             if candidate is None:
                 if allow_unrelated:
                     untouched += 1
