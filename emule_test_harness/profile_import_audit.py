@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from . import emule_profile_export
+from .live_dependencies import sha256_file
 from .paths import get_workspace_output_root
 from . import mfc_known_met, rust_native_fingerprint
 
@@ -412,6 +413,8 @@ def main(argv: list[str] | None = None) -> int:
     manifest=write_exchange(replace(job,output_manifest=manifest_path))
     hash_manifest_path=report_root/"portable-hashes.sqlite"
     write_exchange(replace(job,output_manifest=hash_manifest_path,target_platform="windows" if args.image else "unix"),hashes_only=True)
+    archives = (manifest_path, hash_manifest_path)
+    archive_hashes = {path.name: sha256_file(path) for path in archives}
 
     wsl = ["wsl.exe", "-d", args.wsl_distro, "--"]
     if args.image:
@@ -453,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
         "image": args.image,
         "profile": str(profile),
         "manifest": str(manifest_path),
+        "archiveSha256": archive_hashes,
         "export": manifest["summary"],
         "networkStarted": False,
     }
@@ -493,6 +497,9 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("durable hash counts changed on the repeated offline pass")
         if report["firstBindingValidation"]["verifiedPathBindings"] == 0:
             raise RuntimeError("no imported hashes were bound to target files")
+        report["archivesUnchanged"] = {path.name: sha256_file(path) for path in archives} == archive_hashes
+        if not report["archivesUnchanged"]:
+            raise RuntimeError("offline import modified an input archive")
         report["passed"] = True
     except Exception as error:
         report["passed"] = False
