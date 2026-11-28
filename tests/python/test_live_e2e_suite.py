@@ -1077,6 +1077,29 @@ def test_native_sx2_owns_its_bind_addresses(tmp_path: Path, selection: str | Non
     assert ("--p2p-bind-interface-address" in command) == (selection is None)
 
 
+def test_native_ed2k_file_metadata_requires_both_oracles_and_exact_eight_parts(tmp_path: Path) -> None:
+    server = tmp_path / "ed2k-server"
+    command = live_e2e_suite.build_suite_command(
+        spec=suite_spec("native-ed2k-file-metadata"),
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5",
+        ed2k_server_exe=server,
+    )
+    assert script_name(command) == "multi-client-p2p-matrix.py"
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert option_values(command, "--fixture-size-bytes") == ["77824000"]
+    assert option_values(command, "--require-scenario") == [
+        "rust-downloads-from-stock-emule", "rust-downloads-from-amule-stable",
+    ]
+    assert "--verify-native-partial-threshold" in command
+    assert "--verify-native-large-file-status" in command
+
+
 def test_native_slot_recycle_uses_frozen_stock_and_owns_peer_binding(tmp_path: Path) -> None:
     mfc = tmp_path / "emulebb.exe"
     server = tmp_path / "server.exe"
