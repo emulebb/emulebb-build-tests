@@ -1117,6 +1117,25 @@ def test_native_ed2k_legacy_offers_runs_existing_server_session(tmp_path: Path) 
     assert "--verify-offerfiles-v1-stock-fallback" not in command
 
 
+def test_native_ed2k_buddy_callback_runs_existing_bilateral_case(tmp_path: Path) -> None:
+    server = tmp_path / "server.exe"
+    command = live_e2e_suite.build_suite_command(
+        spec=suite_spec("native-ed2k-buddy-callback"),
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5",
+        ed2k_server_exe=server,
+    )
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert option_values(command, "--protocol-case") == ["plain-server-plain-clients"]
+    assert option_values(command, "--transfer-scenario") == ["buddy-callback"]
+
+
 def test_native_slot_recycle_uses_frozen_stock_and_owns_peer_binding(tmp_path: Path) -> None:
     mfc = tmp_path / "emulebb.exe"
     server = tmp_path / "server.exe"
