@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -115,22 +116,28 @@ def qualify(args, result, fixture_root):
         finally:
             run([*docker, "rm", "-f", app], check=False)
 
-    def transmit(mode, interfaces, *, delta=0, expect_rejection=False):
+    def transmit(mode, interfaces, *, delta=0, expect_rejection=False, remove_tunnel=False):
         tcp_port = TCP_PORT + delta
         udp_port = UDP_PORT + delta
         with ExitStack() as clean:
             observers = {}
             for interface in interfaces:
-                filters = f"dst host {DESTINATION} and ((tcp and dst port {tcp_port}) or (udp and dst port {udp_port}))"
+                filters = f"dst host {DESTINATION} and (tcp or udp)"
                 observer = clean.enter_context(subprocess.Popen(
                     [*docker, "exec", namespace, "timeout", "-s", "INT", "9",
                      "tcpdump", "-nn", "-l", "-Q", "out", "-i", interface, filters],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 ))
                 observers[interface] = observer
-                ready = observer.stderr.readline()
-                if "listening on " not in ready:
-                    raise RuntimeError(f"packet capture failed for {interface}: {ready}")
+                startup = []
+                for line in observer.stderr:
+                    if "listening on " in line:
+                        break
+                    startup.append(line)
+                else:
+                    raise RuntimeError(f"packet capture failed for {interface}: {''.join(startup)}")
+            if remove_tunnel:
+                sensor("ip", "link", "del", "tun0")
             server = settings_api("/servers", {"address": DESTINATION, "port": tcp_port})
             server_id = server["data"]["id"]
             settings_api(f"/servers/{server_id}/operations/connect", {}, expect_rejection=expect_rejection)
@@ -140,9 +147,13 @@ def qualify(args, result, fixture_root):
             packets = {}
             for interface, observer in observers.items():
                 stdout, stderr = observer.communicate(timeout=14)
-                if observer.returncode not in (0, 124) or "packets captured" not in stderr:
+                lines = [line for line in stdout.splitlines() if line.strip()]
+                captured = re.search(r"(?m)^(\d+) packets? captured", stderr)
+                if (observer.returncode not in (0, 124) or captured is None
+                        or int(captured[1]) != len(lines)
+                        or re.search(r"(?m)^0 packets? dropped by kernel", stderr) is None):
                     raise RuntimeError(f"packet capture failed for {interface}: {stderr}")
-                packets[interface] = stdout.splitlines()
+                packets[interface] = lines
             result[mode] = packets
             return packets
 
@@ -174,8 +185,7 @@ def qualify(args, result, fixture_root):
         selected_interface = {"network.p2p.bindInterface": "tun0", "network.p2p.bindIp": SOURCE}
         with daemon(selected_interface):
             validate_packets(transmit("strict", ["lan0", "tun0"]), "tun0", tcp_port=TCP_PORT, udp_port=UDP_PORT)
-            sensor("ip", "link", "del", "tun0")
-            validate_packets(transmit("removed", ["lan0"], delta=1, expect_rejection=True), None,
+            validate_packets(transmit("removed", ["lan0"], delta=1, expect_rejection=True, remove_tunnel=True), None,
                              tcp_port=TCP_PORT + 1, udp_port=UDP_PORT + 1)
             replacement = link("tun0", "tunpeer", "20")
             result["replacementTunnelIndex"] = replacement
