@@ -316,7 +316,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.login.request",
         "transfer.block.uncompressed",
     ]
-    assert len(payload["evidenceReceipts"]) == 30
+    assert len(payload["evidenceReceipts"]) == 31
     assert payload["evidenceReceipts"][21]["coverageIds"] == ["client-udp.queue-full"]
     assert payload["evidenceReceipts"][22]["coverageIds"] == [
         "client-udp.file-not-found"
@@ -338,6 +338,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "rust-product",
         "ed2k-server-dependency",
     ]
+    assert payload["evidenceReceipts"][30]["coverageIds"] == ["lowid.buddy-callback"]
     assert [
         subject["authorityId"]
         for subject in payload["evidenceReceipts"][24]["subjects"]
