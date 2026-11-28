@@ -3046,14 +3046,18 @@ def attach_relayed_reask(
     return evidence
 
 
-def write_transfer_report(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
+def write_transfer_report(
+    tmp_path: Path, *, aggregate_buddy: bool = False,
+) -> tuple[Path, Path, dict[str, object]]:
     output_root = tmp_path / "output"
     run = (
         output_root
         / "reports"
-        / "deterministic-two-client-transfer"
+        / ("live-e2e-suite" if aggregate_buddy else "deterministic-two-client-transfer")
         / "20261101T183823Z-test"
     )
+    if aggregate_buddy:
+        run /= "native-ed2k-buddy-callback"
     fixture_path = run / "client2-shared" / "fixture.bin"
     delivered_path = run / "profiles" / "rust" / "incoming" / "fixture.bin"
     fixture_path.parent.mkdir(parents=True)
@@ -3074,8 +3078,9 @@ def write_transfer_report(tmp_path: Path) -> tuple[Path, Path, dict[str, object]
         },
         "checks": {
             "client1_transfer_completed_file": {
-                "completedBytes": len(content),
-                "deliveredPath": str(delivered_path),
+                "delivered_file_size": len(content),
+                "delivery": {"path": str(delivered_path), "state": "delivered"},
+                "payloadVerified": True,
                 "hash": FILE_HASH,
                 "state": "completed",
             }
@@ -3504,8 +3509,10 @@ def write_direct_callback_report(
 def write_stubbed_buddy_callback_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    aggregate_buddy: bool = False,
 ) -> tuple[Path, Path, dict[str, object], dict[str, object]]:
-    report_path, output_root, report = write_transfer_report(tmp_path)
+    report_path, output_root, report = write_transfer_report(tmp_path, aggregate_buddy=aggregate_buddy)
     evidence = attach_stubbed_buddy_callback(
         report,
         run_directory=report_path.parent,
@@ -3515,13 +3522,16 @@ def write_stubbed_buddy_callback_report(
     return report_path, output_root, report, evidence
 
 
+@pytest.mark.parametrize("aggregate_buddy", [False, True])
 def test_build_transfer_registration_accepts_exact_buddy_callback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    aggregate_buddy: bool,
 ) -> None:
     report_path, output_root, _, _ = write_stubbed_buddy_callback_report(
         tmp_path,
         monkeypatch,
+        aggregate_buddy=aggregate_buddy,
     )
 
     registered = build_transfer_registration(report_path, output_root=output_root)
@@ -5041,7 +5051,7 @@ def test_build_transfer_registration_rejects_mutated_delivered_file(
 ) -> None:
     report_path, output_root, report = write_transfer_report(tmp_path)
     delivered = Path(
-        report["checks"]["client1_transfer_completed_file"]["deliveredPath"]
+        report["checks"]["client1_transfer_completed_file"]["delivery"]["path"]
     )
     delivered.write_bytes(b"mutated transfer fixture")
 

@@ -6895,6 +6895,13 @@ def build_transfer_registration(
         return _build_native_slot_recycle_registration(report, resolved_report, relative_report)
     run_directory = resolved_report.parent
     stamp_match = RUN_DIRECTORY_PATTERN.match(run_directory.name)
+    if (
+        stamp_match is None
+        and report.get("transfer_scenario") == BUDDY_CALLBACK_SCENARIO
+        and run_directory.name == "native-ed2k-buddy-callback"
+        and run_directory.parent.parent.name == "live-e2e-suite"
+    ):
+        stamp_match = RUN_DIRECTORY_PATTERN.match(run_directory.parent.name)
     if stamp_match is None:
         raise ValueError(
             "report parent must be a timestamped deterministic transfer run directory"
@@ -7023,15 +7030,18 @@ def build_transfer_registration(
         checks.get("client1_transfer_completed_file"),
         "checks.client1_transfer_completed_file",
     )
+    delivery = _object(completed.get("delivery"), "completed transfer delivery")
     if (
         completed.get("state") != "completed"
-        or completed.get("completedBytes") != fixture_size
+        or completed.get("payloadVerified") is not True
+        or completed.get("delivered_file_size") != fixture_size
+        or delivery.get("state") != "delivered"
     ):
         raise ValueError("completed transfer does not contain the full fixture")
     if str(completed.get("hash") or "").lower() != diagnostics.get("fileHash"):
         raise ValueError("completed transfer hash does not match diagnostics")
     delivered_path = _path_within(
-        completed.get("deliveredPath"), run_directory, "completed deliveredPath"
+        delivery.get("path"), run_directory, "completed delivery.path"
     )
     if (
         delivered_path.stat().st_size != fixture_size
