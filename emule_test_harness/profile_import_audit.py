@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -307,6 +308,45 @@ def source_path_for_binding(platform: str, native: bytes,
     raise RuntimeError("native path has no explicit source mapping")
 
 
+def _index_stock_names_for_binding_audit(source):
+    source.create_function("nfc", 1, lambda name: unicodedata.normalize("NFC", name), deterministic=True)
+    source.executescript("""
+        CREATE TEMP TABLE binding_names AS
+        SELECT id, json_extract(record,'$.displayName') AS spelling,
+               nfc(json_extract(record,'$.displayName')) AS canonical,
+               json_extract(record,'$.fileSize') AS size_bytes,
+               json_extract(record,'$.modifiedS') AS modified_s,
+               lower(json_extract(record,'$.fileHash')) AS file_hash,
+               lower(json_extract(record,'$.aichRoot')) AS aich_root
+        FROM known_files;
+        CREATE INDEX binding_names_exact ON binding_names(spelling,size_bytes,modified_s);
+        CREATE INDEX binding_names_canonical ON binding_names(canonical,size_bytes,modified_s);
+    """)
+
+
+def _audit_stock_binding_name(source, name, size, modified, record):
+    spelling = record["displayName"]
+    canonical = unicodedata.normalize("NFC", name)
+    exact = name == spelling
+    if (record["fileSize"] != size or record["modifiedS"] != modified
+            or not exact and unicodedata.normalize("NFC", spelling) != canonical):
+        raise RuntimeError("native binding has no unambiguous stock identity match")
+    if not exact and source.execute(
+        "SELECT 1 FROM binding_names WHERE spelling=? AND size_bytes=? AND modified_s=? LIMIT 1",
+        (name, size, modified),
+    ).fetchone():
+        raise RuntimeError("native binding has no unambiguous stock identity match")
+    column, key = ("spelling", name) if exact else ("canonical", canonical)
+    identities, roots = source.execute(
+        f"""SELECT count(DISTINCT file_hash), count(DISTINCT aich_root)
+            FROM binding_names WHERE {column}=? AND size_bytes=? AND modified_s=?""",
+        (key, size, modified),
+    ).fetchone()
+    if identities != 1 or roots > 1:
+        raise RuntimeError("native binding has no unambiguous stock identity match")
+    return exact
+
+
 def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob, *,
                              host_mappings: tuple[emule_profile_export.PathMapping, ...] | None = None,
                              exchange: Path | None = None, allow_unrelated: bool = False,
@@ -314,8 +354,8 @@ def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob,
     """Independently check every accepted path, stock match, and native hashset.
 
     Files are only stat-ed; Windows file-ID checks open handles without reading
-    payload bytes. The lookup uses the path's actual basename and current mtime,
-    not the content ID already chosen by the Rust importer.
+    payload bytes. Follow the archive's explicit path link and independently
+    check the filename, native fingerprint, and competing stock identities.
     """
     config = emule_profile_export.resolve_emule_config_dir(job.source_profile)
     flavor = emule_profile_export.detect_profile_flavor(config)
@@ -326,12 +366,14 @@ def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob,
                  for r in roots]
     result = {"verifiedPathBindings": 0, "verifiedNativeMd4Parts": 0,
               "verifiedNativeAichParts": 0, "verifiedWindowsFingerprints": 0,
-              "verifiedRemappedPaths": 0}
+              "verifiedRemappedPaths": 0, "verifiedExactPathBindings": 0,
+              "verifiedNormalizedPathBindings": 0}
     if exchange is None:
         exchange = job.output_manifest
     untouched = skipped_conflicts = 0
     with ExitStack() as resources, closing(open_profile_snapshot(profile)) as target, closing(sqlite3.connect(exchange.as_uri()+"?mode=ro&immutable=1",uri=True)) as source:
         previous = resources.enter_context(closing(sqlite3.connect(baseline.as_uri()+"?mode=ro&immutable=1",uri=True))) if baseline else None
+        _index_stock_names_for_binding_audit(source)
         rows = target.execute(
             "SELECT p.platform,p.native_path,i.size_bytes,i.verified_fingerprint,"
             "k.id,k.ed2k_hash,k.size_bytes,k.aich_root,c.aich_root "
@@ -340,13 +382,19 @@ def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob,
             "JOIN verified_local_content c ON c.known_file_id=k.id"
         )
         for platform, native, size, stored, content_id, file_hash, content_size, root, verified_root in rows:
-            if allow_unrelated:
-                display = mfc_known_met.normal_windows_display_path(native.decode("utf-16-le", "surrogatepass")) if platform == "windows" else native.decode("utf-8", "surrogateescape")
-                candidate = source.execute("SELECT k.record,k.md4,k.aich FROM file_paths p JOIN known_files k ON k.id=p.known_file_id WHERE p.path=?",(display,)).fetchone()
-                if candidate is None:
+            display = (mfc_known_met.normal_windows_display_path(native.decode("utf-16-le", "surrogatepass"))
+                       if platform == "windows" else native.decode("utf-8", "surrogateescape"))
+            candidate = source.execute(
+                "SELECT k.record,k.md4,k.aich FROM file_paths p JOIN known_files k ON k.id=p.known_file_id WHERE p.path=?",
+                (display,),
+            ).fetchone()
+            if candidate is None:
+                if allow_unrelated:
                     untouched += 1
                     continue
-                record = json.loads(candidate[0])
+                raise RuntimeError("native binding has no unambiguous stock identity match")
+            record = json.loads(candidate[0])
+            if allow_unrelated:
                 differs = (bytes.fromhex(record["fileHash"]) != file_hash or record["fileSize"] != content_size
                            or bool(record["aichRoot"] and root != bytes.fromhex(record["aichRoot"])))
                 if skipped_conflicts < conflicting_paths:
@@ -379,37 +427,21 @@ def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob,
                 if fingerprint.identity_kind != rust_native_fingerprint.IDENTITY_UNIX:
                     raise RuntimeError("native binding fingerprint belongs to another platform")
                 result["verifiedRemappedPaths"] += 1
-            candidates = source.execute(
-                "SELECT record,md4,aich FROM known_files WHERE json_extract(record,'$.displayName')=? AND json_extract(record,'$.fileSize')=? AND json_extract(record,'$.modifiedS')=?",
-                (path.name,size,current.st_mtime_ns//1_000_000_000),
-            )
-            signature = None
-            for record,md4,aich in candidates:
-                record=json.loads(record)
-                candidate_root=bytes.fromhex(record["aichRoot"]) if record["aichRoot"] else None
-                if not aich and size > 9728000 and candidate_root:
-                    aich=b''.join(r[0] for r in target.execute("SELECT part_root FROM aich_recovery_parts WHERE root=? AND size_bytes=? ORDER BY part_index",(candidate_root,size)))
-                candidate=(bytes.fromhex(record["fileHash"]),candidate_root,tuple(md4[i:i+16] for i in range(0,len(md4),16)),tuple(aich[i:i+20] for i in range(0,len(aich),20)))
-                if signature is not None and candidate != signature:
-                    raise RuntimeError("native binding has no unambiguous stock identity match")
-                signature=candidate
-            if signature is None:
-                raise RuntimeError("native binding has no unambiguous stock identity match")
-            expected_hash, expected_root, md4, aich = signature
+            exact = _audit_stock_binding_name(source, path.name, size, current.st_mtime_ns // 1_000_000_000, record)
+            expected_hash = bytes.fromhex(record["fileHash"])
+            expected_root = bytes.fromhex(record["aichRoot"]) if record["aichRoot"] else None
             if file_hash != expected_hash or (expected_root is not None and (root != expected_root or verified_root != expected_root)):
                 raise RuntimeError("native content identity differs from the matched stock record")
-            for table, column, expected, counter in (
-                ("verified_local_md4_hashes", "md4_hash", md4, "verifiedNativeMd4Parts"),
-                ("verified_local_aich_hashes", "aich_hash", aich, "verifiedNativeAichParts"),
-            ):
-                if column == "aich_hash" and not expected and expected_root is None:
-                    continue
-                actual = tuple(r[0] for r in target.execute(
-                    f"SELECT {column} FROM {table} WHERE known_file_id=? ORDER BY part_index", (content_id,),
-                ))
-                if actual != expected:
-                    raise RuntimeError("native content hashset differs from the matched stock record")
-                result[counter] += len(actual)
+            try:
+                md4_count, aich_count = _validate_record_hashes(
+                    target, record, candidate[1], candidate[2], (content_id, verified_root.hex() if verified_root else None),
+                )
+            except RuntimeError as error:
+                raise RuntimeError("native content hashset differs from the matched stock record") from error
+            result["verifiedNativeMd4Parts"] += md4_count
+            result["verifiedNativeAichParts"] += aich_count
+            counter = "verifiedExactPathBindings" if exact else "verifiedNormalizedPathBindings"
+            result[counter] += 1
             result["verifiedPathBindings"] += 1
         if skipped_conflicts != conflicting_paths:
             raise RuntimeError("live binding conflicts differ from the import report")

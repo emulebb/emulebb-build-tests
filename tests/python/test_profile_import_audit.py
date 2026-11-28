@@ -57,14 +57,13 @@ def test_hash_validation_detects_corruption_even_when_row_counts_match(tmp_path:
 def merge_baseline(binding_profile):
     profile, job, database, payload = binding_profile
     with sqlite3.connect(database) as db:
-        db.executescript("CREATE TABLE aich_recovery_sets(root,size_bytes); CREATE TABLE aich_recovery_parts(root,size_bytes,part_index,leaves,part_root);")
+        db.execute("CREATE TABLE aich_recovery_sets(root,size_bytes)")
         db.execute("INSERT INTO aich_recovery_sets VALUES(?,3)", (b"a" * 20,))
         db.execute("INSERT INTO aich_recovery_parts VALUES(?,3,0,?,?)", (b"a" * 20,) * 3)
     with sqlite3.connect(job.output_manifest) as db:
-        db.executescript("CREATE TABLE recovery_sets(root,size_bytes); CREATE TABLE recovery_parts(root,size_bytes,part_index,leaves); CREATE TABLE file_paths(path,known_file_id);")
+        db.executescript("CREATE TABLE recovery_sets(root,size_bytes); CREATE TABLE recovery_parts(root,size_bytes,part_index,leaves);")
         db.execute("INSERT INTO recovery_sets VALUES(?,3)", (b"a" * 20,))
         db.execute("INSERT INTO recovery_parts VALUES(?,3,0,?)", (b"a" * 20,) * 2)
-        db.execute("INSERT INTO file_paths VALUES('/data/sample/Sample.bin',1)")
     baseline = profile.parent / "audit-baseline.sqlite"
     counts = profile_import_audit.capture_import_baseline(profile, job.output_manifest, baseline)
     assert counts == {"contentRecords": 2, "pathBindings": 1, "recoverySets": 1}
@@ -208,6 +207,7 @@ def binding_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             CREATE TABLE verified_local_content(known_file_id,aich_root);
             CREATE TABLE verified_local_md4_hashes(known_file_id,part_index,md4_hash);
             CREATE TABLE verified_local_aich_hashes(known_file_id,part_index,aich_hash);
+            CREATE TABLE aich_recovery_parts(root,size_bytes,part_index,leaves,part_root);
         """)
         db.execute("INSERT INTO local_paths VALUES(1,'unix',?)", (b"/data/sample/Sample.bin",))
         db.execute("INSERT INTO local_file_instances VALUES(1,1,3,?)", (fingerprint,))
@@ -218,6 +218,8 @@ def binding_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     with sqlite3.connect(exchange) as db:
         db.execute("CREATE TABLE known_files(id INTEGER PRIMARY KEY,record TEXT,md4 BLOB,aich BLOB)")
         db.execute("INSERT INTO known_files VALUES(1,?,X'',X'')",(json.dumps({"fileHash":"01"*16,"displayName":"Sample.bin","fileSize":3,"modifiedS":seconds,"aichRoot":"61"*20}),))
+        db.execute("CREATE TABLE file_paths(path TEXT PRIMARY KEY,known_file_id INTEGER)")
+        db.execute("INSERT INTO file_paths VALUES('/data/sample/Sample.bin',1)")
     monkeypatch.setattr(profile_import_audit.emule_profile_export, "discover_shared_roots",
                         lambda *args: [SimpleNamespace(path=str(shared))])
     job = SimpleNamespace(source_profile=config, output_manifest=exchange, path_mappings=(PathMapping(str(shared), "/data/sample"),))
@@ -229,6 +231,22 @@ def test_native_binding_validation_uses_actual_source_metadata(binding_profile) 
     result = profile_import_audit.validate_native_bindings(profile, job)
     assert result["verifiedPathBindings"] == 1
     assert result["verifiedRemappedPaths"] == 1
+
+
+def test_native_binding_validation_checks_nfc_without_rewriting_the_link(binding_profile) -> None:
+    profile, job, database, payload = binding_profile
+    stock_name = "Café.bin"
+    native_name = "Cafe" + chr(0x301) + ".bin"
+    payload.rename(payload.with_name(native_name))
+    mapped = f"/data/sample/{native_name}"
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE local_paths SET native_path=?", (mapped.encode(),))
+    with sqlite3.connect(job.output_manifest) as db:
+        db.execute("UPDATE known_files SET record=json_set(record,'$.displayName',?)", (stock_name,))
+        db.execute("UPDATE file_paths SET path=?", (mapped,))
+    result = profile_import_audit.validate_native_bindings(profile, job)
+    assert result["verifiedNormalizedPathBindings"] == 1
+    assert result["verifiedExactPathBindings"] == 0
 
 
 @pytest.mark.parametrize(("mutation", "message"), [

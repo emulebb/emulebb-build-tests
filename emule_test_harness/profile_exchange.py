@@ -5,10 +5,13 @@ Cryptographic acceptance of imported recovery leaves belongs to Rust.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
+import stat
 import tempfile
+import unicodedata
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
@@ -28,6 +31,83 @@ def read_exchange_header(path):
     if header.get("schema")!=SCHEMA:
         raise ValueError("unsupported profile exchange schema")
     return header
+
+
+def _select_path_record(db, name, size, modified):
+    """Prefer an exact spelling, then a unique compatible NFC identity."""
+    by_name = "name" if db.execute(
+        "SELECT 1 FROM stock_names WHERE name=? AND size_bytes=? AND modified_s=? LIMIT 1",
+        (name, size, modified),
+    ).fetchone() else "canonical_name"
+    key = name if by_name == "name" else unicodedata.normalize("NFC", name)
+    selected = None
+    identity = None
+    rich_md4 = None
+    rich_aich = None
+    root = None
+    rank = None
+    for known_id, file_hash, candidate_root, md4, aich in db.execute(
+        f"""SELECT n.id, n.file_hash, n.aich_root, k.md4, k.aich
+            FROM stock_names n JOIN known_files k ON k.id=n.id
+            WHERE n.{by_name}=? AND n.size_bytes=? AND n.modified_s=? ORDER BY n.id""",
+        (key, size, modified),
+    ):
+        if (identity is not None and (file_hash != identity or md4 != rich_md4)
+                or root and candidate_root and root != candidate_root
+                or rich_aich and aich and rich_aich != aich):
+            return None, "ambiguousPaths"
+        identity, rich_md4 = file_hash, md4
+        root, rich_aich = root or candidate_root, rich_aich or aich
+        candidate_rank = (bool(aich), bool(candidate_root))
+        if rank is None or candidate_rank > rank:
+            selected, rank = known_id, candidate_rank
+    if selected is None:
+        canonical = unicodedata.normalize("NFC", name)
+        known = db.execute("SELECT 1 FROM stock_names WHERE canonical_name=? LIMIT 1", (canonical,)).fetchone()
+        return None, "changedMetadataPaths" if known else "unmatchedPaths"
+    return selected, "exact" if by_name == "name" else "normalized"
+
+
+def _finish_associations(db, summary):
+    """Resolve native and mapped path aliases before exposing archive links."""
+    db.executescript("""
+        CREATE TEMP TABLE conflicting_targets(path TEXT PRIMARY KEY);
+        INSERT INTO conflicting_targets
+        SELECT p.path
+        FROM pending_paths p JOIN stock_names n ON n.id=p.known_id
+        GROUP BY p.path
+        HAVING count(DISTINCT p.native_id) > 1 OR count(DISTINCT n.file_hash) > 1
+            OR count(DISTINCT n.aich_root) > 1 OR count(DISTINCT n.size_bytes) > 1
+            OR count(DISTINCT n.md4_digest) > 1 OR count(DISTINCT n.aich_digest) > 1;
+
+        CREATE TEMP TABLE conflicting_objects(native_id TEXT PRIMARY KEY);
+        INSERT INTO conflicting_objects
+        SELECT p.native_id
+        FROM pending_paths p JOIN stock_names n ON n.id=p.known_id
+        WHERE p.native_id <> ''
+        GROUP BY p.native_id
+        HAVING count(DISTINCT n.file_hash) > 1 OR count(DISTINCT n.aich_root) > 1 OR count(DISTINCT n.size_bytes) > 1
+            OR count(DISTINCT n.md4_digest) > 1 OR count(DISTINCT n.aich_digest) > 1;
+
+        INSERT OR IGNORE INTO conflicting_targets
+        SELECT p.path FROM pending_paths p JOIN conflicting_objects c ON c.native_id=p.native_id;
+
+        INSERT INTO file_paths
+        SELECT p.path, min(p.known_id)
+        FROM pending_paths p
+        WHERE NOT EXISTS (SELECT 1 FROM conflicting_targets c WHERE c.path=p.path)
+        GROUP BY p.path;
+    """)
+    summary["ambiguousPaths"] += db.execute("SELECT count(*) FROM conflicting_targets").fetchone()[0]
+    counts = db.execute("""
+        SELECT count(*), coalesce(sum(p.normalized), 0)
+        FROM file_paths a JOIN (
+            SELECT path, known_id, min(normalized) AS normalized
+            FROM pending_paths GROUP BY path, known_id
+        ) p ON p.path=a.path AND p.known_id=a.known_file_id
+    """).fetchone()
+    summary["matchedPaths"], summary["normalizedMatchedPaths"] = counts
+    summary["exactMatchedPaths"] = counts[0] - counts[1]
 
 
 def write_exchange(job, *, hashes_only=False, host_mappings=None):
@@ -59,6 +139,16 @@ def write_exchange(job, *, hashes_only=False, host_mappings=None):
                 CREATE TABLE file_paths(path TEXT PRIMARY KEY,known_file_id INTEGER NOT NULL REFERENCES known_files(id));
                 CREATE INDEX file_paths_known_idx ON file_paths(known_file_id);
                 CREATE UNIQUE INDEX known_identity ON known_files(json_extract(record,'$.fileHash'),json_extract(record,'$.displayName'),json_extract(record,'$.fileSize'),json_extract(record,'$.modifiedS'));
+                CREATE TEMP TABLE stock_names(
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, canonical_name TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL, modified_s INTEGER NOT NULL,
+                    file_hash TEXT NOT NULL, aich_root TEXT, md4_digest BLOB NOT NULL, aich_digest BLOB);
+                CREATE INDEX stock_names_exact ON stock_names(name,size_bytes,modified_s);
+                CREATE INDEX stock_names_canonical ON stock_names(canonical_name,size_bytes,modified_s);
+                CREATE TEMP TABLE pending_paths(
+                    path TEXT NOT NULL, known_id INTEGER NOT NULL, native_id TEXT NOT NULL,
+                    normalized INTEGER NOT NULL, PRIMARY KEY(path,known_id,native_id));
+                CREATE INDEX pending_paths_native ON pending_paths(native_id);
                 CREATE TABLE recovery_sets(root BLOB NOT NULL, size_bytes INTEGER NOT NULL, PRIMARY KEY(root,size_bytes));
                 CREATE TABLE recovery_parts(root BLOB NOT NULL,size_bytes INTEGER NOT NULL,part_index INTEGER NOT NULL,leaves BLOB NOT NULL,PRIMARY KEY(root,size_bytes,part_index));
                 CREATE TABLE wanted_roots(root BLOB NOT NULL,size_bytes INTEGER NOT NULL,PRIMARY KEY(root,size_bytes));
@@ -73,13 +163,22 @@ def write_exchange(job, *, hashes_only=False, host_mappings=None):
                 record = export._manifest_known_file({**asdict(entry), "size_bytes": size})
                 md4 = bytes.fromhex("".join(record.pop("md4Hashset")))
                 aich = bytes.fromhex("".join(record.pop("aichHashset")))
-                db.execute("INSERT INTO known_files(record,md4,aich) VALUES (?,?,?)", (json.dumps(record), md4, aich))
+                known_id = db.execute(
+                    "INSERT INTO known_files(record,md4,aich) VALUES (?,?,?)", (json.dumps(record), md4, aich),
+                ).lastrowid
+                db.execute("INSERT INTO stock_names VALUES (?,?,?,?,?,?,?,?,?)", (
+                    known_id, entry.name, unicodedata.normalize("NFC", entry.name), size,
+                    entry.modified_s, entry.ed2k_hash.lower(), entry.aich_root.lower() if entry.aich_root else None,
+                    hashlib.sha256(md4).digest(), hashlib.sha256(aich).digest() if aich else None,
+                ))
                 if entry.aich_root:
                     db.execute("INSERT OR IGNORE INTO wanted_roots VALUES (?,?)", (bytes.fromhex(entry.aich_root),size))
                 summary["knownRecords"] += 1
             summary["matchedPaths"] = 0
             summary["unmatchedPaths"] = 0
             summary["ambiguousPaths"] = 0
+            summary["changedMetadataPaths"] = 0
+            summary["unavailablePaths"] = 0
             from .profile_import_audit import source_path_for_binding
             for root in export.discover_shared_roots(config, flavor):
                 mapped_root = export.map_shared_root(root.path, job) if not hashes_only else root.path
@@ -95,20 +194,32 @@ def write_exchange(job, *, hashes_only=False, host_mappings=None):
                         path = Path(directory) / name
                         try:
                             info = path.stat()
-                            if not path.is_file():
+                            if not stat.S_ISREG(info.st_mode):
                                 continue
-                        except OSError:
+                            os.fspath(path.relative_to(host)).encode("utf-8")  # Preserve native spelling.
+                        except (OSError, UnicodeEncodeError):
+                            summary["unavailablePaths"] += 1
                             summary["unmatchedPaths"] += 1
                             continue
-                        matches = db.execute("SELECT id FROM known_files WHERE json_extract(record,'$.displayName')=? AND json_extract(record,'$.fileSize')=? AND json_extract(record,'$.modifiedS')=?", (name,info.st_size,info.st_mtime_ns//1_000_000_000)).fetchall()
-                        if len(matches) != 1:
-                            summary["ambiguousPaths" if matches else "unmatchedPaths"] += 1
+                        known_id, match = _select_path_record(
+                            db, name, info.st_size, info.st_mtime_ns // 1_000_000_000,
+                        )
+                        if known_id is None:
+                            summary[match] += 1
+                            if match == "changedMetadataPaths":
+                                summary["unmatchedPaths"] += 1
+                            continue
+                        native_id = f"{info.st_dev}:{info.st_ino}" if info.st_ino else ""
+                        if match == "normalized" and not native_id:
+                            summary["unavailablePaths"] += 1
+                            summary["unmatchedPaths"] += 1
                             continue
                         relative = path.relative_to(host)
                         target = (export.ntpath.join(mapped_root, *relative.parts) if job.target_platform == "windows"
                                   else export.posixpath.join(mapped_root, *relative.parts))
-                        db.execute("INSERT OR IGNORE INTO file_paths VALUES (?,?)", (target,matches[0][0]))
-                        summary["matchedPaths"] += 1
+                        db.execute("INSERT OR IGNORE INTO pending_paths VALUES (?,?,?,?)",
+                                   (target, known_id, native_id, int(match == "normalized")))
+            _finish_associations(db, summary)
             recovery = config / "known2_64.met"
             if recovery.exists():
                 _copy_recovery(recovery, db, summary)
