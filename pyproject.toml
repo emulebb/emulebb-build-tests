@@ -39,3 +39,20 @@ pythonpath = [
 testpaths = [
     "tests/python",
 ]
+
+# Fast local checks also select these consumers when only a shared source changes.
+[tool.emulebb.local-check.python-owners]
+"emule_test_harness/bounded_process_output.py" = [
+    "test_android_emulator.py",
+    "test_launch_soak.py",
+    "test_persisted_soak_controller.py",
+    "test_rust_soak_control.py",
+]
+"emule_test_harness/paths.py" = [
+    "test_bounded_process_output.py",
+    "test_persisted_soak_controller.py",
+]
+"emule_test_harness/soak_report_summary.py" = [
+    "test_persisted_soak_controller.py",
+    "test_soak_offline_diff.py",
+]
