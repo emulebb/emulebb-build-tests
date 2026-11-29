@@ -1,6 +1,8 @@
-# eMule Shared Tests
+# eMuleBB Build Tests
 
-This repository is the shared test harness for the canonical eMuleBB workspace rooted at `EMULEBB_WORKSPACE_ROOT`.
+This repository owns the shared interoperability, protocol parity, and package
+qualification harness for [eMuleBB Rust](https://github.com/emulebb/emulebb-rust).
+It exercises Rust with stock eMule, eMuleBB MFC, upstream aMule, and a local eD2K server.
 
 The offline stock/MFC import tool can run from this checkout alone with Python
 and an installed Rust executable or Docker image. Start with
