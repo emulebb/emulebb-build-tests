@@ -16,6 +16,38 @@ from emule_test_harness import ed2k_wire
 from emule_test_harness import rust_ed2k
 
 
+@pytest.mark.parametrize("mode", ["emulebbRust", "stockEmule072a"])
+def test_rust_wire_identity_checks_stock_exchange_and_distinct_login(mode: str) -> None:
+    module = load_suite_module()
+    version = "0.1.0-beta.2.nightly.20261129.gabcdef12"
+    mod = f"emulebb-rust-{version}" if mode == "emulebbRust" else None
+    server, peer = "192.0.2.2:4661", "192.0.2.2:4663"
+    tag_bytes = module.build_old_ed2k_string_tag(0x01, module.WIRE_IDENTITY_NICKNAME)
+    tag_bytes += module.build_old_ed2k_u32_tag(0xFB, 0x00012000)
+    prefix = bytes(range(16)) + struct.pack("<IH", 0, 4662)
+    login = prefix + struct.pack("<I", 2) + tag_bytes
+    hello = b"\x10" + prefix + struct.pack("<I", 2 + (mod is not None)) + tag_bytes
+    if mod is not None:
+        hello += module.build_old_ed2k_string_tag(0x55, mod)
+    hello += bytes(6)
+    packets = [
+        {"protocol_marker": 0xE3, "opcode": 0x01, "direction": "send", "flow": "server",
+         "remote_addr": server, "payload_hex": login.hex()},
+        {"protocol_marker": 0xE3, "opcode": 0x01, "direction": "send", "flow": "download",
+         "remote_addr": peer, "payload_hex": hello.hex()},
+        {"protocol_marker": 0xE3, "opcode": 0x4C, "direction": "recv", "flow": "download",
+         "remote_addr": peer},
+    ]
+    evidence = module.require_wire_identity(packets, peer=peer, server=server, mode=mode, build_version=version)
+    assert evidence["peerModVersion"] == mod
+    assert evidence["nickname"] == module.WIRE_IDENTITY_NICKNAME
+    wrong_mode = "stockEmule072a" if mode == "emulebbRust" else "emulebbRust"
+    with pytest.raises(RuntimeError, match="HELLO mod tag"):
+        module.require_wire_identity(packets, peer=peer, server=server, mode=wrong_mode, build_version=version)
+    with pytest.raises(RuntimeError, match="HELLO exchange with stock"):
+        module.require_wire_identity(packets[:-1], peer=peer, server=server, mode=mode, build_version=version)
+
+
 @pytest.mark.parametrize("startup_endpoint", ["192.0.2.7:61001", "192.0.2.8:61002"])
 def test_native_sx2_callback_receipt_requires_original_file_on_native_connection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, startup_endpoint: str,

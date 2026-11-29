@@ -2,8 +2,8 @@
 """Smoke local transfers, restart, resources and embedded WebUI from native artifacts.
 
 This uses fresh, local-only, non-autoconnecting profiles on the native runner.
-It never installs a package into the runner's system directories or launches
-the managed ED2K server.
+The default extracts packages. The explicit installed Linux mode exercises
+the package manager in a disposable guest.
 """
 
 from __future__ import annotations
@@ -1254,6 +1254,33 @@ def _smoke_linux_deb(
     )
 
 
+def _smoke_installed_linux(asset: Path, temp_root: Path, **options) -> dict[str, object]:
+    """Inside a disposable guest, exercise the installed binary and preserve profile data."""
+    root = Path("/usr/lib/emulebb-rust")
+    if root.exists() or Path("/usr/bin/emulebb-rust").exists():
+        raise RuntimeError("Installed-package smoke requires a disposable guest with no existing eMuleBB package.")
+    if asset.suffix == ".deb":
+        manager = ["apt-get", "-y"]
+    elif asset.suffix == ".rpm":
+        manager = ["dnf", "-y"]
+    else:
+        raise ValueError("Installed Linux smoke requires a DEB or RPM.")
+    registered = Path("/usr/bin/emulebb-rust")
+    subprocess.run([*manager, "install", str(asset.resolve())], check=True, timeout=300)
+    try:
+        result = _smoke_binary(registered, root / "webui", temp_root, **options)
+        profiles = {path: file_sha256(path) for path in temp_root.rglob("emulebb-rust-metadata.db")}
+        if not profiles:
+            raise RuntimeError("Installed lifecycle did not create a profile database.")
+    finally:
+        subprocess.run([*manager, "remove", "emulebb-rust"], check=True, timeout=120)
+    if registered.exists() or any(not path.is_file() or file_sha256(path) != digest for path, digest in profiles.items()):
+        raise RuntimeError("Package removal left its command or changed a disposable profile database.")
+    result["packageManager"] = manager[0]
+    result["uninstallPreservedProfiles"] = len(profiles)
+    return result
+
+
 def _smoke_linux_appimage(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
@@ -1324,6 +1351,8 @@ def main() -> int:
     parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos"))
     parser.add_argument("--platform", required=True, choices=("x64", "ARM64"))
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
+    parser.add_argument("--linux-install", choices=("deb", "rpm"),
+                        help="Install and remove this package in a disposable Linux guest.")
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
     parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained Windows ARM64 replay.")
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of a retained Windows ARM64 package.")
@@ -1342,8 +1371,10 @@ def main() -> int:
         help="Check that the running packaged daemon rejects offline writers to its disposable profile.",
     )
     args = parser.parse_args()
-    if args.linux_libc and args.target_os != "linux":
-        parser.error("--linux-libc requires --target-os linux")
+    if (args.linux_libc or args.linux_install) and args.target_os != "linux":
+        parser.error("Linux package options require --target-os linux")
+    if args.linux_libc and args.linux_install:
+        parser.error("Select either a portable archive or an installed Linux package")
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha must be a full lowercase commit SHA")
     if args.capture_public_webui and not (args.render_webui and args.expected_channel and args.report_path):
@@ -1386,6 +1417,10 @@ def main() -> int:
     with temporary as temp_root:
         if args.target_os == "windows":
             assets = [(f"{stem}-windows-{arch}.zip", _smoke_windows)]
+        elif args.linux_install:
+            package_arch = (("amd64" if arch == "x64" else "arm64") if args.linux_install == "deb"
+                            else ("x86_64" if arch == "x64" else "aarch64"))
+            assets = [(f"{stem}-linux-{package_arch}.{args.linux_install}", _smoke_installed_linux)]
         elif args.target_os == "linux" and args.linux_libc:
             package_arch = "amd64" if arch == "x64" else "arm64"
             expected_target = f"{'x86_64' if arch == 'x64' else 'aarch64'}-unknown-linux-{args.linux_libc}"

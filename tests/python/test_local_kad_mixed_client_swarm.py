@@ -40,6 +40,15 @@ def test_mixed_kad_validation_rejects_non_swarm_settings() -> None:
         module.validate_args(module.parse_args(["--lan-bind-addr", "192.0.2.10", "--bootstrap-throttle-seconds", "-1"]))
 
 
+def test_native_ingress_admission_is_an_explicit_exclusive_case() -> None:
+    module = load_suite_module()
+    base = ["--lan-bind-addr", "192.0.2.10"]
+    assert not module.parse_args(base).native_ingress_admission
+    assert module.parse_args([*base, "--native-ingress-admission"]).native_ingress_admission
+    with pytest.raises(SystemExit):
+        module.parse_args([*base, "--native-ingress-admission", "--native-firewall-case", "buddy"])
+
+
 def test_build_participant_specs_uses_stable_client_names() -> None:
     module = load_suite_module()
 

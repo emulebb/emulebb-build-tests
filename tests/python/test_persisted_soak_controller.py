@@ -1936,7 +1936,7 @@ def test_parity_gate_status_reports_current_gate_without_runtime_health(
         }
     monkeypatch.setattr(
         controller,
-        "current_observer_report_with_retry",
+        "current_observer_report",
         lambda _manifest, _last_run: {"parityGate": gate},
     )
 
@@ -2272,7 +2272,8 @@ def test_current_observer_report_loads_exact_current_campaign(
     }
     calls: list[Path] = []
 
-    def summarize_report(path: Path) -> dict[str, object]:
+    def summarize_report(path: Path, *, wait_for_publication: bool) -> dict[str, object]:
+        assert wait_for_publication is True
         calls.append(path)
         return exact_report
 
@@ -2360,7 +2361,7 @@ def test_current_observer_report_rejects_stale_or_misdirected_evidence(
     monkeypatch.setattr(
         controller.soak_report_summary,
         "summarize_report",
-        lambda _path: {
+        lambda _path, *, wait_for_publication: {
             "schema": "emulebb-build-tests.converged-soak-report.v3",
             "campaignId": "20261023T120000Z",
         },
@@ -2377,7 +2378,7 @@ def test_current_observer_report_rejects_stale_or_misdirected_evidence(
             },
         )
 
-    def reject_inconsistent_report(_path: Path) -> dict[str, object]:
+    def reject_inconsistent_report(_path: Path, *, wait_for_publication: bool) -> dict[str, object]:
         raise controller.soak_report_summary.SoakReportSummaryError(
             "exact retained-window integrity failure"
         )
@@ -2398,52 +2399,6 @@ def test_current_observer_report_rejects_stale_or_misdirected_evidence(
                 "reportDir": str(report_dir),
             },
         )
-
-
-def test_current_observer_report_retry_accepts_completed_publication(monkeypatch) -> None:
-    attempts = 0
-    sleeps: list[float] = []
-    expected = {"campaignId": "campaign", "schema": "report"}
-
-    def read_report(_manifest, _last_run):
-        nonlocal attempts
-        attempts += 1
-        if attempts < 4:
-            raise controller.soak_report_summary.SoakReportSummaryError(
-                "checkpoint count does not match retained files"
-            )
-        return expected
-
-    monkeypatch.setattr(controller, "current_observer_report", read_report)
-    monkeypatch.setattr(controller.time, "sleep", sleeps.append)
-
-    result = controller.current_observer_report_with_retry({}, {})
-
-    assert result is expected
-    assert attempts == 4
-    assert sleeps == [controller.OBSERVER_REPORT_READ_RETRY_SECONDS] * 3
-
-
-def test_current_observer_report_retry_rejects_persistent_corruption(monkeypatch) -> None:
-    attempts = 0
-
-    def reject_report(_manifest, _last_run):
-        nonlocal attempts
-        attempts += 1
-        raise controller.soak_report_summary.SoakReportSummaryError(
-            "exact retained-window integrity failure"
-        )
-
-    monkeypatch.setattr(controller, "current_observer_report", reject_report)
-    monkeypatch.setattr(controller.time, "sleep", lambda _seconds: None)
-
-    with pytest.raises(
-        controller.soak_report_summary.SoakReportSummaryError,
-        match="exact retained-window integrity failure",
-    ):
-        controller.current_observer_report_with_retry({}, {})
-
-    assert attempts == controller.OBSERVER_REPORT_READ_ATTEMPTS
 
 
 def test_diagnostic_writer_health_retains_complete_strict_payload(
@@ -3048,19 +3003,6 @@ def test_stop_session_without_manifest_does_not_create_control_files(tmp_path: P
     assert result["noSession"] is True
     assert not paths.stop_file.exists()
     assert not paths.watch_stop_file.exists()
-
-
-def test_append_bounded_jsonl_rotates_old_segments(tmp_path: Path) -> None:
-    path = tmp_path / "watch.jsonl"
-
-    controller.append_bounded_jsonl(path, {"sample": 1, "padding": "x" * 80}, max_bytes=100, segments=2)
-    controller.append_bounded_jsonl(path, {"sample": 2, "padding": "x" * 80}, max_bytes=100, segments=2)
-    controller.append_bounded_jsonl(path, {"sample": 3, "padding": "x" * 80}, max_bytes=100, segments=2)
-
-    assert json.loads(path.read_text(encoding="utf-8"))["sample"] == 3
-    assert json.loads(controller.rotated_path(path, 1).read_text(encoding="utf-8"))["sample"] == 2
-    assert json.loads(controller.rotated_path(path, 2).read_text(encoding="utf-8"))["sample"] == 1
-    assert not controller.rotated_path(path, 3).exists()
 
 
 def watch_status_payload() -> dict[str, object]:

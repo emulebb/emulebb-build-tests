@@ -1327,7 +1327,7 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
     assert_decimal_id_schema(drift, "DownloadId", schemas.get("DownloadId"), "job ID")
 
     summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent",
-                      "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
+                      "downloadRateBytesPerSecond", "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
     for component, expected in (("DownloadSummary", summary_fields),
                                 ("Download", summary_fields | {"payloadVerified", "delivery", "failure"})):
         schema = schemas.get(component)
@@ -1348,6 +1348,11 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             drift.append(SchemaComponentDrift(f"{component}.properties.hash", "protocol hash must be lowercase MD4"))
         if properties["category"] != {"$ref": "#/components/schemas/NullableCategory"}:
             drift.append(SchemaComponentDrift(f"{component}.properties.category", "category must be nullable"))
+        rate = properties["downloadRateBytesPerSecond"]
+        if (not isinstance(rate, dict) or rate.get("type") != "integer"
+                or rate.get("minimum") != 0 or rate.get("maximum") != 18_446_744_073_709_551_615):
+            drift.append(SchemaComponentDrift(f"{component}.properties.downloadRateBytesPerSecond",
+                                              "download rate must be an unsigned integer"))
         for field, kind in (("sizeBytes", "integer"), ("progress", "number")):
             value = properties[field]
             if (not isinstance(value, dict) or value.get("type") != [kind, "null"]

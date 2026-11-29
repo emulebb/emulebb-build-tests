@@ -833,6 +833,18 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
         if not executable.is_file():
             raise RuntimeError(f"{label} clean build did not stage {executable}.")
 
+    server_receipt = rust_ed2k.verify_server_stage(
+        server_exe, server_exe.parent.parent / "build-receipt.json",
+    )
+    # WHY: Builder archives published sources, so the checkout used by the
+    # campaign's canonical build recorder may differ from the built revision.
+    if (
+        server_receipt["schema"] != rust_ed2k.MANAGED_SERVER_BUILD_SCHEMA
+        or server_receipt["sourceRevision"] != server_build["sourceRevision"]
+        or server_receipt["builderRevision"] != server_build["orchestratorRevision"]
+    ):
+        raise RuntimeError("The managed ed2k-server receipt differs from the campaign source checkout. Sync and retry.")
+
     return AuthoritativeBuilds(
         rust_repo=rust_repo,
         rust_exe=rust_exe,
@@ -854,8 +866,9 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
             },
             "ed2kServer": {
                 "path": str(server_exe),
-                "sha256": dtt.file_sha256(server_exe),
+                "sha256": server_receipt["sha256"],
                 "build": server_build,
+                "sourceBuild": server_receipt,
             },
         },
     )

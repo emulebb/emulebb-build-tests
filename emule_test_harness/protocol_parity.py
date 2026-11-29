@@ -44,9 +44,8 @@ CATALOG_VERDICTS = (
 )
 CATALOG_AUTHORITY_ROLES = frozenset(
     {
-        "analysis-only",
         "frozen-executable-reference",
-        "frozen-independent-parity-reference",
+        "independent-interoperability-reference",
         "preferred-observable-runtime-oracle",
         "product-under-test",
         "upstream-clean-deterministic-dependency",
@@ -894,8 +893,6 @@ def _validate_catalog_group(
     for authority_id in selected_authorities:
         if authority_id not in authority_ids:
             errors.append(f"coverage group {group_id} references unknown authority {authority_id}")
-        if authority_id == "amule-head":
-            errors.append(f"coverage group {group_id} cannot use analysis-only amule-head as parity authority")
 
     selected_campaigns = _string_list(group.get("campaignIds"))
     expected_campaign = campaign_owner.get(group_id)

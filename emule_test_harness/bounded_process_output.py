@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import argparse
 from contextlib import suppress
+import json
 import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import BinaryIO, Callable, Sequence
 
 from . import windows_processes
+from .paths import exclusive_file_lock
 
 SUPERVISOR_FAILURE_EXIT_CODE = 74
 READ_CHUNK_BYTES = 64 * 1024
+DEFAULT_WATCH_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_WATCH_SEGMENTS = 4  # Archives in addition to the active file.
 
 
 def rotated_path(path: Path, index: int) -> Path:
@@ -28,7 +33,14 @@ def rotated_path(path: Path, index: int) -> Path:
 class RotatingBinaryLog:
     """Preserves exact bytes across a bounded number of whole-file segments."""
 
-    def __init__(self, path: Path, *, max_segment_bytes: int, retained_segments: int) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        max_segment_bytes: int,
+        retained_segments: int,
+        resume_jsonl: bool = False,
+    ) -> None:
         if max_segment_bytes <= 0:
             raise ValueError("max_segment_bytes must be greater than zero.")
         if retained_segments <= 0:
@@ -40,7 +52,10 @@ class RotatingBinaryLog:
         self._size = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._prune_invalid_generations()
-        self._start_new_run()
+        if resume_jsonl:
+            self._resume_jsonl()
+        else:
+            self._start_new_run()
 
     def __enter__(self) -> RotatingBinaryLog:
         return self
@@ -65,6 +80,35 @@ class RotatingBinaryLog:
             self.path.unlink()
             return
         self._rotate()
+
+    def _resume_jsonl(self) -> None:
+        if not self.path.is_file():
+            return
+        self._size = self.path.stat().st_size
+        if self._size > self.max_segment_bytes:
+            self._trim_jsonl()
+        elif self._size:
+            with self.path.open("rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                terminated = handle.read(1) == b"\n"
+            # Keep an interrupted record isolated from the next complete record.
+            if not terminated:
+                self._rotate()
+
+    def _trim_jsonl(self) -> None:
+        # An older watcher may have left an unbounded file. Keep its recent complete rows.
+        with self.path.open("rb") as handle:
+            tail = _complete_jsonl_tail(handle, self._size, self.max_segment_bytes)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(tail)
+            temporary.replace(self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self._size = len(tail)
 
     def _open(self) -> BinaryIO:
         if self._handle is None:
@@ -127,6 +171,82 @@ class RotatingBinaryLog:
         if self._handle is not None:
             self._handle.close()
             self._handle = None
+
+
+def append_jsonl_record(
+    path: Path,
+    payload: dict[str, object],
+    *,
+    max_bytes: int = DEFAULT_WATCH_MAX_BYTES,
+    segments: int = DEFAULT_WATCH_SEGMENTS,
+) -> None:
+    """Append a complete watch record, retaining up to segments numbered archives."""
+
+    if max_bytes <= 0 or segments <= 0:
+        raise ValueError("max_bytes and segments must be greater than zero.")
+    encoded = (json.dumps(payload, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise RuntimeError(
+            f"Watch record requires {len(encoded)} bytes, exceeding the {max_bytes}-byte segment limit."
+        )
+    path = path.resolve()
+    lock = path.with_name(f".{path.name}.lock")
+    with exclusive_file_lock(lock, busy_message=f"Another writer is updating watch history: {path}"):
+        with RotatingBinaryLog(
+            path, max_segment_bytes=max_bytes, retained_segments=segments + 1, resume_jsonl=True
+        ) as log:
+            log.write_record(encoded)
+
+
+def _complete_jsonl_tail(handle: BinaryIO, file_size: int, size: int) -> bytes:
+    offset = file_size - size
+    starts_line = True
+    if offset:
+        handle.seek(offset - 1)
+        starts_line = handle.read(1) == b"\n"
+    data = handle.read(size)
+    # Ignore an unfinished tail and any first record cut by the byte budget.
+    start = 0 if starts_line else data.find(b"\n") + 1
+    return data[start : data.rfind(b"\n") + 1]
+
+
+def read_jsonl_tail(
+    path: Path,
+    *,
+    limit: int,
+    max_bytes: int = 1_000_000,
+) -> list[dict[str, object]]:
+    """Return recent complete watch records across rotation within one byte budget."""
+
+    records: list[dict[str, object]] = []
+    seen_files: set[tuple[int, int]] = set()
+    remaining = max_bytes
+    for index in range(DEFAULT_WATCH_SEGMENTS + 1):
+        if remaining <= 0 or len(records) >= limit:
+            break
+        segment = rotated_path(path, index) if index else path
+        try:
+            with segment.open("rb") as handle:
+                info = os.fstat(handle.fileno())
+                identity = (info.st_dev, info.st_ino)
+                if info.st_ino and identity in seen_files:
+                    continue
+                seen_files.add(identity)
+                size = min(info.st_size, remaining)
+                lines = _complete_jsonl_tail(handle, info.st_size, size).split(b"\n")
+                remaining -= size
+        except FileNotFoundError:
+            continue  # The watcher may be rotating between reads.
+        for line in reversed(lines[:-1]):
+            try:
+                record = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(record, dict):
+                records.append(record)
+                if len(records) == limit:
+                    break
+    return list(reversed(records))
 
 
 class AsyncBinaryCapture:

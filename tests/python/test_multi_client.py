@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+
+import pytest
 
 from emule_test_harness import multi_client
 
@@ -55,7 +58,7 @@ def test_resolve_windows_inventory_reports_missing_optional_clients(tmp_path: Pa
     monkeypatch.setenv("EMULEBB_WORKSPACE_OUTPUT_ROOT", str(output_root))
     workspace = root / "workspaces" / "workspace"
     app_exe = workspace / "app" / "emulebb-main" / "srchybrid" / "x64" / "Release" / "emulebb.exe"
-    oracle_exe = output_root / "builds" / "app" / "main" / "x64" / "Release" / "standard" / "bin" / "emulebb.exe"
+    oracle_exe = output_root / "builds" / "app" / "main" / "x64" / "Release" / "diagnostics" / "bin" / "emulebb-diagnostics.exe"
     app_exe.parent.mkdir(parents=True)
     oracle_exe.parent.mkdir(parents=True)
     write_workspace_manifest(workspace, root)
@@ -70,6 +73,7 @@ def test_resolve_windows_inventory_reports_missing_optional_clients(tmp_path: Pa
 
     assert inventory["emulebb"].available is True
     assert inventory["mfc_oracle"].available is True
+    assert inventory["mfc_oracle"].executable == oracle_exe
     assert inventory["emuleai"].available is False
     assert inventory["stock_emule"].available is False
     assert inventory["emulebb_rust"].available is False
@@ -78,7 +82,7 @@ def test_resolve_windows_inventory_reports_missing_optional_clients(tmp_path: Pa
     assert "no built eMuleAI executable" in inventory["emuleai"].reason
     assert "no staged stock baseline executable" in inventory["stock_emule"].reason
     assert "missing Cargo.toml" in inventory["emulebb_rust"].reason
-    assert "no staged aMule executable" in inventory["amule"].reason
+    assert "cannot verify staged aMule build" in inventory["amule"].reason
     assert inventory["emuleai"].launch_adapter == "emuleai-gui-profile"
     assert inventory["emulebb_rust"].launch_adapter == "emule-workspace-python-test"
     assert inventory["amule"].launch_adapter == "amule-ec"
@@ -169,32 +173,107 @@ def test_resolve_stock_emule_client_accepts_fixed_baseline_build(tmp_path: Path,
     assert stock.source_revision == "a" * 40
 
 
-def test_resolve_amule_stable_client_requires_staged_runtime_and_control(tmp_path: Path, monkeypatch) -> None:
+@pytest.fixture
+def staged_amule(tmp_path: Path, monkeypatch):
     root = tmp_path / "root"
     workspace = root / "workspaces" / "workspace"
     output_root = tmp_path / "output"
-    write_workspace_manifest(workspace, root)
-    amule_repo = root / "repos" / "amule-stable"
+    monkeypatch.setenv("EMULEBB_WORKSPACE_ROOT", str(root))
+    amule_repo = root / "repos" / "amule"
     amule_repo.mkdir(parents=True)
-    amuled_exe = output_root / "tools" / "amule" / "bin" / "amuled.exe"
-    amulecmd_exe = amuled_exe.with_name("amulecmd.exe")
-    amuled_exe.parent.mkdir(parents=True)
-    amuled_exe.write_bytes(b"")
-    monkeypatch.setattr(multi_client, "git_head_revision", lambda repo: "b" * 40 if repo == amule_repo else None)
+    stage = output_root / "tools" / "amule" / "bin"
+    stage.mkdir(parents=True)
+    binaries = {}
+    for name in ("amuled.exe", "amulecmd.exe", "amule.exe"):
+        content = name.encode("ascii")
+        (stage / name).write_bytes(content)
+        binaries[name] = hashlib.sha256(content).hexdigest()
+    receipt = {
+        "schema": multi_client.AMULE_BUILD_SCHEMA,
+        "source_url": multi_client.AMULE_SOURCE_URL,
+        "revision": "b" * 40,
+        "target": multi_client.AMULE_BUILD_TARGET,
+        "binaries": binaries,
+    }
+    (stage / "amule-build.json").write_text(json.dumps(receipt), encoding="utf-8")
 
-    missing_control = multi_client.resolve_amule_stable_client(workspace, output_root=output_root)
-    amulecmd_exe.write_bytes(b"")
-    available = multi_client.resolve_amule_stable_client(workspace, output_root=output_root)
+    def git_value(repo, *args):
+        assert repo == amule_repo
+        return {
+            ("config", "--local", "--get", "remote.origin.url"): multi_client.AMULE_SOURCE_URL,
+            ("rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"): "b" * 40,
+        }[args]
 
-    assert missing_control.available is False
-    assert "EC control executable is missing" in missing_control.reason
+    monkeypatch.setattr(multi_client, "_git_repo_value", git_value)
+    return workspace, output_root, stage, receipt
+
+
+def test_resolve_amule_client_verifies_runtime_and_control(staged_amule) -> None:
+    workspace, output_root, stage, receipt = staged_amule
+    available = multi_client.resolve_amule_client(workspace, output_root=output_root)
+
     assert available.available is True
-    assert available.executable == amuled_exe.resolve()
-    assert available.control_executable == amulecmd_exe.resolve()
+    assert available.executable == stage / "amuled.exe"
+    assert available.control_executable == stage / "amulecmd.exe"
     assert available.deterministic_transfer_adapter is True
-    assert available.source_repo == amule_repo.resolve()
+    assert available.source_repo == workspace.parents[1] / "repos" / "amule"
     assert available.source_revision == "b" * 40
-    assert available.as_report()["source_revision"] == "b" * 40
+    assert available.as_report()["build_receipt"] == receipt
+
+
+@pytest.mark.parametrize(
+    ("name", "tamper", "require_gui", "error"),
+    [
+        ("amule-build.json", None, False, "amule-build.json"),
+        ("amule-build.json", b"null", False, "must be a JSON object"),
+        ("amulecmd.exe", None, False, "amulecmd.exe"),
+        ("amuled.exe", b"stale", False, "digest does not match amuled.exe"),
+        ("amule.exe", b"stale", True, "digest does not match amule.exe"),
+    ],
+)
+def test_resolve_amule_client_rejects_unverified_stage(staged_amule, name, tamper, require_gui, error) -> None:
+    workspace, output_root, stage, _ = staged_amule
+    path = stage / name
+    if tamper is None:
+        path.unlink()
+    else:
+        path.write_bytes(tamper)
+
+    available = multi_client.resolve_amule_client(workspace, output_root=output_root, require_gui=require_gui)
+
+    assert available.available is False
+    assert available.source_revision is None
+    assert error in available.reason
+
+
+def test_resolve_amule_client_honors_verified_run_pin(staged_amule) -> None:
+    workspace, output_root, stage, receipt = staged_amule
+    receipt["revision"] = "a" * 40
+    (stage / "amule-build.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    unpinned = multi_client.resolve_amule_client(workspace, output_root=output_root)
+    pinned = multi_client.resolve_amule_client(
+        workspace, output_root=output_root, expected_revision="a" * 40, require_gui=True,
+    )
+
+    assert unpinned.available is False
+    assert "does not match selected upstream" in unpinned.reason
+    assert pinned.available is True
+    assert pinned.source_revision == "a" * 40
+    assert pinned.gui_executable == stage / "amule.exe"
+
+
+def test_resolve_amule_client_checks_overrides_against_receipt(staged_amule) -> None:
+    workspace, output_root, stage, _ = staged_amule
+    override = stage / "override.exe"
+    override.write_bytes(b"stale")
+    unverified = multi_client.resolve_amule_client(workspace, str(override), output_root=output_root)
+    override.write_bytes((stage / "amuled.exe").read_bytes())
+    verified = multi_client.resolve_amule_client(workspace, str(override), output_root=output_root)
+
+    assert unverified.available is False
+    assert "digest does not match amuled.exe" in unverified.reason
+    assert verified.executable == override
 
 
 def test_resolve_emulebb_rust_client_accepts_manifest_repo(tmp_path: Path, monkeypatch) -> None:
@@ -241,7 +320,6 @@ def write_workspace_manifest(workspace: Path, root: Path) -> None:
                 "workspace": {
                     "repos": {
                         "emuleai": os.path.relpath(root / "repos" / "eMuleAI", workspace),
-                        "amule_stable": os.path.relpath(root / "repos" / "amule-stable", workspace),
                         "emulebb_rust": os.path.relpath(root / "repos" / "emulebb-rust", workspace),
                     }
                 }

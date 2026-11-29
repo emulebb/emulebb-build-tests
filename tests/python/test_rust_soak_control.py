@@ -1505,6 +1505,7 @@ def test_start_watch_loop_propagates_live_evidence_args(tmp_path: Path, monkeypa
     assert result["watchPid"] == 8765
     command = commands[0]
     assert "watch-loop" in command
+    assert "--quiet" in command
     assert ["--mfc-base-url", "http://192.0.2.10:4732/api/v1"] == command[
         command.index("--mfc-base-url") : command.index("--mfc-base-url") + 2
     ]
@@ -3244,7 +3245,9 @@ def test_watch_trend_segments_rust_publish_counters_after_restart(tmp_path: Path
             },
         },
     ]
-    jsonl.write_text("\n".join(control.json.dumps(record, sort_keys=True) for record in records) + "\n", encoding="utf-8")
+    max_bytes = max(len(control.json.dumps(record, sort_keys=True)) + 1 for record in records)
+    for record in records:
+        control.append_jsonl_record(jsonl, record, max_bytes=max_bytes)
 
     trend = control.watch_trend(SimpleNamespace(watch_jsonl=jsonl, limit=10))
 
@@ -4167,6 +4170,7 @@ def test_watch_loop_retains_error_sample_and_continues(tmp_path: Path, monkeypat
             watch_jsonl=jsonl,
             watch_heartbeat=heartbeat,
             watch_interval_seconds=0.1,
+            quiet=False,
         )
     )
 

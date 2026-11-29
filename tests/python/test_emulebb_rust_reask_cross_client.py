@@ -308,14 +308,21 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
     monkeypatch.setattr(
         module.rust_ed2k, "resolve_server_exe", lambda _override: server_exe
     )
+    server_receipt = {
+        "schema": module.rust_ed2k.MANAGED_SERVER_BUILD_SCHEMA,
+        "sourceRevision": "3" * 40,
+        "upstreamTip": "6" * 40,
+        "builderRevision": "4" * 40,
+        "sha256": module.dtt.file_sha256(server_exe),
+    }
+    monkeypatch.setattr(module.rust_ed2k, "verify_server_stage", lambda *_args: server_receipt)
 
-    result = module.prepare_authoritative_builds(
-        SimpleNamespace(
-            workspace_root=workspace_root,
-            app_root=mfc_repo,
-            app_exe=mfc_exe,
-        )
+    paths = SimpleNamespace(
+        workspace_root=workspace_root,
+        app_root=mfc_repo,
+        app_exe=mfc_exe,
     )
+    result = module.prepare_authoritative_builds(paths)
 
     assert len(calls) == 3
     assert [call["command"][-1] for call in calls] == ["--clean", "--clean", "--clean"]
@@ -334,6 +341,12 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
     assert result.report["rustDiagnostics"]["build"]["sourceRevision"] == "1" * 40
     assert result.report["mfcDiagnostics"]["build"]["sourceRevision"] == "2" * 40
     assert result.report["ed2kServer"]["build"]["sourceRevision"] == "3" * 40
+    assert result.report["ed2kServer"]["sourceBuild"] == server_receipt
+
+    calls.clear()
+    server_receipt["sourceRevision"] = "7" * 40
+    with pytest.raises(RuntimeError, match="receipt differs from the campaign source checkout"):
+        module.prepare_authoritative_builds(paths)
 
 
 def test_every_campaign_rust_process_uses_the_authoritative_diagnostics_binary() -> (

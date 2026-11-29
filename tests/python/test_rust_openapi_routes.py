@@ -2785,6 +2785,7 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
         "id": "1", "hash": "a" * 32, "name": "Unknown size", "category": None,
         "sizeBytes": None, "progress": None, "intent": "stopped", "state": "waiting-metadata",
         "waitingReason": None,
+        "downloadRateBytesPerSecond": 0,
         "createdAt": 1, "updatedAt": 1, "completedAt": None,
     })
     batch = openapi_schema_component(document, "DownloadBatchItem")
@@ -4138,6 +4139,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "id": "1", "hash": "a" * 32, "name": "Sample.bin", "category": None,
         "sizeBytes": 4096, "progress": 0, "intent": "started", "state": "failed",
         "waitingReason": None,
+        "downloadRateBytesPerSecond": 0,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,
         "delivery": {"path": None, "state": "pending", "ownership": "none"},
         "failure": {"code": "STORAGE_UNAVAILABLE", "message": "Storage is unavailable", "failedAt": 2},

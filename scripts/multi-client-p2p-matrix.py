@@ -27,7 +27,7 @@ MFC_ORACLE_TRANSFER_SCENARIO_ID = "rust-downloads-from-mfc-oracle"
 STOCK_EMULE_TRANSFER_SCENARIO_ID = "rust-downloads-from-stock-emule"
 RUST_BIDIRECTIONAL_SCENARIO_ID = "rust-rust-bidirectional-product-integration"
 RUST_EMULEBB_BIDIRECTIONAL_SCENARIO_ID = "rust-mfc-bidirectional-transfer"
-AMULE_TRANSFER_SCENARIO_ID = "rust-downloads-from-amule-stable"
+AMULE_TRANSFER_SCENARIO_ID = "rust-downloads-from-amule"
 EMULEAI_TRANSFER_SCENARIO_ID = "rust-downloads-from-emuleai"
 OPTIONAL_SCENARIO_DEFINITIONS = (
     (EMULEAI_TRANSFER_SCENARIO_ID, "emuleai"),
@@ -86,13 +86,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stock-emule-exe")
     parser.add_argument("--amule-daemon-exe")
     parser.add_argument("--amule-control-exe")
+    parser.add_argument("--amule-revision", help="Official aMule revision selected for this run.")
     parser.add_argument("--require-optional-clients", action="store_true")
     parser.add_argument(
         "--require-scenario",
         action="append",
-        choices=[definition[0] for definition in OPTIONAL_SCENARIO_DEFINITIONS],
+        choices=[MFC_ORACLE_TRANSFER_SCENARIO_ID, *(definition[0] for definition in OPTIONAL_SCENARIO_DEFINITIONS)],
         default=[],
-        help="Require one optional matrix scenario without requiring every optional client.",
+        help="Run and require the selected matrix scenario. Repeat to select multiple scenarios.",
     )
     args = parser.parse_args(argv)
     if args.fixture_size_bytes is None:
@@ -178,7 +179,9 @@ def add_common_child_args(command: list[str], args: argparse.Namespace) -> None:
         command.append("--verify-source-lifecycle")
 
 
-def prepare_shared_ed2k_server_binary(paths, args: argparse.Namespace) -> dict[str, object]:
+def prepare_shared_ed2k_server_binary(
+    paths, args: argparse.Namespace, *, require_managed: bool,
+) -> dict[str, object]:
     """Stages one Rust ed2k-server executable for every child scenario in this matrix run."""
 
     prepared = ed2k_harness.prepare_ed2k_server_binary(
@@ -186,6 +189,12 @@ def prepare_shared_ed2k_server_binary(paths, args: argparse.Namespace) -> dict[s
         repo_override=args.ed2k_server_repo,
         exe_override=args.ed2k_server_exe,
     )
+    source_build = prepared.build.get("source_build")
+    if require_managed and (
+        not isinstance(source_build, dict)
+        or source_build.get("schema") != "emulebb.ed2k-server-managed-build/1"
+    ):
+        raise RuntimeError("Current multi-client qualification requires a verified managed ed2k-server build.")
     args.ed2k_server_exe = str(prepared.server_exe)
     args.ed2k_server_repo = None
     return prepared.build
@@ -334,6 +343,8 @@ def run_amule_transfer_scenario(
             "amule",
         ]
     )
+    if args.amule_revision:
+        command.extend(["--amule-revision", args.amule_revision])
     return run_child_scenario(
         scenario_id=AMULE_TRANSFER_SCENARIO_ID,
         clients=[CLIENT_IDENTITIES["emulebb_rust"].profile_id, CLIENT_IDENTITIES["amule"].profile_id],
@@ -438,7 +449,7 @@ def build_optional_scenario_rows(
                 {
                     "id": scenario_id,
                     "status": "failed" if required else "skipped",
-                    "reason": "optional client artifact missing",
+                    "reason": "client artifact unavailable",
                     "missing_clients": [row.identity.profile_id for row in missing],
                     "clients": clients,
                 }
@@ -478,10 +489,11 @@ def main(argv: list[str] | None = None) -> int:
     """Runs the Windows multi-client P2P matrix."""
 
     args = parse_args(argv)
-    selected_optional_ids = set(args.require_scenario or ())
-    run_all_optional = not selected_optional_ids
+    selected_ids = set(args.require_scenario or ())
+    run_all = not selected_ids
+    required_scenario_ids = selected_ids or {AMULE_TRANSFER_SCENARIO_ID}
     independent_rows = {STOCK_EMULE_TRANSFER_SCENARIO_ID, AMULE_TRANSFER_SCENARIO_ID}
-    needs_mfc = run_all_optional or not selected_optional_ids <= independent_rows
+    needs_mfc = run_all or not selected_ids <= independent_rows
     paths = harness_cli_common.prepare_run_paths(
         script_file=__file__,
         suite_name=SUITE_NAME,
@@ -510,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             stock_emule_exe=args.stock_emule_exe,
             amule_exe=args.amule_daemon_exe,
             amule_control_exe=args.amule_control_exe,
+            amule_revision=args.amule_revision,
         )
         report["client_inventory"] = {key: value.as_report() for key, value in inventory.items()}
         mandatory_missing = [
@@ -526,14 +539,16 @@ def main(argv: list[str] | None = None) -> int:
             }
             return 1
 
-        report["ed2k_server_binary"] = prepare_shared_ed2k_server_binary(paths, args)
+        report["ed2k_server_binary"] = prepare_shared_ed2k_server_binary(
+            paths, args, require_managed=selected_ids != {STOCK_EMULE_TRANSFER_SCENARIO_ID},
+        )
         scenarios = []
-        if run_all_optional or MFC_ORACLE_TRANSFER_SCENARIO_ID in selected_optional_ids:
+        if run_all or MFC_ORACLE_TRANSFER_SCENARIO_ID in selected_ids:
             scenarios.append(run_deterministic_transfer_scenario(paths, args))
         completed_optional_ids: set[str] = set()
         stock_emule = inventory["stock_emule"]
         if (
-            (run_all_optional or STOCK_EMULE_TRANSFER_SCENARIO_ID in selected_optional_ids)
+            (run_all or STOCK_EMULE_TRANSFER_SCENARIO_ID in selected_ids)
             and stock_emule.available
             and stock_emule.deterministic_transfer_adapter
             and stock_emule.executable is not None
@@ -542,12 +557,13 @@ def main(argv: list[str] | None = None) -> int:
             completed_optional_ids.add(STOCK_EMULE_TRANSFER_SCENARIO_ID)
         amule = inventory["amule"]
         if (
-            (run_all_optional or AMULE_TRANSFER_SCENARIO_ID in selected_optional_ids)
+            (run_all or AMULE_TRANSFER_SCENARIO_ID in selected_ids)
             and amule.available
             and amule.deterministic_transfer_adapter
             and amule.executable is not None
             and amule.control_executable is not None
         ):
+            args.amule_revision = amule.source_revision
             scenarios.append(
                 run_amule_transfer_scenario(paths, args, amule.executable, amule.control_executable)
             )
@@ -555,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
         rust = inventory["emulebb_rust"]
         rust_peer = inventory["emulebb_rust_peer"]
         if (
-            (run_all_optional or RUST_BIDIRECTIONAL_SCENARIO_ID in selected_optional_ids)
+            (run_all or RUST_BIDIRECTIONAL_SCENARIO_ID in selected_ids)
             and rust.available
             and rust_peer.available
             and rust.deterministic_transfer_adapter
@@ -564,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
             scenarios.append(run_emulebb_rust_exchange_scenario(paths, args))
             completed_optional_ids.add(RUST_BIDIRECTIONAL_SCENARIO_ID)
         if (
-            (run_all_optional or RUST_EMULEBB_BIDIRECTIONAL_SCENARIO_ID in selected_optional_ids)
+            (run_all or RUST_EMULEBB_BIDIRECTIONAL_SCENARIO_ID in selected_ids)
             and rust.available
             and rust.deterministic_transfer_adapter
         ):
@@ -574,8 +590,8 @@ def main(argv: list[str] | None = None) -> int:
             build_optional_scenario_rows(
                 inventory,
                 require_optional_clients=args.require_optional_clients,
-                required_scenario_ids=set(args.require_scenario or ()),
-                selected_scenario_ids=selected_optional_ids,
+                required_scenario_ids=required_scenario_ids,
+                selected_scenario_ids=selected_ids,
                 completed_scenario_ids=completed_optional_ids,
             )
         )

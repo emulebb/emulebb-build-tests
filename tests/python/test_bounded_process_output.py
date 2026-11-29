@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from emule_test_harness import bounded_process_output as output
+from emule_test_harness.paths import exclusive_file_lock
 
 
 def retained_bytes(path: Path, retained_segments: int) -> bytes:
@@ -77,6 +78,61 @@ def test_rotating_binary_log_rejects_oversized_record(tmp_path: Path) -> None:
             log.write_record(b"12345")
 
     assert not path.exists()
+
+
+def test_watch_history_resumes_rotates_and_keeps_only_complete_records(tmp_path: Path) -> None:
+    path = tmp_path / "watch.jsonl"
+    path.write_bytes(b'{"sample": 1}\n{"sample":')
+
+    for sample in range(2, 8):
+        output.append_jsonl_record(path, {"sample": sample}, max_bytes=30, segments=2)
+
+    assert output.read_jsonl_tail(path, limit=10) == [
+        {"sample": sample} for sample in range(2, 8)
+    ]
+    segments = list(tmp_path.glob("watch.jsonl*"))
+    assert len(segments) == 3
+    assert all(segment.stat().st_size <= 30 for segment in segments)
+    assert output.read_jsonl_tail(path, limit=10, max_bytes=14) == [{"sample": 7}]
+    assert output.read_jsonl_tail(path, limit=10, max_bytes=13) == []
+
+
+def test_watch_history_recovers_after_interrupted_record_and_rejects_oversized_sample(tmp_path: Path) -> None:
+    path = tmp_path / "watch.jsonl"
+    path.write_bytes(b'{"sample": 1}\n{"sample":')
+    original = path.read_bytes()
+
+    with pytest.raises(RuntimeError, match="segment limit"):
+        output.append_jsonl_record(path, {"sample": "x" * 100}, max_bytes=30, segments=2)
+    assert path.read_bytes() == original
+
+    output.append_jsonl_record(path, {"sample": 2}, max_bytes=30, segments=2)
+
+    assert output.rotated_path(path, 1).read_bytes() == original
+    assert output.read_jsonl_tail(path, limit=10) == [{"sample": 1}, {"sample": 2}]
+
+
+def test_oversized_history_keeps_recent_complete_records_on_first_append(tmp_path: Path) -> None:
+    path = tmp_path / "watch.jsonl"
+    path.write_bytes(b'{"sample": 1}\n{"sample": 2}\n{"sample": 3}\n')
+
+    output.append_jsonl_record(path, {"sample": 4}, max_bytes=28, segments=2)
+
+    assert output.read_jsonl_tail(path, limit=10) == [{"sample": n} for n in (2, 3, 4)]
+    assert output.rotated_path(path, 1).stat().st_size == 28
+
+
+def test_competing_watch_writer_cannot_rotate_history(tmp_path: Path) -> None:
+    path = tmp_path / "watch.jsonl"
+    output.append_jsonl_record(path, {"sample": 1}, max_bytes=14)
+
+    with exclusive_file_lock(tmp_path / ".watch.jsonl.lock", busy_message="test lock busy"):
+        with pytest.raises(RuntimeError, match="Another writer"):
+            output.append_jsonl_record(path, {"sample": 2}, max_bytes=14)
+
+    assert output.read_jsonl_tail(path, limit=10) == [{"sample": 1}]
+    output.append_jsonl_record(path, {"sample": 3}, max_bytes=14)
+    assert output.read_jsonl_tail(path, limit=10) == [{"sample": 1}, {"sample": 3}]
 
 
 def test_run_bounded_process_captures_both_streams_and_exit_code(tmp_path: Path) -> None:

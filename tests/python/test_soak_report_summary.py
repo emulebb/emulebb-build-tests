@@ -342,12 +342,7 @@ def test_summarize_report_retries_when_state_changes_during_read(
         checkpoint_count=1,
         retained_checkpoints=1,
     )
-    stale = observer_state.new_state(
-        CAMPAIGN_ID,
-        configuration_digest=CONFIGURATION_DIGEST,
-        recent_action_limit=2,
-        recent_anomaly_limit=2,
-    )
+    stale = {**current, "configurationDigest": "e" * 64}
     original_read_json = soak_report_summary.read_json
     summary_reads = iter([stale, current, current, current])
     sleeps: list[float] = []
@@ -377,9 +372,54 @@ def test_load_action_reports_rejects_noncurrent_contract(tmp_path: Path) -> None
         soak_report_summary.load_action_reports(report_dir)
 
 
-def test_parse_checkpoint_lines_tolerates_missing_log(tmp_path: Path) -> None:
-    assert soak_report_summary.parse_checkpoint_lines(tmp_path / "missing.log") == []
-    assert soak_report_summary.log_finished(tmp_path / "missing.log") is False
+@pytest.mark.parametrize("recover", [True, False])
+def test_live_report_retries_initial_snapshot_read_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recover: bool
+) -> None:
+    _accept_synthetic_action_reports(monkeypatch)
+    report_dir, state = _build_current_report_dir(tmp_path)
+    read_json = soak_report_summary.read_json
+    summary_reads = 0
+    sleeps: list[float] = []
+    read_error = PermissionError("observer replacing summary")
+
+    def read_during_publication(path: Path) -> dict[str, object]:
+        nonlocal summary_reads
+        if path.name == "summary.json":
+            summary_reads += 1
+            if not recover or summary_reads < 3:
+                raise read_error
+        return read_json(path)
+
+    monkeypatch.setattr(soak_report_summary, "LIVE_CONSISTENCY_ATTEMPTS", 3)
+    monkeypatch.setattr(soak_report_summary, "read_json", read_during_publication)
+    monkeypatch.setattr(soak_report_summary.time, "sleep", sleeps.append)
+
+    if recover:
+        report = soak_report_summary.summarize_report(report_dir, wait_for_publication=True)
+        assert report["observerState"] == state
+        assert summary_reads == 4
+    else:
+        with pytest.raises(soak_report_summary.SoakReportSummaryError) as error:
+            soak_report_summary.summarize_report(report_dir, wait_for_publication=True)
+        assert error.value.__cause__ is read_error
+        assert summary_reads == 3
+    assert sleeps == [soak_report_summary.LIVE_CONSISTENCY_RETRY_SECONDS] * 2
+
+
+def test_read_runner_log_keeps_only_latest_counters_and_tolerates_missing_log(tmp_path: Path) -> None:
+    path = tmp_path / "runner.log"
+    assert soak_report_summary.read_runner_log(path) == (0, None, False)
+
+    path.write_text(
+        "[soak] checkpoint: packets rust=1 mfc=2 actions=0\n"
+        "[soak] checkpoint: packets rust=3 mfc=4 actions=1\n"
+        "[soak] final summary: summary.json",
+        encoding="utf-8",
+    )
+    assert soak_report_summary.read_runner_log(path) == (
+        2, {"rustPackets": 3, "mfcPackets": 4, "actions": 1}, True
+    )
 
 
 def test_summarize_full_run_diagnostics_exposes_missing_family_and_lifecycle_counts() -> None:

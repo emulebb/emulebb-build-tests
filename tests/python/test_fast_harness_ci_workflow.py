@@ -62,15 +62,14 @@ def test_fast_harness_ci_materializes_pinned_protocol_authorities() -> None:
         "stock-source": "irwir/eMule",
         "stock-instrumented": "emulebb/emulebb",
         "ed2k-server-dependency": "emulebb/ed2k-server",
-        "amule-stable": "amule-org/amule",
-        "amule-head": "amule-org/amule",
+        "amule": "amule-org/amule",
     }
 
     for authority_id, repository in expected_repositories.items():
         authority = authorities[authority_id]
         checkout = checkout_by_path[authority["path"]]
         assert checkout["repository"] == repository
-        assert checkout["ref"] == authority["revision"]
+        assert checkout.get("ref") == authority.get("revision")
 
 
 def test_fast_harness_ci_sets_canonical_cargo_target_dir() -> None:

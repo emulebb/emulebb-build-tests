@@ -10,9 +10,23 @@ def encode_receiver_key_packet(payload: bytes, receiver_key: int, nonce: int, *,
     """Wrap a synthetic datagram using the verify key advertised by its recipient."""
     # Stock EncryptedDatagramSocket::EncryptSendClient: the key hashes the
     # little-endian receiver key and the two-byte nonce. Kad begins RC4 at byte 0.
-    key = hashlib.md5(struct.pack("<IH", receiver_key, nonce), usedforsecurity=False).digest()
+    return _encode_packet(payload, struct.pack("<I", receiver_key), nonce, receiver_key, sender_key, 0x02)
+
+
+def encode_node_id_packet(payload: bytes, node_id: bytes, nonce: int, *, sender_key: int) -> bytes:
+    """Wrap a local fixture datagram to a peer with a known Kad ID."""
+    if len(node_id) != 16:
+        raise ValueError("A Kad node ID must contain 16 wire bytes")
+    return _encode_packet(payload, node_id, nonce, 0, sender_key, 0x00)
+
+
+def _encode_packet(
+    payload: bytes, material: bytes, nonce: int, receiver_key: int, sender_key: int, marker: int,
+) -> bytes:
+    nonce_bytes = struct.pack("<H", nonce)
+    key = hashlib.md5(material + nonce_bytes, usedforsecurity=False).digest()
     data = struct.pack("<IBII", 0x395F2EC1, 0, receiver_key, sender_key) + payload
-    return b"\x02" + struct.pack("<H", nonce) + _rc4(key, data)
+    return bytes([marker]) + nonce_bytes + _rc4(key, data)
 
 
 def decode_fixture_packet(wire: bytes, node_id: bytes, receiver_key: int) -> tuple[bytes, int]:

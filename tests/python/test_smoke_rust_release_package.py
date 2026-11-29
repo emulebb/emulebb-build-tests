@@ -19,6 +19,25 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+@pytest.mark.parametrize(("suffix", "manager"), [(".deb", "apt-get"), (".rpm", "dnf")])
+def test_installed_package_removal_preserves_profile(tmp_path, monkeypatch, suffix, manager):
+    asset = tmp_path / ("candidate" + suffix)
+    commands = []
+    monkeypatch.setattr(smoke.subprocess, "run", lambda command, **_: commands.append(command))
+
+    def fake_smoke(binary, webui, profile_root, **_):
+        assert binary.name == "emulebb-rust"
+        assert webui.name == "webui"
+        (profile_root / "emulebb-rust-metadata.db").write_bytes(b"fixture")
+        return {"status": "passed"}
+
+    monkeypatch.setattr(smoke, "_smoke_binary", fake_smoke)
+    result = smoke._smoke_installed_linux(asset, tmp_path)
+    assert commands == [[manager, "-y", "install", str(asset)], [manager, "-y", "remove", "emulebb-rust"]]
+    assert result["packageManager"] == manager
+    assert result["uninstallPreservedProfiles"] == 1
+
+
 @pytest.mark.parametrize("body,code", [
     (b'{"error":{"code":"PERSISTENCE_BUSY","message":"private detail"}}', "PERSISTENCE_BUSY"),
     (b'not-json', None), (b'[]', None),

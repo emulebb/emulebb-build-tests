@@ -1331,7 +1331,7 @@ def run_settings_cli_phase(executable: Path, profile: Path) -> dict[str, object]
     backends = '["upnp","pcp-natpmp"]'
     if command("set", "network.nat.backendOrder", backends) != "" or command("get", "network.nat.backendOrder") != backends:
         raise RuntimeError("Offline list values did not use one inline JSON argument")
-    if command("reset", "network.nickname") != "" or command("get", "network.nickname") != "eMule":
+    if command("reset", "network.nickname") != "" or command("get", "network.nickname") != "https://emulebb.github.io":
         raise RuntimeError("Offline reset did not select the compiled default")
     before = snapshot()
     if before[0] != 5:

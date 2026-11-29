@@ -78,18 +78,10 @@ jobs:
           ref: c547b7cf2b6b59d971600111e425330ec8d2944d
           path: workspaces/workspace/app/emulebb-community-baseline
 
-      - name: Checkout frozen aMule authority
+      - name: Checkout current upstream aMule
         uses: actions/checkout@v7
         with:
           repository: amule-org/amule
-          ref: 02db0d7faecfc377694ff6242bc23346185990ed
-          path: repos/amule-stable
-
-      - name: Checkout aMule analysis authority
-        uses: actions/checkout@v7
-        with:
-          repository: amule-org/amule
-          ref: 14f6e12371ca719432ac1e9223b3a198419628c3
           path: repos/amule
 
       - name: Checkout tooling docs
@@ -97,7 +89,7 @@ jobs:
         with:
           repository: emulebb/emulebb-tooling
           # Keep the beta API contract aligned with the tested Rust revision.
-          ref: 315e7194cded78e853f436e52eff8792634f6c82
+          ref: 4f039147cbfd3f9622740f5d8d11ad5cb9c3ae2d
           path: repos/emulebb-tooling
 
       - name: Checkout build tooling
@@ -111,14 +103,13 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: emulebb/emulebb-rust
-          ref: 9fadba55bbe853210472090f64bc3c229178cfed
+          ref: 62506c48fc1896cdaf57757af29ee76f9f414954
           path: repos/emulebb-rust
 
-      - name: Checkout upstream-clean ed2k-server dependency
+      - name: Checkout the managed ed2k-server fork
         uses: actions/checkout@v7
         with:
           repository: emulebb/ed2k-server
-          ref: ce51a2b241520d97fdd86b5aaf6ad2a234761bd8
           path: repos/ed2k-server
 
       # The emulebb-miniupnpc-sys crate's build script compiles the bundled
@@ -159,7 +150,7 @@ jobs:
         working-directory: repos/emulebb-build-tests
         run: python -m pip install -e .[dev,live] -e ../emulebb-build
 
-      - name: Generate the workspace manifest for the pinned checkouts
+      - name: Generate the workspace manifest for the selected checkouts
         working-directory: repos/emulebb-build
         run: >-
           python -B -c "from pathlib import Path; from emule_workspace.materialize import write_workspace_manifest;

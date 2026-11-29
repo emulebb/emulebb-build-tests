@@ -5,10 +5,14 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 from dataclasses import asdict
+import hashlib
 import importlib.util
+import ipaddress
+import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -20,9 +24,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracle_client  # noqa: E402
-from emule_test_harness import ed2k_wire, kad_nodes, rust_client  # noqa: E402
+from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
+from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
 from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noqa: E402
+from emule_test_harness.native_kad_admission import BENCHMARK_NETWORK, observe_tracking  # noqa: E402
 from emule_test_harness.native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags  # noqa: E402
 from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME, fixture_targets  # noqa: E402
 from emule_test_harness.rust_local_ed2k import publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected  # noqa: E402
@@ -75,8 +81,174 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--swarm-ready-timeout-seconds", type=float, default=300.0)
     parser.add_argument("--bootstrap-throttle-seconds", type=float, default=DEFAULT_BOOTSTRAP_THROTTLE_SECONDS)
     parser.add_argument("--min-contacts-per-emule-client", type=int, default=DEFAULT_MIN_CONTACTS_PER_EMULE_CLIENT)
-    parser.add_argument("--native-firewall-case", choices=("disconnect", "keyed-probe", "silent", "buddy", "correlation"))
+    native = parser.add_mutually_exclusive_group()
+    native.add_argument("--native-firewall-case", choices=("disconnect", "keyed-probe", "silent", "buddy", "correlation"))
+    native.add_argument("--native-ingress-admission", action="store_true")
     return parser.parse_args(argv)
+
+
+def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[str, object]:
+    """Compare the same bounded admission observations on isolated Rust and MFC profiles."""
+    wsl_address, bind = ed2k_server.resolve_managed_server_windows_route()
+    bridge_addresses = tuple(ipaddress.IPv4Address(address) for address in (wsl_address, bind))
+    if bridge_addresses[0] == bridge_addresses[1] or not all(
+        address.is_private and not (address.is_loopback or address.is_link_local or address.is_unspecified)
+        for address in bridge_addresses
+    ):
+        raise RuntimeError("The mixed Kad admission case requires a private Windows/WSL bridge")
+    runner_root = rust_ed2k.wsl_path(REPO_ROOT)
+    rust_repo = dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
+    rust_runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
+    mfc = resolve_required_mfc_oracle(paths, args, diagnostics=True)
+    specs = build_participant_specs(local_kad.choose_local_kad_ports(2, bind))
+    rust_spec = specs["emulebb"]
+    mfc_spec = specs["mfc_oracle"]
+    rust_profile = paths.source_artifacts_dir / "rust-ingress-admission"
+    mfc_profile = live_common.prepare_scenario_profile(
+        harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir),
+        paths.source_artifacts_dir,
+        [],
+        "mfc-ingress-admission",
+    )
+    local_kad.configure_kad_client_profile(
+        config_dir=Path(mfc_profile["config_dir"]),
+        app_exe=mfc.executable,
+        spec=mfc_spec,
+        api_key=args.api_key,
+        lan_bind_addr=bind,
+        p2p_bind_interface_name="",
+        p2p_bind_addr=bind,
+    )
+    live_common.apply_emule_preferences(
+        Path(mfc_profile["config_dir"]),
+        (
+            ("CryptLayerSupported", "1"),
+            ("CryptLayerRequested", "0"),
+            ("CryptLayerRequired", "0"),
+            ("NetworkED2K", "1"),
+        ),
+    )
+    rust_diagnostics = paths.source_artifacts_dir / "diagnostics" / "rust"
+    mfc_diagnostics = Path(mfc_profile["log_dir"])
+    with ExitStack() as owned:
+        # Kad uses the common Rust P2P runtime, which a local eD2K login starts.
+        server = owned.enter_context(socket.create_server((bind, 0)))
+        server.settimeout(15)
+        server_port = server.getsockname()[1]
+        dtt.write_server_met(
+            Path(mfc_profile["config_dir"]) / "server.met",
+            address=bind,
+            port=server_port,
+            name="Local Kad admission",
+        )
+        rust_client.write_rust_profile(
+            rust_profile,
+            rust_repo=rust_repo,
+            rest_addr=bind,
+            rest_port=rust_spec.rest_port,
+            api_key=args.api_key,
+            server_endpoint=f"{bind}:{server_port}",
+            server_entry=dtt.ed2k_protocol_cases.rust_server_entry(
+                dtt.ed2k_protocol_cases.PROTOCOL_CASE_MAP["plain-server-plain-clients"], bind, server_port,
+            ),
+            replace_servers=True,
+            local_only_discovery=True,
+            local_kad_seed=kad_nodes.BootstrapContact(bind, mfc_spec.udp_port, mfc_spec.tcp_port),
+            settings={
+                "network.ed2kEnabled": True,
+                "network.kadEnabled": True,
+                "network.p2p.bindIp": bind,
+                "network.p2p.tcpPort": rust_spec.tcp_port,
+                "network.p2p.udpPort": rust_spec.udp_port,
+                "security.obfuscationEnabled": True,
+            },
+        )
+        aliases = owned.enter_context(LanIpPool(bind, prefix_length=32, candidate_network=str(BENCHMARK_NETWORK)))
+        tracked_source, control_source = aliases.acquire(2, probe_lan=False)
+        mfc_app = live_common.launch_app(mfc.executable, Path(mfc_profile["profile_base"]))
+        owned.callback(live_common.close_app_cleanly, mfc_app)
+        rust_process = rust_client.start_rust_client_executable(
+            Path(rust_runtime["executable"]),
+            rust_profile,
+            paths.source_artifacts_dir / "rust-ingress-admission.out",
+            env=dtt.rust_diagnostics_child_env(rust_diagnostics),
+        )
+        owned.callback(rust_client.stop_process_tree, rust_process)
+        for name, spec in (("rust", rust_spec), ("mfc", mfc_spec)):
+            base = local_kad.base_url(bind, spec)
+            rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+            request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
+            stream = owned.enter_context(server.accept()[0])
+            stream.settimeout(10)
+            marker, opcode, payload = receive_frame(stream)
+            if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
+                raise RuntimeError(f"The local Kad fixture did not receive the {name} eD2K login")
+            ed2k_wire.decode_login_request(payload)
+            identity = struct.pack("<II", 7, 0)
+            if name == "mfc":
+                # Stock stores sender keys against its known external IP. The
+                # fixture server reports an alias we own before testing a key.
+                identity += struct.pack("<I", 0) + socket.inet_aton(control_source)
+            stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, identity))
+            wait_for_ed2k_connected(base, args.api_key, 15)
+            local_kad.start_kad(base, args.api_key)
+            rest_smoke.wait_for_kad_running(base, args.api_key, args.kad_running_timeout_seconds)
+        results: dict[str, object] = {}
+        for name, spec, diagnostics_dir in (
+            ("rust", rust_spec, rust_diagnostics),
+            ("mfc", mfc_spec, mfc_diagnostics),
+        ):
+            try:
+                tracking = observe_tracking((bind, spec.udp_port), tracked_source, control_source)
+            except (OSError, RuntimeError) as error:
+                raise RuntimeError(f"{name} tracking witness failed: {error}") from error
+            port_check = subprocess.run(
+                [
+                    "wsl.exe", "--user", "root", "--cd", runner_root, "--",
+                    "python3", "-B", "-m", "emule_test_harness.native_kad_admission",
+                    "--source", wsl_address, "--host", bind, "--port", str(spec.udp_port),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if port_check.returncode:
+                raise RuntimeError(f"{name} reserved-port witness failed: {port_check.stderr.strip()}")
+            def locate_tracker_verdict() -> str | None:
+                records = diag_event_runs.load_latest_diag_records(
+                    diagnostics_dir.glob(f"emulebb-{name}-diag-*.jsonl"),
+                    client=name,
+                    allow_incomplete_active_tail=True,
+                )
+                return next(
+                    (
+                        row["body"]["behavior"]
+                        for row in records
+                        if row.get("family") == "bad_peer"
+                        and row.get("keys", {}).get("peer", "").partition(":")[0] == tracked_source
+                        and row.get("body", {}).get("behavior") in {"anti_flood_drop", "anti_flood_ban"}
+                    ),
+                    None,
+                )
+
+            results[name] = {
+                "tracking": tracking,
+                "reservedPort": json.loads(port_check.stdout),
+                "trackerVerdict": wait_for(
+                    locate_tracker_verdict,
+                    timeout_seconds=5,
+                    interval_seconds=0.2,
+                    description=f"{name} tracked admission verdict for the bounded local peer",
+                ),
+            }
+    with mfc.executable.open("rb") as binary:
+        oracle_digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    return {
+        "witnesses": results,
+        "rustRuntime": rust_runtime,
+        "oracleCheckoutRevision": mfc.source_revision,
+        "oracleExecutableSha256": oracle_digest,
+    }
 
 
 def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object]:
@@ -492,10 +664,15 @@ def preseed_autoconnect_paths(specs: dict[str, Any]) -> list[dict[str, object]]:
     return []
 
 
-def resolve_required_mfc_oracle(paths, args: argparse.Namespace):
+def resolve_required_mfc_oracle(paths, args: argparse.Namespace, *, diagnostics: bool = False):
     """Resolves the MFC peer executable or raises an actionable error."""
 
-    availability = resolve_mfc_oracle_client(paths.workspace_root, args.configuration, args.mfc_oracle_exe)
+    availability = resolve_mfc_oracle_client(
+        paths.workspace_root,
+        args.configuration,
+        args.mfc_oracle_exe,
+        flavor="diagnostics" if diagnostics else "standard",
+    )
     if not availability.available or availability.executable is None:
         raise RuntimeError(f"MFC peer is unavailable for mixed Kad E2E: {availability.reason}")
     return availability
@@ -543,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
         app_exe=args.app_exe,
         artifacts_dir=args.artifacts_dir,
         keep_artifacts=args.keep_artifacts,
-        require_app_exe=args.native_firewall_case is None,
+        require_app_exe=not (args.native_firewall_case or args.native_ingress_admission),
     )
     report: dict[str, object] = {
         "suite": SUITE_NAME,
@@ -556,6 +733,11 @@ def main(argv: list[str] | None = None) -> int:
     current_phase = "initializing"
 
     try:
+        if args.native_ingress_admission:
+            current_phase = "native_ingress_admission"
+            report["checks"]["nativeIngressAdmission"] = observe_native_ingress_admission(paths, args)
+            report["status"] = "passed"
+            return 0
         if args.native_firewall_case:
             current_phase = f"native_firewall_{args.native_firewall_case}"
             report["checks"]["nativeFirewall"] = observe_native_firewall(paths, args)

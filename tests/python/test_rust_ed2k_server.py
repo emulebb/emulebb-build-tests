@@ -388,7 +388,8 @@ def test_prepare_server_binary_accepts_explicit_staged_binary(monkeypatch, tmp_p
 
 
 @pytest.mark.unit
-def test_require_matching_upstream_server_receipt_for_staged_bytes(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("managed", [False, True])
+def test_require_matching_server_receipt_for_staged_bytes(monkeypatch, tmp_path: Path, managed: bool) -> None:
     stage = tmp_path / "upstream"
     binary = stage / "bin" / "ed2k-server"
     binary.parent.mkdir(parents=True)
@@ -402,6 +403,12 @@ def test_require_matching_upstream_server_receipt_for_staged_bytes(monkeypatch, 
         "binary": "bin/ed2k-server",
         "sha256": hashlib.sha256(b"upstream").hexdigest(),
     }
+    if managed:
+        receipt.update(
+            schema="emulebb.ed2k-server-managed-build/1",
+            sourceUrl="https://github.com/emulebb/ed2k-server.git",
+            upstreamUrl="https://github.com/andrey23127/ed2k-server.git",
+        )
     (stage / "build-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
     monkeypatch.setattr(rust_ed2k, "reject_windows_temp_path", lambda *_args: None)
 

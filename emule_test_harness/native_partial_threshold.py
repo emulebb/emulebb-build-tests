@@ -35,7 +35,7 @@ def wait_for_native_progress(
                 if any(count > target for count, target in zip(received, expected)):
                     raise RuntimeError("Native partial job received bytes beyond the staged boundary")
                 if payload is not None:
-                    # Frozen aMule can flush payload before its gap tags are saved.
+                    # aMule can flush payload before its gap tags are saved.
                     # The two source ranges use nonzero bytes; untouched holes read as zero.
                     part_path = path.with_suffix("")
                     if part_path.stat().st_size == len(payload):

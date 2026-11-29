@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +22,9 @@ CLIENT06_EMULEBB_RUST_B = "cl-emulebb-rust-006"
 CLIENT07_AMULE = "cl-amule-007"
 
 STOCK_EMULE_LOG_FILENAME = "eMule.log"
+AMULE_SOURCE_URL = "https://github.com/amule-org/amule.git"
+AMULE_BUILD_SCHEMA = "emulebb.amule-build/1"
+AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
 
 NICK_CLIENT01_EMULEBB = "cl-emulebb-001"
 NICK_CLIENT02_MFC_ORACLE = "cl-mfc-oracle-002"
@@ -55,6 +60,8 @@ class ClientAvailability:
     control_executable: Path | None = None
     source_repo: Path | None = None
     source_revision: str | None = None
+    build_receipt: dict[str, object] | None = None
+    gui_executable: Path | None = None
 
     def as_report(self) -> dict[str, object]:
         """Returns a JSON-serializable availability row."""
@@ -78,6 +85,10 @@ class ClientAvailability:
             row["source_repo"] = str(self.source_repo)
         if self.source_revision is not None:
             row["source_revision"] = self.source_revision
+        if self.build_receipt is not None:
+            row["build_receipt"] = self.build_receipt
+        if self.gui_executable is not None:
+            row["gui_executable"] = str(self.gui_executable)
         return row
 
 
@@ -140,7 +151,7 @@ CLIENT_IDENTITIES = {
         profile_id=CLIENT07_AMULE,
         nick=NICK_CLIENT07_AMULE,
         product="aMule",
-        role="frozen aMule 3.0.1 protocol parity reference",
+        role="current upstream aMule interoperability reference",
         supports_long_paths=False,
     ),
 }
@@ -221,9 +232,14 @@ def first_existing_file(candidates: list[Path]) -> Path | None:
 def git_head_revision(repo_root: Path) -> str | None:
     """Returns the full Git HEAD revision for report provenance when available."""
 
+    revision = _git_repo_value(repo_root, "rev-parse", "HEAD")
+    return revision if revision and re.fullmatch(r"[0-9a-f]{40}", revision) else None
+
+
+def _git_repo_value(repo_root: Path, *args: str) -> str | None:
     try:
         completed = subprocess.run(
-            ["git", "-C", str(repo_root.resolve()), "rev-parse", "HEAD"],
+            ["git", "-C", str(repo_root.resolve()), *args],
             capture_output=True,
             text=True,
             check=False,
@@ -231,8 +247,7 @@ def git_head_revision(repo_root: Path) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    revision = completed.stdout.strip()
-    return revision if completed.returncode == 0 and len(revision) == 40 else None
+    return completed.stdout.strip() if completed.returncode == 0 else None
 
 
 def resolve_emulebb_client(app_exe: Path) -> ClientAvailability:
@@ -351,44 +366,75 @@ def resolve_stock_emule_client(
     )
 
 
-def resolve_amule_stable_client(
+def resolve_amule_client(
     workspace_root: Path,
     executable_override: str | None = None,
     control_override: str | None = None,
     output_root: Path | None = None,
+    *,
+    expected_revision: str | None = None,
+    require_gui: bool = False,
 ) -> ClientAvailability:
-    """Resolves the staged frozen aMule runtime and its EC control executable."""
+    """Admits current aMule executables only when their build receipt verifies."""
 
     identity = CLIENT_IDENTITIES["amule"]
+    root = workspace_parent_root(workspace_root) / "repos" / "amule"
+    stage_root = output_root.resolve() if output_root is not None else get_workspace_output_root()
+    staged_bin = stage_root / "tools" / "amule" / "bin"
+    receipt_path = staged_bin / "amule-build.json"
+    executable = Path(executable_override).resolve() if executable_override else staged_bin / "amuled.exe"
+    control = Path(control_override).resolve() if control_override else staged_bin / "amulecmd.exe"
+    gui = staged_bin / "amule.exe" if require_gui else None
     try:
-        root = resolve_manifest_repo(workspace_root, "amule_stable")
-    except (OSError, json.JSONDecodeError, RuntimeError) as exc:
-        return unavailable_manifest_client(identity, "amule_stable", "amule-ec", exc)
-    staged_bin = (output_root.resolve() if output_root is not None else get_workspace_output_root()) / "tools" / "amule" / "bin"
-    executable_candidates = [Path(executable_override)] if executable_override else [
-        staged_bin / "amuled.exe",
-        staged_bin / "amule.exe",
-    ]
-    executable = first_existing_file(executable_candidates)
-    control_candidates = [Path(control_override)] if control_override else [staged_bin / "amulecmd.exe"]
-    control_executable = first_existing_file(control_candidates)
-    if executable is None:
-        reason = f"no staged aMule executable found under {staged_bin}"
-    elif control_executable is None:
-        reason = f"aMule EC control executable is missing under {staged_bin}"
-    else:
-        reason = "available"
-    available = executable is not None and control_executable is not None
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict):
+            raise ValueError("aMule build receipt must be a JSON object")
+        if receipt.get("schema") != AMULE_BUILD_SCHEMA or receipt.get("target") != AMULE_BUILD_TARGET:
+            raise ValueError("aMule build receipt has an unsupported schema or target")
+        if receipt.get("source_url") != AMULE_SOURCE_URL:
+            raise ValueError("aMule build receipt must identify official amule-org/amule")
+        if _git_repo_value(root, "config", "--local", "--get", "remote.origin.url") != AMULE_SOURCE_URL:
+            raise ValueError("aMule source checkout must use official amule-org/amule as origin")
+        selected_revision = expected_revision or _git_repo_value(
+            root, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}",
+        )
+        if not selected_revision or re.fullmatch(r"[0-9a-f]{40}", selected_revision) is None:
+            raise ValueError("aMule upstream revision is unavailable or invalid")
+        # WHY: A current checkout does not prove the staged binaries were built from it.
+        if receipt.get("revision") != selected_revision:
+            raise ValueError(f"aMule build receipt revision does not match selected upstream {selected_revision}")
+        binaries = receipt.get("binaries")
+        if not isinstance(binaries, dict):
+            raise ValueError("aMule build receipt must record executable SHA-256 digests")
+        required = {"amuled.exe": executable, "amulecmd.exe": control}
+        if gui is not None:
+            required["amule.exe"] = gui
+        for name, path in required.items():
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if binaries.get(name) != digest:
+                raise ValueError(f"aMule build receipt digest does not match {name}")
+    except (OSError, ValueError) as exc:
+        return ClientAvailability(
+            identity=identity,
+            available=False,
+            executable=None,
+            reason=f"cannot verify staged aMule build at {receipt_path}: {exc}",
+            launch_adapter="amule-ec",
+            source_repo=root,
+        )
     return ClientAvailability(
         identity=identity,
-        available=available,
+        available=True,
         executable=executable,
-        reason=reason,
+        reason="available",
         launch_adapter="amule-ec",
-        deterministic_transfer_adapter=available,
-        control_executable=control_executable,
+        deterministic_transfer_adapter=True,
+        control_executable=control,
         source_repo=root,
-        source_revision=git_head_revision(root),
+        source_revision=selected_revision,
+        build_receipt=receipt,
+        gui_executable=gui,
     )
 
 
@@ -426,15 +472,20 @@ def resolve_windows_client_inventory(
     stock_emule_exe: str | None = None,
     amule_exe: str | None = None,
     amule_control_exe: str | None = None,
+    amule_revision: str | None = None,
 ) -> dict[str, ClientAvailability]:
     """Resolves the current Windows multi-client inventory for live E2E scenarios."""
 
     return {
         "emulebb": resolve_emulebb_client(app_exe),
-        "mfc_oracle": resolve_mfc_oracle_client(workspace_root, configuration, mfc_oracle_exe),
+        "mfc_oracle": resolve_mfc_oracle_client(
+            workspace_root, configuration, mfc_oracle_exe, flavor="diagnostics",
+        ),
         "emuleai": resolve_emuleai_client(workspace_root, configuration, emuleai_exe),
         "stock_emule": resolve_stock_emule_client(workspace_root, configuration, stock_emule_exe),
         "emulebb_rust": resolve_emulebb_rust_client(workspace_root),
         "emulebb_rust_peer": resolve_emulebb_rust_client(workspace_root, identity_key="emulebb_rust_peer"),
-        "amule": resolve_amule_stable_client(workspace_root, amule_exe, amule_control_exe),
+        "amule": resolve_amule_client(
+            workspace_root, amule_exe, amule_control_exe, expected_revision=amule_revision,
+        ),
     }

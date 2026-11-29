@@ -65,7 +65,7 @@ from emule_test_harness.multi_client import (  # noqa: E402
     STOCK_EMULE_LOG_FILENAME,
     ClientAvailability,
     git_head_revision,
-    resolve_amule_stable_client,
+    resolve_amule_client,
     resolve_mfc_oracle_client,
     resolve_stock_emule_client,
 )
@@ -82,6 +82,7 @@ SUITE_NAME = "deterministic-two-client-transfer"
 API_KEY = "deterministic-two-client-transfer-key"
 DEFAULT_FIXTURE_SIZE_BYTES = 132 * 1024 * 1024
 DEFAULT_SERVER_PROTOCOL_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
+WIRE_IDENTITY_NICKNAME = "https://emulebb.github.io"
 LEGACY_OFFER_CATALOG_COUNT = 1_000
 LEGACY_OFFER_BATCH_COUNTS = [200, 150]
 LEGACY_OFFER_SOFT_LIMIT = sum(LEGACY_OFFER_BATCH_COUNTS)
@@ -235,6 +236,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Deterministic transfer-input state to prove.",
     )
     parser.add_argument("--client2-control-exe")
+    parser.add_argument("--amule-revision", help="Official aMule revision selected for this run.")
     parser.add_argument("--profile-seed-dir")
     parser.add_argument("--artifacts-dir")
     parser.add_argument("--keep-artifacts", action="store_true")
@@ -274,6 +276,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--native-reverse-browse-buckets", type=int, default=0)
     parser.add_argument("--verify-offerfiles-v1-stock-fallback", action="store_true")
     parser.add_argument("--verify-legacy-offer-budget", action="store_true")
+    parser.add_argument("--verify-rust-wire-identity", choices=("emulebbRust", "stockEmule072a"))
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
     args = parser.parse_args(argv)
@@ -301,6 +304,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects unsupported deterministic transfer evidence combinations."""
+
+    if args.verify_rust_wire_identity and (
+        args.client2_identity != "stock_emule"
+        or args.transfer_scenario != FULL_METADATA_LINK
+        or args.ed2k_server_exe is None
+        or args.verify_legacy_offer_budget
+    ):
+        raise ValueError("Rust wire identity proof requires a stock full-link transfer with an explicit local server.")
 
     if args.verify_legacy_offer_budget and (
         args.verify_offerfiles_v1_stock_fallback
@@ -1389,16 +1400,21 @@ def resolve_client2_availability(
     override: str | None,
     identity_key: str = "mfc_oracle",
     control_override: str | None = None,
+    *,
+    amule_revision: str | None = None,
+    amule_require_gui: bool = False,
 ) -> ClientAvailability:
     """Resolves the selected reference publisher and its source identity."""
 
     if identity_key == "stock_emule":
         return resolve_stock_emule_client(workspace_root, configuration, override)
     if identity_key == "amule":
-        return resolve_amule_stable_client(
+        return resolve_amule_client(
             workspace_root,
             executable_override=override,
             control_override=control_override,
+            expected_revision=amule_revision,
+            require_gui=amule_require_gui,
         )
     return resolve_mfc_oracle_client(
         workspace_root,
@@ -1441,7 +1457,7 @@ def resolve_client2_control_exe(
 
     if identity_key != "amule":
         return None
-    availability = resolve_amule_stable_client(
+    availability = resolve_amule_client(
         workspace_root,
         executable_override=executable_override,
         control_override=override,
@@ -2835,6 +2851,54 @@ def native_browse_fixture_link(fixture: Path, expected_sha256: str) -> str:
     return amule_client.file_link(fixture.name, size, file_hash)
 
 
+def require_wire_identity(
+    packets: list[dict[str, object]],
+    *,
+    peer: str,
+    server: str,
+    mode: str,
+    build_version: str,
+) -> dict[str, object]:
+    """Validate the outgoing Rust HELLO, stock response, and Rust server login."""
+    mod_version = None if mode == "stockEmule072a" else f"emulebb-rust-{build_version.lower()}"
+    hellos = []
+    stock_responses = []
+    logins = []
+    for packet in packets:
+        if packet["protocol_marker"] != ed2k_wire.PROTO_EDONKEY:
+            continue
+        address, direction, opcode = packet["remote_addr"], packet["direction"], packet["opcode"]
+        if address == peer and direction == "send" and opcode == ed2k_wire.OP_HELLO:
+            frame = bytes.fromhex(str(packet["payload_hex"]))
+            if len(frame) < 33 or frame[0] != 16:
+                raise ValueError("Rust sent a malformed peer HELLO prefix.")
+            hellos.append(ed2k_wire.decode_login_request(frame[1:-6]))
+        elif address == peer and direction == "recv" and opcode == ed2k_wire.OP_HELLOANSWER:
+            stock_responses.append(packet)
+        elif address == server and packet["flow"] == "server" and direction == "send" and opcode == ed2k_wire.OP_LOGINREQUEST:
+            logins.append(ed2k_wire.decode_login_request(bytes.fromhex(str(packet["payload_hex"]))))
+    if not hellos or not stock_responses or not logins:
+        raise RuntimeError("Rust wire identity proof requires a HELLO exchange with stock and an eD2K server login.")
+
+    def tags(packet: dict[str, object], tag_name: int) -> list[object]:
+        return [tag["value"] for tag in packet["tags"] if tag["name"] == tag_name]
+
+    expected_mod_tags = [] if mod_version is None else [mod_version]
+    for message in (*hellos, *logins):
+        if tags(message, ed2k_wire.CT_NAME) != [WIRE_IDENTITY_NICKNAME] or tags(message, 0xFB) != [0x00012000]:
+            raise RuntimeError("Wire nickname or numeric stock version differs from the selected identity proof.")
+    for hello in hellos:
+        if tags(hello, 0x55) != expected_mod_tags:
+            raise RuntimeError("Rust peer HELLO mod tag differs from the selected mode and build version.")
+    if any(tags(login, 0x55) for login in logins):
+        raise RuntimeError("Rust sent a peer-only mod tag in a server login.")
+    return {
+        "mode": mode, "buildVersion": build_version, "nickname": WIRE_IDENTITY_NICKNAME,
+        "peerNumericVersion": 0x00012000, "peerModVersion": mod_version,
+        "helloCount": len(hellos), "stockHelloAnswerCount": len(stock_responses), "serverLoginCount": len(logins),
+    }
+
+
 def require_native_sx2_callback_transfer(
     rust_diagnostics_dir: Path,
     *,
@@ -3059,7 +3123,7 @@ def observe_native_peer_browse(
         return None if page.get("status") == "pending" else page
 
     started_at = time.monotonic()
-    # Frozen aMule can still be answering the 9,964-row fixture after two
+    # aMule can still be answering the 9,964-row fixture after two
     # minutes while the same connection continues to deliver file parts.
     completion_timeout = NATIVE_BROWSE_CATALOG_TIMEOUT_SECONDS if expected_catalog is not None else 30
     page = live_common.wait_for(
@@ -3239,7 +3303,7 @@ def submit_stock_download_link(app, link: str) -> None:
 
 def observe_stock_browsing_rust(
     app, base_url: str, api_key: str, fixture: ReverseBrowseFixture, *,
-    server_control: ed2k_server.Ed2kServerControl, stock_log_dir: Path,
+    server_control: ed2k_server.Ed2kServerControl, stock_log_dir: Path, rust_nickname: str,
 ) -> dict[str, object]:
     """Use the native stock source command and look for an unrequested canary."""
     import win32con
@@ -3279,8 +3343,7 @@ def observe_stock_browsing_rust(
                 return None
             ui.select_list_row(handle, downloads, anchor_row[0])
             win32gui.SendMessage(downloads, win32con.WM_KEYDOWN, win32con.VK_ADD, 0)
-            # The Rust HELLO nickname differs from its server nickname.
-            return find_row(downloads, "eMule")
+            return find_row(downloads, rust_nickname)
 
         index, _ = live_common.wait_for(find_rust_source, 30, 0.2, "Rust source row")
         ui.select_list_row(handle, downloads, index)
@@ -3778,6 +3841,7 @@ def observe_native_server_size_boundary(
     native = resolve_client2_availability(
         paths.workspace_root, args.configuration, args.client2_app_exe,
         args.client2_identity, args.client2_control_exe,
+        amule_revision=args.amule_revision,
     )
     if native.executable is None or (args.client2_identity == "amule" and native.control_executable is None):
         raise RuntimeError(f"Could not resolve the native boundary oracle: {native.reason}")
@@ -4044,6 +4108,7 @@ def main(argv: list[str] | None = None) -> int:
     """Runs the deterministic two-client transfer suite."""
 
     args = parse_args(argv)
+    rust_nickname = WIRE_IDENTITY_NICKNAME if args.verify_rust_wire_identity else CLIENT01.nick
     validate_args(args)
     client2_identity = CLIENT_IDENTITIES[args.client2_identity]
     protocol_case = (
@@ -4715,7 +4780,8 @@ def main(argv: list[str] | None = None) -> int:
                 'network.kadEnabled': args.transfer_scenario in {DIRECT_CALLBACK, BUDDY_CALLBACK, RELAYED_REASK},
                 'network.p2p.bindIp': p2p_address,
                 'network.p2p.tcpPort': ports['client1_tcp'],
-                'network.nickname': CLIENT01.nick,
+                **({"network.nickname": rust_nickname} if not args.verify_rust_wire_identity else {}),
+                **({"network.wireIdentity": "stockEmule072a"} if args.verify_rust_wire_identity == "stockEmule072a" else {}),
                 'network.p2p.udpPort': ports['client1_udp'],
                 'security.obfuscationEnabled': (
                     protocol_case.client_crypt_supported if protocol_case is not None
@@ -4786,6 +4852,8 @@ def main(argv: list[str] | None = None) -> int:
             args.client2_app_exe,
             args.client2_identity,
             args.client2_control_exe,
+            amule_revision=args.amule_revision,
+            amule_require_gui=verify_amule_browse and verify_reverse_browse,
         )
         if (
             not client2_availability.available
@@ -4803,10 +4871,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"{client2_availability.reason}."
             )
         # Publication uses the official daemon. Only the requester test needs wx controls.
-        if verify_amule_browse and verify_reverse_browse:
-            client2_app_exe = client2_app_exe.with_name("amule.exe")
-            if not client2_app_exe.is_file():
-                raise RuntimeError("The staged monolithic aMule GUI is required for native requester browse")
+        if client2_availability.gui_executable is not None:
+            client2_app_exe = client2_availability.gui_executable
             client2_availability = replace(client2_availability, executable=client2_app_exe)
         if args.client2_identity == "amule":
             # For the requester proof, reproduce the server-verified HighID
@@ -5012,7 +5078,7 @@ def main(argv: list[str] | None = None) -> int:
         report["profiles"] = {
             CLIENT01.profile_id: {
                 "client_key": CLIENT01.key,
-                "nick": CLIENT01.nick,
+                "nick": rust_nickname,
                 "profile_dir": str(rust_profile),
                 "app_exe": str(rust_exe),
                 "app_sha256": file_sha256(rust_exe),
@@ -5356,7 +5422,7 @@ def main(argv: list[str] | None = None) -> int:
                 process_id=client1_process.pid, timeout_seconds=args.server_publish_timeout_seconds,
             )
         report["checks"]["client1_server_client"] = server_control.wait_for_client(
-            CLIENT01.nick,
+            rust_nickname,
             args.server_connect_timeout_seconds,
         )
 
@@ -6387,7 +6453,7 @@ def main(argv: list[str] | None = None) -> int:
             current_phase = "stock_browses_rust_publisher"
             report["checks"]["stock_browses_rust_publisher"] = observe_stock_browsing_rust(
                 client2_app, base_url, args.api_key, reverse_browse, server_control=server_control,
-                stock_log_dir=Path(client2["log_dir"]),
+                stock_log_dir=Path(client2["log_dir"]), rust_nickname=rust_nickname,
             )
         elif reverse_browse is not None:
             from emule_test_harness.amule_browse_ui import browse_rust_shares
@@ -6405,7 +6471,7 @@ def main(argv: list[str] | None = None) -> int:
             amule_temp = Path(client2["temp_dir"])
             before_browse = set(amule_temp.glob("*.part.met"))
             browse = browse_rust_shares(
-                process_id=client2_app.pid, peer_name="eMule", anchor_name=reverse_browse.anchor_name,
+                process_id=client2_app.pid, peer_name=rust_nickname, anchor_name=reverse_browse.anchor_name,
                 file_name=canary_name, expected_count=reverse_browse.expected_count,
                 timeout_seconds=300 if reverse_browse.expected_count is not None else 90,
             )
@@ -6601,6 +6667,22 @@ def main(argv: list[str] | None = None) -> int:
                     client_identity=args.client2_identity,
                 ),
             }
+        if args.verify_rust_wire_identity:
+            current_phase = "verify_rust_wire_identity"
+            version = subprocess.check_output([str(rust_exe), "--version"], text=True, timeout=20).split()
+            if len(version) < 2 or version[0] != "emulebb-rust":
+                raise RuntimeError("Failed to read the identity probe daemon's build version.")
+            capture = converged_live_wire.load_current_diag_capture(
+                rust_diagnostics_dir, side="rust", process_id=client1_process.pid,
+                allow_incomplete_active_tail=True,
+            )
+            report["checks"]["rustWireIdentity"] = require_wire_identity(
+                ed2k_tcp_packet_views(capture.records),
+                peer=f"{p2p_address}:{ports['client2_tcp']}",
+                server=f"{server_address}:{ports['ed2k_tcp']}",
+                mode=args.verify_rust_wire_identity,
+                build_version=version[1],
+            )
         report["status"] = "passed"
         return 0
     except Exception as exc:
