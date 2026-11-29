@@ -1531,6 +1531,23 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
+def test_native_kad_ingress_selects_the_mixed_client_witness(tmp_path: Path) -> None:
+    spec = suite_spec("native-kad-ingress-admission")
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10",
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert "--native-ingress-admission" in command
+    assert "--native-firewall-case" not in command
+
+
 def test_rest_api_vpn_lan_bind_address_does_not_override_webserver_loopback(tmp_path: Path) -> None:
     command = live_e2e_suite.build_suite_command(
         spec=suite_spec("rest-api"),

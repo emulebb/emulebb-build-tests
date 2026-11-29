@@ -59,7 +59,10 @@ def classify_topology(spec: live_e2e_suite.SuiteSpec) -> str:
         return "large-local-swarm"
     if spec.name in {"local-kad-swarm", "local-kad-mixed-client-swarm", "multi-client-p2p-matrix"}:
         return "local-swarm"
-    if spec.name in {"deterministic-two-client-transfer", "local-ed2k-search-soak", "local-ed2k-chaos-mode"}:
+    if spec.name in {
+        "deterministic-two-client-transfer", "local-ed2k-search-soak", "local-ed2k-chaos-mode",
+        "native-kad-ingress-admission",
+    }:
         return "local-two-client"
     if spec.is_arr_emulebb or spec.is_prowlarr_emulebb:
         return "controller-stack"
@@ -122,7 +125,7 @@ def classify_optional_client_policy(spec: live_e2e_suite.SuiteSpec) -> str:
         return "mixed-clients-optional-with-required-control"
     if spec.name == "godzilla-local-swarm":
         return "mixed-clients-runtime-optional"
-    if spec.name == "local-kad-mixed-client-swarm":
+    if spec.name in {"local-kad-mixed-client-swarm", "native-kad-ingress-admission"}:
         return "mixed-clients-required"
     if spec.name in {"deterministic-two-client-transfer", "local-ed2k-search-soak", "local-ed2k-chaos-mode", "local-kad-swarm"}:
         return "emulebb-and-harness-required"

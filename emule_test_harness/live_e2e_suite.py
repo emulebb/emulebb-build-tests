@@ -222,6 +222,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-firewall-silence",
         "native-kad-buddy-readiness",
         "native-kad-target-correlation",
+        "native-kad-ingress-admission",
         "native-download-slot-recycle",
         "local-kad-swarm",
         "multi-client-p2p-matrix",
@@ -437,6 +438,13 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-target-correlation",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-ingress-admission",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1387,6 +1395,8 @@ def build_suite_command(
     }.get(spec.name)
     if firewall_case:
         command.extend(["--native-firewall-case", firewall_case])
+    if spec.name == "native-kad-ingress-admission":
+        command.append("--native-ingress-admission")
     if spec.name in ED2K_SERVER_EXE_SUITE_NAMES and ed2k_server_exe is not None:
         command.extend(["--ed2k-server-exe", str(ed2k_server_exe.resolve())])
     if spec.name in CLIENT2_APP_EXE_SUITE_NAMES and client2_app_exe is not None:

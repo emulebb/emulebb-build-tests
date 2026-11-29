@@ -39,12 +39,12 @@ def resolve_interface_index(lan_ip: str) -> int:
     return int(out.splitlines()[0].strip())
 
 
-def _assigned_ips(interface_index: int) -> set[str]:
+def _assigned_ips(interface_index: int | None) -> set[str]:
     """Returns the IPv4 addresses currently assigned to the interface."""
 
+    interface = f"-InterfaceIndex {interface_index} " if interface_index is not None else ""
     out = _powershell(
-        "Get-NetIPAddress -InterfaceIndex "
-        f"{interface_index} -AddressFamily IPv4 | ForEach-Object {{ $_.IPAddress }}"
+        f"Get-NetIPAddress {interface}-AddressFamily IPv4 | ForEach-Object {{ $_.IPAddress }}"
     )
     return {line.strip() for line in out.splitlines() if line.strip()}
 
@@ -131,18 +131,22 @@ class LanIpPool:
             pass
         self._saved_dad_transmits = None
 
-    def acquire(self, count: int) -> list[str]:
+    def acquire(self, count: int, *, probe_lan: bool = True) -> list[str]:
         """Aliases ``count`` free addresses onto the interface and returns them."""
 
+        if not probe_lan and (
+            self.prefix_length != 32 or self.candidate_network != "192.0.2.0/24"
+        ):
+            raise ValueError("Unprobed aliases must use isolated TEST-NET-1 host addresses")
         self._disable_dad()
-        assigned = _assigned_ips(self.interface_index)
+        assigned = _assigned_ips(self.interface_index if probe_lan else None)
         acquired: list[str] = []
         for ip in self._candidates():
             if len(acquired) >= count:
                 break
             if ip in assigned or ip == self.lan_ip:
                 continue
-            if not _is_free(ip):
+            if probe_lan and not _is_free(ip):
                 continue
             _powershell(
                 "New-NetIPAddress -InterfaceIndex "

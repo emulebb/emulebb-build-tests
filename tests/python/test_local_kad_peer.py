@@ -8,7 +8,7 @@ import urllib.request
 import pytest
 
 from emule_test_harness import ed2k_wire
-from emule_test_harness.kad_fixture_envelope import encode_receiver_key_packet
+from emule_test_harness.kad_fixture_envelope import decode_fixture_packet, encode_node_id_packet, encode_receiver_key_packet
 from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame
 from emule_test_harness.kad_nodes import BootstrapContact, encode_nodes_dat
 
@@ -18,6 +18,13 @@ pytestmark = pytest.mark.unit
 def test_keyed_firewall_fixture_matches_receiver_key_vector() -> None:
     packet = encode_receiver_key_packet(bytes.fromhex("e46200a028"), 0x10203040, 0x1234)
     assert packet.hex() == "0234127a5ea09dd919f4a45f77e70fd471420dbdec"
+
+
+@pytest.mark.parametrize("sender_key", [0, 0x10203040])
+def test_node_id_fixture_keeps_the_sender_key(sender_key: int) -> None:
+    node_id = bytes(range(16))
+    packet = encode_node_id_packet(b"\xe4\x60", node_id, 0x1234, sender_key=sender_key)
+    assert decode_fixture_packet(packet, node_id, 0) == (b"\xe4\x60", sender_key)
 
 
 @pytest.fixture
