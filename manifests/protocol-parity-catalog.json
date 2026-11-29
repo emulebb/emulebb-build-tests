@@ -323,6 +323,20 @@
       "verdict": "parity"
     },
     {
+      "coverageId": "kad.ingress.admission",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "Rust state-machine tests verified admission before sender-state changes and one-time pending correlation. On the isolated tracked route Rust and MFC each reported an anti-flood drop, answered one of twelve tracked pings, and still answered the separate control peer.",
+      "receiptIds": ["rust-mfc-kad-ingress-20261129t060005z"],
+      "verdict": "parity"
+    },
+    {
+      "coverageId": "kad.ingress.port53-verify-key",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "Rust and MFC both answered the ordinary port control, rejected plaintext and encrypted zero-key traffic from source port 53, and answered the nonzero-key control from that port.",
+      "receiptIds": ["rust-mfc-kad-ingress-20261129t060005z"],
+      "verdict": "parity"
+    },
+    {
       "coverageId": "lowid.buddy-callback",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
       "reason": "Rust and MFC each accepted the same FINDBUDDY identity, attached the matching held buddy socket, received byte-identical KADEMLIA_CALLBACK_REQ traffic, and emitted byte-identical OP_CALLBACK relays.",
@@ -1500,6 +1514,18 @@
           "selector": "fn flood_rejected_request_cannot_replace_peer_metadata_or_dispatch"
         },
         {
+          "path": "crates/emulebb-kad-net/src/rpc/tests/admission.rs",
+          "selector": "fn flood_banned_response_cannot_learn_metadata_or_consume_pending"
+        },
+        {
+          "path": "crates/emulebb-kad-net/src/rpc/tests/admission.rs",
+          "selector": "fn spoofed_reply_preserves_pending_then_valid_reply_completes_it"
+        },
+        {
+          "path": "crates/emulebb-kad-net/src/rpc/tests/admission.rs",
+          "selector": "fn encrypted_source_port_53_with_nonzero_sender_key_remains_valid"
+        },
+        {
           "path": "crates/emulebb-kad-net/src/rpc/receive_loop.rs",
           "selector": "fn sender_port_53_requires_an_effective_nonzero_key"
         }
@@ -2508,6 +2534,28 @@
           "authorityId": "rust-product",
           "executableSha256": "e10a55e9366a31af1690d48fc21bb8d43a525d6ebd7bed0347436eec12486091",
           "sourceRevision": "31602779aa21433bd42c4c9543db79c4e8f7275a"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261129T060005Z-emulebb-main-release-17808/native-kad-ingress-admission/local-kad-mixed-client-swarm-result.json",
+      "artifactSha256": "1812a41f382cc2a853fdfc9449063032d086cb08af2549d258760a0eab9e7413",
+      "coverageIds": ["kad.ingress.admission", "kad.ingress.port53-verify-key"],
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-mfc-kad-ingress-20261129t060005z",
+      "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
+      "runnerRevision": "4c3558c2a7c47e0287971b6c4fed26b1d6c8381b",
+      "subjects": [
+        {
+          "authorityId": "mfc-oracle",
+          "executableSha256": "5f98ea9558289329c0e1e65a5e278fd5c39aadc5beb41d4226883d300525af4b",
+          "sourceRevision": "e85415047c6648a2ce40d1b1ec7689987f2612ea"
+        },
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "b1d8d38f178e89cf5483f46b84d5561f6d522dc69e830ef75cd7764932a99a67",
+          "sourceRevision": "6cb3c52a2bd32b815bf6668b28c2f145d56e1ed6"
         }
       ]
     }

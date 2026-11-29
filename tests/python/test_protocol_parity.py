@@ -94,19 +94,19 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
 
     assert report["valid"] is True
     assert report["coverage"] == {
-        "coveredGroupCount": 7,
-        "coveredIdCount": 37,
+        "coveredGroupCount": 8,
+        "coveredIdCount": 39,
         "groupVerdictCounts": {
-            "parity": 7,
+            "parity": 8,
             "divergence": 0,
-            "evidence-incomplete": 14,
+            "evidence-incomplete": 13,
             "not-observed": 0,
             "intentional-difference": 0,
         },
         "idVerdictCounts": {
-            "parity": 37,
+            "parity": 39,
             "divergence": 0,
-            "evidence-incomplete": 72,
+            "evidence-incomplete": 70,
             "not-observed": 0,
             "intentional-difference": 0,
         },
@@ -151,6 +151,8 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "client-udp.v3",
         "client-udp.v4",
         "download.slot-recycle-regrant",
+        "kad.ingress.admission",
+        "kad.ingress.port53-verify-key",
         "lowid.buddy-callback",
         "lowid.direct-callback",
         "lowid.relayed-reask",
@@ -316,7 +318,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.login.request",
         "transfer.block.uncompressed",
     ]
-    assert len(payload["evidenceReceipts"]) == 31
+    assert len(payload["evidenceReceipts"]) == 32
     assert payload["evidenceReceipts"][21]["coverageIds"] == ["client-udp.queue-full"]
     assert payload["evidenceReceipts"][22]["coverageIds"] == [
         "client-udp.file-not-found"
@@ -339,6 +341,12 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "ed2k-server-dependency",
     ]
     assert payload["evidenceReceipts"][30]["coverageIds"] == ["lowid.buddy-callback"]
+    mixed_ingress = payload["evidenceReceipts"][31]
+    assert mixed_ingress["coverageIds"] == [
+        "kad.ingress.admission",
+        "kad.ingress.port53-verify-key",
+    ]
+    assert [subject["authorityId"] for subject in mixed_ingress["subjects"]] == ["mfc-oracle", "rust-product"]
     assert [
         subject["authorityId"]
         for subject in payload["evidenceReceipts"][24]["subjects"]
@@ -471,7 +479,7 @@ def test_catalog_cli_json_report_is_machine_readable(
 
     report = json.loads(capsys.readouterr().out)
     assert report["schema"] == "emulebb-build-tests.protocol-parity-catalog-report"
-    assert report["coverage"]["coveredGroupCount"] == 7
+    assert report["coverage"]["coveredGroupCount"] == 8
 
 
 def test_stock_oracle_rejects_binary_digest_and_coverage_drift(tmp_path: Path) -> None:
