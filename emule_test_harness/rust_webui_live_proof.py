@@ -29,6 +29,8 @@ DEFAULT_MAX_MAIN_THREAD_BUSY_RATIO = 0.25
 WEBUI_API_KEY_STORAGE_KEY = "emulebb.webui.apiKey"
 TAB_LABELS = (
     "Dashboard",
+    "Kad",
+    "Servers",
     "Search",
     "Downloads",
     "Uploads",
@@ -36,12 +38,10 @@ TAB_LABELS = (
     "Sharing",
     "Categories",
     "Friends",
-    "Servers",
-    "KAD",
     "Network",
     "Settings",
-    "Logs",
     "Diagnostics",
+    "Logs",
 )
 
 
@@ -887,7 +887,7 @@ def _consumer_network_actions(page, *, base_url: str, api_key: str, options: Con
     server_status = connected_server() or server_status
     initial_server_stats = server_status.get("stats", {})
 
-    _click_primary_nav(page, "KAD")
+    _click_primary_nav(page, "Kad")
     kad_panel = page.locator("section.panel").filter(
         has=page.get_by_role("heading", name="Kad", exact=True)
     )
@@ -948,7 +948,7 @@ def _consumer_network_actions(page, *, base_url: str, api_key: str, options: Con
     )
     reconnected_server_stats = reconnected_server_status.get("stats", {})
 
-    _click_primary_nav(page, "KAD")
+    _click_primary_nav(page, "Kad")
     kad_panel.get_by_role("button", name="Stop", exact=True).click()
     page.get_by_text("Kad stopped; the server connection remains available", exact=True).wait_for(
         timeout=int(options.network_timeout_seconds * 1000)
