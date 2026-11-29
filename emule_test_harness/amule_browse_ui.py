@@ -1,4 +1,4 @@
-"""Exercise the frozen monolithic aMule transfer source's native View Files action."""
+"""Exercise aMule's native View Files action in the monolithic GUI."""
 
 from __future__ import annotations
 

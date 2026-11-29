@@ -24,6 +24,7 @@ from .script_modules import load_script_module
 live_common = load_script_module("emule_live_profile_common_rust_ed2k", "emule-live-profile-common.py")
 RUST_ED2K_SERVER_EXE_ENV = "EMULEBB_TEST_RUST_ED2K_SERVER_EXE"
 RUST_ED2K_WSL_DISTRIBUTION_ENV = "EMULEBB_TEST_WSL_DISTRIBUTION"
+MANAGED_SERVER_BUILD_SCHEMA = "emulebb.ed2k-server-managed-build/1"
 
 
 def server_build_command(*, clean: bool = False) -> list[str]:
@@ -161,30 +162,40 @@ def prepare_server_binary(
         repo_override=repo_override,
         exe_override=effective_override,
     )
-    if effective_override and server_exe.parent.name == "bin":
+    if server_exe.parent.name == "bin":
         receipt_path = server_exe.parent.parent / "build-receipt.json"
-        if receipt_path.is_file():
-            build["source_build"] = verify_upstream_server_stage(server_exe, receipt_path)
+        if not effective_override or receipt_path.is_file():
+            build["source_build"] = verify_server_stage(server_exe, receipt_path)
     return RustEd2kServerBinary(server_exe=server_exe, build=build)
 
 
-def verify_upstream_server_stage(server_exe: Path, receipt_path: Path) -> dict[str, object]:
-    """Verify the exact executable bytes associated with an upstream Builder stage."""
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+def verify_server_stage(server_exe: Path, receipt_path: Path) -> dict[str, object]:
+    """Verify executable bytes for a managed fork stage or a historical upstream stage."""
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"Could not read ed2k-server build receipt: {receipt_path}") from error
     if (
         not isinstance(receipt, dict)
-        or receipt.get("schema") != "emulebb.ed2k-server-upstream-build/1"
+        or receipt.get("schema") not in (
+            MANAGED_SERVER_BUILD_SCHEMA, "emulebb.ed2k-server-upstream-build/1",
+        )
         or receipt.get("binary") != "bin/ed2k-server"
         or receipt_path.parent / "bin" / "ed2k-server" != server_exe
         or receipt.get("target") != "x86_64-unknown-linux-gnu"
         or any(not re.fullmatch(r"[0-9a-f]{40}", str(receipt.get(field, "")))
                for field in ("sourceRevision", "upstreamTip", "builderRevision"))
     ):
-        raise RuntimeError(f"Invalid upstream ed2k-server build receipt: {receipt_path}")
+        raise RuntimeError(f"Invalid ed2k-server build receipt: {receipt_path}")
+    if receipt["schema"] == MANAGED_SERVER_BUILD_SCHEMA and (
+        receipt.get("sourceUrl") != "https://github.com/emulebb/ed2k-server.git"
+        or receipt.get("upstreamUrl") != "https://github.com/andrey23127/ed2k-server.git"
+    ):
+        raise RuntimeError(f"Invalid managed ed2k-server source URLs in receipt: {receipt_path}")
     with server_exe.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     if digest != receipt.get("sha256"):
-        raise RuntimeError(f"Upstream ed2k-server binary digest differs from its build receipt: {server_exe}")
+        raise RuntimeError(f"ed2k-server binary digest differs from its build receipt: {server_exe}")
     return receipt
 
 

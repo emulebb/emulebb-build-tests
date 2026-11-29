@@ -25,20 +25,12 @@
     {
       "authorityId": "ed2k-server-dependency",
       "path": "repos/ed2k-server",
-      "revision": "ce51a2b241520d97fdd86b5aaf6ad2a234761bd8",
       "role": "upstream-clean-deterministic-dependency"
     },
     {
-      "authorityId": "amule-stable",
-      "path": "repos/amule-stable",
-      "revision": "02db0d7faecfc377694ff6242bc23346185990ed",
-      "role": "frozen-independent-parity-reference"
-    },
-    {
-      "authorityId": "amule-head",
+      "authorityId": "amule",
       "path": "repos/amule",
-      "revision": "14f6e12371ca719432ac1e9223b3a198419628c3",
-      "role": "analysis-only"
+      "role": "independent-interoperability-reference"
     }
   ],
   "assetClassifications": [

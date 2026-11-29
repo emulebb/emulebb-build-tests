@@ -1144,6 +1144,7 @@ def build_suite_command(
     vpn_guard_expected_startup_block: bool = False,
     multi_client_require_optional_clients: bool = False,
     multi_client_native_sx2: str | None = None,
+    amule_revision: str | None = None,
     multi_client_native_size_boundary: str | None = None,
     p2p_bind_interface_name: str = "hide.me",
     p2p_bind_interface_address: str | None = None,
@@ -1356,6 +1357,8 @@ def build_suite_command(
         command.extend(["--ui-download-lifecycle-count", str(search_ui_download_lifecycle_count)])
     if spec.name == "multi-client-p2p-matrix" and multi_client_require_optional_clients:
         command.append("--require-optional-clients")
+    if spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE} and amule_revision:
+        command.extend(["--amule-revision", amule_revision])
     native_matrix_selection = multi_client_native_sx2 or multi_client_native_size_boundary
     if spec.name == NATIVE_ED2K_FILE_METADATA_SUITE:
         command.extend([
@@ -1363,14 +1366,14 @@ def build_suite_command(
             "--verify-native-partial-threshold",
             "--verify-native-large-file-status",
             "--require-scenario", "rust-downloads-from-stock-emule",
-            "--require-scenario", "rust-downloads-from-amule-stable",
+            "--require-scenario", "rust-downloads-from-amule",
         ])
     if spec.name == "multi-client-p2p-matrix" and native_matrix_selection is not None:
         command.append("--verify-native-sx2-callback" if multi_client_native_sx2 else "--verify-native-size-boundary")
         if native_matrix_selection in {"stock", "both"}:
             command.extend(["--require-scenario", "rust-downloads-from-stock-emule"])
         if native_matrix_selection in {"amule", "both"}:
-            command.extend(["--require-scenario", "rust-downloads-from-amule-stable"])
+            command.extend(["--require-scenario", "rust-downloads-from-amule"])
     if spec.name == "deterministic-two-client-transfer":
         command.extend(["--protocol-case", "obfuscated-preferred"])
     if spec.name == NATIVE_ED2K_LEGACY_OFFERS_SUITE:
@@ -2073,6 +2076,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dependency-cache-root")
     parser.add_argument("--refresh-dependencies", action="store_true")
     parser.add_argument("--ed2k-server-exe")
+    parser.add_argument("--amule-revision", help="Official aMule revision selected for this run.")
     parser.add_argument("--client2-app-exe")
     parser.add_argument("--prowlarr-exe")
     parser.add_argument("--radarr-exe")
@@ -2584,6 +2588,7 @@ def run_live_e2e_suite(args: argparse.Namespace, harness_cli_common) -> dict[str
             "require_optional_clients": bool(args.multi_client_require_optional_clients),
             "native_sx2": args.multi_client_native_sx2,
             "native_size_boundary": args.multi_client_native_size_boundary,
+            "amule_revision": args.amule_revision,
         },
         "rest_download_trigger_count": args.rest_download_trigger_count,
         "rest_search_method_override": args.rest_search_method_override,
@@ -2793,6 +2798,7 @@ def run_live_e2e_suite(args: argparse.Namespace, harness_cli_common) -> dict[str
             vpn_guard_expected_startup_block=args.vpn_guard_expected_startup_block,
             multi_client_require_optional_clients=args.multi_client_require_optional_clients,
             multi_client_native_sx2=args.multi_client_native_sx2,
+            amule_revision=args.amule_revision,
             multi_client_native_size_boundary=args.multi_client_native_size_boundary,
             p2p_bind_interface_name=child_p2p_bind_interface_name,
             p2p_bind_interface_address=child_p2p_bind_interface_address,

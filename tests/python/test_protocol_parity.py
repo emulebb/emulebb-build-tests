@@ -501,12 +501,12 @@ def test_stock_oracle_rejects_binary_digest_and_coverage_drift(tmp_path: Path) -
     assert any("missing required coverage IDs" in error for error in validation.errors)
 
 
-def test_catalog_rejects_unproven_green_and_analysis_only_authority(
+def test_catalog_rejects_unproven_green_and_unknown_authority(
     tmp_path: Path,
 ) -> None:
     source = default_catalog_path(Path(__file__).resolve().parents[2])
     payload = json.loads(source.read_text(encoding="utf-8"))
-    payload["coverageGroups"][0]["authorityIds"].append("amule-head")
+    payload["coverageGroups"][0]["authorityIds"].append("unknown-reference")
     payload["coverageEvidence"] = [
         {
             "coverageId": "server.login.request",
@@ -522,7 +522,7 @@ def test_catalog_rejects_unproven_green_and_analysis_only_authority(
     validation = validate_protocol_catalog(catalog)
 
     assert any(
-        "cannot use analysis-only amule-head" in error for error in validation.errors
+        "references unknown authority unknown-reference" in error for error in validation.errors
     )
     assert any(
         "references unknown receipt missing" in error for error in validation.errors

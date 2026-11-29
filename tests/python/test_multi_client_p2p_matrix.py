@@ -35,7 +35,7 @@ def option_value(command: list[str], option: str) -> str | None:
 
 @pytest.mark.native
 @pytest.mark.skipif(sys.platform != "win32", reason="The staged native clients require Windows")
-@pytest.mark.parametrize("scenario", ["rust-downloads-from-stock-emule", "rust-downloads-from-amule-stable"])
+@pytest.mark.parametrize("scenario", ["rust-downloads-from-stock-emule", "rust-downloads-from-amule"])
 @pytest.mark.parametrize(
     "check",
     ["--verify-native-large-file-status", "--verify-native-partial-threshold"],
@@ -409,7 +409,8 @@ def test_amule_transfer_scenario_uses_daemon_and_control(monkeypatch, tmp_path: 
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     paths = SimpleNamespace(source_artifacts_dir=tmp_path / "matrix")
-    args = module.parse_args(["--lan-bind-addr", "192.0.2.10"])
+    revision = "a" * 40
+    args = module.parse_args(["--lan-bind-addr", "192.0.2.10", "--amule-revision", revision])
     daemon_executable = tmp_path / "amuled.exe"
     control_executable = tmp_path / "amulecmd.exe"
 
@@ -422,6 +423,7 @@ def test_amule_transfer_scenario_uses_daemon_and_control(monkeypatch, tmp_path: 
     assert option_value(command, "--client2-app-exe") == str(daemon_executable.resolve())
     assert option_value(command, "--client2-control-exe") == str(control_executable.resolve())
     assert option_value(command, "--client2-identity") == "amule"
+    assert option_value(command, "--amule-revision") == revision
 
 
 def test_common_child_args_forward_lifecycle_and_explicit_p2p_interface(tmp_path: Path) -> None:
@@ -446,16 +448,30 @@ def test_common_child_args_forward_lifecycle_and_explicit_p2p_interface(tmp_path
     assert "--verify-source-lifecycle" in command
 
 
-def test_matrix_prepares_one_shared_ed2k_server_binary_for_child_scenarios(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("schema", "require_managed", "accepted"),
+    [
+        ("emulebb.ed2k-server-managed-build/1", True, True),
+        ("emulebb.ed2k-server-upstream-build/1", True, False),
+        (None, True, False),
+        (None, False, True),
+    ],
+)
+def test_matrix_prepares_one_shared_ed2k_server_binary_for_child_scenarios(
+    monkeypatch, tmp_path: Path, schema: str | None, require_managed: bool, accepted: bool,
+) -> None:
     module = load_suite_module()
     workspace = tmp_path / "workspaces" / "workspace"
     server_exe = tmp_path / "tools" / "ed2k-server"
     calls: dict[str, object] = {}
+    prepared_build = {"server_exe": str(server_exe), "return_code": 0}
+    if schema is not None:
+        prepared_build["source_build"] = {"schema": schema}
 
     def fake_prepare_ed2k_server_binary(workspace_root: Path, **kwargs):
         calls["workspace_root"] = workspace_root
         calls["kwargs"] = kwargs
-        return SimpleNamespace(server_exe=server_exe, build={"server_exe": str(server_exe), "return_code": 0})
+        return SimpleNamespace(server_exe=server_exe, build=prepared_build)
 
     monkeypatch.setattr(module.ed2k_harness, "prepare_ed2k_server_binary", fake_prepare_ed2k_server_binary)
     paths = SimpleNamespace(workspace_root=workspace)
@@ -468,9 +484,14 @@ def test_matrix_prepares_one_shared_ed2k_server_binary_for_child_scenarios(monke
         ]
     )
 
-    build = module.prepare_shared_ed2k_server_binary(paths, args)
+    if not accepted:
+        with pytest.raises(RuntimeError, match="requires a verified managed"):
+            module.prepare_shared_ed2k_server_binary(paths, args, require_managed=require_managed)
+        return
 
-    assert build == {"server_exe": str(server_exe), "return_code": 0}
+    build = module.prepare_shared_ed2k_server_binary(paths, args, require_managed=require_managed)
+
+    assert build == prepared_build
     assert args.ed2k_server_exe == str(server_exe)
     assert args.ed2k_server_repo is None
     assert calls == {
@@ -646,9 +667,11 @@ def test_emulebb_rust_emulebb_bidirectional_scenario_uses_prepared_ed2k_server_e
     assert "--ed2k-server-repo" not in command
 
 
-def test_matrix_main_stops_stray_ed2k_server_processes_after_child_failure(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("mfc_status", ["passed", "failed"])
+def test_matrix_main_requires_amule_and_cleans_up(monkeypatch, tmp_path: Path, mfc_status: str) -> None:
     module = load_suite_module()
     calls: list[str] = []
+    reports = []
     workspace_root = tmp_path / "workspaces" / "workspace"
     app_exe = tmp_path / "emulebb.exe"
     mfc_oracle_exe = tmp_path / "mfc-oracle.exe"
@@ -690,14 +713,18 @@ def test_matrix_main_stops_stray_ed2k_server_processes_after_child_failure(monke
 
     monkeypatch.setattr(module.harness_cli_common, "prepare_run_paths", lambda **_kwargs: paths)
     monkeypatch.setattr(module, "resolve_windows_client_inventory", lambda **_kwargs: inventory)
-    monkeypatch.setattr(module, "prepare_shared_ed2k_server_binary", lambda _paths, _args: {"skipped": True})
+    monkeypatch.setattr(module, "prepare_shared_ed2k_server_binary", lambda _paths, _args, **_kwargs: {"skipped": True})
     monkeypatch.setattr(
         module,
         "run_deterministic_transfer_scenario",
-        lambda _paths, _args: {"id": module.MFC_ORACLE_TRANSFER_SCENARIO_ID, "status": "failed"},
+        lambda _paths, _args: {"id": module.MFC_ORACLE_TRANSFER_SCENARIO_ID, "status": mfc_status},
     )
     monkeypatch.setattr(module.ed2k_harness, "stop_server_processes", lambda: calls.append("stop_ed2k_server"))
-    monkeypatch.setattr(module.harness_cli_common, "write_json_file", lambda _path, _report: calls.append("write_report"))
+    def record_report(_path, report):
+        calls.append("write_report")
+        reports.append(report)
+
+    monkeypatch.setattr(module.harness_cli_common, "write_json_file", record_report)
     monkeypatch.setattr(module.harness_cli_common, "publish_run_artifacts", lambda _paths: calls.append("publish_run"))
     monkeypatch.setattr(module.harness_cli_common, "publish_latest_report", lambda _paths: calls.append("publish_latest"))
     monkeypatch.setattr(module.harness_cli_common, "cleanup_source_artifacts", lambda _paths: calls.append("cleanup_artifacts"))
@@ -715,6 +742,9 @@ def test_matrix_main_stops_stray_ed2k_server_processes_after_child_failure(monke
 
     assert exit_code == 1
     assert calls == ["write_report", "stop_ed2k_server", "publish_run", "publish_latest", "cleanup_artifacts"]
+    scenarios = {row["id"]: row["status"] for row in reports[0]["scenarios"]}
+    assert scenarios[module.MFC_ORACLE_TRANSFER_SCENARIO_ID] == mfc_status
+    assert scenarios[module.AMULE_TRANSFER_SCENARIO_ID] == "failed"
 
 
 def test_matrix_main_runs_only_requested_optional_scenario(monkeypatch, tmp_path: Path) -> None:
@@ -757,7 +787,7 @@ def test_matrix_main_runs_only_requested_optional_scenario(monkeypatch, tmp_path
 
     monkeypatch.setattr(module.harness_cli_common, "prepare_run_paths", lambda **_kwargs: paths)
     monkeypatch.setattr(module, "resolve_windows_client_inventory", lambda **_kwargs: inventory)
-    monkeypatch.setattr(module, "prepare_shared_ed2k_server_binary", lambda _paths, _args: {"skipped": True})
+    monkeypatch.setattr(module, "prepare_shared_ed2k_server_binary", lambda _paths, _args, **_kwargs: {"skipped": True})
     monkeypatch.setattr(
         module,
         "run_deterministic_transfer_scenario",

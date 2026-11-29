@@ -1037,8 +1037,8 @@ def test_multi_client_optional_clients_can_be_required_from_aggregate_runner(tmp
 @pytest.mark.parametrize(("selection", "scenarios"), [
     (None, []),
     ("stock", ["rust-downloads-from-stock-emule"]),
-    ("amule", ["rust-downloads-from-amule-stable"]),
-    ("both", ["rust-downloads-from-stock-emule", "rust-downloads-from-amule-stable"]),
+    ("amule", ["rust-downloads-from-amule"]),
+    ("both", ["rust-downloads-from-stock-emule", "rust-downloads-from-amule"]),
 ])
 @pytest.mark.parametrize(("case", "matrix_flag"), (
     ("sx2", "--verify-native-sx2-callback"), ("size-boundary", "--verify-native-size-boundary"),
@@ -1048,14 +1048,16 @@ def test_multi_client_native_case_selects_requested_scenarios(
 ) -> None:
     commands = []
     monkeypatch.setattr(live_e2e_suite, "run_suite_command", lambda command: commands.append(command) or 0)
+    revision = "a" * 40
     options = [] if selection is None else [f"--multi-client-native-{case}", selection]
     summary = live_e2e_suite.run_live_e2e_suite(
-        parse_args("--suite", "multi-client-p2p-matrix", *options),
+        parse_args("--suite", "multi-client-p2p-matrix", "--amule-revision", revision, *options),
         FakeHarnessCliCommon(tmp_path),
     )
     command, = commands
     assert script_name(command) == "multi-client-p2p-matrix.py"
     assert summary["multi_client_p2p_matrix"][f"native_{case.replace('-', '_')}"] == selection
+    assert option_values(command, "--amule-revision") == [revision]
     assert (matrix_flag in command) == (selection is not None)
     assert option_values(command, "--require-scenario") == scenarios
 
@@ -1094,7 +1096,7 @@ def test_native_ed2k_file_metadata_requires_both_oracles_and_exact_eight_parts(t
     assert option_values(command, "--ed2k-server-exe") == [str(server)]
     assert option_values(command, "--fixture-size-bytes") == ["77824000"]
     assert option_values(command, "--require-scenario") == [
-        "rust-downloads-from-stock-emule", "rust-downloads-from-amule-stable",
+        "rust-downloads-from-stock-emule", "rust-downloads-from-amule",
     ]
     assert "--verify-native-partial-threshold" in command
     assert "--verify-native-large-file-status" in command

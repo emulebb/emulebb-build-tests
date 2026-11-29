@@ -65,7 +65,7 @@ from emule_test_harness.multi_client import (  # noqa: E402
     STOCK_EMULE_LOG_FILENAME,
     ClientAvailability,
     git_head_revision,
-    resolve_amule_stable_client,
+    resolve_amule_client,
     resolve_mfc_oracle_client,
     resolve_stock_emule_client,
 )
@@ -235,6 +235,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Deterministic transfer-input state to prove.",
     )
     parser.add_argument("--client2-control-exe")
+    parser.add_argument("--amule-revision", help="Official aMule revision selected for this run.")
     parser.add_argument("--profile-seed-dir")
     parser.add_argument("--artifacts-dir")
     parser.add_argument("--keep-artifacts", action="store_true")
@@ -1389,16 +1390,21 @@ def resolve_client2_availability(
     override: str | None,
     identity_key: str = "mfc_oracle",
     control_override: str | None = None,
+    *,
+    amule_revision: str | None = None,
+    amule_require_gui: bool = False,
 ) -> ClientAvailability:
     """Resolves the selected reference publisher and its source identity."""
 
     if identity_key == "stock_emule":
         return resolve_stock_emule_client(workspace_root, configuration, override)
     if identity_key == "amule":
-        return resolve_amule_stable_client(
+        return resolve_amule_client(
             workspace_root,
             executable_override=override,
             control_override=control_override,
+            expected_revision=amule_revision,
+            require_gui=amule_require_gui,
         )
     return resolve_mfc_oracle_client(
         workspace_root,
@@ -1441,7 +1447,7 @@ def resolve_client2_control_exe(
 
     if identity_key != "amule":
         return None
-    availability = resolve_amule_stable_client(
+    availability = resolve_amule_client(
         workspace_root,
         executable_override=executable_override,
         control_override=override,
@@ -3059,7 +3065,7 @@ def observe_native_peer_browse(
         return None if page.get("status") == "pending" else page
 
     started_at = time.monotonic()
-    # Frozen aMule can still be answering the 9,964-row fixture after two
+    # aMule can still be answering the 9,964-row fixture after two
     # minutes while the same connection continues to deliver file parts.
     completion_timeout = NATIVE_BROWSE_CATALOG_TIMEOUT_SECONDS if expected_catalog is not None else 30
     page = live_common.wait_for(
@@ -3778,6 +3784,7 @@ def observe_native_server_size_boundary(
     native = resolve_client2_availability(
         paths.workspace_root, args.configuration, args.client2_app_exe,
         args.client2_identity, args.client2_control_exe,
+        amule_revision=args.amule_revision,
     )
     if native.executable is None or (args.client2_identity == "amule" and native.control_executable is None):
         raise RuntimeError(f"Could not resolve the native boundary oracle: {native.reason}")
@@ -4786,6 +4793,8 @@ def main(argv: list[str] | None = None) -> int:
             args.client2_app_exe,
             args.client2_identity,
             args.client2_control_exe,
+            amule_revision=args.amule_revision,
+            amule_require_gui=verify_amule_browse and verify_reverse_browse,
         )
         if (
             not client2_availability.available
@@ -4803,10 +4812,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"{client2_availability.reason}."
             )
         # Publication uses the official daemon. Only the requester test needs wx controls.
-        if verify_amule_browse and verify_reverse_browse:
-            client2_app_exe = client2_app_exe.with_name("amule.exe")
-            if not client2_app_exe.is_file():
-                raise RuntimeError("The staged monolithic aMule GUI is required for native requester browse")
+        if client2_availability.gui_executable is not None:
+            client2_app_exe = client2_availability.gui_executable
             client2_availability = replace(client2_availability, executable=client2_app_exe)
         if args.client2_identity == "amule":
             # For the requester proof, reproduce the server-verified HighID
