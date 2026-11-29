@@ -55,8 +55,6 @@ DEFAULT_WATCH_INTERVAL_SECONDS = 60.0
 DEFAULT_GATE_TIMEOUT_SECONDS = 5 * 60 * 60
 DEFAULT_GATE_POLL_INTERVAL_SECONDS = 30.0
 WATCH_FAILURE_GRACE_SECONDS = 15.0
-OBSERVER_REPORT_READ_ATTEMPTS = 8
-OBSERVER_REPORT_READ_RETRY_SECONDS = 0.25
 STORAGE_FAILURE_FINDING = "campaign-storage-enforcement-failed"
 DIAGNOSTIC_WRITER_FAILURE_FINDINGS = frozenset(
     {
@@ -2405,28 +2403,12 @@ def current_observer_report(
         )
     if not (report_dir / "summary.json").is_file():
         return None
-    report = soak_report_summary.summarize_report(report_dir)
+    report = soak_report_summary.summarize_report(report_dir, wait_for_publication=True)
     if report.get("campaignId") != campaign_id:
         raise soak_report_summary.SoakReportSummaryError(
             "Observer report campaign does not match the persisted session."
         )
     return report
-
-
-def current_observer_report_with_retry(
-    manifest: dict[str, Any],
-    last_run: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Retries transient cross-file observer publication races strictly."""
-
-    for attempt in range(OBSERVER_REPORT_READ_ATTEMPTS):
-        try:
-            return current_observer_report(manifest, last_run)
-        except soak_report_summary.SoakReportSummaryError:
-            if attempt + 1 >= OBSERVER_REPORT_READ_ATTEMPTS:
-                raise
-            time.sleep(OBSERVER_REPORT_READ_RETRY_SECONDS)
-    raise AssertionError("observer report retry loop exhausted unexpectedly")
 
 
 def parity_gate_status(paths: ControlPaths) -> dict[str, Any]:
@@ -2452,7 +2434,7 @@ def parity_gate_status(paths: ControlPaths) -> dict[str, Any]:
         }
     last_run = load_json(paths.last_run_manifest)
     try:
-        report = current_observer_report_with_retry(manifest, last_run)
+        report = current_observer_report(manifest, last_run)
     except Exception as error:  # noqa: BLE001 - exact gate read failures are output data
         return {
             "schema": GATE_STATUS_SCHEMA,
@@ -2792,7 +2774,7 @@ def session_status(
     observer_report = None
     observer_report_error = None
     try:
-        observer_report = current_observer_report_with_retry(manifest, last_run)
+        observer_report = current_observer_report(manifest, last_run)
     except Exception as error:  # noqa: BLE001 - invalid evidence must remain visible in status
         observer_report_error = {
             "type": type(error).__name__[:128],

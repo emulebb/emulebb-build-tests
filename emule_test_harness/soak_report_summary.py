@@ -15,6 +15,9 @@ from . import converged_observer_state, observer_action_report, soak_action_diff
 SCHEMA = "emulebb-build-tests.converged-soak-report.v3"
 CONSISTENCY_ATTEMPTS = 5
 CONSISTENCY_RETRY_SECONDS = 0.1
+# Keep the controller's publication grace period with one retry loop.
+LIVE_CONSISTENCY_ATTEMPTS = 21
+LIVE_CONSISTENCY_RETRY_SECONDS = 0.25
 
 CHECKPOINT_RE = re.compile(
     r"\[soak\] checkpoint: packets rust=(?P<rust>\d+) mfc=(?P<mfc>\d+) actions=(?P<actions>\d+)"
@@ -66,33 +69,27 @@ def load_checkpoint_reports(report_dir: Path) -> list[dict[str, Any]]:
     return sorted(reports, key=lambda report: str(report["ts_utc"]))
 
 
-def parse_checkpoint_lines(log_path: Path | None) -> list[dict[str, int]]:
-    """Extracts packet/action checkpoint counters from the runner log."""
+def read_runner_log(log_path: Path | None) -> tuple[int, dict[str, int] | None, bool]:
+    """Scan optional stdout once for checkpoint count, latest counters and finish marker."""
 
-    if log_path is None or not log_path.is_file():
-        return []
-    checkpoints: list[dict[str, int]] = []
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        match = CHECKPOINT_RE.search(line)
-        if match is None:
-            continue
-        checkpoints.append(
-            {
-                "rustPackets": int(match.group("rust")),
-                "mfcPackets": int(match.group("mfc")),
-                "actions": int(match.group("actions")),
-            }
-        )
-    return checkpoints
-
-
-def log_finished(log_path: Path | None) -> bool:
-    """Returns true when the runner log includes the final-summary marker."""
-
-    if log_path is None or not log_path.is_file():
-        return False
-    text = log_path.read_text(encoding="utf-8", errors="replace")
-    return "[soak] final summary:" in text
+    count = 0
+    latest = None
+    finished = False
+    if log_path is not None and log_path.is_file():
+        try:
+            with log_path.open(encoding="utf-8", errors="replace") as log:
+                for line in log:
+                    if match := CHECKPOINT_RE.search(line):
+                        count += 1
+                        latest = {
+                            "rustPackets": int(match.group("rust")),
+                            "mfcPackets": int(match.group("mfc")),
+                            "actions": int(match.group("actions")),
+                        }
+                    finished = finished or "[soak] final summary:" in line
+        except FileNotFoundError:
+            pass  # The optional log may rotate between the check and open.
+    return count, latest, finished
 
 
 def _counter_dict(counter: Counter[str]) -> dict[str, int]:
@@ -383,7 +380,10 @@ def summarize_action_report_inventory(
 
 
 def summarize_checkpoints(
-    checkpoint_reports: list[dict[str, Any]], log_checkpoints: list[dict[str, int]]
+    checkpoint_reports: list[dict[str, Any]],
+    *,
+    log_count: int,
+    last_log_counters: dict[str, int] | None,
 ) -> dict[str, Any]:
     """Builds bounded current writer evidence from retained checkpoints."""
 
@@ -395,8 +395,8 @@ def summarize_checkpoints(
             "lastPacketRecords": None,
             "maxPacketRecords": {"rust": 0, "mfc": 0},
             "lastDiagnosticWriters": None,
-            "logCount": len(log_checkpoints),
-            "lastLogCounters": log_checkpoints[-1] if log_checkpoints else None,
+            "logCount": log_count,
+            "lastLogCounters": last_log_counters,
         }
 
     last = checkpoint_reports[-1]
@@ -413,8 +413,8 @@ def summarize_checkpoints(
             for client in ("rust", "mfc")
         },
         "lastDiagnosticWriters": copy.deepcopy(last["diagnosticWriters"]),
-        "logCount": len(log_checkpoints),
-        "lastLogCounters": log_checkpoints[-1] if log_checkpoints else None,
+        "logCount": log_count,
+        "lastLogCounters": last_log_counters,
     }
 
 
@@ -516,7 +516,7 @@ def _validate_retained_stream(
 
 
 def _load_consistent_report_inputs(
-    report_dir: Path,
+    report_dir: Path, *, wait_for_publication: bool,
 ) -> tuple[
     dict[str, Any],
     list[dict[str, Any]],
@@ -524,52 +524,55 @@ def _load_consistent_report_inputs(
     dict[str, Any],
     dict[str, Any],
 ]:
-    last_error: Exception | None = None
-    for attempt in range(CONSISTENCY_ATTEMPTS):
-        before = converged_observer_state.validate_state(
-            read_json(report_dir / "summary.json")
-        )
+    attempts, delay = (
+        (LIVE_CONSISTENCY_ATTEMPTS, LIVE_CONSISTENCY_RETRY_SECONDS)
+        if wait_for_publication
+        else (CONSISTENCY_ATTEMPTS, CONSISTENCY_RETRY_SECONDS)
+    )
+    summary_path = report_dir / "summary.json"
+    for attempt in range(attempts):
         try:
+            before = converged_observer_state.validate_state(read_json(summary_path))
             actions = load_action_reports(report_dir)
             checkpoints = load_checkpoint_reports(report_dir)
-            after = converged_observer_state.validate_state(
-                read_json(report_dir / "summary.json")
-            )
-            if before != after:
-                raise SoakReportSummaryError(
-                    "Observer state changed while loading its retained window."
-                )
             action_inventory = _validate_retained_stream(
                 report_dir=report_dir,
-                state=after,
+                state=before,
                 stream="actions",
                 reports=actions,
             )
             checkpoint_inventory = _validate_retained_stream(
                 report_dir=report_dir,
-                state=after,
+                state=before,
                 stream="checkpoints",
                 reports=checkpoints,
             )
+            if before != read_json(summary_path):
+                raise SoakReportSummaryError(
+                    "Observer state changed while loading its retained window."
+                )
             return (
-                after,
+                before,
                 actions,
                 checkpoints,
                 action_inventory,
                 checkpoint_inventory,
             )
         except (OSError, RuntimeError, ValueError) as error:
-            last_error = error
-            if attempt + 1 < CONSISTENCY_ATTEMPTS:
-                time.sleep(CONSISTENCY_RETRY_SECONDS)
-                continue
-            break
-    raise SoakReportSummaryError(
-        "Could not load one consistent observer state and retained window."
-    ) from last_error
+            if attempt + 1 == attempts:
+                raise SoakReportSummaryError(
+                    "Could not load one consistent observer state and retained window."
+                ) from error
+            time.sleep(delay)
+    raise AssertionError("Observer report retry policy requires at least one attempt.")
 
 
-def summarize_report(report_dir: Path, *, log_path: Path | None = None) -> dict[str, Any]:
+def summarize_report(
+    report_dir: Path,
+    *,
+    log_path: Path | None = None,
+    wait_for_publication: bool = False,
+) -> dict[str, Any]:
     """Returns the sole current cumulative-plus-retained soak report."""
 
     (
@@ -578,18 +581,19 @@ def summarize_report(report_dir: Path, *, log_path: Path | None = None) -> dict[
         checkpoint_reports,
         action_inventory,
         checkpoint_inventory,
-    ) = _load_consistent_report_inputs(report_dir)
-    log_checkpoints = parse_checkpoint_lines(log_path)
+    ) = _load_consistent_report_inputs(report_dir, wait_for_publication=wait_for_publication)
+    log_count, last_log_counters, finished = read_runner_log(log_path)
     action_inventory["summary"] = summarize_actions(action_reports)
     action_inventory["pollProvenance"] = _poll_provenance(action_reports)
     checkpoint_inventory["summary"] = summarize_checkpoints(
         checkpoint_reports,
-        log_checkpoints,
+        log_count=log_count,
+        last_log_counters=last_log_counters,
     )
     return {
         "schema": SCHEMA,
         "campaignId": state["campaignId"],
-        "finished": log_finished(log_path),
+        "finished": finished,
         "parityGate": copy.deepcopy(state["parityGate"]),
         "observerState": state,
         "retainedWindow": {
