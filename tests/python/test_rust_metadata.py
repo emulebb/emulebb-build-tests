@@ -630,7 +630,9 @@ def test_canonical_settings_fixture_seeds_every_leaf_and_preserves_modes_and_rev
     assert rust_metadata.edit_app_settings(rust_repo(), database, {"transfers.maxConcurrentDownloads": None},
                                          reset=("network.nickname", "network.nat.backendOrder")) == 3
     assert rust_metadata.read_app_settings(database) == (3, defaults)
-    assert rust_metadata.edit_app_settings(rust_repo(), database, {"network.nickname": "eMule"}) == 4
+    assert rust_metadata.edit_app_settings(rust_repo(), database, {
+        "network.nickname": defaults["network"]["nickname"]["value"],
+    }) == 4
     assert rust_metadata.read_app_settings(database) == (4, defaults)
 
 
