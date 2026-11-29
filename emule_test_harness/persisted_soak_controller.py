@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing
 import copy
 from functools import wraps
 import hashlib
@@ -35,8 +35,9 @@ from . import (
     soak_storage,
     windows_processes,
 )
+from .bounded_process_output import DEFAULT_WATCH_MAX_BYTES, DEFAULT_WATCH_SEGMENTS, append_jsonl_record
 from .live_wire_inputs import LiveWireInputs, load_live_wire_inputs
-from .paths import get_workspace_output_root, path_is_relative_to
+from .paths import exclusive_file_lock, get_workspace_output_root, path_is_relative_to
 from .vm_guest_profiles import api_data, http_json
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -51,8 +52,6 @@ RUN_TO_GATE_SCHEMA = "emulebb.persisted-soak-run-to-gate.v1"
 WATCH_SCHEMA = "emulebb.persisted-soak-watch.v1"
 DEFAULT_CONTROL_BIND = "127.0.0.1"
 DEFAULT_WATCH_INTERVAL_SECONDS = 60.0
-DEFAULT_WATCH_MAX_BYTES = 8 * 1024 * 1024
-DEFAULT_WATCH_SEGMENTS = 4
 DEFAULT_GATE_TIMEOUT_SECONDS = 5 * 60 * 60
 DEFAULT_GATE_POLL_INTERVAL_SECONDS = 30.0
 WATCH_FAILURE_GRACE_SECONDS = 15.0
@@ -238,47 +237,13 @@ def transition_lock_path(paths: ControlPaths) -> Path:
     return paths.last_run_manifest.parents[2] / ".persisted-soak-controller.lock"
 
 
-@contextmanager
 def session_transition_lock(paths: ControlPaths):
     """Serializes start/stop transitions without retaining process ownership."""
 
     lock_path = transition_lock_path(paths)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+b")
-    locked = False
-    try:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            raise RuntimeError(
-                f"Another persisted-soak start/stop transition is active: {lock_path}"
-            ) from error
-        locked = True
-        yield
-    finally:
-        if locked:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+    return exclusive_file_lock(
+        lock_path, busy_message=f"Another persisted-soak start/stop transition is active: {lock_path}"
+    )
 
 
 def serialized_session_transition(paths_position: int):
@@ -2892,32 +2857,6 @@ def session_status(
     return result
 
 
-def rotated_path(path: Path, index: int) -> Path:
-    """Returns one numbered JSONL segment path."""
-
-    return path.with_name(f"{path.name}.{index}")
-
-
-def append_bounded_jsonl(path: Path, payload: dict[str, Any], *, max_bytes: int, segments: int) -> None:
-    """Appends one JSONL record and rotates a bounded number of segments."""
-
-    if max_bytes <= 0:
-        raise ValueError("max_bytes must be greater than zero.")
-    if segments <= 0:
-        raise ValueError("segments must be greater than zero.")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-    if path.is_file() and path.stat().st_size + len(encoded) > max_bytes:
-        rotated_path(path, segments).unlink(missing_ok=True)
-        for index in range(segments - 1, 0, -1):
-            source = rotated_path(path, index)
-            if source.exists():
-                source.replace(rotated_path(path, index + 1))
-        path.replace(rotated_path(path, 1))
-    with path.open("ab") as handle:
-        handle.write(encoded)
-
-
 def build_watch_sample(
     status: dict[str, Any] | None,
     storage: dict[str, Any],
@@ -3088,7 +3027,7 @@ def persist_watch_sample(
 ) -> None:
     """Persists one watch sample to both bounded history and heartbeat."""
 
-    append_bounded_jsonl(paths.watch_jsonl, sample, max_bytes=max_bytes, segments=segments)
+    append_jsonl_record(paths.watch_jsonl, sample, max_bytes=max_bytes, segments=segments)
     write_json_atomic(paths.watch_heartbeat, sample)
 
 
@@ -3103,7 +3042,7 @@ def persist_terminal_watch_sample(
 
     errors: list[str] = []
     try:
-        append_bounded_jsonl(paths.watch_jsonl, sample, max_bytes=max_bytes, segments=segments)
+        append_jsonl_record(paths.watch_jsonl, sample, max_bytes=max_bytes, segments=segments)
     except Exception as error:  # noqa: BLE001 - continue to the independent heartbeat sink
         errors.append(f"watchJsonl: {type(error).__name__}: {error}"[:1024])
     try:

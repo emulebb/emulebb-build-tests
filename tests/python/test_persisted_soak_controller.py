@@ -3050,19 +3050,6 @@ def test_stop_session_without_manifest_does_not_create_control_files(tmp_path: P
     assert not paths.watch_stop_file.exists()
 
 
-def test_append_bounded_jsonl_rotates_old_segments(tmp_path: Path) -> None:
-    path = tmp_path / "watch.jsonl"
-
-    controller.append_bounded_jsonl(path, {"sample": 1, "padding": "x" * 80}, max_bytes=100, segments=2)
-    controller.append_bounded_jsonl(path, {"sample": 2, "padding": "x" * 80}, max_bytes=100, segments=2)
-    controller.append_bounded_jsonl(path, {"sample": 3, "padding": "x" * 80}, max_bytes=100, segments=2)
-
-    assert json.loads(path.read_text(encoding="utf-8"))["sample"] == 3
-    assert json.loads(controller.rotated_path(path, 1).read_text(encoding="utf-8"))["sample"] == 2
-    assert json.loads(controller.rotated_path(path, 2).read_text(encoding="utf-8"))["sample"] == 1
-    assert not controller.rotated_path(path, 3).exists()
-
-
 def watch_status_payload() -> dict[str, object]:
     campaign_id = "20261025T120000Z"
     return {

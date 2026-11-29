@@ -2,15 +2,53 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import re
 from pathlib import Path
+from typing import Iterator
 
 WORKSPACE_NAME = "workspace"
 WORKSPACE_ROOT_ENV = "EMULEBB_WORKSPACE_ROOT"
 WORKSPACE_OUTPUT_ROOT_ENV = "EMULEBB_WORKSPACE_OUTPUT_ROOT"
 TEST_ARTIFACTS_DIR_NAME = "test-artifacts"
 TEST_REPORTS_DIR_NAME = "test-reports"
+
+
+@contextmanager
+def exclusive_file_lock(lock_path: Path, *, busy_message: str) -> Iterator[None]:
+    """Try to claim a shared lock file until the operation finishes."""
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError(busy_message) from error
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def make_file_token(value: str) -> str:

@@ -290,6 +290,11 @@ Persisted full-tunnel diagnostics soak:
 - run `python scripts\persisted-soak-control.py stop` to request canonical graceful teardown, including MFC preference restoration; only exact still-live launcher, observer, or watcher identities may receive the bounded forced fallback
 - controller state, output logs, watch heartbeat, and rotated watch JSONL stay under `EMULEBB_WORKSPACE_OUTPUT_ROOT\soak\control`; the controller never mutates hide.me settings or inherited workspace environment variables
 
+The dual-client and Rust-only watchers retain an active JSONL file and up to
+four numbered archives by default, with an 8 MiB limit per file. The Rust-only
+`watch-trend` command reads recent complete records across rotation. Detached
+Rust-only watches write each sample to history without duplicating it in stdout.
+
 Native Windows Rust/MFC parity campaign:
 
 - put exact download links and share roots in the two ignored `live-wire.local.*-fixtures.txt` files and configure only their filenames, capture selection, and forbidden roots under `native_parity` in ignored `live-wire-inputs.local.json`

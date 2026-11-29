@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness import converged_live_wire as clw
+from emule_test_harness.bounded_process_output import append_jsonl_record, read_jsonl_tail
 from emule_test_harness.diag_event_runs import select_latest_diag_run
 from emule_test_harness import hideme_split_tunnel
 from emule_test_harness import mfc_known_met, rust_native_fingerprint
@@ -5438,7 +5439,7 @@ def watch_once(args: argparse.Namespace) -> dict[str, object]:
     if vpn is not None:
         payload["vpn"] = vpn
     if getattr(args, "append_jsonl", False):
-        append_jsonl(args.watch_jsonl, payload)
+        append_jsonl_record(args.watch_jsonl, payload)
         write_watch_heartbeat(args.watch_heartbeat, payload)
     if getattr(args, "report", "full") == "brief":
         report_args = argparse.Namespace(
@@ -5451,15 +5452,6 @@ def watch_once(args: argparse.Namespace) -> dict[str, object]:
         trend = watch_trend(argparse.Namespace(watch_jsonl=args.watch_jsonl, limit=report_args.limit))
         return watch_brief_from_record(payload, report_args, trend)
     return payload
-
-
-def append_jsonl(path: Path, payload: dict[str, object]) -> None:
-    """Appends one JSON record to a retained soak evidence file."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(payload, sort_keys=True))
-        handle.write("\n")
 
 
 def write_watch_heartbeat(path: Path, payload: dict[str, object]) -> None:
@@ -5570,10 +5562,11 @@ def watch_loop(args: argparse.Namespace) -> dict[str, object]:
             last_result = watch_once(args)
         except Exception as error:
             last_result = watch_sample_error_result(error)
-        append_jsonl(args.watch_jsonl, last_result)
+        append_jsonl_record(args.watch_jsonl, last_result)
         write_watch_heartbeat(args.watch_heartbeat, last_result)
         sample_count += 1
-        print(json.dumps(last_result, sort_keys=True), flush=True)
+        if not args.quiet:
+            print(json.dumps(last_result, sort_keys=True), flush=True)
         if args.max_samples > 0 and sample_count >= args.max_samples:
             break
         time.sleep(args.watch_interval_seconds)
@@ -5601,6 +5594,7 @@ def start_watch_loop(args: argparse.Namespace) -> dict[str, object]:
         "--api-key",
         args.api_key,
         "watch-loop",
+        "--quiet",
         "--output-dir",
         str(args.output_dir),
         "--stale-seconds",
@@ -5745,50 +5739,10 @@ def stop_profile_watch_loop(args: argparse.Namespace) -> dict[str, object]:
 
 
 def latest_jsonl_record(path: Path) -> dict[str, object] | None:
-    """Returns the last JSONL record from a retained evidence file."""
+    """Return the most recent complete watch record."""
 
-    if not path.exists():
-        return None
-    with path.open("rb") as handle:
-        size = path.stat().st_size
-        if size > 1_000_000:
-            handle.seek(-1_000_000, os.SEEK_END)
-            handle.readline()
-        lines = handle.read().decode("utf-8", errors="replace").splitlines()
-    for line in reversed(lines):
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
-
-
-def jsonl_tail_records(path: Path, *, limit: int, max_bytes: int = 1_000_000) -> list[dict[str, object]]:
-    """Returns up to ``limit`` retained JSONL records from the end of a file."""
-
-    if limit <= 0 or not path.exists():
-        return []
-    with path.open("rb") as handle:
-        size = path.stat().st_size
-        if size > max_bytes:
-            handle.seek(-max_bytes, os.SEEK_END)
-            handle.readline()
-        lines = handle.read().decode("utf-8", errors="replace").splitlines()
-    records: list[dict[str, object]] = []
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            records.append(parsed)
-    return records[-limit:]
+    records = read_jsonl_tail(path, limit=1)
+    return records[0] if records else None
 
 
 def parse_iso_timestamp(timestamp: object) -> datetime | None:
@@ -6148,7 +6102,7 @@ def compact_rust_ed2k_offer_summary(summary: dict[str, object]) -> dict[str, obj
 def watch_trend(args: argparse.Namespace) -> dict[str, object]:
     """Summarizes retained soak watch JSONL counters over a bounded window."""
 
-    records = jsonl_tail_records(args.watch_jsonl, limit=args.limit)
+    records = read_jsonl_tail(args.watch_jsonl, limit=args.limit)
     timestamps = [parse_iso_timestamp(record.get("timestampUtc")) for record in records]
     timestamps = [timestamp for timestamp in timestamps if timestamp is not None]
     elapsed_seconds = (timestamps[-1] - timestamps[0]).total_seconds() if len(timestamps) >= 2 else 0.0
@@ -7156,6 +7110,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=output_root() / "soak" / "parity-monitor" / "rust-soak-watch.stop",
     )
     add_watch_evidence_args(watch_loop_parser)
+    watch_loop_parser.add_argument("--quiet", action="store_true", help="Write samples to history without printing each one.")
     watch_loop_parser.set_defaults(func=watch_loop)
 
     start_watch_loop_parser = sub.add_parser("start-watch-loop", help="Start detached repeated soak checks.")
