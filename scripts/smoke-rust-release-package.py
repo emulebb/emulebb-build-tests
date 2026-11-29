@@ -2,8 +2,8 @@
 """Smoke local transfers, restart, resources and embedded WebUI from native artifacts.
 
 This uses fresh, local-only, non-autoconnecting profiles on the native runner.
-It never installs a package into the runner's system directories or launches
-the managed ED2K server.
+The default extracts packages. The explicit installed Linux mode exercises
+the package manager in a disposable guest.
 """
 
 from __future__ import annotations
