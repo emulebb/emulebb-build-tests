@@ -81,13 +81,24 @@ def _require_download_batch(document: dict, download_id: str) -> None:
         raise RuntimeError("WebUI download action did not accept the captured job")
 
 
+class FileLinkBrowserFailure(RuntimeError):
+    """Carry the stable first failure phase without exposing Playwright details."""
+
+    def __init__(self, phase: str, code: str):
+        super().__init__("Bundled WebUI file-link confirmation proof failed")
+        self.phase = phase
+        self.code = code
+
+
 def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
                            file_hash: str, size_bytes: int, cleanup_evidence: dict,
-                           timeout_seconds: float = 30) -> dict:
+                           timeout_seconds: float = 30, progress: dict | None = None) -> dict:
     """Exercise the real handoff form; inspect actual requests and persisted rows."""
     timeout = int(timeout_seconds * 1000)
     posts = []
     download_id = None
+    if progress is None:
+        progress = {}
 
     def observe(request):
         if request.method == "POST" and urlparse(request.url).path == "/api/v1/downloads":
@@ -100,6 +111,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
     def identities(items):
         return sorted((item.get("id"), item.get("hash", "").lower(), item.get("sizeBytes")) for item in items)
 
+    progress["phase"] = "baseline"
     baseline = rows()
     if any(item.get("hash", "").lower() == file_hash for item in baseline):
         raise RuntimeError("File-link proof requires its own absent transfer hash")
@@ -108,6 +120,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
     from .rust_local_ed2k import request_json
 
     try:
+        progress["phase"] = "sign-in"
         page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
         page.get_by_role("heading", name="Connect to the local daemon").wait_for(timeout=timeout)
         if identities(rows()) != identities(baseline) or posts:
@@ -118,11 +131,13 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         field.wait_for(timeout=timeout)
         if field.input_value() != link or identities(rows()) != identities(baseline) or posts:
             raise RuntimeError("File-link sign-in lost its prefill or silently queued a transfer")
+        progress["phase"] = "cancel"
         page.get_by_role("button", name="Cancel links", exact=True).click(timeout=timeout)
         page.wait_for_function("location.hash === ''", timeout=timeout)
         if field.input_value() or identities(rows()) != identities(baseline) or posts:
             raise RuntimeError("File-link cancellation retained input or queued a transfer")
 
+        progress["phase"] = "confirm"
         page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
         field = page.get_by_label("eD2K links", exact=True)
         field.wait_for(timeout=timeout)
@@ -156,7 +171,9 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
                 return items
             return None
 
+        progress["phase"] = "verify-persistence"
         _wait_for_api("confirmed file-link transfer", timeout_seconds, confirmed)
+        progress["phase"] = "repeat-navigation"
         page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
         page.get_by_label("eD2K links", exact=True).wait_for(timeout=timeout)
         page.wait_for_timeout(1000)
@@ -187,6 +204,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
             errors.append(type(error).__name__)
         cleanup_evidence.update(status="failed" if errors else "passed", errorTypes=errors)
         if errors and not active_failure:
+            progress["phase"] = "cleanup"
             raise RuntimeError("File-link proof cleanup failed")
 
 
@@ -194,30 +212,52 @@ def run_file_link_browser_proof(*, base_url: str, api_key: str, link: str, file_
                                 size_bytes: int, report_path: Path, identity: dict) -> dict:
     """Use the installed test browser against the source-bound bundled WebUI."""
     report = {"schema": "emulebb-rust.webui-file-link-proof/1", "status": "failed", "buildIdentity": identity}
+    progress = {"phase": "identity"}
+
+    def close_resource(close):
+        # WHY: a failed close cannot replace the first browser failure.
+        failed = sys.exc_info()[0] is not None
+        if not failed:
+            progress["phase"] = "cleanup"
+        try:
+            close()
+        except Exception:
+            if not failed:
+                raise
+
     try:
-        from playwright.sync_api import sync_playwright
         app = api_data(base_url, "app", api_key)
         if any(app.get(key) != value for key, value in identity.items()):
             raise RuntimeError("File-link browser proof source identity differs")
+        progress["phase"] = "browser-launch"
+        from playwright.sync_api import sync_playwright
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             try:
+                progress["phase"] = "browser-context"
                 context = browser.new_context()
                 try:
                     report["confirmation"] = file_link_confirmation(context.new_page(), base_url=base_url,
                         api_key=api_key, link=link, file_hash=file_hash, size_bytes=size_bytes,
-                        cleanup_evidence=report.setdefault("cleanup", {}))
+                        cleanup_evidence=report.setdefault("cleanup", {}), progress=progress)
                 finally:
-                    context.close()
+                    close_resource(context.close)
             finally:
-                browser.close()
+                close_resource(browser.close)
         report["status"] = "passed"
         return report
     except Exception as error:
         # Browser errors can contain form values or URLs. Retain only the type;
         # the app's generated credential must never enter proof artifacts.
         report["errorType"] = type(error).__name__
-        raise RuntimeError("Bundled WebUI file-link confirmation proof failed") from None
+        report["failurePhase"] = progress["phase"]
+        if progress["phase"] == "cleanup":
+            code = "file-link-browser-cleanup"
+        elif report["errorType"] == "TimeoutError":
+            code = "file-link-browser-timeout"
+        else:
+            code = "file-link-browser-failed"
+        raise FileLinkBrowserFailure(progress["phase"], code) from None
     finally:
         report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 

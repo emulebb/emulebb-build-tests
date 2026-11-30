@@ -42,6 +42,17 @@ def test_api_key_meets_daemon_production_validation() -> None:
     assert not any(character.isspace() for character in module.API_KEY)
 
 
+def test_category_failure_exposes_stage_without_private_exception_text() -> None:
+    module = load_module()
+    failure = module.CategoryPersistenceError("restart-and-durable-accounting",
+                                              TimeoutError("synthetic-private"), graceful=True)
+    assert failure.evidence == {
+        "status": "failed", "stage": "restart-and-durable-accounting",
+        "errorKind": "timeout", "gracefulTeardown": True,
+    }
+    assert "synthetic-private" not in str(failure)
+
+
 def retained_scale_subject(tmp_path, monkeypatch):
     from types import SimpleNamespace
     module = load_module()

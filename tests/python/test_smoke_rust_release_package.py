@@ -19,6 +19,22 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_failure_receipt_omits_exception_details_and_cannot_overwrite(tmp_path):
+    destination = tmp_path / "failure.json"
+    failure = TimeoutError("private daemon detail")
+    failure.package_smoke_diagnostics = {"phase": "parallel-transfer-completion",
+                                         "lastRead": {"path": "/status", "errorType": "TimeoutError"}}
+    options = dict(error=failure, asset="fixture.zip", digest="a" * 64,
+                   source_sha="b" * 40, harness_sha="c" * 40)
+    smoke._write_smoke_failure(destination, **options)
+    raw = destination.read_text(encoding="utf-8")
+    assert "private daemon detail" not in raw
+    assert json.loads(raw)["phase"] == "parallel-transfer-completion"
+    assert json.loads(raw)["lastRead"]["path"] == "/status"
+    with pytest.raises(FileExistsError):
+        smoke._write_smoke_failure(destination, **options)
+
+
 @pytest.mark.parametrize(("suffix", "manager"), [(".deb", "apt-get"), (".rpm", "dnf")])
 def test_installed_package_removal_preserves_profile(tmp_path, monkeypatch, suffix, manager):
     asset = tmp_path / ("candidate" + suffix)
@@ -516,16 +532,19 @@ def test_download_delivery_rejects_none_ownership_even_with_matching_bytes(monke
                                               expected_sha256=smoke.file_sha256(delivered)) is None
 
 
-def test_linux_appimage_restores_owner_execute_bit(monkeypatch, tmp_path) -> None:
+def test_linux_appimage_restores_owner_execute_bit_on_its_disposable_copy(monkeypatch, tmp_path) -> None:
     asset = tmp_path / "package.AppImage"
     asset.write_bytes(b"appimage")
     chmod_calls = []
 
     def fake_chmod(path, mode):
+        assert path != asset, "The retained AppImage can be on a read-only filesystem"
         chmod_calls.append((path, mode))
 
     def fake_run(command, *, cwd, **_kwargs):
-        assert command == [str(asset), "--appimage-extract"]
+        executable = cwd / asset.name
+        assert command == [str(executable), "--appimage-extract"]
+        assert executable.read_bytes() == asset.read_bytes()
         package = cwd / "squashfs-root" / "usr" / "lib" / "emulebb-rust"
         package.mkdir(parents=True)
         (cwd / "squashfs-root" / "AppRun").write_text("launcher", encoding="utf-8")
@@ -544,7 +563,8 @@ def test_linux_appimage_restores_owner_execute_bit(monkeypatch, tmp_path) -> Non
     )
 
     assert report == {"status": "passed"}
-    assert chmod_calls == [(asset, asset.stat().st_mode | stat.S_IXUSR)]
+    executable = smoke_root / "appimage" / asset.name
+    assert chmod_calls == [(executable, executable.stat().st_mode | stat.S_IXUSR)]
 
 
 def partial_details(*, size=12, verified=True, state="stopped", intent="stopped"):
@@ -1001,7 +1021,7 @@ def test_parallel_resources_preserve_budget_and_fixed_burst_contract(fault):
                                   "dirty-harness-before", "dirty-harness-during", "harness-head-change",
                                   "wrong-runtime-source", "wrong-runtime-channel", "capture-ok",
                                   "capture-tampered", "capture-not-created"])
-def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(monkeypatch, tmp_path, fault):
+def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(monkeypatch, tmp_path, capsys, fault):
     version = "0.1.0-beta.2"
     asset = tmp_path / f"emulebb-rust-v{version}-windows-x64.zip"
     asset.write_bytes(b"synthetic Windows package")
@@ -1085,6 +1105,10 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
         assert result["results"][0]["assetSha256"] == smoke.file_sha256(asset)
         assert result["results"][0]["packageManifestSha256"] == smoke.file_sha256(manifest_path)
         assert ("publicWebuiCapture" in result["results"][0]) == capture
+    progress = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert all(item["asset"] == asset.name and item["phase"] == "packaged-lifecycle" for item in progress)
+    expected = (["running", "passed"] if len(harness_checks) == 2 else ["running"]) if launches else []
+    assert [item["status"] for item in progress] == expected
 
 
 @pytest.mark.parametrize("missing", ["--render-webui", "--expected-channel", "--report-path"])

@@ -93,7 +93,8 @@ def test_initial_controls_relaunch_only_once_for_an_owned_invisible_activity(mon
             raise subject.DeviceUiUnavailable("app-not-visible")
 
     def exercise():
-        subject._wait_for_initial_controls(wait, None, lambda: relaunches.append(True), recovery)
+        subject._wait_for_initial_controls(wait, None, lambda: relaunches.append(True), recovery,
+                                           observed_hierarchy=lambda: "other")
 
     if returns:
         exercise()
@@ -104,39 +105,99 @@ def test_initial_controls_relaunch_only_once_for_an_owned_invisible_activity(mon
         assert "appControlsReturned" not in recovery
     assert waits == ["Stopped", "Stopped"]
     assert relaunches == [True]
-    assert recovery["firstVisibility"] == facts
+    assert recovery["firstVisibility"] == {**facts, "hierarchyOwner": "other"}
 
 
-def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("outcome", ["not-run", "relaunch-failed", "controls-wait-failed"])
+def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tmp_path, monkeypatch, outcome):
     peer, admitted = guest(tmp_path, monkeypatch)
+    eligible = outcome != "not-run"
+    owned = subject.APPLICATION_ID
+    activity = owned + "/" + owned + ".MainActivity" if eligible else "synthetic.private/.Home"
+    relaunched = False
+
     def command(*arguments, **kwargs):
+        nonlocal relaunched
         args = arguments[2:]
         result = peer.command(*arguments, **kwargs)
         if args[:3] == ('shell', 'am', 'start'):
+            if "-S" in args:
+                relaunched = True
+                if outcome == "relaunch-failed":
+                    raise RuntimeError("synthetic-private-launch-error")
             return 'Status: ok\nprivate-launch-data'
         if args[:2] == ('shell', 'cat') and '/emulebb-apk-ui-' in args[-1]:
-            return '<hierarchy><node resource-id="com.android.launcher:id/workspace"/></hierarchy>'
+            return ('<hierarchy/>' if relaunched else
+                    '<hierarchy><node package="synthetic.private" text="private-credential"/></hierarchy>')
         if args == ('shell', 'dumpsys', 'window', 'policy'):
             return 'mKeyguardShowing=false\nprivate-data'
         if args == ('shell', 'dumpsys', 'activity', 'activities'):
-            return 'topResumedActivity=ActivityRecord{a u0 other.package/.Home t1}\nprivate-data'
+            return f'topResumedActivity=ActivityRecord{{a u0 {activity} t1}}\nprivate-data'
         if args == ('shell', 'dumpsys', 'window', 'windows'):
-            return 'Window #0 Window{a u0 other.package/.Home}:\nprivate-data'
+            return f'Window #0 Window{{a u0 {activity}}}:\nmCurrentFocus=Window{{b u0 synthetic.private/.Overlay}}\nprivate-data'
         if args == ('shell', 'pidof', subject.APPLICATION_ID):
             return '1234'
         return result
-    with pytest.raises(subject.DeviceUiUnavailable):
+
+    with pytest.raises(RuntimeError if outcome == "relaunch-failed" else subject.DeviceUiUnavailable):
         subject.exercise(command, admitted, report_dir=tmp_path)
     result = json.loads((tmp_path / 'apk-lifecycle.json').read_text())
-    assert result['failure']['code'] == 'app-not-visible'
-    assert result['failure']['initialLaunch'] == {'result': 'ok', 'resumed': 'other', 'window': 'absent',
-                                                  'process': 'present', 'keyguard': 'hidden'}
+    failure = result["failure"]
+    facts = {"resumed": "owned" if eligible else "other", "window": "present" if eligible else "absent",
+             "process": "present", "keyguard": "hidden"}
+    assert failure["code"] == ("other" if outcome == "relaunch-failed" else "app-not-visible")
+    if outcome == "relaunch-failed":
+        assert "initialLaunch" not in failure
+    else:
+        assert failure["initialLaunch"] == {"result": "ok", **facts}
+    expected = {"ran": eligible,
+                "decision": "relaunch-owned-activity" if eligible else "visibility-not-qualified",
+                "result": outcome, "firstVisibility": {**facts, "windowFocus": "other", "hierarchyOwner": "other"}}
+    if outcome == "controls-wait-failed":
+        expected["postRelaunchHierarchyOwner"] = "empty"
+    assert failure["visibilityRecovery"] == expected
     cleanup = next(index for index, call in enumerate(peer.calls) if call[2:5] == ('shell', 'am', 'force-stop'))
-    assert all(next(index for index, call in enumerate(peer.calls) if call[2:] == command) < cleanup for command in (
+    assert all(len(indices := [index for index, call in enumerate(peer.calls) if call[2:] == command]) == 1
+               and indices[0] < cleanup for command in (
         ('shell', 'dumpsys', 'activity', 'activities'), ('shell', 'dumpsys', 'window', 'windows'),
         ('shell', 'pidof', subject.APPLICATION_ID)))
-    assert sum(call[2:5] == ('shell', 'am', 'start') for call in peer.calls) == 1
+    assert sum(call[2:5] == ('shell', 'am', 'start') for call in peer.calls) == 1 + eligible
     assert 'private' not in json.dumps(result)
+
+
+def test_startup_routes_distinguish_framework_state_kernel_state_and_unavailable():
+    from subprocess import TimeoutExpired
+
+    def shell(*args):
+        if args == ("dumpsys", "connectivity"):
+            return "Active default network: none\nprivate-network-data"
+        if args == ("ip", "-4", "route", "show", "table", "main", "default"):
+            return "default via private-gateway dev private-interface"
+        raise TimeoutExpired("private-route-command", 3)
+
+    assert subject._startup_routes(shell) == {
+        "frameworkDefault": "absent", "kernelIpv4MainDefault": "present",
+        "kernelIpv6MainDefault": "unavailable",
+    }
+
+
+def test_startup_routes_do_not_treat_oversize_or_ambiguous_output_as_absence():
+    replies = iter(("Active default network: none\nActive default network: 12",
+                    "z" * 65537, ""))
+    assert subject._startup_routes(lambda *args: next(replies)) == {
+        "frameworkDefault": "unavailable", "kernelIpv4MainDefault": "unavailable",
+        "kernelIpv6MainDefault": "absent",
+    }
+
+
+def test_lifecycle_projects_typed_browser_failure_phase():
+    from emule_test_harness.rust_webui_live_proof import FileLinkBrowserFailure
+
+    error = FileLinkBrowserFailure("verify-persistence", "file-link-browser-timeout")
+    assert subject._lifecycle_failure(error, "file-link-webui-confirmation", {}) == {
+        "stage": "file-link-webui-confirmation", "code": "file-link-browser-timeout",
+        "fileLinkBrowser": {"phase": "verify-persistence"},
+    }
 
 
 @pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
@@ -163,7 +224,7 @@ def test_trusted_case_contract_rejects_implicit_or_future_api_coverage(api):
 def payload(tmp_path, mutate=lambda value: None):
     apk = tmp_path / "application.apk"
     apk.write_bytes(b"synthetic signed APK")
-    value = {"schema": "emulebb.android.apk-package/1", "status": "passed",
+    value = {"schema": "emulebb.android.apk-package/2", "status": "passed",
              "source": {"emulebbRust": {"commit": SOURCE}}, "applicationId": subject.APPLICATION_ID,
              "minSdk": 31, "targetSdk": 37, "debug": False, "versionCode": 42,
              "buildIdentity": {"sourceRevision": SOURCE, "version": "0.1.0-test", "channel": "development"},
@@ -198,7 +259,8 @@ def test_debug_smoke_admits_only_the_requested_abi_and_signer(tmp_path):
         subject.admit_payload(tmp_path, "manifest.json", **options)
 
 
-@pytest.mark.parametrize("field,value", [("status", "failed"), ("applicationId", "org.example.other"),
+@pytest.mark.parametrize("field,value", [("schema", "emulebb.android.apk-package/1"),
+    ("status", "failed"), ("applicationId", "org.example.other"),
     ("minSdk", 34), ("targetSdk", 34), ("signerSha256", "unsigned"),
     ("versionCode", None), ("versionCode", True), ("versionCode", 0), ("versionCode", 2_100_000_001)])
 def test_wrong_publication_contract_is_rejected(tmp_path, field, value):
@@ -577,6 +639,9 @@ def test_initial_owned_guest_wakes_and_dismisses_only_insecure_keyguard_before_u
         result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
         assert result["runtimeExecution"] == "not-run"
         assert display["firstUiRead"] == (True, True)
+        assert result["failure"]["visibilityRecovery"] == {
+            "ran": False, "decision": "not-visibility-failure", "result": "not-run",
+        }
         assert not any(call[2:5] == ("shell", "input", "tap") or call[2:5] == ("shell", "input", "swipe") for call in peer.calls)
     else:
         result = subject.exercise(command, admitted, report_dir=tmp_path)
@@ -727,7 +792,7 @@ def test_permission_changes_that_close_activity_require_real_launcher_reopen(tmp
     assert result["status"] == "passed" and len(closures) >= (8 if api >= 33 else 5)
 
 
-@pytest.mark.parametrize("failure", [None, "autostart", "invalid", "browser", "android-resolver", "modern-resolver", "enqueue", "browser-proof", "history-tail"])
+@pytest.mark.parametrize("failure", [None, "autostart", "invalid", "browser", "android-resolver", "modern-resolver", "enqueue", "browser-proof", "browser-timeout", "history-tail"])
 @pytest.mark.parametrize("paged_history", [False, True])
 def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmation(tmp_path, monkeypatch, failure, paged_history):
     from emule_test_harness import rust_local_ed2k, rust_webui_live_proof
@@ -771,6 +836,8 @@ def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmat
         assert kwargs["api_key"] == peer.key and kwargs["file_hash"] == "00112233445566778899aabbccddeeff"
         assert kwargs["size_bytes"] == 1 and kwargs["identity"] == admitted["buildIdentity"]
         browser_calls.append(kwargs["link"])
+        if failure == "browser-timeout":
+            raise rust_webui_live_proof.FileLinkBrowserFailure("confirm", "file-link-browser-timeout")
         return {"status": "failed" if failure == "browser-proof" else "passed"}
 
     monkeypatch.setattr(rust_local_ed2k, "request_json", request)
@@ -778,12 +845,16 @@ def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmat
     if failure:
         messages = {"autostart": "expected service state", "invalid": "malformed or unsupported",
                     "browser": "installed guest default browser", "enqueue": "silently changed", "history-tail": "silently changed",
-                    "browser-proof": "did not finish cleanly", "android-resolver": "installed guest default browser",
+                    "browser-proof": "did not finish cleanly", "browser-timeout": "confirmation proof failed",
+                    "android-resolver": "installed guest default browser",
                     "modern-resolver": "installed guest default browser"}
         with pytest.raises(RuntimeError, match=messages[failure]):
             subject.exercise(command, admitted, report_dir=tmp_path, qualify_file_links=True)
         result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
         assert result["status"] == result["fileLinks"]["status"] == "failed"
+        if failure == "browser-timeout":
+            assert result["failure"]["code"] == "file-link-browser-timeout"
+            assert result["failure"]["fileLinkBrowser"] == {"phase": "confirm"}
         if resolver:
             assert not browser_calls
             assert "native-browser-dispatch-without-enqueue" not in {case["name"] for case in result["fileLinks"]["cases"]}
@@ -1462,6 +1533,58 @@ def test_initial_failed_service_uses_existing_ui_error_without_relaunch_or_repla
     assert len([args for args in peer.calls if args[2:5] == ("shell", "am", "start")]) == 1
     assert [args[2:] for args in peer.calls if args[2:5] == ("shell", "input", "tap")] == [("shell", "input", "tap", "50", "550")]
     assert "synthetic-private" not in json.dumps(result) and peer.key not in json.dumps(result)
+
+
+def test_initial_network_wait_captures_route_facts_before_cleanup(tmp_path, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    peer, admitted = guest(tmp_path, monkeypatch)
+    peer.api = 31
+    start_seen = False
+    probes = []
+    answers = {
+        ("dumpsys", "connectivity"): "Active default network: none\nsensitive",
+        ("ip", "-4", "route", "show", "table", "main", "default"): "default via private-gateway",
+        ("ip", "-6", "route", "show", "table", "main", "default"): "",
+    }
+
+    def command(*args, **kwargs):
+        nonlocal start_seen
+        raw = peer.command(*args, **kwargs)
+        action = args[3:]
+        if action in answers:
+            probes.append((action, kwargs.get("timeout")))
+            return answers[action]
+        if args[2:6] == ("shell", "input", "tap", "50"):
+            start_seen = True
+        if start_seen and args[2:4] == ("shell", "cat") and "/emulebb-apk-ui-" in args[-1]:
+            root = ET.fromstring(raw)
+            for node in root:
+                if node.get("resource-id") == subject.APPLICATION_ID + ":id/service_status":
+                    node.set("text", "Starting")
+                    node.set("package", subject.APPLICATION_ID)
+            ET.SubElement(root, "node", {
+                "package": subject.APPLICATION_ID,
+                "resource-id": subject.APPLICATION_ID + ":id/network_wait_status",
+                "text": "Waiting for a usable default network",
+            })
+            return ET.tostring(root, encoding="unicode")
+        return raw
+
+    with pytest.raises(RuntimeError, match="APK did not reach expected service state: Running"):
+        subject.exercise(command, admitted, report_dir=tmp_path)
+    report = (tmp_path / "apk-lifecycle.json").read_text()
+    failure = json.loads(report)["failure"]
+    assert failure["stage"] == "initial-wait-running"
+    assert failure["networkWait"] == {"phase": "Starting", "state": "waiting"}
+    assert failure["startupRoutes"] == {
+        "frameworkDefault": "absent", "kernelIpv4MainDefault": "present", "kernelIpv6MainDefault": "absent",
+    }
+    assert probes == [(probe, 3) for probe in answers]
+    cleanup = next(index for index, call in enumerate(peer.calls) if call[2:5] == ("shell", "am", "force-stop"))
+    assert all(next(index for index, call in enumerate(peer.calls) if call[3:] == probe) < cleanup
+               for probe in answers)
+    assert "sensitive" not in report and "private-gateway" not in report and peer.key not in report
 
 
 def test_noncanonical_channel_field_cannot_satisfy_source_identity(tmp_path, monkeypatch):
