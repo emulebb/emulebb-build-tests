@@ -124,6 +124,7 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
     items = list(baseline)
     calls, removals = [], []
     cleanup = {}
+    progress = {}
 
     class Page:
         authenticated = False
@@ -219,7 +220,7 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
     monkeypatch.setattr(rust_webui_live_proof, "_wait_for_api", wait)
     monkeypatch.setattr(rust_local_ed2k, "request_json", delete)
     kwargs = dict(base_url="http://127.0.0.1:1234", api_key="synthetic-private-key-not-for-receipts",
-                  link=link, file_hash=file_hash, size_bytes=1, cleanup_evidence=cleanup)
+                  link=link, file_hash=file_hash, size_bytes=1, cleanup_evidence=cleanup, progress=progress)
     if failure:
         with pytest.raises(RuntimeError, match={"automatic": "before authentication", "cancel": "cancellation",
             "body": "exact requested", "body-cleanup": "exact requested", "size": "not persisted", "hash": "not persisted",
@@ -227,6 +228,12 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
             "cleanup": "cleanup failed", "creation-200": "exact requested",
             "creation-id": "exact requested", "creation-hash": "exact requested", "redownload": "exact requested"}[failure]):
             rust_webui_live_proof.file_link_confirmation(Page(), **kwargs)
+        assert progress["phase"] == {
+            "automatic": "sign-in", "cancel": "cancel", "body": "confirm", "body-cleanup": "confirm",
+            "size": "verify-persistence", "hash": "verify-persistence", "duplicate": "repeat-navigation",
+            "cleanup": "cleanup", "creation-200": "confirm", "creation-id": "confirm",
+            "creation-hash": "confirm", "redownload": "confirm",
+        }[failure]
     else:
         result = rust_webui_live_proof.file_link_confirmation(Page(), **kwargs)
         assert result["status"] == "passed" and result["downloadId"] == "8" and result["sizeBytes"] == 1
@@ -259,12 +266,14 @@ def test_file_link_browser_failure_receipt_never_contains_credentials(tmp_path, 
     monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=fail))
     monkeypatch.setattr(rust_webui_live_proof, "api_data", lambda *args: identity)
     report = tmp_path / "browser.json"
-    with pytest.raises(RuntimeError, match="confirmation proof failed") as error:
+    with pytest.raises(rust_webui_live_proof.FileLinkBrowserFailure, match="confirmation proof failed") as error:
         rust_webui_live_proof.run_file_link_browser_proof(base_url="http://127.0.0.1:1234", api_key=key,
             link="ed2k://|file|Sample.bin|1|" + "b" * 32 + "|/", file_hash="b" * 32, size_bytes=1,
             report_path=report, identity=identity)
     assert key not in report.read_text() and key not in str(error.value)
     assert json.loads(report.read_text())["errorType"] == "ValueError"
+    assert json.loads(report.read_text())["failurePhase"] == "browser-launch"
+    assert error.value.code == "file-link-browser-failed"
 
 
 @pytest.mark.parametrize("installed", [False, True])
