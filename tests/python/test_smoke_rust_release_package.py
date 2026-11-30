@@ -19,6 +19,22 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_failure_receipt_omits_exception_details_and_cannot_overwrite(tmp_path):
+    destination = tmp_path / "failure.json"
+    failure = TimeoutError("private daemon detail")
+    failure.package_smoke_diagnostics = {"phase": "parallel-transfer-completion",
+                                         "lastRead": {"path": "/status", "errorType": "TimeoutError"}}
+    options = dict(error=failure, asset="fixture.zip", digest="a" * 64,
+                   source_sha="b" * 40, harness_sha="c" * 40)
+    smoke._write_smoke_failure(destination, **options)
+    raw = destination.read_text(encoding="utf-8")
+    assert "private daemon detail" not in raw
+    assert json.loads(raw)["phase"] == "parallel-transfer-completion"
+    assert json.loads(raw)["lastRead"]["path"] == "/status"
+    with pytest.raises(FileExistsError):
+        smoke._write_smoke_failure(destination, **options)
+
+
 @pytest.mark.parametrize(("suffix", "manager"), [(".deb", "apt-get"), (".rpm", "dnf")])
 def test_installed_package_removal_preserves_profile(tmp_path, monkeypatch, suffix, manager):
     asset = tmp_path / ("candidate" + suffix)

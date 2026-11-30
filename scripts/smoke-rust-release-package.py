@@ -828,6 +828,23 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         wait_for(completed, timeout_seconds=completion_timeout, interval_seconds=0.5,
                  description="parallel package transfers", retry_exceptions=())
     except Exception as error:
+        app_probe = None
+        if isinstance(error, TimeoutError):
+            # WHY: this endpoint has no persistence reads. Distinguish a slow
+            # status request from a listener that cannot answer a basic read.
+            try:
+                request_json(leecher_base_url, "GET", "/api/v1/app", API_KEY)
+                app_probe = {"status": "responded"}
+            except Exception as probe_error:
+                app_probe = {"status": "failed", "errorType": type(probe_error).__name__}
+        error.package_smoke_diagnostics = {
+            "phase": "parallel-transfer-completion",
+            "elapsedSeconds": round(time.monotonic() - completion_started, 3),
+            "resourceSamples": samples,
+            "appProbe": app_probe,
+            "lastRead": {key: read_attempts[-1][key] for key in ("path", "attempt", "errorType", "httpStatus")
+                         if key in read_attempts[-1]} if read_attempts else None,
+        }
         error.add_note("Parallel completion evidence: " + json.dumps({
             "sampledPeaks": peaks, "resourceSamples": samples,
             "history": list(progress_history), "latest": latest_progress,
@@ -1346,12 +1363,26 @@ def _smoke_macos(
                        stdout=subprocess.DEVNULL)
 
 
+def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: str,
+                         source_sha: str, harness_sha: str) -> None:
+    """Retain controlled failure fields without uploading exception text or daemon logs."""
+    report = {"schema": "emulebb.rust.package-smoke-failure/1", "status": "failed",
+              "asset": asset, "assetSha256": digest, "sourceSha": source_sha, "harnessSha": harness_sha,
+              "errorType": type(error).__name__,
+              **getattr(error, "package_smoke_diagnostics", {"phase": "packaged-lifecycle"})}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True)
     parser.add_argument("--release-version", required=True)
     parser.add_argument("--rust-repo", type=Path, required=True)
     parser.add_argument("--report-path", type=Path)
+    parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
     parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos"))
     parser.add_argument("--platform", required=True, choices=("x64", "ARM64"))
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
@@ -1383,6 +1414,13 @@ def main() -> int:
         parser.error("--expected-source-sha must be a full lowercase commit SHA")
     if args.capture_public_webui and not (args.render_webui and args.expected_channel and args.report_path):
         parser.error("--capture-public-webui requires --render-webui, --expected-channel and --report-path")
+    if args.failure_report_path is not None:
+        from emule_test_harness.paths import get_workspace_output_root
+
+        if (not args.failure_report_path.resolve().is_relative_to(get_workspace_output_root())
+                or args.failure_report_path.exists() or args.failure_report_path.is_symlink()
+                or (args.report_path is not None and args.failure_report_path.resolve() == args.report_path.resolve())):
+            parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
     stem = f"emulebb-rust-v{args.release_version}"
     arch = args.platform.lower()
@@ -1449,12 +1487,22 @@ def main() -> int:
             progress = {"asset": name, "assetSha256": manifest["sha256"], "phase": "packaged-lifecycle"}
             started = time.monotonic()
             print(json.dumps({**progress, "status": "running"}), file=sys.stderr, flush=True)
-            result = smoke(
-                asset, child, rust_repo=args.rust_repo.resolve(), render_webui=args.render_webui,
-                verify_profile_ownership=args.verify_profile_ownership,
-                **({"expected_identity": expected_identity} if expected_identity is not None else {}),
-                **({"public_capture_path": capture} if capture is not None else {}),
-            )
+            try:
+                result = smoke(
+                    asset, child, rust_repo=args.rust_repo.resolve(), render_webui=args.render_webui,
+                    verify_profile_ownership=args.verify_profile_ownership,
+                    **({"expected_identity": expected_identity} if expected_identity is not None else {}),
+                    **({"public_capture_path": capture} if capture is not None else {}),
+                )
+            except Exception as error:
+                if args.failure_report_path is not None:
+                    try:
+                        _write_smoke_failure(args.failure_report_path, error=error, asset=name,
+                                             digest=manifest["sha256"], source_sha=args.expected_source_sha,
+                                             harness_sha=harness_before.revision)
+                    except OSError as report_error:
+                        error.add_note(f"Could not retain the package smoke failure: {type(report_error).__name__}")
+                raise
             if (result.get("status") != "passed" or result.get("appVersion") != args.release_version or result.get("appBuild") != "release"
                     or result.get("appPlatform") != ("x64" if arch == "x64" else "arm64")
                     or (expected_identity is not None and
