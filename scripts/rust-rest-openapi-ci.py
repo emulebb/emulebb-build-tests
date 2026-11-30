@@ -324,6 +324,24 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
     return report
 
 
+class CategoryPersistenceError(RuntimeError):
+    """Carry closed category failure evidence into the uploaded campaign report."""
+
+    def __init__(self, stage: str, error: Exception | None, *, graceful: bool) -> None:
+        self.evidence = {
+            "status": "failed",
+            "stage": stage,
+            "errorKind": (
+                "timeout" if isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+                else "io" if isinstance(error, OSError)
+                else "sqlite" if isinstance(error, sqlite3.Error)
+                else "contract"
+            ),
+            "gracefulTeardown": graceful,
+        }
+        super().__init__("Category persistence proof failed")
+
+
 def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
                                    openapi_contract: Path) -> dict[str, object]:
     """Prove category assignment, job identity and complete sharing across restart."""
@@ -529,6 +547,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
     hashes = ("00112233445566778899aabbccddeeff", "102132435465768798a9babcbddceeff",
               "2031425364758697a8b9cadbecfd0e1f")
     job_ids: list[str] = []
+    stage = "initial-readiness"
+    failure = None
     try:
         ports = {port}
         server_port = package._available_unique_port(ports)
@@ -542,6 +562,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         search_fixture = rust_metadata.seed_search_observation_fixture(rust_repo, database)
         process, handle = package._start_daemon(executable, profile, root / "daemon.log")
         wait_until("category REST readiness", remaining(), ready)
+        stage = "search-read-contract"
         session_path = f"/api/v1/searches/{search_fixture['sessionId']}"
         session_metadata = validated_read(session_path, "/searches/{searchId}")
         if session_metadata["data"]["resultCount"] != 1 or session_metadata["data"]["status"] != "completed":
@@ -585,6 +606,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         report["searchDiagnosticCapture"] = {"status": "passed", "canonicalSummaries": True,
                                              "bundleSchema": bundle["schema"]}
 
+        stage = "category-and-job-contract"
         # WHY: allocation is owned by the bounded network scheduler. Start its
         # loopback-only runtime before asking this fixture to prove storage;
         # a fully disabled profile records intent without running that worker.
@@ -668,6 +690,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError(f"Stopped unallocated download returned unexpected {resource}: {payload}")
         report["downloadReadContracts"] = {"detail": "passed", "cursor": "passed",
                                            "parts": "passed", "sources": "passed", "comments": "passed"}
+        stage = "source-less-storage-and-assignment"
         if download_action("start", job_ids[0]) != "accepted":
             raise RuntimeError("Stopped download was not started")
         # Explicit start reserves a stable pathname/UUID in SQLite. Only useful
@@ -691,6 +714,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         if assignments() != ["Alpha", "Second-2", None]:
             raise RuntimeError("Null download category patch did not clear assignment")
 
+        stage = "share-and-upload-contract"
         category_only = destination / "CategoryOnly.txt"
         category_only_bytes = b"category-only complete share\n"
         duplicate_name = "DuplicateCopy.txt"
@@ -823,6 +847,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError("Disabled content admitted refused-only shutdown fixture")
         if live_upload_counts(duplicate_hash) != (counts_before[0] + 5, counts_before[1] + 1):
             raise RuntimeError("Refused-only demand was absent from live accounting")
+        stage = "restart-and-durable-accounting"
         request("POST", "/api/v1/app/shutdown", body={"confirmShutdown": True})
         process.wait(timeout=min(20.0, remaining()))
         if process.returncode != 0:
@@ -889,6 +914,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             "persistedAcrossReopen": True, "cachedReaderRefusedOnNewRequest": True,
             "restartHydrationRefusedNewRequest": True, "reEnabledRequestsSucceeded": True,
             "wireTranscript": sharing_wire}
+        stage = "restored-library-and-storage"
         wait_until("restarted independent complete share", remaining(), category_share_withdrawal)
         reopened_metadata = library_request("GET", f"/api/v1/library/files/{only_hash}", "/library/files/{hash}", 200)
         if any(reopened_metadata[key] != local_metadata[key] for key in ("uploadPriority", "comment", "rating")):
@@ -925,6 +951,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                              "fixtureBytesUnchanged": True}
         report["status"] = "passed"
     except Exception as error:
+        failure = error
         report["error"] = f"{type(error).__name__}: {error}"
         if "peer" in locals():
             report["sharingWireFailure"] = list(peer.transcript)
@@ -944,6 +971,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError("Category persistence daemon did not stop gracefully")
             report["teardown"] = "graceful"
         except Exception as error:
+            if failure is None:
+                stage, failure = "teardown", error
             report["status"] = "failed"
             report["teardown"] = f"forced: {error}"
             if process is not None:
@@ -953,7 +982,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 handle.close()
         write_report(root / "report.json", report)
     if report["status"] != "passed":
-        raise RuntimeError(f"Category persistence proof failed; evidence: {root / 'report.json'}")
+        raise CategoryPersistenceError(stage, failure, graceful=report["teardown"] == "graceful") from failure
     return report
 
 
@@ -1625,6 +1654,9 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
     except rust_rest_conformance.RestConformanceError as exc:
         report["conformance"] = exc.summary
         report["error"] = "live REST/OpenAPI response conformance failed"
+    except CategoryPersistenceError as exc:
+        report["categoryPersistencePhase"] = exc.evidence
+        report["error"] = str(exc)
     except Exception as exc:  # noqa: BLE001 - retain CI launch failures in the report
         report["error"] = f"{type(exc).__name__}: {exc}"
     finally:
