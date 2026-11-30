@@ -1446,6 +1446,9 @@ def main() -> int:
             capture = args.report_path.parent / f"{asset.stem}-public-webui.png" if args.capture_public_webui else None
             if capture is not None and (capture.exists() or capture.is_symlink()):
                 raise RuntimeError("Public WebUI capture already exists; use a fresh report directory")
+            progress = {"asset": name, "assetSha256": manifest["sha256"], "phase": "packaged-lifecycle"}
+            started = time.monotonic()
+            print(json.dumps({**progress, "status": "running"}), file=sys.stderr, flush=True)
             result = smoke(
                 asset, child, rust_repo=args.rust_repo.resolve(), render_webui=args.render_webui,
                 verify_profile_ownership=args.verify_profile_ownership,
@@ -1469,6 +1472,8 @@ def main() -> int:
             reports.append({"asset": name, "assetSha256": manifest["sha256"], "sourceSha": args.expected_source_sha,
                             "packageManifestSha256": file_sha256(asset.with_name(asset.name + ".manifest.json")),
                             "sbomSha256": manifest["sbomSha256"], **result})
+            print(json.dumps({**progress, "status": "passed", "seconds": round(time.monotonic() - started, 3)}),
+                  file=sys.stderr, flush=True)
     # WHY: a public pass must identify the exact clean validator, including
     # changes made while the packaged daemons and their restart proof ran.
     harness_after = require_clean_git_source(REPO_ROOT, label="Package smoke harness")

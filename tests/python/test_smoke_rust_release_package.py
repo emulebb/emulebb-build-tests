@@ -1005,7 +1005,7 @@ def test_parallel_resources_preserve_budget_and_fixed_burst_contract(fault):
                                   "dirty-harness-before", "dirty-harness-during", "harness-head-change",
                                   "wrong-runtime-source", "wrong-runtime-channel", "capture-ok",
                                   "capture-tampered", "capture-not-created"])
-def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(monkeypatch, tmp_path, fault):
+def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(monkeypatch, tmp_path, capsys, fault):
     version = "0.1.0-beta.2"
     asset = tmp_path / f"emulebb-rust-v{version}-windows-x64.zip"
     asset.write_bytes(b"synthetic Windows package")
@@ -1089,6 +1089,10 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
         assert result["results"][0]["assetSha256"] == smoke.file_sha256(asset)
         assert result["results"][0]["packageManifestSha256"] == smoke.file_sha256(manifest_path)
         assert ("publicWebuiCapture" in result["results"][0]) == capture
+    progress = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert all(item["asset"] == asset.name and item["phase"] == "packaged-lifecycle" for item in progress)
+    expected = (["running", "passed"] if len(harness_checks) == 2 else ["running"]) if launches else []
+    assert [item["status"] for item in progress] == expected
 
 
 @pytest.mark.parametrize("missing", ["--render-webui", "--expected-channel", "--report-path"])
