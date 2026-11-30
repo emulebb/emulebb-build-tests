@@ -224,7 +224,7 @@ def test_trusted_case_contract_rejects_implicit_or_future_api_coverage(api):
 def payload(tmp_path, mutate=lambda value: None):
     apk = tmp_path / "application.apk"
     apk.write_bytes(b"synthetic signed APK")
-    value = {"schema": "emulebb.android.apk-package/1", "status": "passed",
+    value = {"schema": "emulebb.android.apk-package/2", "status": "passed",
              "source": {"emulebbRust": {"commit": SOURCE}}, "applicationId": subject.APPLICATION_ID,
              "minSdk": 31, "targetSdk": 37, "debug": False, "versionCode": 42,
              "buildIdentity": {"sourceRevision": SOURCE, "version": "0.1.0-test", "channel": "development"},
@@ -259,7 +259,8 @@ def test_debug_smoke_admits_only_the_requested_abi_and_signer(tmp_path):
         subject.admit_payload(tmp_path, "manifest.json", **options)
 
 
-@pytest.mark.parametrize("field,value", [("status", "failed"), ("applicationId", "org.example.other"),
+@pytest.mark.parametrize("field,value", [("schema", "emulebb.android.apk-package/1"),
+    ("status", "failed"), ("applicationId", "org.example.other"),
     ("minSdk", 34), ("targetSdk", 34), ("signerSha256", "unsigned"),
     ("versionCode", None), ("versionCode", True), ("versionCode", 0), ("versionCode", 2_100_000_001)])
 def test_wrong_publication_contract_is_rejected(tmp_path, field, value):

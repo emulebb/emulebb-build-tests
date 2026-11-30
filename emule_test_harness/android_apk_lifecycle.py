@@ -174,7 +174,7 @@ def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_
         raise RuntimeError("Debug smoke requires the selected single ABI and exact debug signer")
     identity = value.get("buildIdentity", {})
     apk = value.get("apk", {})
-    if (value.get("schema") != "emulebb.android.apk-package/1" or value.get("status") != "passed"
+    if (value.get("schema") != "emulebb.android.apk-package/2" or value.get("status") != "passed"
             or value.get("applicationId") != APPLICATION_ID or value.get("minSdk") != 31
             or value.get("targetSdk") != 37
             or type(value.get("versionCode")) is not int or not 1 <= value["versionCode"] <= 2_100_000_000
