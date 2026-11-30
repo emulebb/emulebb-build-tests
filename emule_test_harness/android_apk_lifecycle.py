@@ -68,7 +68,9 @@ APK_LIFECYCLE_FAILURE_CODES = frozenset({
     "control-unreachable", "control-disabled", "control-invalid-bounds", "control-unsafe-bounds",
     "expected-state-not-reached",
     "invalid-generated-key", "listener-still-running",
-    "rest-authentication-failed", "connection-error", "http-error", "other",
+    "rest-authentication-failed", "connection-error", "http-error",
+    "file-link-browser-timeout", "file-link-browser-cleanup", "file-link-browser-failed",
+    "file-link-queue-changed", "other",
 })
 SETUP_SERVICE_PHASES = frozenset({"Stopped", "Starting", "Running", "Stopping", "Failed"})
 SETUP_CONTROL_NAMES = frozenset({"service_status", "api_key"})
@@ -240,6 +242,10 @@ def _lifecycle_failure(error: Exception, stage: str, observation: dict) -> dict:
         "APK UI must expose a valid generated API key": "invalid-generated-key",
         "APK Stop left the REST listener running": "listener-still-running",
         "APK authenticated REST failed": "rest-authentication-failed",
+        "APK file-link browser proof timed out": "file-link-browser-timeout",
+        "APK file-link browser proof cleanup failed": "file-link-browser-cleanup",
+        "APK file-link browser proof did not finish cleanly": "file-link-browser-failed",
+        "APK file-link browser proof changed the transfer queue": "file-link-queue-changed",
     }
     code = messages.get(str(error), "other")
     if isinstance(error, DeviceUiUnavailable) and error.reason in {"device-locked", "app-not-visible"}:
@@ -462,6 +468,25 @@ def _initial_visibility_facts(shell) -> dict:
     if values and len(set(values)) == 1:
         facts["keyguard"] = "showing" if values[0] == "true" else "hidden"
     return facts
+
+
+def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict) -> None:
+    """Reacquire only the owned fresh activity once, before exercising service startup."""
+    try:
+        wait_state("Stopped")
+    except DeviceUiUnavailable as error:
+        if error.reason != "app-not-visible":
+            raise
+        facts = _initial_visibility_facts(shell)
+        if (facts["resumed"] != "owned" or facts["window"] != "present"
+                or facts["process"] != "present" or facts["keyguard"] == "showing"):
+            raise
+        # WHY: an owned resumed window can yield a foreign accessibility root.
+        # Reset the fresh activity once without tapping the foreign hierarchy.
+        recovery.update(attempted=True, firstVisibility=facts)
+        relaunch()
+        wait_state("Stopped")
+        recovery["appControlsReturned"] = True
 
 
 class ProductionUi:
@@ -911,8 +936,15 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         proof["browser"] = run_file_link_browser_proof(base_url=base, api_key=key, link=link,
             file_hash=file_hash, size_bytes=1, report_path=report_dir / "apk-file-link-browser.json",
             identity=payload["buildIdentity"])
-        if proof["browser"].get("status") != "passed" or download_signature() != baseline:
-            raise RuntimeError("APK bundled WebUI file-link confirmation did not finish cleanly")
+        browser_proof = proof["browser"]
+        if browser_proof.get("status") != "passed":
+            if browser_proof.get("errorType") == "TimeoutError":
+                raise RuntimeError("APK file-link browser proof timed out")
+            if browser_proof.get("cleanup", {}).get("status") == "failed":
+                raise RuntimeError("APK file-link browser proof cleanup failed")
+            raise RuntimeError("APK file-link browser proof did not finish cleanly")
+        if download_signature() != baseline:
+            raise RuntimeError("APK file-link browser proof changed the transfer queue")
         authenticated()
         case("bundled-webui-confirmation")
         proof["status"] = "passed"
@@ -952,7 +984,13 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         statuses = re.findall(r"(?m)^Status:\s*(ok|timeout|error)\s*$", launch) if isinstance(launch, str) else []
         initial_launch_result = statuses[0] if len(statuses) == 1 else "unavailable"
         setup_stage = "wait-stopped"
-        wait_state("Stopped")
+        recovery = {}
+        try:
+            _wait_for_initial_controls(wait_state, shell,
+                lambda: shell("am", "start", "-W", "-S", "-n", APPLICATION_ID + "/.MainActivity"), recovery)
+        finally:
+            if recovery:
+                result["initialVisibilityRecovery"] = recovery
         setup_stage = "read-api-key"
         key = find("api_key", enabled=True).get("text", "")
         setup_stage = "validate-api-key"

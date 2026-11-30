@@ -81,6 +81,32 @@ def test_wait_state_failed_service_remains_immediate(monkeypatch):
         ui.wait_state("Stopped")
 
 
+@pytest.mark.parametrize("returns", [True, False])
+def test_initial_controls_relaunch_only_once_for_an_owned_invisible_activity(monkeypatch, returns):
+    facts = {"resumed": "owned", "window": "present", "process": "present", "keyguard": "unavailable"}
+    monkeypatch.setattr(subject, "_initial_visibility_facts", lambda shell: facts)
+    waits, relaunches, recovery = [], [], {}
+
+    def wait(state):
+        waits.append(state)
+        if len(waits) == 1 or not returns:
+            raise subject.DeviceUiUnavailable("app-not-visible")
+
+    def exercise():
+        subject._wait_for_initial_controls(wait, None, lambda: relaunches.append(True), recovery)
+
+    if returns:
+        exercise()
+        assert recovery["appControlsReturned"] is True
+    else:
+        with pytest.raises(subject.DeviceUiUnavailable):
+            exercise()
+        assert "appControlsReturned" not in recovery
+    assert waits == ["Stopped", "Stopped"]
+    assert relaunches == [True]
+    assert recovery["firstVisibility"] == facts
+
+
 def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tmp_path, monkeypatch):
     peer, admitted = guest(tmp_path, monkeypatch)
     def command(*arguments, **kwargs):
