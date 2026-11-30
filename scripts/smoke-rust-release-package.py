@@ -1289,9 +1289,13 @@ def _smoke_linux_appimage(
 ) -> dict[str, object]:
     extracted = temp_root / "appimage"
     extracted.mkdir()
-    os.chmod(asset, asset.stat().st_mode | stat.S_IXUSR)
+    # WHY: release artifacts can be mounted read-only. Only the disposable
+    # execution copy may need an executable bit after crossing a filesystem.
+    executable = extracted / asset.name
+    shutil.copyfile(asset, executable)
+    os.chmod(executable, executable.stat().st_mode | stat.S_IXUSR)
     subprocess.run(
-        [str(asset), "--appimage-extract"],
+        [str(executable), "--appimage-extract"],
         cwd=extracted,
         check=True,
         timeout=60,

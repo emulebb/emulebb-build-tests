@@ -516,16 +516,19 @@ def test_download_delivery_rejects_none_ownership_even_with_matching_bytes(monke
                                               expected_sha256=smoke.file_sha256(delivered)) is None
 
 
-def test_linux_appimage_restores_owner_execute_bit(monkeypatch, tmp_path) -> None:
+def test_linux_appimage_restores_owner_execute_bit_on_its_disposable_copy(monkeypatch, tmp_path) -> None:
     asset = tmp_path / "package.AppImage"
     asset.write_bytes(b"appimage")
     chmod_calls = []
 
     def fake_chmod(path, mode):
+        assert path != asset, "The retained AppImage can be on a read-only filesystem"
         chmod_calls.append((path, mode))
 
     def fake_run(command, *, cwd, **_kwargs):
-        assert command == [str(asset), "--appimage-extract"]
+        executable = cwd / asset.name
+        assert command == [str(executable), "--appimage-extract"]
+        assert executable.read_bytes() == asset.read_bytes()
         package = cwd / "squashfs-root" / "usr" / "lib" / "emulebb-rust"
         package.mkdir(parents=True)
         (cwd / "squashfs-root" / "AppRun").write_text("launcher", encoding="utf-8")
@@ -544,7 +547,8 @@ def test_linux_appimage_restores_owner_execute_bit(monkeypatch, tmp_path) -> Non
     )
 
     assert report == {"status": "passed"}
-    assert chmod_calls == [(asset, asset.stat().st_mode | stat.S_IXUSR)]
+    executable = smoke_root / "appimage" / asset.name
+    assert chmod_calls == [(executable, executable.stat().st_mode | stat.S_IXUSR)]
 
 
 def partial_details(*, size=12, verified=True, state="stopped", intent="stopped"):
