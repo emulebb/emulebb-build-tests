@@ -474,14 +474,22 @@ def _startup_routes(shell) -> dict:
 def _initial_visibility_facts(shell) -> dict:
     """Read only closed owned-window, process and keyguard facts; never launch."""
     facts = {key: "unavailable" for key in ("resumed", "window", "process", "keyguard")}
+    owned_activity = {APPLICATION_ID + "/.MainActivity", APPLICATION_ID + "/" + APPLICATION_ID + ".MainActivity"}
     activity = _diagnostic_read(shell, "dumpsys", "activity", "activities") or ""
     resumed = re.findall(r"(?m)^.*(?:topResumedActivity|mResumedActivity)[^\n]*\bu0\s+([^\s}]+)", activity)
     if resumed and len(set(resumed)) == 1:
-        facts["resumed"] = "owned" if resumed[0] in {APPLICATION_ID + "/.MainActivity", APPLICATION_ID + "/" + APPLICATION_ID + ".MainActivity"} else "other"
+        facts["resumed"] = "owned" if resumed[0] in owned_activity else "other"
     windows = _diagnostic_read(shell, "dumpsys", "window", "windows") or ""
     if re.search(r"(?m)^\s*Window #\d+ ", windows):
         owned = re.findall(r"(?m)^\s*Window #\d+ [^\n]*\bu0 " + re.escape(APPLICATION_ID) + r"/" + re.escape(APPLICATION_ID) + r"\.MainActivity(?=[\s}:])", windows)
         facts["window"] = "present" if len(owned) == 1 else "absent" if not owned else "unavailable"
+    focus = re.findall(r"(?m)^[ \t]*mCurrentFocus[ \t]*=[ \t]*([^\n]+)", windows)
+    if len(focus) == 1:
+        focused_window = focus[0].strip()
+        if focused_window == "null":
+            facts["windowFocus"] = "absent"
+        elif match := re.fullmatch(r"Window\{[^\n]*?\bu0[ \t]+([^\s}]+)[ \t]*\}", focused_window):
+            facts["windowFocus"] = "owned" if match[1] in owned_activity else "other"
     pid = (_diagnostic_read(shell, "pidof", APPLICATION_ID) or "").strip()
     if re.fullmatch(r"\d+(?:\s+\d+)*", pid):
         facts["process"] = "present"
@@ -492,7 +500,7 @@ def _initial_visibility_facts(shell) -> dict:
     return facts
 
 
-def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict) -> None:
+def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, observed_hierarchy) -> None:
     """Reacquire only the owned fresh activity once, before exercising service startup."""
     try:
         wait_state("Stopped")
@@ -500,6 +508,8 @@ def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict) -> N
         if error.reason != "app-not-visible":
             raise
         facts = _initial_visibility_facts(shell)
+        if owner := observed_hierarchy():
+            facts["hierarchyOwner"] = owner
         recovery["firstVisibility"] = facts
         if (facts["resumed"] != "owned" or facts["window"] != "present"
                 or facts["process"] != "present" or facts["keyguard"] == "showing"):
@@ -508,6 +518,7 @@ def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict) -> N
         # Reset the fresh activity once without tapping the foreign hierarchy.
         recovery["attempted"] = True
         relaunch()
+        recovery["relaunchCompleted"] = True
         wait_state("Stopped")
         recovery["appControlsReturned"] = True
 
@@ -525,6 +536,7 @@ class ProductionUi:
         self.scroll_bounds = None
         self.navigation_snapshot = {}
         self.pointer_scroll = None
+        self.hierarchy_owner = None
 
     def shell(self, *args):
         return self.command(*self.prefix, "shell", *args)
@@ -549,13 +561,26 @@ class ProductionUi:
                     raise
                 time.sleep(0.25)
 
+    def _observe_hierarchy(self):
+        """Classify package ownership in the current snapshot without retaining its values."""
+        self.hierarchy_owner = None
+        hierarchy = self._hierarchy()
+        elements = ui_elements(hierarchy)
+        packages = {node["package"] for node in elements if node.get("package")}
+        if not elements:
+            self.hierarchy_owner = "empty"
+        elif APPLICATION_ID in packages:
+            self.hierarchy_owner = "owned" if len(packages) == 1 else "mixed"
+        elif packages:
+            self.hierarchy_owner = "other"
+        return hierarchy, elements
+
     def inspect(self):
         # WHY: retain phase and network wait only from the same bounded UI
         # snapshot, including an explicit unknown for missing or duplicate IDs.
         self.setup_observation = {"networkWait": {"state": "unavailable"}}
         self.navigation_snapshot = {"focusedControl": "unavailable"}
-        hierarchy = self._hierarchy()
-        elements = ui_elements(hierarchy)
+        hierarchy, elements = self._observe_hierarchy()
         owned_nodes = [node for node in elements if node.get("package") == APPLICATION_ID]
         focused = [node for node in owned_nodes if node.get("focused") == "true"]
         if len(focused) == 1:
@@ -613,7 +638,7 @@ class ProductionUi:
 
     def elements(self):
         """Inspect stock permission UI only in memory, with the same size bound."""
-        return ui_elements(self._hierarchy())
+        return self._observe_hierarchy()[1]
 
     def _require_app(self, nodes):
         if nodes:
@@ -830,6 +855,11 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
     def reopen():
         return shell("am", "start", "-W", "-n", APPLICATION_ID + "/.MainActivity")
 
+    def relaunch_initial_activity():
+        # WHY: only an observation after relaunch can describe its resulting UI.
+        ui.hierarchy_owner = None
+        shell("am", "start", "-W", "-S", "-n", APPLICATION_ID + "/.MainActivity")
+
     def prepare_fresh_guest_ui(*, initial=False):
         nonlocal setup_stage
         # WHY: sys.boot_completed does not imply a visible unlocked display.
@@ -1008,8 +1038,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         initial_launch_result = statuses[0] if len(statuses) == 1 else "unavailable"
         setup_stage = "wait-stopped"
         try:
-            _wait_for_initial_controls(wait_state, diagnostic_shell,
-                lambda: shell("am", "start", "-W", "-S", "-n", APPLICATION_ID + "/.MainActivity"), recovery)
+            _wait_for_initial_controls(wait_state, diagnostic_shell, relaunch_initial_activity,
+                recovery, observed_hierarchy=lambda: ui.hierarchy_owner)
         finally:
             if recovery.get("attempted"):
                 result["initialVisibilityRecovery"] = recovery
@@ -1214,8 +1244,23 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
                 primary_ui_observation if primary_ui_observation is not None else ui.setup_observation)
             if setup_stage == "screen-off-doze" and screen_substage is not None:
                 result["failure"]["substage"] = screen_substage
-            if setup_stage == "wait-stopped" and result["failure"]["code"] == "app-not-visible":
-                result["failure"]["initialLaunch"] = {"result": initial_launch_result, **recovery["firstVisibility"]}
+            if setup_stage == "wait-stopped":
+                first_visibility = recovery.get("firstVisibility", {})
+                ran = recovery.get("attempted") is True
+                relaunch_completed = recovery.get("relaunchCompleted") is True
+                visibility = {"ran": ran, "decision": "not-visibility-failure", "result": "not-run"}
+                if first_visibility:
+                    visibility.update(decision="visibility-not-qualified", firstVisibility=first_visibility)
+                if ran:
+                    visibility.update(decision="relaunch-owned-activity",
+                                      result="controls-wait-failed" if relaunch_completed else "relaunch-failed")
+                if relaunch_completed and ui.hierarchy_owner is not None:
+                    visibility["postRelaunchHierarchyOwner"] = ui.hierarchy_owner
+                result["failure"]["visibilityRecovery"] = visibility
+                if result["failure"]["code"] == "app-not-visible":
+                    result["failure"]["initialLaunch"] = {"result": initial_launch_result, **{
+                        key: first_visibility[key] for key in ("resumed", "window", "process", "keyguard")
+                        if key in first_visibility}}
             if (setup_stage == "initial-wait-running"
                     and result["failure"].get("networkWait", {}).get("state") == "waiting"):
                 result["failure"]["startupRoutes"] = _startup_routes(diagnostic_shell)

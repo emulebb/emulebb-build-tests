@@ -93,7 +93,8 @@ def test_initial_controls_relaunch_only_once_for_an_owned_invisible_activity(mon
             raise subject.DeviceUiUnavailable("app-not-visible")
 
     def exercise():
-        subject._wait_for_initial_controls(wait, None, lambda: relaunches.append(True), recovery)
+        subject._wait_for_initial_controls(wait, None, lambda: relaunches.append(True), recovery,
+                                           observed_hierarchy=lambda: "other")
 
     if returns:
         exercise()
@@ -104,39 +105,63 @@ def test_initial_controls_relaunch_only_once_for_an_owned_invisible_activity(mon
         assert "appControlsReturned" not in recovery
     assert waits == ["Stopped", "Stopped"]
     assert relaunches == [True]
-    assert recovery["firstVisibility"] == facts
+    assert recovery["firstVisibility"] == {**facts, "hierarchyOwner": "other"}
 
 
-def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("outcome", ["not-run", "relaunch-failed", "controls-wait-failed"])
+def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tmp_path, monkeypatch, outcome):
     peer, admitted = guest(tmp_path, monkeypatch)
+    eligible = outcome != "not-run"
+    owned = subject.APPLICATION_ID
+    activity = owned + "/" + owned + ".MainActivity" if eligible else "synthetic.private/.Home"
+    relaunched = False
+
     def command(*arguments, **kwargs):
+        nonlocal relaunched
         args = arguments[2:]
         result = peer.command(*arguments, **kwargs)
         if args[:3] == ('shell', 'am', 'start'):
+            if "-S" in args:
+                relaunched = True
+                if outcome == "relaunch-failed":
+                    raise RuntimeError("synthetic-private-launch-error")
             return 'Status: ok\nprivate-launch-data'
         if args[:2] == ('shell', 'cat') and '/emulebb-apk-ui-' in args[-1]:
-            return '<hierarchy><node resource-id="com.android.launcher:id/workspace"/></hierarchy>'
+            return ('<hierarchy/>' if relaunched else
+                    '<hierarchy><node package="synthetic.private" text="private-credential"/></hierarchy>')
         if args == ('shell', 'dumpsys', 'window', 'policy'):
             return 'mKeyguardShowing=false\nprivate-data'
         if args == ('shell', 'dumpsys', 'activity', 'activities'):
-            return 'topResumedActivity=ActivityRecord{a u0 other.package/.Home t1}\nprivate-data'
+            return f'topResumedActivity=ActivityRecord{{a u0 {activity} t1}}\nprivate-data'
         if args == ('shell', 'dumpsys', 'window', 'windows'):
-            return 'Window #0 Window{a u0 other.package/.Home}:\nprivate-data'
+            return f'Window #0 Window{{a u0 {activity}}}:\nmCurrentFocus=Window{{b u0 synthetic.private/.Overlay}}\nprivate-data'
         if args == ('shell', 'pidof', subject.APPLICATION_ID):
             return '1234'
         return result
-    with pytest.raises(subject.DeviceUiUnavailable):
+
+    with pytest.raises(RuntimeError if outcome == "relaunch-failed" else subject.DeviceUiUnavailable):
         subject.exercise(command, admitted, report_dir=tmp_path)
     result = json.loads((tmp_path / 'apk-lifecycle.json').read_text())
-    assert result['failure']['code'] == 'app-not-visible'
-    assert result['failure']['initialLaunch'] == {'result': 'ok', 'resumed': 'other', 'window': 'absent',
-                                                  'process': 'present', 'keyguard': 'hidden'}
+    failure = result["failure"]
+    facts = {"resumed": "owned" if eligible else "other", "window": "present" if eligible else "absent",
+             "process": "present", "keyguard": "hidden"}
+    assert failure["code"] == ("other" if outcome == "relaunch-failed" else "app-not-visible")
+    if outcome == "relaunch-failed":
+        assert "initialLaunch" not in failure
+    else:
+        assert failure["initialLaunch"] == {"result": "ok", **facts}
+    expected = {"ran": eligible,
+                "decision": "relaunch-owned-activity" if eligible else "visibility-not-qualified",
+                "result": outcome, "firstVisibility": {**facts, "windowFocus": "other", "hierarchyOwner": "other"}}
+    if outcome == "controls-wait-failed":
+        expected["postRelaunchHierarchyOwner"] = "empty"
+    assert failure["visibilityRecovery"] == expected
     cleanup = next(index for index, call in enumerate(peer.calls) if call[2:5] == ('shell', 'am', 'force-stop'))
     assert all(len(indices := [index for index, call in enumerate(peer.calls) if call[2:] == command]) == 1
                and indices[0] < cleanup for command in (
         ('shell', 'dumpsys', 'activity', 'activities'), ('shell', 'dumpsys', 'window', 'windows'),
         ('shell', 'pidof', subject.APPLICATION_ID)))
-    assert sum(call[2:5] == ('shell', 'am', 'start') for call in peer.calls) == 1
+    assert sum(call[2:5] == ('shell', 'am', 'start') for call in peer.calls) == 1 + eligible
     assert 'private' not in json.dumps(result)
 
 
@@ -613,6 +638,9 @@ def test_initial_owned_guest_wakes_and_dismisses_only_insecure_keyguard_before_u
         result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
         assert result["runtimeExecution"] == "not-run"
         assert display["firstUiRead"] == (True, True)
+        assert result["failure"]["visibilityRecovery"] == {
+            "ran": False, "decision": "not-visibility-failure", "result": "not-run",
+        }
         assert not any(call[2:5] == ("shell", "input", "tap") or call[2:5] == ("shell", "input", "swipe") for call in peer.calls)
     else:
         result = subject.exercise(command, admitted, report_dir=tmp_path)
