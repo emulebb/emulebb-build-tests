@@ -92,7 +92,17 @@ def test_fast_harness_ci_runs_rust_openapi_route_drift_check() -> None:
         / "workflows"
         / "fast-harness-ci.yml"
     )
-    text = workflow.read_text(encoding="utf-8")
-
-    assert "Check Rust OpenAPI metadata drift" in text
-    assert "python scripts/check-rust-openapi-routes.py" in text
+    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    preflight = jobs["openapi-preflight"]
+    windows = jobs["python-harness"]
+    assert preflight["timeout-minutes"] == 5
+    assert windows["needs"] == "openapi-preflight"
+    assert any(step.get("run") == "python -B scripts/check-rust-openapi-routes.py"
+               for step in preflight["steps"])
+    for repository in ("emulebb-rust", "emulebb-tooling"):
+        selected = [
+            next(step["with"] for step in job["steps"]
+                 if step.get("with", {}).get("repository") == f"emulebb/{repository}")
+            for job in (preflight, windows)
+        ]
+        assert selected[0] == selected[1]
