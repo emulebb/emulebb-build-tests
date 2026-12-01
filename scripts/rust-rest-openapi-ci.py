@@ -775,8 +775,25 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError(f"Ordered per-hash tag outcomes differ: {outcomes}")
         require_file_tags(only_hash, ["Rotate"])
         require_file_tags(duplicate_hash, ["Rotate"])
-        library_request("POST", "/api/v1/library/roots", "/library/roots", 201,
-                        {"path": str(independent_root), "watchEnabled": False})
+        stage = "library-root-watch-contract"
+        root_collection = "/api/v1/library/roots"
+        created_root = library_request("POST", root_collection, "/library/roots", 201,
+                                       {"path": str(independent_root), "watchEnabled": False})
+        root_id = created_root["id"]
+        root_path = f"{root_collection}/{root_id}"
+        root_item_contract = "/library/roots/{id}"
+        root_rows = library_request("GET", root_collection, "/library/roots", 200)
+        for operation, row in (
+            ("create", created_root),
+            ("get", library_request("GET", root_path, root_item_contract, 200)),
+            ("list", next((value for value in root_rows if value["id"] == root_id), None)),
+            ("patch", library_request("PATCH", root_path, root_item_contract, 200, {"watchEnabled": False})),
+        ):
+            if row is None or row["id"] != root_id or row["watchEnabled"] is not False or row["watchState"] != "disabled":
+                raise RuntimeError(f"Library root {operation} did not preserve disabled watch policy and coverage")
+        report["libraryRootWatchState"] = {"state": "disabled", "operations": ["create", "get", "list", "patch"]}
+
+        stage = "share-and-upload-contract"
         request("POST", "/api/v1/library/scan")
         wait_until("independent root reload", remaining(), reload_settled)
         if independent_copy.read_bytes() != duplicate_bytes:

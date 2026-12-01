@@ -121,6 +121,8 @@ CATEGORY_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}(?![\s\S])"
 CATEGORY_CREATE_REQUEST_COMPONENT = "CategoryCreateRequest"
 CATEGORY_PATCH_COMPONENT = "CategoryPatch"
 LIBRARY_ROOT_CREATE_COMPONENT = "LibraryRootCreateRequest"
+LIBRARY_ROOT_WATCH_STATE_COMPONENT = "LibraryRootWatchState"
+LIBRARY_ROOT_WATCH_STATES = ("disabled", "starting", "watching", "degraded", "reconciling")
 GENERIC_SECTION_RESOURCE_RESPONSE_COMPONENTS = {
     "BulkOperationResponse",
     "OkResponse",
@@ -1296,6 +1298,8 @@ def openapi_schema_component_drift(
         append_category_mutation_schema_drift(drift, schemas, CATEGORY_PATCH_COMPONENT)
     if LIBRARY_ROOT_CREATE_COMPONENT in schemas:
         append_library_root_schema_drift(drift, schemas)
+    if "LibraryRoot" in schemas:
+        append_library_root_watch_schema_drift(drift, schemas)
     if error_code_rs is not None:
         append_error_code_schema_drift(drift, schemas, error_code_rs)
     return tuple(sorted(drift))
@@ -2614,6 +2618,31 @@ def append_library_root_schema_drift(drift: list[SchemaComponentDrift], schemas:
             if properties["watchEnabled"].get("default") is not False:
                 drift.append(SchemaComponentDrift(component=name, issue="watchEnabled must default off"))
             assert_trim_non_empty_text_schema(drift, name+".properties.path", properties.get("path"), nullable=False)
+
+
+def append_library_root_watch_schema_drift(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object],
+) -> None:
+    """Keep native coverage, watch policy and filesystem/scan facts distinct."""
+    assert_priority_enum_schema(
+        drift, LIBRARY_ROOT_WATCH_STATE_COMPONENT, schemas.get(LIBRARY_ROOT_WATCH_STATE_COMPONENT),
+        LIBRARY_ROOT_WATCH_STATES, "library root watch state",
+    )
+    schema = schemas["LibraryRoot"]
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    required = schema.get("required") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        drift.append(SchemaComponentDrift("LibraryRoot", "library root must declare its required watch facts"))
+        return
+    state_ref = f"#/components/schemas/{LIBRARY_ROOT_WATCH_STATE_COMPONENT}"
+    if "watchState" not in required or properties.get("watchState") != {"$ref": state_ref}:
+        drift.append(SchemaComponentDrift(
+            "LibraryRoot.properties.watchState", "watchState must be required and reference LibraryRootWatchState",
+        ))
+    for field in ("watchEnabled", "accessible", "scanRequired"):
+        value = properties.get(field)
+        if field not in required or not isinstance(value, dict) or value.get("type") != "boolean":
+            drift.append(SchemaComponentDrift(f"LibraryRoot.properties.{field}", f"{field} must be a required boolean"))
 
 
 def append_friend_create_schema_drift(

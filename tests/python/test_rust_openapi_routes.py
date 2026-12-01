@@ -3048,6 +3048,47 @@ def test_openapi_schema_component_drift_accepts_atomic_root_requests(tmp_path: P
     assert openapi_schema_component_drift(path) == ()
 
 
+def test_library_root_watch_schema_requires_closed_coverage_and_independent_flags(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    schema = openapi_schema_component(document, "LibraryRoot")
+    fixture = {"id": "1", "path": "Sample library", "watchEnabled": False,
+               "accessible": True, "shareable": True, "scanRequired": True,
+               "managed": False, "lastScannedAt": None, "watchState": "disabled"}
+    validate_openapi_schema(document, schema, fixture)
+    for state in ("starting", "watching", "degraded", "reconciling"):
+        validate_openapi_schema(document, schema, {**fixture, "watchEnabled": True, "watchState": state})
+    for state in (None, False, "overflowed", "available", "WATCHING"):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**fixture, "watchState": state})
+    for field in ("watchState", "watchEnabled", "accessible", "scanRequired"):
+        missing = {key: value for key, value in fixture.items() if key != field}
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, missing)
+
+
+def test_library_root_watch_schema_drift_rejects_wrong_ref_state_order_and_flags(tmp_path: Path):
+    path = write(tmp_path / "REST-API-OPENAPI.yaml", """
+components:
+  schemas:
+    LibraryRoot:
+      type: object
+      additionalProperties: false
+      required: [watchEnabled, scanRequired]
+      properties:
+        watchState: {type: string}
+        watchEnabled: {type: boolean}
+        accessible: {type: boolean}
+        scanRequired: {type: string}
+    LibraryRootWatchState:
+      type: string
+      enum: [starting, disabled, watching, degraded, reconciling]
+""")
+    assert {item.component for item in openapi_schema_component_drift(path)} == {
+        "LibraryRoot.properties.watchState", "LibraryRoot.properties.accessible",
+        "LibraryRoot.properties.scanRequired", "LibraryRootWatchState",
+    }
+
+
 def test_openapi_schema_component_drift_requires_friend_user_hash_constraints(
     tmp_path: Path,
 ) -> None:
