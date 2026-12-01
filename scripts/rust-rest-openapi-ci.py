@@ -585,6 +585,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         selected = validated_read(session_path + "/results/" + search_fixture["resultId"], "/searches/{searchId}/results/{resultId}")
         if selected["data"] != summaries["data"][0]:
             raise RuntimeError("Selected and paged result summaries disagree")
+        if selected["data"]["reportedSourceCounts"] != {"completeSources": 4, "partialSources": 5}:
+            raise RuntimeError("Search summary did not project the paired source report")
         observation_path = f"/api/v1/searches/{search_fixture['sessionId']}/results/{search_fixture['resultId']}/observations"
         observation_contract = "/searches/{searchId}/results/{resultId}/observations"
         first_observations = validated_read(observation_path + "?limit=1", observation_contract)
@@ -598,6 +600,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Observation first page omitted its bounded continuation")
         second_observations = validated_read(observation_path + "?limit=1&cursor=" + observation_cursor, observation_contract)
         if (second_observations["data"][0]["rawName"] != "Beta.bin"
+                or second_observations["data"][0]["completeSources"] != 4
                 or second_observations["meta"]["hasMore"]
                 or second_observations["meta"]["nextCursor"] is not None):
             raise RuntimeError("Observation continuation repeated or lost session provenance")

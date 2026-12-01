@@ -867,18 +867,26 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
                 (bytes.fromhex("ab" * 16), (4096).to_bytes(8, "big")),
             ).fetchone()[0]
             connection.execute(
-                "INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,ed2k_source_count,file_type,media_artist,media_album,media_title,"
+                "INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,ed2k_source_count,ed2k_complete_source_count,file_type,media_artist,media_album,media_title,"
                 "media_length_seconds,media_bitrate_kbps,media_codec,rating,complete,directory) "
-                "SELECT ?,id,size_sort_key,ed2k_hash,'Beta.bin',9,'Pro','','','',0,0,'',0,0,'' FROM content_claims WHERE id=?", (session,claim),
+                "SELECT ?,id,size_sort_key,ed2k_hash,'Beta.bin',9,4,'Pro','','','',0,0,'',0,0,'' FROM content_claims WHERE id=?", (session,claim),
             )
             observations = []
-            for name, sources, first, last, count, session_seen in [
-                ("Alpha.bin",7,10,20,3,20), ("Beta.bin",9,30,30,1,30),
+            for name, sources, complete, first, last, count, session_seen in [
+                ("Alpha.bin", 7, None, 10, 20, 3, 20),
+                ("Beta.bin", 9, 4, 30, 30, 1, 30),
             ]:
+                metadata = {"name": name, "source_count": sources}
+                if complete is not None:
+                    metadata["complete_source_count"] = complete
+                metadata["file_type"] = "Pro"
+                raw = json.dumps(["server", "192.0.2.10:4661", metadata],
+                                 separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                 observation = connection.execute(
-                    "INSERT INTO content_claim_observations(claim_id,fingerprint,origin,reporter_endpoint,name,source_count,file_type,"
-                    "first_seen_at_s,last_seen_at_s,observation_count) VALUES(?,?,'server','192.0.2.10:4661',?,?,'Pro',?,?,?) RETURNING id",
-                    (claim, hashlib.sha256(json.dumps(["server", "192.0.2.10:4661", {"name":name,"source_count":sources,"file_type":"Pro"}],separators=(",",":"),ensure_ascii=False).encode("utf-8")).digest(),name,sources,first,last,count),
+                    "INSERT INTO content_claim_observations(claim_id,fingerprint,origin,reporter_endpoint,name,source_count,"
+                    "complete_source_count,file_type,first_seen_at_s,last_seen_at_s,observation_count) "
+                    "VALUES(?,?,'server','192.0.2.10:4661',?,?,?,'Pro',?,?,?) RETURNING id",
+                    (claim, hashlib.sha256(raw).digest(), name, sources, complete, first, last, count),
                 ).fetchone()[0]
                 observations.append(str(observation))
                 connection.execute(
@@ -887,19 +895,19 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
                 )
                 connection.execute(
                     "INSERT INTO search_name_reporters(session_id,claim_id,normalized_name,reporter_endpoint,unknown_origin,"
-                    "quality_useful,quality_sources,quality_complete_sources,quality_rating) VALUES(?,?,?,'192.0.2.10:4661','',1,?,0,0)",
-                    (session,claim,name,sources),
+                    "quality_useful,quality_sources,quality_complete_sources,quality_rating) VALUES(?,?,?,'192.0.2.10:4661','',1,?,?,0)",
+                    (session, claim, name, sources, complete or 0),
                 )
                 connection.execute(
                     "INSERT INTO search_name_totals(session_id,claim_id,normalized_name,vote_count,quality_useful,quality_sources,"
-                    "quality_complete_sources,quality_rating) VALUES(?,?,?,1,1,?,0,0)",(session,claim,name,sources),
+                    "quality_complete_sources,quality_rating) VALUES(?,?,?,1,1,?,?,0)", (session, claim, name, sources, complete or 0),
                 )
             connection.execute(
                 "INSERT INTO search_ed2k_reporter_maxima(session_id,claim_id,reporter_endpoint,unknown_origin,source_count,complete_source_count) "
-                "VALUES(?,?,'192.0.2.10:4661','',9,0)",(session,claim),
+                "VALUES(?,?,'192.0.2.10:4661','',9,4)",(session,claim),
             )
             connection.execute(
                 "INSERT INTO search_field_quality(session_id,claim_id,field,quality_useful,quality_sources,quality_complete_sources,quality_rating) "
-                "VALUES(?,?,'file_type',1,9,0,0)",(session,claim),
+                "VALUES(?,?,'file_type',1,9,4,0)",(session,claim),
             )
     return {"sessionId":str(session),"resultId":str(claim),"observationIds":observations}

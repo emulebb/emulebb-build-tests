@@ -615,6 +615,9 @@ def test_search_observation_fixture_preserves_session_and_global_count_boundarie
             "WHERE m.session_id=? ORDER BY o.id", (int(fixture["sessionId"]),),
         ).fetchall()
         assert counts == [(3,1,10,20),(1,1,30,30)]
+        assert connection.execute(
+            "SELECT source_count,complete_source_count FROM content_claim_observations ORDER BY id",
+        ).fetchall() == [(7, None), (9, 4)]
         assert connection.execute("SELECT result_count FROM search_sessions WHERE id=?",(int(fixture["sessionId"]),)).fetchone() == (1,)
 
 
