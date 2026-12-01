@@ -354,7 +354,7 @@ def test_writer_contention_requires_in_lock_progress_and_always_releases_databas
 
     evidence = {}
     options = dict(database=database, add_friend=add_friend, read_friends=read_friends,
-                   read_status=lambda: assert_writer_held("rest"), read_payload=read_payload,
+                   read_app=lambda: assert_writer_held("rest"), read_payload=read_payload,
                    expected_payload=b"synthetic", evidence=evidence)
     if paced:
         assert module.prove_sqlite_writer_contention(**options) == set(submitted[:3])

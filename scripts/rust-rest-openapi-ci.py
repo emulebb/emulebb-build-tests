@@ -989,11 +989,13 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                     return error.code, json.load(error)
             return 200, response
 
-        def read_unrelated_status() -> None:
-            response = http_json(base_url, "/api/v1/status", api_key=package.API_KEY,
+        def read_unrelated_app() -> None:
+            # The dashboard status includes durable counts and can legitimately
+            # wait behind SQLite work. App lifecycle is independent of that work.
+            response = http_json(base_url, "/api/v1/app", api_key=package.API_KEY,
                                  timeout_seconds=min(1.0, remaining()))
-            schema = response_json_schema(openapi_operation_response(document, "GET", "/status", 200),
-                                          "GET /status 200")
+            schema = response_json_schema(openapi_operation_response(document, "GET", "/app", 200),
+                                          "GET /app 200")
             validate_openapi_schema(document, schema, response)
 
         with Ed2kFilePeerObserver(REST_ADDR, tcp_port, min(2.0, remaining())) as peer:
@@ -1003,7 +1005,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError("Contention peer did not serve the upload baseline")
             expected_friends = prove_sqlite_writer_contention(
                 database=database, add_friend=add_friend_once, read_friends=read_friends,
-                read_status=read_unrelated_status,
+                read_app=read_unrelated_app,
                 read_payload=lambda: peer.request_range(duplicate_hash, 16, 16 + WRITER_CONTENTION_UPLOAD_BYTES),
                 expected_payload=duplicate_bytes[16:16 + WRITER_CONTENTION_UPLOAD_BYTES],
                 evidence=contention,
@@ -1070,7 +1072,7 @@ def friend_database_rows(database: Path) -> list[tuple]:
 
 
 def prove_sqlite_writer_contention(*, database: Path, add_friend, read_friends,
-                                   read_status, read_payload, expected_payload: bytes,
+                                   read_app, read_payload, expected_payload: bytes,
                                    evidence: dict[str, Any]) -> set[str]:
     """Witness wire payload, pacing and REST progress while friend writes wait."""
     baseline = read_friends()
@@ -1114,8 +1116,8 @@ def prove_sqlite_writer_contention(*, database: Path, add_friend, read_friends,
                         require_busy(future.result())
                     evidence["saturation"] = {"submitted": len(hashes), "status": 503,
                                                "errorCode": "PERSISTENCE_BUSY"}
-                    read_status()
-                    evidence["unrelatedRestRead"] = True
+                    read_app()
+                    evidence["unrelatedRestRead"] = "/api/v1/app"
                     payload_started = time.monotonic()
                     uploaded = read_payload()
                     pacing_seconds = time.monotonic() - payload_started
