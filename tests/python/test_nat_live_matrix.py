@@ -80,14 +80,18 @@ def test_vpn_matrix_pins_tunnel_gateway_and_explicit_igd() -> None:
     }
 
 
-def test_supported_pcp_result_requires_a_negotiated_protocol() -> None:
-    case = nat_live_matrix.matrix_cases()[1]
+@pytest.mark.parametrize(("case_index", "backend", "protocol"), [
+    (1, "pcp-natpmp", "pcp_v2"),
+    (2, "upnp", "upnp_igd"),
+])
+def test_supported_result_requires_a_negotiated_protocol(case_index, backend, protocol) -> None:
+    case = nat_live_matrix.matrix_cases()[case_index]
     result = nat_live_matrix.evaluate_case(
         case,
         status(
             gatewayDiscovered=True,
-            backend="pcp_natpmp",
-            protocol="pcp_v2",
+            backend=backend,
+            protocol=protocol,
             mappings=[{}, {}],
         ),
         duration_seconds=1.0,
@@ -122,21 +126,21 @@ def test_unsupported_result_fails_when_fallback_attempt_is_missing() -> None:
     case = nat_live_matrix.matrix_cases()[-1]
     result = nat_live_matrix.evaluate_case(
         case,
-        status(pcpServerIp="192.0.2.1", lastError="pcp_natpmp: timed out"),
+        status(pcpServerIp="192.0.2.1", lastError="NAT reconcile failed after 1 backend: timed out"),
         duration_seconds=3.0,
         daemon_alive=True,
         maximum_seconds=60.0,
     )
 
     assert result["passed"] is False
-    assert "upnp_miniupnpc" in result["failures"][0]
+    assert "did not prove 2 backend attempt(s)" in result["failures"][0]
 
 
 def test_required_vpn_capability_rejects_clean_unsupported_result() -> None:
     case = nat_live_matrix.matrix_cases()[1]
     result = nat_live_matrix.evaluate_case(
         case,
-        status(lastError="pcp_natpmp: unavailable"),
+        status(lastError="NAT reconcile failed after 1 backend: unavailable"),
         duration_seconds=3.0,
         daemon_alive=True,
         maximum_seconds=60.0,
@@ -202,8 +206,10 @@ def test_matrix_checks_revision_and_effective_settings_before_nat(monkeypatch, f
         case = cases[current]
         if reads[current] == 1:
             return status(pcpServerIp=case["pcpServerIp"])
-        attempts = "; ".join(f"{backend}: unavailable" for backend in case["attemptedBackends"])
-        return status(pcpServerIp=case["pcpServerIp"], lastRefreshUnixSecs=1, lastError=attempts)
+        count = len(case["attemptedBackends"])
+        noun = "backend" if count == 1 else "backends"
+        return status(pcpServerIp=case["pcpServerIp"], lastRefreshUnixSecs=1,
+                      lastError=f"NAT reconcile failed after {count} {noun}: unavailable")
     monkeypatch.setattr(nat_live_matrix.time, "sleep", lambda _seconds: None)
     kwargs = dict(read_settings=read_settings, apply_settings=apply_settings, restart_daemon=restart_daemon,
                   read_nat_status=read_nat_status, daemon_alive=lambda: True)

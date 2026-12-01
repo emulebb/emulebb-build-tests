@@ -20,7 +20,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from . import converged_live_wire as clw
 from . import (
@@ -2096,7 +2096,7 @@ def process_summary(row: windows_processes.WindowsProcessInfo, role: str) -> dic
     }
 
 
-def rest_health(base_url: str, api_key: str) -> dict[str, Any]:
+def rest_health(base_url: str, api_key: str, *, client: Literal["rust", "mfc"]) -> dict[str, Any]:
     """Returns REST, blocking VPN Guard, and hide.me binding health."""
 
     try:
@@ -2120,7 +2120,11 @@ def rest_health(base_url: str, api_key: str) -> dict[str, Any]:
                 if vpn_guard.get(name) != expected
             )
             allowed_cidrs = vpn_guard.get("allowedPublicIpCidrs")
-            if not isinstance(allowed_cidrs, str) or not allowed_cidrs.strip():
+            if client == "rust":
+                if (not isinstance(allowed_cidrs, list) or not allowed_cidrs
+                        or any(not isinstance(cidr, str) or not cidr.strip() for cidr in allowed_cidrs)):
+                    guard_violations.append("allowedPublicIpCidrs expected a nonempty CIDR string array")
+            elif not isinstance(allowed_cidrs, str) or not allowed_cidrs.strip():
                 guard_violations.append(
                     "allowedPublicIpCidrs expected non-empty string"
                 )
@@ -2754,8 +2758,8 @@ def session_status(
         rust_base_url = str(control.get("rustBaseUrl") or "")
         mfc_base_url = str(control.get("mfcBaseUrl") or "")
         rest = {
-            "rust": rest_health(rust_base_url, soak_launch.RUST_API_KEY),
-            "mfc": rest_health(mfc_base_url, soak_launch.MFC_API_KEY),
+            "rust": rest_health(rust_base_url, soak_launch.RUST_API_KEY, client="rust"),
+            "mfc": rest_health(mfc_base_url, soak_launch.MFC_API_KEY, client="mfc"),
         }
         if writer_health_required:
             diagnostic_writers.update(

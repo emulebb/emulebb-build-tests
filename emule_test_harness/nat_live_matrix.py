@@ -12,8 +12,8 @@ from urllib.parse import urlsplit
 from .rust_rest_contract import settings_patch
 
 
-PCP_BACKEND = "pcp_natpmp"
-MINIUPNPC_BACKEND = "upnp_miniupnpc"
+PCP_BACKEND = "pcp-natpmp"
+UPNP_BACKEND = "upnp"
 PCP_PROTOCOLS = {"pcp_v2", "pcp_v1", "nat_pmp_v0"}
 # Match the established hide.me live-wire lane.  The provider IGD rejects the
 # classic eMule ports in some regions, while these fixed high ports remain below
@@ -70,12 +70,12 @@ def matrix_cases(
             "bindIp": bind_ip,
             "pcpServerIp": pcp_server_ip,
             "igdIp": igd_ip,
-            "expectedBackends": [PCP_BACKEND, MINIUPNPC_BACKEND],
-            "attemptedBackends": [PCP_BACKEND, MINIUPNPC_BACKEND],
+            "expectedBackends": [PCP_BACKEND, UPNP_BACKEND],
+            "attemptedBackends": [PCP_BACKEND, UPNP_BACKEND],
         },
         {
             "name": "pcp-only",
-            "backendOrder": ["pcp-natpmp"],
+            "backendOrder": [PCP_BACKEND],
             "bindIp": bind_ip,
             "pcpServerIp": pcp_server_ip,
             "igdIp": igd_ip,
@@ -84,21 +84,21 @@ def matrix_cases(
         },
         {
             "name": "miniupnpc-only",
-            "backendOrder": ["upnp"],
+            "backendOrder": [UPNP_BACKEND],
             "bindIp": bind_ip,
             "pcpServerIp": None,
             "igdIp": igd_ip,
-            "expectedBackends": [MINIUPNPC_BACKEND],
-            "attemptedBackends": [MINIUPNPC_BACKEND],
+            "expectedBackends": [UPNP_BACKEND],
+            "attemptedBackends": [UPNP_BACKEND],
         },
         {
             "name": "forced-pcp-failure-miniupnpc-fallback",
-            "backendOrder": ["pcp-natpmp", "upnp"],
+            "backendOrder": [PCP_BACKEND, UPNP_BACKEND],
             "bindIp": bind_ip,
             "pcpServerIp": forced_pcp_server_ip,
             "igdIp": igd_ip,
-            "expectedBackends": [MINIUPNPC_BACKEND],
-            "attemptedBackends": [PCP_BACKEND, MINIUPNPC_BACKEND],
+            "expectedBackends": [UPNP_BACKEND],
+            "attemptedBackends": [PCP_BACKEND, UPNP_BACKEND],
         },
     )
 
@@ -187,19 +187,16 @@ def evaluate_case(
     if supported:
         if backend == PCP_BACKEND and protocol not in PCP_PROTOCOLS:
             failures.append(f"PCP backend reported unexpected protocol {protocol!r}")
-        if backend == MINIUPNPC_BACKEND and protocol != "upnp_igd":
-            failures.append(f"MiniUPnPc backend reported unexpected protocol {protocol!r}")
+        if backend == UPNP_BACKEND and protocol != "upnp_igd":
+            failures.append(f"UPnP backend reported unexpected protocol {protocol!r}")
         result["capability"] = "supported"
     else:
-        missing_attempts = [
-            name for name in case["attemptedBackends"] if name not in error
-        ]
+        expected_attempts = len(case["attemptedBackends"])
+        attempts = re.match(r"NAT reconcile failed after (\d+) backends?:", error)
         if not error:
             failures.append("unsupported result did not retain a diagnostic error")
-        elif missing_attempts:
-            failures.append(
-                "diagnostic did not prove backend attempt(s): " + ", ".join(missing_attempts)
-            )
+        elif attempts is None or int(attempts.group(1)) != expected_attempts:
+            failures.append(f"diagnostic did not prove {expected_attempts} backend attempt(s)")
         if backend is not None or mappings:
             failures.append("partial mapping state remained after an unsupported result")
         if require_supported:

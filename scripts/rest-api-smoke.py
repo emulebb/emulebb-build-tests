@@ -2045,7 +2045,13 @@ def summarize_network_diagnostics_payload(payload: dict[str, Any], *, label: str
     assert isinstance(vpn_guard, dict), f"{label} missing network.vpnGuard diagnostics"
     assert isinstance(vpn_guard.get("enabled"), bool), f"{label} missing network.vpnGuard.enabled"
     assert isinstance(vpn_guard.get("mode"), str), f"{label} missing network.vpnGuard.mode"
-    assert isinstance(vpn_guard.get("allowedPublicIpCidrs"), str), f"{label} missing network.vpnGuard.allowedPublicIpCidrs"
+    allowed_cidrs = vpn_guard.get("allowedPublicIpCidrs")
+    if RUST_CONTRACT_ONLY:
+        assert isinstance(allowed_cidrs, list) and all(isinstance(cidr, str) for cidr in allowed_cidrs), (
+            f"{label} network.vpnGuard.allowedPublicIpCidrs must be a string array"
+        )
+    else:
+        assert isinstance(allowed_cidrs, str), f"{label} missing network.vpnGuard.allowedPublicIpCidrs"
     assert isinstance(vpn_guard.get("startupBlocked"), bool), f"{label} missing network.vpnGuard.startupBlocked"
     assert isinstance(vpn_guard.get("startupBlockReason"), str), f"{label} missing network.vpnGuard.startupBlockReason"
     return {
@@ -2060,7 +2066,7 @@ def summarize_network_diagnostics_payload(payload: dict[str, Any], *, label: str
         "vpnGuard": {
             "enabled": vpn_guard["enabled"],
             "mode": vpn_guard["mode"],
-            "allowedPublicIpCidrsConfigured": bool(vpn_guard["allowedPublicIpCidrs"]),
+            "allowedPublicIpCidrsConfigured": bool(allowed_cidrs),
             "startupBlocked": vpn_guard["startupBlocked"],
         },
     }

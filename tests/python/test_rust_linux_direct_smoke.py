@@ -179,15 +179,15 @@ def test_server_connect_request_outlives_initial_upnp_reconcile(monkeypatch) -> 
     assert module.SERVER_CONNECT_REQUEST_TIMEOUT_SECONDS > 20.0
 
 
-def test_native_upnp_can_force_miniupnpc_backend() -> None:
+def test_native_upnp_can_force_upnp_backend() -> None:
     module = load_module()
     args = module.build_parser().parse_args(
-        ["--native-windows", "--enable-upnp", "--nat-backend", "miniupnpc"]
+        ["--native-windows", "--enable-upnp", "--nat-backend", "upnp"]
     )
 
     assert args.native_windows
     assert args.enable_upnp
-    assert args.nat_backend == "miniupnpc"
+    assert args.nat_backend == "upnp"
 
 
 def test_nat_matrix_uses_non_public_explicit_server(monkeypatch) -> None:
