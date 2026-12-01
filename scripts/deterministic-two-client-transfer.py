@@ -270,6 +270,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-source-lifecycle", action="store_true")
     parser.add_argument("--verify-peer-browse", action="store_true")
     parser.add_argument("--verify-disconnected-peer-browse", action="store_true")
+    parser.add_argument("--verify-automatic-peer-browse", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
     parser.add_argument("--verify-download-slot-recycle", action="store_true")
@@ -331,6 +332,10 @@ def validate_args(args: argparse.Namespace) -> None:
     browse_bucket_counts = (args.native_browse_buckets, args.native_reverse_browse_buckets)
     if args.verify_disconnected_peer_browse and (not args.verify_peer_browse or any(browse_bucket_counts)):
         raise ValueError("Disconnected peer browse requires the single-fixture peer browse case.")
+    if args.verify_automatic_peer_browse and (
+        not args.verify_peer_browse or args.verify_disconnected_peer_browse or any(browse_bucket_counts)
+    ):
+        raise ValueError("Automatic peer browse requires the connected single-fixture peer browse case.")
     if any(not 0 <= count <= NATIVE_BROWSE_MAX_BUCKETS for count in browse_bucket_counts):
         raise ValueError("Native browse accepts at most 271 fixture buckets.")
     if any(browse_bucket_counts) and not args.verify_peer_browse:
@@ -3171,7 +3176,7 @@ def observe_native_peer_browse(
 
 
 def verify_saved_peer_browse(base_url: str, api_key: str, endpoint: str,
-                             fixture: dict[str, object]) -> dict[str, object]:
+                             fixture: dict[str, object], *, automatic: bool = False) -> dict[str, object]:
     """Cross-check the roster and saved-list routes used by the embedded WebUI."""
     def read_saved() -> dict[str, object] | None:
         roster = response_payload(rest_smoke.http_request(
@@ -3181,15 +3186,20 @@ def verify_saved_peer_browse(base_url: str, api_key: str, endpoint: str,
                      and row["lastSuccessfulAt"] is not None), None)
         if peer is None:
             return None
+        if automatic and (peer["friendName"] is not None or peer["lastAttemptStatus"] != "complete"
+                          or peer["lastAttemptAt"] is None):
+            raise RuntimeError("Automatic browse did not record a completed non-friend attempt")
         query = urllib.parse.urlencode({"filter": fixture["displayName"], "limit": 10})
         page = response_payload(rest_smoke.http_request(
             base_url, f"/api/v1/peers/{peer['id']}/browse-snapshot?{query}", api_key=api_key,
         ), 200)
-        if page["savedAt"] != peer["lastSuccessfulAt"] or page["files"] != [fixture]:
+        files = page["files"]
+        if (page["savedAt"] != peer["lastSuccessfulAt"] or len(files) != 1
+                or any(files[0].get(key) != value for key, value in fixture.items())):
             raise RuntimeError("Saved peer browse differs from the completed listing")
         return {"peerId": peer["id"], "savedAt": page["savedAt"], "verifiedFixture": True}
 
-    return live_common.wait_for(read_saved, 15, 0.1, "saved peer browse")
+    return live_common.wait_for(read_saved, 60 if automatic else 15, 0.1, "saved peer browse")
 
 
 @dataclass(frozen=True)
@@ -4262,6 +4272,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_forward_browse = args.verify_peer_browse and (forward_scale or not reverse_scale)
     verify_reverse_browse = (
         args.verify_peer_browse and not args.verify_disconnected_peer_browse
+        and not args.verify_automatic_peer_browse
         and (reverse_scale or not forward_scale)
     )
     current_phase = "initializing"
@@ -4835,6 +4846,8 @@ def main(argv: list[str] | None = None) -> int:
                 'network.servers.acceptServerListUpdates': args.transfer_scenario == SERVER_TCP_METADATA,
                 'network.connections.connectTimeoutSeconds': 10,
                 'network.servers.reconnectIntervalSeconds': 60,
+                **({'network.peerBrowsing.autoBrowseEnabled': True}
+                   if args.verify_automatic_peer_browse else {}),
                 **({'transfers.uploadLimitBytesPerSecond': 65_536 if verify_amule_browse else 262_144,
                     'transfers.upload.sharedFilesVisibility': 'everyone'}
                    if args.verify_peer_browse else {}),
@@ -6431,7 +6444,14 @@ def main(argv: list[str] | None = None) -> int:
             admission = add_download(base_url, args.api_key, direct_source_link, transfer_hash, intent=intent)
         download_id = admission["jobId"]
         report["checks"]["client1_transfer_add"] = admission
-        if verify_forward_browse:
+        if args.verify_automatic_peer_browse:
+            current_phase = "rust_automatically_browses_native_publisher"
+            endpoint = f"{p2p_address}:{ports['client2_tcp']}"
+            fixture = {"displayName": fixture_file.name, "fileHash": transfer_hash, "sizeBytes": int(link_info["size"])}
+            report["checks"]["automatic_peer_browse"] = verify_saved_peer_browse(
+                base_url, args.api_key, endpoint, fixture, automatic=True,
+            )
+        elif verify_forward_browse:
             admitted_job = admission["item"]
             if args.verify_disconnected_peer_browse and (
                     admitted_job.get("intent"), admitted_job.get("state")) != ("stopped", "stopped"):
