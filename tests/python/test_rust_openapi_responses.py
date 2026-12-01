@@ -110,6 +110,7 @@ def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
     payload = {"id": "1", "hash": "11" * 16, "name": "Sample.bin", "category": None,
                "sizeBytes": 16, "progress": 0, "intent": "started", "state": "queued",
                "waitingReason": "sources", "downloadRateBytesPerSecond": 0,
+               "observedSourceCounts": None,
                "createdAt": 1, "updatedAt": 1, "completedAt": None}
     if component == "Download":
         payload.update(payloadVerified=False, delivery=None, failure=None)

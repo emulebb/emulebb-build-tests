@@ -102,6 +102,7 @@ SEARCH_TYPE_VALUES = (
     "emulecollection",
 )
 SEARCH_RESULT_COMPONENT = "SearchResult"
+SOURCE_COUNTS_COMPONENT = "SourceCounts"
 SEARCH_RESULT_DOWNLOAD_REQUEST_COMPONENT = "SearchResultDownloadRequest"
 URL_IMPORT_REQUEST_COMPONENT = "UrlImportRequest"
 URL_IMPORT_PATTERN = r"^[hH][tT][tT][pP][sS]?://[^\s/?#\x00-\x1F\x7F-\x9F][^\s\x00-\x1F\x7F-\x9F]*$"
@@ -1245,6 +1246,7 @@ def openapi_schema_component_drift(
         append_search_session_schema_drift(drift, schemas)
     if SEARCH_RESULT_COMPONENT in schemas:
         append_search_result_schema_drift(drift, schemas)
+    append_source_counts_schema_drift(drift, schemas)
     if SEARCH_RESULT_DOWNLOAD_REQUEST_COMPONENT in schemas:
         append_search_result_download_schema_drift(drift, schemas)
     if URL_IMPORT_REQUEST_COMPONENT in schemas:
@@ -1376,7 +1378,7 @@ def assert_decimal_id_schema(drift: list[SchemaComponentDrift], component: str,
 def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dict[str, object]) -> None:
     assert_decimal_id_schema(drift, "DownloadId", schemas.get("DownloadId"), "job ID")
 
-    summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent",
+    summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent", "observedSourceCounts",
                       "downloadRateBytesPerSecond", "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
     for component, expected in (("DownloadSummary", summary_fields),
                                 ("Download", summary_fields | {"payloadVerified", "delivery", "failure"})):
@@ -2009,6 +2011,49 @@ def append_search_result_schema_drift(
                 component="SearchResult.properties.extension",
                 issue="search result extension schema must be string",
             )
+        )
+
+
+def append_source_counts_schema_drift(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object],
+) -> None:
+    fields_by_component = {
+        SEARCH_RESULT_COMPONENT: "reportedSourceCounts",
+        "DownloadSummary": "observedSourceCounts",
+        "Download": "observedSourceCounts",
+    }
+    if SOURCE_COUNTS_COMPONENT not in schemas and fields_by_component.keys().isdisjoint(schemas):
+        return
+    nullable_pair = [{"$ref": f"#/components/schemas/{SOURCE_COUNTS_COMPONENT}"}, {"type": "null"}]
+    for component, field in fields_by_component.items():
+        schema = schemas.get(component)
+        if not isinstance(schema, dict):
+            continue
+        required = schema.get("required")
+        properties = schema.get("properties")
+        value = properties.get(field) if isinstance(properties, dict) else None
+        if (not isinstance(required, list) or field not in required
+                or not isinstance(value, dict) or value.get("oneOf") != nullable_pair):
+            drift.append(SchemaComponentDrift(
+                f"{component}.properties.{field}", f"{field} must be required and nullable SourceCounts",
+            ))
+
+    schema = schemas.get(SOURCE_COUNTS_COMPONENT)
+    pair_fields = {"completeSources", "partialSources"}
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    required = schema.get("required") if isinstance(schema, dict) else None
+    if (not isinstance(schema, dict) or schema.get("type") != "object"
+            or not schema_is_closed_object(schema) or not isinstance(properties, dict)
+            or set(properties) != pair_fields or not isinstance(required, list)
+            or set(required) != pair_fields):
+        drift.append(SchemaComponentDrift(
+            SOURCE_COUNTS_COMPONENT, "source counts must be a closed complete and partial pair",
+        ))
+        return
+    for field in sorted(pair_fields):
+        assert_search_unsigned_integer_schema(
+            drift, f"{SOURCE_COUNTS_COMPONENT}.properties.{field}", properties[field],
+            field, maximum=(1 << 32) - 1,
         )
 
 

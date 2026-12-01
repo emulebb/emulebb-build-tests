@@ -1403,7 +1403,8 @@ components:
 """,
     )
 
-    assert openapi_schema_component_drift(openapi_yaml) == (
+    drift = openapi_schema_component_drift(openapi_yaml)
+    assert tuple(item for item in drift if item.component in ("SearchResult", "SearchResult.properties.extension")) == (
         SchemaComponentDrift(
             component="SearchResult",
             issue="search result schema must require extension",
@@ -1431,7 +1432,57 @@ components:
 """,
     )
 
-    assert openapi_schema_component_drift(openapi_yaml) == ()
+    assert not [item for item in openapi_schema_component_drift(openapi_yaml)
+                if item.component in ("SearchResult", "SearchResult.properties.extension")]
+
+
+@pytest.mark.parametrize(("component", "field"), (
+    ("DownloadSummary", "observedSourceCounts"),
+    ("Download", "observedSourceCounts"),
+    ("SearchResult", "reportedSourceCounts"),
+))
+def test_source_counts_are_required_nullable_unsigned_pairs(selected_rust_openapi, component, field):
+    _, document = selected_rust_openapi
+    schema = openapi_schema_component(document, component)
+    assert field in schema["required"]
+    pair_schema = schema["properties"][field]
+    for value in (None, {"completeSources": 0, "partialSources": 0},
+                  {"completeSources": (1 << 32) - 1, "partialSources": 5}):
+        validate_openapi_schema(document, pair_schema, value)
+
+    pair = {"completeSources": 1, "partialSources": 1}
+    invalid = (False, 0, [], {}, {"completeSources": 0}, {"partialSources": 0}, {**pair, "extra": 0})
+    for value in invalid:
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, pair_schema, value)
+    for count in pair:
+        for value in (None, True, -1, 1.5, "1", 1 << 32):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, pair_schema, {**pair, count: value})
+
+
+def test_source_counts_schema_drift_reports_missing_or_invalid_properties(selected_rust_openapi, tmp_path):
+    _, document = selected_rust_openapi
+    damaged = deepcopy(document)
+    schemas = damaged["components"]["schemas"]
+    schemas["DownloadSummary"]["required"].remove("observedSourceCounts")
+    schemas["Download"]["properties"]["observedSourceCounts"].pop("oneOf")
+    schemas["SearchResult"]["properties"]["reportedSourceCounts"]["oneOf"].pop()
+    schemas["SourceCounts"]["properties"]["completeSources"]["minimum"] = -1
+    schemas["SourceCounts"]["properties"]["partialSources"]["maximum"] = 1 << 32
+    path = tmp_path / "REST-API-OPENAPI.yaml"
+    path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
+    assert {
+        "DownloadSummary.properties.observedSourceCounts", "Download.properties.observedSourceCounts",
+        "SearchResult.properties.reportedSourceCounts", "SourceCounts.properties.completeSources",
+        "SourceCounts.properties.partialSources",
+    } <= {item.component for item in openapi_schema_component_drift(path)}
+
+    schemas["SourceCounts"]["additionalProperties"] = True
+    path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
+    assert SchemaComponentDrift(
+        "SourceCounts", "source counts must be a closed complete and partial pair",
+    ) in openapi_schema_component_drift(path)
 
 
 def test_openapi_schema_component_drift_requires_non_empty_update_shapes(
@@ -2826,6 +2877,7 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
         "sizeBytes": None, "progress": None, "intent": "stopped", "state": "waiting-metadata",
         "waitingReason": None,
         "downloadRateBytesPerSecond": 0,
+        "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 1, "completedAt": None,
     })
     batch = openapi_schema_component(document, "DownloadBatchItem")
@@ -4180,6 +4232,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "sizeBytes": 4096, "progress": 0, "intent": "started", "state": "failed",
         "waitingReason": None,
         "downloadRateBytesPerSecond": 0,
+        "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,
         "delivery": {"path": None, "state": "pending", "ownership": "none"},
         "failure": {"code": "STORAGE_UNAVAILABLE", "message": "Storage is unavailable", "failedAt": 2},
