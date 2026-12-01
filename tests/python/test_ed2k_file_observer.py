@@ -221,6 +221,8 @@ def test_peer_observer_reuses_transport_and_distinguishes_payload_from_explicit_
         SimpleNamespace(marker=0xe3, opcode=0x46, payload=value + struct.pack("<II", 0, 4) + b"data"),
         SimpleNamespace(marker=0xe3, opcode=0x48, payload=value),
         SimpleNamespace(marker=0xe3, opcode=0x48, payload=value),
+        SimpleNamespace(marker=0xe3, opcode=0x46, payload=value + struct.pack("<II", 8, 12) + b"head"),
+        SimpleNamespace(marker=0xe3, opcode=0x46, payload=value + struct.pack("<II", 12, 16) + b"tail"),
     ]
     class Client:
         def __init__(self, *args, **kwargs):
@@ -239,8 +241,12 @@ def test_peer_observer_reuses_transport_and_distinguishes_payload_from_explicit_
         assert peer.request_range(FILE_HASH, 0, 4) == b"data"
         assert peer.request_range(FILE_HASH, 4, 8) is None
         assert not peer.file_status_available(FILE_HASH)
-        assert [opcode for opcode, _ in peer.client.sent] == [1, 0x58, 0x54, 0x47, 0x47, 0x4F]
+        peer.send_range_request(FILE_HASH, [(8, 12), (12, 16)])
+        assert peer.receive_range(FILE_HASH, 8, 12) == b"head"
+        assert peer.receive_range(FILE_HASH, 12, 16) == b"tail"
+        assert [opcode for opcode, _ in peer.client.sent] == [1, 0x58, 0x54, 0x47, 0x47, 0x4F, 0x47]
         assert peer.client.sent[3][1] == value + struct.pack("<6I", 0, 0, 0, 4, 0, 0)
+        assert peer.client.sent[-1][1] == value + struct.pack("<6I", 8, 12, 0, 12, 16, 0)
         with pytest.raises(ValueError, match="bounded"):
             peer.request_range(FILE_HASH, 0, 184_321)
     assert peer.client.closed

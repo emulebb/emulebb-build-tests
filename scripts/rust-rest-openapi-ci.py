@@ -55,9 +55,9 @@ WRITER_CONTENTION_WRITE_SLOTS = 64
 # so an admitted write can complete, and timeouts cannot masquerade as backpressure.
 WRITER_CONTENTION_HOLD_SECONDS = 4.0
 WRITER_CONTENTION_UPLOAD_RATE = 2048
-WRITER_CONTENTION_UPLOAD_BYTES = 1024
-# The daemon sends 536-byte chunks at this cap. Completing this single packet
-# requires the peer task to wake for its second chunk (about 262 ms later).
+WRITER_CONTENTION_UPLOAD_BYTES = 3072
+# A frame at this cap uses several paced chunks. Require wire progress long
+# enough after locking to witness the active peer's timer.
 WRITER_CONTENTION_MIN_PACING_SECONDS = 0.20
 LISTENER_RECEIPT_FILE = ".emulebb-rest-listener.json"
 FRIEND_FAULT_TRIGGERS = tuple(f"harness_friend_failure_{operation}" for operation in ("insert", "update", "delete"))
@@ -998,16 +998,25 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                                           "GET /app 200")
             validate_openapi_schema(document, schema, response)
 
-        with Ed2kFilePeerObserver(REST_ADDR, tcp_port, min(2.0, remaining())) as peer:
+        with Ed2kFilePeerObserver(REST_ADDR, tcp_port, min(3.0, remaining())) as peer:
             if not peer.filename_available(duplicate_hash) or not peer.start_upload(duplicate_hash):
                 raise RuntimeError("Contention peer did not establish a real upload")
-            if peer.request_range(duplicate_hash, 0, 16) != duplicate_bytes[:16]:
-                raise RuntimeError("Contention peer did not serve the upload baseline")
+            payload_start = 16
+            payload_end = payload_start + WRITER_CONTENTION_UPLOAD_BYTES
+
+            def start_upload_request() -> None:
+                # The first verified reply witnesses admission of the same
+                # request whose paced second range must continue under lock.
+                peer.send_range_request(duplicate_hash, [(0, payload_start), (payload_start, payload_end)])
+                if peer.receive_range(duplicate_hash, 0, payload_start) != duplicate_bytes[:payload_start]:
+                    raise RuntimeError("Contention peer did not serve the upload baseline")
+
             expected_friends = prove_sqlite_writer_contention(
                 database=database, add_friend=add_friend_once, read_friends=read_friends,
                 read_app=read_unrelated_app,
-                read_payload=lambda: peer.request_range(duplicate_hash, 16, 16 + WRITER_CONTENTION_UPLOAD_BYTES),
-                expected_payload=duplicate_bytes[16:16 + WRITER_CONTENTION_UPLOAD_BYTES],
+                start_upload=start_upload_request,
+                read_payload=lambda: peer.receive_range(duplicate_hash, payload_start, payload_end),
+                expected_payload=duplicate_bytes[payload_start:payload_end],
                 evidence=contention,
             )
 
@@ -1072,7 +1081,7 @@ def friend_database_rows(database: Path) -> list[tuple]:
 
 
 def prove_sqlite_writer_contention(*, database: Path, add_friend, read_friends,
-                                   read_app, read_payload, expected_payload: bytes,
+                                   read_app, start_upload, read_payload, expected_payload: bytes,
                                    evidence: dict[str, Any]) -> set[str]:
     """Witness wire payload, pacing and REST progress while friend writes wait."""
     baseline = read_friends()
@@ -1104,6 +1113,8 @@ def prove_sqlite_writer_contention(*, database: Path, add_friend, read_friends,
             ready.wait(timeout=8.0)
             uri = database.resolve().as_uri() + "?mode=rw"
             with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as blocker:
+                start_upload()
+                evidence["admittedUploadBeforeLock"] = True
                 blocker.execute("BEGIN IMMEDIATE")
                 locked_at = time.monotonic()
                 armed.set()

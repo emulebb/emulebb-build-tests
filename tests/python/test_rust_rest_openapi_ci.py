@@ -352,9 +352,14 @@ def test_writer_contention_requires_in_lock_progress_and_always_releases_databas
         assert_writer_held("wire")
         return b"synthetic"
 
+    def start_upload():
+        with closing(sqlite3.connect(database, timeout=0)) as witness:
+            witness.execute("BEGIN IMMEDIATE")
+        observed.append("upload admitted")
+
     evidence = {}
     options = dict(database=database, add_friend=add_friend, read_friends=read_friends,
-                   read_app=lambda: assert_writer_held("rest"), read_payload=read_payload,
+                   read_app=lambda: assert_writer_held("rest"), start_upload=start_upload, read_payload=read_payload,
                    expected_payload=b"synthetic", evidence=evidence)
     if paced:
         assert module.prove_sqlite_writer_contention(**options) == set(submitted[:3])
@@ -363,7 +368,7 @@ def test_writer_contention_requires_in_lock_progress_and_always_releases_databas
     else:
         with pytest.raises(RuntimeError, match="throttle timer"):
             module.prove_sqlite_writer_contention(**options)
-    assert observed == ["rest", "wire"]
+    assert observed == ["upload admitted", "rest", "wire"]
     assert read_friends() == set(submitted[:3])
     with closing(sqlite3.connect(database, timeout=0)) as connection:
         connection.execute("BEGIN IMMEDIATE")
