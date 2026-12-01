@@ -1772,6 +1772,18 @@ def shared_file_row_ed2k_link(
     return f"ed2k://|file|{quoted_name}|{size}|{file_hash}|/"
 
 
+def start_stopped_download(base_url: str, api_key: str, download_id: str) -> dict[str, object]:
+    """Require the Start batch to admit this stopped job for execution."""
+    rows = response_payload(rest_smoke.http_request(
+        base_url, "/api/v1/downloads/start", method="POST", api_key=api_key,
+        json_body={"ids": [download_id]},
+    ), 207)
+    item = rust_local_ed2k.require_download_batch({"data": rows}, download_id)
+    if (item["status"], item["httpStatus"]) != ("accepted", 202):
+        raise RuntimeError("Rust did not start the stopped browse fixture")
+    return item
+
+
 def response_payload(result: dict[str, object], expected_status: int) -> object:
     """Returns a REST payload without requiring harness-wide smoke assertions."""
 
@@ -6417,10 +6429,9 @@ def main(argv: list[str] | None = None) -> int:
                         "stopped", "stopped", admitted_job.get("progress")):
                     raise RuntimeError("Peer browse changed the stopped download's lifecycle or progress")
                 report["checks"]["rust_browses_native_publisher"]["jobRemainedStopped"] = True
-                response_payload(rest_smoke.http_request(
-                    base_url, "/api/v1/downloads/start", method="POST", api_key=args.api_key,
-                    json_body={"ids": [download_id]},
-                ), 200)
+                report["checks"]["client1_transfer_start_after_browse"] = (
+                    start_stopped_download(base_url, args.api_key, download_id)
+                )
             current_phase = "complete_transfer"
         report["checks"]["client1_transfer_completed_file"] = (
             rust_local_ed2k.wait_for_download_completed(

@@ -193,6 +193,31 @@ def test_observe_native_peer_browse_matches_endpoint_and_fixture(
     assert report.get("disconnectedAtStart", False) == disconnected
 
 
+@pytest.mark.parametrize("job_id, item_status, item_http_status, accepted", [
+    ("1", "accepted", 202, True),
+    ("2", "accepted", 202, False),
+    ("1", "unchanged", 200, False),
+])
+def test_start_stopped_download_requires_the_accepted_batch_item(
+    monkeypatch, job_id, item_status, item_http_status, accepted,
+) -> None:
+    module = load_suite_module()
+    item = {"id": job_id, "status": item_status, "httpStatus": item_http_status}
+
+    def request(_base_url, path, *, method, api_key, json_body):
+        assert (path, method, api_key, json_body) == (
+            "/api/v1/downloads/start", "POST", "fixture", {"ids": ["1"]},
+        )
+        return {"status": 207, "raw_json": {"data": [item], "meta": {}}}
+
+    monkeypatch.setattr(module.rest_smoke, "http_request", request)
+    if accepted:
+        assert module.start_stopped_download("http://test", "fixture", "1") == item
+    else:
+        with pytest.raises(RuntimeError):
+            module.start_stopped_download("http://test", "fixture", "1")
+
+
 def test_reverse_browse_catalog_includes_the_already_shared_transfer(tmp_path: Path, monkeypatch) -> None:
     from emule_test_harness import rust_rest_contract
 
