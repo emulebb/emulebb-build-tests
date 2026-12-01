@@ -1352,6 +1352,7 @@ def run_coupled_reload(
     reload_args: dict[str, object], evidence: dict[str, object],
     before_scan: Callable[[], None] | None = None,
     poll_upload_lists: bool = False,
+    require_hashing_overlap: bool = True,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1549,7 +1550,7 @@ def run_coupled_reload(
         rust_local_ed2k.wait_for(retired, timeout_seconds=min(120, remaining()), interval_seconds=0.5,
                                 description="coupled fixture retirement", retry_exceptions=())
         evidence["baselineRestored"] = retained_download_observation(client)
-        evidence["ok"] = evidence["overlapObservations"] > 0 and evidence["baselineRestored"]["ok"]
+        evidence["ok"] = (not require_hashing_overlap or evidence["overlapObservations"] > 0) and evidence["baselineRestored"]["ok"]
         evidence["status"] = "passed" if evidence["ok"] else "failed"
     except Exception as error:
         evidence["status"] = "failed"
@@ -1580,7 +1581,10 @@ def run_coupled_reload(
     return changed
 
 
-def run_coupled_preflight(paths: HarnessPaths, run_root: Path, evidence: dict[str, object]) -> None:
+def run_coupled_preflight(
+    paths: HarnessPaths, run_root: Path, evidence: dict[str, object], *,
+    poll_upload_lists: bool = False,
+) -> None:
     """Prove native wiring and strict overlap rejection before preparing the library.
 
     The receiver has the full retained-job cohort but no populated library. A
@@ -1590,7 +1594,8 @@ def run_coupled_preflight(paths: HarnessPaths, run_root: Path, evidence: dict[st
     run_root.mkdir(parents=True)
     profile = run_root / "receiver-profile"
     process = client = sampler = None
-    evidence.update(status="running", negativeControl={})
+    transfer_key = "transfer" if poll_upload_lists else "negativeControl"
+    evidence.update(status="running", **{transfer_key: {}})
     try:
         process, client, sampler = start_daemon(
             paths, profile, run_root / "receiver.log", choose_loopback_port(),
@@ -1599,15 +1604,19 @@ def run_coupled_preflight(paths: HarnessPaths, run_root: Path, evidence: dict[st
         try:
             run_coupled_reload(
                 paths=paths, run_root=run_root, profile_dir=profile,
-                client=client, process=process, sampler=sampler, evidence=evidence["negativeControl"],
+                client=client, process=process, sampler=sampler, evidence=evidence[transfer_key],
+                poll_upload_lists=poll_upload_lists, require_hashing_overlap=not poll_upload_lists,
                 receiver_log_path=run_root / "receiver.log",
                 reload_args={"label": "emptyLibraryPreflight", "disk_counter_key": None,
                              "expected_scanned": 0, "timeout_seconds": 600, "poll_seconds": 0.5},
             )
         except _MissingHashingOverlap:
+            if poll_upload_lists:
+                raise
             evidence["expectedOverlapRejection"] = True
         else:
-            raise RuntimeError("empty-library preflight unexpectedly qualified hashing overlap")
+            if not poll_upload_lists:
+                raise RuntimeError("empty-library preflight unexpectedly qualified hashing overlap")
         evidence["status"] = "passed"
     except BaseException:
         evidence["status"] = "failed"
@@ -1619,6 +1628,19 @@ def run_coupled_preflight(paths: HarnessPaths, run_root: Path, evidence: dict[st
     if evidence["receiverShutdown"].get("exitCode") != 0:
         evidence["status"] = "failed"
         raise RuntimeError("coupled preflight receiver did not stop gracefully")
+
+
+def run_mixed_transfer(paths: HarnessPaths) -> Path:
+    """Retain host transfer and upload-polling evidence without a library scale claim."""
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
+    report_path = paths.reports_root / f"rust-mixed-transfer-{run_id}.json"
+    evidence: dict[str, object] = {"schema": "emulebb.rust-mixed-transfer.v1", "runId": run_id}
+    try:
+        run_coupled_preflight(paths, paths.runs_root / f"mixed-transfer-{run_id}", evidence,
+                              poll_upload_lists=True)
+    finally:
+        write_json(report_path, evidence)
+    return report_path
 
 
 def start_daemon(
@@ -4593,6 +4615,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-run-id",
         help="resume a retained run after its accepted cold-scan checkpoint",
     )
+    subparsers.add_parser("mixed-transfer", help="verify transfer progress and upload polling on the selected host")
     media_describe = subparsers.add_parser(
         "media-describe",
         help="resolve private existing media roots without scanning their contents",
@@ -4640,6 +4663,8 @@ def main(argv: list[str] | None = None) -> int:
             result = describe(paths)
         elif args.command == "prepare":
             result = prepare_fixture(paths, allow_non_ssd=args.allow_non_ssd)
+        elif args.command == "mixed-transfer":
+            result = {"status": "passed", "reportPath": str(run_mixed_transfer(paths))}
         elif args.command == "run":
             if (
                 args.timeout_seconds <= 0
