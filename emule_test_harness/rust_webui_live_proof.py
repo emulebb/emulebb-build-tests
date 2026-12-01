@@ -278,6 +278,29 @@ def _click_primary_nav(page, label: str, *, timeout_ms: int | None = None) -> No
     page.get_by_role("link", name=label, exact=True).click(**options)
 
 
+def verify_saved_peer_browse_ui(*, base_url: str, api_key: str, endpoint: str,
+                                display_name: str, file_hash: str) -> None:
+    """Read the completed native browse through the packaged WebUI."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1366, "height": 900})
+            page.add_init_script(browser_api_key_write_script(api_key))
+            page.goto(base_url, wait_until="domcontentloaded")
+            _click_primary_nav(page, "Peers")
+            row = page.get_by_role("row").filter(has_text=endpoint)
+            row.get_by_role("button", name="View saved files").click()
+            page.get_by_role("textbox", name="Filter shared files").fill(display_name)
+            file = page.get_by_role("row").filter(has_text=file_hash)
+            file.get_by_role("cell", name=display_name, exact=True).wait_for()
+        except Exception as error:
+            raise RuntimeError(f"Packaged peer browse UI did not show the expected saved file ({type(error).__name__})") from None
+        finally:
+            browser.close()
+
+
 ALLOWED_REPEATED_STEADY_PREFIXES = ("snapshot?",)
 ALLOWED_REPEATED_STEADY_PATHS = frozenset({"downloads?view=all&limit=12"})
 HASH_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]{32}\b")

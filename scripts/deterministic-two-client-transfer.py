@@ -3170,6 +3170,28 @@ def observe_native_peer_browse(
     return report
 
 
+def verify_saved_peer_browse(base_url: str, api_key: str, endpoint: str,
+                             fixture: dict[str, object]) -> dict[str, object]:
+    """Cross-check the roster and saved-list routes used by the embedded WebUI."""
+    def read_saved() -> dict[str, object] | None:
+        roster = response_payload(rest_smoke.http_request(
+            base_url, "/api/v1/peers?limit=200", api_key=api_key,
+        ), 200)
+        peer = next((row for row in roster["items"] if row["endpoint"] == endpoint
+                     and row["lastSuccessfulAt"] is not None), None)
+        if peer is None:
+            return None
+        query = urllib.parse.urlencode({"filter": fixture["displayName"], "limit": 10})
+        page = response_payload(rest_smoke.http_request(
+            base_url, f"/api/v1/peers/{peer['id']}/browse-snapshot?{query}", api_key=api_key,
+        ), 200)
+        if page["savedAt"] != peer["lastSuccessfulAt"] or page["files"] != [fixture]:
+            raise RuntimeError("Saved peer browse differs from the completed listing")
+        return {"peerId": peer["id"], "savedAt": page["savedAt"], "verifiedFixture": True}
+
+    return live_common.wait_for(read_saved, 15, 0.1, "saved peer browse")
+
+
 @dataclass(frozen=True)
 class ReverseBrowseFixture:
     anchor_name: str
@@ -6422,6 +6444,15 @@ def main(argv: list[str] | None = None) -> int:
                 disconnected=args.verify_disconnected_peer_browse,
             )
             if args.verify_disconnected_peer_browse:
+                from emule_test_harness.rust_webui_live_proof import verify_saved_peer_browse_ui
+                native_browse = report["checks"]["rust_browses_native_publisher"]
+                endpoint = f"{p2p_address}:{ports['client2_tcp']}"
+                report["checks"]["saved_peer_browse"] = verify_saved_peer_browse(
+                    base_url, args.api_key, endpoint, native_browse["file"],
+                )
+                verify_saved_peer_browse_ui(base_url=base_url, api_key=args.api_key, endpoint=endpoint,
+                                            display_name=fixture_file.name, file_hash=transfer_hash)
+                report["checks"]["saved_peer_browse"]["verifiedWebUi"] = True
                 job = response_payload(rest_smoke.http_request(
                     base_url, f"/api/v1/downloads/{download_id}", api_key=args.api_key,
                 ), 200)

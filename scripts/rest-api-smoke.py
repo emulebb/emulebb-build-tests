@@ -459,6 +459,7 @@ OPENAPI_TAG_FAMILIES = {
     "Kad": "kad",
     "Searches": "searches",
     "Friends": "friends",
+    "Peers": "peers",
     "IpFilter": "ip-filter",
     "Logs": "logs",
 }
