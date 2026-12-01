@@ -22,6 +22,7 @@ import sys
 import time
 import unicodedata
 import uuid
+from base64 import b32encode
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -852,6 +853,8 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
     The first observation has three global occurrences but only one in the
     selected session, so the HTTP proof detects accidental global accounting.
     """
+    aich_root = bytes(range(20))
+    media_title = "Sample Title"
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
         with connection:
@@ -868,30 +871,35 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
             ).fetchone()[0]
             connection.execute(
                 "INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,ed2k_source_count,ed2k_complete_source_count,file_type,media_artist,media_album,media_title,"
-                "media_length_seconds,media_bitrate_kbps,media_codec,rating,complete,directory) "
-                "SELECT ?,id,size_sort_key,ed2k_hash,'Beta.bin',9,4,'Pro','','','',0,0,'',0,0,'' FROM content_claims WHERE id=?", (session,claim),
+                "media_length_seconds,media_bitrate_kbps,media_codec,rating,complete,directory,aich_root) "
+                "SELECT ?,id,size_sort_key,ed2k_hash,'Beta.bin',9,4,'Pro','','',?,0,0,'',0,0,'',? FROM content_claims WHERE id=?",
+                (session, media_title, aich_root, claim),
             )
             observations = []
-            for name, sources, complete, first, last, count, session_seen in [
-                ("Alpha.bin", 7, None, 10, 20, 3, 20),
-                ("Beta.bin", 9, 4, 30, 30, 1, 30),
+            for metadata, first, last, count in [
+                ({"name": "Alpha.bin", "source_count": 7}, 10, 20, 3),
+                ({"name": "Beta.bin", "source_count": 9, "complete_source_count": 4,
+                  "file_type": "pRo", "media_title": media_title, "media_length_seconds": 0,
+                  "aich_root": list(aich_root)}, 30, 30, 1),
             ]:
-                metadata = {"name": name, "source_count": sources}
-                if complete is not None:
-                    metadata["complete_source_count"] = complete
-                metadata["file_type"] = "Pro"
+                name = metadata["name"]
+                sources = metadata["source_count"]
+                complete = metadata.get("complete_source_count")
+                root = metadata.get("aich_root")
                 raw = json.dumps(["server", "192.0.2.10:4661", metadata],
                                  separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                 observation = connection.execute(
                     "INSERT INTO content_claim_observations(claim_id,fingerprint,origin,reporter_endpoint,name,source_count,"
-                    "complete_source_count,file_type,first_seen_at_s,last_seen_at_s,observation_count) "
-                    "VALUES(?,?,'server','192.0.2.10:4661',?,?,?,'Pro',?,?,?) RETURNING id",
-                    (claim, hashlib.sha256(raw).digest(), name, sources, complete, first, last, count),
+                    "complete_source_count,file_type,media_title,media_length_seconds,aich_root,first_seen_at_s,"
+                    "last_seen_at_s,observation_count) VALUES(?,?,'server','192.0.2.10:4661',?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                    (claim, hashlib.sha256(raw).digest(), name, sources, complete, metadata.get("file_type"),
+                     metadata.get("media_title"), metadata.get("media_length_seconds"),
+                     bytes(root) if root is not None else None, first, last, count),
                 ).fetchone()[0]
                 observations.append(str(observation))
                 connection.execute(
                     "INSERT INTO search_result_observations(session_id,claim_id,observation_id,first_seen_at_s,last_seen_at_s,observation_count) "
-                    "VALUES(?,?,?,?,?,1)",(session,claim,observation,session_seen,session_seen),
+                    "VALUES(?,?,?,?,?,1)", (session, claim, observation, last, last),
                 )
                 connection.execute(
                     "INSERT INTO search_name_reporters(session_id,claim_id,normalized_name,reporter_endpoint,unknown_origin,"
@@ -906,8 +914,9 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
                 "INSERT INTO search_ed2k_reporter_maxima(session_id,claim_id,reporter_endpoint,unknown_origin,source_count,complete_source_count) "
                 "VALUES(?,?,'192.0.2.10:4661','',9,4)",(session,claim),
             )
-            connection.execute(
+            connection.executemany(
                 "INSERT INTO search_field_quality(session_id,claim_id,field,quality_useful,quality_sources,quality_complete_sources,quality_rating) "
-                "VALUES(?,?,'file_type',1,9,4,0)",(session,claim),
+                "VALUES(?,?,?,1,9,4,0)", ((session, claim, field) for field in ("file_type", "media_title", "aich_root")),
             )
-    return {"sessionId":str(session),"resultId":str(claim),"observationIds":observations}
+    return {"sessionId": str(session), "resultId": str(claim), "observationIds": observations,
+            "reportedAichHash": b32encode(aich_root).decode("ascii")}

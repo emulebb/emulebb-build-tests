@@ -587,24 +587,36 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Selected and paged result summaries disagree")
         if selected["data"]["reportedSourceCounts"] != {"completeSources": 4, "partialSources": 5}:
             raise RuntimeError("Search summary did not project the paired source report")
+        if (selected["data"]["aichHash"] != search_fixture["reportedAichHash"]
+                or selected["data"]["fileType"] != "Pro"
+                or selected["data"]["media"]["title"] != "Sample Title"):
+            raise RuntimeError("Search summary changed the reported AICH candidate or classified media")
         observation_path = f"/api/v1/searches/{search_fixture['sessionId']}/results/{search_fixture['resultId']}/observations"
         observation_contract = "/searches/{searchId}/results/{resultId}/observations"
         first_observations = validated_read(observation_path + "?limit=1", observation_contract)
-        if (first_observations["data"][0]["rawName"] != "Alpha.bin"
-                or first_observations["data"][0]["observationCount"] != 1
-                or first_observations["data"][0]["firstSeenAt"] != 20
-                or first_observations["data"][0]["completeSources"] is not None):
+        first_observation = first_observations["data"][0]
+        if (first_observation["rawName"] != "Alpha.bin" or first_observation["observationCount"] != 1
+                or first_observation["firstSeenAt"] != 20 or first_observation["sources"] != 7
+                or first_observation["completeSources"] is not None or first_observation["aichHash"] is not None
+                or first_observation["fileType"] is not None or first_observation["media"]["title"] is not None
+                or first_observation["media"]["lengthSeconds"] is not None):
             raise RuntimeError("Observation page mixed global occurrences or invented reported values")
         observation_cursor = first_observations["meta"]["nextCursor"]
         if not first_observations["meta"]["hasMore"] or not observation_cursor:
             raise RuntimeError("Observation first page omitted its bounded continuation")
         second_observations = validated_read(observation_path + "?limit=1&cursor=" + observation_cursor, observation_contract)
-        if (second_observations["data"][0]["rawName"] != "Beta.bin"
-                or second_observations["data"][0]["completeSources"] != 4
+        second_observation = second_observations["data"][0]
+        if (second_observation["rawName"] != "Beta.bin" or second_observation["sources"] != 9
+                or second_observation["completeSources"] != 4 or second_observation["fileType"] != "pRo"
+                or second_observation["media"]["title"] != "Sample Title"
+                or second_observation["media"]["lengthSeconds"] != 0
+                or second_observation["origin"] != "server" or second_observation["reporterEndpoint"] != "192.0.2.10:4661"
+                or second_observation["aichHash"] != search_fixture["reportedAichHash"]
                 or second_observations["meta"]["hasMore"]
                 or second_observations["meta"]["nextCursor"] is not None):
-            raise RuntimeError("Observation continuation repeated or lost session provenance")
-        report["searchObservations"] = {"status":"passed", "pages":2, "rows":2, "sessionLocalCounts":True}
+            raise RuntimeError("Observation continuation changed reported values or session provenance")
+        report["searchObservations"] = {"status": "passed", "pages": 2, "rows": 2, "sessionLocalCounts": True,
+                                        "rawMetadataPresence": True, "canonicalAichHash": True}
         capture = smoke.http_request(base_url, "/api/v1/diagnostics/bundles", method="POST",
                                      api_key=package.API_KEY, json_body={"confirmCapture": True, "maxBytes": 4194304},
                                      request_timeout_seconds=min(5.0, remaining()))

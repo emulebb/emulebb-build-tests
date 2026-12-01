@@ -95,6 +95,23 @@ def test_remote_note_observation_fields_preserve_text_and_claimed_identity(selec
                 validate_openapi_schema(document, property_schema, value)
 
 
+def test_search_result_and_observation_require_canonical_aich_candidates(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    root = "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT"
+    for component in ("SearchResult", "SearchObservation"):
+        schema = openapi_schema_component(document, component)
+        assert "aichHash" in schema["required"]
+        candidate = schema["properties"]["aichHash"]
+        for value in (None, root):
+            validate_openapi_schema(document, candidate, value)
+        for value in ("", root.lower(), root[:-1], root + "=", "0" + root[1:], 0):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, candidate, value)
+    summary = openapi_schema_component(document, "SearchResult")["properties"]["aichHash"]
+    with pytest.raises(jsonschema.ValidationError):
+        validate_openapi_schema(document, summary, root + "\n")
+
+
 def test_diagnostic_bundle_producer_and_webui_match_the_published_schema(selected_rust_openapi):
     _, document = selected_rust_openapi
     schema = openapi_schema_component(document, "DiagnosticBundle")
