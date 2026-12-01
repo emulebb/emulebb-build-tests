@@ -331,11 +331,15 @@ def test_download_seed_owns_job_identity_hashsets_and_ranges(tmp_path: Path) -> 
         md4_hashset_acquired=True, md4_hashset=["11" * 16],
         aich_hashset_acquired=True, aich_root="22" * 20,
         aich_root_origin="operator_link", aich_hashset=["33" * 20],
+        upload_priority="auto",
     )
     manifest = rust_metadata.read_download_job_manifest(metadata_db, job_id)
     assert manifest is not None
     assert manifest["job_id"] == job_id and manifest["file_hash"] == ed2k_hash
     assert manifest["completed"] is True
+    assert manifest["upload_priority"] == "auto"
+    assert manifest["auto_upload_priority"] is True
+    assert manifest["intent"] == "started"
     assert manifest["md4_hashset"] == ["11" * 16]
     assert manifest["aich_hashset"] == ["33" * 20]
     assert (manifest["aich_root"], manifest["aich_root_origin"], manifest["aich_trust_generation"]) == (

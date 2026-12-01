@@ -473,7 +473,6 @@ def seed_download_job(
     aich_hashset: list[str] | None = None,
     sources: list[dict] | None = None,
     upload_priority: str = "normal",
-    auto_upload_priority: bool = False,
     all_time_uploaded_bytes: int = 0,
     all_time_upload_requests: int = 0,
     all_time_upload_accepts: int = 0,
@@ -529,11 +528,11 @@ def seed_download_job(
                    ed2k_hash, display_name,
                    all_time_uploaded_bytes, all_time_upload_requests, all_time_upload_accepts,
                    last_upload_requested_at_s, first_seen_at_s, last_seen_at_s, updated_at_s,
-                   upload_priority, auto_upload_priority, comment, rating)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   upload_priority, comment, rating)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (hash_blob, name, all_time_uploaded_bytes,
                  all_time_upload_requests, all_time_upload_accepts, last_upload_requested_at_s,
-                 now_s, now_s, now_s, upload_priority, int(auto_upload_priority), comment, rating),
+                 now_s, now_s, now_s, upload_priority, comment, rating),
             )
         known_file_id = conn.execute(
             "SELECT id FROM known_files WHERE ed2k_hash = ?", (hash_blob,)
@@ -543,12 +542,12 @@ def seed_download_job(
                known_file_id, expected_size_bytes, display_name, part_size_bytes, part_count,
                payload_complete,
                md4_hashset_acquired, aich_hashset_acquired, aich_root, aich_root_origin,
-               aich_trust_generation, visible_state, delivery_state, created_at_s,
+               aich_trust_generation, delivery_state, created_at_s,
                updated_at_s, payload_verified_at_s)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
             (known_file_id, size_bytes, name, piece_size, piece_count, int(completed), int(md4_hashset_acquired),
              int(aich_hashset_acquired), root_blob, aich_root_origin,
-             1 if root_blob is not None else 0, "completed" if completed else "queued",
+             1 if root_blob is not None else 0,
              now_s, now_s, now_s if completed else None),
         ).lastrowid
         conn.execute(
@@ -632,11 +631,11 @@ def seed_retained_download_scale(db_path: Path, *, count: int = 100_000) -> dict
                 )
             job_id = conn.execute(
                 """INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,
-                   part_size_bytes,part_count,payload_complete,visible_state,intent,delivery_state,
+                   part_size_bytes,part_count,payload_complete,intent,delivery_state,
                    delivery_ownership,delivered_path_id,finalized_at_s,
                    internal_storage_retired,created_at_s,updated_at_s,payload_verified_at_s)
-                   VALUES(?,1024,?,9728000,1,?,?,?,?,?,?,?,?,?,?,?)""",
-                (known_id, name, int(complete), "completed" if complete else "queued",
+                   VALUES(?,1024,?,9728000,1,?,?,?,?,?,?,?,?,?,?)""",
+                (known_id, name, int(complete),
                  "stopped" if state == "stopped" else "started",
                  "delivered" if complete else "pending", "unowned" if complete else "none",
                  path_id, now_s if complete else None, int(complete), now_s, now_s,
@@ -711,12 +710,12 @@ def read_download_job_manifest(db_path: Path, job_id: str) -> dict | None:
                       jobs.md4_hashset_acquired, jobs.aich_hashset_acquired,
                       CASE WHEN jobs.aich_root IS NULL THEN NULL ELSE lower(hex(jobs.aich_root)) END,
                       jobs.aich_root_origin, jobs.aich_trust_generation,
-                      known.upload_priority, known.comment, known.rating, known.auto_upload_priority,
+                      known.upload_priority, known.comment, known.rating, known.upload_priority = 'auto',
                       known.all_time_uploaded_bytes, known.all_time_upload_requests,
                       known.all_time_upload_accepts, known.last_upload_requested_at_s,
                       jobs.execution_generation, jobs.selected_temp_path_id, jobs.storage_path_id,
                       jobs.storage_directory_marker_id, jobs.finalized_at_s,
-                      jobs.internal_storage_retired, jobs.visible_state, jobs.intent,
+                      jobs.internal_storage_retired, jobs.intent,
                       jobs.known_file_id
                FROM download_jobs AS jobs
                JOIN known_files AS known ON known.id = jobs.known_file_id
@@ -753,7 +752,7 @@ def read_download_job_manifest(db_path: Path, job_id: str) -> dict | None:
                FROM download_content_verifications AS verification
                JOIN known_files AS known ON known.id = verification.known_file_id
                WHERE verification.known_file_id = ?""",
-            (row[27],),
+            (row[26],),
         ).fetchone()
         verified = conn.execute(
             """SELECT content.display_name, content.part_size_bytes, content.part_count,
@@ -762,7 +761,7 @@ def read_download_job_manifest(db_path: Path, job_id: str) -> dict | None:
                FROM verified_local_content AS content
                JOIN known_files AS known ON known.id = content.known_file_id
                WHERE content.known_file_id = ?""",
-            (row[27],),
+            (row[26],),
         ).fetchone()
         verified_md4 = [part[0] for part in conn.execute(
             """SELECT lower(hex(parts.md4_hash)) FROM verified_local_md4_hashes AS parts
@@ -785,8 +784,8 @@ def read_download_job_manifest(db_path: Path, job_id: str) -> dict | None:
         "last_upload_requested_at_s": row[18], "execution_generation": row[19],
         "selected_temp_path_id": row[20], "storage_path_id": row[21],
         "storage_directory_marker_id": row[22], "terminal_completed_at_s": row[23],
-        "internal_storage_retired": bool(row[24]), "visible_state": row[25], "intent": row[26],
-        "known_file_id": row[27],
+        "internal_storage_retired": bool(row[24]), "intent": row[25],
+        "known_file_id": row[26],
         "md4_hashset": md4_hashset, "aich_hashset": aich_hashset, "sources": sources,
         "completion_history": None if history is None else {
             "size_bytes": history[0], "aich_root": history[1],
