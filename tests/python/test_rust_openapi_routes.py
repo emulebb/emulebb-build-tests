@@ -216,6 +216,7 @@ def test_selected_rust_route_contract_matches_selected_openapi(selected_rust_ope
         rest / "routes.rs", rest / "route_metadata.rs", rest / "route_body_metadata.rs", openapi,
         rest / "responses.rs", rust / "crates/emulebb-settings/src/surface.rs",
         private_routes=PRIVATE_DIAGNOSTICS_ROUTES,
+        error_code_rs=rest / "error_code.rs",
     )
     assert report.ok, json.dumps(
         {name: entries for name, entries in report.as_json_dict().items() if entries},
@@ -226,6 +227,40 @@ def test_selected_rust_route_contract_matches_selected_openapi(selected_rust_ope
 def write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize(
+    ("codes", "issues"),
+    [
+        (["OUTPUT_DAMAGED", "CURSOR_EXPIRED"], []),
+        (["CURSOR_EXPIRED", "UNRECOGNIZED"], [
+            "missing Rust error codes: OUTPUT_DAMAGED",
+            "unknown Rust error codes: UNRECOGNIZED",
+        ]),
+        (["CURSOR_EXPIRED", "OUTPUT_DAMAGED", "OUTPUT_DAMAGED"], [
+            "enum contains duplicate error codes",
+        ]),
+        (["CURSOR_EXPIRED", True], ["must declare a nonempty string enum"]),
+    ],
+)
+def test_error_envelope_enum_matches_rust_error_code_variants(tmp_path: Path, codes, issues) -> None:
+    error_code_rs = write(tmp_path / "error_code.rs", '''
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum ErrorCode {
+            CursorExpired,
+            OutputDamaged, // Output changed on disk.
+        }
+    ''')
+    openapi = write(tmp_path / "openapi.yaml", yaml.safe_dump({
+        "components": {"schemas": {"ErrorEnvelope": {
+            "type": "object",
+            "properties": {"error": {"properties": {"code": {"type": "string", "enum": codes}}}},
+        }}},
+    }))
+    assert openapi_schema_component_drift(openapi, error_code_rs=error_code_rs) == tuple(
+        SchemaComponentDrift("ErrorEnvelope.properties.error.properties.code", issue)
+        for issue in issues
+    )
 
 
 def test_rust_route_inventory_reads_chained_axum_methods(tmp_path: Path) -> None:
@@ -2766,8 +2801,11 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
     })
     link = "ed2k://|file|current.bin|1|" + "a" * 32 + "|/"
     validate_openapi_schema(document, create, {"source": {"type": "ed2k-link", "link": link}})
-    with pytest.raises(jsonschema.ValidationError):
-        validate_openapi_schema(document, create, {"source": {"type": "ed2k-link", "link": link + "\n"}})
+    for invalid_link in (link + "\n", link.replace("|file|", "|File|"),
+                         link.replace("current", "sample\u00a0name"),
+                         link.replace("current", "sample\ufeffname")):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, create, {"source": {"type": "ed2k-link", "link": invalid_link}})
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_schema(document, create, {"source": {"type": "content", "name": "Missing hash"}})
     with pytest.raises(jsonschema.ValidationError):
@@ -2775,8 +2813,10 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
                                                               "name": "Unknown source"}})
     patch = openapi_schema_component(document, "DownloadPatch")
     validate_openapi_schema(document, patch, {"sizeBytes": 1024})
-    with pytest.raises(jsonschema.ValidationError):
-        validate_openapi_schema(document, patch, {"sizeBytes": None})
+    validate_openapi_schema(document, patch, {"sizeBytes": 1 << 38})
+    for invalid_patch in ({}, {"sizeBytes": None}, {"sizeBytes": 0}, {"sizeBytes": (1 << 38) + 1}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, patch, invalid_patch)
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_schema(document, patch, {"unexpectedField": "value"})
 

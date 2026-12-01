@@ -69,7 +69,11 @@ DOWNLOAD_STATE_COMPONENT = "DownloadState"
 DOWNLOAD_STATE_VALUES = ("queued", "waiting-metadata", "downloading", "stopping", "stopped",
                          "verifying", "delivering", "completed", "removing", "failed")
 DOWNLOAD_CREATE_REQUEST_COMPONENT = "DownloadCreateRequest"
-DOWNLOAD_LINK_PATTERN = r"^[eE][dD]2[kK]://[^\s\x00-\x1F\x7F-\x9F]+(?![\s\S])"
+DOWNLOAD_LINK_PATTERN = (
+    r"^[eE][dD]2[kK]://\|file\|[^\x00-\x20\x7F-\x9F\u00A0\u1680"
+    r"\u2000-\u200A\u2028-\u2029\u202F\u205F\u3000\uFEFF]+\|/(?![\s\S])"
+)
+DOWNLOAD_SIZE_BYTES_REF = "#/components/schemas/DownloadSizeBytes"
 DOWNLOAD_PATCH_COMPONENT = "DownloadPatch"
 LIBRARY_FILE_PATCH_COMPONENT = "LibraryFilePatch"
 LIBRARY_UPLOAD_PRIORITY_COMPONENT = "LibraryUploadPriority"
@@ -1164,7 +1168,9 @@ def append_logs_limit_parameter_ref_drift(
         )
 
 
-def openapi_schema_component_drift(openapi_yaml: Path) -> tuple[SchemaComponentDrift, ...]:
+def openapi_schema_component_drift(
+    openapi_yaml: Path, *, error_code_rs: Path | None = None,
+) -> tuple[SchemaComponentDrift, ...]:
     """Returns shared schema components with incomplete generator-facing shape."""
 
     document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
@@ -1288,7 +1294,51 @@ def openapi_schema_component_drift(openapi_yaml: Path) -> tuple[SchemaComponentD
         append_category_mutation_schema_drift(drift, schemas, CATEGORY_PATCH_COMPONENT)
     if LIBRARY_ROOT_CREATE_COMPONENT in schemas:
         append_library_root_schema_drift(drift, schemas)
+    if error_code_rs is not None:
+        append_error_code_schema_drift(drift, schemas, error_code_rs)
     return tuple(sorted(drift))
+
+
+def rust_error_code_inventory(error_code_rs: Path) -> set[str]:
+    """Read the closed, unit-variant REST error vocabulary and its Serde names."""
+    text = re.sub(r"//[^\n]*", "", error_code_rs.read_text(encoding="utf-8"))
+    match = re.search(
+        r'#\[serde\(rename_all\s*=\s*"SCREAMING_SNAKE_CASE"\)\]\s*'
+        r'pub\s+enum\s+ErrorCode\s*\{([^{}]*)\}',
+        text,
+    )
+    if match is None:
+        raise RuntimeError("Rust ErrorCode must use Serde SCREAMING_SNAKE_CASE")
+    variants = match.group(1).strip().removesuffix(",").split(",")
+    variants = [variant.strip() for variant in variants]
+    if any(re.fullmatch(r"[A-Z][A-Za-z0-9]*", variant) is None for variant in variants):
+        raise RuntimeError("Rust ErrorCode must contain only plain unit variants")
+    return {re.sub(r"(?<!^)(?=[A-Z])", "_", variant).upper() for variant in variants}
+
+
+def append_error_code_schema_drift(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object], error_code_rs: Path,
+) -> None:
+    component = "ErrorEnvelope.properties.error.properties.code"
+    schema = schemas.get("ErrorEnvelope")
+    for key in ("properties", "error", "properties", "code"):
+        schema = schema.get(key) if isinstance(schema, dict) else None
+    documented = schema.get("enum") if isinstance(schema, dict) else None
+    if (not isinstance(schema, dict) or schema.get("type") != "string"
+            or not isinstance(documented, list) or not documented
+            or any(not isinstance(code, str) for code in documented)):
+        drift.append(SchemaComponentDrift(component, "must declare a nonempty string enum"))
+        return
+    documented_codes = set(documented)
+    if len(documented) != len(documented_codes):
+        drift.append(SchemaComponentDrift(component, "enum contains duplicate error codes"))
+    rust_codes = rust_error_code_inventory(error_code_rs)
+    missing = sorted(rust_codes - documented_codes)
+    extra = sorted(documented_codes - rust_codes)
+    if missing:
+        drift.append(SchemaComponentDrift(component, f"missing Rust error codes: {', '.join(missing)}"))
+    if extra:
+        drift.append(SchemaComponentDrift(component, f"unknown Rust error codes: {', '.join(extra)}"))
 
 
 def schema_rejects_empty_object(schema: dict[str, object]) -> bool:
@@ -1366,6 +1416,11 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
                                             {"$ref": "#/components/schemas/DownloadDelivery"}, {"type": "null"}]):
             drift.append(SchemaComponentDrift("Download", "verification and delivery must be separate details"))
 
+    size_bytes = schemas.get("DownloadSizeBytes")
+    if (not isinstance(size_bytes, dict) or size_bytes.get("type") != "integer"
+            or size_bytes.get("minimum") != 1 or size_bytes.get("maximum") != (1 << 38)):
+        drift.append(SchemaComponentDrift("DownloadSizeBytes", "download size must be an integer in 1..2^38"))
+
     source = schemas.get("DownloadSourceInput")
     if (not isinstance(source, dict) or source.get("oneOf") != [
             {"$ref": "#/components/schemas/Ed2kLinkDownloadSource"},
@@ -1387,11 +1442,16 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             continue
         if component == "Ed2kLinkDownloadSource" and (
                 not isinstance(properties.get("link"), dict)
+                or properties["link"].get("type") != "string"
+                or properties["link"].get("minLength") != 1
+                or properties["link"].get("maxLength") != 2048
                 or properties["link"].get("pattern") != DOWNLOAD_LINK_PATTERN):
             drift.append(SchemaComponentDrift(component, "link source must require a bounded ed2k link"))
         if component == "ContentDownloadSource" and (
                 not isinstance(properties.get("sizeBytes"), dict)
-                or properties["sizeBytes"].get("type") != ["integer", "null"]):
+                or properties["sizeBytes"].get("anyOf") != [
+                    {"$ref": DOWNLOAD_SIZE_BYTES_REF}, {"type": "null"},
+                ]):
             drift.append(SchemaComponentDrift(component, "content source must permit unknown size"))
     create = schemas.get("DownloadCreateRequest")
     create_properties = create.get("properties") if isinstance(create, dict) else None
@@ -1412,9 +1472,8 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             or patch.get("minProperties") != 1 or not isinstance(patch_properties, dict)
             or set(patch_properties) != {"name", "category", "sizeBytes"}
             or patch_properties["category"] != {"$ref": "#/components/schemas/NullableCategory"}
-            or not isinstance(patch_properties["sizeBytes"], dict)
-            or patch_properties["sizeBytes"].get("type") != "integer"):
-        drift.append(SchemaComponentDrift("DownloadPatch", "patch must use name, category and numeric sizeBytes"))
+            or patch_properties["sizeBytes"] != {"$ref": DOWNLOAD_SIZE_BYTES_REF}):
+        drift.append(SchemaComponentDrift("DownloadPatch", "patch must use name, category and bounded sizeBytes"))
 
     ids = schemas.get("DownloadIds")
     if (not isinstance(ids, dict) or ids.get("type") != "array" or ids.get("minItems") != 1
@@ -3802,6 +3861,7 @@ def compare_route_contract(
     settings_surface_rs: Path | None = None,
     *,
     private_routes: Iterable[Route] = (),
+    error_code_rs: Path | None = None,
 ) -> RouteDriftReport:
     implemented = rust_route_inventory(routes_rs) - set(private_routes)
     documented = openapi_route_inventory(openapi_yaml)
@@ -3810,7 +3870,7 @@ def compare_route_contract(
     tag_taxonomy_drift = openapi_tag_taxonomy_drift(openapi_yaml)
     parameter_metadata_drift = openapi_parameter_metadata_drift(openapi_yaml)
     parameter_ref_drift = openapi_parameter_ref_drift(openapi_yaml)
-    schema_component_drift = openapi_schema_component_drift(openapi_yaml)
+    schema_component_drift = openapi_schema_component_drift(openapi_yaml, error_code_rs=error_code_rs)
     confirmation_contract_drift = openapi_confirmation_contract_drift(openapi_yaml)
     rust_queries = rust_query_parameter_inventory(route_metadata_rs, routes_rs)
     openapi_queries = openapi_query_parameter_inventory(openapi_yaml)
@@ -3962,6 +4022,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         responses_rs,
         settings_surface_rs,
         private_routes=PRIVATE_DIAGNOSTICS_ROUTES,
+        error_code_rs=routes_rs.with_name("error_code.rs"),
     )
     if args.json:
         print(json.dumps(report.as_json_dict(), indent=2, sort_keys=True))
