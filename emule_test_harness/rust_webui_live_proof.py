@@ -37,7 +37,7 @@ TAB_LABELS = (
     "Library",
     "Sharing",
     "Categories",
-    "Friends",
+    "Peers",
     "Network",
     "Settings",
     "Diagnostics",
