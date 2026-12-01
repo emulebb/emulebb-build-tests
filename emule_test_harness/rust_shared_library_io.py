@@ -11,6 +11,7 @@ import sqlite3
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1268,6 +1269,78 @@ def prove_library_reads(
     return {"ok": True, "traversals": traversals}
 
 
+class UploadListPoller:
+    """Keep bounded Uploads-screen traffic active through verified transfer progress."""
+
+    def __init__(self, peers: dict[str, RestClient]) -> None:
+        self.stop = threading.Event()
+        self.samples: dict[str, dict[str, float | int]] = {}
+        self.threads: list[threading.Thread] = []
+        self.peers = peers
+        for label, peer in peers.items():
+            for resource in ("uploads", "upload-queue"):
+                counts = {"ok": 0, "unavailable": 0, "errors": 0, "latencyTotalSeconds": 0.0,
+                          "latencyMaxSeconds": 0.0, "nonempty": 0}
+                self.samples[f"{label}/{resource}"] = counts
+                thread = threading.Thread(target=self._poll, args=(peer, resource, counts), daemon=True)
+                self.threads.append(thread)
+                thread.start()
+
+    def _poll(self, peer: RestClient, resource: str, counts: dict[str, float | int]) -> None:
+        query = f"/{resource}?limit=100&countTotal=true"
+        request = urllib.request.Request(peer.base_url + query, headers={"X-API-Key": peer.api_key})
+        while not self.stop.is_set():
+            started = time.monotonic()
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    # Delay the body read independently of the other lane.
+                    self.stop.wait(0.1)
+                    payload = json.load(response)
+                rows = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(rows, list):
+                    raise ValueError("upload page has invalid rows")
+                counts["ok"] += 1
+                counts["nonempty"] += bool(rows)
+            except urllib.error.HTTPError as error:
+                with closing(error):
+                    if error.code == 503:
+                        counts["unavailable"] += 1
+                    else:
+                        counts["errors"] += 1
+            except (OSError, ValueError):
+                counts["errors"] += 1
+            finally:
+                latency = time.monotonic() - started
+                counts["latencyTotalSeconds"] += latency
+                counts["latencyMaxSeconds"] = max(counts["latencyMaxSeconds"], latency)
+            self.stop.wait(0.25)
+
+    def finish(self) -> dict[str, object]:
+        self.stop.set()
+        for thread in self.threads:
+            thread.join(timeout=6)
+        if any(thread.is_alive() for thread in self.threads):
+            raise RuntimeError("upload list polling did not stop")
+        for counts in self.samples.values():
+            trials = counts["ok"] + counts["unavailable"] + counts["errors"]
+            counts["unavailableRate"] = counts["unavailable"] / max(trials, 1)
+            counts["latencyMeanSeconds"] = counts["latencyTotalSeconds"] / max(trials, 1)
+        return self.samples
+
+    def verify_recovery(self) -> None:
+        if any(counts["ok"] == 0 or counts["errors"] for counts in self.samples.values()):
+            raise RuntimeError("upload list polling did not complete valid pages")
+        if self.samples["source/uploads"]["nonempty"] == 0:
+            raise RuntimeError("upload list polling did not observe active serving")
+        for peer in self.peers.values():
+            for resource in ("uploads", "upload-queue"):
+                rust_local_ed2k.wait_for(
+                    lambda: peer.request("GET", f"/{resource}?limit=100", timeout_seconds=2, record=False),
+                    timeout_seconds=10, interval_seconds=0.25, description=f"{resource} recovery",
+                    retry_exceptions=(urllib.error.HTTPError,),
+                )
+
+
 class _MissingHashingOverlap(RuntimeError):
     """The complete transfer lifecycle passed without concurrent hashing."""
 
@@ -1278,6 +1351,7 @@ def run_coupled_reload(
     receiver_log_path: Path,
     reload_args: dict[str, object], evidence: dict[str, object],
     before_scan: Callable[[], None] | None = None,
+    poll_upload_lists: bool = False,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1289,6 +1363,7 @@ def run_coupled_reload(
     base_url = client.base_url.removesuffix("/api/v1")
     deadline = time.monotonic() + float(reload_args["timeout_seconds"])
     source_process = source_client = source_sampler = None
+    upload_poller = None
     read_attempts: list[dict] = []
     start_attempts: list[dict] = []
     evidence.update(status="running", readAttempts=read_attempts, startAttempts=start_attempts,
@@ -1374,6 +1449,9 @@ def run_coupled_reload(
         job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
         evidence.update(jobId=job_id, hash=file_hash, payloadBytes=payload["sizeBytes"],
                         payloadSha256=payload["sha256"], sourceUploadLimitBytesPerSecond=512 * 1024)
+        if poll_upload_lists:
+            upload_poller = UploadListPoller({"source": source_client, "receiver": client})
+        started_transfer = time.monotonic()
         native._start_parallel_job(base_url, job_id, start_attempts, api_key=API_KEY)
         previous_hashing_bytes = None
         last_print = 0.0
@@ -1438,6 +1516,12 @@ def run_coupled_reload(
         )
         evidence["delivery"] = {"state": delivered["state"], "ownership": delivered["deliveryOwnership"],
                                 "verifiedSha256": payload["sha256"]}
+        evidence["verifiedTransferBytesPerSecond"] = payload["sizeBytes"] / max(time.monotonic() - started_transfer, 0.001)
+        if upload_poller is not None:
+            evidence["uploadListPolling"] = upload_poller.finish()
+            upload_poller.verify_recovery()
+            evidence["uploadListsRecovered"] = True
+            upload_poller = None
         if delivered["deliveryOwnership"] != "owned":
             raise RuntimeError("coupled fixture output is not owned by its download")
         removed = native.request_document(base_url, "POST", "/api/v1/downloads/remove", API_KEY,
@@ -1480,7 +1564,11 @@ def run_coupled_reload(
         error.add_note("Coupled transfer evidence: " + json.dumps(evidence, sort_keys=True))
         raise
     finally:
-        evidence["sourceShutdown"] = stop_daemon(source_process, source_client)
+        try:
+            if upload_poller is not None:
+                evidence["uploadListPolling"] = upload_poller.finish()
+        finally:
+            evidence["sourceShutdown"] = stop_daemon(source_process, source_client)
         if source_sampler is not None:
             evidence["sourceProcess"] = source_sampler.summary()
     evidence["ok"] = evidence["ok"] and evidence["sourceShutdown"].get("exitCode") == 0
@@ -3756,6 +3844,7 @@ def run_campaign(
             client=client, process=process, sampler=sampler, evidence=report["coupledTransfer"],
             receiver_log_path=mutation_log,
             before_scan=prepare_coupled_mutation,
+            poll_upload_lists=True,
             reload_args={"label": "onePercentMutation", "disk_counter_key": target.get("counterKey"),
                          "expected_scanned": spec.file_count, "timeout_seconds": remaining_seconds(),
                          "poll_seconds": args.poll_seconds, "completion_logs": mutation_completion_logs},
