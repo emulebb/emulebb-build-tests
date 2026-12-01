@@ -315,6 +315,60 @@ def friend_fixture(tmp_path):
     return module, database, document
 
 
+@pytest.mark.parametrize("paced", [True, False])
+def test_writer_contention_requires_in_lock_progress_and_always_releases_database(friend_fixture, monkeypatch, paced):
+    from threading import Lock
+
+    module, database, _ = friend_fixture
+    monkeypatch.setattr(module, "WRITER_CONTENTION_WRITE_SLOTS", 3)
+    # The unit witness substitutes the wire transport and checks the timer
+    # decision without introducing a wall-clock sleep.
+    monkeypatch.setattr(module, "WRITER_CONTENTION_MIN_PACING_SECONDS", 0.0 if paced else 2.0)
+    submitted = []
+    submission_lock = Lock()
+    sql_lock = Lock()
+    observed = []
+
+    def assert_writer_held(label):
+        with closing(sqlite3.connect(database, timeout=0)) as witness:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                witness.execute("BEGIN IMMEDIATE")
+        observed.append(label)
+
+    def add_friend(user_hash):
+        with submission_lock:
+            submitted.append(user_hash)
+            if len(submitted) == 4:
+                return 503, {"error": {"code": "PERSISTENCE_BUSY"}}
+        with sql_lock, closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("INSERT INTO friends(user_hash,name,first_seen_at_s) VALUES (?, 'Probe', 1)",
+                               (bytes.fromhex(user_hash),))
+        return 200, {"data": {"userHash": user_hash}}
+
+    def read_friends():
+        return {row[0] for row in module.friend_database_rows(database)}
+
+    def read_payload():
+        assert_writer_held("wire")
+        return b"synthetic"
+
+    evidence = {}
+    options = dict(database=database, add_friend=add_friend, read_friends=read_friends,
+                   read_status=lambda: assert_writer_held("rest"), read_payload=read_payload,
+                   expected_payload=b"synthetic", evidence=evidence)
+    if paced:
+        assert module.prove_sqlite_writer_contention(**options) == set(submitted[:3])
+        assert evidence["drain"] == {"admitted": 3, "refused": 1, "cacheMatchesSqlite": True}
+        assert evidence["peer"]["verifiedPayloadBytes"] == len(b"synthetic")
+    else:
+        with pytest.raises(RuntimeError, match="throttle timer"):
+            module.prove_sqlite_writer_contention(**options)
+    assert observed == ["rest", "wire"]
+    assert read_friends() == set(submitted[:3])
+    with closing(sqlite3.connect(database, timeout=0)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+
 @pytest.mark.parametrize("template", ["/uploads/{id}", "/upload-queue/{id}",
                                      "/downloads/{id}/sources/{clientId}"])
 def test_frontdoor_evidence_requires_sql_failure_consistency_and_retry(friend_fixture, template):

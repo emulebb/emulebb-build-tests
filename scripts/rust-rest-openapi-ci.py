@@ -18,12 +18,14 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from contextlib import closing
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,12 +43,22 @@ from emule_test_harness.script_modules import load_script_module  # noqa: E402
 from emule_test_harness.rust_openapi_responses import (  # noqa: E402
     load_openapi_document, openapi_operation_response, response_json_schema, validate_openapi_schema,
 )
+from emule_test_harness.rust_rest_contract import settings_patch  # noqa: E402
 
 API_KEY = "rust-rest-openapi-ci-secret-0001"
 REST_ADDR = "127.0.0.1"
 FRIEND_PEER_BUDGET_SECONDS = 180.0
 KAD_IMPORT_BUDGET_SECONDS = 90.0
 CATEGORY_BUDGET_SECONDS = 120.0
+WRITER_CONTENTION_WRITE_SLOTS = 64
+# The daemon's SQLite busy timeout is five seconds. Release before it expires
+# so an admitted write can complete, and timeouts cannot masquerade as backpressure.
+WRITER_CONTENTION_HOLD_SECONDS = 4.0
+WRITER_CONTENTION_UPLOAD_RATE = 2048
+WRITER_CONTENTION_UPLOAD_BYTES = 1024
+# The daemon sends 536-byte chunks at this cap. Completing this single packet
+# requires the peer task to wake for its second chunk (about 262 ms later).
+WRITER_CONTENTION_MIN_PACING_SECONDS = 0.20
 LISTENER_RECEIPT_FILE = ".emulebb-rest-listener.json"
 FRIEND_FAULT_TRIGGERS = tuple(f"harness_friend_failure_{operation}" for operation in ("insert", "update", "delete"))
 
@@ -718,7 +730,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         category_only = destination / "CategoryOnly.txt"
         category_only_bytes = b"category-only complete share\n"
         duplicate_name = "DuplicateCopy.txt"
-        duplicate_bytes = b"same complete content in two eligible roots\n"
+        # Use incompressible synthetic data so the paced wire probe below sends
+        # one full-size packet across multiple socket writes.
+        duplicate_bytes = hashlib.shake_256(b"same complete content in two eligible roots").digest(4096)
         category_copy = destination / duplicate_name
         independent_copy = independent_root / duplicate_name
         category_only.write_bytes(category_only_bytes)
@@ -949,6 +963,66 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         report["sharing"] = {"withdrawnHash": only_hash, "survivingHash": duplicate_hash,
                              "categoryOnlyWithdrawn": True, "libraryMetadataRetained": True, "independentCompleteCopyRetained": True,
                              "fixtureBytesUnchanged": True}
+
+        stage = "sqlite-writer-contention"
+        contention: dict[str, Any] = {"status": "running"}
+        report["sqliteWriterContention"] = contention
+        snapshot = validated_read("/api/v1/settings", "/settings")
+        settings = request("PATCH", "/api/v1/settings", body=settings_patch(
+            snapshot, set_values={"transfers": {"uploadLimitBytesPerSecond": WRITER_CONTENTION_UPLOAD_RATE}},
+        ))
+        if settings["effective"]["transfers"]["uploadLimitBytesPerSecond"] != WRITER_CONTENTION_UPLOAD_RATE:
+            raise RuntimeError("Writer contention probe requires the bounded upload cap")
+
+        def read_friends() -> set[str]:
+            rows = http_json(base_url, "/api/v1/friends", api_key=package.API_KEY,
+                             timeout_seconds=min(1.0, remaining()))["data"]["items"]
+            return {row["userHash"].lower() for row in rows}
+
+        def add_friend_once(user_hash: str) -> tuple[int, dict[str, Any]]:
+            try:
+                response = http_json(base_url, "/api/v1/friends", api_key=package.API_KEY,
+                                     method="POST", body={"userHash": user_hash, "name": "Writer contention"},
+                                     timeout_seconds=min(8.0, remaining()))
+            except urllib.error.HTTPError as error:
+                with closing(error):
+                    return error.code, json.load(error)
+            return 200, response
+
+        def read_unrelated_status() -> None:
+            response = http_json(base_url, "/api/v1/status", api_key=package.API_KEY,
+                                 timeout_seconds=min(1.0, remaining()))
+            schema = response_json_schema(openapi_operation_response(document, "GET", "/status", 200),
+                                          "GET /status 200")
+            validate_openapi_schema(document, schema, response)
+
+        with Ed2kFilePeerObserver(REST_ADDR, tcp_port, min(2.0, remaining())) as peer:
+            if not peer.filename_available(duplicate_hash) or not peer.start_upload(duplicate_hash):
+                raise RuntimeError("Contention peer did not establish a real upload")
+            if peer.request_range(duplicate_hash, 0, 16) != duplicate_bytes[:16]:
+                raise RuntimeError("Contention peer did not serve the upload baseline")
+            expected_friends = prove_sqlite_writer_contention(
+                database=database, add_friend=add_friend_once, read_friends=read_friends,
+                read_status=read_unrelated_status,
+                read_payload=lambda: peer.request_range(duplicate_hash, 16, 16 + WRITER_CONTENTION_UPLOAD_BYTES),
+                expected_payload=duplicate_bytes[16:16 + WRITER_CONTENTION_UPLOAD_BYTES],
+                evidence=contention,
+            )
+
+        stage = "sqlite-writer-contention-reopen"
+        request("POST", "/api/v1/app/shutdown", body={"confirmShutdown": True})
+        process.wait(timeout=min(20.0, remaining()))
+        if process.returncode != 0:
+            raise RuntimeError("Writer contention daemon did not drain on shutdown")
+        handle.close()
+        handle = None
+        if {row[0] for row in friend_database_rows(database) if row[6] is None} != expected_friends:
+            raise RuntimeError("Admitted friend writes changed after shutdown")
+        process, handle = package._start_daemon(executable, profile, root / "contention-restart.log")
+        wait_until("writer contention daemon restart", remaining(), ready)
+        if read_friends() != expected_friends:
+            raise RuntimeError("Admitted friend writes changed on daemon reopen")
+        contention.update(status="passed", survivedShutdownAndReopen=True)
         report["status"] = "passed"
     except Exception as error:
         failure = error
@@ -993,6 +1067,95 @@ def friend_database_rows(database: Path) -> list[tuple]:
             "SELECT lower(hex(user_hash)), name, last_address, last_port, first_seen_at_s, "
             "last_seen_at_s, deleted_at_s, id FROM friends ORDER BY user_hash"
         ).fetchall()
+
+
+def prove_sqlite_writer_contention(*, database: Path, add_friend, read_friends,
+                                   read_status, read_payload, expected_payload: bytes,
+                                   evidence: dict[str, Any]) -> set[str]:
+    """Witness wire payload, pacing and REST progress while friend writes wait."""
+    baseline = read_friends()
+    durable_before = friend_database_rows(database)
+    if {row[0] for row in durable_before if row[6] is None} != baseline:
+        raise RuntimeError("Friend cache differs from SQLite before writer contention")
+    hashes = [f"{0x352:030x}{index:02x}" for index in range(WRITER_CONTENTION_WRITE_SLOTS + 1)]
+    if baseline.intersection(hashes):
+        raise RuntimeError("Writer contention requires unused synthetic friend identities")
+
+    ready = threading.Barrier(len(hashes) + 1)
+    start = threading.Event()
+    armed = threading.Event()
+
+    def submit(user_hash: str) -> tuple[int, dict[str, Any]]:
+        ready.wait(timeout=8.0)
+        if not start.wait(timeout=8.0) or not armed.is_set():
+            raise RuntimeError("Writer contention burst was not started")
+        return add_friend(user_hash)
+
+    def require_busy(response: tuple[int, dict[str, Any]]) -> None:
+        status, body = response
+        if status != 503 or body.get("error", {}).get("code") != "PERSISTENCE_BUSY":
+            raise RuntimeError("Full persistence admission did not return PERSISTENCE_BUSY")
+
+    with ThreadPoolExecutor(max_workers=len(hashes)) as writes:
+        pending = {writes.submit(submit, user_hash): user_hash for user_hash in hashes}
+        try:
+            ready.wait(timeout=8.0)
+            uri = database.resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                locked_at = time.monotonic()
+                armed.set()
+                try:
+                    start.set()
+                    done, _ = wait(pending, timeout=2.0, return_when=FIRST_COMPLETED)
+                    if not done:
+                        raise RuntimeError("Persistence admission did not saturate before the deadline")
+                    for future in done:
+                        require_busy(future.result())
+                    evidence["saturation"] = {"submitted": len(hashes), "status": 503,
+                                               "errorCode": "PERSISTENCE_BUSY"}
+                    read_status()
+                    evidence["unrelatedRestRead"] = True
+                    payload_started = time.monotonic()
+                    uploaded = read_payload()
+                    pacing_seconds = time.monotonic() - payload_started
+                    if uploaded != expected_payload:
+                        raise RuntimeError("Established peer did not receive verified bytes under contention")
+                    if pacing_seconds < WRITER_CONTENTION_MIN_PACING_SECONDS:
+                        raise RuntimeError("Peer payload completed before the expected throttle timer")
+                    evidence["peer"] = {"verifiedPayloadBytes": len(uploaded),
+                                        "pacedPayloadMs": round(pacing_seconds * 1000),
+                                        "uploadLimitBytesPerSecond": WRITER_CONTENTION_UPLOAD_RATE}
+                    if read_friends() != baseline or friend_database_rows(database) != durable_before:
+                        raise RuntimeError("Blocked friend writes altered the REST cache or durable state")
+                    held_seconds = time.monotonic() - locked_at
+                    if held_seconds >= WRITER_CONTENTION_HOLD_SECONDS:
+                        raise RuntimeError("Writer lock overlapped too long to prove bounded, retry-free drain")
+                    evidence["lockHeldMs"] = round(held_seconds * 1000)
+                finally:
+                    blocker.rollback()
+        finally:
+            start.set()
+
+        admitted = set()
+        refused = set()
+        for future, user_hash in pending.items():
+            status, body = future.result(timeout=8.0)
+            if status == 200:
+                if body.get("data", {}).get("userHash", "").lower() != user_hash:
+                    raise RuntimeError("Friend mutation response changed the requested identity")
+                admitted.add(user_hash)
+            else:
+                require_busy((status, body))
+                refused.add(user_hash)
+
+    if len(admitted) != WRITER_CONTENTION_WRITE_SLOTS or len(refused) != 1:
+        raise RuntimeError("Friend writes did not admit exactly the bounded slot capacity")
+    expected = baseline | admitted
+    if read_friends() != expected or {row[0] for row in friend_database_rows(database) if row[6] is None} != expected:
+        raise RuntimeError("Drained friend writes differ between the REST cache and SQLite")
+    evidence["drain"] = {"admitted": len(admitted), "refused": len(refused), "cacheMatchesSqlite": True}
+    return expected
 
 
 def friend_write_fault(database: Path, *, enabled: bool) -> None:
