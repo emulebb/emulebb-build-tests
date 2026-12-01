@@ -27,7 +27,7 @@ jobs:
         with:
           repository: emulebb/emulebb-tooling
           # Keep the beta API contract aligned with the tested Rust revision.
-          ref: ecf212feb1c2b750b08a917d41b1f03e66f3831f
+          ref: c128ca3d7dac27e7026eb84a93c2510c82b3c7d3
           path: repos/emulebb-tooling
 
       - &checkout-rust
@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: emulebb/emulebb-rust
-          ref: 71d23bdb1af8f5ad10097a8c6859e7a2243f439c
+          ref: 9360ab5b484bc0c2660438acde423e4ecb4ec245
           path: repos/emulebb-rust
 
       - &setup-python
