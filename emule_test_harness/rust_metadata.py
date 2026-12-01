@@ -228,7 +228,7 @@ def require_current_profile_database(rust_repo: Path, db_path: Path) -> None:
             if profile_count != 1:
                 raise RuntimeError("metadata profile singleton row is missing")
             for table in (
-                "known_files", "download_history", "download_jobs", "download_job_pieces",
+                "known_files", "download_content_verifications", "download_jobs", "download_job_pieces",
                 "download_job_md4_part_hashes", "download_job_aich_part_hashes",
                 "download_job_verified_ranges", "download_job_sources",
             ):
@@ -483,9 +483,9 @@ def seed_download_job(
 ) -> str:
     """Seed one fresh, ID-keyed download job without granting filesystem authority.
 
-    A supplied AICH root is an operator-link claim. Existing accepted known-file,
-    local-content, and completion-history facts remain authoritative. Completed
-    fixture pieces have no delivered path or terminal completion claim.
+    A supplied AICH root is an operator-link claim. The known file owns accepted
+    content identity. Completed fixture pieces have no delivered path or job
+    finalization claim.
     """
     hash_blob = bytes.fromhex(ed2k_hash)
     if len(hash_blob) != 16 or size_bytes <= 0 or piece_size <= 0:
@@ -503,9 +503,6 @@ def seed_download_job(
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("BEGIN IMMEDIATE")
-        history = conn.execute(
-            "SELECT size_bytes, aich_root FROM download_history WHERE ed2k_hash = ?", (hash_blob,)
-        ).fetchone()
         existing = conn.execute(
             "SELECT id, size_bytes, aich_root, aich_root_origin FROM known_files WHERE ed2k_hash = ?",
             (hash_blob,),
@@ -513,38 +510,28 @@ def seed_download_job(
         if existing is not None:
             active = conn.execute(
                 """SELECT 1 FROM download_jobs WHERE known_file_id = ?
-                   AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL""",
+                   AND removed_at_s IS NULL AND finalized_at_s IS NULL""",
                 (existing[0],),
             ).fetchone()
             if active is not None:
                 raise ValueError("cannot reseed established download job")
-            local = conn.execute(
-                "SELECT aich_root FROM verified_local_content WHERE known_file_id = ?", (existing[0],)
-            ).fetchone()
-            if local is not None and local[0] is not None and local[0] != existing[2]:
-                raise ValueError("fixture requires coherent accepted local AICH identity")
             if existing[1] is not None and existing[1] != size_bytes:
                 raise ValueError("fixture conflicts with accepted file size")
             if existing[2] is not None:
                 if root_blob is not None and root_blob != existing[2]:
                     raise ValueError("fixture conflicts with accepted AICH root")
                 root_blob, aich_root_origin = existing[2], existing[3]
-        if history is not None and (
-            history[0] != size_bytes
-            or (history[1] is not None and root_blob is not None and history[1] != root_blob)
-        ):
-            raise ValueError("fixture conflicts with accepted download history")
         if aich_hashset_acquired and root_blob is None:
             raise ValueError("acquired AICH part hashes require an accepted root")
         if existing is None:
             conn.execute(
                 """INSERT INTO known_files(
-                   ed2k_hash, display_name, aich_root, aich_root_origin,
+                   ed2k_hash, display_name,
                    all_time_uploaded_bytes, all_time_upload_requests, all_time_upload_accepts,
                    last_upload_requested_at_s, first_seen_at_s, last_seen_at_s, updated_at_s,
                    upload_priority, auto_upload_priority, comment, rating)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (hash_blob, name, root_blob, aich_root_origin, all_time_uploaded_bytes,
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (hash_blob, name, all_time_uploaded_bytes,
                  all_time_upload_requests, all_time_upload_accepts, last_upload_requested_at_s,
                  now_s, now_s, now_s, upload_priority, int(auto_upload_priority), comment, rating),
             )
@@ -554,10 +541,10 @@ def seed_download_job(
         job_id = conn.execute(
             """INSERT INTO download_jobs(
                known_file_id, expected_size_bytes, display_name, part_size_bytes, part_count,
-               completed,
+               payload_complete,
                md4_hashset_acquired, aich_hashset_acquired, aich_root, aich_root_origin,
                aich_trust_generation, visible_state, delivery_state, created_at_s,
-               updated_at_s, completed_at_s)
+               updated_at_s, payload_verified_at_s)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
             (known_file_id, size_bytes, name, piece_size, piece_count, int(completed), int(md4_hashset_acquired),
              int(aich_hashset_acquired), root_blob, aich_root_origin,
@@ -639,15 +626,15 @@ def seed_retained_download_scale(db_path: Path, *, count: int = 100_000) -> dict
                     conn, str(db_path.parent / "absent-scale-outputs" / name), now_s
                 )
                 conn.execute(
-                    """INSERT INTO download_history(ed2k_hash,size_bytes,display_name,
-                       first_completed_at_s,last_completed_at_s) VALUES(?,1024,?,?,?)""",
-                    (hash_blob, name, now_s, now_s),
+                    """INSERT INTO download_content_verifications(known_file_id,display_name,
+                       first_verified_at_s,last_verified_at_s) VALUES(?,?,?,?)""",
+                    (known_id, name, now_s, now_s),
                 )
             job_id = conn.execute(
                 """INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,
-                   part_size_bytes,part_count,completed,visible_state,intent,delivery_state,
-                   delivery_ownership,delivered_path_id,terminal_completed_at_s,
-                   internal_storage_retired,created_at_s,updated_at_s,completed_at_s)
+                   part_size_bytes,part_count,payload_complete,visible_state,intent,delivery_state,
+                   delivery_ownership,delivered_path_id,finalized_at_s,
+                   internal_storage_retired,created_at_s,updated_at_s,payload_verified_at_s)
                    VALUES(?,1024,?,9728000,1,?,?,?,?,?,?,?,?,?,?,?)""",
                 (known_id, name, int(complete), "completed" if complete else "queued",
                  "stopped" if state == "stopped" else "started",
@@ -720,7 +707,7 @@ def read_download_job_manifest(db_path: Path, job_id: str) -> dict | None:
         conn.execute("BEGIN")
         row = conn.execute(
             """SELECT jobs.id, lower(hex(known.ed2k_hash)), jobs.display_name,
-                      jobs.expected_size_bytes, jobs.part_size_bytes, jobs.completed,
+                      jobs.expected_size_bytes, jobs.part_size_bytes, jobs.payload_complete,
                       jobs.md4_hashset_acquired, jobs.aich_hashset_acquired,
                       CASE WHEN jobs.aich_root IS NULL THEN NULL ELSE lower(hex(jobs.aich_root)) END,
                       jobs.aich_root_origin, jobs.aich_trust_generation,
@@ -728,7 +715,7 @@ def read_download_job_manifest(db_path: Path, job_id: str) -> dict | None:
                       known.all_time_uploaded_bytes, known.all_time_upload_requests,
                       known.all_time_upload_accepts, known.last_upload_requested_at_s,
                       jobs.execution_generation, jobs.selected_temp_path_id, jobs.storage_path_id,
-                      jobs.storage_directory_marker_id, jobs.terminal_completed_at_s,
+                      jobs.storage_directory_marker_id, jobs.finalized_at_s,
                       jobs.internal_storage_retired, jobs.visible_state, jobs.intent,
                       jobs.known_file_id
                FROM download_jobs AS jobs
@@ -760,20 +747,22 @@ def read_download_job_manifest(db_path: Path, job_id: str) -> dict | None:
             )
         ]
         history = conn.execute(
-            """SELECT size_bytes,
-                      CASE WHEN aich_root IS NULL THEN NULL ELSE lower(hex(aich_root)) END,
-                      first_completed_at_s, last_completed_at_s
-               FROM download_history WHERE ed2k_hash = ?""",
-            (bytes.fromhex(row[1]),),
+            """SELECT known.size_bytes,
+                      CASE WHEN verification.aich_root_verified = 1 THEN lower(hex(known.aich_root)) END,
+                      verification.first_verified_at_s, verification.last_verified_at_s
+               FROM download_content_verifications AS verification
+               JOIN known_files AS known ON known.id = verification.known_file_id
+               WHERE verification.known_file_id = ?""",
+            (row[27],),
         ).fetchone()
         verified = conn.execute(
             """SELECT content.display_name, content.part_size_bytes, content.part_count,
-                      CASE WHEN content.aich_root IS NULL THEN NULL ELSE lower(hex(content.aich_root)) END,
+                      CASE WHEN content.aich_root_verified = 1 THEN lower(hex(known.aich_root)) END,
                       content.known_file_id
                FROM verified_local_content AS content
-               JOIN download_jobs AS jobs ON jobs.known_file_id = content.known_file_id
-               WHERE jobs.id = ?""",
-            (int(job_id),),
+               JOIN known_files AS known ON known.id = content.known_file_id
+               WHERE content.known_file_id = ?""",
+            (row[27],),
         ).fetchone()
         verified_md4 = [part[0] for part in conn.execute(
             """SELECT lower(hex(parts.md4_hash)) FROM verified_local_md4_hashes AS parts

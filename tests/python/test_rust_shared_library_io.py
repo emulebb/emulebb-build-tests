@@ -1538,7 +1538,8 @@ def test_watcher_database_query_returns_only_active_probe_rows(
         for hash_value, name, removed in (("11", "watch-probe-0000.bin", None), ("33", "watch-probe-0001.bin", 123)):
             known = connection.execute("SELECT id FROM known_files WHERE ed2k_hash=?", (bytes.fromhex(hash_value * 16),)).fetchone()[0]
             path_id = subject.rust_metadata._upsert_local_path(connection, str(tmp_path / name), 0)
-            connection.execute("INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count,aich_root) VALUES(?,?,16,1,?)", (known, name, bytes.fromhex("22" * 20)))
+            connection.execute("UPDATE known_files SET aich_root=?,aich_root_origin='local_computed' WHERE id=?", (bytes.fromhex("22" * 20), known))
+            connection.execute("INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count,aich_root_verified) VALUES(?,?,16,1,1)", (known, name))
             connection.execute("INSERT INTO verified_local_md4_hashes VALUES(?,0,?)", (known, bytes(16)))
             connection.execute("INSERT INTO verified_local_aich_hashes VALUES(?,0,?)", (known, bytes(20)))
             connection.execute("INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s) VALUES(?,?,16,?,?,0)", (path_id, known, b"identity" + bytes([known]), bytes(47)))
@@ -1821,20 +1822,23 @@ def test_partial_media_inspector_accepts_duplicate_source_paths(
     profile = run / "profile"
     profile.mkdir(parents=True)
     database = profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE
+    rust_repo = workspace_layout.resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-rust")
+    subject.rust_metadata.create_metadata_db(rust_repo, database)
     with sqlite3.connect(database) as connection:
-        connection.execute(
-            """
-            CREATE TABLE known_files (
-                size_bytes INTEGER, completed INTEGER,
-                md4_hashset_acquired INTEGER, aich_hashset_acquired INTEGER,
-                aich_root BLOB
+        connection.execute("PRAGMA foreign_keys=ON")
+        for size in (10, 20):
+            known = connection.execute(
+                """INSERT INTO known_files(ed2k_hash,size_bytes,display_name,aich_root,aich_root_origin,
+                   first_seen_at_s,last_seen_at_s,updated_at_s)
+                   VALUES (?,?,'Sample.bin',zeroblob(20),'local_computed',0,0,0)""",
+                (bytes([size]) * 16, size),
+            ).lastrowid
+            connection.execute(
+                """INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count,aich_root_verified)
+                   VALUES (?,'Sample.bin',32,1,1)""", (known,),
             )
-            """
-        )
-        connection.executemany(
-            "INSERT INTO known_files VALUES (?, 1, 1, 1, ?)",
-            [(10, bytes(20)), (20, bytes(20))],
-        )
+            connection.execute("INSERT INTO verified_local_md4_hashes VALUES(?,0,zeroblob(16))", (known,))
+            connection.execute("INSERT INTO verified_local_aich_hashes VALUES(?,0,zeroblob(20))", (known,))
     (run / "initial.log").write_text(
         "timestamp ERROR probe: reached probe limit of 1048576 bytes\n",
         encoding="utf-8",

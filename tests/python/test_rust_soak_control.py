@@ -3536,11 +3536,13 @@ def test_profile_status_reports_manifest_processes_and_metadata_counts(tmp_path:
         connection.execute("INSERT INTO shared_directory_roots VALUES (1, 1, 123)")
         connection.execute("CREATE TABLE download_job_counts(id INTEGER PRIMARY KEY, unfinished INTEGER, completed INTEGER)")
         connection.execute("INSERT INTO download_job_counts VALUES(1, 2, 1)")
+        connection.execute("CREATE TABLE download_content_verifications(known_file_id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO download_content_verifications VALUES (1)")
+        connection.execute("CREATE TABLE peer_credits(user_hash BLOB PRIMARY KEY)")
+        connection.execute("INSERT INTO peer_credits VALUES (zeroblob(16))")
         for table in (
-            "download_history",
             "servers",
             "kad_bootstrap_endpoints",
-            "peers",
             "download_job_sources",
             "download_job_md4_part_hashes",
             "download_job_aich_part_hashes",
@@ -3601,7 +3603,9 @@ def test_profile_status_reports_manifest_processes_and_metadata_counts(tmp_path:
     assert result["metadata"]["downloadJobsTotal"] == 3
     assert result["metadata"]["downloadJobsUnfinished"] == 2
     assert result["metadata"]["downloadJobsCompleted"] == 1
+    assert result["metadata"]["downloadHistoryTotal"] == 1
     assert result["metadata"]["downloadSourcesTotal"] == 1
+    assert result["metadata"]["peersTotal"] == 1
     assert result["watch"]["findings"] == ["watch-not-running", "watch-stale"]
 
 

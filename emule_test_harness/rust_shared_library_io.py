@@ -1109,10 +1109,10 @@ def profile_storage_snapshot(profile_dir: Path) -> dict[str, object]:
                 "verifiedContentRows": "SELECT COUNT(*) FROM verified_local_content",
                 "localInstanceRows": "SELECT COUNT(*) FROM local_file_instances",
                 "downloadJobs": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL",
-                "unfinishedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL",
-                "completedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NOT NULL",
-                "startedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND intent='started' AND delete_requested_at_s IS NULL",
-                "stoppedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND intent='stopped' AND delete_requested_at_s IS NULL",
+                "unfinishedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NULL",
+                "completedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NOT NULL",
+                "startedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NULL AND intent='started' AND delete_requested_at_s IS NULL",
+                "stoppedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NULL AND intent='stopped' AND delete_requested_at_s IS NULL",
                 "activeShareSources": f"WITH active_sources AS ({active_sources}) SELECT COUNT(*) FROM active_sources",
                 "activeShareBytes": f"WITH active_sources AS ({active_sources}) SELECT coalesce(sum(size_bytes), 0) FROM active_sources",
                 "activeLongPathSources": f"""
@@ -1128,7 +1128,8 @@ def profile_storage_snapshot(profile_dir: Path) -> dict[str, object]:
                     LEFT JOIN verified_local_content
                       ON verified_local_content.known_file_id = known_files.id
                     WHERE verified_local_content.known_file_id IS NULL
-                       OR length(verified_local_content.aich_root) != 20
+                       OR verified_local_content.aich_root_verified != 1
+                       OR coalesce(length(known_files.aich_root), 0) != 20
                        OR verified_local_content.part_size_bytes <= 0
                        OR known_files.size_bytes != active_sources.size_bytes
                        OR length(active_sources.verified_fingerprint) = 0
@@ -2889,7 +2890,7 @@ def _watcher_database_rows(profile_dir: Path) -> dict[str, dict[str, object]]:
                     WHERE known_file_id = known_files.id) = verified_local_content.part_count,
                    (SELECT COUNT(*) FROM verified_local_aich_hashes
                     WHERE known_file_id = known_files.id) = verified_local_content.part_count,
-                   length(verified_local_content.aich_root),
+                   CASE WHEN verified_local_content.aich_root_verified = 1 THEN length(known_files.aich_root) END,
                    local_paths.display_path,
                    length(active_sources.verified_fingerprint)
             FROM active_sources
@@ -4187,13 +4188,15 @@ def inspect_partial_media_run(
     )) as connection:
         hash_rows, hash_bytes = connection.execute(
             """
-            SELECT COUNT(*), coalesce(sum(size_bytes), 0)
-            FROM known_files
-            WHERE completed = 1
-              AND md4_hashset_acquired = 1
-              AND aich_hashset_acquired = 1
-              AND aich_root IS NOT NULL
-              AND length(aich_root) = 20
+            SELECT COUNT(*), coalesce(sum(k.size_bytes), 0)
+            FROM verified_local_content AS c
+            JOIN known_files AS k ON k.id = c.known_file_id
+            WHERE c.aich_root_verified = 1
+              AND length(k.aich_root) = 20
+              AND (SELECT COUNT(*) FROM verified_local_md4_hashes
+                   WHERE known_file_id = k.id) = c.part_count
+              AND (SELECT COUNT(*) FROM verified_local_aich_hashes
+                   WHERE known_file_id = k.id) = c.part_count
             """
         ).fetchone()
     log_path = resolved_run / "initial.log"
