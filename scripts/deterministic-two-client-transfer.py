@@ -269,6 +269,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fixture-size-bytes", type=int)
     parser.add_argument("--verify-source-lifecycle", action="store_true")
     parser.add_argument("--verify-peer-browse", action="store_true")
+    parser.add_argument("--verify-disconnected-peer-browse", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
     parser.add_argument("--verify-download-slot-recycle", action="store_true")
@@ -328,6 +329,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("The selected native protocol case requires a separate stock eMule or aMule profile.")
 
     browse_bucket_counts = (args.native_browse_buckets, args.native_reverse_browse_buckets)
+    if args.verify_disconnected_peer_browse and (not args.verify_peer_browse or any(browse_bucket_counts)):
+        raise ValueError("Disconnected peer browse requires the single-fixture peer browse case.")
     if any(not 0 <= count <= NATIVE_BROWSE_MAX_BUCKETS for count in browse_bucket_counts):
         raise ValueError("Native browse accepts at most 271 fixture buckets.")
     if any(browse_bucket_counts) and not args.verify_peer_browse:
@@ -2731,11 +2734,12 @@ def add_transfer(
     return {"response": summary, "item": item}
 
 
-def add_download(base_url: str, api_key: str, link: str, expected_hash: str) -> dict[str, object]:
+def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
+                 intent: str = "started") -> dict[str, object]:
     """Admit one Rust job and retain the allocated ID returned by the daemon."""
     result = rest_smoke.http_request(
         base_url, "/api/v1/downloads", method="POST", api_key=api_key,
-        json_body={"source": {"type": "ed2k-link", "link": link}, "intent": "started"},
+        json_body={"source": {"type": "ed2k-link", "link": link}, "intent": intent},
         request_timeout_seconds=30.0,
     )
     status = result.get("status")
@@ -3090,18 +3094,19 @@ def observe_native_peer_browse(
     base_url: str, api_key: str, download_id: str, *,
     host: str, port: int, file_hash: str, name: str, size: int,
     expected_catalog: dict[str, tuple[int, str, str]] | None = None,
+    disconnected: bool = False,
 ) -> dict[str, object]:
-    """Browse the connected native publisher and match the fixture in its catalog."""
+    """Browse the native publisher and match the fixture in its catalog."""
     sources = f"/api/v1/downloads/{download_id}/sources"
 
     def eligible_source() -> dict[str, object] | None:
         result = rest_smoke.http_request(base_url, sources, api_key=api_key)
         return next((row for row in rows_from_result(result)
                      if isinstance(row, dict) and row.get("address") == host
-                     and row.get("port") == port and row.get("viewSharedFiles") is True
+                     and row.get("port") == port and row.get("viewSharedFiles") is (not disconnected)
                      and isinstance(row.get("clientId"), str) and row["clientId"]), None)
 
-    source = live_common.wait_for(eligible_source, 30, 0.1, "native browse-capable source")
+    source = live_common.wait_for(eligible_source, 30, 0.1, "native browse source")
     path = f"{sources}/{source['clientId']}/operations/browse"
     started = response_payload(rest_smoke.http_request(base_url, path, method="POST", api_key=api_key), 200)
     search_id = started.get("searchId") if isinstance(started, dict) else None
@@ -3146,8 +3151,11 @@ def observe_native_peer_browse(
     ]
     if len(matches) != 1:
         raise RuntimeError("Native peer browse did not list exactly one matching fixture")
-    return {"status": page["status"], "searchId": search_id, "userHash": source.get("userHash"),
-            "total": page["total"], "file": matches[0]}
+    report = {"status": page["status"], "searchId": search_id, "userHash": source.get("userHash"),
+              "total": page["total"], "file": matches[0]}
+    if disconnected:
+        report["disconnectedAtStart"] = True
+    return report
 
 
 @dataclass(frozen=True)
@@ -4218,7 +4226,10 @@ def main(argv: list[str] | None = None) -> int:
     forward_scale = args.native_browse_buckets > 0
     reverse_scale = args.native_reverse_browse_buckets > 0
     verify_forward_browse = args.verify_peer_browse and (forward_scale or not reverse_scale)
-    verify_reverse_browse = args.verify_peer_browse and (reverse_scale or not forward_scale)
+    verify_reverse_browse = (
+        args.verify_peer_browse and not args.verify_disconnected_peer_browse
+        and (reverse_scale or not forward_scale)
+    )
     current_phase = "initializing"
 
     try:
@@ -6382,16 +6393,34 @@ def main(argv: list[str] | None = None) -> int:
             }
             current_phase = "complete_native_sx2_callback_transfer"
         else:
-            admission = add_download(base_url, args.api_key, direct_source_link, transfer_hash)
+            intent = "stopped" if args.verify_disconnected_peer_browse else "started"
+            admission = add_download(base_url, args.api_key, direct_source_link, transfer_hash, intent=intent)
         download_id = admission["jobId"]
         report["checks"]["client1_transfer_add"] = admission
         if verify_forward_browse:
+            admitted_job = admission["item"]
+            if args.verify_disconnected_peer_browse and (
+                    admitted_job.get("intent"), admitted_job.get("state")) != ("stopped", "stopped"):
+                raise RuntimeError("The disconnected peer browse requires a freshly stopped job")
             current_phase = "rust_browses_native_publisher"
             report["checks"]["rust_browses_native_publisher"] = observe_native_peer_browse(
                 base_url, args.api_key, download_id, host=p2p_address, port=ports["client2_tcp"],
                 file_hash=transfer_hash, name=fixture_file.name, size=int(link_info["size"]),
                 expected_catalog=browse_catalog,
+                disconnected=args.verify_disconnected_peer_browse,
             )
+            if args.verify_disconnected_peer_browse:
+                job = response_payload(rest_smoke.http_request(
+                    base_url, f"/api/v1/downloads/{download_id}", api_key=args.api_key,
+                ), 200)
+                if (job.get("intent"), job.get("state"), job.get("progress")) != (
+                        "stopped", "stopped", admitted_job.get("progress")):
+                    raise RuntimeError("Peer browse changed the stopped download's lifecycle or progress")
+                report["checks"]["rust_browses_native_publisher"]["jobRemainedStopped"] = True
+                response_payload(rest_smoke.http_request(
+                    base_url, "/api/v1/downloads/start", method="POST", api_key=args.api_key,
+                    json_body={"ids": [download_id]},
+                ), 200)
             current_phase = "complete_transfer"
         report["checks"]["client1_transfer_completed_file"] = (
             rust_local_ed2k.wait_for_download_completed(

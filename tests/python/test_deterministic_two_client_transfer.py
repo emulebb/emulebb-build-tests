@@ -158,12 +158,17 @@ def load_suite_module():
     return module
 
 
-def test_observe_native_peer_browse_matches_endpoint_and_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_observe_native_peer_browse_matches_endpoint_and_fixture(
+    monkeypatch: pytest.MonkeyPatch, disconnected: bool,
+) -> None:
     module = load_suite_module()
-    endpoint = {"address": "192.0.2.10", "port": 4662, "viewSharedFiles": True, "clientId": "actual"}
+    endpoint = {"address": "192.0.2.10", "port": 4662,
+                "viewSharedFiles": not disconnected, "clientId": "actual"}
     fixture = {"fileHash": "22" * 16, "displayName": "fixture.bin", "sizeBytes": 10, "directory": None}
     replies = iter([
-        [{**endpoint, "port": 4663, "clientId": "other"}, endpoint],
+        [{**endpoint, "port": 4663, "clientId": "other"},
+         {**endpoint, "viewSharedFiles": disconnected, "clientId": "other-session"}, endpoint],
         {"searchId": "7"},
         {"searchId": "7", "status": "complete", "total": 1, "files": [fixture]},
     ])
@@ -176,7 +181,7 @@ def test_observe_native_peer_browse_matches_endpoint_and_fixture(monkeypatch: py
     monkeypatch.setattr(module.rest_smoke, "http_request", request)
     report = module.observe_native_peer_browse(
         "http://test", "fixture", "1", host="192.0.2.10", port=4662,
-        file_hash=fixture["fileHash"], name=fixture["displayName"], size=10,
+        file_hash=fixture["fileHash"], name=fixture["displayName"], size=10, disconnected=disconnected,
     )
     path = "/api/v1/downloads/1/sources"
     assert calls == [
@@ -185,6 +190,7 @@ def test_observe_native_peer_browse_matches_endpoint_and_fixture(monkeypatch: py
         ("GET", f"{path}/actual/operations/browse/7?limit=200"),
     ]
     assert report["file"] == fixture
+    assert report.get("disconnectedAtStart", False) == disconnected
 
 
 def test_reverse_browse_catalog_includes_the_already_shared_transfer(tmp_path: Path, monkeypatch) -> None:
