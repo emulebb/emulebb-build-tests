@@ -66,7 +66,6 @@ def create_metadata_db(rust_repo: Path, db_path: Path) -> None:
     daemon startup.
     """
 
-    defaults = saved_settings_defaults(rust_repo)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     schema_id, schema_version = _schema_marker(rust_repo)
     now = int(time.time())
@@ -83,8 +82,7 @@ def create_metadata_db(rust_repo: Path, db_path: Path) -> None:
             """,
             (str(uuid.uuid4()), now, now),
         )
-        conn.execute("INSERT INTO app_settings(id,revision,document_json) VALUES(1,1,?)",
-                     (_settings_json(defaults),))
+        conn.execute("INSERT INTO app_settings(id,revision,overrides_json) VALUES(1,1,'{}')")
         conn.commit()
 
 
@@ -112,12 +110,25 @@ def _setting_leaf(document: dict[str, Any], key: str) -> dict[str, Any]:
     return branch
 
 
+def _write_override(branch: dict[str, Any], path: list[str], value: Any, *, custom: bool) -> None:
+    name, *rest = path
+    if rest:
+        child = branch.setdefault(name, {})
+        _write_override(child, rest, value, custom=custom)
+        if not child:
+            del branch[name]
+    elif custom:
+        branch[name] = value
+    else:
+        branch.pop(name, None)
+
+
 def edit_app_settings(rust_repo: Path, db_path: Path, values: dict[str, Any], *,
                       reset: tuple[str, ...] = ()) -> int:
     """Prepare one current-schema settings edit in a stopped test profile.
 
     Keys are current dotted product keys. Native startup owns value validation;
-    this fixture writer enforces structure, modes, revision and serialized size.
+    this fixture writer enforces key structure, revision and serialized size.
     """
     if not values and not reset:
         raise ValueError("Settings edit must contain a set or reset")
@@ -127,7 +138,7 @@ def edit_app_settings(rust_repo: Path, db_path: Path, values: dict[str, Any], *,
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT revision,document_json FROM app_settings WHERE id=1").fetchone()
+            row = conn.execute("SELECT revision,overrides_json FROM app_settings WHERE id=1").fetchone()
             if row is None:
                 raise RuntimeError("Canonical settings singleton is missing")
             revision, encoded = row
@@ -135,15 +146,15 @@ def edit_app_settings(rust_repo: Path, db_path: Path, values: dict[str, Any], *,
                 raise ValueError("Settings revision cannot advance")
             document = json.loads(encoded)
             for key in reset:
-                leaf, default = _setting_leaf(document, key), _setting_leaf(defaults, key)
-                leaf.update(mode="default", value=default["value"])
+                _setting_leaf(defaults, key)
+                _write_override(document, key.split("."), None, custom=False)
             for key, value in values.items():
-                leaf, default = _setting_leaf(document, key), _setting_leaf(defaults, key)
+                default = _setting_leaf(defaults, key)["value"]
                 # JSON booleans and integers are distinct product types.
-                same = type(value) is type(default["value"]) and value == default["value"]
-                leaf.update(mode="default" if same else "custom", value=value)
+                same = type(value) is type(default) and value == default
+                _write_override(document, key.split("."), value, custom=not same)
             encoded = _settings_json(document)
-            changed = conn.execute("UPDATE app_settings SET revision=?,document_json=? WHERE id=1 AND revision=?",
+            changed = conn.execute("UPDATE app_settings SET revision=?,overrides_json=? WHERE id=1 AND revision=?",
                                    (revision + 1, encoded, revision)).rowcount
             if changed != 1:
                 raise RuntimeError("Settings fixture revision changed during write")
@@ -151,9 +162,9 @@ def edit_app_settings(rust_repo: Path, db_path: Path, values: dict[str, Any], *,
 
 
 def read_app_settings(db_path: Path) -> tuple[int, dict[str, Any]]:
-    """Read the complete fixture document without creating or repairing a database."""
+    """Read the current custom overrides without creating or repairing a database."""
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        row = conn.execute("SELECT revision,document_json FROM app_settings WHERE id=1").fetchone()
+        row = conn.execute("SELECT revision,overrides_json FROM app_settings WHERE id=1").fetchone()
         if row is None:
             raise RuntimeError("Canonical settings singleton is missing")
         return row[0], json.loads(row[1])

@@ -461,9 +461,9 @@ def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(friend_fi
     def fail_start(*args):
         profile = args[1]
         _, values = module.rust_metadata.read_app_settings(profile / module.rust_metadata.RUST_PROFILE_METADATA_FILE)
-        assert values["network"]["p2p"]["udpPort"]["value"] == 4665
-        assert values["transfers"]["uploadLimitBytesPerSecond"]["value"] == 8192
-        assert values["transfers"]["upload"]["baseSlots"]["value"] == 1
+        assert values["network"]["p2p"]["udpPort"] == 4665
+        assert values["transfers"]["uploadLimitBytesPerSecond"] == 8192
+        assert values["transfers"]["upload"]["baseSlots"] == 1
         raise RuntimeError("Daemon launch failed")
 
     package = SimpleNamespace(_available_unique_port=lambda *args, **kwargs: next(ports),

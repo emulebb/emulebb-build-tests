@@ -630,23 +630,23 @@ def test_canonical_settings_fixture_seeds_every_leaf_and_preserves_modes_and_rev
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)
     defaults = rust_metadata.saved_settings_defaults(rust_repo())
-    assert rust_metadata.read_app_settings(database) == (1, defaults)
+    assert rust_metadata.read_app_settings(database) == (1, {})
     assert rust_metadata.edit_app_settings(rust_repo(), database, {
         "network.nickname": "Sample Client", "transfers.maxConcurrentDownloads": 8,
         "network.nat.backendOrder": ["upnp"],
     }) == 2
     _, saved = rust_metadata.read_app_settings(database)
-    assert saved["network"]["nickname"] == {"mode": "custom", "value": "Sample Client"}
-    assert saved["transfers"]["maxConcurrentDownloads"] == {"mode": "custom", "value": 8}
-    assert saved["network"]["nat"]["backendOrder"] == {"mode": "custom", "value": ["upnp"]}
-    assert saved["network"]["p2p"] == defaults["network"]["p2p"]
+    assert saved == {
+        "network": {"nickname": "Sample Client", "nat": {"backendOrder": ["upnp"]}},
+        "transfers": {"maxConcurrentDownloads": 8},
+    }
     assert rust_metadata.edit_app_settings(rust_repo(), database, {"transfers.maxConcurrentDownloads": None},
                                          reset=("network.nickname", "network.nat.backendOrder")) == 3
-    assert rust_metadata.read_app_settings(database) == (3, defaults)
+    assert rust_metadata.read_app_settings(database) == (3, {})
     assert rust_metadata.edit_app_settings(rust_repo(), database, {
         "network.nickname": defaults["network"]["nickname"]["value"],
     }) == 4
-    assert rust_metadata.read_app_settings(database) == (4, defaults)
+    assert rust_metadata.read_app_settings(database) == (4, {})
 
 
 @pytest.mark.parametrize("values,reset", [

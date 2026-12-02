@@ -1592,14 +1592,14 @@ def run_settings_cli_phase(executable: Path, profile: Path, rust_repo: Path) -> 
     def snapshot() -> tuple[int, str]:
         database = profile / rust_metadata.RUST_PROFILE_METADATA_FILE
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-            row = connection.execute("SELECT revision,document_json FROM app_settings WHERE id=1").fetchone()
+            row = connection.execute("SELECT revision,overrides_json FROM app_settings WHERE id=1").fetchone()
         if row is None:
             raise RuntimeError("Offline command did not initialize the typed settings row")
         return int(row[0]), str(row[1])
 
     if "--profile is required" not in command("get", "network.ed2kEnabled", succeeds=False, selected_profile=False):
         raise RuntimeError("Offline settings did not require an explicit profile")
-    if command("get", "network.ed2kEnabled") != "true" or snapshot()[0] != 1:
+    if command("get", "network.ed2kEnabled") != "true" or snapshot() != (1, "{}"):
         raise RuntimeError("Fresh offline settings did not resolve the compiled default at revision 1")
     if command("set", "network.nickname", "Sample") != "":
         raise RuntimeError("Successful settings set emitted unexpected stdout")
@@ -1623,16 +1623,15 @@ def run_settings_cli_phase(executable: Path, profile: Path, rust_repo: Path) -> 
         raise RuntimeError("Offline validation did not report its canonical dependent field")
     if snapshot() != before:
         raise RuntimeError("Invalid offline settings changed the document or revision")
-    saved = json.loads(before[1])
-    if saved["network"]["nickname"]["mode"] != "default" or saved["network"]["nat"]["backendOrder"]["mode"] != "custom":
-        raise RuntimeError("Offline edits lost saved default/custom modes")
+    overrides = json.loads(before[1])
+    if overrides != {"network": {"nat": {"backendOrder": json.loads(backends)}}}:
+        raise RuntimeError("Offline edits retained default values or lost custom overrides")
     # A typed stored combination can become invalid after resolving defaults.
     # Reads must not repair it, while an explicit reset may restore validity.
-    saved["network"]["hostnameLookup"]["enabled"] = {"mode": "custom", "value": True}
-    saved["network"]["hostnameLookup"]["dnsServers"] = {"mode": "default", "value": ["192.0.2.1:53"]}
+    overrides["network"]["hostnameLookup"] = {"enabled": True}
     with closing(sqlite3.connect(profile / rust_metadata.RUST_PROFILE_METADATA_FILE)) as connection:
         with connection:
-            connection.execute("UPDATE app_settings SET document_json=? WHERE id=1", (json.dumps(saved),))
+            connection.execute("UPDATE app_settings SET overrides_json=? WHERE id=1", (json.dumps(overrides),))
     unresolved = snapshot()
     command("get", "network.hostnameLookup.enabled", succeeds=False)
     if snapshot() != unresolved:
