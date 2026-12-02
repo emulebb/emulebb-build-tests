@@ -3182,7 +3182,9 @@ def verify_saved_peer_browse(base_url: str, api_key: str, endpoint: str,
         roster = response_payload(rest_smoke.http_request(
             base_url, "/api/v1/peers?limit=200", api_key=api_key,
         ), 200)
-        peer = next((row for row in roster["items"] if row["endpoint"] == endpoint
+        if not isinstance(roster, list):
+            raise RuntimeError("Known peer roster did not return a data array")
+        peer = next((row for row in roster if row["endpoint"] == endpoint
                      and row["lastSuccessfulAt"] is not None), None)
         if peer is None:
             return None
