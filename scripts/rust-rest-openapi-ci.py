@@ -1567,7 +1567,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
     return report
 
 
-def run_settings_cli_phase(executable: Path, profile: Path) -> dict[str, object]:
+def run_settings_cli_phase(executable: Path, profile: Path, rust_repo: Path) -> dict[str, object]:
     """Use the packaged offline command and inspect only its canonical row."""
     def command(*args: str, succeeds: bool = True, selected_profile: bool = True) -> str:
         argv = [str(executable)]
@@ -1599,7 +1599,9 @@ def run_settings_cli_phase(executable: Path, profile: Path) -> dict[str, object]
         raise RuntimeError("Settings get did not emit the single plain-text value")
     if command("set", "network.nickname", "Sample") != "" or snapshot()[0] != 3:
         raise RuntimeError("Explicit unchanged settings set did not advance its revision")
-    backends = '["upnp","pcp-natpmp"]'
+    defaults = rust_metadata.saved_settings_defaults(rust_repo)
+    backend_default = defaults["network"]["nat"]["backendOrder"]["value"]
+    backends = json.dumps(list(reversed(backend_default)), separators=(",", ":"))
     if command("set", "network.nat.backendOrder", backends) != "" or command("get", "network.nat.backendOrder") != backends:
         raise RuntimeError("Offline list values did not use one inline JSON argument")
     if command("reset", "network.nickname") != "" or command("get", "network.nickname") != "https://emulebb.github.io":
@@ -1842,7 +1844,9 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
     handle = daemon_log.open("w", encoding="utf-8", newline="\n")
     process = None
     try:
-        report["settingsCliPhase"] = run_settings_cli_phase(executable, profile_dir / "settings-cli-proof")
+        report["settingsCliPhase"] = run_settings_cli_phase(
+            executable, profile_dir / "settings-cli-proof", rust_repo,
+        )
         process = rust_client.spawn_rust_daemon(executable, profile_dir, output_handle=handle)
 
         def rest_ready() -> object | None:
