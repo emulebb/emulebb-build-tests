@@ -18,7 +18,7 @@ from . import hideme_vpn, native_windows_network as capture, rust_client
 from .live_wire_inputs import load_live_wire_inputs_payload
 from .paths import get_workspace_output_root
 from .rust_metadata import initialize_local_discovery
-from .rust_upload_soak import free_lan_port, free_lan_udp_port
+from .rust_upload_soak import free_lan_port, free_lan_port_with_udp_offset, free_lan_udp_port
 from .vm_guest_profiles import http_json, wait_until
 
 
@@ -38,6 +38,8 @@ class WireTarget:
         keys = ("address", "ed2k_port", "kad_port", "control_tcp_port", "control_udp_port")
         if not isinstance(values, dict) or set(values) != set(keys):
             raise ValueError("Expected an operator-owned rust_windows_vpn destination")
+        if not isinstance(values["address"], str):
+            raise ValueError("The Windows VPN wire destination requires an IPv4 string")
         address = ipaddress.IPv4Address(values["address"])
         ports = tuple(values[key] for key in keys[1:])
         if not address.is_global or address.is_multicast:
@@ -114,7 +116,8 @@ def qualify(rust_repo: Path, inputs: Path, transition_timeout: float) -> Path:
     directory = output / "reports" / "rust-windows-vpn" / uuid4().hex
     directory.mkdir(parents=True)
     report = directory / "result.json"
-    result = {"passed": False, "runtime": runtime}
+    timeline = {"startedUnixNs": time.time_ns()}
+    result = {"passed": False, "runtime": runtime, "timeline": timeline}
     profile = directory / "profile"
     api_key = secrets.token_hex(32)
     port = free_lan_port("127.0.0.1")
@@ -170,14 +173,15 @@ def qualify(rust_repo: Path, inputs: Path, transition_timeout: float) -> Path:
         return wire_counts(observer.output_path, target)
 
     try:
+        used = {port}
         rust_client.write_rust_profile(profile, rust_repo=rust_repo, rest_addr="127.0.0.1",
                                        rest_port=port, api_key=api_key, settings={
             "network.ed2kEnabled": True,
             "network.kadEnabled": True,
             "network.servers.autoReconnect": False,
             "network.p2p.bindInterface": tunnel_hints.alias,
-            "network.p2p.tcpPort": free_lan_port(tunnel_address),
-            "network.p2p.udpPort": free_lan_udp_port(tunnel_address),
+            "network.p2p.tcpPort": free_lan_port_with_udp_offset(tunnel_address, used),
+            "network.p2p.udpPort": free_lan_udp_port(tunnel_address, used),
             "security.vpnGuard.mode": "block",
             "sharing.scanOnStartup": False,
         })
@@ -192,17 +196,21 @@ def qualify(rust_repo: Path, inputs: Path, transition_timeout: float) -> Path:
                 result["before"] = tunnel_probe("tunnel-before", tunnel_address, server_id)
                 if not all(result["before"][kind] for kind in ("ed2k", "kad")):
                     raise RuntimeError("Initial tunnel capture did not see both Rust protocols")
+                timeline["initialTunnelProofUnixNs"] = time.time_ns()
                 print("Disconnect hide.me now. Leave its settings unchanged.", flush=True)
                 try:
                     wait_until("hide.me withdrawal", transition_timeout, lambda: not hideme_vpn.hideme_adapter_up())
                     wait_until("Rust binding retirement", 30, denied)
+                    timeline["bindingRetiredUnixNs"] = time.time_ns()
                     send_controls(physical_address, target)
                     request_traffic(server_id, expect_guard=True)
                     result["restDenied"] = True
+                    timeline["restDeniedUnixNs"] = time.time_ns()
                 finally:
                     print("Reconnect hide.me now to restore its starting state.", flush=True)
                     restored = wait_until("hide.me restoration", transition_timeout, hideme_vpn.require_full_tunnel_ready)
                 wait_until("Rust tunnel readmission", 30, admitted)
+                timeline["bindingReadmittedUnixNs"] = time.time_ns()
                 result["after"] = tunnel_probe("tunnel-after", str(restored["bindIp"]), server_id)
             result["physical"] = wire_counts(physical.output_path, target)
             require_wire_evidence(result["before"], result["physical"], result["after"])
@@ -214,6 +222,7 @@ def qualify(rust_repo: Path, inputs: Path, transition_timeout: float) -> Path:
         result["errorType"] = type(error).__name__
         raise
     finally:
+        timeline["finishedUnixNs"] = time.time_ns()
         with report.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, indent=2)
         print(report, flush=True)
