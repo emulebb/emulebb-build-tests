@@ -532,6 +532,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError(f"Fresh download admission expected 201: {result}")
         row = result["raw_json"]["data"]
         job_id = require_download_id(row, hash_value=hash_value)
+        if result["headers"].get("location") != f"/api/v1/downloads/{job_id}":
+            raise RuntimeError("Download creation did not return its canonical resource URI")
         if (row.get("name"), row.get("category"), row.get("sizeBytes"), row.get("intent")) != (
                 name, category.title() if category is not None else None, 4096, "stopped"):
             raise RuntimeError(f"Download admission changed requested fields: {row}")
