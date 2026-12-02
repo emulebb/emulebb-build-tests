@@ -171,6 +171,12 @@ class GatewayServer:
                         request, sender = listener.recvfrom(1024)
                     except TimeoutError:
                         continue
+                    except ConnectionResetError as error:
+                        # Winsock reports the ICMP reply from a closed UDP peer
+                        # to the subsequent recvfrom. The gateway socket stays live.
+                        if getattr(error, "winerror", None) != 10054:
+                            raise
+                        continue
                     if sender[0] != self._client:
                         continue
                     response = self._gateway.reply(request)
