@@ -6,6 +6,7 @@ import ipaddress
 import json
 import re
 import signal
+import struct
 import subprocess
 import time
 import uuid
@@ -378,6 +379,47 @@ def validate_capture(path: Path, *, minimum_bytes: int = PCAPNG_MINIMUM_BYTES) -
     return byte_count
 
 
+def require_clean_capture_statistics(path: Path) -> None:
+    """Require a finalized single-interface Windows dumpcap file with zero reported drops."""
+    with path.open("rb") as capture:
+        header = capture.read(12)
+        if header[:4] != b"\x0a\x0d\x0d\x0a" or header[8:12] != b"\x4d\x3c\x2b\x1a":
+            raise RuntimeError("expected little-endian Windows dumpcap pcapng")
+        capture.seek(-4, 2)
+        size = int.from_bytes(capture.read(4), "little")
+        if size < 24 or size > min(capture.tell(), 65_536) or size % 4:
+            raise RuntimeError("capture is missing final interface statistics")
+        capture.seek(-size, 2)
+        block_type, block_size, interface = struct.unpack("<III", capture.read(12))
+        if (block_type, block_size, interface) != (5, size, 0):
+            raise RuntimeError("capture is missing final interface statistics")
+        capture.read(8)  # Timestamp of the interface statistics block.
+        options = capture.read(size - 24)
+
+    # ifdrop is the direct drop counter supplied by Npcap. Check osdrop too
+    # when the capture provider reports it.
+    counters = {}
+    offset = 0
+    while offset + 4 <= len(options):
+        code, length = struct.unpack_from("<HH", options, offset)
+        value = offset + 4
+        offset = value + ((length + 3) & ~3)
+        if offset > len(options):
+            raise RuntimeError("malformed capture statistics option")
+        if code == 0:
+            if length or offset != len(options):
+                raise RuntimeError("malformed capture statistics terminator")
+            break
+        if code in (5, 7):
+            if length != 8 or code in counters:
+                raise RuntimeError("malformed capture drop counter")
+            counters[code] = int.from_bytes(options[value:value + length], "little")
+    if offset != len(options) or 5 not in counters:
+        raise RuntimeError("capture did not report packet drops")
+    if any(counters.values()):
+        raise RuntimeError("capture reported packet loss")
+
+
 def make_tshark_protocol_summary_hook(
     *,
     tshark_path: str = "tshark",
@@ -649,6 +691,7 @@ class ManagedDumpcapCapture:
         readiness_timeout_seconds: float = 10.0,
         stop_timeout_seconds: float = 10.0,
         minimum_bytes: int = PCAPNG_MINIMUM_BYTES,
+        require_zero_drops: bool = False,
         process_factory: ProcessFactory = start_background_process,
         inspection_hook: CaptureInspectionHook | None = None,
         summary_hook: CaptureSummaryHook | None = None,
@@ -671,6 +714,7 @@ class ManagedDumpcapCapture:
         self.stop_timeout_seconds = stop_timeout_seconds
         self.minimum_bytes = minimum_bytes
         self.maximum_size_kib = maximum_size_kib
+        self.require_zero_drops = require_zero_drops
         self._process_factory = process_factory
         self._inspection_hook = inspection_hook or make_tshark_frame_inspection_hook()
         self._summary_hook = summary_hook
@@ -749,6 +793,8 @@ class ManagedDumpcapCapture:
             raise RuntimeError("dumpcap exited before managed teardown")
         if size_limit_reached:
             raise CaptureSizeLimitReachedError(result)
+        if self.require_zero_drops:
+            require_clean_capture_statistics(self.output_path)
         self._result = result
         return self._result
 
