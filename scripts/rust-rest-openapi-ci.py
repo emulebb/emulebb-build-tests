@@ -597,8 +597,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         if summaries["data"][0]["id"] != search_fixture["resultId"] or summaries["data"][0]["displayName"] != "Beta.bin":
             raise RuntimeError("Sorted result summary lost its permanent claim identity or selected name")
         selected = validated_read(session_path + "/results/" + search_fixture["resultId"], "/searches/{searchId}/results/{resultId}")
-        if selected["data"] != summaries["data"][0]:
-            raise RuntimeError("Selected and paged result summaries disagree")
+        if selected["data"] != summaries["data"][0] or selected["data"]["sizeBytes"] != search_fixture["sizeBytes"]:
+            raise RuntimeError("Selected and paged result summaries disagree or lost the exact byte count")
         if selected["data"]["reportedSourceCounts"] != {"completeSources": 4, "partialSources": 5}:
             raise RuntimeError("Search summary did not project the paired source report")
         if (selected["data"]["aichHash"] != search_fixture["reportedAichHash"]
@@ -610,6 +610,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         first_observations = validated_read(observation_path + "?limit=1", observation_contract)
         first_observation = first_observations["data"][0]
         if (first_observation["rawName"] != "Alpha.bin" or first_observation["observationCount"] != 1
+                or first_observation["sizeBytes"] != search_fixture["sizeBytes"]
                 or first_observation["firstSeenAt"] != 20 or first_observation["sources"] != 7
                 or first_observation["completeSources"] is not None or first_observation["aichHash"] is not None
                 or first_observation["fileType"] is not None or first_observation["media"]["title"] is not None
@@ -621,6 +622,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         second_observations = validated_read(observation_path + "?limit=1&cursor=" + observation_cursor, observation_contract)
         second_observation = second_observations["data"][0]
         if (second_observation["rawName"] != "Beta.bin" or second_observation["sources"] != 9
+                or second_observation["sizeBytes"] != search_fixture["sizeBytes"]
                 or second_observation["completeSources"] != 4 or second_observation["fileType"] != "pRo"
                 or second_observation["media"]["title"] != "Sample Title"
                 or second_observation["media"]["lengthSeconds"] != 0
@@ -1387,7 +1389,8 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             request(peer, "POST", "/api/v1/servers/operations/connect")
         seeder = peers[0]
         first_search = request(seeder, "POST", "/api/v1/searches",
-                               body={"query": "Synthetic identity proof", "method": "server"}, expected=201)
+                               body={"query": "Synthetic identity proof", "method": "server",
+                                     "minSizeBytes": "0", "maxSizeBytes": "18446744073709551615"}, expected=201)
         search_id = first_search["json"]["data"]["id"]
         if search_id != "9007199254740993":
             raise RuntimeError("Search identity was not an exact SQLite-allocated decimal string")
@@ -1396,6 +1399,9 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         live_search = data(seeder, "GET", f"/api/v1/searches/{search_id}")
         if live_search["id"] != search_id:
             raise RuntimeError("Full-width search identity did not roundtrip through its resource path")
+        for search in (first_search["json"]["data"], live_search):
+            if (search["criteria"]["minSizeBytes"], search["criteria"]["maxSizeBytes"]) != ("0", "18446744073709551615"):
+                raise RuntimeError("Exact search-size bounds did not roundtrip through creation and persistence")
         live_results = request(seeder, "GET", f"/api/v1/searches/{search_id}/results")["json"]
         if live_search["resultCount"] != 0 or live_results["data"] != []:
             raise RuntimeError("Live search included results without a network observation")
@@ -1411,7 +1417,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             raise RuntimeError("Search stop returned a body")
         request(seeder, "POST", f"/api/v1/searches/{search_id}/stop", expected=204)
         stopped_session = data(seeder, "GET", f"/api/v1/searches/{search_id}")
-        if stopped_session["status"] != "stopped" or stopped_session["resultCount"] != 0:
+        if stopped_session["status"] != "stopped" or stopped_session["resultCount"] != 0 or stopped_session["completedAt"] is not None:
             raise RuntimeError("Search stop failed to preserve frozen session metadata")
         second_search_response = request(seeder, "POST", "/api/v1/searches",
             body={"parentSearchId":search_id,"query":"Edited synthetic criteria","method":"server"},expected=201)["json"]

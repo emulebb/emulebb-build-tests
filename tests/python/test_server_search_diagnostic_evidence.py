@@ -238,7 +238,7 @@ def driven_search(
         "completeSources": 1,
         "hash": FILE_HASH.upper(),
         "searchId": search_id,
-        "sizeBytes": FILE_SIZE,
+        "sizeBytes": str(FILE_SIZE) if client == "rust" else FILE_SIZE,
         "sources": 1,
     }
     if client == "rust":
@@ -260,12 +260,12 @@ def driven_search(
             "method": "server",
             "type": "",
             **(
-                {"minSizeBytes": criteria.min_size_bytes}
+                {"minSizeBytes": str(criteria.min_size_bytes) if client == "rust" else criteria.min_size_bytes}
                 if criteria.min_size_bytes is not None
                 else {}
             ),
             **(
-                {"maxSizeBytes": criteria.max_size_bytes}
+                {"maxSizeBytes": str(criteria.max_size_bytes) if client == "rust" else criteria.max_size_bytes}
                 if criteria.max_size_bytes is not None
                 else {}
             ),

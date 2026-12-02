@@ -87,7 +87,9 @@ LIBRARY_UPLOAD_PRIORITY_VALUES = (
 )
 SEARCH_SESSION_COMPONENT = "SearchSession"
 SEARCH_CREATE_REQUEST_COMPONENT = "SearchCreateRequest"
-SEARCH_QUERY_PATTERN = r"^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$"
+SEARCH_SIZE_PATTERN = r"^(0|[1-9][0-9]{0,19})(?![\s\S])"
+SEARCH_SIZE_REF = {"$ref": "#/components/schemas/SearchSizeBytes"}
+NULLABLE_SEARCH_SIZE = [SEARCH_SIZE_REF, {"type": "null"}]
 SEARCH_METHOD_VALUES = ("automatic", "server", "global", "kad")
 SEARCH_STATUS_VALUES = ("queued", "running", "completed", "error", "stopped")
 SEARCH_TYPE_VALUES = (
@@ -1743,20 +1745,7 @@ def append_search_create_schema_drift(
         properties.get("extension"),
         "search extension",
     )
-    assert_search_unsigned_integer_schema(
-        drift,
-        "SearchCreateRequest.properties.minSizeBytes",
-        properties.get("minSizeBytes"),
-        "search minSizeBytes",
-        maximum=None,
-    )
-    assert_search_unsigned_integer_schema(
-        drift,
-        "SearchCreateRequest.properties.maxSizeBytes",
-        properties.get("maxSizeBytes"),
-        "search maxSizeBytes",
-        maximum=None,
-    )
+    assert_search_size_schemas(drift, schemas)
     assert_search_unsigned_integer_schema(
         drift,
         "SearchCreateRequest.properties.minAvailability",
@@ -1806,23 +1795,56 @@ def assert_search_query_schema(
                 issue="search query minLength must be 1",
             )
         )
-    if schema.get("maxLength") != 160:
+    if "maxLength" in schema or "pattern" in schema:
         drift.append(
             SchemaComponentDrift(
                 component=component,
-                issue="search query maxLength must be 160",
+                issue="search query must validate text and length after normalization",
             )
         )
-    if schema.get("pattern") != SEARCH_QUERY_PATTERN:
+    if "160 UTF-16 code units" not in str(schema.get("description", "")):
         drift.append(
             SchemaComponentDrift(
                 component=component,
-                issue=(
-                    "search query pattern must require non-whitespace text "
-                    "and reject non-whitespace control characters"
-                ),
+                issue="search query must document the normalized limit of 160 UTF-16 code units",
             )
         )
+
+
+def assert_search_size_schemas(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object]
+) -> None:
+    size = schemas.get("SearchSizeBytes")
+    if not isinstance(size, dict) or (
+        size.get("type"),
+        size.get("pattern"),
+        size.get("x-maximumDecimalValue"),
+    ) != ("string", SEARCH_SIZE_PATTERN, "18446744073709551615"):
+        drift.append(
+            SchemaComponentDrift(
+                component="SearchSizeBytes",
+                issue="search size must declare the canonical unsigned 64-bit decimal string",
+            )
+        )
+    for component, fields in (
+        ("SearchCreateRequest", ("minSizeBytes", "maxSizeBytes")),
+        ("SearchCriteria", ("minSizeBytes", "maxSizeBytes")),
+        ("SearchResult", ("sizeBytes",)),
+        ("SearchObservation", ("sizeBytes",)),
+    ):
+        schema = schemas.get(component)
+        if not isinstance(schema, dict):
+            continue
+        properties = schema.get("properties")
+        for field in fields:
+            prop = properties.get(field) if isinstance(properties, dict) else None
+            if not isinstance(prop, dict) or prop.get("anyOf") != NULLABLE_SEARCH_SIZE:
+                drift.append(
+                    SchemaComponentDrift(
+                        component=f"{component}.properties.{field}",
+                        issue="must reference nullable SearchSizeBytes",
+                    )
+                )
 
 
 def assert_search_enum_schema(

@@ -329,6 +329,21 @@ def wait_for_server_list_metadata(
         raise RuntimeError(f"{exc} Last normalized server state: {detail}") from exc
 
 
+def parse_search_size(value: object) -> int | None:
+    """Read the native search byte-count contract without coercing JSON numbers."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 20 or not value.isascii() or not value.isdecimal():
+        return None
+    size = int(value)
+    return size if str(size) == value and size <= 2**64 - 1 else None
+
+
+def read_search_snapshot(base_url: str, api_key: str, search_id: str) -> dict[str, object]:
+    path = f"/api/v1/searches/{search_id}"
+    header = request_json(base_url, "GET", path, api_key)
+    page = request_json(base_url, "GET", f"{path}/results?limit=200", api_key)
+    return {**header, "items": page["data"], "total": header["resultCount"]}
+
+
 def wait_for_server_search_result(
     base_url: str,
     api_key: str,
@@ -357,12 +372,7 @@ def wait_for_server_search_result(
         result_count = 0
         deadline = time.time() + 35.0
         while True:
-            search = request_json(
-                base_url,
-                "GET",
-                f"/api/v1/searches/{search_id}?limit=200&offset=0",
-                api_key,
-            )
+            search = read_search_snapshot(base_url, api_key, search_id)
             items = search.get("items")
             result_count = len(items) if isinstance(items, list) else 0
             if isinstance(items, list):
@@ -412,6 +422,7 @@ def run_single_server_search(
     expected_name: str,
     expected_size: int,
     timeout_seconds: float,
+    mfc: bool = False,
 ) -> dict[str, object]:
     """Runs exactly one server search and requires one exact result row."""
 
@@ -421,9 +432,9 @@ def run_single_server_search(
         "type": "",
     }
     if criteria.min_size_bytes is not None:
-        search_request["minSizeBytes"] = criteria.min_size_bytes
+        search_request["minSizeBytes"] = criteria.min_size_bytes if mfc else str(criteria.min_size_bytes)
     if criteria.max_size_bytes is not None:
-        search_request["maxSizeBytes"] = criteria.max_size_bytes
+        search_request["maxSizeBytes"] = criteria.max_size_bytes if mfc else str(criteria.max_size_bytes)
     try:
         created = request_json(
             base_url,
@@ -480,12 +491,12 @@ def run_single_server_search(
 
     while True:
         try:
-            search = request_json(
-                base_url,
-                "GET",
-                f"/api/v1/searches/{search_id}?limit=200&offset=0",
-                api_key,
-            )
+            if mfc:
+                search = request_json(
+                    base_url, "GET", f"/api/v1/searches/{search_id}?limit=200&offset=0", api_key
+                )
+            else:
+                search = read_search_snapshot(base_url, api_key, search_id)
         except Exception as exc:  # noqa: BLE001 - preserve the created search identity
             raise failure(
                 f"Deterministic server search result request failed: {exc}",
@@ -507,7 +518,7 @@ def run_single_server_search(
             if isinstance(row, dict)
             and str(row.get("hash") or "").casefold() == normalized_hash
             and row.get("displayName", row.get("name")) == expected_name
-            and row.get("sizeBytes", row.get("size")) == expected_size
+            and row.get("sizeBytes", row.get("size")) == (expected_size if mfc else str(expected_size))
         ]
         if len(matches) > 1:
             raise failure(

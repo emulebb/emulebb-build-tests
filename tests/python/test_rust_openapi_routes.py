@@ -1568,6 +1568,10 @@ def test_openapi_schema_component_drift_requires_search_query_constraints(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1586,11 +1590,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1601,14 +1607,11 @@ components:
     assert openapi_schema_component_drift(openapi_yaml) == (
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.query",
-            issue="search query maxLength must be 160",
+            issue="search query must document the normalized limit of 160 UTF-16 code units",
         ),
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.query",
-            issue=(
-                "search query pattern must require non-whitespace text "
-                "and reject non-whitespace control characters"
-            ),
+            issue="search query must validate text and length after normalization",
         ),
     )
 
@@ -1621,6 +1624,10 @@ def test_openapi_schema_component_drift_accepts_search_query_constraints(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1629,8 +1636,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1640,11 +1646,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1663,6 +1671,10 @@ def test_openapi_schema_component_drift_requires_search_create_required_fields(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1670,8 +1682,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1681,11 +1692,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1709,6 +1722,10 @@ def test_openapi_schema_component_drift_accepts_search_create_required_fields(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1717,8 +1734,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1728,11 +1744,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1751,6 +1769,10 @@ def test_openapi_schema_component_drift_requires_search_mode_type_constraints(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1759,8 +1781,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [server, global, kad]
@@ -1770,11 +1791,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1809,6 +1832,10 @@ def test_openapi_schema_component_drift_accepts_search_mode_type_constraints(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1817,8 +1844,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1828,11 +1854,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1851,6 +1879,10 @@ def test_openapi_schema_component_drift_requires_search_extension_schema(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1859,8 +1891,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1870,11 +1901,13 @@ components:
         extension:
           type: integer
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1898,6 +1931,10 @@ def test_openapi_schema_component_drift_accepts_search_extension_schema(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1906,8 +1943,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1917,11 +1953,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1940,6 +1978,10 @@ def test_openapi_schema_component_drift_requires_search_numeric_filter_schemas(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1948,8 +1990,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1973,7 +2014,7 @@ components:
     assert openapi_schema_component_drift(openapi_yaml) == (
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.maxSizeBytes",
-            issue="search maxSizeBytes minimum must be 0",
+            issue="must reference nullable SearchSizeBytes",
         ),
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.minAvailability",
@@ -1985,11 +2026,7 @@ components:
         ),
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.minSizeBytes",
-            issue="search minSizeBytes minimum must be 0",
-        ),
-        SchemaComponentDrift(
-            component="SearchCreateRequest.properties.minSizeBytes",
-            issue="search minSizeBytes type must be integer",
+            issue="must reference nullable SearchSizeBytes",
         ),
     )
 
@@ -2002,6 +2039,10 @@ def test_openapi_schema_component_drift_accepts_search_numeric_filter_schemas(
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -2010,8 +2051,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -2021,11 +2061,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0

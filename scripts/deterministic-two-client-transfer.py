@@ -6230,6 +6230,7 @@ def main(argv: list[str] | None = None) -> int:
                     expected_name=SERVER_SEARCH_FILE_NAME,
                     expected_size=SERVER_SEARCH_FILE_SIZE,
                     timeout_seconds=args.server_publish_timeout_seconds,
+                    mfc=True,
                 )
             except rust_local_ed2k.ServerSearchFailure as exc:
                 driven_searches["mfc"] = exc.evidence

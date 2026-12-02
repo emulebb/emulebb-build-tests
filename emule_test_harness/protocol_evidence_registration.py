@@ -438,7 +438,7 @@ def _derived_server_search_coverage_ids(
             "server search fixture is not isolated from the MFC transfer fixture"
         )
 
-    def require_fixture_row(value: Any, field: str) -> dict[str, Any]:
+    def require_fixture_row(value: Any, field: str, *, rust_rest: bool = False) -> dict[str, Any]:
         row = _object(value, field)
         names = [row[key] for key in ("name", "displayName") if key in row]
         sizes = [row[key] for key in ("size", "sizeBytes") if key in row]
@@ -447,7 +447,7 @@ def _derived_server_search_coverage_ids(
             or not names
             or any(value != fixture_name for value in names)
             or not sizes
-            or any(value != fixture_size for value in sizes)
+            or any(value != (str(fixture_size) if rust_rest else fixture_size) for value in sizes)
         ):
             raise ValueError(f"{field} does not match server_search_fixture")
         return row
@@ -556,7 +556,11 @@ def _derived_server_search_coverage_ids(
             driven_searches.get(client),
             f"checks.client_server_searches.{client}",
         )
-        if driven.get("request") != expected_request:
+        client_request = (
+            {**expected_request, **{key: str(value) for key, value in expected_criteria.items()}}
+            if client == "rust" else expected_request
+        )
+        if driven.get("request") != client_request:
             raise ValueError(f"{client} driven server search request is not exact")
         search_id = driven.get("searchId")
         if not isinstance(search_id, str) or not search_id:
@@ -572,6 +576,7 @@ def _derived_server_search_coverage_ids(
         result = require_fixture_row(
             driven.get("result"),
             f"checks.client_server_searches.{client}.result",
+            rust_rest=client == "rust",
         )
         items = final_search.get("items")
         if not isinstance(items, list) or len(items) != 1 or items[0] != result:
@@ -581,6 +586,7 @@ def _derived_server_search_coverage_ids(
         require_fixture_row(
             items[0],
             f"checks.client_server_searches.{client}.search.items[0]",
+            rust_rest=client == "rust",
         )
         status = final_search.get("status")
         common_rest_exact = bool(
@@ -625,6 +631,7 @@ def _derived_server_search_coverage_ids(
         rest_result = require_fixture_row(
             rest.get("result"),
             f"diagnostics.serverSearch.clients.{client}.rest.result",
+            rust_rest=client == "rust",
         )
         expected_rest_method = (
             {
@@ -787,7 +794,7 @@ def _derived_server_search_coverage_ids(
         comparable_rest_rows[client] = {
             "hash": str(rest_result.get("hash") or "").casefold(),
             "name": rest_result.get("name", rest_result.get("displayName")),
-            "size": rest_result.get("size", rest_result.get("sizeBytes")),
+            "size": fixture_size,
             "sources": _nonnegative_int(
                 rest_result.get("sources"),
                 f"{client} server search REST source count",

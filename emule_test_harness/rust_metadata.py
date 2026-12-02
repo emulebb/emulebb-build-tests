@@ -854,6 +854,7 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
     selected session, so the HTTP proof detects accidental global accounting.
     """
     aich_root = bytes(range(20))
+    size = 2**53 + 1
     media_title = "Sample Title"
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
@@ -867,7 +868,7 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
             ).fetchone()[0]
             claim = connection.execute(
                 "INSERT INTO content_claims(ed2k_hash,size_bytes,first_seen_at_s,last_seen_at_s) VALUES(?,?,10,30) RETURNING id",
-                (bytes.fromhex("ab" * 16), (4096).to_bytes(8, "big")),
+                (bytes.fromhex("ab" * 16), size.to_bytes(8, "big")),
             ).fetchone()[0]
             connection.execute(
                 "INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,ed2k_source_count,ed2k_complete_source_count,file_type,media_artist,media_album,media_title,"
@@ -919,4 +920,4 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
                 "VALUES(?,?,?,1,9,4,0)", ((session, claim, field) for field in ("file_type", "media_title", "aich_root")),
             )
     return {"sessionId": str(session), "resultId": str(claim), "observationIds": observations,
-            "reportedAichHash": b32encode(aich_root).decode("ascii")}
+            "reportedAichHash": b32encode(aich_root).decode("ascii"), "sizeBytes": str(size)}
