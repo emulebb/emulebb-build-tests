@@ -28,11 +28,17 @@ def peer_advertisement(tcp_port: int, peer_hash: bytes) -> tuple[int, int]:
     with socket.create_connection((LOOPBACK, tcp_port), timeout=2) as stream, stream.makefile("rb") as incoming:
         hello = ed2k_wire.peer_hello_payload(peer_hash, 0, 4670)
         stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_HELLO, hello))
-        header = incoming.read(5)
-        length = int.from_bytes(header[1:5], "little")
-        if len(header) != 5 or not 1 <= length <= 4096:
-            raise RuntimeError("Peer did not send a bounded HELLOANSWER")
-        return ed2k_wire.decode_hello_answer_ports(ed2k_wire.decode_frame_bytes(header + incoming.read(length)))
+        for _ in range(3):
+            header = incoming.read(5)
+            length = int.from_bytes(header[1:5], "little")
+            if len(header) != 5 or not 1 <= length <= 4096:
+                raise RuntimeError("Peer did not send a bounded HELLOANSWER")
+            frame = ed2k_wire.decode_frame_bytes(header + incoming.read(length), peer_protocol=True)
+            if (frame.marker == ed2k_wire.PROTO_EMULE
+                    and frame.opcode in (ed2k_wire.OP_EMULEINFO, ed2k_wire.OP_EMULEINFOANSWER)):
+                continue
+            return ed2k_wire.decode_hello_answer_ports(frame)
+        raise RuntimeError("Peer did not send HELLOANSWER after the eMule capability frames")
 
 
 def qualify(rust_repo: Path) -> Path:

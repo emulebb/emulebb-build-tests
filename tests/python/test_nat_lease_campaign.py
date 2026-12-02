@@ -21,6 +21,8 @@ def test_probe_reads_actual_peer_tcp_port_and_kad_half_of_udp_tag():
             with connection:
                 connection.settimeout(2)
                 assert connection.recv(1024)[0] == ed2k_wire.PROTO_EDONKEY
+                info = ed2k_wire.encode_frame(ed2k_wire.OP_EMULEINFO, b"\x30\x01")
+                connection.sendall(bytes([ed2k_wire.PROTO_EMULE]) + info[1:])
                 connection.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_HELLOANSWER, payload[1:]))
 
         response = pool.submit(respond)
