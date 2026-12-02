@@ -259,7 +259,8 @@ def test_matrix_checks_revision_and_effective_settings_before_nat(monkeypatch, f
                       lastError=f"NAT reconcile failed after {count} {noun}: unavailable")
     monkeypatch.setattr(nat_live_matrix.time, "sleep", lambda _seconds: None)
     kwargs = dict(read_settings=read_settings, apply_settings=apply_settings, restart_daemon=restart_daemon,
-                  read_nat_status=read_nat_status, daemon_alive=lambda: True)
+                  read_nat_status=read_nat_status, read_network=lambda: pytest.fail('unexpected network read'),
+                  daemon_alive=lambda: True)
     if fault:
         with pytest.raises(RuntimeError, match="SETTINGS_CONFLICT|did not retain or apply|remain unapplied"):
             nat_live_matrix.run_matrix(**kwargs)
@@ -270,3 +271,36 @@ def test_matrix_checks_revision_and_effective_settings_before_nat(monkeypatch, f
         assert len(writes) == 4
         assert writes[0]["reset"] == ["network.nat.backendOrder"]
         assert writes[-1]["set"]["network"]["nat"]["backendOrder"] == ["pcp-natpmp", "upnp"]
+
+
+
+@pytest.mark.parametrize("advertised", [51662, 41662])
+def test_advertisement_is_joined_to_the_translated_grant(advertised) -> None:
+    backend = nat_live_matrix.PCP_BACKEND
+    mappings = listener_grants(backend)
+    endpoints = [
+        {
+            "role": role,
+            "localAddress": row["localAddr"],
+            "advertisedPort": port,
+            "gatewayGrant": {
+                "backend": backend,
+                "externalAddress": row["externalAddr"],
+                "leaseKind": row["leaseKind"],
+                # The independent reads can span a lease countdown tick.
+                "leaseExpiresInSecs": 74 if row["leaseKind"] == "finite" else None,
+            },
+        }
+        for row, role, port in zip(mappings, ("ed2k_peer_tcp", "kad_udp"), (advertised, 41672))
+    ]
+    ports, failures = nat_live_matrix._advertised_ports(
+        status(mappings=mappings),
+        {"data": {"diagnostics": {"readiness": "ready", "endpoints": endpoints}}},
+    )
+    assert ports["kad_udp"] == 41672
+    if advertised == 51662:
+        assert ports["ed2k_peer_tcp"] == 51662
+        assert failures == []
+    else:
+        assert failures == ["ed2k_peer_tcp advertised port did not match the gateway grant"]
+        assert "ed2k_peer_tcp" not in ports

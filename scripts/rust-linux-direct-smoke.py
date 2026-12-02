@@ -804,6 +804,7 @@ def main(argv: list[str] | None = None) -> int:
                 apply_settings=apply_nat_settings,
                 restart_daemon=restart_for_nat,
                 read_nat_status=lambda: http_json(base_url, "/api/v1/nat", api_key=API_KEY),
+                read_network=lambda: http_json(base_url, "/api/v1/network", api_key=API_KEY),
                 daemon_alive=lambda: process.poll() is None,
             )
             if not report["natMatrix"]["passed"]:

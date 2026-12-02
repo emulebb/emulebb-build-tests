@@ -271,12 +271,48 @@ def evaluate_case(
     return result
 
 
+def _advertised_ports(
+    nat_payload: dict[str, Any], network_payload: dict[str, Any],
+) -> tuple[dict[str, int], list[str]]:
+    """Correlate reported advertisements with the current grants by listener."""
+    diagnostics = _response_data(network_payload)["diagnostics"]
+    if diagnostics["readiness"] != "ready":
+        return {}, ["P2P listeners are not ready"]
+    endpoints = diagnostics["endpoints"]
+    mappings = _response_data(nat_payload)["mappings"]
+    ports = {}
+    failures = []
+    for name, role in (("ed2k_tcp", "ed2k_peer_tcp"), ("kad_udp", "kad_udp")):
+        endpoint_matches = [row for row in endpoints if row["role"] == role]
+        mapping_matches = [row for row in mappings if row["name"] == name]
+        if len(endpoint_matches) != 1 or len(mapping_matches) != 1:
+            failures.append(f"expected one {role} endpoint and one {name} grant")
+            continue
+        endpoint = endpoint_matches[0]
+        mapping = mapping_matches[0]
+        grant = endpoint["gatewayGrant"]
+        external = mapping["externalAddr"]
+        _, external_port = _ipv4_socket(external)
+        if (endpoint["localAddress"] != mapping["localAddr"] or not grant
+                or grant["backend"] != mapping["backend"]
+                or grant["externalAddress"] != external
+                or grant["leaseKind"] != mapping["leaseKind"]):
+            failures.append(f"{role} endpoint did not report the current gateway grant")
+            continue
+        if endpoint["advertisedPort"] != external_port:
+            failures.append(f"{role} advertised port did not match the gateway grant")
+            continue
+        ports[role] = external_port
+    return ports, failures
+
+
 def run_matrix(
     *,
     read_settings: Callable[[], dict[str, Any]],
     apply_settings: Callable[[dict[str, object]], dict[str, Any]],
     restart_daemon: Callable[[], None],
     read_nat_status: Callable[[], dict[str, Any]],
+    read_network: Callable[[], dict[str, Any]],
     daemon_alive: Callable[[], bool],
     forced_pcp_server_ip: str = "192.0.2.1",
     bind_ip: str | None = None,
@@ -312,24 +348,34 @@ def run_matrix(
             raise RuntimeError("NAT backend order did not apply after restart")
         if restarted["application"]["pendingRestart"] or restarted["application"]["failed"]:
             raise RuntimeError("NAT settings remain unapplied after restart")
-        status_payload = read_nat_status()
-        while (
-            _response_data(status_payload).get("lastRefreshUnixSecs") is None
-            and daemon_alive()
-            and time.monotonic() - started <= maximum_case_seconds
-        ):
-            time.sleep(0.25)
+        while True:
             status_payload = read_nat_status()
-        results.append(
-            evaluate_case(
+            alive = daemon_alive()
+            elapsed = time.monotonic() - started
+            if (_response_data(status_payload).get("lastRefreshUnixSecs") is None
+                    and alive and elapsed < maximum_case_seconds):
+                time.sleep(0.25)
+                continue
+
+            result = evaluate_case(
                 case,
                 status_payload,
-                duration_seconds=time.monotonic() - started,
-                daemon_alive=daemon_alive(),
+                duration_seconds=elapsed,
+                daemon_alive=alive,
                 maximum_seconds=maximum_case_seconds,
                 require_supported=require_supported,
             )
-        )
+            if result["passed"] and result["capability"] == "supported":
+                ports, failures = _advertised_ports(status_payload, read_network())
+                if failures and time.monotonic() - started < maximum_case_seconds:
+                    time.sleep(0.25)
+                    continue
+                result["advertisedPorts"] = ports
+                if failures:
+                    result["passed"] = False
+                    result["failures"] = failures
+            results.append(result)
+            break
 
     return {
         "schema": "emulebb.rust-nat-live-matrix.v2",
