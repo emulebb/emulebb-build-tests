@@ -437,6 +437,18 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         validate_openapi_schema(document, schema, payload)
         return payload
 
+    def require_invalid_download_cursor(path: str) -> None:
+        response = smoke.http_request(base_url, path, method="GET", api_key=package.API_KEY,
+                                      request_timeout_seconds=min(5.0, remaining()))
+        payload = response["raw_json"]
+        if response["status"] != 400:
+            raise RuntimeError(f"Stale category cursor expected HTTP 400, got {response['status']}: {payload}")
+        schema = response_json_schema(openapi_operation_response(document, "GET", "/downloads", 400),
+                                      "GET /downloads 400")
+        validate_openapi_schema(document, schema, payload)
+        if payload["error"]["code"] != "INVALID_ARGUMENT":
+            raise RuntimeError(f"Stale category cursor returned a different error: {payload}")
+
     def library_request(method: str, path: str, contract_path: str, status: int,
                     body: dict[str, Any] | None = None) -> Any:
         response = smoke.http_request(base_url, path, method=method, api_key=package.API_KEY,
@@ -737,6 +749,18 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": "ALPHA"})
         if assignments() != ["Alpha", "Second-2", "Alpha"]:
             raise RuntimeError("Download category patch did not return canonical saved spelling")
+        category_page_path = "/api/v1/downloads?view=all&category=alpha&limit=1"
+        first_category_page = validated_read(
+            "/api/v1/downloads?view=all&category=ALPHA&limit=1", "/downloads"
+        )
+        category_cursor = first_category_page["meta"]["nextCursor"]
+        if (not category_cursor or not first_category_page["meta"]["hasMore"]
+                or [row["id"] for row in first_category_page["data"]] != [job_ids[2]]):
+            raise RuntimeError("Filtered download page did not return its continuation")
+        category_continuation = category_page_path + "&" + urllib.parse.urlencode({"cursor": category_cursor})
+        next_category_page = validated_read(category_continuation, "/downloads")
+        if [row["id"] for row in next_category_page["data"]] != [job_ids[0]]:
+            raise RuntimeError("Category continuation did not accept an ASCII case alias")
         request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": None})
         if assignments() != ["Alpha", "Second-2", None]:
             raise RuntimeError("Null download category patch did not clear assignment")
@@ -856,6 +880,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         request("DELETE", "/api/v1/categories/ALPHA")
         if assignments() != [None, "Second-2", None]:
             raise RuntimeError("Category deletion did not clear only matching assignments")
+        if validated_read(category_page_path, "/downloads")["data"]:
+            raise RuntimeError("Missing category first page returned unrelated downloads")
+        require_invalid_download_cursor(category_continuation)
 
         def category_share_withdrawal() -> dict[str, Any] | None:
             only = library_file_or_none(only_hash)
@@ -923,6 +950,13 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         require_category(recreated, name="ALPHA", temp_dir=None, destination_dir=None, comment="")
         if assignments() != [None, "Second-2", None]:
             raise RuntimeError("Reusing a deleted name changed transfer assignments")
+        request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": "ALPHA"})
+        fresh_category_page = validated_read(category_page_path, "/downloads")
+        if [row["id"] for row in fresh_category_page["data"]] != [job_ids[2]]:
+            raise RuntimeError("Recreated category first page hid a newly assigned download")
+        require_invalid_download_cursor(category_continuation)
+        request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": None})
+        report["downloadReadContracts"]["categoryCursorLifetime"] = "passed"
         if sharing_flags(selected_sharing) != [False, None, False]:
             raise RuntimeError("Sharing policy changed across profile reopen or hydration")
         unavailable_counts_before = upload_counts(only_hash)
