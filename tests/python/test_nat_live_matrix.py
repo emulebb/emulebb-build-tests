@@ -80,6 +80,17 @@ def test_vpn_matrix_pins_tunnel_gateway_and_explicit_igd() -> None:
     }
 
 
+def listener_grants(backend: str) -> list[dict[str, object]]:
+    return [
+        {"name": "ed2k_tcp", "protocol": "tcp", "localAddr": "192.0.2.20:41662",
+         "externalAddr": "198.51.100.20:51662", "leaseKind": "finite",
+         "leaseExpiresInSecs": 75, "backend": backend},
+        {"name": "kad_udp", "protocol": "udp", "localAddr": "192.0.2.20:41672",
+         "externalAddr": "198.51.100.20:41672", "leaseKind": "unknown",
+         "leaseExpiresInSecs": None, "backend": backend},
+    ]
+
+
 @pytest.mark.parametrize(("case_index", "backend", "protocol"), [
     (1, "pcp-natpmp", "pcp_v2"),
     (2, "upnp", "upnp_igd"),
@@ -92,7 +103,7 @@ def test_supported_result_requires_a_negotiated_protocol(case_index, backend, pr
             gatewayDiscovered=True,
             backend=backend,
             protocol=protocol,
-            mappings=[{}, {}],
+            mappings=listener_grants(backend),
         ),
         duration_seconds=1.0,
         daemon_alive=True,
@@ -101,6 +112,42 @@ def test_supported_result_requires_a_negotiated_protocol(case_index, backend, pr
 
     assert result["passed"] is True
     assert result["capability"] == "supported"
+    assert [(grant["name"], grant["externalPort"], grant["translated"]) for grant in result["grants"]] == [
+        ("ed2k_tcp", 51662, True), ("kad_udp", 41672, False),
+    ]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"leaseKind": "finite", "leaseExpiresInSecs": None},
+    {"leaseKind": "unknown", "leaseExpiresInSecs": 75},
+    {"protocol": "tcp"},
+    {"localAddr": "192.0.2.20:41662"},
+])
+def test_live_grant_rejects_invalid_lease_or_listener(invalid) -> None:
+    backend = nat_live_matrix.PCP_BACKEND
+    mappings = listener_grants(backend)
+    mappings[1].update(invalid)
+    result = nat_live_matrix.evaluate_case(
+        nat_live_matrix.matrix_cases()[1],
+        status(gatewayDiscovered=True, backend=backend, protocol="pcp_v2", mappings=mappings),
+        duration_seconds=1.0, daemon_alive=True, maximum_seconds=60.0,
+    )
+    assert result["passed"] is False
+    assert result["failures"][0].startswith("kad_udp grant")
+
+
+def test_live_grants_require_each_named_listener() -> None:
+    backend = nat_live_matrix.PCP_BACKEND
+    tcp, _ = listener_grants(backend)
+    result = nat_live_matrix.evaluate_case(
+        nat_live_matrix.matrix_cases()[1],
+        status(gatewayDiscovered=True, backend=backend, protocol="pcp_v2", mappings=[tcp, tcp]),
+        duration_seconds=1.0, daemon_alive=True, maximum_seconds=60.0,
+    )
+    assert result["passed"] is False
+    assert result["failures"] == [
+        "expected exactly one ed2k_tcp grant", "expected exactly one kad_udp grant",
+    ]
 
 
 def test_clean_unsupported_default_proves_both_attempts() -> None:

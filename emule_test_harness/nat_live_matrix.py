@@ -130,6 +130,67 @@ def _verify_values(actual: dict[str, Any], expected: dict[str, Any], *, saved: b
             raise RuntimeError(f"NAT settings did not retain or apply the requested {key}")
 
 
+def _ipv4_socket(value: object) -> tuple[str, int]:
+    """Read the IPv4 endpoint used by a gateway grant."""
+    if not isinstance(value, str):
+        raise ValueError("missing IPv4 endpoint")
+    address, _, port = value.rpartition(":")
+    number = int(port)
+    if not 1 <= number <= 65535:
+        raise ValueError("mapping port is out of range")
+    return str(ipaddress.IPv4Address(address)), number
+
+
+def _grant_evidence(
+    mappings: list[object], backend: str, bind_ip: str | None, failures: list[str],
+) -> list[dict[str, object]]:
+    """Require one current grant per listener and record any port translation."""
+    evidence = []
+    for name, protocol, port in (
+        ("ed2k_tcp", "tcp", LIVE_ED2K_PORT),
+        ("kad_udp", "udp", LIVE_KAD_PORT),
+    ):
+        matching = [row for row in mappings if isinstance(row, dict) and row.get("name") == name]
+        if len(matching) != 1:
+            failures.append(f"expected exactly one {name} grant")
+            continue
+        row = matching[0]
+        if row.get("backend") != backend or row.get("protocol") != protocol:
+            failures.append(f"{name} grant did not match the selected backend and transport")
+            continue
+        try:
+            address, local_port = _ipv4_socket(row.get("localAddr"))
+            _, external_port = _ipv4_socket(row.get("externalAddr"))
+        except ValueError:
+            failures.append(f"{name} grant reported an invalid local or external endpoint")
+            continue
+        if local_port != port or (bind_ip is not None and address != bind_ip):
+            failures.append(f"{name} grant did not map the configured local listener")
+            continue
+        kind = row.get("leaseKind")
+        expires = row.get("leaseExpiresInSecs")
+        if kind == "finite":
+            valid_lease = type(expires) is int and expires >= 0
+        else:
+            valid_lease = (
+                kind in ("permanent", "unknown")
+                and "leaseExpiresInSecs" in row and expires is None
+            )
+        if not valid_lease:
+            failures.append(f"{name} grant reported an invalid lease lifetime")
+            continue
+        evidence.append({
+            "name": name,
+            "protocol": protocol,
+            "localPort": local_port,
+            "externalPort": external_port,
+            "translated": local_port != external_port,
+            "leaseKind": kind,
+            "leaseExpiresInSecs": expires,
+        })
+    return evidence
+
+
 def evaluate_case(
     case: dict[str, Any],
     status_payload: dict[str, Any],
@@ -189,6 +250,7 @@ def evaluate_case(
             failures.append(f"PCP backend reported unexpected protocol {protocol!r}")
         if backend == UPNP_BACKEND and protocol != "upnp_igd":
             failures.append(f"UPnP backend reported unexpected protocol {protocol!r}")
+        result["grants"] = _grant_evidence(mappings, backend, case["bindIp"], failures)
         result["capability"] = "supported"
     else:
         expected_attempts = len(case["attemptedBackends"])
