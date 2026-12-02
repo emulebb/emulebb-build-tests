@@ -87,7 +87,27 @@ LIBRARY_UPLOAD_PRIORITY_VALUES = (
 )
 SEARCH_SESSION_COMPONENT = "SearchSession"
 SEARCH_CREATE_REQUEST_COMPONENT = "SearchCreateRequest"
-SEARCH_SIZE_PATTERN = r"^(0|[1-9][0-9]{0,19})(?![\s\S])"
+SEARCH_SIZE_MAXIMUM = str(2**64 - 1)
+
+
+def _search_size_pattern() -> str:
+    """Enumerate shorter values and 20-digit prefixes below the u64 maximum."""
+    maximum = SEARCH_SIZE_MAXIMUM
+    arms = ["0", f"[1-9][0-9]{{0,{len(maximum) - 2}}}"]
+    for index, digit in enumerate(maximum):
+        lower = 1 if index == 0 else 0
+        upper = int(digit) - 1
+        if upper < lower:
+            continue
+        digit_range = str(lower) if lower == upper else f"[{lower}-{upper}]"
+        remaining = len(maximum) - index - 1
+        suffix = f"[0-9]{{{remaining}}}" if remaining > 1 else "[0-9]" if remaining else ""
+        arms.append(maximum[:index] + digit_range + suffix)
+    arms.append(maximum)
+    return rf"^(?:{'|'.join(arms)})(?![\s\S])"
+
+
+SEARCH_SIZE_PATTERN = _search_size_pattern()
 SEARCH_SIZE_REF = {"$ref": "#/components/schemas/SearchSizeBytes"}
 NULLABLE_SEARCH_SIZE = [SEARCH_SIZE_REF, {"type": "null"}]
 SEARCH_METHOD_VALUES = ("automatic", "server", "global", "kad")
@@ -1411,13 +1431,17 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
                 or rate.get("minimum") != 0 or rate.get("maximum") != 18_446_744_073_709_551_615):
             drift.append(SchemaComponentDrift(f"{component}.properties.downloadRateBytesPerSecond",
                                               "download rate must be an unsigned integer"))
-        for field, kind in (("sizeBytes", "integer"), ("progress", "number")):
-            value = properties[field]
-            if (not isinstance(value, dict) or value.get("type") != [kind, "null"]
-                    or value.get("minimum") != 0
-                    or value.get("maximum") != (18_446_744_073_709_551_615 if field == "sizeBytes" else 1)):
-                drift.append(SchemaComponentDrift(f"{component}.properties.{field}",
-                                                  f"{field} must be bounded and nullable"))
+        size = properties["sizeBytes"]
+        if not isinstance(size, dict) or size.get("anyOf") != [
+            {"$ref": DOWNLOAD_SIZE_BYTES_REF}, {"type": "null"}
+        ]:
+            drift.append(SchemaComponentDrift(f"{component}.properties.sizeBytes",
+                                              "sizeBytes must reference nullable DownloadSizeBytes"))
+        progress = properties["progress"]
+        if (not isinstance(progress, dict) or progress.get("type") != ["number", "null"]
+                or progress.get("minimum") != 0 or progress.get("maximum") != 1):
+            drift.append(SchemaComponentDrift(f"{component}.properties.progress",
+                                              "progress must be bounded and nullable"))
         delivery = properties.get("delivery")
         if component == "Download" and (properties["payloadVerified"] != {"type": "boolean"}
                                         or not isinstance(delivery, dict) or delivery.get("oneOf") != [
@@ -1819,7 +1843,7 @@ def assert_search_size_schemas(
         size.get("type"),
         size.get("pattern"),
         size.get("x-maximumDecimalValue"),
-    ) != ("string", SEARCH_SIZE_PATTERN, "18446744073709551615"):
+    ) != ("string", SEARCH_SIZE_PATTERN, SEARCH_SIZE_MAXIMUM):
         drift.append(
             SchemaComponentDrift(
                 component="SearchSizeBytes",

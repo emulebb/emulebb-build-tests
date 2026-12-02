@@ -30,6 +30,7 @@ from emule_test_harness.rust_openapi_routes import (
     ParameterRefDrift,
     PathParameterDrift,
     PRIVATE_DIAGNOSTICS_ROUTES,
+    SEARCH_SIZE_PATTERN,
     QueryParameterDrift,
     Route,
     RequestBodyMetadataDrift,
@@ -77,6 +78,25 @@ def selected_rust_openapi():
     tooling = resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-tooling")
     path = tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
     return path, load_openapi_document(path)
+
+
+def test_search_size_and_download_size_use_exact_standard_schema_bounds(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    search_size = openapi_schema_component(document, "SearchSizeBytes")
+    maximum = 2**64 - 1
+    for value in (0, 2**53 + 1, 10**19 - 1, 10**19, maximum - 1, maximum):
+        validate_openapi_schema(document, search_size, str(value))
+    for invalid in ("", "00", "+1", "-1", "1\\n", "１", str(maximum + 1), str(2 * 10**19), 0, None):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, search_size, invalid)
+    for name in ("DownloadSummary", "Download"):
+        component = openapi_schema_component(document, name)
+        size = component["properties"]["sizeBytes"]
+        for valid in (None, 1, 1 << 38):
+            validate_openapi_schema(document, size, valid)
+        for invalid in (0, (1 << 38) + 1, str(1 << 38)):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, size, invalid)
 
 
 def test_remote_note_observation_fields_preserve_text_and_claimed_identity(selected_rust_openapi):
@@ -1560,17 +1580,21 @@ components:
     )
 
 
+def write_search_create_schema_fixture(path: Path, fixture: str) -> Path:
+    return write(path, fixture.replace("{{SEARCH_SIZE_PATTERN}}", SEARCH_SIZE_PATTERN))
+
+
 def test_openapi_schema_component_drift_requires_search_query_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1619,14 +1643,14 @@ components:
 def test_openapi_schema_component_drift_accepts_search_query_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1666,14 +1690,14 @@ components:
 def test_openapi_schema_component_drift_requires_search_create_required_fields(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1717,14 +1741,14 @@ components:
 def test_openapi_schema_component_drift_accepts_search_create_required_fields(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1764,14 +1788,14 @@ components:
 def test_openapi_schema_component_drift_requires_search_mode_type_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1827,14 +1851,14 @@ components:
 def test_openapi_schema_component_drift_accepts_search_mode_type_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1874,14 +1898,14 @@ components:
 def test_openapi_schema_component_drift_requires_search_extension_schema(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1926,14 +1950,14 @@ components:
 def test_openapi_schema_component_drift_accepts_search_extension_schema(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -1973,14 +1997,14 @@ components:
 def test_openapi_schema_component_drift_requires_search_numeric_filter_schemas(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
@@ -2034,14 +2058,14 @@ components:
 def test_openapi_schema_component_drift_accepts_search_numeric_filter_schemas(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
     SearchSizeBytes:
       type: string
-      pattern: '^(0|[1-9][0-9]{0,19})(?![\s\S])'
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
       x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
