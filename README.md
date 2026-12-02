@@ -87,6 +87,9 @@ Rust live OpenVPN lane:
 - The lane verifies the release executable hash, `tun0` routing, Rust interface
   binding, eD2K/Kad readiness, and server/global/Kad searches. Use
   `--disable-protocol-obfuscation` only for an explicit wire-diagnostics run.
+- For a selected binding, pass one or more `--dns-server IPv4:port` endpoints
+  reachable through `tun0`. The runner applies them to the fresh profile and
+  verifies the effective settings and kernel route.
 - Use `--tunnel-egress-delay-ms` for a bounded `netem` latency experiment after
   readiness; the delay and its installation are recorded in the JSON report.
 - Gluetun and Windows hide.me lanes remain useful topology-specific comparisons,

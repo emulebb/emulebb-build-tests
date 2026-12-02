@@ -113,14 +113,16 @@ def container_request_json(
     *,
     method: str = "GET",
     payload: dict[str, object] | None = None,
+    expected_status: int | None = None,
 ) -> dict[str, object]:
     argv = [
         "exec",
         container,
         "curl",
-        "--fail",
         "--silent",
         "--show-error",
+        "--write-out",
+        r"\n%{http_code}",
         "--max-time",
         "20",
         "--header",
@@ -138,7 +140,13 @@ def container_request_json(
             )
         )
     argv.append(url)
-    decoded = json.loads(docker(*argv).stdout)
+    document, _, status = docker(*argv).stdout.rpartition("\n")
+    code = int(status.strip())
+    if (expected_status is None and not 200 <= code < 300) or (
+        expected_status is not None and code != expected_status
+    ):
+        raise RuntimeError(f"unexpected HTTP {code} from container REST {method} {url}")
+    decoded = json.loads(document)
     if not isinstance(decoded, dict):
         raise RuntimeError("container REST response was not an object")
     return decoded
@@ -368,6 +376,50 @@ def run_search(
     }
 
 
+def require_tunnel_guard_denial(container: str, api: str, key: str) -> None:
+    """Wait for route retirement, then check the live control plane rejects connect."""
+    deadline = time.monotonic() + 30
+    while True:
+        network = response_data(container_request_json(container, api + "/network", key))
+        if (network["diagnostics"]["readiness"] == "waiting_for_binding"
+                and network["vpnGuard"]["startupBlocked"]):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Rust did not retire the lost tunnel route")
+        time.sleep(1)
+    denied = container_request_json(
+        container, api + "/servers/operations/connect", key, method="POST", expected_status=400,
+    )
+    error = denied.get("error", {})
+    if error.get("code") != "INVALID_ARGUMENT" or "blocked by VPN guard" not in error.get("message", ""):
+        raise RuntimeError("Rust did not reject connect through VPN Guard")
+
+
+def dns_endpoint(raw: str) -> str:
+    """Parse one IPv4 resolver endpoint for the selected tunnel."""
+    address, separator, port = raw.partition(":")
+    try:
+        ip = ipaddress.IPv4Address(address)
+        number = int(port) if separator and port.isascii() and port.isdecimal() else 0
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("DNS server must be a non-loopback IPv4:port") from error
+    if (not 1 <= number <= 65535 or ip.is_loopback or ip.is_unspecified
+            or ip.is_multicast or ip == ipaddress.IPv4Address("255.255.255.255")):
+        raise argparse.ArgumentTypeError("DNS server must be a non-loopback unicast IPv4:port")
+    return f"{ip}:{number}"
+
+
+def openvpn_profile_settings(binding_mode: str, dns_servers: list[str]) -> dict[str, str]:
+    """Return offline settings applied before the daemon starts."""
+    if binding_mode == "none":
+        return {}
+    return {
+        "network.p2p.bindInterface": "tun0",
+        "security.vpnGuard.mode": "block",
+        "network.hostnameLookup.dnsServers": json.dumps(dns_servers),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -402,6 +454,10 @@ def main() -> int:
         choices=("server", "global", "kad"),
         nargs="+",
         default=("server", "global", "kad"),
+    )
+    parser.add_argument(
+        "--dns-server", action="append", type=dns_endpoint, default=[],
+        help="Non-loopback IPv4:port resolver reachable over tun0. Repeat for up to eight servers.",
     )
     parser.add_argument("--repeat-searches", type=int, default=1)
     parser.add_argument("--rust-log", default="info")
@@ -438,6 +494,12 @@ def main() -> int:
         help="Explicit VPN IGD URL or IPv4 address used for strict MiniUPnPc cases.",
     )
     args = parser.parse_args()
+    if args.binding_mode != "none" and not args.dns_server:
+        parser.error("--dns-server is required for selected tunnel bindings")
+    if len(args.dns_server) > 8 or len(set(args.dns_server)) != len(args.dns_server):
+        parser.error("supply up to eight distinct --dns-server endpoints")
+    if args.binding_mode == "none" and args.dns_server:
+        parser.error("--dns-server requires a selected tunnel binding")
 
     if not args.archive.is_file() or not args.compose.is_file():
         raise RuntimeError("the OCI archive and Compose file must exist")
@@ -532,11 +594,10 @@ def main() -> int:
         started = True
         command(*compose, "up", "--detach", "--no-build", "--pull", "never", "openvpn",
                 env=env, timeout=180)
-        rust_client.prepare_container_profile(command, compose, env=env, settings=(
-            {} if args.binding_mode == "none" else {
-                "network.p2p.bindInterface": "tun0", "security.vpnGuard.mode": "block",
-            }
-        ))
+        rust_client.prepare_container_profile(
+            command, compose, env=env,
+            settings=openvpn_profile_settings(args.binding_mode, args.dns_server),
+        )
         command(
             *compose,
             "up",
@@ -631,6 +692,15 @@ def main() -> int:
             raise RuntimeError("Rust effective interface does not match the requested binding mode")
         if wanted_interface and effective["security"]["vpnGuard"]["mode"] != "block":
             raise RuntimeError("Rust effective VPN guard is not blocking")
+        if wanted_interface:
+            if effective["network"]["hostnameLookup"]["dnsServers"] != args.dns_server:
+                raise RuntimeError("Rust effective DNS servers do not match the requested tunnel resolvers")
+            for endpoint in args.dns_server:
+                address = endpoint.split(":", 1)[0]
+                dns_route = docker("exec", openvpn, "ip", "-4", "route", "get", address)
+                if not re.search(r"\bdev tun0\b", dns_route.stdout):
+                    raise RuntimeError("a configured DNS resolver is not routed through tun0")
+            report["tunnelDnsServerCount"] = len(args.dns_server)
         report["p2pInterfacePinned"] = wanted_interface is not None
         settings_values: dict[str, object] = {}
         if args.disable_protocol_obfuscation or args.nat_matrix:
@@ -952,28 +1022,32 @@ def main() -> int:
             method="POST",
             payload={},
         )
-        container_request_json(
-            rust,
-            namespace_api + "/servers/operations/connect",
-            api_key,
-            method="POST",
-            payload={},
-        )
-        accounting_deadline = time.monotonic() + 45
-        evidence: dict[str, object] = {"passed": False}
-        while time.monotonic() < accounting_deadline:
-            fresh_logs = container_logs(rust)[len(logs_before_failure):]
-            evidence = server_failure_accounting.ignored_failure_log_evidence(
-                fresh_logs
+        if wanted_interface:
+            require_tunnel_guard_denial(rust, namespace_api, api_key)
+            report["vpnGuardDeniedConnectAfterTunnelDown"] = True
+        else:
+            container_request_json(
+                rust,
+                namespace_api + "/servers/operations/connect",
+                api_key,
+                method="POST",
+                payload={},
             )
-            if evidence["passed"]:
-                break
-            time.sleep(2)
-        report["classifiedFailureLogEvidence"] = evidence
-        if not evidence["passed"]:
-            raise RuntimeError(
-                "OpenVPN-down retry did not emit classified ignored-failure diagnostics"
-            )
+            accounting_deadline = time.monotonic() + 45
+            evidence: dict[str, object] = {"passed": False}
+            while time.monotonic() < accounting_deadline:
+                fresh_logs = container_logs(rust)[len(logs_before_failure):]
+                evidence = server_failure_accounting.ignored_failure_log_evidence(
+                    fresh_logs
+                )
+                if evidence["passed"]:
+                    break
+                time.sleep(2)
+            report["classifiedFailureLogEvidence"] = evidence
+            if not evidence["passed"]:
+                raise RuntimeError(
+                    "OpenVPN-down retry did not emit classified ignored-failure diagnostics"
+                )
         after_tunnel_failure = container_request_json(
             rust, namespace_api + "/servers", api_key
         )
