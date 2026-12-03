@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import jsonschema
@@ -13,6 +15,48 @@ from emule_test_harness import rust_shared_library_io as subject
 from emule_test_harness import rust_cgroup_budget as cgroup_budget
 from emule_test_harness import rust_shared_library_storage as storage
 from emule_test_harness import workspace_layout
+
+
+@pytest.mark.unit
+def test_upload_list_polling_reports_headers_separately_from_slow_body(monkeypatch):
+    seconds = 0.0
+    iteration = 0
+
+    def request(request, *, timeout):
+        nonlocal seconds, iteration
+        iteration += 1
+        if iteration == 2:
+            seconds += 0.01
+            raise HTTPError(request.full_url, 503, "busy", {}, None)
+        seconds += 0.02
+        return io.BytesIO(b'{"data":[{}]}')
+
+    def wait(delay):
+        nonlocal seconds
+        seconds += delay
+
+    def thread(*, target, args, daemon):
+        def run():
+            nonlocal iteration
+            iteration = 0
+            target(*args)
+
+        return SimpleNamespace(start=run, join=lambda **_: None, is_alive=lambda: False)
+
+    stop = SimpleNamespace(is_set=lambda: iteration >= 2, wait=wait, set=lambda: None)
+    monkeypatch.setattr(subject, "threading", SimpleNamespace(Event=lambda: stop, Thread=thread))
+    monkeypatch.setattr(subject, "time", SimpleNamespace(monotonic=lambda: seconds))
+    monkeypatch.setattr(subject.urllib.request, "urlopen", request)
+    peer = SimpleNamespace(base_url="http://localhost/api/v1", api_key="key")
+    lanes = subject.UploadListPoller({"source": peer}).finish()
+
+    assert set(lanes) == {"source/uploads", "source/upload-queue"}
+    for sample in lanes.values():
+        assert (sample["ok"], sample["unavailable"], sample["errors"]) == (1, 1, 0)
+        assert sample["unavailableRate"] == 0.5
+        assert sample["latencyMaxSeconds"] == pytest.approx(0.12)
+        assert sample["successfulHeadersMeanSeconds"] == pytest.approx(0.02)
+        assert sample["successfulHeadersMaxSeconds"] == pytest.approx(0.02)
 
 
 @pytest.mark.unit

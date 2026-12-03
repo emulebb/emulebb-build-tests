@@ -1283,7 +1283,8 @@ class UploadListPoller:
         for label, peer in peers.items():
             for resource in ("uploads", "upload-queue"):
                 counts = {"ok": 0, "unavailable": 0, "errors": 0, "latencyTotalSeconds": 0.0,
-                          "latencyMaxSeconds": 0.0, "nonempty": 0}
+                          "latencyMaxSeconds": 0.0, "nonempty": 0,
+                          "successfulHeadersTotalSeconds": 0.0, "successfulHeadersMaxSeconds": 0.0}
                 self.samples[f"{label}/{resource}"] = counts
                 thread = threading.Thread(target=self._poll, args=(peer, resource, counts), daemon=True)
                 self.threads.append(thread)
@@ -1296,7 +1297,8 @@ class UploadListPoller:
             started = time.monotonic()
             try:
                 with urllib.request.urlopen(request, timeout=5) as response:
-                    # Delay the body read independently of the other lane.
+                    # Measure the successful page before the intentional slow body read.
+                    headers_latency = time.monotonic() - started
                     self.stop.wait(0.1)
                     payload = json.load(response)
                 rows = payload.get("data") if isinstance(payload, dict) else None
@@ -1304,6 +1306,8 @@ class UploadListPoller:
                     raise ValueError("upload page has invalid rows")
                 counts["ok"] += 1
                 counts["nonempty"] += bool(rows)
+                counts["successfulHeadersTotalSeconds"] += headers_latency
+                counts["successfulHeadersMaxSeconds"] = max(counts["successfulHeadersMaxSeconds"], headers_latency)
             except urllib.error.HTTPError as error:
                 with closing(error):
                     if error.code == 503:
@@ -1328,6 +1332,8 @@ class UploadListPoller:
             trials = counts["ok"] + counts["unavailable"] + counts["errors"]
             counts["unavailableRate"] = counts["unavailable"] / max(trials, 1)
             counts["latencyMeanSeconds"] = counts["latencyTotalSeconds"] / max(trials, 1)
+            if counts["ok"]:
+                counts["successfulHeadersMeanSeconds"] = counts["successfulHeadersTotalSeconds"] / counts["ok"]
         return self.samples
 
     def verify_recovery(self) -> None:
