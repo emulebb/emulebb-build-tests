@@ -1401,6 +1401,10 @@
           "selector": "fn source_publish_selects_stock_packet_family_for_versions_two_through_ten"
         },
         {
+          "path": "crates/emulebb-kad-dht/src/publish/tests.rs",
+          "selector": "fn source_publish_matches_legacy_and_v4_acknowledgements_on_loopback"
+        },
+        {
           "path": "crates/emulebb-kad-dht/src/traversal/tests.rs",
           "selector": "fn search_phase_selects_stock_packet_family_for_versions_two_through_ten"
         }
