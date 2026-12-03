@@ -56,6 +56,16 @@ def test_category_failure_exposes_stage_without_private_exception_text(stage, er
     assert "synthetic-private" not in str(failure)
 
 
+def test_category_filename_failure_keeps_share_witness() -> None:
+    module = load_module()
+    witness = {"libraryPresent": True, "sharingEnabled": True, "independentLocationPresent": True}
+    failure = module.CategoryPersistenceError(
+        "probe-reenabled-filename-after-reopen", TimeoutError(), graceful=True,
+        filename_witness=witness,
+    )
+    assert failure.evidence["reenabledFilenameFailure"] == witness
+
+
 def retained_scale_subject(tmp_path, monkeypatch):
     from types import SimpleNamespace
     module = load_module()

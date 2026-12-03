@@ -339,7 +339,8 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
 class CategoryPersistenceError(RuntimeError):
     """Carry closed category failure evidence into the uploaded campaign report."""
 
-    def __init__(self, stage: str, error: Exception | None, *, graceful: bool) -> None:
+    def __init__(self, stage: str, error: Exception | None, *, graceful: bool,
+                 filename_witness: dict[str, Any] | None = None) -> None:
         self.evidence = {
             "status": "failed",
             "stage": stage,
@@ -351,6 +352,8 @@ class CategoryPersistenceError(RuntimeError):
             ),
             "gracefulTeardown": graceful,
         }
+        if filename_witness is not None:
+            self.evidence["reenabledFilenameFailure"] = filename_witness
         super().__init__("Category persistence proof failed")
 
 
@@ -994,8 +997,29 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             stage = "restore-sharing-after-reopen"
             sharing(True, [only_hash, duplicate_hash], ["accepted", "accepted"])
             stage = "probe-reenabled-filename-after-reopen"
-            if not peer.filename_available(duplicate_hash):
-                raise RuntimeError("Re-enabled hash was not visible to the new peer")
+            try:
+                if not peer.filename_available(duplicate_hash):
+                    raise RuntimeError("Re-enabled hash was not visible to the new peer")
+            except Exception:
+                # Keep the first wire probe immediate. Collect bounded evidence
+                # only on failure, without putting fixture paths in the report.
+                witness: dict[str, Any] = {}
+                report["reenabledFilenameFailure"] = witness
+                try:
+                    witness["independentBytesMatch"] = independent_copy.read_bytes() == duplicate_bytes
+                    row = library_file_or_none(duplicate_hash)
+                    witness["libraryPresent"] = row["present"] if row is not None else None
+                    witness["sharingEnabled"] = row["sharingEnabled"] if row is not None else None
+                    locations = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
+                                                "/library/files/{hash}/locations", 200)
+                    witness["independentLocationPresent"] = any(
+                        location["present"] and Path(location["path"]).samefile(independent_copy)
+                        for location in locations
+                    )
+                    witness["reloadSettled"] = bool(reload_settled())
+                except Exception as evidence_error:
+                    witness["collectionError"] = type(evidence_error).__name__
+                raise
             stage = "probe-reenabled-upload-grant-after-reopen"
             if not peer.start_upload(duplicate_hash):
                 raise RuntimeError("Re-enabled hash did not admit the new peer's upload")
@@ -1161,7 +1185,10 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 handle.close()
         write_report(root / "report.json", report)
     if report["status"] != "passed":
-        raise CategoryPersistenceError(stage, failure, graceful=report["teardown"] == "graceful") from failure
+        raise CategoryPersistenceError(
+            stage, failure, graceful=report["teardown"] == "graceful",
+            filename_witness=report.get("reenabledFilenameFailure"),
+        ) from failure
     return report
 
 
