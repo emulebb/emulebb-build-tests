@@ -924,20 +924,27 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError("Disabled content admitted refused-only shutdown fixture")
         if live_upload_counts(duplicate_hash) != (counts_before[0] + 5, counts_before[1] + 1):
             raise RuntimeError("Refused-only demand was absent from live accounting")
-        stage = "restart-and-durable-accounting"
+        stage = "request-shutdown-before-category-reopen"
         request("POST", "/api/v1/app/shutdown", body={"confirmShutdown": True})
+        stage = "wait-for-shutdown-before-category-reopen"
         process.wait(timeout=min(20.0, remaining()))
         if process.returncode != 0:
             raise RuntimeError("Category persistence daemon did not stop gracefully")
         handle.close()
         handle = None
+        stage = "launch-category-reopen"
         process, handle = package._start_daemon(executable, profile, root / "restart.log")
+        stage = "wait-for-category-reopen-readiness"
         wait_until("restarted category REST readiness", remaining(), ready)
+        stage = "verify-shutdown-upload-accounting"
         if upload_counts(duplicate_hash) != (counts_before[0] + 5, counts_before[1] + 1):
             raise RuntimeError("Clean shutdown did not persist refused-only demand")
+        stage = "reconnect-and-scan-after-category-reopen"
         request("POST", "/api/v1/servers/operations/connect")
         request("POST", "/api/v1/library/scan")
+        stage = "wait-for-category-reopen-scan"
         wait_until("restarted category root reload", remaining(), reload_settled)
+        stage = "verify-durable-category-assignments"
         surviving = categories()
         if len(surviving) != 1:
             raise RuntimeError("Surviving category membership changed on profile reopen")
@@ -950,6 +957,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 != list(zip(job_ids, hashes, (None, "Second-2", None)))
                 or rows[0][4:8] != started_row[4:8]):
             raise RuntimeError("Job identity, selective category clearing or storage changed on reopen")
+        stage = "verify-category-recreation-and-cursor"
         recreated = request("POST", "/api/v1/categories", body={"name": "ALPHA"})
         require_category(recreated, name="ALPHA", temp_dir=None, destination_dir=None, comment="")
         if assignments() != [None, "Second-2", None]:
@@ -961,28 +969,44 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         require_invalid_download_cursor(category_continuation)
         request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": None})
         report["downloadReadContracts"]["categoryCursorLifetime"] = "passed"
+        stage = "verify-reopened-sharing-policy"
         if sharing_flags(selected_sharing) != [False, None, False]:
             raise RuntimeError("Sharing policy changed across profile reopen or hydration")
         unavailable_counts_before = upload_counts(only_hash)
+        stage = "connect-reopened-upload-peer"
         peer = Ed2kFilePeerObserver(REST_ADDR, tcp_port, min(5.0, remaining()))
         with peer:
             # This retained hash has no copy under a current root after reopen.
             # Demand must still checkpoint without fabricating serving authority.
+            stage = "probe-unavailable-upload-range-after-reopen"
             if peer.request_range(only_hash, 0, 10) is not None:
                 raise RuntimeError("Unavailable content gained payload authority from demand")
             # An unavailable file gets no standalone filename reply in stock.
-            if peer.file_status_available(duplicate_hash) or peer.request_range(duplicate_hash, 0, 10) is not None:
+            stage = "probe-disabled-file-status-after-reopen"
+            if peer.file_status_available(duplicate_hash):
+                raise RuntimeError("Restarted disabled hash reported file status as available")
+            stage = "probe-disabled-upload-range-after-reopen"
+            if peer.request_range(duplicate_hash, 0, 10) is not None:
                 raise RuntimeError("Restarted disabled hash accepted a new peer request")
+            stage = "verify-refused-upload-timestamp-after-reopen"
             if upload_timestamps(duplicate_hash)[1] != first_timestamps[1]:
                 raise RuntimeError("A refused post-restart request changed last actual upload time")
+            stage = "restore-sharing-after-reopen"
             sharing(True, [only_hash, duplicate_hash], ["accepted", "accepted"])
-            if not peer.filename_available(duplicate_hash) or not peer.start_upload(duplicate_hash):
+            stage = "probe-reenabled-filename-after-reopen"
+            if not peer.filename_available(duplicate_hash):
                 raise RuntimeError("Re-enabled hash was not visible to the new peer")
+            stage = "probe-reenabled-upload-grant-after-reopen"
+            if not peer.start_upload(duplicate_hash):
+                raise RuntimeError("Re-enabled hash did not admit the new peer's upload")
+            stage = "probe-reenabled-upload-payload-after-reopen"
             if peer.request_range(duplicate_hash, 0, 10) != duplicate_bytes[:10]:
                 raise RuntimeError("Re-enabled restarted hash returned different bytes")
             sharing_wire.extend(peer.transcript)
+        stage = "checkpoint-post-reopen-upload-demand"
         counts_after = require_upload_checkpoint(duplicate_hash, (counts_before[0] + 7, counts_before[1] + 2))
         require_upload_checkpoint(only_hash, (unavailable_counts_before[0] + 1, unavailable_counts_before[1]))
+        stage = "verify-durable-upload-timestamps"
         final_timestamps = upload_timestamps(duplicate_hash)
         if not all(value is not None and first_timestamps[index] <= value <= int(time.time()) for index, value in enumerate(final_timestamps)):
             raise RuntimeError("Upload timestamps did not persist and advance across reopen")

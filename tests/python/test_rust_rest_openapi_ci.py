@@ -42,13 +42,16 @@ def test_api_key_meets_daemon_production_validation() -> None:
     assert not any(character.isspace() for character in module.API_KEY)
 
 
-def test_category_failure_exposes_stage_without_private_exception_text() -> None:
+@pytest.mark.parametrize(("stage", "error_type", "error_kind"), [
+    ("probe-disabled-file-status-after-reopen", TimeoutError, "timeout"),
+    ("verify-category-recreation-and-cursor", RuntimeError, "contract"),
+])
+def test_category_failure_exposes_stage_without_private_exception_text(stage, error_type, error_kind) -> None:
     module = load_module()
-    failure = module.CategoryPersistenceError("restart-and-durable-accounting",
-                                              TimeoutError("synthetic-private"), graceful=True)
+    failure = module.CategoryPersistenceError(stage, error_type("synthetic-private"), graceful=True)
     assert failure.evidence == {
-        "status": "failed", "stage": "restart-and-durable-accounting",
-        "errorKind": "timeout", "gracefulTeardown": True,
+        "status": "failed", "stage": stage,
+        "errorKind": error_kind, "gracefulTeardown": True,
     }
     assert "synthetic-private" not in str(failure)
 
