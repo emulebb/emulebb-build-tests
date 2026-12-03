@@ -1397,6 +1397,10 @@
       ],
       "rustProofs": [
         {
+          "path": "crates/emulebb-core/src/tests/kad_protocol.rs",
+          "selector": "fn source_publish_relay_admission_controls_ack_search_and_persistence"
+        },
+        {
           "path": "crates/emulebb-kad-dht/src/publish/tests.rs",
           "selector": "fn source_publish_selects_stock_packet_family_for_versions_two_through_ten"
         },
@@ -1420,6 +1424,14 @@
             "#define OP_KADEMLIAPACKEDPROT"
           ],
           "path": "srchybrid/Opcodes.h"
+        },
+        {
+          "contains": [
+            "// old Kad1 opcodes which we don't handle any more",
+            "case KADEMLIA_SEARCH_REQ:",
+            "case KADEMLIA2_SEARCH_SOURCE_REQ:"
+          ],
+          "path": "srchybrid/kademlia/net/KademliaUDPListener.cpp"
         }
       ]
     },
