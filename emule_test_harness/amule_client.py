@@ -45,12 +45,14 @@ def configure_profile(
     create_sparse_files: bool = True,
     flush_partial_fixture: bool = False,
     bind_address: str = "",
+    automatic_smart_id: bool = False,
 ) -> None:
     """Writes the minimal deterministic profile consumed by official `amuled`."""
 
     for directory in (config_dir, incoming_dir, temp_dir, shared_dir):
         directory.mkdir(parents=True, exist_ok=True)
     password_hash = _ec_password_digest(ec_password)
+    smart_id_settings = "SmartIdCheck=1\nSmartIdState=0\nScoresystem=0\n" if automatic_smart_id else ""
     config = f"""[eMule]
 Nick={nick}
 Language=en_US
@@ -62,12 +64,12 @@ UDPEnable=1
 Address={bind_address}
 NetworkInterface=
 Autoconnect=1
-Reconnect=0
+Reconnect={int(automatic_smart_id)}
 Serverlist=0
 AddServerListFromServer=0
 AddServerListFromClient=0
-SafeServerConnect=0
-AutoConnectStaticOnly=0
+SafeServerConnect={int(automatic_smart_id)}
+{smart_id_settings}AutoConnectStaticOnly=0
 UPnPEnabled=0
 ConnectToKad=0
 ConnectToED2K=1
@@ -99,7 +101,7 @@ AuthFailureThreshold=10
 AuthLockoutSeconds=30
 [Obfuscation]
 IsClientCryptLayerSupported=1
-IsCryptLayerRequested=1
+IsCryptLayerRequested={int(not automatic_smart_id)}
 IsClientCryptLayerRequired=0
 CryptoPaddingLenght=254
 """

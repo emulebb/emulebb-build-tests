@@ -59,6 +59,11 @@ class ScriptedListener:
         self.closed = True
 
 
+@pytest.fixture(autouse=True)
+def ready_listener(monkeypatch):
+    monkeypatch.setattr(fixture, "select", lambda listeners, *_args: ([listeners[0]], [], []))
+
+
 def observe(identity, listeners, *, user_hash=USER_HASH):
     return fixture.observe_smart_id_assignments(
         listeners, identity=identity, expected_user_hash=user_hash,
@@ -113,5 +118,13 @@ def test_smart_id_never_assigns_to_another_client_or_uses_wildcard_endpoints():
 
     listeners = [ScriptedListener(index, LOGIN, "0.0.0.0") for index in range(4)]
     with pytest.raises(ValueError, match="private IPv4 address"):
+        observe("stock_emule", listeners)
+    assert all(not listener.closed and not listener.stream.sent for listener in listeners)
+
+
+def test_smart_id_rejects_out_of_order_ready_listener(monkeypatch):
+    listeners = [ScriptedListener(index, LOGIN) for index in range(4)]
+    monkeypatch.setattr(fixture, "select", lambda *_args: ([listeners[1]], [], []))
+    with pytest.raises(wire.Ed2kWireError, match="Unexpected server connection order at Smart ID attempt 1"):
         observe("stock_emule", listeners)
     assert all(not listener.closed and not listener.stream.sent for listener in listeners)

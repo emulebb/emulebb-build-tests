@@ -105,6 +105,7 @@ SERVER_LOGIN_REQUEST = "server-login-request"
 SERVER_CALLBACK_REPLY = "server-callback-reply"
 NATIVE_SX2_CALLBACK = "native-sx2-callback"
 NATIVE_SERVER_SIZE_BOUNDARY = "native-server-size-boundary"
+NATIVE_SMART_ID = "native-smart-id"
 NATIVE_SX2_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
 DIRECT_CALLBACK = "direct-callback"
 BUDDY_CALLBACK = "buddy-callback"
@@ -180,6 +181,7 @@ TRANSFER_SCENARIOS = (
     SERVER_CALLBACK_REPLY,
     NATIVE_SX2_CALLBACK,
     NATIVE_SERVER_SIZE_BOUNDARY,
+    NATIVE_SMART_ID,
     DIRECT_CALLBACK,
     BUDDY_CALLBACK,
     RELAYED_REASK,
@@ -324,10 +326,16 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.verify_download_slot_recycle and args.client2_identity != "stock_emule":
         raise ValueError("Download slot recycle comparison requires the stock eMule adapter")
 
-    if args.transfer_scenario in {NATIVE_SX2_CALLBACK, NATIVE_SERVER_SIZE_BOUNDARY} and (
+    if args.transfer_scenario in {NATIVE_SX2_CALLBACK, NATIVE_SERVER_SIZE_BOUNDARY, NATIVE_SMART_ID} and (
         args.client2_identity not in {"stock_emule", "amule"} or args.verify_source_lifecycle
     ):
         raise ValueError("The selected native protocol case requires a separate stock eMule or aMule profile.")
+
+    if args.transfer_scenario == NATIVE_SMART_ID and (
+        args.p2p_bind_interface_name or args.p2p_bind_interface_address or args.ed2k_server_connect_address
+        or args.ed2k_server_exe or args.ed2k_server_repo
+    ):
+        raise ValueError("Native Smart ID owns the isolated test address and scripted server endpoints.")
 
     browse_bucket_counts = (args.native_browse_buckets, args.native_reverse_browse_buckets)
     if args.verify_disconnected_peer_browse and (not args.verify_peer_browse or any(browse_bucket_counts)):
@@ -3885,6 +3893,68 @@ def native_network_user_hash(config_dir: Path, identity: str) -> bytes:
     return digest
 
 
+def launch_native_server_fixture(
+    owned: ExitStack, native: ClientAvailability, profile: dict, args: argparse.Namespace,
+    ports: dict[str, int], bind_address: str, shared_dir: Path, *, automatic_smart_id: bool = False,
+    cleanup: dict | None = None,
+) -> None:
+    """Start and tear down a native client through the existing profile adapters."""
+    if native.executable is None:
+        raise RuntimeError(f"Missing native executable: {native.reason}")
+    config_dir = Path(profile["config_dir"])
+    if native.identity.key == "amule":
+        if native.control_executable is None:
+            raise RuntimeError("Native aMule fixture requires its matching control executable")
+        amule_client.configure_profile(
+            config_dir=config_dir, incoming_dir=Path(profile["incoming_dir"]), temp_dir=Path(profile["temp_dir"]),
+            shared_dir=shared_dir, nick=native.identity.nick,
+            tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
+            ec_port=ports["client2_ec"], ec_password=args.api_key, bind_address=bind_address,
+            create_sparse_files=False, automatic_smart_id=automatic_smart_id,
+        )
+        app = amule_client.launch_daemon(native.executable, config_dir)
+    else:
+        configure_client_profile(
+            config_dir=config_dir, app_exe=native.executable, nick=native.identity.nick,
+            tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
+            ed2k_enabled=True, autoconnect=True, p2p_bind_addr=bind_address,
+            crypt_layer_supported=False, crypt_layer_requested=False, crypt_layer_required=False,
+        )
+        if automatic_smart_id:
+            live_common.apply_emule_preferences(
+                config_dir, (
+                    ("SmartIdCheck", "1"), ("SafeServerConnect", "1"), ("Reconnect", "1"),
+                    ("Scoresystem", "0"), ("UserSortedServerList", "0"),
+                    ("Serverlist", "0"), ("AddServersFromClient", "0"),
+                    ("Check4NewVersionDelay", "5"), ("VersionCheckLastAutomatic", str(int(time.time()))),
+                ),
+            )
+            live_common.apply_section_preferences(config_dir, "Proxy", (("ProxyEnableProxy", "0"),))
+            live_common.apply_section_preferences(config_dir, "WebServer", (("Enabled", "0"),))
+        app = live_common.launch_app(native.executable, Path(profile["profile_base"]), minimized_to_tray=True)
+
+    def stop() -> None:
+        try:
+            if native.identity.key == "amule":
+                result = amule_client.shutdown_daemon(
+                    app, native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key,
+                )
+                if cleanup is not None:
+                    cleanup.update(result)
+                    if result["return_code"] != 0 or result["already_exited"]:
+                        raise RuntimeError("aMule did not finish an owned clean shutdown")
+            else:
+                live_common.close_app_cleanly(app)
+        except Exception as error:
+            if cleanup is not None:
+                cleanup.update(ok=False, errorType=type(error).__name__, error=str(error))
+            raise
+        if cleanup is not None:
+            cleanup["ok"] = True
+
+    owned.callback(stop)
+
+
 def observe_native_server_size_boundary(
     paths, args: argparse.Namespace, profile_seed_dir: Path, bind_address: str,
     results: dict[str, object],
@@ -3949,28 +4019,7 @@ def observe_native_server_size_boundary(
                         "priority": SERVER_PRIORITY_LOW, "udp_flags": flags,
                     })
             write_server_met_entries(config_dir / "server.met", entries)
-            if args.client2_identity == "amule":
-                amule_client.configure_profile(
-                    config_dir=config_dir, incoming_dir=Path(profile["incoming_dir"]), temp_dir=temp_dir,
-                    shared_dir=root / "empty-share", nick=native.identity.nick,
-                    tcp_port=port_choices["client2_tcp"], udp_port=port_choices["client2_udp"],
-                    ec_port=port_choices["client2_ec"], ec_password=args.api_key,
-                    bind_address=bind_address, create_sparse_files=False,
-                )
-                app = amule_client.launch_daemon(native.executable, config_dir)
-                owned.callback(
-                    amule_client.shutdown_daemon, app, native.control_executable,
-                    ec_port=port_choices["client2_ec"], ec_password=args.api_key,
-                )
-            else:
-                configure_client_profile(
-                    config_dir=config_dir, app_exe=native.executable, nick=native.identity.nick,
-                    tcp_port=port_choices["client2_tcp"], udp_port=port_choices["client2_udp"],
-                    ed2k_enabled=True, autoconnect=True, p2p_bind_addr=bind_address,
-                    crypt_layer_supported=False, crypt_layer_requested=False, crypt_layer_required=False,
-                )
-                app = live_common.launch_app(native.executable, Path(profile["profile_base"]), minimized_to_tray=True)
-                owned.callback(live_common.close_app_cleanly, app)
+            launch_native_server_fixture(owned, native, profile, args, port_choices, bind_address, root / "empty-share")
             stream, _ = listener.accept()
             owned.enter_context(stream)
             case_result["tcp"] = native_large_file_status.observe_tcp_source_requests(
@@ -3981,6 +4030,84 @@ def observe_native_server_size_boundary(
                 label: probe.wait_for_boundary_requests(args.server_connect_timeout_seconds)
                 for label, probe in probes.items()
             }
+
+
+def observe_native_smart_id(
+    paths, args: argparse.Namespace, profile_seed_dir: Path, bind_address: str,
+    results: dict[str, object],
+) -> None:
+    """Exercise one native automatic Smart ID sequence on a disposable test address."""
+    from emule_test_harness import native_server_login
+    from emule_test_harness.live_profiles import deterministic_user_hash
+    from emule_test_harness.scripted_actions import file_digests
+
+    if ipaddress.IPv4Address(bind_address) not in ipaddress.IPv4Network(AMULE_BROWSE_HIGH_ID_NETWORK):
+        raise ValueError("Native Smart ID requires its owned TEST-NET-2 address.")
+    native = resolve_client2_availability(
+        paths.workspace_root, args.configuration, args.client2_app_exe,
+        args.client2_identity, args.client2_control_exe, amule_revision=args.amule_revision,
+    )
+    if not native.available or native.executable is None:
+        raise RuntimeError(f"Could not resolve the native Smart ID oracle: {native.reason}")
+    identity = native.identity.key
+    assignments = native_server_login.smart_id_assignments(identity)
+    root = paths.source_artifacts_dir / NATIVE_SMART_ID
+    share = root / "share" / "smart-id-offer.bin"
+    sha256 = write_fixture_file(share, 4097)
+    size, ed2k_hash, verified_sha256 = file_digests(share)
+    if sha256 != verified_sha256 or size != 4097:
+        raise RuntimeError("Native Smart ID share did not match its seed receipt.")
+    profile_id = f"{native.identity.profile_id}-smart-id"
+    if identity == "amule":
+        profile = prepare_amule_profile(root, profile_id)
+        # Both clients read the same version/hash prefix. Seed it before launch
+        # so the observed LOGINREQUEST cannot be attributed to another profile.
+        live_common.write_preferences_dat(
+            profile["config_dir"] / "preferences.dat",
+            user_hash=deterministic_user_hash(profile_id),
+        )
+    else:
+        profile = live_common.prepare_scenario_profile(profile_seed_dir, root, [str(share.parent)], profile_id)
+    config_dir = Path(profile["config_dir"])
+    expected_user_hash = native_network_user_hash(config_dir, identity)
+    ports = choose_distinct_ports(bind_address)
+    used = set(ports.values())
+    transcript: list[dict[str, object]] = []
+    cleanup: dict[str, object] = {}
+    evidence = {
+        "schema": "emulebb.native-smart-id/1",
+        "nativeOracle": native.as_report(),
+        "executableSha256": file_sha256(native.executable),
+        "sourceBuildReceiptVerified": identity == "amule" and native.build_receipt is not None,
+        "bindAddress": bind_address,
+        "loginUserHash": expected_user_hash.hex().upper(),
+        "seededShare": {"fileName": share.name, "sizeBytes": size, "fileHash": ed2k_hash, "sha256": sha256},
+        "attempts": transcript,
+        "cleanup": cleanup,
+    }
+    results["nativeSmartId"] = evidence
+    with ExitStack() as owned:
+        listeners, entries = [], []
+        for index, assigned_id in enumerate(assignments):
+            port = choose_server_port_block(bind_address, used)
+            listeners.append(owned.enter_context(socket.create_server((bind_address, port))))
+            name = "high" if assigned_id is None else "zero" if assigned_id == 0 else f"low-{assigned_id}"
+            entries.append({
+                "address": bind_address, "port": port, "name": f"smart-id-{index + 1}-{name}",
+                "priority": SERVER_PRIORITY_NORMAL,
+            })
+        server_met = config_dir / "server.met"
+        write_server_met_entries(server_met, entries)
+        evidence.update(serverEntries=entries, serverMetSha256=file_sha256(server_met))
+        launch_native_server_fixture(
+            owned, native, profile, args, ports, bind_address, share.parent,
+            automatic_smart_id=True, cleanup=cleanup,
+        )
+        native_server_login.observe_smart_id_assignments(
+            listeners, identity=identity, expected_user_hash=expected_user_hash,
+            expected_shared_hash=bytes.fromhex(ed2k_hash), expected_shared_size=size,
+            timeout_seconds=args.server_connect_timeout_seconds, transcript=transcript,
+        )
 
 
 def observe_amule_publisher(
@@ -4280,6 +4407,12 @@ def main(argv: list[str] | None = None) -> int:
     current_phase = "initializing"
 
     try:
+        if args.transfer_scenario == NATIVE_SMART_ID:
+            current_phase = "native_smart_id"
+            test_high_id_pool, test_high_id_address, _ = provision_windows_high_id_address(amule_source_link=True)
+            observe_native_smart_id(paths, args, profile_seed_dir, test_high_id_address, report["checks"])
+            report["status"] = "passed"
+            return 0
         p2p_address = resolve_local_p2p_bind_address(
             p2p_bind_interface_name=args.p2p_bind_interface_name,
             p2p_bind_interface_address=args.p2p_bind_interface_address,
@@ -6968,6 +7101,7 @@ def main(argv: list[str] | None = None) -> int:
             cleanup_key = (
                 "relayed_reask_high_id_address" if args.transfer_scenario == RELAYED_REASK
                 else "native_sx2_high_id_address" if native_sx2_callback
+                else "native_smart_id_address" if args.transfer_scenario == NATIVE_SMART_ID
                 else "amule_browse_high_id_address"
             )
             close_results[cleanup_key] = {

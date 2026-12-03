@@ -158,6 +158,115 @@ def load_suite_module():
     return module
 
 
+@pytest.mark.parametrize(("identity", "attempt_count"), [("stock_emule", 4), ("amule", 5)])
+def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: str, attempt_count: int,
+) -> None:
+    from emule_test_harness import native_server_login
+    from emule_test_harness.scripted_actions import file_digests
+
+    module = load_suite_module()
+    executable = tmp_path / "native.exe"
+    executable.write_bytes(b"native exe identity")
+    control = tmp_path / "control.exe" if identity == "amule" else None
+    native = module.ClientAvailability(
+        module.CLIENT_IDENTITIES[identity], True, executable, "available",
+        control_executable=control,
+        source_revision="a" * 40,
+        build_receipt={"revision": "a" * 40} if identity == "amule" else None,
+    )
+    args = module.parse_args([
+        "--lan-bind-addr", "127.0.0.1", "--client2-identity", identity,
+        "--transfer-scenario", module.NATIVE_SMART_ID,
+    ])
+    module.validate_args(args)
+    monkeypatch.setattr(module, "resolve_client2_availability", lambda *args, **kwargs: native)
+    bind = "198.51.100.241"
+    ports = {"client2_tcp": 32000, "client2_udp": 32001, "client2_ec": 32002}
+    monkeypatch.setattr(module, "choose_distinct_ports", lambda address: ports if address == bind else {})
+    next_port = iter(range(42000, 42000 + attempt_count))
+    monkeypatch.setattr(module, "choose_server_port_block", lambda address, used: next(next_port))
+    config = module.prepare_amule_profile(tmp_path, "profile")
+    calls = []
+    listeners = []
+
+    class Listener:
+        def __init__(self, endpoint):
+            self.endpoint = endpoint
+            self.closed = False
+            listeners.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+    def stock_profile(seed, root, shares, profile_id):
+        share, = shares
+        assert Path(share).parent == root
+        module.live_common.write_preferences_dat(config["config_dir"] / "preferences.dat")
+        module.live_common.write_utf16_ini_text(config["config_dir"] / "preferences.ini", "[eMule]\n")
+        return config
+
+    monkeypatch.setattr(module.socket, "create_server", Listener)
+    monkeypatch.setattr(module, "prepare_amule_profile", lambda *args: config)
+    monkeypatch.setattr(module.live_common, "prepare_scenario_profile", stock_profile)
+    monkeypatch.setattr(module.live_common, "launch_app", lambda *args, **kwargs: calls.append("launch stock"))
+    monkeypatch.setattr(module.live_common, "close_app_cleanly", lambda app: calls.append("stop stock"))
+    monkeypatch.setattr(module.amule_client, "launch_daemon", lambda *args: calls.append("launch amule"))
+
+    def stop_amule(app, command, **kwargs):
+        assert command == control
+        calls.append("stop amule")
+        return {"already_exited": False, "return_code": 0}
+
+    monkeypatch.setattr(module.amule_client, "shutdown_daemon", stop_amule)
+
+    def observe(owned, **inputs):
+        assert owned == listeners
+        assert [listener.endpoint for listener in owned] == [(bind, 42000 + i) for i in range(attempt_count)]
+        assert inputs["identity"] == identity
+        assert inputs["expected_user_hash"] == module.native_network_user_hash(config["config_dir"], identity)
+        assert inputs["expected_shared_size"] == 4097
+        _, digest, _ = file_digests(tmp_path / module.NATIVE_SMART_ID / "share" / "smart-id-offer.bin")
+        assert inputs["expected_shared_hash"].hex() == digest
+        inputs["transcript"].append({"assignedId": 0})
+
+    monkeypatch.setattr(native_server_login, "observe_smart_id_assignments", observe)
+    results = {}
+    module.observe_native_smart_id(
+        SimpleNamespace(workspace_root=tmp_path, source_artifacts_dir=tmp_path), args, tmp_path, bind, results,
+    )
+    product = "amule" if identity == "amule" else "stock"
+    assert calls == [f"launch {product}", f"stop {product}"]
+    assert all(listener.closed for listener in listeners)
+    evidence = results["nativeSmartId"]
+    assert evidence["sourceBuildReceiptVerified"] == (identity == "amule")
+    assert evidence["executableSha256"] == module.file_sha256(executable)
+    assert evidence["cleanup"]["ok"] is True
+    assert evidence["attempts"] == [{"assignedId": 0}]
+    server_met = config["config_dir"] / "server.met"
+    assert evidence["serverMetSha256"] == module.file_sha256(server_met)
+    actual_entries = module.mfc_profile_import.parse_server_met(server_met)
+    assert [row["port"] for row in actual_entries] == list(range(42000, 42000 + attempt_count))
+    preferences_file = config["config_dir"] / ("amule.conf" if identity == "amule" else "preferences.ini")
+    preferences = module.read_ini_text(preferences_file)
+    assert all(setting in preferences.splitlines() for setting in (
+        "SmartIdCheck=1", "SafeServerConnect=1", "Reconnect=1", "Scoresystem=0", "Serverlist=0",
+    ))
+
+
+def test_native_smart_id_rejects_managed_server_and_manual_bind_options() -> None:
+    module = load_suite_module()
+    base = ["--lan-bind-addr", "127.0.0.1", "--transfer-scenario", module.NATIVE_SMART_ID]
+    with pytest.raises(ValueError, match="separate stock eMule or aMule"):
+        module.validate_args(module.parse_args(base))
+    for override in ("--p2p-bind-interface-address", "--ed2k-server-connect-address", "--ed2k-server-exe"):
+        with pytest.raises(ValueError, match="owns the isolated test address and scripted server endpoints"):
+            module.validate_args(module.parse_args([*base, "--client2-identity", "stock_emule", override, "x"]))
+
+
 @pytest.mark.parametrize("disconnected", [False, True])
 def test_observe_native_peer_browse_matches_endpoint_and_fixture(
     monkeypatch: pytest.MonkeyPatch, disconnected: bool,

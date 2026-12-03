@@ -6,6 +6,7 @@ import struct
 import time
 from collections.abc import Sequence
 from ipaddress import IPv4Address
+from select import select
 
 from emule_test_harness import ed2k_wire as wire
 
@@ -67,9 +68,18 @@ def send_assignment(
     return identity, frame
 
 
+def smart_id_assignments(identity: str) -> tuple[int | None, ...]:
+    """Return the seeded HighID, zero, and expected LowID attempts for an oracle."""
+    if identity not in ("stock_emule", "amule"):
+        raise ValueError("Smart ID witness requires stock eMule or official aMule")
+    # Stock and aMule exhaust different armed budgets. Zero consumes one slot.
+    return (None, 0, 1, 2) if identity == "stock_emule" else (None, 0, 1, 2, 3)
+
+
 def observe_smart_id_assignments(
     listeners: Sequence[socket.socket], *, identity: str, expected_user_hash: bytes,
-    expected_shared_hash: bytes, timeout_seconds: float,
+    expected_shared_hash: bytes, timeout_seconds: float, expected_shared_size: int | None = None,
+    transcript: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """Drive an expected Smart ID sequence over prebound fixture listeners.
 
@@ -79,15 +89,11 @@ def observe_smart_id_assignments(
     clean EOF on each socket. A deadline expiry fails the fixture and cannot
     count as a refused login. Native qualification requires a separate run.
     """
-    if identity not in ("stock_emule", "amule"):
-        raise ValueError("Smart ID witness requires stock eMule or official aMule")
+    assignments = smart_id_assignments(identity)
     if len(expected_user_hash) != 16 or len(expected_shared_hash) != 16:
         raise ValueError("Smart ID witness requires 16-byte login and shared file hashes")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("Smart ID witness requires a positive finite deadline")
-    # Stock and aMule exhaust different armed budgets. Zero consumes one slot.
-    lows = (1, 2) if identity == "stock_emule" else (1, 2, 3)
-    assignments = (None, 0, *lows)
     endpoints = [listener.getsockname()[:2] for listener in listeners]
     addresses = {IPv4Address(host) for host, _ in endpoints}
     if (
@@ -97,39 +103,55 @@ def observe_smart_id_assignments(
     ):
         raise ValueError("Smart ID witness needs distinct listeners on one private IPv4 address in server-list order")
     deadline = time.monotonic() + timeout_seconds
-    transcript = []
+    transcript = [] if transcript is None else transcript
     share_hex = expected_shared_hash.hex()
     for index, (listener, endpoint, assigned_id) in enumerate(zip(listeners, endpoints, assignments, strict=True)):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Smart ID witness exceeded its login deadline")
-        listener.settimeout(remaining)
-        stream, _ = listener.accept()
+        ready, _, _ = select(listeners[index:], [], [], remaining)
+        if not ready:
+            raise TimeoutError(f"Smart ID witness did not reach server attempt {index + 1}")
+        if ready != [listener]:
+            raise wire.Ed2kWireError(
+                f"Unexpected server connection order at Smart ID attempt {index + 1}: "
+                f"{[candidate.getsockname() for candidate in ready]!r}"
+            )
+        stream, peer = listener.accept()
         # No new login can linger queued on an endpoint this scenario has used.
         listener.close()
         with stream:
-            _, assignment = send_assignment(
+            login, assignment = send_assignment(
                 stream, deadline, expected_user_hash=expected_user_hash, flags=0, assigned_id=assigned_id,
             )
             sent_at = time.monotonic()
             should_accept = index in (0, len(assignments) - 1)
+            receipt = {
+                "serverEndpoint": f"{endpoint[0]}:{endpoint[1]}",
+                "clientEndpoint": f"{peer[0]}:{peer[1]}",
+                "loginUserHash": login["user_hash"],
+                "assignedId": struct.unpack_from("<I", assignment, 6)[0],
+                "assignmentFrameHex": assignment.hex(),
+                "expectedAcceptance": should_accept,
+            }
+            transcript.append(receipt)
             offer_frame = None
             while (received := receive_frame(stream, deadline, allow_eof=True)) is not None:
                 raw, frame = received
                 if frame.opcode == wire.OP_OFFERFILES and any(
                     offer["fileHash"] == share_hex
+                    and (expected_shared_size is None or (
+                        offer["sizeHigh"] is None and offer["sizeLow"] == expected_shared_size
+                    ))
                     for offer in wire.decode_offer_files(frame.payload)
                 ):
                     offer_frame = raw.hex()
                     break
-            if should_accept != (offer_frame is not None):
-                raise wire.Ed2kWireError(f"Unexpected acceptance at Smart ID server attempt {index + 1}")
-            transcript.append({
-                "serverEndpoint": f"{endpoint[0]}:{endpoint[1]}",
-                "assignedId": struct.unpack_from("<I", assignment, 6)[0],
-                "assignmentFrameHex": assignment.hex(),
+            receipt.update({
                 "socketClosedWithoutOffer": offer_frame is None,
                 "offerFrameHex": offer_frame,
                 "observationSeconds": time.monotonic() - sent_at,
             })
+            if should_accept != (offer_frame is not None):
+                raise wire.Ed2kWireError(f"Unexpected acceptance at Smart ID server attempt {index + 1}")
     return transcript
