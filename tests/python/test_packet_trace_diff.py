@@ -222,6 +222,30 @@ def test_kad_opcode_coverage_flags_oracle_sent_gap() -> None:
     assert gap["opcodeName"] == "KADEMLIA2_PUBLISH_KEY_REQ"  # static table name
 
 
+@pytest.mark.parametrize(
+    "opcode, name",
+    [("0x40", "KADEMLIA_PUBLISH_REQ"), ("0x48", "KADEMLIA_PUBLISH_RES")],
+)
+def test_kad_opcode_coverage_treats_legacy_source_publish_as_kad2(opcode: str, name: str) -> None:
+    from emule_test_harness import packet_trace_diff as ptd
+
+    oracle_sent = ptd.kad_records([_kad(opcode, "send")])
+    missing = ptd.kad_opcode_coverage([], oracle_sent)
+    assert missing["oracleOk"] is False
+    assert missing["expectedOnlyEmule"] == []
+    assert [(row["opcodeHex"], row["opcodeName"]) for row in missing["onlyEmuleSentGaps"]] == [(opcode, name)]
+
+    rust_received = ptd.kad_records([_kad(int(opcode, 16), "recv")])
+    shared = ptd.kad_opcode_coverage(rust_received, oracle_sent)
+    assert shared["ok"] is True
+    assert shared["oracleOk"] is True
+    assert shared["combined"]["shared"][0]["opcodeName"] == name
+
+    received_only = ptd.kad_opcode_coverage([], ptd.kad_records([_kad(opcode, "recv")]))
+    assert received_only["oracleOk"] is True
+    assert [row["opcodeHex"] for row in received_only["onlyEmuleReceivedOnly"]] == [opcode]
+
+
 def test_kad_opcode_coverage_recv_only_oracle_opcode_is_noise_not_gap() -> None:
     # An opcode MFC merely RECEIVED is network-driven (whatever peers throw at
     # it), not a rust parity gap; it is reported separately, not failed.
