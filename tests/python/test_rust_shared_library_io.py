@@ -2096,7 +2096,7 @@ def test_dynamic_reload_checkpoints_running_progress(
 @pytest.mark.parametrize("library_files,larger_host,persistence_policy", [
     (50_000, False, None), (100_000, False, None), (100_000, True, "candidate-eight"),
 ])
-@pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "wrong-cpu", "preflight",
+@pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight",
                                    "preparation-oom", "campaign-failure"])
 def test_container_campaign_measures_preparation_and_requires_campaign_acceptance(
     tmp_path, monkeypatch, fault, library_files, larger_host, persistence_policy,
@@ -2112,7 +2112,8 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     source.mkdir()
     args = SimpleNamespace(native_root=native, report_root=output / "reports", archive=archive,
                            rust_repo=source, source_sha="a" * 40, version="0.1.0-beta.2", library_files=library_files,
-                           larger_host=larger_host, persistence_policy=persistence_policy)
+                           larger_host=larger_host, persistence_policy=persistence_policy,
+                           hosted_disk_preflight=fault == "disk")
     monkeypatch.setattr(subject.sys, "platform", "linux")
     monkeypatch.setattr(subject, "get_workspace_output_root", lambda: output)
     monkeypatch.setattr(subject, "get_required_emule_workspace_root", lambda: tmp_path / "workspace")
@@ -2193,8 +2194,11 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     monkeypatch.setattr(subject, "run_coupled_preflight", preflight)
     monkeypatch.setattr(subject, "prepare_fixture", prepare)
     monkeypatch.setattr(subject, "run_campaign", campaign)
-    if fault in {"missing-budget", "wrong-budget", "wrong-cpu"}:
-        with pytest.raises(RuntimeError, match="kernel limits"):
+    if fault == "disk":
+        monkeypatch.setattr(subject.shutil, "disk_usage", lambda _path: SimpleNamespace(free=expected_spec.total_bytes))
+    if fault in {"missing-budget", "wrong-budget", "wrong-cpu", "disk"}:
+        match = "fixture and working data" if fault == "disk" else "kernel limits"
+        with pytest.raises(RuntimeError, match=match):
             subject.run_container_campaign(args)
         assert stages == []
     elif fault == "preflight":
@@ -2209,10 +2213,12 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     assert retained["status"] == ("passed" if fault == "none" else "failed")
     assert retained["acceptance"]["ok"] is (fault == "none")
     assert retained["capacityTarget"] == {"libraryFiles": library_files, "memoryBytes": expected_memory, "retainedJobs": 100_000}
+    if fault == "disk":
+        assert retained["hostedDiskPreflight"]["admitted"] is False
     if persistence_policy is None:
         assert "persistencePolicy" not in retained
     else:
-        observed = fault not in {"missing-budget", "wrong-budget", "wrong-cpu", "preflight"}
+        observed = fault not in {"missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight"}
         policy = retained["persistencePolicy"]
         assert policy["requested"] == persistence_policy
         assert policy["verified"] is observed

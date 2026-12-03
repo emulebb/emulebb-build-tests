@@ -182,11 +182,41 @@ def test_listener_receipt_wrong_endpoint_fails_before_connecting(tmp_path, monke
         module.verify_listener_receipt(tmp_path, "http://127.0.0.1:32123")
 
 
-def test_source_revision_prefers_ci_revision(tmp_path: Path, monkeypatch) -> None:
+def test_source_revision_prefers_replay_checkout(tmp_path: Path, monkeypatch) -> None:
     module = load_module()
     monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw:
+                        module.subprocess.CompletedProcess(a, 0, stdout="b" * 40 + "\n"))
 
-    assert module.source_revision(tmp_path) == "a" * 40
+    assert module.source_revision(tmp_path) == "b" * 40
+
+
+def test_category_reopen_replay_retains_only_the_selected_phase(tmp_path, monkeypatch):
+    module = load_module()
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    source = workspace / "repos/emulebb-rust"
+    source.mkdir(parents=True)
+    executable = module.staged_executable(output)
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"test executable")
+    monkeypatch.setattr(module, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(module, "get_workspace_output_root", lambda: output)
+    observed = {}
+
+    def replay(**kwargs):
+        observed.update(kwargs)
+        return {"status": "passed", "teardown": "graceful"}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("The full conformance profile was created during replay")
+
+    monkeypatch.setattr(module, "run_category_persistence_phase", replay)
+    monkeypatch.setattr(module.rust_client, "write_rust_profile", forbidden)
+    assert module.main(["--rust-repo", str(source), "--category-reopen-only"]) == 0
+    assert observed["executable"] == executable
+    report = json.loads(next(output.glob("reports/rust-rest-openapi-ci/*/report.json")).read_text())
+    assert report["scope"] == "category-reopen" and "conformance" not in report
+    assert report["categoryPersistencePhase"] == {"status": "passed", "teardown": "graceful"}
 
 
 def test_main_rejects_nonpositive_ready_timeout() -> None:

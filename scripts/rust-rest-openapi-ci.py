@@ -1812,11 +1812,8 @@ def sha256_file(path: Path) -> str:
 
 
 def source_revision(rust_repo: Path) -> str:
-    """Returns the CI revision, falling back to the checked-out Rust HEAD."""
+    """Identify the checkout, which can differ from the dispatch workflow's SHA."""
 
-    ci_revision = os.environ.get("GITHUB_SHA", "").strip()
-    if ci_revision:
-        return ci_revision
     completed = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=rust_repo,
@@ -1824,7 +1821,9 @@ def source_revision(rust_repo: Path) -> str:
         text=True,
         check=False,
     )
-    return completed.stdout.strip() if completed.returncode == 0 else "unknown"
+    if completed.returncode == 0:
+        return completed.stdout.strip()
+    return os.environ.get("GITHUB_SHA", "").strip() or "unknown"
 
 
 def write_report(path: Path, report: dict[str, Any]) -> None:
@@ -1834,7 +1833,8 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
 
 def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None = None,
                  openapi_contract: Path | None = None,
-                 registered_stage: bool = False) -> tuple[dict[str, Any], Path]:
+                 registered_stage: bool = False,
+                 category_reopen_only: bool = False) -> tuple[dict[str, Any], Path]:
     workspace_root = get_required_emule_workspace_root()
     output_root = get_workspace_output_root()
     rust_repo = (rust_repo or workspace_root / "repos" / "emulebb-rust").resolve()
@@ -1856,12 +1856,46 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_root = output_root / "reports" / "rust-rest-openapi-ci" / run_id
     profile_dir = output_root / "profiles" / "rust-rest-openapi-ci" / run_id
-    contract_shared_root = profile_dir / "contract-shared-root"
     report_path = run_root / "report.json"
+    report: dict[str, Any] = {
+        "schema": "emulebb.rust-rest-openapi-ci.v1",
+        "runId": run_id,
+        "status": "failed",
+        "scope": "category-reopen" if category_reopen_only else "full",
+        "networkMode": "local-disabled",
+        "restLoopback": True,
+        "sourceRevision": source_revision(rust_repo),
+        "sourcePath": str(rust_repo),
+        "openapiContract": str(openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH),
+        "executableSha256": sha256_file(executable),
+    }
+    if identity:
+        report["sourceRevision"] = identity["source"]["revision"]
+        report["runtimeStageReceipt"] = identity["receipt"]
+        report["runtimeStageTarget"] = identity["target"]
+        report["workstream"] = identity["workstream"]
+    if category_reopen_only:
+        report["networkMode"] = "loopback-direct-local-only"
+        report["teardown"] = "unconfirmed"
+        try:
+            phase = run_category_persistence_phase(
+                executable=executable, rust_repo=rust_repo, root=profile_dir / "category-persistence-phase",
+                openapi_contract=openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH,
+            )
+            report.update(status="passed", categoryPersistencePhase=phase, teardown=phase["teardown"])
+        except CategoryPersistenceError as exc:
+            report["categoryPersistencePhase"] = exc.evidence
+            report["teardown"] = "graceful" if exc.evidence["gracefulTeardown"] else "unconfirmed"
+            report["error"] = str(exc)
+        except Exception as exc:  # noqa: BLE001 - keep the replay verdict on fixture setup failure
+            report["error"] = f"{type(exc).__name__}: {exc}"
+        write_report(report_path, report)
+        return report, report_path
+
+    contract_shared_root = profile_dir / "contract-shared-root"
     daemon_log = run_root / "daemon.log"
     port = choose_loopback_port()
     base_url = f"http://{REST_ADDR}:{port}"
-
     rust_client.write_rust_profile(
         profile_dir,
         rust_repo=rust_repo,
@@ -1881,23 +1915,6 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
         "network.autoConnect": False, "network.servers.autoReconnect": False,
         "network.ed2kEnabled": False, "network.kadEnabled": False,
     })
-
-    report: dict[str, Any] = {
-        "schema": "emulebb.rust-rest-openapi-ci.v1",
-        "runId": run_id,
-        "status": "failed",
-        "networkMode": "local-disabled",
-        "restLoopback": True,
-        "sourceRevision": source_revision(rust_repo),
-        "sourcePath": str(rust_repo),
-        "openapiContract": str(openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH),
-        "executableSha256": sha256_file(executable),
-    }
-    if identity:
-        report["sourceRevision"] = identity["source"]["revision"]
-        report["runtimeStageReceipt"] = identity["receipt"]
-        report["runtimeStageTarget"] = identity["target"]
-        report["workstream"] = identity["workstream"]
     run_root.mkdir(parents=True, exist_ok=True)
     handle = daemon_log.open("w", encoding="utf-8", newline="\n")
     process = None
@@ -1999,6 +2016,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rust-repo", type=Path)
     parser.add_argument("--openapi-contract", type=Path)
     parser.add_argument("--registered-stage", action="store_true")
+    parser.add_argument("--category-reopen-only", action="store_true",
+                        help="Replay the category persistence phase without full REST conformance.")
     args = parser.parse_args(argv)
     if args.ready_timeout_seconds <= 0:
         raise ValueError("--ready-timeout-seconds must be positive.")
@@ -2009,6 +2028,8 @@ def main(argv: list[str] | None = None) -> int:
         selected["openapi_contract"] = args.openapi_contract
     if args.registered_stage:
         selected["registered_stage"] = True
+    if args.category_reopen_only:
+        selected["category_reopen_only"] = True
     report, report_path = run_campaign(ready_timeout_seconds=args.ready_timeout_seconds, **selected)
     print(json.dumps({"report": str(report_path), "status": report["status"], "teardown": report["teardown"]}))
     return 0 if report["status"] == "passed" else 1

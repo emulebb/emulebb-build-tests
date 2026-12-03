@@ -74,6 +74,7 @@ STARTUP_SHARED_CATALOG_COHORT = 200
 CATALOG_HYDRATION_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_LAN_STARTUP_TIMEOUT_SECONDS = 5 * 60
 DEFAULT_OFFERFILES_SCALE_TIMEOUT_SECONDS = 3 * 60 * 60
+HOSTED_LIBRARY_DISK_RESERVE_BYTES = 2 * 1024 ** 3
 STATUS_LATENCY_LIMIT_SECONDS = 10.0
 LIBRARY_FILES_PROBE_PATH = "/library/files?view=shared&limit=1&countTotal=true"
 LIBRARY_FILE_SORTS = (
@@ -4801,6 +4802,18 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         before = rust_cgroup_budget.sample_budget()
         if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes, cpus=cpus):
             raise RuntimeError("Container campaign kernel limits do not match the required budget")
+        if args.hosted_disk_preflight:
+            # WHY: the runner's advertised SSD does not describe the free space
+            # on the Docker volume after the archive and runtime image arrive.
+            reserve = HOSTED_LIBRARY_DISK_RESERVE_BYTES
+            disk = {"fixtureBytes": spec.total_bytes, "reserveBytes": reserve,
+                    "nativeFreeBytes": shutil.disk_usage(native).free,
+                    "reportFreeBytes": shutil.disk_usage(reports).free}
+            disk["admitted"] = (disk["nativeFreeBytes"] >= spec.total_bytes + reserve
+                                and disk["reportFreeBytes"] >= reserve)
+            result["hostedDiskPreflight"] = disk
+            if not disk["admitted"]:
+                raise RuntimeError("Hosted runner does not have space for the fixture and working data")
         package = load_script_module("shared_library_portable_package", "smoke-rust-release-package.py")
         manifest = package._verify_package_manifest(
             archive, args.source_sha, args.version, "x86_64-unknown-linux-gnu",
@@ -4887,6 +4900,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Select and verify the coupled receiver's qualification policy")
     container.add_argument("--larger-host", action="store_true",
                            help="Use 4 GiB and eight CPUs with the 100000-file policy comparison")
+    container.add_argument("--hosted-disk-preflight", action="store_true",
+                           help="Reserve working space in the measured Docker volume before extracting the archive")
     heap = subparsers.add_parser("container-heap-profile", help="diagnostic copied-profile watcher replay; never workload qualification")
     heap.add_argument("--archive", type=Path, required=True)
     heap.add_argument("--source-sha", required=True)
