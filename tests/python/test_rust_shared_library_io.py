@@ -266,6 +266,47 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
     assert evidence["receiverProcess"]["sampleCount"] == 2
 
 
+@pytest.mark.parametrize("admission_fails", [False, True])
+def test_coupled_watcher_requires_durable_admission_and_cleans_up(
+    tmp_path, monkeypatch, admission_fails,
+):
+    watch_root = tmp_path / "watched"
+    watch_root.mkdir()
+    probe = watch_root / "_watcher-probe-v2" / "watch-probe-coupled.bin"
+    assert not probe.exists()
+    key = subject._normalized_path_key(probe)
+    calls = []
+
+    def rows(_profile):
+        if probe.exists() and not admission_fails:
+            return {key: {"completed": 1, "md4Acquired": 1, "aichAcquired": 1}}
+        return {}
+
+    def observe():
+        calls.append(probe.exists())
+        return {"verifiedBytes": 64 if probe.exists() else 0}
+
+    def wait(check, **_options):
+        value = check()
+        if value is None:
+            raise TimeoutError("fixture admission failed")
+        return value
+
+    monkeypatch.setattr(subject, "_watcher_database_rows", rows)
+    monkeypatch.setattr(subject.rust_local_ed2k, "wait_for", wait)
+    arguments = dict(run_root=tmp_path, watch_root=watch_root, profile_dir=tmp_path,
+                     observe=observe, timeout_seconds=1)
+    if admission_fails:
+        with pytest.raises(TimeoutError):
+            subject.verify_coupled_watcher(**arguments)
+    else:
+        evidence = subject.verify_coupled_watcher(**arguments)
+        assert evidence == {"verifiedBytesBefore": 0, "verifiedBytesAfter": 64,
+                            "watcherRemovalVerified": True}
+    assert calls == [False, True]
+    assert not probe.exists()
+
+
 def cgroup_files(tmp_path):
     import os
 
@@ -408,6 +449,31 @@ def test_initial_profile_seeds_retained_jobs_before_the_daemon_launches(tmp_path
     assert subject.start_daemon(SimpleNamespace(rust_repo=rust_repo), profile, tmp_path / "log", 20017,
                                 retained_downloads=1000, trace_metadata=trace_metadata) == "launched"
     assert dict(subject.os.environ) == inherited
+
+
+def test_coupled_kad_profile_uses_seedless_plaintext_loopback(tmp_path, monkeypatch):
+    profile = tmp_path / "receiver"
+    paths = SimpleNamespace(rust_repo=tmp_path)
+    written = {}
+    saved = {}
+    monkeypatch.setattr(subject.rust_client, "write_rust_profile",
+                        lambda _path, **options: written.update(options))
+    monkeypatch.setattr(subject.rust_metadata, "edit_app_settings",
+                        lambda _repo, _db, values: saved.update(values))
+    monkeypatch.setattr(subject, "start_configured_daemon",
+                        lambda *args, **kwargs: kwargs["process_env"])
+    env = subject.start_daemon(
+        paths, profile, tmp_path / "receiver.log", 20017,
+        p2p_bind_ip="127.0.0.1", coupled_kad=True,
+    )
+    assert saved["network.kadEnabled"] is True
+    assert written["local_only_discovery"] is True and written["kad_bootstrap_nodes"] == []
+    assert written["settings"]["network.p2p.udpPort"] == subject.COUPLED_KAD_PORT
+    assert written["settings"]["security.obfuscationEnabled"] is False
+    assert "emulebb_core::persistence_owner::kad=debug" in env["RUST_LOG"]
+    with pytest.raises(ValueError, match="loopback"):
+        subject.start_daemon(paths, profile, tmp_path / "receiver.log", 20017,
+                             p2p_bind_ip="192.0.2.1", coupled_kad=True)
 
 
 @pytest.fixture
@@ -2020,7 +2086,8 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         return paths.reports_root / "full.json", {"status": "passed" if ok else "failed", "acceptance": {"ok": ok}}
     controller = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=35_000_000))
     monkeypatch.setattr(subject, "_load_psutil", lambda: SimpleNamespace(Process=lambda _pid: controller))
-    def preflight(paths, run_root, evidence):
+    def preflight(paths, run_root, evidence, *, prove_kad):
+        assert prove_kad is True
         stages.append("preflight")
         assert run_root == native / "preflight" and not run_root.is_relative_to(paths.scenario_root)
         evidence["status"] = "failed" if fault == "preflight" else "passed"

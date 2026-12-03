@@ -19,6 +19,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
+from itertools import islice
 from pathlib import Path
 from typing import Callable
 
@@ -35,6 +36,7 @@ from . import (
     rust_shared_library_fixture as fixture,
     rust_shared_library_storage as storage,
 )
+from .rust_shared_library_kad import CoupledKadPublications, summarize_database_work
 from .paths import (
     get_required_emule_workspace_root,
     get_workspace_output_root,
@@ -57,6 +59,7 @@ OWNER_SCHEMA = "emulebb.rust-shared-library-io-owner.v1"
 FIXTURE_SCHEMA = fixture.FIXTURE_SCHEMA
 API_KEY = "rust-shared-library-io-local-only-key"
 COUPLED_P2P_IP = "127.0.0.1"
+COUPLED_KAD_PORT = 20020
 DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60
 DEFAULT_WATCHER_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_WATCHER_POLL_SECONDS = 0.5
@@ -1345,6 +1348,49 @@ class _MissingHashingOverlap(RuntimeError):
     """The complete transfer lifecycle passed without concurrent hashing."""
 
 
+def verify_coupled_watcher(
+    *, run_root: Path, watch_root: Path, profile_dir: Path,
+    observe: Callable[[], dict[str, object]], timeout_seconds: float,
+) -> dict[str, object]:
+    """Witness a watched file's durable admission and removal during the transfer."""
+    deadline = time.monotonic() + timeout_seconds
+    staged = run_root / "watch-probe-coupled.bin"
+    probe_dir = watch_root / "_watcher-probe-v2"
+    probe_dir.mkdir(exist_ok=True)
+    probe = probe_dir / staged.name
+    if probe.exists():
+        raise RuntimeError("coupled watcher probe already exists in the fresh fixture")
+    key = _normalized_path_key(probe)
+    staged.write_bytes(b"foundation coupled watcher evidence\n" * 1024)
+    before = observe()
+    staged.replace(probe)
+    try:
+        def admitted_with_progress() -> dict[str, object] | None:
+            row = _watcher_database_rows(profile_dir).get(key)
+            progress = observe()
+            if (row and row["completed"] == 1 and row["md4Acquired"] == 1
+                    and row["aichAcquired"] == 1
+                    and progress["verifiedBytes"] > before["verifiedBytes"]):
+                return progress
+            return None
+
+        advanced = rust_local_ed2k.wait_for(
+            admitted_with_progress, timeout_seconds=max(0, deadline - time.monotonic()),
+            interval_seconds=0.5, description="watched-file admission during verified transfer progress",
+            retry_exceptions=(sqlite3.OperationalError,),
+        )
+    finally:
+        probe.unlink(missing_ok=True)
+    rust_local_ed2k.wait_for(
+        lambda: True if key not in _watcher_database_rows(profile_dir) else None,
+        timeout_seconds=max(0, deadline - time.monotonic()), interval_seconds=0.5,
+        description="watched-file removal without an explicit scan",
+        retry_exceptions=(sqlite3.OperationalError,),
+    )
+    return {"verifiedBytesBefore": before["verifiedBytes"],
+            "verifiedBytesAfter": advanced["verifiedBytes"], "watcherRemovalVerified": True}
+
+
 def run_coupled_reload(
     *, paths: HarnessPaths, run_root: Path, profile_dir: Path, client: RestClient,
     process: subprocess.Popen[str], sampler: ProcessSampler,
@@ -1353,6 +1399,8 @@ def run_coupled_reload(
     before_scan: Callable[[], None] | None = None,
     poll_upload_lists: bool = False,
     require_hashing_overlap: bool = True,
+    kad_publications: CoupledKadPublications | None = None,
+    watch_root: Path | None = None,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1408,7 +1456,7 @@ def run_coupled_reload(
         payload = native._write_transfer_payload(payload_path, 64 * 1024 * 1024,
                                                  identity=b"foundation-coupled-scan")
         ip = COUPLED_P2P_IP
-        ports: set[int] = {20019, 20020}
+        ports: set[int] = {20019, COUPLED_KAD_PORT}
         source_tcp = native._available_unique_port(ports, host=ip)
         source_udp = native._available_unique_port(ports, host=ip, socket_type=socket.SOCK_DGRAM)
         source_rest = choose_loopback_port()
@@ -1439,6 +1487,9 @@ def run_coupled_reload(
             activated = native.request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
             evidence["networkActivation"][label] = activated
             rust_openapi_responses.validate_openapi_schema(openapi, acknowledgement_schema, activated)
+        if kad_publications is not None:
+            client.request("POST", "/kad/operations/start", {})
+            evidence["kadReadiness"] = kad_publications.prove_ready()
         published = rust_local_ed2k.publish_shared_tree(
             source_client.base_url.removesuffix("/api/v1"), API_KEY,
             root=payload_path.parent, file_name=payload_path.name, timeout_seconds=min(120, remaining()),
@@ -1456,9 +1507,14 @@ def run_coupled_reload(
         native._start_parallel_job(base_url, job_id, start_attempts, api_key=API_KEY)
         previous_hashing_bytes = None
         last_print = 0.0
+        last_library_probe = 0.0
+        if watch_root is not None:
+            evidence["libraryPaging"] = {"completedTraversals": 0, "duringHashing": 0}
+        if kad_publications is not None:
+            evidence["kadSamplesDuringHashing"] = 0
 
         def observe(progress: dict[str, object]) -> dict[str, object]:
-            nonlocal previous_hashing_bytes, last_print
+            nonlocal previous_hashing_bytes, last_print, last_library_probe
             source_sampler.maybe_sample()
             sampler.maybe_sample()
             row = read(f"/downloads/{job_id}")
@@ -1480,6 +1536,31 @@ def run_coupled_reload(
                         "residentMemory": resources.get("residentMemory"),
                         "concurrency": resources.get("concurrency")}
             evidence["latest"] = observed
+            if 0 < observed["presentBytes"] < payload["sizeBytes"]:
+                sampled_kad = traversed_pages = False
+                if kad_publications is not None:
+                    sample = kad_publications.sample()
+                    sampled_kad = bool(sample) and all(
+                        family["acked"] > 0 for family in sample["families"].values()
+                    )
+                if watch_root is not None and time.monotonic() - last_library_probe >= 2.0:
+                    started = time.monotonic()
+                    # Require an actual continuation page through the canonical cursor helper.
+                    rows = rust_rest_contract.iter_library_files(read, view="shared", limit=50)
+                    if len(list(islice(rows, 51))) != 51:
+                        raise RuntimeError("coupled library traversal did not reach page two")
+                    paging = evidence["libraryPaging"]
+                    paging["completedTraversals"] += 1
+                    paging["maxSeconds"] = max(paging.get("maxSeconds", 0), time.monotonic() - started)
+                    last_library_probe = time.monotonic()
+                    traversed_pages = True
+                if observed["activeHashCount"] > 0 and (sampled_kad or traversed_pages):
+                    after_probe = compact_progress(read("/library/scan"))
+                    if int(after_probe.get("activeHashCount") or 0) > 0:
+                        if sampled_kad:
+                            evidence["kadSamplesDuringHashing"] += 1
+                        if traversed_pages:
+                            evidence["libraryPaging"]["duringHashing"] += 1
             if observed["activeHashCount"] > 0:
                 if previous_hashing_bytes is not None and observed["presentBytes"] > previous_hashing_bytes:
                     evidence["overlapObservations"] += 1
@@ -1497,6 +1578,11 @@ def run_coupled_reload(
             timeout_seconds=min(120, remaining()), interval_seconds=0.5,
             description="coupled payload byte progress before scan", retry_exceptions=(),
         )
+        if watch_root is not None:
+            evidence["watcherDuringPayload"] = verify_coupled_watcher(
+                run_root=run_root, watch_root=watch_root, profile_dir=profile_dir,
+                observe=lambda: observe({}), timeout_seconds=min(40, remaining()),
+            )
         if before_scan is not None:
             before_scan()
         if "completion_logs" in reload_args:
@@ -1566,6 +1652,8 @@ def run_coupled_reload(
         raise
     finally:
         try:
+            if kad_publications is not None:
+                evidence["kadPublications"] = kad_publications.evidence()
             if upload_poller is not None:
                 evidence["uploadListPolling"] = upload_poller.finish()
         finally:
@@ -1583,7 +1671,7 @@ def run_coupled_reload(
 
 def run_coupled_preflight(
     paths: HarnessPaths, run_root: Path, evidence: dict[str, object], *,
-    poll_upload_lists: bool = False,
+    poll_upload_lists: bool = False, prove_kad: bool = False,
 ) -> None:
     """Prove native wiring and strict overlap rejection before preparing the library.
 
@@ -1596,16 +1684,20 @@ def run_coupled_preflight(
     process = client = sampler = None
     transfer_key = "transfer" if poll_upload_lists else "negativeControl"
     evidence.update(status="running", **{transfer_key: {}})
+    kad_publications = CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT)) if prove_kad else None
+    kad_options = {"coupled_kad": True} if prove_kad else {}
     try:
         process, client, sampler = start_daemon(
             paths, profile, run_root / "receiver.log", choose_loopback_port(),
             retained_downloads=RETAINED_DOWNLOAD_EXPECTED["downloadJobs"], p2p_bind_ip=COUPLED_P2P_IP,
+            **kad_options,
         )
         try:
             run_coupled_reload(
                 paths=paths, run_root=run_root, profile_dir=profile,
                 client=client, process=process, sampler=sampler, evidence=evidence[transfer_key],
                 poll_upload_lists=poll_upload_lists, require_hashing_overlap=not poll_upload_lists,
+                kad_publications=kad_publications,
                 receiver_log_path=run_root / "receiver.log",
                 reload_args={"label": "emptyLibraryPreflight", "disk_counter_key": None,
                              "expected_scanned": 0, "timeout_seconds": 600, "poll_seconds": 0.5},
@@ -1628,6 +1720,14 @@ def run_coupled_preflight(
     if evidence["receiverShutdown"].get("exitCode") != 0:
         evidence["status"] = "failed"
         raise RuntimeError("coupled preflight receiver did not stop gracefully")
+    if kad_publications is not None:
+        try:
+            evidence["kadPersisted"] = kad_publications.verify_persisted(
+                profile / rust_metadata.RUST_PROFILE_METADATA_FILE
+            )
+        except Exception:
+            evidence["status"] = "failed"
+            raise
 
 
 def run_mixed_transfer(paths: HarnessPaths) -> Path:
@@ -1646,8 +1746,10 @@ def run_mixed_transfer(paths: HarnessPaths) -> Path:
 def start_daemon(
     paths: HarnessPaths, profile_dir: Path, log_path: Path, port: int,
     *, retained_downloads: int = 0, trace_metadata: bool = False, heap_profile_dir: Path | None = None,
-    p2p_bind_ip: str | None = None,
+    p2p_bind_ip: str | None = None, coupled_kad: bool = False,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
+    if coupled_kad and p2p_bind_ip != COUPLED_P2P_IP:
+        raise ValueError("coupled Kad requires an IPv4 loopback receiver")
     rust_client.write_rust_profile(
         profile_dir,
         rust_repo=paths.rust_repo,
@@ -1656,26 +1758,31 @@ def start_daemon(
         api_key=API_KEY,
         local_only_discovery=True,
         replace_servers=True,
+        kad_bootstrap_nodes=[] if coupled_kad else None,
         settings={
             'storage.incomingDirectory': str(profile_dir / 'incoming'),
             'network.autoConnect': False,
             'network.nat.enabled': False,
             'sharing.scanOnStartup': False,
             **({'network.p2p.bindIp': p2p_bind_ip} if p2p_bind_ip is not None else {}),
+            **({'network.p2p.udpPort': COUPLED_KAD_PORT, 'security.obfuscationEnabled': False}
+               if coupled_kad else {}),
         },
     )
     rust_metadata.edit_app_settings(
         paths.rust_repo, profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE,
-        {"network.autoConnect": False, "network.ed2kEnabled": p2p_bind_ip is not None, "network.kadEnabled": False},
+        {"network.autoConnect": False, "network.ed2kEnabled": p2p_bind_ip is not None,
+         "network.kadEnabled": coupled_kad},
     )
     if retained_downloads:
         rust_metadata.seed_retained_download_scale(
             profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE, count=retained_downloads,
         )
-    process_env = None
+    process_env = os.environ.copy() if trace_metadata or coupled_kad else None
     if trace_metadata:
-        process_env = os.environ.copy()
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_metadata=debug,emulebb_core::shared_file_api=debug"
+    if coupled_kad:
+        process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_core::persistence_owner::kad=debug"
     return start_configured_daemon(
         paths,
         profile_dir,
@@ -3853,9 +3960,13 @@ def run_campaign(
         mutation_log = run_root / "mutation.log"
         log_paths.append(mutation_log)
         mutation_completion_logs = (profile_dir, reload_log_offsets(profile_dir))
+        kad_publications = (
+            CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT))
+            if memory_bytes is not None else None
+        )
         process, client, sampler = start_daemon(
             paths, profile_dir, mutation_log, choose_loopback_port(),
-            p2p_bind_ip=COUPLED_P2P_IP,
+            p2p_bind_ip=COUPLED_P2P_IP, coupled_kad=kad_publications is not None,
         )
         clients.append(client)
         samplers.append(sampler)
@@ -3867,6 +3978,8 @@ def run_campaign(
             receiver_log_path=mutation_log,
             before_scan=prepare_coupled_mutation,
             poll_upload_lists=True,
+            kad_publications=kad_publications,
+            watch_root=watch_root if kad_publications is not None else None,
             reload_args={"label": "onePercentMutation", "disk_counter_key": target.get("counterKey"),
                          "expected_scanned": spec.file_count, "timeout_seconds": remaining_seconds(),
                          "poll_seconds": args.poll_seconds, "completion_logs": mutation_completion_logs},
@@ -3898,9 +4011,17 @@ def run_campaign(
         changed["acceptance"]["ok"] = all(changed["acceptance"]["checks"].values())
         report["phases"].append(changed)
         sampler.maybe_sample(force=True)
+        shutdown_offset = mutation_log.stat().st_size if kad_publications is not None else 0
         report["mutationShutdown"] = stop_daemon(process, client)
         process = None
         client = None
+        if kad_publications is not None:
+            report["coupledTransfer"]["kadDatabaseWork"] = summarize_database_work(
+                mutation_log, shutdown_offset
+            )
+            report["coupledTransfer"]["kadPersisted"] = kad_publications.verify_persisted(
+                profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE
+            )
 
         final_log = run_root / "final-restart.log"
         log_paths.append(final_log)
@@ -3935,6 +4056,10 @@ def run_campaign(
         report["finalShutdown"] = stop_daemon(process, client)
         process = None
         client = None
+        if kad_publications is not None:
+            report["coupledTransfer"]["kadPersistedAfterRestart"] = kad_publications.verify_persisted(
+                profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE
+            )
 
         rest = rest_summary(clients)
         logs = watcher_log_summary(log_paths)
@@ -4021,6 +4146,26 @@ def run_campaign(
             "noRestErrors": rest["errorCount"] == 0,
             "withinTimeout": time.monotonic() - overall_started <= args.timeout_seconds,
         }
+        if kad_publications is not None:
+            coupled = report["coupledTransfer"]
+            database_work = coupled["kadDatabaseWork"]
+            steady_operations = database_work["steadyState"]["operations"]
+            global_checks.update(
+                kadPublicationWhileHashing=coupled["kadSamplesDuringHashing"] > 0,
+                libraryPagingWhileHashing=coupled["libraryPaging"]["duringHashing"] > 0,
+                watcherDuringVerifiedTransfer=coupled["watcherDuringPayload"]["watcherRemovalVerified"],
+                kadPersistenceSurvivedRestart=(
+                    coupled["kadPersisted"] == coupled["kadPersistedAfterRestart"]
+                ),
+                kadDatabaseWorkObserved=(
+                    any(row["succeeded"] > 0 for row in steady_operations.values())
+                    and all(
+                        phase["parseFailures"] == 0
+                        and all(row["failed"] == 0 for row in phase["operations"].values())
+                        for phase in database_work.values()
+                    )
+                ),
+            )
         report["acceptance"] = {
             "ok": all(phase_results)
             and all(watcher_results)
@@ -4509,7 +4654,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             staged_executable=executable,
         )
         result["coupledPreflight"] = {}
-        run_coupled_preflight(paths, native / "preflight", result["coupledPreflight"])
+        run_coupled_preflight(paths, native / "preflight", result["coupledPreflight"], prove_kad=True)
         # Docker's physical backing may be opaque. Retain the actual inventory;
         # this campaign qualifies resource limits and correctness, not SSD speed.
         controller = _load_psutil().Process(os.getpid())
