@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import jsonschema
@@ -13,6 +15,48 @@ from emule_test_harness import rust_shared_library_io as subject
 from emule_test_harness import rust_cgroup_budget as cgroup_budget
 from emule_test_harness import rust_shared_library_storage as storage
 from emule_test_harness import workspace_layout
+
+
+@pytest.mark.unit
+def test_upload_list_polling_reports_headers_separately_from_slow_body(monkeypatch):
+    seconds = 0.0
+    iteration = 0
+
+    def request(request, *, timeout):
+        nonlocal seconds, iteration
+        iteration += 1
+        if iteration == 2:
+            seconds += 0.01
+            raise HTTPError(request.full_url, 503, "busy", {}, None)
+        seconds += 0.02
+        return io.BytesIO(b'{"data":[{}]}')
+
+    def wait(delay):
+        nonlocal seconds
+        seconds += delay
+
+    def thread(*, target, args, daemon):
+        def run():
+            nonlocal iteration
+            iteration = 0
+            target(*args)
+
+        return SimpleNamespace(start=run, join=lambda **_: None, is_alive=lambda: False)
+
+    stop = SimpleNamespace(is_set=lambda: iteration >= 2, wait=wait, set=lambda: None)
+    monkeypatch.setattr(subject, "threading", SimpleNamespace(Event=lambda: stop, Thread=thread))
+    monkeypatch.setattr(subject, "time", SimpleNamespace(monotonic=lambda: seconds))
+    monkeypatch.setattr(subject.urllib.request, "urlopen", request)
+    peer = SimpleNamespace(base_url="http://localhost/api/v1", api_key="key")
+    lanes = subject.UploadListPoller({"source": peer}).finish()
+
+    assert set(lanes) == {"source/uploads", "source/upload-queue"}
+    for sample in lanes.values():
+        assert (sample["ok"], sample["unavailable"], sample["errors"]) == (1, 1, 0)
+        assert sample["unavailableRate"] == 0.5
+        assert sample["latencyMaxSeconds"] == pytest.approx(0.12)
+        assert sample["successfulHeadersMeanSeconds"] == pytest.approx(0.02)
+        assert sample["successfulHeadersMaxSeconds"] == pytest.approx(0.02)
 
 
 @pytest.mark.unit
@@ -266,6 +310,47 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
     assert evidence["receiverProcess"]["sampleCount"] == 2
 
 
+@pytest.mark.parametrize("admission_fails", [False, True])
+def test_coupled_watcher_requires_durable_admission_and_cleans_up(
+    tmp_path, monkeypatch, admission_fails,
+):
+    watch_root = tmp_path / "watched"
+    watch_root.mkdir()
+    probe = watch_root / "_watcher-probe-v2" / "watch-probe-coupled.bin"
+    assert not probe.exists()
+    key = subject._normalized_path_key(probe)
+    calls = []
+
+    def rows(_profile):
+        if probe.exists() and not admission_fails:
+            return {key: {"completed": 1, "md4Acquired": 1, "aichAcquired": 1}}
+        return {}
+
+    def observe():
+        calls.append(probe.exists())
+        return {"verifiedBytes": 64 if probe.exists() else 0}
+
+    def wait(check, **_options):
+        value = check()
+        if value is None:
+            raise TimeoutError("fixture admission failed")
+        return value
+
+    monkeypatch.setattr(subject, "_watcher_database_rows", rows)
+    monkeypatch.setattr(subject.rust_local_ed2k, "wait_for", wait)
+    arguments = dict(run_root=tmp_path, watch_root=watch_root, profile_dir=tmp_path,
+                     observe=observe, timeout_seconds=1)
+    if admission_fails:
+        with pytest.raises(TimeoutError):
+            subject.verify_coupled_watcher(**arguments)
+    else:
+        evidence = subject.verify_coupled_watcher(**arguments)
+        assert evidence == {"verifiedBytesBefore": 0, "verifiedBytesAfter": 64,
+                            "watcherRemovalVerified": True}
+    assert calls == [False, True]
+    assert not probe.exists()
+
+
 def cgroup_files(tmp_path):
     import os
 
@@ -408,6 +493,31 @@ def test_initial_profile_seeds_retained_jobs_before_the_daemon_launches(tmp_path
     assert subject.start_daemon(SimpleNamespace(rust_repo=rust_repo), profile, tmp_path / "log", 20017,
                                 retained_downloads=1000, trace_metadata=trace_metadata) == "launched"
     assert dict(subject.os.environ) == inherited
+
+
+def test_coupled_kad_profile_uses_seedless_plaintext_loopback(tmp_path, monkeypatch):
+    profile = tmp_path / "receiver"
+    paths = SimpleNamespace(rust_repo=tmp_path)
+    written = {}
+    saved = {}
+    monkeypatch.setattr(subject.rust_client, "write_rust_profile",
+                        lambda _path, **options: written.update(options))
+    monkeypatch.setattr(subject.rust_metadata, "edit_app_settings",
+                        lambda _repo, _db, values: saved.update(values))
+    monkeypatch.setattr(subject, "start_configured_daemon",
+                        lambda *args, **kwargs: kwargs["process_env"])
+    env = subject.start_daemon(
+        paths, profile, tmp_path / "receiver.log", 20017,
+        p2p_bind_ip="127.0.0.1", coupled_kad=True,
+    )
+    assert saved["network.kadEnabled"] is True
+    assert written["local_only_discovery"] is True and written["kad_bootstrap_nodes"] == []
+    assert written["settings"]["network.p2p.udpPort"] == subject.COUPLED_KAD_PORT
+    assert written["settings"]["security.obfuscationEnabled"] is False
+    assert "emulebb_core::persistence_owner::kad=debug" in env["RUST_LOG"]
+    with pytest.raises(ValueError, match="loopback"):
+        subject.start_daemon(paths, profile, tmp_path / "receiver.log", 20017,
+                             p2p_bind_ip="192.0.2.1", coupled_kad=True)
 
 
 @pytest.fixture
@@ -627,6 +737,27 @@ def test_startup_failure_cleans_up_the_child_before_ownership_transfers(tmp_path
     assert stopped == [process]
 
 
+def test_persistence_policy_environment_is_receiver_only(tmp_path, monkeypatch):
+    monkeypatch.setenv(subject.PERSISTENCE_POLICY_ENV, "candidate-eight")
+    launched = []
+    process = object()
+    monkeypatch.setattr(subject.rust_client, "start_rust_client_executable",
+                        lambda *args, env: launched.append(env) or process)
+    monkeypatch.setattr(subject, "wait_for_rest", lambda *args: None)
+    monkeypatch.setattr(subject, "ProcessSampler", lambda *args, **kwargs: SimpleNamespace(maybe_sample=lambda **_: None))
+    paths = SimpleNamespace(staged_executable=tmp_path / "daemon")
+    for policy in (None, "scaled-bytes", None):
+        subject.start_configured_daemon(
+            paths, tmp_path / "profile", tmp_path / "log", rest_address="127.0.0.1", rest_port=20017,
+            persistence_policy=policy,
+        )
+    assert subject.PERSISTENCE_POLICY_ENV not in launched[0]
+    assert launched[1][subject.PERSISTENCE_POLICY_ENV] == "scaled-bytes"
+    assert "transfer_persistence=info" in launched[1]["RUST_LOG"]
+    assert subject.PERSISTENCE_POLICY_ENV not in launched[2]
+    assert subject.os.environ[subject.PERSISTENCE_POLICY_ENV] == "candidate-eight"
+
+
 def harness_paths(tmp_path: Path) -> subject.HarnessPaths:
     scenario = tmp_path / "output/profiles/emulebb-rust-shared-library-io"
     return subject.HarnessPaths(
@@ -731,7 +862,7 @@ def test_lan_startup_profile_seeds_only_local_sqlite_endpoints(tmp_path):
     with sqlite3.connect(profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE) as connection:
         assert connection.execute("SELECT endpoint FROM kad_bootstrap_endpoints").fetchall() == [("127.0.0.1:24673",)]
     _, settings = subject.rust_metadata.read_app_settings(profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE)
-    assert settings["network"]["kadEnabled"]["value"] is True
+    assert "kadEnabled" not in settings.get("network", {})
     assert not (profile / "nodes.dat").exists()
 
 
@@ -1538,7 +1669,8 @@ def test_watcher_database_query_returns_only_active_probe_rows(
         for hash_value, name, removed in (("11", "watch-probe-0000.bin", None), ("33", "watch-probe-0001.bin", 123)):
             known = connection.execute("SELECT id FROM known_files WHERE ed2k_hash=?", (bytes.fromhex(hash_value * 16),)).fetchone()[0]
             path_id = subject.rust_metadata._upsert_local_path(connection, str(tmp_path / name), 0)
-            connection.execute("INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count,aich_root) VALUES(?,?,16,1,?)", (known, name, bytes.fromhex("22" * 20)))
+            connection.execute("UPDATE known_files SET aich_root=?,aich_root_origin='local_computed' WHERE id=?", (bytes.fromhex("22" * 20), known))
+            connection.execute("INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count,aich_root_verified) VALUES(?,?,16,1,1)", (known, name))
             connection.execute("INSERT INTO verified_local_md4_hashes VALUES(?,0,?)", (known, bytes(16)))
             connection.execute("INSERT INTO verified_local_aich_hashes VALUES(?,0,?)", (known, bytes(20)))
             connection.execute("INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s) VALUES(?,?,16,?,?,0)", (path_id, known, b"identity" + bytes([known]), bytes(47)))
@@ -1821,20 +1953,23 @@ def test_partial_media_inspector_accepts_duplicate_source_paths(
     profile = run / "profile"
     profile.mkdir(parents=True)
     database = profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE
+    rust_repo = workspace_layout.resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-rust")
+    subject.rust_metadata.create_metadata_db(rust_repo, database)
     with sqlite3.connect(database) as connection:
-        connection.execute(
-            """
-            CREATE TABLE known_files (
-                size_bytes INTEGER, completed INTEGER,
-                md4_hashset_acquired INTEGER, aich_hashset_acquired INTEGER,
-                aich_root BLOB
+        connection.execute("PRAGMA foreign_keys=ON")
+        for size in (10, 20):
+            known = connection.execute(
+                """INSERT INTO known_files(ed2k_hash,size_bytes,display_name,aich_root,aich_root_origin,
+                   first_seen_at_s,last_seen_at_s,updated_at_s)
+                   VALUES (?,?,'Sample.bin',zeroblob(20),'local_computed',0,0,0)""",
+                (bytes([size]) * 16, size),
+            ).lastrowid
+            connection.execute(
+                """INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count,aich_root_verified)
+                   VALUES (?,'Sample.bin',32,1,1)""", (known,),
             )
-            """
-        )
-        connection.executemany(
-            "INSERT INTO known_files VALUES (?, 1, 1, 1, ?)",
-            [(10, bytes(20)), (20, bytes(20))],
-        )
+            connection.execute("INSERT INTO verified_local_md4_hashes VALUES(?,0,zeroblob(16))", (known,))
+            connection.execute("INSERT INTO verified_local_aich_hashes VALUES(?,0,zeroblob(20))", (known,))
     (run / "initial.log").write_text(
         "timestamp ERROR probe: reached probe limit of 1048576 bytes\n",
         encoding="utf-8",
@@ -1958,9 +2093,14 @@ def test_dynamic_reload_checkpoints_running_progress(
     assert checkpoints[0]["physicalDiskIoDeltas"]["physicaldrive1"] == {"read_count": 1}
 
 
-@pytest.mark.parametrize("library_files", [50_000, 100_000])
-@pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "preflight", "preparation-oom", "campaign-failure"])
-def test_container_campaign_measures_preparation_and_requires_campaign_acceptance(tmp_path, monkeypatch, fault, library_files):
+@pytest.mark.parametrize("library_files,larger_host,persistence_policy", [
+    (50_000, False, None), (100_000, False, None), (100_000, True, "candidate-eight"),
+])
+@pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight",
+                                   "preparation-oom", "campaign-failure"])
+def test_container_campaign_measures_preparation_and_requires_campaign_acceptance(
+    tmp_path, monkeypatch, fault, library_files, larger_host, persistence_policy,
+):
     from emule_test_harness import build_provenance
 
     output = tmp_path / "output"
@@ -1971,27 +2111,39 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     source = tmp_path / "source"
     source.mkdir()
     args = SimpleNamespace(native_root=native, report_root=output / "reports", archive=archive,
-                           rust_repo=source, source_sha="a" * 40, version="0.1.0-beta.2", library_files=library_files)
+                           rust_repo=source, source_sha="a" * 40, version="0.1.0-beta.2", library_files=library_files,
+                           larger_host=larger_host, persistence_policy=persistence_policy,
+                           hosted_disk_preflight=fault == "disk")
     monkeypatch.setattr(subject.sys, "platform", "linux")
     monkeypatch.setattr(subject, "get_workspace_output_root", lambda: output)
     monkeypatch.setattr(subject, "get_required_emule_workspace_root", lambda: tmp_path / "workspace")
     monkeypatch.setattr(build_provenance, "require_clean_git_source", lambda *a, **k: SimpleNamespace(revision="a" * 40))
     root, membership = cgroup_files(tmp_path)
     expected_spec, expected_memory = subject.fixture.capacity_tier(library_files)
+    if larger_host:
+        expected_memory = 4 * 1024 ** 3
+        (root / "cpu.max").write_text("800000 100000", encoding="ascii")
+    if fault == "wrong-cpu":
+        (root / "cpu.max").write_text("200000 100000", encoding="ascii")
     (root / "memory.max").write_text(str(expected_memory * (2 if fault == "wrong-budget" else 1)), encoding="ascii")
     sample = cgroup_budget.sample_budget
     monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: None if fault == "missing-budget" else sample(root=root, membership=membership))
     stages = []
-    def verify(*arguments):
+    release_schema = "emulebb.rust.package/2"
+    qualification_schema = "emulebb.rust-persistence-qualification-package.v1"
+    def verify(*arguments, expected_schema):
         stages.append("verify")
         assert arguments[1:] == ("a" * 40, "0.1.0-beta.2", "x86_64-unknown-linux-gnu")
+        assert expected_schema == (qualification_schema if persistence_policy is not None else release_schema)
         return {"sha256": "b" * 64}
     def extract(_stream, destination):
         stages.append("extract")
         executable = destination / "emulebb-rust/emulebb-rust"
         executable.parent.mkdir()
         executable.write_bytes(b"ELF fixture")
-    package = SimpleNamespace(_verify_package_manifest=verify, _extract_portable_stream=extract)
+    package = SimpleNamespace(_verify_package_manifest=verify, _extract_portable_stream=extract,
+                              PERSISTENCE_QUALIFICATION_PACKAGE_SCHEMA=qualification_schema,
+                              RELEASE_PACKAGE_SCHEMA=release_schema)
     monkeypatch.setattr(subject, "load_script_module", lambda *a: package)
     class Process:
         stdout = None
@@ -2008,15 +2160,32 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         if fault == "preparation-oom":
             (root / "memory.events").write_text("oom 1\noom_kill 1\noom_group_kill 0\n")
         return {"status": "prepared"}
-    def campaign(paths, options, *, spec, memory_bytes):
+    def campaign(paths, options, *, spec, memory_bytes, larger_host, persistence_policy_evidence):
         assert spec == expected_spec and memory_bytes == expected_memory
+        assert larger_host == args.larger_host
+        if persistence_policy_evidence is not None:
+            assert persistence_policy_evidence["requested"] == persistence_policy
+            log = tmp_path / "receiver.log"
+            log.write_text('INFO transfer_persistence: resolved transfer persistence limits '
+                           'policy="candidate-eight" source="linux_cgroup_and_process" '
+                           'memory_bytes=4294967296 effective_cpus=8 transient_bytes=67108864 work_units=8\n',
+                           encoding="utf-8")
+            subject.verify_persistence_policy(log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=8)
+            offset = log.stat().st_size
+            with log.open("ab") as stream:
+                stream.write(b"INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
+                             b"occupied_workers=0 peak_charged_bytes=65536 peak_occupied_workers=2\n")
+            persistence_policy_evidence["usage"] = subject.receiver_persistence_usage(
+                log, offset, persistence_policy_evidence["observed"],
+            )
         stages.append("campaign")
         assert options.command == "run" and options.allow_non_ssd and options.watcher_replay_from is None
         ok = fault != "campaign-failure"
         return paths.reports_root / "full.json", {"status": "passed" if ok else "failed", "acceptance": {"ok": ok}}
     controller = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=35_000_000))
     monkeypatch.setattr(subject, "_load_psutil", lambda: SimpleNamespace(Process=lambda _pid: controller))
-    def preflight(paths, run_root, evidence):
+    def preflight(paths, run_root, evidence, *, prove_kad):
+        assert prove_kad is True
         stages.append("preflight")
         assert run_root == native / "preflight" and not run_root.is_relative_to(paths.scenario_root)
         evidence["status"] = "failed" if fault == "preflight" else "passed"
@@ -2025,8 +2194,11 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     monkeypatch.setattr(subject, "run_coupled_preflight", preflight)
     monkeypatch.setattr(subject, "prepare_fixture", prepare)
     monkeypatch.setattr(subject, "run_campaign", campaign)
-    if fault in {"missing-budget", "wrong-budget"}:
-        with pytest.raises(RuntimeError, match="kernel limits"):
+    if fault == "disk":
+        monkeypatch.setattr(subject.shutil, "disk_usage", lambda _path: SimpleNamespace(free=expected_spec.total_bytes))
+    if fault in {"missing-budget", "wrong-budget", "wrong-cpu", "disk"}:
+        match = "fixture and working data" if fault == "disk" else "kernel limits"
+        with pytest.raises(RuntimeError, match=match):
             subject.run_container_campaign(args)
         assert stages == []
     elif fault == "preflight":
@@ -2041,6 +2213,123 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     assert retained["status"] == ("passed" if fault == "none" else "failed")
     assert retained["acceptance"]["ok"] is (fault == "none")
     assert retained["capacityTarget"] == {"libraryFiles": library_files, "memoryBytes": expected_memory, "retainedJobs": 100_000}
+    if fault == "disk":
+        assert retained["hostedDiskPreflight"]["admitted"] is False
+    if persistence_policy is None:
+        assert "persistencePolicy" not in retained
+    else:
+        observed = fault not in {"missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight"}
+        policy = retained["persistencePolicy"]
+        assert policy["requested"] == persistence_policy
+        assert policy["verified"] is observed
+        if observed:
+            assert policy["observed"] == {"policy": "candidate-eight", "source": "linux_cgroup_and_process",
+                                          "memoryBytes": expected_memory, "effectiveCpus": 8,
+                                          "transientBytes": 64 * 1024 ** 2, "workUnits": 8}
+            assert policy["usage"]["peakOccupiedWorkers"] == 2
+            assert policy["usage"]["totalRefusals"] == 0
+        else:
+            assert policy["observed"] is None
+            assert policy["usage"] is None
+
+
+def test_container_run_parser_requires_explicit_policy_for_larger_host():
+    argv = ["container-run", "--archive", "archive", "--source-sha", "revision", "--version", "0.1.0",
+            "--native-root", "native", "--report-root", "reports", "--library-files", "100000"]
+    parser = subject.build_parser()
+    args = parser.parse_args(argv)
+    assert args.persistence_policy is None and not args.larger_host
+    args = parser.parse_args([*argv, "--larger-host", "--persistence-policy", "adaptive"])
+    assert subject.container_capacity(args.library_files, larger_host=args.larger_host,
+                                      persistence_policy=args.persistence_policy) == (
+        subject.PRODUCTION_SPEC, 4 * 1024 ** 3, 8,
+    )
+    with pytest.raises(ValueError, match="explicit --persistence-policy"):
+        subject.container_capacity(100_000, larger_host=True, persistence_policy=None)
+    with pytest.raises(ValueError, match="100000 library files"):
+        subject.container_capacity(50_000, larger_host=True, persistence_policy="fixed")
+    with pytest.raises(SystemExit):
+        parser.parse_args([*argv, "--persistence-policy", "unrecognized"])
+
+
+@pytest.mark.parametrize("policy,source,resources,transient_bytes,work_units", [
+    ("fixed", "fixed", "", 8 * 1024 ** 2, 4),
+    ("adaptive", "linux_cgroup_and_process", "memory_bytes=4294967296 effective_cpus=8", 64 * 1024 ** 2, 11),
+    ("scaled-bytes", "linux_cgroup_and_process", "memory_bytes=4294967296 effective_cpus=8", 64 * 1024 ** 2, 4),
+    ("candidate-eight", "linux_cgroup_and_process", "memory_bytes=4294967296 effective_cpus=8", 64 * 1024 ** 2, 8),
+])
+def test_receiver_policy_requires_matching_startup_source_and_limits(
+    tmp_path, policy, source, resources, transient_bytes, work_units,
+):
+    log = tmp_path / "receiver.log"
+    line = (f'INFO transfer_persistence: resolved transfer persistence limits policy="{policy}" '
+            f'source="{source}" {resources} transient_bytes={transient_bytes} work_units={work_units}\n')
+    log.write_text(line, encoding="utf-8")
+    proof = {"requested": policy}
+    subject.verify_persistence_policy(log, proof, memory_bytes=4 * 1024 ** 3, cpus=8)
+    assert proof["verified"] is True
+    assert proof["observed"]["memoryBytes"] == (None if policy == "fixed" else 4 * 1024 ** 3)
+    for bad_line in (line.replace(f'source="{source}"', 'source="fallback"'),
+                     line.replace(f"work_units={work_units}", "work_units=99")):
+        log.write_text(bad_line, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="differs"):
+            subject.verify_persistence_policy(log, proof, memory_bytes=4 * 1024 ** 3, cpus=8)
+        assert proof["verified"] is False
+
+
+PERSISTENCE_USAGE_LINE = (
+    b"INFO transfer_persistence: transfer persistence usage charged_bytes=32 occupied_workers=0 "
+    b"peak_charged_bytes=65536 peak_occupied_workers=2\n"
+)
+PERSISTENCE_WORKER_REFUSAL = (
+    b'INFO transfer_persistence: transfer persistence refusals stage="admission" cause="worker_limit" count=3\n'
+)
+
+
+def test_receiver_persistence_usage_keeps_only_final_bounded_evidence(tmp_path):
+    log = tmp_path / "receiver.log"
+    earlier = PERSISTENCE_USAGE_LINE + PERSISTENCE_WORKER_REFUSAL
+    upload_refusal = (
+        b'INFO transfer_persistence: transfer persistence refusals stage="upload_read" '
+        b'cause="durable_work_waiting" count=2\n'
+    )
+    log.write_bytes(earlier + PERSISTENCE_USAGE_LINE + upload_refusal + PERSISTENCE_WORKER_REFUSAL)
+    usage = subject.receiver_persistence_usage(log, len(earlier), {"transientBytes": 2 ** 23, "workUnits": 4})
+    assert usage == {
+        "chargedBytes": 32,
+        "occupiedWorkers": 0,
+        "peakChargedBytes": 65536,
+        "peakOccupiedWorkers": 2,
+        "refusals": [
+            {"stage": "admission", "cause": "worker_limit", "count": 3},
+            {"stage": "upload_read", "cause": "durable_work_waiting", "count": 2},
+        ],
+        "totalRefusals": 5,
+    }
+
+
+@pytest.mark.parametrize("content, error", [
+    (b"", "missing"),
+    (PERSISTENCE_USAGE_LINE * 2, "Invalid"),
+    (PERSISTENCE_WORKER_REFUSAL, "Invalid"),
+    (PERSISTENCE_USAGE_LINE + PERSISTENCE_WORKER_REFUSAL.rstrip(), "Invalid"),
+    (PERSISTENCE_USAGE_LINE + PERSISTENCE_WORKER_REFUSAL.replace(b"worker_limit", b"C:/private"), "Invalid"),
+    (PERSISTENCE_USAGE_LINE.replace(b"peak_occupied_workers=2", b"peak_occupied_workers=5"), "exceeds"),
+])
+def test_receiver_persistence_usage_does_not_infer_zero_after_bad_evidence(tmp_path, content, error):
+    log = tmp_path / "receiver.log"
+    log.write_bytes(content)
+    with pytest.raises(RuntimeError, match=error) as failure:
+        subject.receiver_persistence_usage(log, 0, {"transientBytes": 2 ** 23, "workUnits": 4})
+    assert "C:/private" not in str(failure.value)
+
+
+def test_receiver_persistence_usage_rejects_an_over_budget_shutdown_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(subject, "PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES", len(PERSISTENCE_USAGE_LINE))
+    log = tmp_path / "receiver.log"
+    log.write_bytes(PERSISTENCE_USAGE_LINE + b"extra\n")
+    with pytest.raises(RuntimeError, match="read budget"):
+        subject.receiver_persistence_usage(log, 0, {"transientBytes": 2 ** 23, "workUnits": 4})
 
 
 @pytest.mark.parametrize("io_available", [True, False])

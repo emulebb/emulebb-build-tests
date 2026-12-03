@@ -80,15 +80,30 @@ def test_vpn_matrix_pins_tunnel_gateway_and_explicit_igd() -> None:
     }
 
 
-def test_supported_pcp_result_requires_a_negotiated_protocol() -> None:
-    case = nat_live_matrix.matrix_cases()[1]
+def listener_grants(backend: str) -> list[dict[str, object]]:
+    return [
+        {"name": "ed2k_tcp", "protocol": "tcp", "localAddr": "192.0.2.20:41662",
+         "externalAddr": "198.51.100.20:51662", "leaseKind": "finite",
+         "leaseExpiresInSecs": 75, "backend": backend},
+        {"name": "kad_udp", "protocol": "udp", "localAddr": "192.0.2.20:41672",
+         "externalAddr": "198.51.100.20:41672", "leaseKind": "unknown",
+         "leaseExpiresInSecs": None, "backend": backend},
+    ]
+
+
+@pytest.mark.parametrize(("case_index", "backend", "protocol"), [
+    (1, "pcp-natpmp", "pcp_v2"),
+    (2, "upnp", "upnp_igd"),
+])
+def test_supported_result_requires_a_negotiated_protocol(case_index, backend, protocol) -> None:
+    case = nat_live_matrix.matrix_cases()[case_index]
     result = nat_live_matrix.evaluate_case(
         case,
         status(
             gatewayDiscovered=True,
-            backend="pcp_natpmp",
-            protocol="pcp_v2",
-            mappings=[{}, {}],
+            backend=backend,
+            protocol=protocol,
+            mappings=listener_grants(backend),
         ),
         duration_seconds=1.0,
         daemon_alive=True,
@@ -97,6 +112,42 @@ def test_supported_pcp_result_requires_a_negotiated_protocol() -> None:
 
     assert result["passed"] is True
     assert result["capability"] == "supported"
+    assert [(grant["name"], grant["externalPort"], grant["translated"]) for grant in result["grants"]] == [
+        ("ed2k_tcp", 51662, True), ("kad_udp", 41672, False),
+    ]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"leaseKind": "finite", "leaseExpiresInSecs": None},
+    {"leaseKind": "unknown", "leaseExpiresInSecs": 75},
+    {"protocol": "tcp"},
+    {"localAddr": "192.0.2.20:41662"},
+])
+def test_live_grant_rejects_invalid_lease_or_listener(invalid) -> None:
+    backend = nat_live_matrix.PCP_BACKEND
+    mappings = listener_grants(backend)
+    mappings[1].update(invalid)
+    result = nat_live_matrix.evaluate_case(
+        nat_live_matrix.matrix_cases()[1],
+        status(gatewayDiscovered=True, backend=backend, protocol="pcp_v2", mappings=mappings),
+        duration_seconds=1.0, daemon_alive=True, maximum_seconds=60.0,
+    )
+    assert result["passed"] is False
+    assert result["failures"][0].startswith("kad_udp grant")
+
+
+def test_live_grants_require_each_named_listener() -> None:
+    backend = nat_live_matrix.PCP_BACKEND
+    tcp, _ = listener_grants(backend)
+    result = nat_live_matrix.evaluate_case(
+        nat_live_matrix.matrix_cases()[1],
+        status(gatewayDiscovered=True, backend=backend, protocol="pcp_v2", mappings=[tcp, tcp]),
+        duration_seconds=1.0, daemon_alive=True, maximum_seconds=60.0,
+    )
+    assert result["passed"] is False
+    assert result["failures"] == [
+        "expected exactly one ed2k_tcp grant", "expected exactly one kad_udp grant",
+    ]
 
 
 def test_clean_unsupported_default_proves_both_attempts() -> None:
@@ -122,21 +173,21 @@ def test_unsupported_result_fails_when_fallback_attempt_is_missing() -> None:
     case = nat_live_matrix.matrix_cases()[-1]
     result = nat_live_matrix.evaluate_case(
         case,
-        status(pcpServerIp="192.0.2.1", lastError="pcp_natpmp: timed out"),
+        status(pcpServerIp="192.0.2.1", lastError="NAT reconcile failed after 1 backend: timed out"),
         duration_seconds=3.0,
         daemon_alive=True,
         maximum_seconds=60.0,
     )
 
     assert result["passed"] is False
-    assert "upnp_miniupnpc" in result["failures"][0]
+    assert "did not prove 2 backend attempt(s)" in result["failures"][0]
 
 
 def test_required_vpn_capability_rejects_clean_unsupported_result() -> None:
     case = nat_live_matrix.matrix_cases()[1]
     result = nat_live_matrix.evaluate_case(
         case,
-        status(lastError="pcp_natpmp: unavailable"),
+        status(lastError="NAT reconcile failed after 1 backend: unavailable"),
         duration_seconds=3.0,
         daemon_alive=True,
         maximum_seconds=60.0,
@@ -202,11 +253,14 @@ def test_matrix_checks_revision_and_effective_settings_before_nat(monkeypatch, f
         case = cases[current]
         if reads[current] == 1:
             return status(pcpServerIp=case["pcpServerIp"])
-        attempts = "; ".join(f"{backend}: unavailable" for backend in case["attemptedBackends"])
-        return status(pcpServerIp=case["pcpServerIp"], lastRefreshUnixSecs=1, lastError=attempts)
+        count = len(case["attemptedBackends"])
+        noun = "backend" if count == 1 else "backends"
+        return status(pcpServerIp=case["pcpServerIp"], lastRefreshUnixSecs=1,
+                      lastError=f"NAT reconcile failed after {count} {noun}: unavailable")
     monkeypatch.setattr(nat_live_matrix.time, "sleep", lambda _seconds: None)
     kwargs = dict(read_settings=read_settings, apply_settings=apply_settings, restart_daemon=restart_daemon,
-                  read_nat_status=read_nat_status, daemon_alive=lambda: True)
+                  read_nat_status=read_nat_status, read_network=lambda: pytest.fail('unexpected network read'),
+                  daemon_alive=lambda: True)
     if fault:
         with pytest.raises(RuntimeError, match="SETTINGS_CONFLICT|did not retain or apply|remain unapplied"):
             nat_live_matrix.run_matrix(**kwargs)
@@ -217,3 +271,36 @@ def test_matrix_checks_revision_and_effective_settings_before_nat(monkeypatch, f
         assert len(writes) == 4
         assert writes[0]["reset"] == ["network.nat.backendOrder"]
         assert writes[-1]["set"]["network"]["nat"]["backendOrder"] == ["pcp-natpmp", "upnp"]
+
+
+
+@pytest.mark.parametrize("advertised", [51662, 41662])
+def test_advertisement_is_joined_to_the_translated_grant(advertised) -> None:
+    backend = nat_live_matrix.PCP_BACKEND
+    mappings = listener_grants(backend)
+    endpoints = [
+        {
+            "role": role,
+            "localAddress": row["localAddr"],
+            "advertisedPort": port,
+            "gatewayGrant": {
+                "backend": backend,
+                "externalAddress": row["externalAddr"],
+                "leaseKind": row["leaseKind"],
+                # The independent reads can span a lease countdown tick.
+                "leaseExpiresInSecs": 74 if row["leaseKind"] == "finite" else None,
+            },
+        }
+        for row, role, port in zip(mappings, ("ed2k_peer_tcp", "kad_udp"), (advertised, 41672))
+    ]
+    ports, failures = nat_live_matrix._advertised_ports(
+        status(mappings=mappings),
+        {"data": {"diagnostics": {"readiness": "ready", "endpoints": endpoints}}},
+    )
+    assert ports["kad_udp"] == 41672
+    if advertised == 51662:
+        assert ports["ed2k_peer_tcp"] == 51662
+        assert failures == []
+    else:
+        assert failures == ["ed2k_peer_tcp advertised port did not match the gateway grant"]
+        assert "ed2k_peer_tcp" not in ports

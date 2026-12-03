@@ -638,7 +638,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable-upnp", action="store_true", help="Require live UPnP discovery and TCP/UDP mappings.")
     parser.add_argument(
         "--nat-backend",
-        choices=("auto", "miniupnpc"),
+        choices=("auto", nat_live_matrix.UPNP_BACKEND),
         default="auto",
         help="Select automatic NAT fallback or force the MiniUPnPc/IGD backend.",
     )
@@ -724,7 +724,8 @@ def main(argv: list[str] | None = None) -> int:
             'network.p2p.udpPort': KAD_PORT,
             'network.nat.enabled': args.enable_upnp,
             'network.nat.requireInitialMapping': args.enable_upnp and (not args.nat_matrix),
-            **({'network.nat.backendOrder': ['upnp']} if args.nat_backend == 'miniupnpc' else {}),
+            **({'network.nat.backendOrder': [nat_live_matrix.UPNP_BACKEND]}
+               if args.nat_backend == nat_live_matrix.UPNP_BACKEND else {}),
             'sharing.scanOnStartup': False,
             'security.vpnGuard.mode': 'off',
             'network.connections.connectTimeoutSeconds': 10,
@@ -803,6 +804,7 @@ def main(argv: list[str] | None = None) -> int:
                 apply_settings=apply_nat_settings,
                 restart_daemon=restart_for_nat,
                 read_nat_status=lambda: http_json(base_url, "/api/v1/nat", api_key=API_KEY),
+                read_network=lambda: http_json(base_url, "/api/v1/network", api_key=API_KEY),
                 daemon_alive=lambda: process.poll() is None,
             )
             if not report["natMatrix"]["passed"]:
@@ -972,9 +974,9 @@ def main(argv: list[str] | None = None) -> int:
                     and report["upnp"]["gatewayDiscovered"]
                     and report["upnp"]["mappingCount"] >= 2
                     and (
-                        args.nat_backend != "miniupnpc"
+                        args.nat_backend != nat_live_matrix.UPNP_BACKEND
                         or (
-                            report["upnp"]["backend"] == nat_live_matrix.MINIUPNPC_BACKEND
+                            report["upnp"]["backend"] == nat_live_matrix.UPNP_BACKEND
                             and report["upnp"]["protocol"] == "upnp_igd"
                         )
                     )

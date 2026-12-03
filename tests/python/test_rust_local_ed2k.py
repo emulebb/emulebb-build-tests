@@ -203,15 +203,15 @@ def test_wait_for_server_list_metadata_joins_active_server_to_distinct_entity(mo
 
 def test_wait_for_server_search_result_reads_unwrapped_payload(monkeypatch) -> None:
     expected_hash = "00112233445566778899aabbccddeeff"
-    monkeypatch.setattr(
-        rust_local_ed2k,
-        "request_json",
-        lambda *_args, **_kwargs: {
-            "id": "search-1",
-            "status": "complete",
-            "items": [{"hash": expected_hash.upper(), "name": "fixture.bin"}],
-        },
-    )
+    def request(_base_url, method, path, _api_key, _body=None):
+        if method == "POST":
+            return {"id": "search-1"}
+        if path == "/api/v1/searches/search-1":
+            return {"id": "search-1", "status": "completed", "resultCount": 1}
+        assert path == "/api/v1/searches/search-1/results?limit=200"
+        return {"data": [{"hash": expected_hash.upper(), "displayName": "fixture.bin"}]}
+
+    monkeypatch.setattr(rust_local_ed2k, "request_json", request)
 
     result = rust_local_ed2k.wait_for_server_search_result(
         "http://192.0.2.10:4711",
@@ -222,7 +222,7 @@ def test_wait_for_server_search_result_reads_unwrapped_payload(monkeypatch) -> N
     )
 
     assert result["search"]["id"] == "search-1"
-    assert result["result"]["name"] == "fixture.bin"
+    assert result["result"]["displayName"] == "fixture.bin"
 
 
 def test_single_server_search_issues_only_one_exact_request(monkeypatch) -> None:
@@ -239,7 +239,7 @@ def test_single_server_search_issues_only_one_exact_request(monkeypatch) -> None
                     {
                         "hash": expected_hash.upper(),
                         "displayName": "fixture.bin",
-                        "sizeBytes": 4096,
+                        "sizeBytes": "4096",
                     }
                 ],
             },
@@ -251,6 +251,7 @@ def test_single_server_search_issues_only_one_exact_request(monkeypatch) -> None
         return next(responses)
 
     monkeypatch.setattr(rust_local_ed2k, "request_json", request)
+    monkeypatch.setattr(rust_local_ed2k, "read_search_snapshot", lambda base, key, _id: request(base, "GET", "", key))
     monkeypatch.setattr(rust_local_ed2k.time, "sleep", lambda _seconds: None)
 
     result = rust_local_ed2k.run_single_server_search(
@@ -280,7 +281,7 @@ def test_single_server_search_sends_exact_size_criteria(monkeypatch) -> None:
     result = {
         "hash": expected_hash,
         "displayName": "fixture.bin",
-        "sizeBytes": 4096,
+        "sizeBytes": "4096",
     }
     calls: list[object] = []
     responses = iter(
@@ -296,6 +297,7 @@ def test_single_server_search_sends_exact_size_criteria(monkeypatch) -> None:
         return next(responses)
 
     monkeypatch.setattr(rust_local_ed2k, "request_json", request)
+    monkeypatch.setattr(rust_local_ed2k, "read_search_snapshot", lambda base, key, _id: request(base, "GET", "", key))
 
     observed = rust_local_ed2k.run_single_server_search(
         "http://192.0.2.10:4711",
@@ -316,8 +318,8 @@ def test_single_server_search_sends_exact_size_criteria(monkeypatch) -> None:
             "query": "deterministicparitysearch",
             "method": "server",
             "type": "",
-            "minSizeBytes": 4096,
-            "maxSizeBytes": 4096,
+            "minSizeBytes": "4096",
+            "maxSizeBytes": "4096",
         }
     ]
     assert observed["request"] == calls[0]
@@ -337,6 +339,7 @@ def test_single_server_search_does_not_retry_empty_terminal_search(monkeypatch) 
         return next(responses)
 
     monkeypatch.setattr(rust_local_ed2k, "request_json", request)
+    monkeypatch.setattr(rust_local_ed2k, "read_search_snapshot", lambda base, key, _id: request(base, "GET", "", key))
 
     with pytest.raises(
         rust_local_ed2k.ServerSearchFailure,
@@ -364,7 +367,7 @@ def test_single_server_search_waits_for_terminal_state_after_exact_result(monkey
     result = {
         "hash": expected_hash.upper(),
         "displayName": "fixture.bin",
-        "sizeBytes": 4096,
+        "sizeBytes": "4096",
     }
     responses = iter(
         [
@@ -380,6 +383,7 @@ def test_single_server_search_waits_for_terminal_state_after_exact_result(monkey
         return next(responses)
 
     monkeypatch.setattr(rust_local_ed2k, "request_json", request)
+    monkeypatch.setattr(rust_local_ed2k, "read_search_snapshot", lambda base, key, _id: request(base, "GET", "", key))
     monkeypatch.setattr(rust_local_ed2k.time, "sleep", lambda _seconds: None)
 
     observed = rust_local_ed2k.run_single_server_search(

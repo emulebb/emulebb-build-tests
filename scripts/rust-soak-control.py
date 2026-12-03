@@ -51,6 +51,7 @@ from emule_test_harness.live_profiles import write_shared_directories_file
 from emule_test_harness.live_wire_inputs import load_live_wire_inputs
 from emule_test_harness.paths import get_workspace_output_root
 from emule_test_harness.rust_local_ed2k import (
+    parse_search_size,
     canonical_download_id, download_part_totals, require_download_batch, require_download_id,
 )
 from emule_test_harness.rust_client import (
@@ -1752,7 +1753,7 @@ def public_search_candidate_safety_reason(
         return "not-object"
     file_name = str(result_row.get("displayName") or "").strip()
     file_type = str(result_row.get("fileType") or "").strip().lower()
-    size_bytes = result_row.get("sizeBytes")
+    size_bytes = parse_search_size(result_row.get("sizeBytes"))
     sources = result_row.get("sources")
     complete_sources = result_row.get("completeSources")
     if not file_name:
@@ -1765,7 +1766,7 @@ def public_search_candidate_safety_reason(
         return "unsafe-name-token"
     if not lowercase_md4_hash(result_row.get("hash")):
         return "bad-hash"
-    if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes <= 0:
+    if size_bytes is None or size_bytes <= 0:
         return "bad-size"
     if size_bytes > max_size_bytes:
         return "too-large"
@@ -1908,7 +1909,7 @@ def wait_for_public_search_candidate(
             "query": term,
             "method": args.search_method,
             "type": args.search_type,
-            "maxSizeBytes": args.max_size_bytes,
+            "maxSizeBytes": str(args.max_size_bytes),
             "minAvailability": args.min_sources,
         },
         timeout_seconds=args.request_timeout_seconds,
@@ -1932,11 +1933,17 @@ def wait_for_public_search_candidate(
         while time.time() <= deadline:
             payload = request_json(
                 args.base_url,
-                f"/searches/{quote(search_id, safe='')}?limit={args.result_limit}&includeEvidence=false",
+                f"/searches/{quote(search_id, safe='')}",
                 api_key=args.api_key,
                 timeout_seconds=args.request_timeout_seconds,
             )
-            items = payload.get("items") if isinstance(payload.get("items"), list) else []
+            page = request_json(
+                args.base_url,
+                f"/searches/{quote(search_id, safe='')}/results?limit={args.result_limit}",
+                api_key=args.api_key,
+                timeout_seconds=args.request_timeout_seconds,
+            )
+            items = page["data"]
             rejection_counts: Counter[str] = Counter()
             for item in items:
                 reason = public_search_candidate_safety_reason(
@@ -2052,12 +2059,15 @@ def run_public_search_candidate_download(args: argparse.Namespace, selected: dic
     """Create one stopped content job and prove its explicit start and progress."""
     search_id = str(selected["searchId"])
     expected_hash = str(candidate["hash"])
+    size = parse_search_size(candidate["sizeBytes"])
+    if size is None:
+        raise RuntimeError("Search candidate has no exact byte count.")
     emit_public_download_probe_event(args, {"phase": "candidate-selected",
         "searchIdFingerprint": text_fingerprint(search_id), "termFingerprint": selected["termFingerprint"],
         "candidate": sanitized_public_search_candidate(candidate)})
     admission = request_json(args.base_url, "/downloads", api_key=args.api_key, method="POST",
         body={"source": {"type": "content", "hash": expected_hash,
-                         "name": candidate["displayName"], "sizeBytes": candidate["sizeBytes"]},
+                         "name": candidate["displayName"], "sizeBytes": size},
               "intent": "stopped"}, timeout_seconds=args.request_timeout_seconds)
     download_id = require_download_id(admission, expected_hash=expected_hash)
     emit_public_download_probe_event(args, {"phase": "download-created", "downloadId": download_id})
@@ -4637,7 +4647,7 @@ def rust_metadata_counts(metadata_db: Path) -> dict[str, object]:
         "downloadJobsTotal": "SELECT unfinished+completed FROM download_job_counts WHERE id=1",
         "downloadJobsUnfinished": "SELECT unfinished FROM download_job_counts WHERE id=1",
         "downloadJobsCompleted": "SELECT completed FROM download_job_counts WHERE id=1",
-        "downloadHistoryTotal": "SELECT COUNT(*) FROM download_history",
+        "downloadHistoryTotal": "SELECT COUNT(*) FROM download_content_verifications",
         "sharedRootsTotal": "SELECT COUNT(*) FROM shared_directory_roots",
         "sharedRootsEnabled": "SELECT COUNT(*) FROM shared_directory_roots WHERE enabled!=0",
         "sharedRootsAccessibleEnabled": "SELECT COUNT(*) FROM shared_directory_roots WHERE enabled!=0 AND accessible!=0",
@@ -4646,7 +4656,7 @@ def rust_metadata_counts(metadata_db: Path) -> dict[str, object]:
         "sharedRootsActiveAccessibleEnabled": "SELECT COUNT(*) FROM shared_directory_roots WHERE deleted_at_s IS NULL AND enabled!=0 AND accessible!=0",
         "serversTotal": "SELECT COUNT(*) FROM servers",
         "kadBootstrapEndpoints": "SELECT COUNT(*) FROM kad_bootstrap_endpoints",
-        "peersTotal": "SELECT COUNT(*) FROM peers",
+        "peersTotal": "SELECT COUNT(*) FROM peer_credits",
         "downloadSourcesTotal": "SELECT COUNT(*) FROM download_job_sources",
         "ed2kPartHashRows": "SELECT COUNT(*) FROM download_job_md4_part_hashes",
         "aichPartHashRows": "SELECT COUNT(*) FROM download_job_aich_part_hashes",

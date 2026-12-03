@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import argparse
 import importlib.util
+import json
+import shlex
 import sys
 from pathlib import Path
 
 import urllib.request
+
+import pytest
 
 
 def load_module():
@@ -101,3 +106,47 @@ def test_reachability_treats_connection_reset_as_not_ready(monkeypatch) -> None:
     monkeypatch.setattr(urllib.request, "urlopen", reset)
 
     assert module.url_is_reachable("http://127.0.0.1:14712/status", "key") is False
+
+
+
+def test_openvpn_resolver_requires_a_routable_ipv4_endpoint() -> None:
+    endpoint = load_module().dns_endpoint
+    assert endpoint("10.8.0.1:53") == "10.8.0.1:53"
+    assert endpoint("192.0.2.53:0053") == "192.0.2.53:53"
+    for invalid in (
+        "127.0.0.11:53", "0.0.0.0:53", "224.0.0.1:53", "255.255.255.255:53",
+        "192.0.2.53", "192.0.2.53:0", "192.0.2.53:65536", "[::1]:53", "resolver.example:53",
+    ):
+        with pytest.raises(argparse.ArgumentTypeError):
+            endpoint(invalid)
+
+
+
+def test_openvpn_profile_applies_resolver_list_through_offline_settings() -> None:
+    module = load_module()
+    resolvers = ["10.8.0.1:53", "10.8.0.2:5353"]
+    profile = module.openvpn_profile_settings("interface", resolvers)
+    script = module.rust_client.container_profile_setup_script(profile)
+    arguments = next(shlex.split(line) for line in script.splitlines() if "dnsServers" in line)
+    assert json.loads(arguments[-1]) == resolvers
+    assert module.openvpn_profile_settings("none", []) == {}
+
+
+
+def test_selected_tunnel_loss_requires_guard_denial_over_live_rest(monkeypatch) -> None:
+    module = load_module()
+    calls = []
+
+    def request(_container, url, _key, *, method="GET", expected_status=200):
+        calls.append((url, method, expected_status))
+        if method == "GET":
+            return {"data": {
+                "diagnostics": {"readiness": "waiting_for_binding"},
+                "vpnGuard": {"startupBlocked": True},
+            }}
+        return {"error": {"code": "INVALID_ARGUMENT", "message": "blocked by VPN guard: route lost"}}
+
+    monkeypatch.setattr(module, "container_request_json", request)
+    api = "http://127.0.0.1:20017/api/v1"
+    module.require_tunnel_guard_denial("rust", api, "key")
+    assert calls == [(api + "/network", "GET", 200), (api + "/servers/operations/connect", "POST", 400)]

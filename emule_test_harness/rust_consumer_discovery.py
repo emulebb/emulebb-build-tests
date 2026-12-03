@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from .rust_consumer_live import DEFAULT_MAX_TRANSFER_BYTES
+from .rust_local_ed2k import parse_search_size
 from .rust_webui_live_proof import profile_settings_api_key
 
 DEFAULT_SERVER_MET_URL = "https://upd.emule-security.org/server.met"
@@ -61,15 +62,14 @@ def select_pdf_candidate(rows: Any, max_bytes: int) -> dict[str, Any] | None:
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict):
             continue
-        name = str(row.get("name") or "")
+        name = str(row.get("displayName") or "")
         file_hash = str(row.get("hash") or "").lower()
-        size = row.get("sizeBytes")
+        size = parse_search_size(row.get("sizeBytes"))
         sources = row.get("sources", row.get("availability", 0))
         if (
             Path(name).name != name
             or Path(name).suffix.lower() != ".pdf"
-            or not isinstance(size, int)
-            or isinstance(size, bool)
+            or size is None
             or not 0 < size <= max_bytes
             or len(file_hash) != 32
             or any(ch not in "0123456789abcdef" for ch in file_hash)
@@ -133,7 +133,7 @@ def discover_pdf_candidate(
             "method": "server",
             "type": "doc",
             "extension": "pdf",
-            "maxSizeBytes": max_bytes,
+            "maxSizeBytes": str(max_bytes),
             "minAvailability": 1,
         },
     )
@@ -142,15 +142,15 @@ def discover_pdf_candidate(
     search_id = int(created["id"])
 
     def completed_candidate() -> dict[str, Any] | None:
-        page = _api_data(base_url, f"searches/{search_id}?limit=200", api_key)
+        page = _api_data(base_url, f"searches/{search_id}", api_key)
         if not isinstance(page, dict):
             return None
         status = str(page.get("status") or "")
         if status == "error":
             raise RuntimeError("filtered PDF discovery search failed")
-        if status != "complete":
+        if status != "completed":
             return None
-        return select_pdf_candidate(page.get("items"), max_bytes)
+        return select_pdf_candidate(_api_data(base_url, f"searches/{search_id}/results?limit=200", api_key), max_bytes)
 
     return _wait("a safe PDF search result", timeout_seconds, completed_candidate)
 

@@ -18,12 +18,14 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from contextlib import closing
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,12 +43,22 @@ from emule_test_harness.script_modules import load_script_module  # noqa: E402
 from emule_test_harness.rust_openapi_responses import (  # noqa: E402
     load_openapi_document, openapi_operation_response, response_json_schema, validate_openapi_schema,
 )
+from emule_test_harness.rust_rest_contract import settings_patch  # noqa: E402
 
 API_KEY = "rust-rest-openapi-ci-secret-0001"
 REST_ADDR = "127.0.0.1"
 FRIEND_PEER_BUDGET_SECONDS = 180.0
 KAD_IMPORT_BUDGET_SECONDS = 90.0
 CATEGORY_BUDGET_SECONDS = 120.0
+WRITER_CONTENTION_WRITE_SLOTS = 64
+# The daemon's SQLite busy timeout is five seconds. Release before it expires
+# so an admitted write can complete, and timeouts cannot masquerade as backpressure.
+WRITER_CONTENTION_HOLD_SECONDS = 4.0
+WRITER_CONTENTION_UPLOAD_RATE = 2048
+WRITER_CONTENTION_UPLOAD_BYTES = 3072
+# A frame at this cap uses several paced chunks. Require wire progress long
+# enough after locking to witness the active peer's timer.
+WRITER_CONTENTION_MIN_PACING_SECONDS = 0.20
 LISTENER_RECEIPT_FILE = ".emulebb-rest-listener.json"
 FRIEND_FAULT_TRIGGERS = tuple(f"harness_friend_failure_{operation}" for operation in ("insert", "update", "delete"))
 
@@ -327,7 +339,8 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
 class CategoryPersistenceError(RuntimeError):
     """Carry closed category failure evidence into the uploaded campaign report."""
 
-    def __init__(self, stage: str, error: Exception | None, *, graceful: bool) -> None:
+    def __init__(self, stage: str, error: Exception | None, *, graceful: bool,
+                 filename_witness: dict[str, Any] | None = None) -> None:
         self.evidence = {
             "status": "failed",
             "stage": stage,
@@ -339,6 +352,8 @@ class CategoryPersistenceError(RuntimeError):
             ),
             "gracefulTeardown": graceful,
         }
+        if filename_witness is not None:
+            self.evidence["reenabledFilenameFailure"] = filename_witness
         super().__init__("Category persistence proof failed")
 
 
@@ -425,6 +440,18 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         validate_openapi_schema(document, schema, payload)
         return payload
 
+    def require_invalid_download_cursor(path: str) -> None:
+        response = smoke.http_request(base_url, path, method="GET", api_key=package.API_KEY,
+                                      request_timeout_seconds=min(5.0, remaining()))
+        payload = response["raw_json"]
+        if response["status"] != 400:
+            raise RuntimeError(f"Stale category cursor expected HTTP 400, got {response['status']}: {payload}")
+        schema = response_json_schema(openapi_operation_response(document, "GET", "/downloads", 400),
+                                      "GET /downloads 400")
+        validate_openapi_schema(document, schema, payload)
+        if payload["error"]["code"] != "INVALID_ARGUMENT":
+            raise RuntimeError(f"Stale category cursor returned a different error: {payload}")
+
     def library_request(method: str, path: str, contract_path: str, status: int,
                     body: dict[str, Any] | None = None) -> Any:
         response = smoke.http_request(base_url, path, method=method, api_key=package.API_KEY,
@@ -508,6 +535,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError(f"Fresh download admission expected 201: {result}")
         row = result["raw_json"]["data"]
         job_id = require_download_id(row, hash_value=hash_value)
+        if result["headers"].get("location") != f"/api/v1/downloads/{job_id}":
+            raise RuntimeError("Download creation did not return its canonical resource URI")
         if (row.get("name"), row.get("category"), row.get("sizeBytes"), row.get("intent")) != (
                 name, category.title() if category is not None else None, 4096, "stopped"):
             raise RuntimeError(f"Download admission changed requested fields: {row}")
@@ -571,25 +600,42 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         if summaries["data"][0]["id"] != search_fixture["resultId"] or summaries["data"][0]["displayName"] != "Beta.bin":
             raise RuntimeError("Sorted result summary lost its permanent claim identity or selected name")
         selected = validated_read(session_path + "/results/" + search_fixture["resultId"], "/searches/{searchId}/results/{resultId}")
-        if selected["data"] != summaries["data"][0]:
-            raise RuntimeError("Selected and paged result summaries disagree")
+        if selected["data"] != summaries["data"][0] or selected["data"]["sizeBytes"] != search_fixture["sizeBytes"]:
+            raise RuntimeError("Selected and paged result summaries disagree or lost the exact byte count")
+        if selected["data"]["reportedSourceCounts"] != {"completeSources": 4, "partialSources": 5}:
+            raise RuntimeError("Search summary did not project the paired source report")
+        if (selected["data"]["aichHash"] != search_fixture["reportedAichHash"]
+                or selected["data"]["fileType"] != "Pro"
+                or selected["data"]["media"]["title"] != "Sample Title"):
+            raise RuntimeError("Search summary changed the reported AICH candidate or classified media")
         observation_path = f"/api/v1/searches/{search_fixture['sessionId']}/results/{search_fixture['resultId']}/observations"
         observation_contract = "/searches/{searchId}/results/{resultId}/observations"
         first_observations = validated_read(observation_path + "?limit=1", observation_contract)
-        if (first_observations["data"][0]["rawName"] != "Alpha.bin"
-                or first_observations["data"][0]["observationCount"] != 1
-                or first_observations["data"][0]["firstSeenAt"] != 20
-                or first_observations["data"][0]["completeSources"] is not None):
+        first_observation = first_observations["data"][0]
+        if (first_observation["rawName"] != "Alpha.bin" or first_observation["observationCount"] != 1
+                or first_observation["sizeBytes"] != search_fixture["sizeBytes"]
+                or first_observation["firstSeenAt"] != 20 or first_observation["sources"] != 7
+                or first_observation["completeSources"] is not None or first_observation["aichHash"] is not None
+                or first_observation["fileType"] is not None or first_observation["media"]["title"] is not None
+                or first_observation["media"]["lengthSeconds"] is not None):
             raise RuntimeError("Observation page mixed global occurrences or invented reported values")
         observation_cursor = first_observations["meta"]["nextCursor"]
         if not first_observations["meta"]["hasMore"] or not observation_cursor:
             raise RuntimeError("Observation first page omitted its bounded continuation")
         second_observations = validated_read(observation_path + "?limit=1&cursor=" + observation_cursor, observation_contract)
-        if (second_observations["data"][0]["rawName"] != "Beta.bin"
+        second_observation = second_observations["data"][0]
+        if (second_observation["rawName"] != "Beta.bin" or second_observation["sources"] != 9
+                or second_observation["sizeBytes"] != search_fixture["sizeBytes"]
+                or second_observation["completeSources"] != 4 or second_observation["fileType"] != "pRo"
+                or second_observation["media"]["title"] != "Sample Title"
+                or second_observation["media"]["lengthSeconds"] != 0
+                or second_observation["origin"] != "server" or second_observation["reporterEndpoint"] != "192.0.2.10:4661"
+                or second_observation["aichHash"] != search_fixture["reportedAichHash"]
                 or second_observations["meta"]["hasMore"]
                 or second_observations["meta"]["nextCursor"] is not None):
-            raise RuntimeError("Observation continuation repeated or lost session provenance")
-        report["searchObservations"] = {"status":"passed", "pages":2, "rows":2, "sessionLocalCounts":True}
+            raise RuntimeError("Observation continuation changed reported values or session provenance")
+        report["searchObservations"] = {"status": "passed", "pages": 2, "rows": 2, "sessionLocalCounts": True,
+                                        "rawMetadataPresence": True, "canonicalAichHash": True}
         capture = smoke.http_request(base_url, "/api/v1/diagnostics/bundles", method="POST",
                                      api_key=package.API_KEY, json_body={"confirmCapture": True, "maxBytes": 4194304},
                                      request_timeout_seconds=min(5.0, remaining()))
@@ -710,6 +756,18 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": "ALPHA"})
         if assignments() != ["Alpha", "Second-2", "Alpha"]:
             raise RuntimeError("Download category patch did not return canonical saved spelling")
+        category_page_path = "/api/v1/downloads?view=all&category=alpha&limit=1"
+        first_category_page = validated_read(
+            "/api/v1/downloads?view=all&category=ALPHA&limit=1", "/downloads"
+        )
+        category_cursor = first_category_page["meta"]["nextCursor"]
+        if (not category_cursor or not first_category_page["meta"]["hasMore"]
+                or [row["id"] for row in first_category_page["data"]] != [job_ids[2]]):
+            raise RuntimeError("Filtered download page did not return its continuation")
+        category_continuation = category_page_path + "&" + urllib.parse.urlencode({"cursor": category_cursor})
+        next_category_page = validated_read(category_continuation, "/downloads")
+        if [row["id"] for row in next_category_page["data"]] != [job_ids[0]]:
+            raise RuntimeError("Category continuation did not accept an ASCII case alias")
         request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": None})
         if assignments() != ["Alpha", "Second-2", None]:
             raise RuntimeError("Null download category patch did not clear assignment")
@@ -718,7 +776,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         category_only = destination / "CategoryOnly.txt"
         category_only_bytes = b"category-only complete share\n"
         duplicate_name = "DuplicateCopy.txt"
-        duplicate_bytes = b"same complete content in two eligible roots\n"
+        # Use incompressible synthetic data so the paced wire probe below sends
+        # one full-size packet across multiple socket writes.
+        duplicate_bytes = hashlib.shake_256(b"same complete content in two eligible roots").digest(4096)
         category_copy = destination / duplicate_name
         independent_copy = independent_root / duplicate_name
         category_only.write_bytes(category_only_bytes)
@@ -758,8 +818,25 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError(f"Ordered per-hash tag outcomes differ: {outcomes}")
         require_file_tags(only_hash, ["Rotate"])
         require_file_tags(duplicate_hash, ["Rotate"])
-        library_request("POST", "/api/v1/library/roots", "/library/roots", 201,
-                        {"path": str(independent_root), "watchEnabled": False})
+        stage = "library-root-watch-contract"
+        root_collection = "/api/v1/library/roots"
+        created_root = library_request("POST", root_collection, "/library/roots", 201,
+                                       {"path": str(independent_root), "watchEnabled": False})
+        root_id = created_root["id"]
+        root_path = f"{root_collection}/{root_id}"
+        root_item_contract = "/library/roots/{id}"
+        root_rows = library_request("GET", root_collection, "/library/roots", 200)
+        for operation, row in (
+            ("create", created_root),
+            ("get", library_request("GET", root_path, root_item_contract, 200)),
+            ("list", next((value for value in root_rows if value["id"] == root_id), None)),
+            ("patch", library_request("PATCH", root_path, root_item_contract, 200, {"watchEnabled": False})),
+        ):
+            if row is None or row["id"] != root_id or row["watchEnabled"] is not False or row["watchState"] != "disabled":
+                raise RuntimeError(f"Library root {operation} did not preserve disabled watch policy and coverage")
+        report["libraryRootWatchState"] = {"state": "disabled", "operations": ["create", "get", "list", "patch"]}
+
+        stage = "share-and-upload-contract"
         request("POST", "/api/v1/library/scan")
         wait_until("independent root reload", remaining(), reload_settled)
         if independent_copy.read_bytes() != duplicate_bytes:
@@ -810,6 +887,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         request("DELETE", "/api/v1/categories/ALPHA")
         if assignments() != [None, "Second-2", None]:
             raise RuntimeError("Category deletion did not clear only matching assignments")
+        if validated_read(category_page_path, "/downloads")["data"]:
+            raise RuntimeError("Missing category first page returned unrelated downloads")
+        require_invalid_download_cursor(category_continuation)
 
         def category_share_withdrawal() -> dict[str, Any] | None:
             only = library_file_or_none(only_hash)
@@ -847,20 +927,27 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError("Disabled content admitted refused-only shutdown fixture")
         if live_upload_counts(duplicate_hash) != (counts_before[0] + 5, counts_before[1] + 1):
             raise RuntimeError("Refused-only demand was absent from live accounting")
-        stage = "restart-and-durable-accounting"
+        stage = "request-shutdown-before-category-reopen"
         request("POST", "/api/v1/app/shutdown", body={"confirmShutdown": True})
+        stage = "wait-for-shutdown-before-category-reopen"
         process.wait(timeout=min(20.0, remaining()))
         if process.returncode != 0:
             raise RuntimeError("Category persistence daemon did not stop gracefully")
         handle.close()
         handle = None
+        stage = "launch-category-reopen"
         process, handle = package._start_daemon(executable, profile, root / "restart.log")
+        stage = "wait-for-category-reopen-readiness"
         wait_until("restarted category REST readiness", remaining(), ready)
+        stage = "verify-shutdown-upload-accounting"
         if upload_counts(duplicate_hash) != (counts_before[0] + 5, counts_before[1] + 1):
             raise RuntimeError("Clean shutdown did not persist refused-only demand")
+        stage = "reconnect-and-scan-after-category-reopen"
         request("POST", "/api/v1/servers/operations/connect")
         request("POST", "/api/v1/library/scan")
+        stage = "wait-for-category-reopen-scan"
         wait_until("restarted category root reload", remaining(), reload_settled)
+        stage = "verify-durable-category-assignments"
         surviving = categories()
         if len(surviving) != 1:
             raise RuntimeError("Surviving category membership changed on profile reopen")
@@ -873,32 +960,77 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 != list(zip(job_ids, hashes, (None, "Second-2", None)))
                 or rows[0][4:8] != started_row[4:8]):
             raise RuntimeError("Job identity, selective category clearing or storage changed on reopen")
+        stage = "verify-category-recreation-and-cursor"
         recreated = request("POST", "/api/v1/categories", body={"name": "ALPHA"})
         require_category(recreated, name="ALPHA", temp_dir=None, destination_dir=None, comment="")
         if assignments() != [None, "Second-2", None]:
             raise RuntimeError("Reusing a deleted name changed transfer assignments")
+        request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": "ALPHA"})
+        fresh_category_page = validated_read(category_page_path, "/downloads")
+        if [row["id"] for row in fresh_category_page["data"]] != [job_ids[2]]:
+            raise RuntimeError("Recreated category first page hid a newly assigned download")
+        require_invalid_download_cursor(category_continuation)
+        request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": None})
+        report["downloadReadContracts"]["categoryCursorLifetime"] = "passed"
+        stage = "verify-reopened-sharing-policy"
         if sharing_flags(selected_sharing) != [False, None, False]:
             raise RuntimeError("Sharing policy changed across profile reopen or hydration")
         unavailable_counts_before = upload_counts(only_hash)
+        stage = "connect-reopened-upload-peer"
         peer = Ed2kFilePeerObserver(REST_ADDR, tcp_port, min(5.0, remaining()))
         with peer:
             # This retained hash has no copy under a current root after reopen.
             # Demand must still checkpoint without fabricating serving authority.
+            stage = "probe-unavailable-upload-range-after-reopen"
             if peer.request_range(only_hash, 0, 10) is not None:
                 raise RuntimeError("Unavailable content gained payload authority from demand")
             # An unavailable file gets no standalone filename reply in stock.
-            if peer.file_status_available(duplicate_hash) or peer.request_range(duplicate_hash, 0, 10) is not None:
+            stage = "probe-disabled-file-status-after-reopen"
+            if peer.file_status_available(duplicate_hash):
+                raise RuntimeError("Restarted disabled hash reported file status as available")
+            stage = "probe-disabled-upload-range-after-reopen"
+            if peer.request_range(duplicate_hash, 0, 10) is not None:
                 raise RuntimeError("Restarted disabled hash accepted a new peer request")
+            stage = "verify-refused-upload-timestamp-after-reopen"
             if upload_timestamps(duplicate_hash)[1] != first_timestamps[1]:
                 raise RuntimeError("A refused post-restart request changed last actual upload time")
+            stage = "restore-sharing-after-reopen"
             sharing(True, [only_hash, duplicate_hash], ["accepted", "accepted"])
-            if not peer.filename_available(duplicate_hash) or not peer.start_upload(duplicate_hash):
-                raise RuntimeError("Re-enabled hash was not visible to the new peer")
+            stage = "probe-reenabled-filename-after-reopen"
+            try:
+                if not peer.filename_available(duplicate_hash):
+                    raise RuntimeError("Re-enabled hash was not visible to the new peer")
+            except Exception:
+                # Keep the first wire probe immediate. Collect bounded evidence
+                # only on failure, without putting fixture paths in the report.
+                witness: dict[str, Any] = {}
+                report["reenabledFilenameFailure"] = witness
+                try:
+                    witness["independentBytesMatch"] = independent_copy.read_bytes() == duplicate_bytes
+                    row = library_file_or_none(duplicate_hash)
+                    witness["libraryPresent"] = row["present"] if row is not None else None
+                    witness["sharingEnabled"] = row["sharingEnabled"] if row is not None else None
+                    locations = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
+                                                "/library/files/{hash}/locations", 200)
+                    witness["independentLocationPresent"] = any(
+                        location["present"] and Path(location["path"]).samefile(independent_copy)
+                        for location in locations
+                    )
+                    witness["reloadSettled"] = bool(reload_settled())
+                except Exception as evidence_error:
+                    witness["collectionError"] = type(evidence_error).__name__
+                raise
+            stage = "probe-reenabled-upload-grant-after-reopen"
+            if not peer.start_upload(duplicate_hash):
+                raise RuntimeError("Re-enabled hash did not admit the new peer's upload")
+            stage = "probe-reenabled-upload-payload-after-reopen"
             if peer.request_range(duplicate_hash, 0, 10) != duplicate_bytes[:10]:
                 raise RuntimeError("Re-enabled restarted hash returned different bytes")
             sharing_wire.extend(peer.transcript)
+        stage = "checkpoint-post-reopen-upload-demand"
         counts_after = require_upload_checkpoint(duplicate_hash, (counts_before[0] + 7, counts_before[1] + 2))
         require_upload_checkpoint(only_hash, (unavailable_counts_before[0] + 1, unavailable_counts_before[1]))
+        stage = "verify-durable-upload-timestamps"
         final_timestamps = upload_timestamps(duplicate_hash)
         if not all(value is not None and first_timestamps[index] <= value <= int(time.time()) for index, value in enumerate(final_timestamps)):
             raise RuntimeError("Upload timestamps did not persist and advance across reopen")
@@ -949,6 +1081,77 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         report["sharing"] = {"withdrawnHash": only_hash, "survivingHash": duplicate_hash,
                              "categoryOnlyWithdrawn": True, "libraryMetadataRetained": True, "independentCompleteCopyRetained": True,
                              "fixtureBytesUnchanged": True}
+
+        stage = "sqlite-writer-contention"
+        contention: dict[str, Any] = {"status": "running"}
+        report["sqliteWriterContention"] = contention
+        snapshot = validated_read("/api/v1/settings", "/settings")
+        settings = request("PATCH", "/api/v1/settings", body=settings_patch(
+            snapshot, set_values={"transfers": {"uploadLimitBytesPerSecond": WRITER_CONTENTION_UPLOAD_RATE}},
+        ))
+        if settings["effective"]["transfers"]["uploadLimitBytesPerSecond"] != WRITER_CONTENTION_UPLOAD_RATE:
+            raise RuntimeError("Writer contention probe requires the bounded upload cap")
+
+        def read_friends() -> set[str]:
+            rows = http_json(base_url, "/api/v1/friends", api_key=package.API_KEY,
+                             timeout_seconds=min(1.0, remaining()))["data"]["items"]
+            return {row["userHash"].lower() for row in rows}
+
+        def add_friend_once(user_hash: str) -> tuple[int, dict[str, Any]]:
+            try:
+                response = http_json(base_url, "/api/v1/friends", api_key=package.API_KEY,
+                                     method="POST", body={"userHash": user_hash, "name": "Writer contention"},
+                                     timeout_seconds=min(8.0, remaining()))
+            except urllib.error.HTTPError as error:
+                with closing(error):
+                    return error.code, json.load(error)
+            return 200, response
+
+        def read_unrelated_app() -> None:
+            # The dashboard status includes durable counts and can legitimately
+            # wait behind SQLite work. App lifecycle is independent of that work.
+            response = http_json(base_url, "/api/v1/app", api_key=package.API_KEY,
+                                 timeout_seconds=min(1.0, remaining()))
+            schema = response_json_schema(openapi_operation_response(document, "GET", "/app", 200),
+                                          "GET /app 200")
+            validate_openapi_schema(document, schema, response)
+
+        with Ed2kFilePeerObserver(REST_ADDR, tcp_port, min(3.0, remaining())) as peer:
+            if not peer.filename_available(duplicate_hash) or not peer.start_upload(duplicate_hash):
+                raise RuntimeError("Contention peer did not establish a real upload")
+            payload_start = 16
+            payload_end = payload_start + WRITER_CONTENTION_UPLOAD_BYTES
+
+            def start_upload_request() -> None:
+                # The first verified reply witnesses admission of the same
+                # request whose paced second range must continue under lock.
+                peer.send_range_request(duplicate_hash, [(0, payload_start), (payload_start, payload_end)])
+                if peer.receive_range(duplicate_hash, 0, payload_start) != duplicate_bytes[:payload_start]:
+                    raise RuntimeError("Contention peer did not serve the upload baseline")
+
+            expected_friends = prove_sqlite_writer_contention(
+                database=database, add_friend=add_friend_once, read_friends=read_friends,
+                read_app=read_unrelated_app,
+                start_upload=start_upload_request,
+                read_payload=lambda: peer.receive_range(duplicate_hash, payload_start, payload_end),
+                expected_payload=duplicate_bytes[payload_start:payload_end],
+                evidence=contention,
+            )
+
+        stage = "sqlite-writer-contention-reopen"
+        request("POST", "/api/v1/app/shutdown", body={"confirmShutdown": True})
+        process.wait(timeout=min(20.0, remaining()))
+        if process.returncode != 0:
+            raise RuntimeError("Writer contention daemon did not drain on shutdown")
+        handle.close()
+        handle = None
+        if {row[0] for row in friend_database_rows(database) if row[6] is None} != expected_friends:
+            raise RuntimeError("Admitted friend writes changed after shutdown")
+        process, handle = package._start_daemon(executable, profile, root / "contention-restart.log")
+        wait_until("writer contention daemon restart", remaining(), ready)
+        if read_friends() != expected_friends:
+            raise RuntimeError("Admitted friend writes changed on daemon reopen")
+        contention.update(status="passed", survivedShutdownAndReopen=True)
         report["status"] = "passed"
     except Exception as error:
         failure = error
@@ -982,7 +1185,10 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 handle.close()
         write_report(root / "report.json", report)
     if report["status"] != "passed":
-        raise CategoryPersistenceError(stage, failure, graceful=report["teardown"] == "graceful") from failure
+        raise CategoryPersistenceError(
+            stage, failure, graceful=report["teardown"] == "graceful",
+            filename_witness=report.get("reenabledFilenameFailure"),
+        ) from failure
     return report
 
 
@@ -993,6 +1199,97 @@ def friend_database_rows(database: Path) -> list[tuple]:
             "SELECT lower(hex(user_hash)), name, last_address, last_port, first_seen_at_s, "
             "last_seen_at_s, deleted_at_s, id FROM friends ORDER BY user_hash"
         ).fetchall()
+
+
+def prove_sqlite_writer_contention(*, database: Path, add_friend, read_friends,
+                                   read_app, start_upload, read_payload, expected_payload: bytes,
+                                   evidence: dict[str, Any]) -> set[str]:
+    """Witness wire payload, pacing and REST progress while friend writes wait."""
+    baseline = read_friends()
+    durable_before = friend_database_rows(database)
+    if {row[0] for row in durable_before if row[6] is None} != baseline:
+        raise RuntimeError("Friend cache differs from SQLite before writer contention")
+    hashes = [f"{0x352:030x}{index:02x}" for index in range(WRITER_CONTENTION_WRITE_SLOTS + 1)]
+    if baseline.intersection(hashes):
+        raise RuntimeError("Writer contention requires unused synthetic friend identities")
+
+    ready = threading.Barrier(len(hashes) + 1)
+    start = threading.Event()
+    armed = threading.Event()
+
+    def submit(user_hash: str) -> tuple[int, dict[str, Any]]:
+        ready.wait(timeout=8.0)
+        if not start.wait(timeout=8.0) or not armed.is_set():
+            raise RuntimeError("Writer contention burst was not started")
+        return add_friend(user_hash)
+
+    def require_busy(response: tuple[int, dict[str, Any]]) -> None:
+        status, body = response
+        if status != 503 or body.get("error", {}).get("code") != "PERSISTENCE_BUSY":
+            raise RuntimeError("Full persistence admission did not return PERSISTENCE_BUSY")
+
+    with ThreadPoolExecutor(max_workers=len(hashes)) as writes:
+        pending = {writes.submit(submit, user_hash): user_hash for user_hash in hashes}
+        try:
+            ready.wait(timeout=8.0)
+            uri = database.resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as blocker:
+                start_upload()
+                evidence["admittedUploadBeforeLock"] = True
+                blocker.execute("BEGIN IMMEDIATE")
+                locked_at = time.monotonic()
+                armed.set()
+                try:
+                    start.set()
+                    done, _ = wait(pending, timeout=2.0, return_when=FIRST_COMPLETED)
+                    if not done:
+                        raise RuntimeError("Persistence admission did not saturate before the deadline")
+                    for future in done:
+                        require_busy(future.result())
+                    evidence["saturation"] = {"submitted": len(hashes), "status": 503,
+                                               "errorCode": "PERSISTENCE_BUSY"}
+                    read_app()
+                    evidence["unrelatedRestRead"] = "/api/v1/app"
+                    payload_started = time.monotonic()
+                    uploaded = read_payload()
+                    pacing_seconds = time.monotonic() - payload_started
+                    if uploaded != expected_payload:
+                        raise RuntimeError("Established peer did not receive verified bytes under contention")
+                    if pacing_seconds < WRITER_CONTENTION_MIN_PACING_SECONDS:
+                        raise RuntimeError("Peer payload completed before the expected throttle timer")
+                    evidence["peer"] = {"verifiedPayloadBytes": len(uploaded),
+                                        "pacedPayloadMs": round(pacing_seconds * 1000),
+                                        "uploadLimitBytesPerSecond": WRITER_CONTENTION_UPLOAD_RATE}
+                    if read_friends() != baseline or friend_database_rows(database) != durable_before:
+                        raise RuntimeError("Blocked friend writes altered the REST cache or durable state")
+                    held_seconds = time.monotonic() - locked_at
+                    if held_seconds >= WRITER_CONTENTION_HOLD_SECONDS:
+                        raise RuntimeError("Writer lock overlapped too long to prove bounded, retry-free drain")
+                    evidence["lockHeldMs"] = round(held_seconds * 1000)
+                finally:
+                    blocker.rollback()
+        finally:
+            start.set()
+
+        admitted = set()
+        refused = set()
+        for future, user_hash in pending.items():
+            status, body = future.result(timeout=8.0)
+            if status == 200:
+                if body.get("data", {}).get("userHash", "").lower() != user_hash:
+                    raise RuntimeError("Friend mutation response changed the requested identity")
+                admitted.add(user_hash)
+            else:
+                require_busy((status, body))
+                refused.add(user_hash)
+
+    if len(admitted) != WRITER_CONTENTION_WRITE_SLOTS or len(refused) != 1:
+        raise RuntimeError("Friend writes did not admit exactly the bounded slot capacity")
+    expected = baseline | admitted
+    if read_friends() != expected or {row[0] for row in friend_database_rows(database) if row[6] is None} != expected:
+        raise RuntimeError("Drained friend writes differ between the REST cache and SQLite")
+    evidence["drain"] = {"admitted": len(admitted), "refused": len(refused), "cacheMatchesSqlite": True}
+    return expected
 
 
 def friend_write_fault(database: Path, *, enabled: bool) -> None:
@@ -1143,7 +1440,8 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             request(peer, "POST", "/api/v1/servers/operations/connect")
         seeder = peers[0]
         first_search = request(seeder, "POST", "/api/v1/searches",
-                               body={"query": "Synthetic identity proof", "method": "server"}, expected=201)
+                               body={"query": "Synthetic identity proof", "method": "server",
+                                     "minSizeBytes": "0", "maxSizeBytes": "18446744073709551615"}, expected=201)
         search_id = first_search["json"]["data"]["id"]
         if search_id != "9007199254740993":
             raise RuntimeError("Search identity was not an exact SQLite-allocated decimal string")
@@ -1152,6 +1450,9 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         live_search = data(seeder, "GET", f"/api/v1/searches/{search_id}")
         if live_search["id"] != search_id:
             raise RuntimeError("Full-width search identity did not roundtrip through its resource path")
+        for search in (first_search["json"]["data"], live_search):
+            if (search["criteria"]["minSizeBytes"], search["criteria"]["maxSizeBytes"]) != ("0", "18446744073709551615"):
+                raise RuntimeError("Exact search-size bounds did not roundtrip through creation and persistence")
         live_results = request(seeder, "GET", f"/api/v1/searches/{search_id}/results")["json"]
         if live_search["resultCount"] != 0 or live_results["data"] != []:
             raise RuntimeError("Live search included results without a network observation")
@@ -1167,7 +1468,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             raise RuntimeError("Search stop returned a body")
         request(seeder, "POST", f"/api/v1/searches/{search_id}/stop", expected=204)
         stopped_session = data(seeder, "GET", f"/api/v1/searches/{search_id}")
-        if stopped_session["status"] != "stopped" or stopped_session["resultCount"] != 0:
+        if stopped_session["status"] != "stopped" or stopped_session["resultCount"] != 0 or stopped_session["completedAt"] is not None:
             raise RuntimeError("Search stop failed to preserve frozen session metadata")
         second_search_response = request(seeder, "POST", "/api/v1/searches",
             body={"parentSearchId":search_id,"query":"Edited synthetic criteria","method":"server"},expected=201)["json"]
@@ -1325,7 +1626,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
     return report
 
 
-def run_settings_cli_phase(executable: Path, profile: Path) -> dict[str, object]:
+def run_settings_cli_phase(executable: Path, profile: Path, rust_repo: Path) -> dict[str, object]:
     """Use the packaged offline command and inspect only its canonical row."""
     def command(*args: str, succeeds: bool = True, selected_profile: bool = True) -> str:
         argv = [str(executable)]
@@ -1342,14 +1643,14 @@ def run_settings_cli_phase(executable: Path, profile: Path) -> dict[str, object]
     def snapshot() -> tuple[int, str]:
         database = profile / rust_metadata.RUST_PROFILE_METADATA_FILE
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-            row = connection.execute("SELECT revision,document_json FROM app_settings WHERE id=1").fetchone()
+            row = connection.execute("SELECT revision,overrides_json FROM app_settings WHERE id=1").fetchone()
         if row is None:
             raise RuntimeError("Offline command did not initialize the typed settings row")
         return int(row[0]), str(row[1])
 
     if "--profile is required" not in command("get", "network.ed2kEnabled", succeeds=False, selected_profile=False):
         raise RuntimeError("Offline settings did not require an explicit profile")
-    if command("get", "network.ed2kEnabled") != "true" or snapshot()[0] != 1:
+    if command("get", "network.ed2kEnabled") != "true" or snapshot() != (1, "{}"):
         raise RuntimeError("Fresh offline settings did not resolve the compiled default at revision 1")
     if command("set", "network.nickname", "Sample") != "":
         raise RuntimeError("Successful settings set emitted unexpected stdout")
@@ -1357,7 +1658,9 @@ def run_settings_cli_phase(executable: Path, profile: Path) -> dict[str, object]
         raise RuntimeError("Settings get did not emit the single plain-text value")
     if command("set", "network.nickname", "Sample") != "" or snapshot()[0] != 3:
         raise RuntimeError("Explicit unchanged settings set did not advance its revision")
-    backends = '["upnp","pcp-natpmp"]'
+    defaults = rust_metadata.saved_settings_defaults(rust_repo)
+    backend_default = defaults["network"]["nat"]["backendOrder"]["value"]
+    backends = json.dumps(list(reversed(backend_default)), separators=(",", ":"))
     if command("set", "network.nat.backendOrder", backends) != "" or command("get", "network.nat.backendOrder") != backends:
         raise RuntimeError("Offline list values did not use one inline JSON argument")
     if command("reset", "network.nickname") != "" or command("get", "network.nickname") != "https://emulebb.github.io":
@@ -1371,16 +1674,15 @@ def run_settings_cli_phase(executable: Path, profile: Path) -> dict[str, object]
         raise RuntimeError("Offline validation did not report its canonical dependent field")
     if snapshot() != before:
         raise RuntimeError("Invalid offline settings changed the document or revision")
-    saved = json.loads(before[1])
-    if saved["network"]["nickname"]["mode"] != "default" or saved["network"]["nat"]["backendOrder"]["mode"] != "custom":
-        raise RuntimeError("Offline edits lost saved default/custom modes")
+    overrides = json.loads(before[1])
+    if overrides != {"network": {"nat": {"backendOrder": json.loads(backends)}}}:
+        raise RuntimeError("Offline edits retained default values or lost custom overrides")
     # A typed stored combination can become invalid after resolving defaults.
     # Reads must not repair it, while an explicit reset may restore validity.
-    saved["network"]["hostnameLookup"]["enabled"] = {"mode": "custom", "value": True}
-    saved["network"]["hostnameLookup"]["dnsServers"] = {"mode": "default", "value": ["192.0.2.1:53"]}
+    overrides["network"]["hostnameLookup"] = {"enabled": True}
     with closing(sqlite3.connect(profile / rust_metadata.RUST_PROFILE_METADATA_FILE)) as connection:
         with connection:
-            connection.execute("UPDATE app_settings SET document_json=? WHERE id=1", (json.dumps(saved),))
+            connection.execute("UPDATE app_settings SET overrides_json=? WHERE id=1", (json.dumps(overrides),))
     unresolved = snapshot()
     command("get", "network.hostnameLookup.enabled", succeeds=False)
     if snapshot() != unresolved:
@@ -1510,11 +1812,8 @@ def sha256_file(path: Path) -> str:
 
 
 def source_revision(rust_repo: Path) -> str:
-    """Returns the CI revision, falling back to the checked-out Rust HEAD."""
+    """Identify the checkout, which can differ from the dispatch workflow's SHA."""
 
-    ci_revision = os.environ.get("GITHUB_SHA", "").strip()
-    if ci_revision:
-        return ci_revision
     completed = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=rust_repo,
@@ -1522,7 +1821,9 @@ def source_revision(rust_repo: Path) -> str:
         text=True,
         check=False,
     )
-    return completed.stdout.strip() if completed.returncode == 0 else "unknown"
+    if completed.returncode == 0:
+        return completed.stdout.strip()
+    return os.environ.get("GITHUB_SHA", "").strip() or "unknown"
 
 
 def write_report(path: Path, report: dict[str, Any]) -> None:
@@ -1532,7 +1833,8 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
 
 def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None = None,
                  openapi_contract: Path | None = None,
-                 registered_stage: bool = False) -> tuple[dict[str, Any], Path]:
+                 registered_stage: bool = False,
+                 category_reopen_only: bool = False) -> tuple[dict[str, Any], Path]:
     workspace_root = get_required_emule_workspace_root()
     output_root = get_workspace_output_root()
     rust_repo = (rust_repo or workspace_root / "repos" / "emulebb-rust").resolve()
@@ -1554,12 +1856,46 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_root = output_root / "reports" / "rust-rest-openapi-ci" / run_id
     profile_dir = output_root / "profiles" / "rust-rest-openapi-ci" / run_id
-    contract_shared_root = profile_dir / "contract-shared-root"
     report_path = run_root / "report.json"
+    report: dict[str, Any] = {
+        "schema": "emulebb.rust-rest-openapi-ci.v1",
+        "runId": run_id,
+        "status": "failed",
+        "scope": "category-reopen" if category_reopen_only else "full",
+        "networkMode": "local-disabled",
+        "restLoopback": True,
+        "sourceRevision": source_revision(rust_repo),
+        "sourcePath": str(rust_repo),
+        "openapiContract": str(openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH),
+        "executableSha256": sha256_file(executable),
+    }
+    if identity:
+        report["sourceRevision"] = identity["source"]["revision"]
+        report["runtimeStageReceipt"] = identity["receipt"]
+        report["runtimeStageTarget"] = identity["target"]
+        report["workstream"] = identity["workstream"]
+    if category_reopen_only:
+        report["networkMode"] = "loopback-direct-local-only"
+        report["teardown"] = "unconfirmed"
+        try:
+            phase = run_category_persistence_phase(
+                executable=executable, rust_repo=rust_repo, root=profile_dir / "category-persistence-phase",
+                openapi_contract=openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH,
+            )
+            report.update(status="passed", categoryPersistencePhase=phase, teardown=phase["teardown"])
+        except CategoryPersistenceError as exc:
+            report["categoryPersistencePhase"] = exc.evidence
+            report["teardown"] = "graceful" if exc.evidence["gracefulTeardown"] else "unconfirmed"
+            report["error"] = str(exc)
+        except Exception as exc:  # noqa: BLE001 - keep the replay verdict on fixture setup failure
+            report["error"] = f"{type(exc).__name__}: {exc}"
+        write_report(report_path, report)
+        return report, report_path
+
+    contract_shared_root = profile_dir / "contract-shared-root"
     daemon_log = run_root / "daemon.log"
     port = choose_loopback_port()
     base_url = f"http://{REST_ADDR}:{port}"
-
     rust_client.write_rust_profile(
         profile_dir,
         rust_repo=rust_repo,
@@ -1579,28 +1915,13 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
         "network.autoConnect": False, "network.servers.autoReconnect": False,
         "network.ed2kEnabled": False, "network.kadEnabled": False,
     })
-
-    report: dict[str, Any] = {
-        "schema": "emulebb.rust-rest-openapi-ci.v1",
-        "runId": run_id,
-        "status": "failed",
-        "networkMode": "local-disabled",
-        "restLoopback": True,
-        "sourceRevision": source_revision(rust_repo),
-        "sourcePath": str(rust_repo),
-        "openapiContract": str(openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH),
-        "executableSha256": sha256_file(executable),
-    }
-    if identity:
-        report["sourceRevision"] = identity["source"]["revision"]
-        report["runtimeStageReceipt"] = identity["receipt"]
-        report["runtimeStageTarget"] = identity["target"]
-        report["workstream"] = identity["workstream"]
     run_root.mkdir(parents=True, exist_ok=True)
     handle = daemon_log.open("w", encoding="utf-8", newline="\n")
     process = None
     try:
-        report["settingsCliPhase"] = run_settings_cli_phase(executable, profile_dir / "settings-cli-proof")
+        report["settingsCliPhase"] = run_settings_cli_phase(
+            executable, profile_dir / "settings-cli-proof", rust_repo,
+        )
         process = rust_client.spawn_rust_daemon(executable, profile_dir, output_handle=handle)
 
         def rest_ready() -> object | None:
@@ -1695,6 +2016,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rust-repo", type=Path)
     parser.add_argument("--openapi-contract", type=Path)
     parser.add_argument("--registered-stage", action="store_true")
+    parser.add_argument("--category-reopen-only", action="store_true",
+                        help="Replay the category persistence phase without full REST conformance.")
     args = parser.parse_args(argv)
     if args.ready_timeout_seconds <= 0:
         raise ValueError("--ready-timeout-seconds must be positive.")
@@ -1705,6 +2028,8 @@ def main(argv: list[str] | None = None) -> int:
         selected["openapi_contract"] = args.openapi_contract
     if args.registered_stage:
         selected["registered_stage"] = True
+    if args.category_reopen_only:
+        selected["category_reopen_only"] = True
     report, report_path = run_campaign(ready_timeout_seconds=args.ready_timeout_seconds, **selected)
     print(json.dumps({"report": str(report_path), "status": report["status"], "teardown": report["teardown"]}))
     return 0 if report["status"] == "passed" else 1

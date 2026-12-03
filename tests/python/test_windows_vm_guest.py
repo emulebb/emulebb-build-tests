@@ -82,7 +82,6 @@ def test_profile_smoke_script_uses_shared_python_runner() -> None:
     assert "--profile" in script
     assert "--swarm-tier" in script
     assert "fixtureSizeBytes" in script
-    assert "localSwarmGoed2kServerExe" not in script
     assert "--ed2k-server-exe" not in script
     assert "Invoke-GuestPython" in script
     assert "PYTHONPATH" in script

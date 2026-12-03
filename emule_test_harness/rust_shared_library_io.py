@@ -6,11 +6,13 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import socket
 import sqlite3
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -18,6 +20,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
+from itertools import islice
 from pathlib import Path
 from typing import Callable
 
@@ -34,6 +37,7 @@ from . import (
     rust_shared_library_fixture as fixture,
     rust_shared_library_storage as storage,
 )
+from .rust_shared_library_kad import CoupledKadPublications, summarize_database_work
 from .paths import (
     get_required_emule_workspace_root,
     get_workspace_output_root,
@@ -56,6 +60,13 @@ OWNER_SCHEMA = "emulebb.rust-shared-library-io-owner.v1"
 FIXTURE_SCHEMA = fixture.FIXTURE_SCHEMA
 API_KEY = "rust-shared-library-io-local-only-key"
 COUPLED_P2P_IP = "127.0.0.1"
+COUPLED_KAD_PORT = 20020
+PERSISTENCE_POLICY_ENV = "EMULEBB_PERSISTENCE_QUALIFICATION"
+PERSISTENCE_POLICIES = ("adaptive", "fixed", "scaled-bytes", "candidate-eight")
+PERSISTENCE_TRACE_TARGET = "transfer_persistence"
+PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES = 1024 * 1024
+LARGER_HOST_MEMORY_BYTES = 4 * 1024 ** 3
+LARGER_HOST_CPUS = 8
 DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60
 DEFAULT_WATCHER_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_WATCHER_POLL_SECONDS = 0.5
@@ -63,6 +74,7 @@ STARTUP_SHARED_CATALOG_COHORT = 200
 CATALOG_HYDRATION_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_LAN_STARTUP_TIMEOUT_SECONDS = 5 * 60
 DEFAULT_OFFERFILES_SCALE_TIMEOUT_SECONDS = 3 * 60 * 60
+HOSTED_LIBRARY_DISK_RESERVE_BYTES = 2 * 1024 ** 3
 STATUS_LATENCY_LIMIT_SECONDS = 10.0
 LIBRARY_FILES_PROBE_PATH = "/library/files?view=shared&limit=1&countTotal=true"
 LIBRARY_FILE_SORTS = (
@@ -1109,10 +1121,10 @@ def profile_storage_snapshot(profile_dir: Path) -> dict[str, object]:
                 "verifiedContentRows": "SELECT COUNT(*) FROM verified_local_content",
                 "localInstanceRows": "SELECT COUNT(*) FROM local_file_instances",
                 "downloadJobs": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL",
-                "unfinishedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL",
-                "completedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NOT NULL",
-                "startedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND intent='started' AND delete_requested_at_s IS NULL",
-                "stoppedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND intent='stopped' AND delete_requested_at_s IS NULL",
+                "unfinishedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NULL",
+                "completedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NOT NULL",
+                "startedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NULL AND intent='started' AND delete_requested_at_s IS NULL",
+                "stoppedDownloads": "SELECT COUNT(*) FROM download_jobs WHERE removed_at_s IS NULL AND finalized_at_s IS NULL AND intent='stopped' AND delete_requested_at_s IS NULL",
                 "activeShareSources": f"WITH active_sources AS ({active_sources}) SELECT COUNT(*) FROM active_sources",
                 "activeShareBytes": f"WITH active_sources AS ({active_sources}) SELECT coalesce(sum(size_bytes), 0) FROM active_sources",
                 "activeLongPathSources": f"""
@@ -1128,7 +1140,8 @@ def profile_storage_snapshot(profile_dir: Path) -> dict[str, object]:
                     LEFT JOIN verified_local_content
                       ON verified_local_content.known_file_id = known_files.id
                     WHERE verified_local_content.known_file_id IS NULL
-                       OR length(verified_local_content.aich_root) != 20
+                       OR verified_local_content.aich_root_verified != 1
+                       OR coalesce(length(known_files.aich_root), 0) != 20
                        OR verified_local_content.part_size_bytes <= 0
                        OR known_files.size_bytes != active_sources.size_bytes
                        OR length(active_sources.verified_fingerprint) = 0
@@ -1267,8 +1280,129 @@ def prove_library_reads(
     return {"ok": True, "traversals": traversals}
 
 
+class UploadListPoller:
+    """Keep bounded Uploads-screen traffic active through verified transfer progress."""
+
+    def __init__(self, peers: dict[str, RestClient]) -> None:
+        self.stop = threading.Event()
+        self.samples: dict[str, dict[str, float | int]] = {}
+        self.threads: list[threading.Thread] = []
+        self.peers = peers
+        for label, peer in peers.items():
+            for resource in ("uploads", "upload-queue"):
+                counts = {"ok": 0, "unavailable": 0, "errors": 0, "latencyTotalSeconds": 0.0,
+                          "latencyMaxSeconds": 0.0, "nonempty": 0,
+                          "successfulHeadersTotalSeconds": 0.0, "successfulHeadersMaxSeconds": 0.0}
+                self.samples[f"{label}/{resource}"] = counts
+                thread = threading.Thread(target=self._poll, args=(peer, resource, counts), daemon=True)
+                self.threads.append(thread)
+                thread.start()
+
+    def _poll(self, peer: RestClient, resource: str, counts: dict[str, float | int]) -> None:
+        query = f"/{resource}?limit=100&countTotal=true"
+        request = urllib.request.Request(peer.base_url + query, headers={"X-API-Key": peer.api_key})
+        while not self.stop.is_set():
+            started = time.monotonic()
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    # Measure the successful page before the intentional slow body read.
+                    headers_latency = time.monotonic() - started
+                    self.stop.wait(0.1)
+                    payload = json.load(response)
+                rows = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(rows, list):
+                    raise ValueError("upload page has invalid rows")
+                counts["ok"] += 1
+                counts["nonempty"] += bool(rows)
+                counts["successfulHeadersTotalSeconds"] += headers_latency
+                counts["successfulHeadersMaxSeconds"] = max(counts["successfulHeadersMaxSeconds"], headers_latency)
+            except urllib.error.HTTPError as error:
+                with closing(error):
+                    if error.code == 503:
+                        counts["unavailable"] += 1
+                    else:
+                        counts["errors"] += 1
+            except (OSError, ValueError):
+                counts["errors"] += 1
+            finally:
+                latency = time.monotonic() - started
+                counts["latencyTotalSeconds"] += latency
+                counts["latencyMaxSeconds"] = max(counts["latencyMaxSeconds"], latency)
+            self.stop.wait(0.25)
+
+    def finish(self) -> dict[str, object]:
+        self.stop.set()
+        for thread in self.threads:
+            thread.join(timeout=6)
+        if any(thread.is_alive() for thread in self.threads):
+            raise RuntimeError("upload list polling did not stop")
+        for counts in self.samples.values():
+            trials = counts["ok"] + counts["unavailable"] + counts["errors"]
+            counts["unavailableRate"] = counts["unavailable"] / max(trials, 1)
+            counts["latencyMeanSeconds"] = counts["latencyTotalSeconds"] / max(trials, 1)
+            if counts["ok"]:
+                counts["successfulHeadersMeanSeconds"] = counts["successfulHeadersTotalSeconds"] / counts["ok"]
+        return self.samples
+
+    def verify_recovery(self) -> None:
+        if any(counts["ok"] == 0 or counts["errors"] for counts in self.samples.values()):
+            raise RuntimeError("upload list polling did not complete valid pages")
+        if self.samples["source/uploads"]["nonempty"] == 0:
+            raise RuntimeError("upload list polling did not observe active serving")
+        for peer in self.peers.values():
+            for resource in ("uploads", "upload-queue"):
+                rust_local_ed2k.wait_for(
+                    lambda: peer.request("GET", f"/{resource}?limit=100", timeout_seconds=2, record=False),
+                    timeout_seconds=10, interval_seconds=0.25, description=f"{resource} recovery",
+                    retry_exceptions=(urllib.error.HTTPError,),
+                )
+
+
 class _MissingHashingOverlap(RuntimeError):
     """The complete transfer lifecycle passed without concurrent hashing."""
+
+
+def verify_coupled_watcher(
+    *, run_root: Path, watch_root: Path, profile_dir: Path,
+    observe: Callable[[], dict[str, object]], timeout_seconds: float,
+) -> dict[str, object]:
+    """Witness a watched file's durable admission and removal during the transfer."""
+    deadline = time.monotonic() + timeout_seconds
+    staged = run_root / "watch-probe-coupled.bin"
+    probe_dir = watch_root / "_watcher-probe-v2"
+    probe_dir.mkdir(exist_ok=True)
+    probe = probe_dir / staged.name
+    if probe.exists():
+        raise RuntimeError("coupled watcher probe already exists in the fresh fixture")
+    key = _normalized_path_key(probe)
+    staged.write_bytes(b"foundation coupled watcher evidence\n" * 1024)
+    before = observe()
+    staged.replace(probe)
+    try:
+        def admitted_with_progress() -> dict[str, object] | None:
+            row = _watcher_database_rows(profile_dir).get(key)
+            progress = observe()
+            if (row and row["completed"] == 1 and row["md4Acquired"] == 1
+                    and row["aichAcquired"] == 1
+                    and progress["verifiedBytes"] > before["verifiedBytes"]):
+                return progress
+            return None
+
+        advanced = rust_local_ed2k.wait_for(
+            admitted_with_progress, timeout_seconds=max(0, deadline - time.monotonic()),
+            interval_seconds=0.5, description="watched-file admission during verified transfer progress",
+            retry_exceptions=(sqlite3.OperationalError,),
+        )
+    finally:
+        probe.unlink(missing_ok=True)
+    rust_local_ed2k.wait_for(
+        lambda: True if key not in _watcher_database_rows(profile_dir) else None,
+        timeout_seconds=max(0, deadline - time.monotonic()), interval_seconds=0.5,
+        description="watched-file removal without an explicit scan",
+        retry_exceptions=(sqlite3.OperationalError,),
+    )
+    return {"verifiedBytesBefore": before["verifiedBytes"],
+            "verifiedBytesAfter": advanced["verifiedBytes"], "watcherRemovalVerified": True}
 
 
 def run_coupled_reload(
@@ -1277,6 +1411,10 @@ def run_coupled_reload(
     receiver_log_path: Path,
     reload_args: dict[str, object], evidence: dict[str, object],
     before_scan: Callable[[], None] | None = None,
+    poll_upload_lists: bool = False,
+    require_hashing_overlap: bool = True,
+    kad_publications: CoupledKadPublications | None = None,
+    watch_root: Path | None = None,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1288,6 +1426,7 @@ def run_coupled_reload(
     base_url = client.base_url.removesuffix("/api/v1")
     deadline = time.monotonic() + float(reload_args["timeout_seconds"])
     source_process = source_client = source_sampler = None
+    upload_poller = None
     read_attempts: list[dict] = []
     start_attempts: list[dict] = []
     evidence.update(status="running", readAttempts=read_attempts, startAttempts=start_attempts,
@@ -1331,7 +1470,7 @@ def run_coupled_reload(
         payload = native._write_transfer_payload(payload_path, 64 * 1024 * 1024,
                                                  identity=b"foundation-coupled-scan")
         ip = COUPLED_P2P_IP
-        ports: set[int] = {20019, 20020}
+        ports: set[int] = {20019, COUPLED_KAD_PORT}
         source_tcp = native._available_unique_port(ports, host=ip)
         source_udp = native._available_unique_port(ports, host=ip, socket_type=socket.SOCK_DGRAM)
         source_rest = choose_loopback_port()
@@ -1362,6 +1501,9 @@ def run_coupled_reload(
             activated = native.request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
             evidence["networkActivation"][label] = activated
             rust_openapi_responses.validate_openapi_schema(openapi, acknowledgement_schema, activated)
+        if kad_publications is not None:
+            client.request("POST", "/kad/operations/start", {})
+            evidence["kadReadiness"] = kad_publications.prove_ready()
         published = rust_local_ed2k.publish_shared_tree(
             source_client.base_url.removesuffix("/api/v1"), API_KEY,
             root=payload_path.parent, file_name=payload_path.name, timeout_seconds=min(120, remaining()),
@@ -1373,12 +1515,20 @@ def run_coupled_reload(
         job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
         evidence.update(jobId=job_id, hash=file_hash, payloadBytes=payload["sizeBytes"],
                         payloadSha256=payload["sha256"], sourceUploadLimitBytesPerSecond=512 * 1024)
+        if poll_upload_lists:
+            upload_poller = UploadListPoller({"source": source_client, "receiver": client})
+        started_transfer = time.monotonic()
         native._start_parallel_job(base_url, job_id, start_attempts, api_key=API_KEY)
         previous_hashing_bytes = None
         last_print = 0.0
+        last_library_probe = 0.0
+        if watch_root is not None:
+            evidence["libraryPaging"] = {"completedTraversals": 0, "duringHashing": 0}
+        if kad_publications is not None:
+            evidence["kadSamplesDuringHashing"] = 0
 
         def observe(progress: dict[str, object]) -> dict[str, object]:
-            nonlocal previous_hashing_bytes, last_print
+            nonlocal previous_hashing_bytes, last_print, last_library_probe
             source_sampler.maybe_sample()
             sampler.maybe_sample()
             row = read(f"/downloads/{job_id}")
@@ -1400,6 +1550,31 @@ def run_coupled_reload(
                         "residentMemory": resources.get("residentMemory"),
                         "concurrency": resources.get("concurrency")}
             evidence["latest"] = observed
+            if 0 < observed["presentBytes"] < payload["sizeBytes"]:
+                sampled_kad = traversed_pages = False
+                if kad_publications is not None:
+                    sample = kad_publications.sample()
+                    sampled_kad = bool(sample) and all(
+                        family["acked"] > 0 for family in sample["families"].values()
+                    )
+                if watch_root is not None and time.monotonic() - last_library_probe >= 2.0:
+                    started = time.monotonic()
+                    # Require an actual continuation page through the canonical cursor helper.
+                    rows = rust_rest_contract.iter_library_files(read, view="shared", limit=50)
+                    if len(list(islice(rows, 51))) != 51:
+                        raise RuntimeError("coupled library traversal did not reach page two")
+                    paging = evidence["libraryPaging"]
+                    paging["completedTraversals"] += 1
+                    paging["maxSeconds"] = max(paging.get("maxSeconds", 0), time.monotonic() - started)
+                    last_library_probe = time.monotonic()
+                    traversed_pages = True
+                if observed["activeHashCount"] > 0 and (sampled_kad or traversed_pages):
+                    after_probe = compact_progress(read("/library/scan"))
+                    if int(after_probe.get("activeHashCount") or 0) > 0:
+                        if sampled_kad:
+                            evidence["kadSamplesDuringHashing"] += 1
+                        if traversed_pages:
+                            evidence["libraryPaging"]["duringHashing"] += 1
             if observed["activeHashCount"] > 0:
                 if previous_hashing_bytes is not None and observed["presentBytes"] > previous_hashing_bytes:
                     evidence["overlapObservations"] += 1
@@ -1417,6 +1592,11 @@ def run_coupled_reload(
             timeout_seconds=min(120, remaining()), interval_seconds=0.5,
             description="coupled payload byte progress before scan", retry_exceptions=(),
         )
+        if watch_root is not None:
+            evidence["watcherDuringPayload"] = verify_coupled_watcher(
+                run_root=run_root, watch_root=watch_root, profile_dir=profile_dir,
+                observe=lambda: observe({}), timeout_seconds=min(40, remaining()),
+            )
         if before_scan is not None:
             before_scan()
         if "completion_logs" in reload_args:
@@ -1437,6 +1617,12 @@ def run_coupled_reload(
         )
         evidence["delivery"] = {"state": delivered["state"], "ownership": delivered["deliveryOwnership"],
                                 "verifiedSha256": payload["sha256"]}
+        evidence["verifiedTransferBytesPerSecond"] = payload["sizeBytes"] / max(time.monotonic() - started_transfer, 0.001)
+        if upload_poller is not None:
+            evidence["uploadListPolling"] = upload_poller.finish()
+            upload_poller.verify_recovery()
+            evidence["uploadListsRecovered"] = True
+            upload_poller = None
         if delivered["deliveryOwnership"] != "owned":
             raise RuntimeError("coupled fixture output is not owned by its download")
         removed = native.request_document(base_url, "POST", "/api/v1/downloads/remove", API_KEY,
@@ -1464,7 +1650,7 @@ def run_coupled_reload(
         rust_local_ed2k.wait_for(retired, timeout_seconds=min(120, remaining()), interval_seconds=0.5,
                                 description="coupled fixture retirement", retry_exceptions=())
         evidence["baselineRestored"] = retained_download_observation(client)
-        evidence["ok"] = evidence["overlapObservations"] > 0 and evidence["baselineRestored"]["ok"]
+        evidence["ok"] = (not require_hashing_overlap or evidence["overlapObservations"] > 0) and evidence["baselineRestored"]["ok"]
         evidence["status"] = "passed" if evidence["ok"] else "failed"
     except Exception as error:
         evidence["status"] = "failed"
@@ -1479,7 +1665,13 @@ def run_coupled_reload(
         error.add_note("Coupled transfer evidence: " + json.dumps(evidence, sort_keys=True))
         raise
     finally:
-        evidence["sourceShutdown"] = stop_daemon(source_process, source_client)
+        try:
+            if kad_publications is not None:
+                evidence["kadPublications"] = kad_publications.evidence()
+            if upload_poller is not None:
+                evidence["uploadListPolling"] = upload_poller.finish()
+        finally:
+            evidence["sourceShutdown"] = stop_daemon(source_process, source_client)
         if source_sampler is not None:
             evidence["sourceProcess"] = source_sampler.summary()
     evidence["ok"] = evidence["ok"] and evidence["sourceShutdown"].get("exitCode") == 0
@@ -1491,7 +1683,10 @@ def run_coupled_reload(
     return changed
 
 
-def run_coupled_preflight(paths: HarnessPaths, run_root: Path, evidence: dict[str, object]) -> None:
+def run_coupled_preflight(
+    paths: HarnessPaths, run_root: Path, evidence: dict[str, object], *,
+    poll_upload_lists: bool = False, prove_kad: bool = False,
+) -> None:
     """Prove native wiring and strict overlap rejection before preparing the library.
 
     The receiver has the full retained-job cohort but no populated library. A
@@ -1501,24 +1696,33 @@ def run_coupled_preflight(paths: HarnessPaths, run_root: Path, evidence: dict[st
     run_root.mkdir(parents=True)
     profile = run_root / "receiver-profile"
     process = client = sampler = None
-    evidence.update(status="running", negativeControl={})
+    transfer_key = "transfer" if poll_upload_lists else "negativeControl"
+    evidence.update(status="running", **{transfer_key: {}})
+    kad_publications = CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT)) if prove_kad else None
+    kad_options = {"coupled_kad": True} if prove_kad else {}
     try:
         process, client, sampler = start_daemon(
             paths, profile, run_root / "receiver.log", choose_loopback_port(),
             retained_downloads=RETAINED_DOWNLOAD_EXPECTED["downloadJobs"], p2p_bind_ip=COUPLED_P2P_IP,
+            **kad_options,
         )
         try:
             run_coupled_reload(
                 paths=paths, run_root=run_root, profile_dir=profile,
-                client=client, process=process, sampler=sampler, evidence=evidence["negativeControl"],
+                client=client, process=process, sampler=sampler, evidence=evidence[transfer_key],
+                poll_upload_lists=poll_upload_lists, require_hashing_overlap=not poll_upload_lists,
+                kad_publications=kad_publications,
                 receiver_log_path=run_root / "receiver.log",
                 reload_args={"label": "emptyLibraryPreflight", "disk_counter_key": None,
                              "expected_scanned": 0, "timeout_seconds": 600, "poll_seconds": 0.5},
             )
         except _MissingHashingOverlap:
+            if poll_upload_lists:
+                raise
             evidence["expectedOverlapRejection"] = True
         else:
-            raise RuntimeError("empty-library preflight unexpectedly qualified hashing overlap")
+            if not poll_upload_lists:
+                raise RuntimeError("empty-library preflight unexpectedly qualified hashing overlap")
         evidence["status"] = "passed"
     except BaseException:
         evidence["status"] = "failed"
@@ -1530,13 +1734,39 @@ def run_coupled_preflight(paths: HarnessPaths, run_root: Path, evidence: dict[st
     if evidence["receiverShutdown"].get("exitCode") != 0:
         evidence["status"] = "failed"
         raise RuntimeError("coupled preflight receiver did not stop gracefully")
+    if kad_publications is not None:
+        try:
+            evidence["kadPersisted"] = kad_publications.verify_persisted(
+                profile / rust_metadata.RUST_PROFILE_METADATA_FILE
+            )
+        except Exception:
+            evidence["status"] = "failed"
+            raise
+
+
+def run_mixed_transfer(paths: HarnessPaths) -> Path:
+    """Retain host transfer and upload-polling evidence without a library scale claim."""
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
+    report_path = paths.reports_root / f"rust-mixed-transfer-{run_id}.json"
+    evidence: dict[str, object] = {"schema": "emulebb.rust-mixed-transfer.v1", "runId": run_id}
+    try:
+        run_coupled_preflight(paths, paths.runs_root / f"mixed-transfer-{run_id}", evidence,
+                              poll_upload_lists=True)
+    finally:
+        write_json(report_path, evidence)
+    return report_path
 
 
 def start_daemon(
     paths: HarnessPaths, profile_dir: Path, log_path: Path, port: int,
     *, retained_downloads: int = 0, trace_metadata: bool = False, heap_profile_dir: Path | None = None,
-    p2p_bind_ip: str | None = None,
+    p2p_bind_ip: str | None = None, coupled_kad: bool = False,
+    persistence_policy: str | None = None,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
+    if coupled_kad and p2p_bind_ip != COUPLED_P2P_IP:
+        raise ValueError("coupled Kad requires an IPv4 loopback receiver")
+    if persistence_policy is not None and (not coupled_kad or persistence_policy not in PERSISTENCE_POLICIES):
+        raise ValueError("persistence policy requires the coupled Kad receiver")
     rust_client.write_rust_profile(
         profile_dir,
         rust_repo=paths.rust_repo,
@@ -1545,26 +1775,31 @@ def start_daemon(
         api_key=API_KEY,
         local_only_discovery=True,
         replace_servers=True,
+        kad_bootstrap_nodes=[] if coupled_kad else None,
         settings={
             'storage.incomingDirectory': str(profile_dir / 'incoming'),
             'network.autoConnect': False,
             'network.nat.enabled': False,
             'sharing.scanOnStartup': False,
             **({'network.p2p.bindIp': p2p_bind_ip} if p2p_bind_ip is not None else {}),
+            **({'network.p2p.udpPort': COUPLED_KAD_PORT, 'security.obfuscationEnabled': False}
+               if coupled_kad else {}),
         },
     )
     rust_metadata.edit_app_settings(
         paths.rust_repo, profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE,
-        {"network.autoConnect": False, "network.ed2kEnabled": p2p_bind_ip is not None, "network.kadEnabled": False},
+        {"network.autoConnect": False, "network.ed2kEnabled": p2p_bind_ip is not None,
+         "network.kadEnabled": coupled_kad},
     )
     if retained_downloads:
         rust_metadata.seed_retained_download_scale(
             profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE, count=retained_downloads,
         )
-    process_env = None
+    process_env = os.environ.copy() if trace_metadata or coupled_kad else None
     if trace_metadata:
-        process_env = os.environ.copy()
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_metadata=debug,emulebb_core::shared_file_api=debug"
+    if coupled_kad:
+        process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_core::persistence_owner::kad=debug"
     return start_configured_daemon(
         paths,
         profile_dir,
@@ -1573,6 +1808,7 @@ def start_daemon(
         rest_port=port,
         process_env=process_env,
         heap_profile_dir=heap_profile_dir,
+        persistence_policy=persistence_policy,
     )
 
 
@@ -1585,11 +1821,18 @@ def start_configured_daemon(
     rest_port: int,
     process_env: dict[str, str] | None = None,
     heap_profile_dir: Path | None = None,
+    persistence_policy: str | None = None,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
     """Start one already-configured profile and attach REST/resource observers."""
 
     if paths.staged_executable is None:
         raise RuntimeError("Campaign runtime bundle was not admitted")
+    if process_env is not None or persistence_policy is not None or PERSISTENCE_POLICY_ENV in os.environ:
+        process_env = dict(os.environ if process_env is None else process_env)
+        process_env.pop(PERSISTENCE_POLICY_ENV, None)
+        if persistence_policy is not None:
+            process_env[PERSISTENCE_POLICY_ENV] = persistence_policy
+            process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{PERSISTENCE_TRACE_TARGET}=info"
     if heap_profile_dir is not None:
         heap_profile_dir.mkdir(parents=True, exist_ok=False)
         with log_path.open("w", encoding="utf-8") as output:
@@ -2889,7 +3132,7 @@ def _watcher_database_rows(profile_dir: Path) -> dict[str, dict[str, object]]:
                     WHERE known_file_id = known_files.id) = verified_local_content.part_count,
                    (SELECT COUNT(*) FROM verified_local_aich_hashes
                     WHERE known_file_id = known_files.id) = verified_local_content.part_count,
-                   length(verified_local_content.aich_root),
+                   CASE WHEN verified_local_content.aich_root_verified = 1 THEN length(known_files.aich_root) END,
                    local_paths.display_path,
                    length(active_sources.verified_fingerprint)
             FROM active_sources
@@ -3352,15 +3595,137 @@ def copy_replay_database(paths: HarnessPaths, run_id: str, profile_dir: Path, *,
     return {"sourceRunId": run_id, "sourceReportSha256": hashlib.sha256(report_bytes).hexdigest()}
 
 
+def container_capacity(
+    library_files: int, *, larger_host: bool, persistence_policy: str | None,
+) -> tuple[FixtureSpec, int, int]:
+    """Resolve the fixed capacity tiers or the explicit larger-host comparison."""
+    spec, memory_bytes = fixture.capacity_tier(library_files)
+    if not larger_host:
+        return spec, memory_bytes, 1
+    if spec != PRODUCTION_SPEC or persistence_policy not in PERSISTENCE_POLICIES:
+        raise ValueError("--larger-host requires 100000 library files and an explicit --persistence-policy")
+    return spec, LARGER_HOST_MEMORY_BYTES, LARGER_HOST_CPUS
+
+
+def verify_persistence_policy(log_path: Path, evidence: dict, *, memory_bytes: int, cpus: int) -> None:
+    """Require the receiver's startup decision and its exact admitted limits."""
+    marker = f"{PERSISTENCE_TRACE_TARGET}: resolved transfer persistence limits"
+    with log_path.open(encoding="utf-8", errors="replace") as output:
+        messages = list(islice((line.split(marker, 1)[1] for line in output if marker in line), 2))
+    if len(messages) != 1:
+        raise RuntimeError("Expected one receiver persistence policy startup event")
+    fields = dict(field.split("=", 1) for field in shlex.split(messages[0]))
+    observed = {"policy": fields.get("policy"), "source": fields.get("source")}
+    for field, key in (("memory_bytes", "memoryBytes"), ("effective_cpus", "effectiveCpus"),
+                       ("transient_bytes", "transientBytes"), ("work_units", "workUnits")):
+        value = fields.get(field)
+        observed[key] = None if value in (None, "None") else int(value)
+    evidence["observed"] = observed
+
+    policy = evidence["requested"]
+    fixed = policy == "fixed"
+    transient_bytes = 8 * 1024 ** 2 if fixed else memory_bytes // 64
+    work_cap = {"fixed": 4, "scaled-bytes": 4, "candidate-eight": 8, "adaptive": 12}[policy]
+    expected = {
+        "policy": policy,
+        "source": "fixed" if fixed else "linux_cgroup_and_process",
+        "memoryBytes": None if fixed else memory_bytes,
+        "effectiveCpus": None if fixed else cpus,
+        "transientBytes": transient_bytes,
+        "workUnits": min(work_cap, 3 + cpus, transient_bytes // (2 * 1024 ** 2)),
+    }
+    evidence["verified"] = observed == expected
+    if not evidence["verified"]:
+        raise RuntimeError("Receiver persistence policy startup evidence differs from the required limits or source")
+
+
+def receiver_persistence_usage(log_path: Path, shutdown_offset: int, limits: dict) -> dict:
+    """Read the receiver's final registry report without retaining raw log fields."""
+    with log_path.open("rb") as output:
+        output.seek(shutdown_offset)
+        tail = output.read(PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES + 1)
+    if len(tail) > PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES:
+        raise RuntimeError("Receiver persistence shutdown evidence exceeded its read budget")
+
+    usage_fields = ("charged_bytes", "occupied_workers", "peak_charged_bytes", "peak_occupied_workers")
+    refusal_causes = {
+        "admission": {"worker_limit", "transient_bytes", "resident_workers", "filesystem_workers", "filesystem_bytes"},
+        "publication": {"transient_bytes"},
+        "upload_read": {"memory_pressure", "durable_work_waiting", "request_limit", "transient_bytes", "upload_bytes"},
+    }
+
+    def counter(value: str) -> int:
+        if not (1 <= len(value) <= 20 and value.isascii() and value.isdecimal()):
+            raise ValueError("invalid persistence counter")
+        return int(value)
+
+    usage = None
+    refusals = {}
+    target_marker = (" " + PERSISTENCE_TRACE_TARGET + ": ").encode("ascii")
+    for line in tail.splitlines(keepends=True):
+        _, _, message = line.partition(target_marker)
+        if message.startswith(b"transfer persistence usage"):
+            event, suffix = "usage", message[len(b"transfer persistence usage"):]
+        elif message.startswith(b"transfer persistence refusals"):
+            event, suffix = "refusal", message[len(b"transfer persistence refusals"):]
+        else:
+            continue
+        try:
+            if not suffix.startswith(b" ") or not line.endswith(b"\n"):
+                raise ValueError("unfinished persistence record")
+            parts = shlex.split(suffix.decode("ascii"))
+            fields = dict(part.split("=", 1) for part in parts)
+            if len(parts) != len(fields):
+                raise ValueError("duplicate persistence field")
+            if event == "usage":
+                if usage is not None or fields.keys() != set(usage_fields):
+                    raise ValueError("ambiguous persistence usage")
+                usage = tuple(counter(fields[name]) for name in usage_fields)
+            else:
+                if usage is None or fields.keys() != {"stage", "cause", "count"}:
+                    raise ValueError("invalid persistence refusal")
+                category = (fields["stage"], fields["cause"])
+                count = counter(fields["count"])
+                if count == 0 or category in refusals or category[1] not in refusal_causes.get(category[0], ()):
+                    raise ValueError("invalid persistence refusal category")
+                refusals[category] = count
+        except (UnicodeError, ValueError):
+            raise RuntimeError("Invalid receiver persistence shutdown evidence") from None
+
+    if usage is None:
+        raise RuntimeError("Receiver persistence usage is missing from shutdown evidence")
+    charged, workers, peak_charged, peak_workers = usage
+    if not (charged <= peak_charged <= limits["transientBytes"] and workers <= peak_workers <= limits["workUnits"]):
+        raise RuntimeError("Receiver persistence usage exceeds verified limits")
+    return {
+        "chargedBytes": charged,
+        "occupiedWorkers": workers,
+        "peakChargedBytes": peak_charged,
+        "peakOccupiedWorkers": peak_workers,
+        "refusals": [{"stage": stage, "cause": cause, "count": count}
+                     for (stage, cause), count in sorted(refusals.items())],
+        "totalRefusals": sum(refusals.values()),
+    }
+
+
 def run_campaign(
     paths: HarnessPaths, args: argparse.Namespace, *, replay_report: Path | None = None,
     heap_profile_dir: Path | None = None, stop_after_watcher_create: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC, memory_bytes: int | None = None,
+    larger_host: bool = False, persistence_policy_evidence: dict | None = None,
 ) -> tuple[Path, dict[str, object]]:
     """Run initial scan, watcher lifecycle, reload, and persistence phases."""
 
-    if memory_bytes is not None and fixture.capacity_tier(spec.file_count) != (spec, memory_bytes):
-        raise RuntimeError("Library fixture and memory limit are not an approved capacity tier")
+    policy = persistence_policy_evidence["requested"] if persistence_policy_evidence is not None else None
+    cpus = 1
+    if policy is not None and (memory_bytes is None or args.watcher_replay_from is not None):
+        raise ValueError("persistence policy requires a full container campaign")
+    if memory_bytes is not None:
+        capacity_spec, capacity_memory, cpus = container_capacity(
+            spec.file_count, larger_host=larger_host, persistence_policy=policy,
+        )
+        if (capacity_spec, capacity_memory) != (spec, memory_bytes):
+            raise RuntimeError("Library fixture and memory limit are not an approved capacity tier")
     resource_budget_before = rust_cgroup_budget.sample_budget()
     manifest = load_prepared_manifest(paths)
     if manifest.get("fileCount") != spec.file_count or manifest.get("totalBytes") != spec.total_bytes:
@@ -3447,6 +3812,8 @@ def run_campaign(
         "watcherLifecycle": [],
         "downloadSnapshots": [],
     }
+    if persistence_policy_evidence is not None:
+        report["persistencePolicy"] = persistence_policy_evidence
     process: subprocess.Popen[str] | None = None
     client: RestClient | None = None
     clients: list[RestClient] = []
@@ -3742,12 +4109,19 @@ def run_campaign(
         mutation_log = run_root / "mutation.log"
         log_paths.append(mutation_log)
         mutation_completion_logs = (profile_dir, reload_log_offsets(profile_dir))
+        kad_publications = (
+            CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT))
+            if memory_bytes is not None else None
+        )
         process, client, sampler = start_daemon(
             paths, profile_dir, mutation_log, choose_loopback_port(),
-            p2p_bind_ip=COUPLED_P2P_IP,
+            p2p_bind_ip=COUPLED_P2P_IP, coupled_kad=kad_publications is not None,
+            persistence_policy=policy,
         )
         clients.append(client)
         samplers.append(sampler)
+        if persistence_policy_evidence is not None:
+            verify_persistence_policy(mutation_log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=cpus)
         report["downloadSnapshots"].append(retained_download_observation(client))
         report["coupledTransfer"] = {}
         changed = run_coupled_reload(
@@ -3755,6 +4129,9 @@ def run_campaign(
             client=client, process=process, sampler=sampler, evidence=report["coupledTransfer"],
             receiver_log_path=mutation_log,
             before_scan=prepare_coupled_mutation,
+            poll_upload_lists=True,
+            kad_publications=kad_publications,
+            watch_root=watch_root if kad_publications is not None else None,
             reload_args={"label": "onePercentMutation", "disk_counter_key": target.get("counterKey"),
                          "expected_scanned": spec.file_count, "timeout_seconds": remaining_seconds(),
                          "poll_seconds": args.poll_seconds, "completion_logs": mutation_completion_logs},
@@ -3786,9 +4163,21 @@ def run_campaign(
         changed["acceptance"]["ok"] = all(changed["acceptance"]["checks"].values())
         report["phases"].append(changed)
         sampler.maybe_sample(force=True)
+        shutdown_offset = mutation_log.stat().st_size if kad_publications is not None else 0
         report["mutationShutdown"] = stop_daemon(process, client)
         process = None
         client = None
+        if persistence_policy_evidence is not None:
+            persistence_policy_evidence["usage"] = receiver_persistence_usage(
+                mutation_log, shutdown_offset, persistence_policy_evidence["observed"],
+            )
+        if kad_publications is not None:
+            report["coupledTransfer"]["kadDatabaseWork"] = summarize_database_work(
+                mutation_log, shutdown_offset
+            )
+            report["coupledTransfer"]["kadPersisted"] = kad_publications.verify_persisted(
+                profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE
+            )
 
         final_log = run_root / "final-restart.log"
         log_paths.append(final_log)
@@ -3823,6 +4212,10 @@ def run_campaign(
         report["finalShutdown"] = stop_daemon(process, client)
         process = None
         client = None
+        if kad_publications is not None:
+            report["coupledTransfer"]["kadPersistedAfterRestart"] = kad_publications.verify_persisted(
+                profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE
+            )
 
         rest = rest_summary(clients)
         logs = watcher_log_summary(log_paths)
@@ -3909,6 +4302,26 @@ def run_campaign(
             "noRestErrors": rest["errorCount"] == 0,
             "withinTimeout": time.monotonic() - overall_started <= args.timeout_seconds,
         }
+        if kad_publications is not None:
+            coupled = report["coupledTransfer"]
+            database_work = coupled["kadDatabaseWork"]
+            steady_operations = database_work["steadyState"]["operations"]
+            global_checks.update(
+                kadPublicationWhileHashing=coupled["kadSamplesDuringHashing"] > 0,
+                libraryPagingWhileHashing=coupled["libraryPaging"]["duringHashing"] > 0,
+                watcherDuringVerifiedTransfer=coupled["watcherDuringPayload"]["watcherRemovalVerified"],
+                kadPersistenceSurvivedRestart=(
+                    coupled["kadPersisted"] == coupled["kadPersistedAfterRestart"]
+                ),
+                kadDatabaseWorkObserved=(
+                    any(row["succeeded"] > 0 for row in steady_operations.values())
+                    and all(
+                        phase["parseFailures"] == 0
+                        and all(row["failed"] == 0 for row in phase["operations"].values())
+                        for phase in database_work.values()
+                    )
+                ),
+            )
         report["acceptance"] = {
             "ok": all(phase_results)
             and all(watcher_results)
@@ -3938,7 +4351,7 @@ def run_campaign(
         report["rest"] = rest_summary(clients)
         report["watcherLogs"] = watcher_log_summary(log_paths)
         report["processes"] = [sampler.summary() for sampler in samplers]
-        rust_cgroup_budget.finish_report(report, resource_budget_before, memory_bytes=memory_bytes)
+        rust_cgroup_budget.finish_report(report, resource_budget_before, memory_bytes=memory_bytes, cpus=cpus)
         report["finishedAtUtc"] = utc_now()
         report["elapsedSeconds"] = round(time.monotonic() - overall_started, 3)
         write_json(report_path, report)
@@ -4187,13 +4600,15 @@ def inspect_partial_media_run(
     )) as connection:
         hash_rows, hash_bytes = connection.execute(
             """
-            SELECT COUNT(*), coalesce(sum(size_bytes), 0)
-            FROM known_files
-            WHERE completed = 1
-              AND md4_hashset_acquired = 1
-              AND aich_hashset_acquired = 1
-              AND aich_root IS NOT NULL
-              AND length(aich_root) = 20
+            SELECT COUNT(*), coalesce(sum(k.size_bytes), 0)
+            FROM verified_local_content AS c
+            JOIN known_files AS k ON k.id = c.known_file_id
+            WHERE c.aich_root_verified = 1
+              AND length(k.aich_root) = 20
+              AND (SELECT COUNT(*) FROM verified_local_md4_hashes
+                   WHERE known_file_id = k.id) = c.part_count
+              AND (SELECT COUNT(*) FROM verified_local_aich_hashes
+                   WHERE known_file_id = k.id) = c.part_count
             """
         ).fetchone()
     log_path = resolved_run / "initial.log"
@@ -4357,7 +4772,9 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
-    spec, memory_bytes = fixture.capacity_tier(args.library_files)
+    spec, memory_bytes, cpus = container_capacity(
+        args.library_files, larger_host=args.larger_host, persistence_policy=args.persistence_policy,
+    )
     if sys.platform != "linux":
         raise RuntimeError("Container campaign requires native Linux execution")
     output = get_workspace_output_root().resolve()
@@ -4376,13 +4793,33 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
               "capacityTarget": {"libraryFiles": spec.file_count, "memoryBytes": memory_bytes,
                                  "retainedJobs": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"]},
               "qualificationScope": {"containerLimitsEnforced": False}, "acceptance": {"ok": False}}
-    before = rust_cgroup_budget.sample_budget()
+    policy_evidence = None
+    if args.persistence_policy is not None:
+        policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False, "usage": None}
+        result["persistencePolicy"] = policy_evidence
+    before = None
     try:
-        if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes):
+        before = rust_cgroup_budget.sample_budget()
+        if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes, cpus=cpus):
             raise RuntimeError("Container campaign kernel limits do not match the required budget")
+        if args.hosted_disk_preflight:
+            # WHY: the runner's advertised SSD does not describe the free space
+            # on the Docker volume after the archive and runtime image arrive.
+            reserve = HOSTED_LIBRARY_DISK_RESERVE_BYTES
+            disk = {"fixtureBytes": spec.total_bytes, "reserveBytes": reserve,
+                    "nativeFreeBytes": shutil.disk_usage(native).free,
+                    "reportFreeBytes": shutil.disk_usage(reports).free}
+            disk["admitted"] = (disk["nativeFreeBytes"] >= spec.total_bytes + reserve
+                                and disk["reportFreeBytes"] >= reserve)
+            result["hostedDiskPreflight"] = disk
+            if not disk["admitted"]:
+                raise RuntimeError("Hosted runner does not have space for the fixture and working data")
         package = load_script_module("shared_library_portable_package", "smoke-rust-release-package.py")
-        manifest = package._verify_package_manifest(archive, args.source_sha, args.version,
-                                                    "x86_64-unknown-linux-gnu")
+        manifest = package._verify_package_manifest(
+            archive, args.source_sha, args.version, "x86_64-unknown-linux-gnu",
+            expected_schema=(package.PERSISTENCE_QUALIFICATION_PACKAGE_SCHEMA if policy_evidence is not None
+                             else package.RELEASE_PACKAGE_SCHEMA),
+        )
         unpacked = native / "runtime"
         executable = extract_container_archive(archive, unpacked)
         scenario = native / "scenario"
@@ -4395,7 +4832,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             staged_executable=executable,
         )
         result["coupledPreflight"] = {}
-        run_coupled_preflight(paths, native / "preflight", result["coupledPreflight"])
+        run_coupled_preflight(paths, native / "preflight", result["coupledPreflight"], prove_kad=True)
         # Docker's physical backing may be opaque. Retain the actual inventory;
         # this campaign qualifies resource limits and correctness, not SSD speed.
         controller = _load_psutil().Process(os.getpid())
@@ -4403,7 +4840,12 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
         result["controllerMemory"]["afterPreparationWorkingSetBytes"] = int(controller.memory_info().rss)
         campaign_args = build_parser().parse_args(["run", "--allow-non-ssd"])
-        report_path, report = run_campaign(paths, campaign_args, spec=spec, memory_bytes=memory_bytes)
+        report_path, report = run_campaign(
+            paths, campaign_args, spec=spec, memory_bytes=memory_bytes,
+            larger_host=args.larger_host, persistence_policy_evidence=policy_evidence,
+        )
+        if policy_evidence is not None and (policy_evidence["verified"] is not True or policy_evidence["usage"] is None):
+            raise RuntimeError("Container campaign did not verify the receiver persistence policy and usage")
         result.update(status=report["status"], campaignReport=str(report_path),
                       sourceSha=args.source_sha, archiveSha256=manifest["sha256"],
                       acceptance={"ok": report.get("acceptance", {}).get("ok") is True})
@@ -4412,7 +4854,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         raise
     finally:
         # Cover extraction and fixture preparation as well as all daemon phases.
-        rust_cgroup_budget.finish_report(result, before, memory_bytes=memory_bytes)
+        rust_cgroup_budget.finish_report(result, before, memory_bytes=memory_bytes, cpus=cpus)
         write_json(reports / "container-result.json", result)
     return result
 
@@ -4454,6 +4896,12 @@ def build_parser() -> argparse.ArgumentParser:
     container.add_argument("--native-root", type=Path, required=True)
     container.add_argument("--report-root", type=Path, required=True)
     container.add_argument("--library-files", type=int, choices=(50_000, 100_000), required=True)
+    container.add_argument("--persistence-policy", choices=PERSISTENCE_POLICIES,
+                           help="Select and verify the coupled receiver's qualification policy")
+    container.add_argument("--larger-host", action="store_true",
+                           help="Use 4 GiB and eight CPUs with the 100000-file policy comparison")
+    container.add_argument("--hosted-disk-preflight", action="store_true",
+                           help="Reserve working space in the measured Docker volume before extracting the archive")
     heap = subparsers.add_parser("container-heap-profile", help="diagnostic copied-profile watcher replay; never workload qualification")
     heap.add_argument("--archive", type=Path, required=True)
     heap.add_argument("--source-sha", required=True)
@@ -4501,6 +4949,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-run-id",
         help="resume a retained run after its accepted cold-scan checkpoint",
     )
+    subparsers.add_parser("mixed-transfer", help="verify transfer progress and upload polling on the selected host")
     media_describe = subparsers.add_parser(
         "media-describe",
         help="resolve private existing media roots without scanning their contents",
@@ -4548,6 +4997,8 @@ def main(argv: list[str] | None = None) -> int:
             result = describe(paths)
         elif args.command == "prepare":
             result = prepare_fixture(paths, allow_non_ssd=args.allow_non_ssd)
+        elif args.command == "mixed-transfer":
+            result = {"status": "passed", "reportPath": str(run_mixed_transfer(paths))}
         elif args.command == "run":
             if (
                 args.timeout_seconds <= 0

@@ -299,7 +299,7 @@ def driven_server_search(
 ) -> dict[str, object]:
     result = {
         "hash": SEARCH_FILE_HASH.upper(),
-        "sizeBytes": SEARCH_FILE_SIZE,
+        "sizeBytes": str(SEARCH_FILE_SIZE) if client == "rust" else SEARCH_FILE_SIZE,
         "sources": 1,
         "completeSources": 1,
         "searchId": search_id,
@@ -319,12 +319,12 @@ def driven_server_search(
             "method": "server",
             "type": "",
             **(
-                {"minSizeBytes": criteria.min_size_bytes}
+                {"minSizeBytes": str(criteria.min_size_bytes) if client == "rust" else criteria.min_size_bytes}
                 if criteria.min_size_bytes is not None
                 else {}
             ),
             **(
-                {"maxSizeBytes": criteria.max_size_bytes}
+                {"maxSizeBytes": str(criteria.max_size_bytes) if client == "rust" else criteria.max_size_bytes}
                 if criteria.max_size_bytes is not None
                 else {}
             ),

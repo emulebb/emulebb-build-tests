@@ -487,11 +487,10 @@ KAD_OPCODE_NAMES: dict[int, str] = {
 
 # Documented INTENTIONAL divergences: opcodes expected on the MFC side only.
 # These annotate (never re-flag) in coverage reports and do not fail oracleOk.
+# Kad2 v2 reuses 0x30 for source lookup, and v2/v3 reuse 0x40/0x48 for source
+# publication. Those opcodes use the normal send-gap and received-only rules.
 KAD_EXPECTED_ONLY_EMULE_OPCODES: dict[int, str] = {
     0x20: "rust never speaks Kad1: KADEMLIA_REQ_DEPRECATED is legacy Kad1 traffic only MFC handles",
-    0x30: "rust never speaks Kad1: KADEMLIA_SEARCH_REQ is legacy Kad1 traffic only MFC handles",
-    0x40: "rust never speaks Kad1: KADEMLIA_PUBLISH_REQ is legacy Kad1 traffic only MFC handles",
-    0x48: "rust never speaks Kad1: KADEMLIA_PUBLISH_RES is legacy Kad1 traffic only MFC handles",
     0x50: "rust never sends legacy KADEMLIA_FIREWALLED_REQ: firewall-helper selection is "
     "modern KADEMLIA_FIREWALLED2_REQ (0x53) only",
 }
@@ -547,7 +546,7 @@ def kad_opcode_coverage(
     rust_records: list[dict[str, Any]],
     emule_records: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Direction-combined Kad opcode-set coverage — which KADEMLIA2_* opcodes each
+    """Direction-combined Kad opcode-set coverage — which Kad opcodes each
     client *exercises*, the live-meaningful Kad parity signal (the byte-level
     ``kad_udp`` diag diff keys on ``decodedHex`` and never aligns for independent
     clients).

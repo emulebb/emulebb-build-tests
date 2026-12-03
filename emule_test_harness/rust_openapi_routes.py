@@ -69,7 +69,11 @@ DOWNLOAD_STATE_COMPONENT = "DownloadState"
 DOWNLOAD_STATE_VALUES = ("queued", "waiting-metadata", "downloading", "stopping", "stopped",
                          "verifying", "delivering", "completed", "removing", "failed")
 DOWNLOAD_CREATE_REQUEST_COMPONENT = "DownloadCreateRequest"
-DOWNLOAD_LINK_PATTERN = r"^[eE][dD]2[kK]://[^\s\x00-\x1F\x7F-\x9F]+(?![\s\S])"
+DOWNLOAD_LINK_PATTERN = (
+    r"^[eE][dD]2[kK]://\|file\|[^\x00-\x20\x7F-\x9F\u00A0\u1680"
+    r"\u2000-\u200A\u2028-\u2029\u202F\u205F\u3000\uFEFF]+\|/(?![\s\S])"
+)
+DOWNLOAD_SIZE_BYTES_REF = "#/components/schemas/DownloadSizeBytes"
 DOWNLOAD_PATCH_COMPONENT = "DownloadPatch"
 LIBRARY_FILE_PATCH_COMPONENT = "LibraryFilePatch"
 LIBRARY_UPLOAD_PRIORITY_COMPONENT = "LibraryUploadPriority"
@@ -83,7 +87,29 @@ LIBRARY_UPLOAD_PRIORITY_VALUES = (
 )
 SEARCH_SESSION_COMPONENT = "SearchSession"
 SEARCH_CREATE_REQUEST_COMPONENT = "SearchCreateRequest"
-SEARCH_QUERY_PATTERN = r"^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$"
+SEARCH_SIZE_MAXIMUM = str(2**64 - 1)
+
+
+def _search_size_pattern() -> str:
+    """Enumerate shorter values and 20-digit prefixes below the u64 maximum."""
+    maximum = SEARCH_SIZE_MAXIMUM
+    arms = ["0", f"[1-9][0-9]{{0,{len(maximum) - 2}}}"]
+    for index, digit in enumerate(maximum):
+        lower = 1 if index == 0 else 0
+        upper = int(digit) - 1
+        if upper < lower:
+            continue
+        digit_range = str(lower) if lower == upper else f"[{lower}-{upper}]"
+        remaining = len(maximum) - index - 1
+        suffix = f"[0-9]{{{remaining}}}" if remaining > 1 else "[0-9]" if remaining else ""
+        arms.append(maximum[:index] + digit_range + suffix)
+    arms.append(maximum)
+    return rf"^(?:{'|'.join(arms)})(?![\s\S])"
+
+
+SEARCH_SIZE_PATTERN = _search_size_pattern()
+SEARCH_SIZE_REF = {"$ref": "#/components/schemas/SearchSizeBytes"}
+NULLABLE_SEARCH_SIZE = [SEARCH_SIZE_REF, {"type": "null"}]
 SEARCH_METHOD_VALUES = ("automatic", "server", "global", "kad")
 SEARCH_STATUS_VALUES = ("queued", "running", "completed", "error", "stopped")
 SEARCH_TYPE_VALUES = (
@@ -98,6 +124,7 @@ SEARCH_TYPE_VALUES = (
     "emulecollection",
 )
 SEARCH_RESULT_COMPONENT = "SearchResult"
+SOURCE_COUNTS_COMPONENT = "SourceCounts"
 SEARCH_RESULT_DOWNLOAD_REQUEST_COMPONENT = "SearchResultDownloadRequest"
 URL_IMPORT_REQUEST_COMPONENT = "UrlImportRequest"
 URL_IMPORT_PATTERN = r"^[hH][tT][tT][pP][sS]?://[^\s/?#\x00-\x1F\x7F-\x9F][^\s\x00-\x1F\x7F-\x9F]*$"
@@ -116,6 +143,8 @@ CATEGORY_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}(?![\s\S])"
 CATEGORY_CREATE_REQUEST_COMPONENT = "CategoryCreateRequest"
 CATEGORY_PATCH_COMPONENT = "CategoryPatch"
 LIBRARY_ROOT_CREATE_COMPONENT = "LibraryRootCreateRequest"
+LIBRARY_ROOT_WATCH_STATE_COMPONENT = "LibraryRootWatchState"
+LIBRARY_ROOT_WATCH_STATES = ("disabled", "starting", "watching", "degraded", "reconciling")
 GENERIC_SECTION_RESOURCE_RESPONSE_COMPONENTS = {
     "BulkOperationResponse",
     "OkResponse",
@@ -1164,7 +1193,9 @@ def append_logs_limit_parameter_ref_drift(
         )
 
 
-def openapi_schema_component_drift(openapi_yaml: Path) -> tuple[SchemaComponentDrift, ...]:
+def openapi_schema_component_drift(
+    openapi_yaml: Path, *, error_code_rs: Path | None = None,
+) -> tuple[SchemaComponentDrift, ...]:
     """Returns shared schema components with incomplete generator-facing shape."""
 
     document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
@@ -1239,6 +1270,7 @@ def openapi_schema_component_drift(openapi_yaml: Path) -> tuple[SchemaComponentD
         append_search_session_schema_drift(drift, schemas)
     if SEARCH_RESULT_COMPONENT in schemas:
         append_search_result_schema_drift(drift, schemas)
+    append_source_counts_schema_drift(drift, schemas)
     if SEARCH_RESULT_DOWNLOAD_REQUEST_COMPONENT in schemas:
         append_search_result_download_schema_drift(drift, schemas)
     if URL_IMPORT_REQUEST_COMPONENT in schemas:
@@ -1288,7 +1320,53 @@ def openapi_schema_component_drift(openapi_yaml: Path) -> tuple[SchemaComponentD
         append_category_mutation_schema_drift(drift, schemas, CATEGORY_PATCH_COMPONENT)
     if LIBRARY_ROOT_CREATE_COMPONENT in schemas:
         append_library_root_schema_drift(drift, schemas)
+    if "LibraryRoot" in schemas:
+        append_library_root_watch_schema_drift(drift, schemas)
+    if error_code_rs is not None:
+        append_error_code_schema_drift(drift, schemas, error_code_rs)
     return tuple(sorted(drift))
+
+
+def rust_error_code_inventory(error_code_rs: Path) -> set[str]:
+    """Read the closed, unit-variant REST error vocabulary and its Serde names."""
+    text = re.sub(r"//[^\n]*", "", error_code_rs.read_text(encoding="utf-8"))
+    match = re.search(
+        r'#\[serde\(rename_all\s*=\s*"SCREAMING_SNAKE_CASE"\)\]\s*'
+        r'pub\s+enum\s+ErrorCode\s*\{([^{}]*)\}',
+        text,
+    )
+    if match is None:
+        raise RuntimeError("Rust ErrorCode must use Serde SCREAMING_SNAKE_CASE")
+    variants = match.group(1).strip().removesuffix(",").split(",")
+    variants = [variant.strip() for variant in variants]
+    if any(re.fullmatch(r"[A-Z][A-Za-z0-9]*", variant) is None for variant in variants):
+        raise RuntimeError("Rust ErrorCode must contain only plain unit variants")
+    return {re.sub(r"(?<!^)(?=[A-Z])", "_", variant).upper() for variant in variants}
+
+
+def append_error_code_schema_drift(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object], error_code_rs: Path,
+) -> None:
+    component = "ErrorEnvelope.properties.error.properties.code"
+    schema = schemas.get("ErrorEnvelope")
+    for key in ("properties", "error", "properties", "code"):
+        schema = schema.get(key) if isinstance(schema, dict) else None
+    documented = schema.get("enum") if isinstance(schema, dict) else None
+    if (not isinstance(schema, dict) or schema.get("type") != "string"
+            or not isinstance(documented, list) or not documented
+            or any(not isinstance(code, str) for code in documented)):
+        drift.append(SchemaComponentDrift(component, "must declare a nonempty string enum"))
+        return
+    documented_codes = set(documented)
+    if len(documented) != len(documented_codes):
+        drift.append(SchemaComponentDrift(component, "enum contains duplicate error codes"))
+    rust_codes = rust_error_code_inventory(error_code_rs)
+    missing = sorted(rust_codes - documented_codes)
+    extra = sorted(documented_codes - rust_codes)
+    if missing:
+        drift.append(SchemaComponentDrift(component, f"missing Rust error codes: {', '.join(missing)}"))
+    if extra:
+        drift.append(SchemaComponentDrift(component, f"unknown Rust error codes: {', '.join(extra)}"))
 
 
 def schema_rejects_empty_object(schema: dict[str, object]) -> bool:
@@ -1326,7 +1404,7 @@ def assert_decimal_id_schema(drift: list[SchemaComponentDrift], component: str,
 def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dict[str, object]) -> None:
     assert_decimal_id_schema(drift, "DownloadId", schemas.get("DownloadId"), "job ID")
 
-    summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent",
+    summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent", "observedSourceCounts",
                       "downloadRateBytesPerSecond", "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
     for component, expected in (("DownloadSummary", summary_fields),
                                 ("Download", summary_fields | {"payloadVerified", "delivery", "failure"})):
@@ -1353,18 +1431,27 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
                 or rate.get("minimum") != 0 or rate.get("maximum") != 18_446_744_073_709_551_615):
             drift.append(SchemaComponentDrift(f"{component}.properties.downloadRateBytesPerSecond",
                                               "download rate must be an unsigned integer"))
-        for field, kind in (("sizeBytes", "integer"), ("progress", "number")):
-            value = properties[field]
-            if (not isinstance(value, dict) or value.get("type") != [kind, "null"]
-                    or value.get("minimum") != 0
-                    or value.get("maximum") != (18_446_744_073_709_551_615 if field == "sizeBytes" else 1)):
-                drift.append(SchemaComponentDrift(f"{component}.properties.{field}",
-                                                  f"{field} must be bounded and nullable"))
+        size = properties["sizeBytes"]
+        if not isinstance(size, dict) or size.get("anyOf") != [
+            {"$ref": DOWNLOAD_SIZE_BYTES_REF}, {"type": "null"}
+        ]:
+            drift.append(SchemaComponentDrift(f"{component}.properties.sizeBytes",
+                                              "sizeBytes must reference nullable DownloadSizeBytes"))
+        progress = properties["progress"]
+        if (not isinstance(progress, dict) or progress.get("type") != ["number", "null"]
+                or progress.get("minimum") != 0 or progress.get("maximum") != 1):
+            drift.append(SchemaComponentDrift(f"{component}.properties.progress",
+                                              "progress must be bounded and nullable"))
         delivery = properties.get("delivery")
         if component == "Download" and (properties["payloadVerified"] != {"type": "boolean"}
                                         or not isinstance(delivery, dict) or delivery.get("oneOf") != [
                                             {"$ref": "#/components/schemas/DownloadDelivery"}, {"type": "null"}]):
             drift.append(SchemaComponentDrift("Download", "verification and delivery must be separate details"))
+
+    size_bytes = schemas.get("DownloadSizeBytes")
+    if (not isinstance(size_bytes, dict) or size_bytes.get("type") != "integer"
+            or size_bytes.get("minimum") != 1 or size_bytes.get("maximum") != (1 << 38)):
+        drift.append(SchemaComponentDrift("DownloadSizeBytes", "download size must be an integer in 1..2^38"))
 
     source = schemas.get("DownloadSourceInput")
     if (not isinstance(source, dict) or source.get("oneOf") != [
@@ -1387,11 +1474,16 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             continue
         if component == "Ed2kLinkDownloadSource" and (
                 not isinstance(properties.get("link"), dict)
+                or properties["link"].get("type") != "string"
+                or properties["link"].get("minLength") != 1
+                or properties["link"].get("maxLength") != 2048
                 or properties["link"].get("pattern") != DOWNLOAD_LINK_PATTERN):
             drift.append(SchemaComponentDrift(component, "link source must require a bounded ed2k link"))
         if component == "ContentDownloadSource" and (
                 not isinstance(properties.get("sizeBytes"), dict)
-                or properties["sizeBytes"].get("type") != ["integer", "null"]):
+                or properties["sizeBytes"].get("anyOf") != [
+                    {"$ref": DOWNLOAD_SIZE_BYTES_REF}, {"type": "null"},
+                ]):
             drift.append(SchemaComponentDrift(component, "content source must permit unknown size"))
     create = schemas.get("DownloadCreateRequest")
     create_properties = create.get("properties") if isinstance(create, dict) else None
@@ -1412,9 +1504,8 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             or patch.get("minProperties") != 1 or not isinstance(patch_properties, dict)
             or set(patch_properties) != {"name", "category", "sizeBytes"}
             or patch_properties["category"] != {"$ref": "#/components/schemas/NullableCategory"}
-            or not isinstance(patch_properties["sizeBytes"], dict)
-            or patch_properties["sizeBytes"].get("type") != "integer"):
-        drift.append(SchemaComponentDrift("DownloadPatch", "patch must use name, category and numeric sizeBytes"))
+            or patch_properties["sizeBytes"] != {"$ref": DOWNLOAD_SIZE_BYTES_REF}):
+        drift.append(SchemaComponentDrift("DownloadPatch", "patch must use name, category and bounded sizeBytes"))
 
     ids = schemas.get("DownloadIds")
     if (not isinstance(ids, dict) or ids.get("type") != "array" or ids.get("minItems") != 1
@@ -1678,20 +1769,7 @@ def append_search_create_schema_drift(
         properties.get("extension"),
         "search extension",
     )
-    assert_search_unsigned_integer_schema(
-        drift,
-        "SearchCreateRequest.properties.minSizeBytes",
-        properties.get("minSizeBytes"),
-        "search minSizeBytes",
-        maximum=None,
-    )
-    assert_search_unsigned_integer_schema(
-        drift,
-        "SearchCreateRequest.properties.maxSizeBytes",
-        properties.get("maxSizeBytes"),
-        "search maxSizeBytes",
-        maximum=None,
-    )
+    assert_search_size_schemas(drift, schemas)
     assert_search_unsigned_integer_schema(
         drift,
         "SearchCreateRequest.properties.minAvailability",
@@ -1741,23 +1819,56 @@ def assert_search_query_schema(
                 issue="search query minLength must be 1",
             )
         )
-    if schema.get("maxLength") != 160:
+    if "maxLength" in schema or "pattern" in schema:
         drift.append(
             SchemaComponentDrift(
                 component=component,
-                issue="search query maxLength must be 160",
+                issue="search query must validate text and length after normalization",
             )
         )
-    if schema.get("pattern") != SEARCH_QUERY_PATTERN:
+    if "160 UTF-16 code units" not in str(schema.get("description", "")):
         drift.append(
             SchemaComponentDrift(
                 component=component,
-                issue=(
-                    "search query pattern must require non-whitespace text "
-                    "and reject non-whitespace control characters"
-                ),
+                issue="search query must document the normalized limit of 160 UTF-16 code units",
             )
         )
+
+
+def assert_search_size_schemas(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object]
+) -> None:
+    size = schemas.get("SearchSizeBytes")
+    if not isinstance(size, dict) or (
+        size.get("type"),
+        size.get("pattern"),
+        size.get("x-maximumDecimalValue"),
+    ) != ("string", SEARCH_SIZE_PATTERN, SEARCH_SIZE_MAXIMUM):
+        drift.append(
+            SchemaComponentDrift(
+                component="SearchSizeBytes",
+                issue="search size must declare the canonical unsigned 64-bit decimal string",
+            )
+        )
+    for component, fields in (
+        ("SearchCreateRequest", ("minSizeBytes", "maxSizeBytes")),
+        ("SearchCriteria", ("minSizeBytes", "maxSizeBytes")),
+        ("SearchResult", ("sizeBytes",)),
+        ("SearchObservation", ("sizeBytes",)),
+    ):
+        schema = schemas.get(component)
+        if not isinstance(schema, dict):
+            continue
+        properties = schema.get("properties")
+        for field in fields:
+            prop = properties.get(field) if isinstance(properties, dict) else None
+            if not isinstance(prop, dict) or prop.get("anyOf") != NULLABLE_SEARCH_SIZE:
+                drift.append(
+                    SchemaComponentDrift(
+                        component=f"{component}.properties.{field}",
+                        issue="must reference nullable SearchSizeBytes",
+                    )
+                )
 
 
 def assert_search_enum_schema(
@@ -1950,6 +2061,49 @@ def append_search_result_schema_drift(
                 component="SearchResult.properties.extension",
                 issue="search result extension schema must be string",
             )
+        )
+
+
+def append_source_counts_schema_drift(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object],
+) -> None:
+    fields_by_component = {
+        SEARCH_RESULT_COMPONENT: "reportedSourceCounts",
+        "DownloadSummary": "observedSourceCounts",
+        "Download": "observedSourceCounts",
+    }
+    if SOURCE_COUNTS_COMPONENT not in schemas and fields_by_component.keys().isdisjoint(schemas):
+        return
+    nullable_pair = [{"$ref": f"#/components/schemas/{SOURCE_COUNTS_COMPONENT}"}, {"type": "null"}]
+    for component, field in fields_by_component.items():
+        schema = schemas.get(component)
+        if not isinstance(schema, dict):
+            continue
+        required = schema.get("required")
+        properties = schema.get("properties")
+        value = properties.get(field) if isinstance(properties, dict) else None
+        if (not isinstance(required, list) or field not in required
+                or not isinstance(value, dict) or value.get("oneOf") != nullable_pair):
+            drift.append(SchemaComponentDrift(
+                f"{component}.properties.{field}", f"{field} must be required and nullable SourceCounts",
+            ))
+
+    schema = schemas.get(SOURCE_COUNTS_COMPONENT)
+    pair_fields = {"completeSources", "partialSources"}
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    required = schema.get("required") if isinstance(schema, dict) else None
+    if (not isinstance(schema, dict) or schema.get("type") != "object"
+            or not schema_is_closed_object(schema) or not isinstance(properties, dict)
+            or set(properties) != pair_fields or not isinstance(required, list)
+            or set(required) != pair_fields):
+        drift.append(SchemaComponentDrift(
+            SOURCE_COUNTS_COMPONENT, "source counts must be a closed complete and partial pair",
+        ))
+        return
+    for field in sorted(pair_fields):
+        assert_search_unsigned_integer_schema(
+            drift, f"{SOURCE_COUNTS_COMPONENT}.properties.{field}", properties[field],
+            field, maximum=(1 << 32) - 1,
         )
 
 
@@ -2510,6 +2664,31 @@ def append_library_root_schema_drift(drift: list[SchemaComponentDrift], schemas:
             if properties["watchEnabled"].get("default") is not False:
                 drift.append(SchemaComponentDrift(component=name, issue="watchEnabled must default off"))
             assert_trim_non_empty_text_schema(drift, name+".properties.path", properties.get("path"), nullable=False)
+
+
+def append_library_root_watch_schema_drift(
+    drift: list[SchemaComponentDrift], schemas: dict[str, object],
+) -> None:
+    """Keep native coverage, watch policy and filesystem/scan facts distinct."""
+    assert_priority_enum_schema(
+        drift, LIBRARY_ROOT_WATCH_STATE_COMPONENT, schemas.get(LIBRARY_ROOT_WATCH_STATE_COMPONENT),
+        LIBRARY_ROOT_WATCH_STATES, "library root watch state",
+    )
+    schema = schemas["LibraryRoot"]
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    required = schema.get("required") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        drift.append(SchemaComponentDrift("LibraryRoot", "library root must declare its required watch facts"))
+        return
+    state_ref = f"#/components/schemas/{LIBRARY_ROOT_WATCH_STATE_COMPONENT}"
+    if "watchState" not in required or properties.get("watchState") != {"$ref": state_ref}:
+        drift.append(SchemaComponentDrift(
+            "LibraryRoot.properties.watchState", "watchState must be required and reference LibraryRootWatchState",
+        ))
+    for field in ("watchEnabled", "accessible", "scanRequired"):
+        value = properties.get(field)
+        if field not in required or not isinstance(value, dict) or value.get("type") != "boolean":
+            drift.append(SchemaComponentDrift(f"LibraryRoot.properties.{field}", f"{field} must be a required boolean"))
 
 
 def append_friend_create_schema_drift(
@@ -3802,6 +3981,7 @@ def compare_route_contract(
     settings_surface_rs: Path | None = None,
     *,
     private_routes: Iterable[Route] = (),
+    error_code_rs: Path | None = None,
 ) -> RouteDriftReport:
     implemented = rust_route_inventory(routes_rs) - set(private_routes)
     documented = openapi_route_inventory(openapi_yaml)
@@ -3810,7 +3990,7 @@ def compare_route_contract(
     tag_taxonomy_drift = openapi_tag_taxonomy_drift(openapi_yaml)
     parameter_metadata_drift = openapi_parameter_metadata_drift(openapi_yaml)
     parameter_ref_drift = openapi_parameter_ref_drift(openapi_yaml)
-    schema_component_drift = openapi_schema_component_drift(openapi_yaml)
+    schema_component_drift = openapi_schema_component_drift(openapi_yaml, error_code_rs=error_code_rs)
     confirmation_contract_drift = openapi_confirmation_contract_drift(openapi_yaml)
     rust_queries = rust_query_parameter_inventory(route_metadata_rs, routes_rs)
     openapi_queries = openapi_query_parameter_inventory(openapi_yaml)
@@ -3962,6 +4142,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         responses_rs,
         settings_surface_rs,
         private_routes=PRIVATE_DIAGNOSTICS_ROUTES,
+        error_code_rs=routes_rs.with_name("error_code.rs"),
     )
     if args.json:
         print(json.dumps(report.as_json_dict(), indent=2, sort_keys=True))

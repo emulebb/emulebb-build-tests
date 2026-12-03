@@ -22,6 +22,8 @@ from emule_test_harness.protocol_parity import (  # noqa: E402
     load_json,
     validate_protocol_catalog,
 )
+from emule_test_harness.build_provenance import require_clean_git_source  # noqa: E402
+from emule_test_harness.workspace_layout import resolve_selected_workspace_repo  # noqa: E402
 
 SUITE_NAME = "stock-protocol-oracle-proof"
 RUST_PROOF_PACKAGES = (
@@ -68,10 +70,11 @@ def publish_latest(run_dir: Path, latest_dir: Path) -> None:
     shutil.copytree(run_dir, latest_dir)
 
 
-def run_rust_proof_packages(workspace_root: Path) -> list[dict[str, object]]:
+def run_rust_proof_packages(
+    build_repo: Path, *, workstream: str | None = None,
+) -> list[dict[str, object]]:
     """Executes all packages containing manifest proof selectors via the workspace wrapper."""
 
-    build_repo = workspace_root / "repos" / "emulebb-build"
     rows: list[dict[str, object]] = []
     for package in RUST_PROOF_PACKAGES:
         command = [
@@ -83,6 +86,8 @@ def run_rust_proof_packages(workspace_root: Path) -> list[dict[str, object]]:
             "--package",
             package,
         ]
+        if workstream is not None:
+            command.extend(["--workstream", workstream])
         try:
             completed = subprocess.run(
                 command,
@@ -181,14 +186,35 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = args.artifacts_dir.resolve() if args.artifacts_dir else output_root / "reports" / SUITE_NAME / run_id
     latest_dir = output_root / "reports" / SUITE_NAME / "latest"
     started = datetime.now(UTC).isoformat()
+    workstream = None
+    boundary = workspace_root.resolve() / "workspaces" / "agents"
+    if REPO_ROOT.resolve().is_relative_to(boundary):
+        rust_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
+        build_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-build")
+        workstream = REPO_ROOT.resolve().relative_to(boundary).parts[0]
+    else:
+        rust_repo = workspace_root / "repos" / "emulebb-rust"
+        build_repo = workspace_root / "repos" / "emulebb-build"
 
+    sources = {"rust": rust_repo, "builder": build_repo, "harness": REPO_ROOT}
+    before = {
+        name: require_clean_git_source(repo, label=name) for name, repo in sources.items()
+    } if args.execute_rust_proofs else {}
     validation = validate_protocol_catalog(
         manifest_path,
         workspace_root=workspace_root,
+        rust_root=rust_repo,
         verify_recorded_authorities=args.verify_recorded_authorities,
     )
     manifest = load_json(manifest_path)
-    rust_proof_runs = run_rust_proof_packages(workspace_root) if args.execute_rust_proofs else []
+    rust_proof_runs = []
+    if args.execute_rust_proofs and validation.passed:
+        rust_proof_runs = run_rust_proof_packages(build_repo, workstream=workstream)
+    if args.execute_rust_proofs:
+        if before != {
+            name: require_clean_git_source(repo, label=name) for name, repo in sources.items()
+        }:
+            raise RuntimeError("Stock oracle proof source changed during execution")
     checks = build_checks(
         manifest,
         validation.errors,
@@ -203,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
         "finishedAtUtc": datetime.now(UTC).isoformat(),
         "manifestPath": str(manifest_path),
         "authorityVerification": "recorded-commits" if args.verify_recorded_authorities else "checked-out-commits",
+        "workstream": workstream,
+        "sourceRevisions": {name: state.revision for name, state in before.items()},
         "rustProofExecutions": rust_proof_runs,
         "checks": {"stock_protocol_oracle_requirements": checks},
     }

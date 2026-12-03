@@ -318,10 +318,22 @@ class Ed2kFilePeerObserver:
 
     def request_range(self, file_hash: str, start: int, end: int) -> bytes | None:
         """Request one small stock block; refusal requires an explicit no-file reply."""
-        if not 0 <= start < end <= 0xFFFFFFFF or end - start > 184_320:
+        self.send_range_request(file_hash, [(start, end)])
+        return self.receive_range(file_hash, start, end)
+
+    def send_range_request(self, file_hash: str, ranges: list[tuple[int, int]]) -> None:
+        """Send one stock request containing up to three bounded 32-bit blocks."""
+        if not 1 <= len(ranges) <= 3:
+            raise ValueError("Peer observation requires one to three blocks")
+        if any(not 0 <= start < end <= 0xFFFFFFFF or end - start > 184_320 for start, end in ranges):
             raise ValueError("Peer observation requires one bounded 32-bit block")
+        padded = ranges + [(0, 0)] * (3 - len(ranges))
+        starts, ends = zip(*padded)
+        self.client.send(0x47, parse_file_hash(file_hash) + struct.pack("<6I", *starts, *ends))
+
+    def receive_range(self, file_hash: str, start: int, end: int) -> bytes | None:
+        """Read the next exact uncompressed block on an admitted upload."""
         value = parse_file_hash(file_hash)
-        self.client.send(0x47, value + struct.pack("<6I", start, 0, 0, end, 0, 0))
         reply = self._reply(value, {0x46, 0x48})
         if reply.opcode == 0x48:
             return None

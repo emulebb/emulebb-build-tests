@@ -1204,13 +1204,20 @@ def _extract_portable_stream(stream, destination: Path) -> None:
             archive.extract(member, destination, filter="data")
 
 
+RELEASE_PACKAGE_SCHEMA = "emulebb.rust.package/2"
+PERSISTENCE_QUALIFICATION_PACKAGE_SCHEMA = "emulebb.rust-persistence-qualification-package.v1"
+
+
 def _verify_package_manifest(asset: Path, expected_source_sha: str, expected_version: str,
-                              expected_target: str | None = None) -> dict:
+                              expected_target: str | None = None, *,
+                              expected_schema: str = RELEASE_PACKAGE_SCHEMA) -> dict:
     """Verify canonical package provenance and SBOM bytes before any launch."""
+    if expected_schema not in (RELEASE_PACKAGE_SCHEMA, PERSISTENCE_QUALIFICATION_PACKAGE_SCHEMA):
+        raise ValueError("Unsupported package manifest schema")
     if re.fullmatch(r"[0-9a-f]{40}", expected_source_sha) is None:
         raise RuntimeError("Package smoke requires a full lowercase source SHA")
     manifest = json.loads(asset.with_name(asset.name + ".manifest.json").read_text(encoding="utf-8"))
-    if (manifest.get("schema") != "emulebb.rust.package/2" or manifest.get("version") != expected_version
+    if (manifest.get("schema") != expected_schema or manifest.get("version") != expected_version
             or manifest.get("asset") != asset.name or manifest.get("sha256") != file_sha256(asset)
             or manifest.get("sourceDirty") is not False
             or (expected_target is not None and manifest.get("target") != expected_target)

@@ -30,6 +30,7 @@ from emule_test_harness.rust_openapi_routes import (
     ParameterRefDrift,
     PathParameterDrift,
     PRIVATE_DIAGNOSTICS_ROUTES,
+    SEARCH_SIZE_PATTERN,
     QueryParameterDrift,
     Route,
     RequestBodyMetadataDrift,
@@ -79,6 +80,25 @@ def selected_rust_openapi():
     return path, load_openapi_document(path)
 
 
+def test_search_size_and_download_size_use_exact_standard_schema_bounds(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    search_size = openapi_schema_component(document, "SearchSizeBytes")
+    maximum = 2**64 - 1
+    for value in (0, 2**53 + 1, 10**19 - 1, 10**19, maximum - 1, maximum):
+        validate_openapi_schema(document, search_size, str(value))
+    for invalid in ("", "00", "+1", "-1", "1\\n", "１", str(maximum + 1), str(2 * 10**19), 0, None):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, search_size, invalid)
+    for name in ("DownloadSummary", "Download"):
+        component = openapi_schema_component(document, name)
+        size = component["properties"]["sizeBytes"]
+        for valid in (None, 1, 1 << 38):
+            validate_openapi_schema(document, size, valid)
+        for invalid in (0, (1 << 38) + 1, str(1 << 38)):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, size, invalid)
+
+
 def test_remote_note_observation_fields_preserve_text_and_claimed_identity(selected_rust_openapi):
     _, document = selected_rust_openapi
     schema = openapi_schema_component(document, "SearchObservation")
@@ -93,6 +113,23 @@ def test_remote_note_observation_fields_preserve_text_and_claimed_identity(selec
         for value in invalid:
             with pytest.raises(jsonschema.ValidationError):
                 validate_openapi_schema(document, property_schema, value)
+
+
+def test_search_result_and_observation_require_canonical_aich_candidates(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    root = "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT"
+    for component in ("SearchResult", "SearchObservation"):
+        schema = openapi_schema_component(document, component)
+        assert "aichHash" in schema["required"]
+        candidate = schema["properties"]["aichHash"]
+        for value in (None, root):
+            validate_openapi_schema(document, candidate, value)
+        for value in ("", root.lower(), root[:-1], root + "=", "0" + root[1:], 0):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, candidate, value)
+    summary = openapi_schema_component(document, "SearchResult")["properties"]["aichHash"]
+    with pytest.raises(jsonschema.ValidationError):
+        validate_openapi_schema(document, summary, root + "\n")
 
 
 def test_diagnostic_bundle_producer_and_webui_match_the_published_schema(selected_rust_openapi):
@@ -216,6 +253,7 @@ def test_selected_rust_route_contract_matches_selected_openapi(selected_rust_ope
         rest / "routes.rs", rest / "route_metadata.rs", rest / "route_body_metadata.rs", openapi,
         rest / "responses.rs", rust / "crates/emulebb-settings/src/surface.rs",
         private_routes=PRIVATE_DIAGNOSTICS_ROUTES,
+        error_code_rs=rest / "error_code.rs",
     )
     assert report.ok, json.dumps(
         {name: entries for name, entries in report.as_json_dict().items() if entries},
@@ -226,6 +264,40 @@ def test_selected_rust_route_contract_matches_selected_openapi(selected_rust_ope
 def write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize(
+    ("codes", "issues"),
+    [
+        (["OUTPUT_DAMAGED", "CURSOR_EXPIRED"], []),
+        (["CURSOR_EXPIRED", "UNRECOGNIZED"], [
+            "missing Rust error codes: OUTPUT_DAMAGED",
+            "unknown Rust error codes: UNRECOGNIZED",
+        ]),
+        (["CURSOR_EXPIRED", "OUTPUT_DAMAGED", "OUTPUT_DAMAGED"], [
+            "enum contains duplicate error codes",
+        ]),
+        (["CURSOR_EXPIRED", True], ["must declare a nonempty string enum"]),
+    ],
+)
+def test_error_envelope_enum_matches_rust_error_code_variants(tmp_path: Path, codes, issues) -> None:
+    error_code_rs = write(tmp_path / "error_code.rs", '''
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum ErrorCode {
+            CursorExpired,
+            OutputDamaged, // Output changed on disk.
+        }
+    ''')
+    openapi = write(tmp_path / "openapi.yaml", yaml.safe_dump({
+        "components": {"schemas": {"ErrorEnvelope": {
+            "type": "object",
+            "properties": {"error": {"properties": {"code": {"type": "string", "enum": codes}}}},
+        }}},
+    }))
+    assert openapi_schema_component_drift(openapi, error_code_rs=error_code_rs) == tuple(
+        SchemaComponentDrift("ErrorEnvelope.properties.error.properties.code", issue)
+        for issue in issues
+    )
 
 
 def test_rust_route_inventory_reads_chained_axum_methods(tmp_path: Path) -> None:
@@ -1368,7 +1440,8 @@ components:
 """,
     )
 
-    assert openapi_schema_component_drift(openapi_yaml) == (
+    drift = openapi_schema_component_drift(openapi_yaml)
+    assert tuple(item for item in drift if item.component in ("SearchResult", "SearchResult.properties.extension")) == (
         SchemaComponentDrift(
             component="SearchResult",
             issue="search result schema must require extension",
@@ -1396,7 +1469,57 @@ components:
 """,
     )
 
-    assert openapi_schema_component_drift(openapi_yaml) == ()
+    assert not [item for item in openapi_schema_component_drift(openapi_yaml)
+                if item.component in ("SearchResult", "SearchResult.properties.extension")]
+
+
+@pytest.mark.parametrize(("component", "field"), (
+    ("DownloadSummary", "observedSourceCounts"),
+    ("Download", "observedSourceCounts"),
+    ("SearchResult", "reportedSourceCounts"),
+))
+def test_source_counts_are_required_nullable_unsigned_pairs(selected_rust_openapi, component, field):
+    _, document = selected_rust_openapi
+    schema = openapi_schema_component(document, component)
+    assert field in schema["required"]
+    pair_schema = schema["properties"][field]
+    for value in (None, {"completeSources": 0, "partialSources": 0},
+                  {"completeSources": (1 << 32) - 1, "partialSources": 5}):
+        validate_openapi_schema(document, pair_schema, value)
+
+    pair = {"completeSources": 1, "partialSources": 1}
+    invalid = (False, 0, [], {}, {"completeSources": 0}, {"partialSources": 0}, {**pair, "extra": 0})
+    for value in invalid:
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, pair_schema, value)
+    for count in pair:
+        for value in (None, True, -1, 1.5, "1", 1 << 32):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, pair_schema, {**pair, count: value})
+
+
+def test_source_counts_schema_drift_reports_missing_or_invalid_properties(selected_rust_openapi, tmp_path):
+    _, document = selected_rust_openapi
+    damaged = deepcopy(document)
+    schemas = damaged["components"]["schemas"]
+    schemas["DownloadSummary"]["required"].remove("observedSourceCounts")
+    schemas["Download"]["properties"]["observedSourceCounts"].pop("oneOf")
+    schemas["SearchResult"]["properties"]["reportedSourceCounts"]["oneOf"].pop()
+    schemas["SourceCounts"]["properties"]["completeSources"]["minimum"] = -1
+    schemas["SourceCounts"]["properties"]["partialSources"]["maximum"] = 1 << 32
+    path = tmp_path / "REST-API-OPENAPI.yaml"
+    path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
+    assert {
+        "DownloadSummary.properties.observedSourceCounts", "Download.properties.observedSourceCounts",
+        "SearchResult.properties.reportedSourceCounts", "SourceCounts.properties.completeSources",
+        "SourceCounts.properties.partialSources",
+    } <= {item.component for item in openapi_schema_component_drift(path)}
+
+    schemas["SourceCounts"]["additionalProperties"] = True
+    path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
+    assert SchemaComponentDrift(
+        "SourceCounts", "source counts must be a closed complete and partial pair",
+    ) in openapi_schema_component_drift(path)
 
 
 def test_openapi_schema_component_drift_requires_non_empty_update_shapes(
@@ -1457,14 +1580,22 @@ components:
     )
 
 
+def write_search_create_schema_fixture(path: Path, fixture: str) -> Path:
+    return write(path, fixture.replace("{{SEARCH_SIZE_PATTERN}}", SEARCH_SIZE_PATTERN))
+
+
 def test_openapi_schema_component_drift_requires_search_query_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1483,11 +1614,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1498,14 +1631,11 @@ components:
     assert openapi_schema_component_drift(openapi_yaml) == (
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.query",
-            issue="search query maxLength must be 160",
+            issue="search query must document the normalized limit of 160 UTF-16 code units",
         ),
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.query",
-            issue=(
-                "search query pattern must require non-whitespace text "
-                "and reject non-whitespace control characters"
-            ),
+            issue="search query must validate text and length after normalization",
         ),
     )
 
@@ -1513,11 +1643,15 @@ components:
 def test_openapi_schema_component_drift_accepts_search_query_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1526,8 +1660,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1537,11 +1670,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1555,11 +1690,15 @@ components:
 def test_openapi_schema_component_drift_requires_search_create_required_fields(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1567,8 +1706,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1578,11 +1716,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1601,11 +1741,15 @@ components:
 def test_openapi_schema_component_drift_accepts_search_create_required_fields(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1614,8 +1758,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1625,11 +1768,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1643,11 +1788,15 @@ components:
 def test_openapi_schema_component_drift_requires_search_mode_type_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1656,8 +1805,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [server, global, kad]
@@ -1667,11 +1815,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1701,11 +1851,15 @@ components:
 def test_openapi_schema_component_drift_accepts_search_mode_type_constraints(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1714,8 +1868,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1725,11 +1878,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1743,11 +1898,15 @@ components:
 def test_openapi_schema_component_drift_requires_search_extension_schema(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1756,8 +1915,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1767,11 +1925,13 @@ components:
         extension:
           type: integer
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1790,11 +1950,15 @@ components:
 def test_openapi_schema_component_drift_accepts_search_extension_schema(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1803,8 +1967,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1814,11 +1977,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -1832,11 +1997,15 @@ components:
 def test_openapi_schema_component_drift_requires_search_numeric_filter_schemas(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1845,8 +2014,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1870,7 +2038,7 @@ components:
     assert openapi_schema_component_drift(openapi_yaml) == (
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.maxSizeBytes",
-            issue="search maxSizeBytes minimum must be 0",
+            issue="must reference nullable SearchSizeBytes",
         ),
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.minAvailability",
@@ -1882,11 +2050,7 @@ components:
         ),
         SchemaComponentDrift(
             component="SearchCreateRequest.properties.minSizeBytes",
-            issue="search minSizeBytes minimum must be 0",
-        ),
-        SchemaComponentDrift(
-            component="SearchCreateRequest.properties.minSizeBytes",
-            issue="search minSizeBytes type must be integer",
+            issue="must reference nullable SearchSizeBytes",
         ),
     )
 
@@ -1894,11 +2058,15 @@ components:
 def test_openapi_schema_component_drift_accepts_search_numeric_filter_schemas(
     tmp_path: Path,
 ) -> None:
-    openapi_yaml = write(
+    openapi_yaml = write_search_create_schema_fixture(
         tmp_path / "REST-API-OPENAPI.yaml",
         r"""
 components:
   schemas:
+    SearchSizeBytes:
+      type: string
+      pattern: '{{SEARCH_SIZE_PATTERN}}'
+      x-maximumDecimalValue: '18446744073709551615'
     SearchCreateRequest:
       type: object
       additionalProperties: false
@@ -1907,8 +2075,7 @@ components:
         query:
           type: string
           minLength: 1
-          maxLength: 160
-          pattern: '^(?=.*\S)[^\x00-\x08\x0E-\x1F\x7F-\x9F]*$'
+          description: Normalized query uses up to 160 UTF-16 code units.
         method:
           type: string
           enum: [automatic, server, global, kad]
@@ -1918,11 +2085,13 @@ components:
         extension:
           type: string
         minSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         maxSizeBytes:
-          type: integer
-          minimum: 0
+          anyOf:
+          - $ref: '#/components/schemas/SearchSizeBytes'
+          - type: 'null'
         minAvailability:
           type: integer
           minimum: 0
@@ -2766,8 +2935,11 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
     })
     link = "ed2k://|file|current.bin|1|" + "a" * 32 + "|/"
     validate_openapi_schema(document, create, {"source": {"type": "ed2k-link", "link": link}})
-    with pytest.raises(jsonschema.ValidationError):
-        validate_openapi_schema(document, create, {"source": {"type": "ed2k-link", "link": link + "\n"}})
+    for invalid_link in (link + "\n", link.replace("|file|", "|File|"),
+                         link.replace("current", "sample\u00a0name"),
+                         link.replace("current", "sample\ufeffname")):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, create, {"source": {"type": "ed2k-link", "link": invalid_link}})
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_schema(document, create, {"source": {"type": "content", "name": "Missing hash"}})
     with pytest.raises(jsonschema.ValidationError):
@@ -2775,8 +2947,10 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
                                                               "name": "Unknown source"}})
     patch = openapi_schema_component(document, "DownloadPatch")
     validate_openapi_schema(document, patch, {"sizeBytes": 1024})
-    with pytest.raises(jsonschema.ValidationError):
-        validate_openapi_schema(document, patch, {"sizeBytes": None})
+    validate_openapi_schema(document, patch, {"sizeBytes": 1 << 38})
+    for invalid_patch in ({}, {"sizeBytes": None}, {"sizeBytes": 0}, {"sizeBytes": (1 << 38) + 1}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, patch, invalid_patch)
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_schema(document, patch, {"unexpectedField": "value"})
 
@@ -2786,6 +2960,7 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
         "sizeBytes": None, "progress": None, "intent": "stopped", "state": "waiting-metadata",
         "waitingReason": None,
         "downloadRateBytesPerSecond": 0,
+        "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 1, "completedAt": None,
     })
     batch = openapi_schema_component(document, "DownloadBatchItem")
@@ -2954,6 +3129,47 @@ def test_openapi_schema_component_drift_requires_root_default_off(tmp_path: Path
 def test_openapi_schema_component_drift_accepts_atomic_root_requests(tmp_path: Path) -> None:
     path = write(tmp_path / "REST-API-OPENAPI.yaml", ROOT_REQUEST_SCHEMAS)
     assert openapi_schema_component_drift(path) == ()
+
+
+def test_library_root_watch_schema_requires_closed_coverage_and_independent_flags(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    schema = openapi_schema_component(document, "LibraryRoot")
+    fixture = {"id": "1", "path": "Sample library", "watchEnabled": False,
+               "accessible": True, "shareable": True, "scanRequired": True,
+               "managed": False, "lastScannedAt": None, "watchState": "disabled"}
+    validate_openapi_schema(document, schema, fixture)
+    for state in ("starting", "watching", "degraded", "reconciling"):
+        validate_openapi_schema(document, schema, {**fixture, "watchEnabled": True, "watchState": state})
+    for state in (None, False, "overflowed", "available", "WATCHING"):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**fixture, "watchState": state})
+    for field in ("watchState", "watchEnabled", "accessible", "scanRequired"):
+        missing = {key: value for key, value in fixture.items() if key != field}
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, missing)
+
+
+def test_library_root_watch_schema_drift_rejects_wrong_ref_state_order_and_flags(tmp_path: Path):
+    path = write(tmp_path / "REST-API-OPENAPI.yaml", """
+components:
+  schemas:
+    LibraryRoot:
+      type: object
+      additionalProperties: false
+      required: [watchEnabled, scanRequired]
+      properties:
+        watchState: {type: string}
+        watchEnabled: {type: boolean}
+        accessible: {type: boolean}
+        scanRequired: {type: string}
+    LibraryRootWatchState:
+      type: string
+      enum: [starting, disabled, watching, degraded, reconciling]
+""")
+    assert {item.component for item in openapi_schema_component_drift(path)} == {
+        "LibraryRoot.properties.watchState", "LibraryRoot.properties.accessible",
+        "LibraryRoot.properties.scanRequired", "LibraryRootWatchState",
+    }
 
 
 def test_openapi_schema_component_drift_requires_friend_user_hash_constraints(
@@ -4140,6 +4356,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "sizeBytes": 4096, "progress": 0, "intent": "started", "state": "failed",
         "waitingReason": None,
         "downloadRateBytesPerSecond": 0,
+        "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,
         "delivery": {"path": None, "state": "pending", "ownership": "none"},
         "failure": {"code": "STORAGE_UNAVAILABLE", "message": "Storage is unavailable", "failedAt": 2},

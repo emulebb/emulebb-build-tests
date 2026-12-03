@@ -87,6 +87,9 @@ Rust live OpenVPN lane:
 - The lane verifies the release executable hash, `tun0` routing, Rust interface
   binding, eD2K/Kad readiness, and server/global/Kad searches. Use
   `--disable-protocol-obfuscation` only for an explicit wire-diagnostics run.
+- For a selected binding, pass one or more `--dns-server IPv4:port` endpoints
+  reachable through `tun0`. The runner applies them to the fresh profile and
+  verifies the effective settings and kernel route.
 - Use `--tunnel-egress-delay-ms` for a bounded `netem` latency experiment after
   readiness; the delay and its installation are recorded in the JSON report.
 - Gluetun and Windows hide.me lanes remain useful topology-specific comparisons,
@@ -163,6 +166,7 @@ Script inventory:
 | `scripts\normalize-protocol-oracle.py` | protocol evidence normalizer | maintained | normalizes UDP/eD2K diagnostic JSONL into candidate evidence |
 | `scripts\compare-protocol-oracle.py` | protocol evidence comparator | maintained | compares normalized protocol oracle manifests |
 | `scripts\stock-protocol-oracle-proof.py` | stock protocol oracle gate | maintained | validates complete binary/state coverage and pinned stock-source anchors; the overnight form also executes all five Rust packages containing cited proof selectors |
+| `scripts\kad-publish-pilot.py` | loopback Kad publication pilot | maintained | sends bounded keyword, source, and note publications to an already ready plaintext Kad receiver and measures matched ACK latency by family |
 | `scripts\local-ed2k-server-state-campaign.py` | upstream server dependency gate | maintained | proves stock LowID login, publish, hash/keyword search, plain/obfuscated source replies, and withdrawal with causal wire transcripts; infrastructure-only, not Rust parity evidence |
 | `scripts\check-rust-openapi-routes.py` | Rust REST contract guard | maintained | compares emulebb-rust route, query, body, Settings section-resource metadata, and section-resource response shapes against the Rust OpenAPI artifact |
 | `scripts\protocol-pcap-capture.py` | optional capture helper | maintained | wraps passive `dumpcap` capture when available; raw pcap stays under workspace test reports |

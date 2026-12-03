@@ -99,15 +99,19 @@ def open_profile_snapshot(profile: Path) -> sqlite3.Connection:
 def profile_counts(profile: Path) -> dict[str, int]:
     """Read durable hash counts after the offline process has closed SQLite."""
     with closing(open_profile_snapshot(profile)) as connection:
-        return {
+        counts = {
             table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             for table in (
                 "known_files", "verified_local_content",
                 "verified_local_md4_hashes", "verified_local_aich_hashes", "local_file_instances",
-                "download_jobs", "download_history", "shared_directory_roots",
+                "download_jobs", "shared_directory_roots",
                 "aich_recovery_sets", "aich_recovery_parts",
             )
         }
+        counts["download_history"] = connection.execute(
+            "SELECT count(*) FROM download_content_verifications"
+        ).fetchone()[0]
+        return counts
 
 
 def _rows_digest(rows) -> bytes:
@@ -120,7 +124,11 @@ def _rows_digest(rows) -> bytes:
 
 
 def _content_digest(connection, content_id: int) -> bytes:
-    header = connection.execute("SELECT f.size_bytes,f.aich_root,c.aich_root FROM known_files f JOIN verified_local_content c ON c.known_file_id=f.id WHERE f.id=?", (content_id,)).fetchone()
+    header = connection.execute(
+        """SELECT f.size_bytes, f.aich_root, c.aich_root_verified
+           FROM known_files f JOIN verified_local_content c ON c.known_file_id = f.id
+           WHERE f.id = ?""", (content_id,),
+    ).fetchone()
     hashes = [header]
     # Each child collection contributes its own fixed-size digest, including
     # indices, so missing/reordered hashes cannot resemble an unchanged record.
@@ -206,7 +214,13 @@ def validate_imported_hashes(profile: Path, exchange: Path, *, rejected_recovery
         previous = resources.enter_context(closing(sqlite3.connect(baseline.as_uri()+"?mode=ro&immutable=1",uri=True))) if baseline else None
         for record,md4,aich in source.execute("SELECT record,md4,aich FROM known_files ORDER BY id"):
             record=json.loads(record)
-            row=target.execute("SELECT c.known_file_id,lower(hex(c.aich_root)) FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE f.ed2k_hash=? AND f.size_bytes=?",(bytes.fromhex(record["fileHash"]),record["fileSize"])).fetchone()
+            row = target.execute(
+                """SELECT c.known_file_id,
+                          CASE WHEN c.aich_root_verified = 1 THEN lower(hex(f.aich_root)) END
+                   FROM verified_local_content c JOIN known_files f ON f.id = c.known_file_id
+                   WHERE f.ed2k_hash = ? AND f.size_bytes = ?""",
+                (bytes.fromhex(record["fileHash"]), record["fileSize"]),
+            ).fetchone()
             if row is None:
                 if previous is not None and previous.execute("SELECT 1 FROM content WHERE file_hash=?", (bytes.fromhex(record["fileHash"]),)).fetchone():
                     existing = target.execute("SELECT c.known_file_id FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE f.ed2k_hash=?", (bytes.fromhex(record["fileHash"]),)).fetchone()
@@ -226,7 +240,11 @@ def validate_imported_hashes(profile: Path, exchange: Path, *, rejected_recovery
             result["verifiedAichParts"] += aich_count
             result["verifiedImportedRecords"]+=1
         for root,size in source.execute("SELECT root,size_bytes FROM recovery_sets"):
-            if target.execute("SELECT 1 FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE c.aich_root=? AND f.size_bytes=? LIMIT 1", (root,size)).fetchone() is None:
+            if target.execute(
+                """SELECT 1 FROM verified_local_content c JOIN known_files f ON f.id = c.known_file_id
+                   WHERE c.aich_root_verified = 1 AND f.aich_root = ? AND f.size_bytes = ? LIMIT 1""",
+                (root, size),
+            ).fetchone() is None:
                 continue
             present = target.execute("SELECT 1 FROM aich_recovery_sets WHERE root=? AND size_bytes=?", (root,size)).fetchone()
             target_count = target.execute("SELECT count(*) FROM aich_recovery_parts WHERE root=? AND size_bytes=?", (root,size)).fetchone()[0]
@@ -392,7 +410,7 @@ def validate_native_bindings(profile: Path, job: emule_profile_export.ExportJob,
         _index_stock_names_for_binding_audit(source)
         rows = target.execute(
             "SELECT p.platform,p.native_path,i.size_bytes,i.verified_fingerprint,"
-            "k.id,k.ed2k_hash,k.size_bytes,k.aich_root,c.aich_root "
+            "k.id,k.ed2k_hash,k.size_bytes,k.aich_root,CASE WHEN c.aich_root_verified=1 THEN k.aich_root END "
             "FROM local_file_instances i JOIN local_paths p ON p.id=i.path_id "
             "JOIN known_files k ON k.id=i.known_file_id "
             "JOIN verified_local_content c ON c.known_file_id=k.id"

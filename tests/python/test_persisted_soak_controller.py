@@ -552,7 +552,7 @@ def diagnostic_record(
     }
 
 
-def healthy_rest_health() -> dict[str, object]:
+def healthy_rest_health(client: str = "rust") -> dict[str, object]:
     return {
         "ok": True,
         "responseType": "dict",
@@ -561,7 +561,7 @@ def healthy_rest_health() -> dict[str, object]:
             "health": {
                 "enabled": True,
                 "mode": "block",
-                "allowedPublicIpCidrs": "149.88.27.0/24",
+                "allowedPublicIpCidrs": ["149.88.27.0/24"] if client == "rust" else "149.88.27.0/24",
                 "startupBlocked": False,
             },
             "violations": [],
@@ -1831,7 +1831,7 @@ def test_session_status_reports_exact_dual_process_tree(
         ),
     ]
     monkeypatch.setattr(controller.windows_processes, "collect_processes", lambda: processes)
-    monkeypatch.setattr(controller, "rest_health", lambda _url, _key: healthy_rest_health())
+    monkeypatch.setattr(controller, "rest_health", lambda _url, _key, *, client: healthy_rest_health(client))
     monkeypatch.setattr(
         controller,
         "diagnostic_writer_health",
@@ -2445,13 +2445,15 @@ def test_diagnostic_writer_health_retains_complete_strict_payload(
     }
 
 
-def test_rest_health_requires_blocking_guard_and_hide_me_binding(monkeypatch) -> None:
+@pytest.mark.parametrize("client", ["rust", "mfc"])
+def test_rest_health_requires_blocking_guard_and_hide_me_binding(monkeypatch, client: str) -> None:
+    cidr = "149.88.27.0/24"
     status = {
         "network": {
             "vpnGuard": {
                 "enabled": True,
                 "mode": "block",
-                "allowedPublicIpCidrs": "149.88.27.0/24",
+                "allowedPublicIpCidrs": [cidr] if client == "rust" else cidr,
                 "startupBlocked": False,
             },
             "binding": {
@@ -2466,13 +2468,18 @@ def test_rest_health_requires_blocking_guard_and_hide_me_binding(monkeypatch) ->
         lambda *_args, **_kwargs: {"data": status},
     )
 
-    result = controller.rest_health("http://127.0.0.1/api/v1", "key")
+    result = controller.rest_health("http://127.0.0.1/api/v1", "key", client=client)
 
-    assert result == healthy_rest_health()
+    assert result == healthy_rest_health(client)
+
+    status["network"]["vpnGuard"]["allowedPublicIpCidrs"] = cidr if client == "rust" else [cidr]
+    result = controller.rest_health("http://127.0.0.1/api/v1", "key", client=client)
+    assert result["vpnGuard"]["ok"] is False
+    status["network"]["vpnGuard"]["allowedPublicIpCidrs"] = [cidr] if client == "rust" else cidr
 
     status["network"]["vpnGuard"]["mode"] = "off"
     status["network"]["binding"]["activeInterfaceName"] = "Ethernet"
-    result = controller.rest_health("http://127.0.0.1/api/v1", "key")
+    result = controller.rest_health("http://127.0.0.1/api/v1", "key", client=client)
     assert result["ok"] is True
     assert result["vpnGuard"]["ok"] is False
     assert result["p2pBinding"]["ok"] is False
@@ -2504,7 +2511,7 @@ def test_session_status_requires_both_writers_after_persisted_readiness(
         WindowsProcessInfo(12, 10, "emule.exe", "mfc", "mfc"),
     ]
     monkeypatch.setattr(controller.windows_processes, "collect_processes", lambda: processes)
-    monkeypatch.setattr(controller, "rest_health", lambda _url, _key: healthy_rest_health())
+    monkeypatch.setattr(controller, "rest_health", lambda _url, _key, *, client: healthy_rest_health(client))
     monkeypatch.setattr(controller, "full_tunnel_health", lambda: {"ok": True})
 
     def fake_writer_health(_url: str, key: str) -> dict[str, object]:
@@ -2540,7 +2547,7 @@ def test_status_findings_distinguishes_writer_transport_from_integrity() -> None
         "clients": {"rustCount": 1, "mfcCount": 1},
         "rest": {
             "rust": healthy_rest_health(),
-            "mfc": healthy_rest_health(),
+            "mfc": healthy_rest_health("mfc"),
         },
         "diagnosticWriters": {
             "required": True,

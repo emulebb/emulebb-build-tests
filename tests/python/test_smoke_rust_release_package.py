@@ -195,6 +195,17 @@ def test_package_manifest_rejects_wrong_revision_dirty_source_and_changed_bytes(
         smoke._verify_package_manifest(asset, "a" * 40, data["version"], "aarch64-unknown-linux-musl")
     with pytest.raises(RuntimeError, match="provenance"):
         smoke._verify_package_manifest(asset, "b" * 40, data["version"], target)
+    qualification_schema = "emulebb.rust-persistence-qualification-package.v1"
+    with pytest.raises(RuntimeError, match="provenance"):
+        smoke._verify_package_manifest(asset, "a" * 40, data["version"], target,
+                                       expected_schema=qualification_schema)
+    data["schema"] = qualification_schema
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(RuntimeError, match="provenance"):
+        smoke._verify_package_manifest(asset, "a" * 40, data["version"], target)
+    assert smoke._verify_package_manifest(asset, "a" * 40, data["version"], target,
+                                          expected_schema=qualification_schema) == data
+    data["schema"] = "emulebb.rust.package/2"
     data["sourceDirty"] = True
     manifest.write_text(json.dumps(data))
     with pytest.raises(RuntimeError, match="provenance"):
