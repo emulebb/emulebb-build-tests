@@ -224,9 +224,9 @@ def test_kad_opcode_coverage_flags_oracle_sent_gap() -> None:
 
 @pytest.mark.parametrize(
     "opcode, name",
-    [("0x40", "KADEMLIA_PUBLISH_REQ"), ("0x48", "KADEMLIA_PUBLISH_RES")],
+    [("0x30", "KADEMLIA_SEARCH_REQ"), ("0x40", "KADEMLIA_PUBLISH_REQ"), ("0x48", "KADEMLIA_PUBLISH_RES")],
 )
-def test_kad_opcode_coverage_treats_legacy_source_publish_as_kad2(opcode: str, name: str) -> None:
+def test_kad_opcode_coverage_keeps_reused_legacy_source_opcodes(opcode: str, name: str) -> None:
     from emule_test_harness import packet_trace_diff as ptd
 
     oracle_sent = ptd.kad_records([_kad(opcode, "send")])
