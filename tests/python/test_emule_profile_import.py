@@ -166,9 +166,9 @@ def test_import_stock_mfc_profile_creates_fresh_rust_profile(tmp_path: Path, mon
     assert kad == [("1.2.3.4:4672",)]
     revision, settings = rust_metadata.read_app_settings(db_path)
     assert revision > 1
-    assert settings["network"]["p2p"]["bindInterface"] == {"mode": "custom", "value": "hide.me"}
-    assert settings["sharing"]["scanOnStartup"] == {"mode": "custom", "value": False}
-    assert settings["network"]["p2p"]["bindIp"]["value"] is None
+    assert settings["network"]["p2p"]["bindInterface"] == "hide.me"
+    assert settings["sharing"]["scanOnStartup"] is False
+    assert "bindIp" not in settings["network"]["p2p"]
     assert identity == "aaaaaaaaaa0eccddeeff001122336f55"
     from emule_test_harness.rust_native_fingerprint import decode_fingerprint
     imported=[(*r[:3],decode_fingerprint(r[3]).modified.seconds,*r[4:]) for r in imported]

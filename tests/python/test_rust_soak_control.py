@@ -656,7 +656,7 @@ def test_public_search_candidate_safety_rejects_unsafe_rows() -> None:
     safe = {
         "hash": "0123456789abcdef0123456789abcdef",
         "displayName": "public-document.pdf",
-        "sizeBytes": 1024,
+        "sizeBytes": "1024",
         "fileType": "Doc",
         "sources": 2,
     }
@@ -666,7 +666,7 @@ def test_public_search_candidate_safety_rejects_unsafe_rows() -> None:
     assert control.public_search_candidate_safety_reason({**safe, "fileType": "Pro"}, min_sources=2, max_size_bytes=2048) == "unsafe-type"
     assert control.public_search_candidate_safety_reason({**safe, "displayName": "linux keygen doc.pdf"}, min_sources=2, max_size_bytes=2048) == "unsafe-name-token"
     assert control.public_search_candidate_safety_reason({**safe, "hash": "ABCDEF0123456789ABCDEF0123456789"}, min_sources=2, max_size_bytes=2048) == "bad-hash"
-    assert control.public_search_candidate_safety_reason({**safe, "sizeBytes": 4096}, min_sources=2, max_size_bytes=2048) == "too-large"
+    assert control.public_search_candidate_safety_reason({**safe, "sizeBytes": "4096"}, min_sources=2, max_size_bytes=2048) == "too-large"
     assert control.public_search_candidate_safety_reason({**safe, "sources": 1}, min_sources=2, max_size_bytes=2048) == "weak-sources"
     assert (
         control.public_search_candidate_safety_reason(
@@ -683,7 +683,7 @@ def test_public_search_candidate_safety_rejects_unsafe_rows() -> None:
 def test_public_search_download_proof_starts_captured_job_and_requires_bytes(monkeypatch, tmp_path, first_stalls):
     control = _load_rust_soak_control()
     hashes = ["1" * 32, "2" * 32] if first_stalls else ["1" * 32]
-    candidates = [{"hash": value, "displayName": f"public-document-{index}.pdf", "sizeBytes": 1024,
+    candidates = [{"hash": value, "displayName": f"public-document-{index}.pdf", "sizeBytes": "1024",
                    "fileType": "Doc", "sources": 4 - index, "completeSources": 2 - index}
                   for index, value in enumerate(hashes)]
     jobs = {}
@@ -694,8 +694,10 @@ def test_public_search_download_proof_starts_captured_job_and_requires_bytes(mon
         calls.append((kwargs.get("method", "GET"), path, kwargs.get("body")))
         if path == "/searches":
             return {"id": "search-1"}
-        if path.startswith("/searches/search-1?"):
-            return {"status": "running", "items": candidates}
+        if path == "/searches/search-1":
+            return {"status": "running"}
+        if path.startswith("/searches/search-1/results?"):
+            return {"data": candidates}
         if path == "/downloads":
             source = kwargs["body"]["source"]
             job_id = str(7 + len(jobs))
@@ -885,8 +887,10 @@ def test_public_search_candidate_wait_stops_on_completed_empty_search(monkeypatc
         calls.append(path)
         if path == "/searches":
             return {"id": "search-1"}
-        if path.startswith("/searches/search-1?"):
-            return {"status": "completed", "items": []}
+        if path == "/searches/search-1":
+            return {"status": "completed"}
+        if path.startswith("/searches/search-1/results?"):
+            return {"data": []}
         raise AssertionError(path)
 
     monkeypatch.setattr(control, "request_json", fake_request_json)
@@ -915,7 +919,7 @@ def test_public_search_candidate_wait_stops_on_completed_empty_search(monkeypatc
     )
 
     assert result["candidate"] is None
-    assert calls == ["/searches", "/searches/search-1?limit=50&includeEvidence=false"]
+    assert calls == ["/searches", "/searches/search-1", "/searches/search-1/results?limit=50"]
 
 
 def test_private_path_fingerprint_normalizes_windows_verbatim_prefix() -> None:
@@ -3536,11 +3540,13 @@ def test_profile_status_reports_manifest_processes_and_metadata_counts(tmp_path:
         connection.execute("INSERT INTO shared_directory_roots VALUES (1, 1, 123)")
         connection.execute("CREATE TABLE download_job_counts(id INTEGER PRIMARY KEY, unfinished INTEGER, completed INTEGER)")
         connection.execute("INSERT INTO download_job_counts VALUES(1, 2, 1)")
+        connection.execute("CREATE TABLE download_content_verifications(known_file_id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO download_content_verifications VALUES (1)")
+        connection.execute("CREATE TABLE peer_credits(user_hash BLOB PRIMARY KEY)")
+        connection.execute("INSERT INTO peer_credits VALUES (zeroblob(16))")
         for table in (
-            "download_history",
             "servers",
             "kad_bootstrap_endpoints",
-            "peers",
             "download_job_sources",
             "download_job_md4_part_hashes",
             "download_job_aich_part_hashes",
@@ -3601,7 +3607,9 @@ def test_profile_status_reports_manifest_processes_and_metadata_counts(tmp_path:
     assert result["metadata"]["downloadJobsTotal"] == 3
     assert result["metadata"]["downloadJobsUnfinished"] == 2
     assert result["metadata"]["downloadJobsCompleted"] == 1
+    assert result["metadata"]["downloadHistoryTotal"] == 1
     assert result["metadata"]["downloadSourcesTotal"] == 1
+    assert result["metadata"]["peersTotal"] == 1
     assert result["watch"]["findings"] == ["watch-not-running", "watch-stale"]
 
 
@@ -4449,5 +4457,5 @@ def test_public_download_start_requires_successful_batch_item(monkeypatch):
     with pytest.raises(RuntimeError, match="did not accept captured job"):
         control.run_public_search_candidate_download(SimpleNamespace(base_url="http://requester.test", api_key="key", request_timeout_seconds=1),
             {"searchId": "search-1", "termFingerprint": "safe"},
-            {"hash": "a" * 32, "displayName": "fixture.pdf", "sizeBytes": 100})
+            {"hash": "a" * 32, "displayName": "fixture.pdf", "sizeBytes": "100"})
     assert calls == ["/downloads", "/downloads/start"]

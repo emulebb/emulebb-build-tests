@@ -73,6 +73,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fixture-size-bytes", type=int)
     parser.add_argument("--verify-source-lifecycle", action="store_true")
     parser.add_argument("--verify-peer-browse", action="store_true")
+    parser.add_argument("--verify-disconnected-peer-browse", action="store_true")
+    parser.add_argument("--verify-automatic-peer-browse", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
     native_protocol_cases = parser.add_mutually_exclusive_group()
@@ -105,6 +107,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("Native browse bucket counts must be between 0 and 271")
     if any(browse_bucket_counts) and not args.verify_peer_browse:
         parser.error("Native browse buckets require --verify-peer-browse")
+    if args.verify_disconnected_peer_browse and (not args.verify_peer_browse or any(browse_bucket_counts)):
+        parser.error("Disconnected peer browse requires the single-fixture peer browse case")
+    if args.verify_automatic_peer_browse and (
+        not args.verify_peer_browse or args.verify_disconnected_peer_browse or any(browse_bucket_counts)
+    ):
+        parser.error("Automatic peer browse requires the connected single-fixture peer browse case")
     if args.native_browse_buckets and args.verify_source_lifecycle:
         parser.error("Run server source lifecycle separately from native catalog browsing")
     return args
@@ -288,6 +296,10 @@ def run_stock_emule_transfer_scenario(paths, args: argparse.Namespace, stock_exe
         command.append("--verify-native-partial-threshold")
     if args.verify_peer_browse:
         command.append("--verify-peer-browse")
+    if args.verify_disconnected_peer_browse:
+        command.append("--verify-disconnected-peer-browse")
+    if args.verify_automatic_peer_browse:
+        command.append("--verify-automatic-peer-browse")
     if args.native_browse_buckets:
         command.extend(["--native-browse-buckets", str(args.native_browse_buckets)])
     if args.native_reverse_browse_buckets:
@@ -329,6 +341,10 @@ def run_amule_transfer_scenario(
         command.append("--verify-native-partial-threshold")
     if args.verify_peer_browse:
         command.append("--verify-peer-browse")
+    if args.verify_disconnected_peer_browse:
+        command.append("--verify-disconnected-peer-browse")
+    if args.verify_automatic_peer_browse:
+        command.append("--verify-automatic-peer-browse")
     if args.native_browse_buckets:
         command.extend(["--native-browse-buckets", str(args.native_browse_buckets)])
     if args.native_reverse_browse_buckets:

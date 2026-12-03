@@ -12,8 +12,8 @@ from urllib.parse import urlsplit
 from .rust_rest_contract import settings_patch
 
 
-PCP_BACKEND = "pcp_natpmp"
-MINIUPNPC_BACKEND = "upnp_miniupnpc"
+PCP_BACKEND = "pcp-natpmp"
+UPNP_BACKEND = "upnp"
 PCP_PROTOCOLS = {"pcp_v2", "pcp_v1", "nat_pmp_v0"}
 # Match the established hide.me live-wire lane.  The provider IGD rejects the
 # classic eMule ports in some regions, while these fixed high ports remain below
@@ -70,12 +70,12 @@ def matrix_cases(
             "bindIp": bind_ip,
             "pcpServerIp": pcp_server_ip,
             "igdIp": igd_ip,
-            "expectedBackends": [PCP_BACKEND, MINIUPNPC_BACKEND],
-            "attemptedBackends": [PCP_BACKEND, MINIUPNPC_BACKEND],
+            "expectedBackends": [PCP_BACKEND, UPNP_BACKEND],
+            "attemptedBackends": [PCP_BACKEND, UPNP_BACKEND],
         },
         {
             "name": "pcp-only",
-            "backendOrder": ["pcp-natpmp"],
+            "backendOrder": [PCP_BACKEND],
             "bindIp": bind_ip,
             "pcpServerIp": pcp_server_ip,
             "igdIp": igd_ip,
@@ -84,21 +84,21 @@ def matrix_cases(
         },
         {
             "name": "miniupnpc-only",
-            "backendOrder": ["upnp"],
+            "backendOrder": [UPNP_BACKEND],
             "bindIp": bind_ip,
             "pcpServerIp": None,
             "igdIp": igd_ip,
-            "expectedBackends": [MINIUPNPC_BACKEND],
-            "attemptedBackends": [MINIUPNPC_BACKEND],
+            "expectedBackends": [UPNP_BACKEND],
+            "attemptedBackends": [UPNP_BACKEND],
         },
         {
             "name": "forced-pcp-failure-miniupnpc-fallback",
-            "backendOrder": ["pcp-natpmp", "upnp"],
+            "backendOrder": [PCP_BACKEND, UPNP_BACKEND],
             "bindIp": bind_ip,
             "pcpServerIp": forced_pcp_server_ip,
             "igdIp": igd_ip,
-            "expectedBackends": [MINIUPNPC_BACKEND],
-            "attemptedBackends": [PCP_BACKEND, MINIUPNPC_BACKEND],
+            "expectedBackends": [UPNP_BACKEND],
+            "attemptedBackends": [PCP_BACKEND, UPNP_BACKEND],
         },
     )
 
@@ -128,6 +128,67 @@ def _verify_values(actual: dict[str, Any], expected: dict[str, Any], *, saved: b
             _verify_values(actual[key], value, saved=saved)
         elif (actual[key]["value"] if saved else actual[key]) != value:
             raise RuntimeError(f"NAT settings did not retain or apply the requested {key}")
+
+
+def _ipv4_socket(value: object) -> tuple[str, int]:
+    """Read the IPv4 endpoint used by a gateway grant."""
+    if not isinstance(value, str):
+        raise ValueError("missing IPv4 endpoint")
+    address, _, port = value.rpartition(":")
+    number = int(port)
+    if not 1 <= number <= 65535:
+        raise ValueError("mapping port is out of range")
+    return str(ipaddress.IPv4Address(address)), number
+
+
+def _grant_evidence(
+    mappings: list[object], backend: str, bind_ip: str | None, failures: list[str],
+) -> list[dict[str, object]]:
+    """Require one current grant per listener and record any port translation."""
+    evidence = []
+    for name, protocol, port in (
+        ("ed2k_tcp", "tcp", LIVE_ED2K_PORT),
+        ("kad_udp", "udp", LIVE_KAD_PORT),
+    ):
+        matching = [row for row in mappings if isinstance(row, dict) and row.get("name") == name]
+        if len(matching) != 1:
+            failures.append(f"expected exactly one {name} grant")
+            continue
+        row = matching[0]
+        if row.get("backend") != backend or row.get("protocol") != protocol:
+            failures.append(f"{name} grant did not match the selected backend and transport")
+            continue
+        try:
+            address, local_port = _ipv4_socket(row.get("localAddr"))
+            _, external_port = _ipv4_socket(row.get("externalAddr"))
+        except ValueError:
+            failures.append(f"{name} grant reported an invalid local or external endpoint")
+            continue
+        if local_port != port or (bind_ip is not None and address != bind_ip):
+            failures.append(f"{name} grant did not map the configured local listener")
+            continue
+        kind = row.get("leaseKind")
+        expires = row.get("leaseExpiresInSecs")
+        if kind == "finite":
+            valid_lease = type(expires) is int and expires >= 0
+        else:
+            valid_lease = (
+                kind in ("permanent", "unknown")
+                and "leaseExpiresInSecs" in row and expires is None
+            )
+        if not valid_lease:
+            failures.append(f"{name} grant reported an invalid lease lifetime")
+            continue
+        evidence.append({
+            "name": name,
+            "protocol": protocol,
+            "localPort": local_port,
+            "externalPort": external_port,
+            "translated": local_port != external_port,
+            "leaseKind": kind,
+            "leaseExpiresInSecs": expires,
+        })
+    return evidence
 
 
 def evaluate_case(
@@ -187,19 +248,17 @@ def evaluate_case(
     if supported:
         if backend == PCP_BACKEND and protocol not in PCP_PROTOCOLS:
             failures.append(f"PCP backend reported unexpected protocol {protocol!r}")
-        if backend == MINIUPNPC_BACKEND and protocol != "upnp_igd":
-            failures.append(f"MiniUPnPc backend reported unexpected protocol {protocol!r}")
+        if backend == UPNP_BACKEND and protocol != "upnp_igd":
+            failures.append(f"UPnP backend reported unexpected protocol {protocol!r}")
+        result["grants"] = _grant_evidence(mappings, backend, case["bindIp"], failures)
         result["capability"] = "supported"
     else:
-        missing_attempts = [
-            name for name in case["attemptedBackends"] if name not in error
-        ]
+        expected_attempts = len(case["attemptedBackends"])
+        attempts = re.match(r"NAT reconcile failed after (\d+) backends?:", error)
         if not error:
             failures.append("unsupported result did not retain a diagnostic error")
-        elif missing_attempts:
-            failures.append(
-                "diagnostic did not prove backend attempt(s): " + ", ".join(missing_attempts)
-            )
+        elif attempts is None or int(attempts.group(1)) != expected_attempts:
+            failures.append(f"diagnostic did not prove {expected_attempts} backend attempt(s)")
         if backend is not None or mappings:
             failures.append("partial mapping state remained after an unsupported result")
         if require_supported:
@@ -212,12 +271,48 @@ def evaluate_case(
     return result
 
 
+def _advertised_ports(
+    nat_payload: dict[str, Any], network_payload: dict[str, Any],
+) -> tuple[dict[str, int], list[str]]:
+    """Correlate reported advertisements with the current grants by listener."""
+    diagnostics = _response_data(network_payload)["diagnostics"]
+    if diagnostics["readiness"] != "ready":
+        return {}, ["P2P listeners are not ready"]
+    endpoints = diagnostics["endpoints"]
+    mappings = _response_data(nat_payload)["mappings"]
+    ports = {}
+    failures = []
+    for name, role in (("ed2k_tcp", "ed2k_peer_tcp"), ("kad_udp", "kad_udp")):
+        endpoint_matches = [row for row in endpoints if row["role"] == role]
+        mapping_matches = [row for row in mappings if row["name"] == name]
+        if len(endpoint_matches) != 1 or len(mapping_matches) != 1:
+            failures.append(f"expected one {role} endpoint and one {name} grant")
+            continue
+        endpoint = endpoint_matches[0]
+        mapping = mapping_matches[0]
+        grant = endpoint["gatewayGrant"]
+        external = mapping["externalAddr"]
+        _, external_port = _ipv4_socket(external)
+        if (endpoint["localAddress"] != mapping["localAddr"] or not grant
+                or grant["backend"] != mapping["backend"]
+                or grant["externalAddress"] != external
+                or grant["leaseKind"] != mapping["leaseKind"]):
+            failures.append(f"{role} endpoint did not report the current gateway grant")
+            continue
+        if endpoint["advertisedPort"] != external_port:
+            failures.append(f"{role} advertised port did not match the gateway grant")
+            continue
+        ports[role] = external_port
+    return ports, failures
+
+
 def run_matrix(
     *,
     read_settings: Callable[[], dict[str, Any]],
     apply_settings: Callable[[dict[str, object]], dict[str, Any]],
     restart_daemon: Callable[[], None],
     read_nat_status: Callable[[], dict[str, Any]],
+    read_network: Callable[[], dict[str, Any]],
     daemon_alive: Callable[[], bool],
     forced_pcp_server_ip: str = "192.0.2.1",
     bind_ip: str | None = None,
@@ -253,24 +348,34 @@ def run_matrix(
             raise RuntimeError("NAT backend order did not apply after restart")
         if restarted["application"]["pendingRestart"] or restarted["application"]["failed"]:
             raise RuntimeError("NAT settings remain unapplied after restart")
-        status_payload = read_nat_status()
-        while (
-            _response_data(status_payload).get("lastRefreshUnixSecs") is None
-            and daemon_alive()
-            and time.monotonic() - started <= maximum_case_seconds
-        ):
-            time.sleep(0.25)
+        while True:
             status_payload = read_nat_status()
-        results.append(
-            evaluate_case(
+            alive = daemon_alive()
+            elapsed = time.monotonic() - started
+            if (_response_data(status_payload).get("lastRefreshUnixSecs") is None
+                    and alive and elapsed < maximum_case_seconds):
+                time.sleep(0.25)
+                continue
+
+            result = evaluate_case(
                 case,
                 status_payload,
-                duration_seconds=time.monotonic() - started,
-                daemon_alive=daemon_alive(),
+                duration_seconds=elapsed,
+                daemon_alive=alive,
                 maximum_seconds=maximum_case_seconds,
                 require_supported=require_supported,
             )
-        )
+            if result["passed"] and result["capability"] == "supported":
+                ports, failures = _advertised_ports(status_payload, read_network())
+                if failures and time.monotonic() - started < maximum_case_seconds:
+                    time.sleep(0.25)
+                    continue
+                result["advertisedPorts"] = ports
+                if failures:
+                    result["passed"] = False
+                    result["failures"] = failures
+            results.append(result)
+            break
 
     return {
         "schema": "emulebb.rust-nat-live-matrix.v2",

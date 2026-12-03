@@ -52,13 +52,15 @@ def sample_budget(*, root: Path = Path("/sys/fs/cgroup"),
     }
 
 
-def matches_target(value: dict, memory_bytes: int) -> bool:
-    """Require the exact resident limit, disabled swap and one CPU of quota."""
+def matches_target(value: dict, memory_bytes: int, *, cpus: int = 1) -> bool:
+    """Require the exact resident limit, disabled swap and CPU quota."""
     return (value["memoryMaxBytes"] == memory_bytes and value["swapMaxBytes"] == 0
-            and value["cpuQuotaMicros"] == value["cpuPeriodMicros"])
+            and value["cpuQuotaMicros"] == cpus * value["cpuPeriodMicros"])
 
 
-def finish_report(report: dict, before: dict | None, *, memory_bytes: int | None = None) -> None:
+def finish_report(
+    report: dict, before: dict | None, *, memory_bytes: int | None = None, cpus: int = 1,
+) -> None:
     """Retain budget evidence and fail an observed budget whose proof changed."""
     if before is None:
         return
@@ -77,7 +79,7 @@ def finish_report(report: dict, before: dict | None, *, memory_bytes: int | None
         evidence["checks"] = checks
         evidence["ok"] = all(checks.values())
         report["qualificationScope"]["containerLimitsEnforced"] = (
-            memory_bytes is not None and matches_target(before, memory_bytes)
+            memory_bytes is not None and matches_target(before, memory_bytes, cpus=cpus)
             and checks["sameScope"] and checks["limitsUnchanged"])
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         evidence["error"] = type(error).__name__

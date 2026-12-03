@@ -20,6 +20,8 @@ PROTO_PACKED = 0xD4
 OP_LOGINREQUEST = 0x01
 OP_HELLO = 0x01
 OP_HELLOANSWER = 0x4C
+OP_EMULEINFO = 0x01
+OP_EMULEINFOANSWER = 0x02
 OP_SETREQFILEID = 0x4F
 OP_FILESTATUS = 0x50
 OP_REQUESTFILENAME = 0x58
@@ -51,6 +53,7 @@ OP_ANSWERSOURCES2 = 0x84
 CT_NAME = 0x01
 CT_SERVER_FLAGS = 0x20
 CT_EMULE_MISCOPTIONS2 = 0xFE
+CT_EMULE_UDPPORTS = 0xF9
 FT_FILENAME = 0x01
 FT_FILESIZE = 0x02
 FT_SOURCES = 0x15
@@ -295,6 +298,18 @@ def peer_hello_payload(
         raise ValueError("Peer HELLO requires a 16-byte user hash")
     tags = b"".join(struct.pack("<BHBI", TAGTYPE_UINT32, 1, tag_id, value) for tag_id, value in numeric_tags)
     return b"\x10" + user_hash + struct.pack("<IHI", client_id, tcp_port, len(numeric_tags)) + tags + bytes(6)
+
+
+def decode_hello_answer_ports(frame: Ed2kFrame) -> tuple[int, int]:
+    """Read the TCP header port and upper Kad UDP tag half from a peer HELLOANSWER."""
+    if (frame.marker, frame.opcode) != (PROTO_EDONKEY, OP_HELLOANSWER) or len(frame.payload) < 32:
+        raise Ed2kWireError("Expected a complete stock-shaped peer HELLOANSWER")
+    tcp_port, tag_count = struct.unpack_from("<HI", frame.payload, 20)
+    tags = decode_tag_sequence(frame.payload[26:-6], tag_count)
+    values = [value for name, value, _ in tags if name == CT_EMULE_UDPPORTS]
+    if len(values) != 1 or type(values[0]) is not int or not 0 <= values[0] <= 0xFFFFFFFF:
+        raise Ed2kWireError("Expected one numeric peer UDP ports tag")
+    return tcp_port, values[0] >> 16
 
 
 def serve_solicited_sx2_low_id(

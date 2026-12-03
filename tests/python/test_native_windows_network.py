@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import signal
+import struct
 import subprocess
 from pathlib import Path
 from typing import Sequence
@@ -21,6 +22,7 @@ from emule_test_harness.native_windows_network import (
     make_tshark_protocol_summary_hook,
     parse_dumpcap_interfaces,
     remove_exact_local_upnp_port_mappings,
+    require_clean_capture_statistics,
     resolve_capture_interface,
     resolve_windows_adapter_hints,
     validate_capture,
@@ -185,6 +187,33 @@ def test_interface_resolution_accepts_exact_npcap_device() -> None:
     )
 
     assert selected.index == 1
+
+
+@pytest.mark.parametrize(("counters", "error"), [
+    ({5: 0}, None),
+    ({5: 0, 7: 0}, None),
+    ({5: 1}, "packet loss"),
+    ({5: 0, 7: 2}, "packet loss"),
+    ({7: 0}, "did not report"),
+    (None, "missing final interface statistics"),
+])
+def test_finalized_capture_requires_drop_statistics(tmp_path: Path, counters, error) -> None:
+    capture = tmp_path / "statistics.pcapng"
+    section = struct.pack("<IIIHHqI", 0x0A0D0D0A, 28, 0x1A2B3C4D, 1, 0, -1, 28)
+    interface = struct.pack("<IIHHII", 1, 20, 1, 0, 65535, 20)
+    statistics = b""
+    if counters is not None:
+        options = b"".join(struct.pack("<HHQ", code, 8, count) for code, count in counters.items())
+        options += struct.pack("<HH", 0, 0)
+        size = 24 + len(options)
+        statistics = struct.pack("<IIIII", 5, size, 0, 0, 0) + options + struct.pack("<I", size)
+    capture.write_bytes(section + interface + statistics)
+
+    if error is None:
+        require_clean_capture_statistics(capture)
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            require_clean_capture_statistics(capture)
 
 
 def test_managed_capture_starts_stops_validates_and_summarizes(tmp_path: Path) -> None:

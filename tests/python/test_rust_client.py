@@ -128,10 +128,13 @@ def metadata_path(profile_dir: Path) -> Path:
 
 
 def setting_value(profile_dir: Path, key: str) -> object:
-    _, document = rust_client.rust_metadata.read_app_settings(metadata_path(profile_dir))
+    _, overrides = rust_client.rust_metadata.read_app_settings(metadata_path(profile_dir))
+    default = rust_client.rust_metadata.saved_settings_defaults(rust_repo())
+    absent = object()
     for segment in key.split("."):
-        document = document[segment]
-    return document["value"]
+        default = default[segment]
+        overrides = overrides.get(segment, absent) if isinstance(overrides, dict) else absent
+    return default["value"] if overrides is absent else overrides
 
 
 def test_request_ctrl_c_sends_sigint_on_posix(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -304,9 +307,9 @@ def test_write_rust_profile_can_preserve_consumer_auto_connect_default(tmp_path:
     )
 
     _, document = rust_client.rust_metadata.read_app_settings(metadata_path(profile_dir))
-    defaults = rust_client.rust_metadata.saved_settings_defaults(rust_repo())
-    assert document["network"]["autoConnect"] == defaults["network"]["autoConnect"]
-    assert document["network"]["nat"]["enabled"] == defaults["network"]["nat"]["enabled"]
+    network = document.get("network", {})
+    assert "autoConnect" not in network
+    assert "enabled" not in network.get("nat", {})
 
 
 def test_write_rust_profile_local_discovery_blocks_public_first_run_import(tmp_path: Path) -> None:

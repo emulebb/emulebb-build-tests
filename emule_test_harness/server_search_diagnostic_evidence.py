@@ -6,6 +6,7 @@ import unicodedata
 from typing import Any, Iterable
 
 from emule_test_harness import ed2k_wire
+from emule_test_harness.rust_local_ed2k import parse_search_size
 
 
 SCHEMA = "emulebb-build-tests.deterministic-server-search-diagnostics.v3"
@@ -102,7 +103,7 @@ def _file_row_matches(
     *,
     expected_hash: str,
     expected_name: str,
-    expected_size: int,
+    expected_size: int | str,
 ) -> bool:
     if not isinstance(row, dict):
         return False
@@ -156,7 +157,7 @@ def _rest_search_evidence(
             row,
             expected_hash=expected_hash,
             expected_name=expected_name,
-            expected_size=expected_size,
+            expected_size=str(expected_size) if client == "rust" else expected_size,
         )
     ]
     total = search.get("total")
@@ -196,7 +197,7 @@ def _rest_search_evidence(
             result,
             expected_hash=expected_hash,
             expected_name=expected_name,
-            expected_size=expected_size,
+            expected_size=str(expected_size) if client == "rust" else expected_size,
         )
         and str(result.get("searchId") or "") == search_id
     )
@@ -454,17 +455,18 @@ def _mfc_lifecycle_evidence(
     }
 
 
-def _comparable_row(row: object) -> dict[str, object] | None:
+def _comparable_row(row: object, *, rust_rest: bool = False) -> dict[str, object] | None:
     if not isinstance(row, dict):
         return None
     sources = _nonnegative_int(row.get("sources"))
     complete_sources = _nonnegative_int(row.get("complete_sources", row.get("completeSources")))
     if sources is None or complete_sources is None:
         return None
+    size = row.get("size", row.get("sizeBytes"))
     return {
         "hash": str(row.get("hash") or "").casefold(),
         "name": row.get("name", row.get("displayName")),
-        "size": row.get("size", row.get("sizeBytes")),
+        "size": parse_search_size(size) if rust_rest else size,
         "sources": sources,
         "completeSources": complete_sources,
     }
@@ -531,7 +533,8 @@ def build_server_search_diagnostic_evidence(
             driven_searches[client],
             client=client,
             query=normalized_query,
-            expected_request=expected_request,
+            expected_request={**expected_request, **{key: str(value) for key, value in criteria_values.items()}}
+            if client == "rust" else expected_request,
             expected_hash=normalized_hash,
             expected_name=expected_file_name,
             expected_size=expected_file_size,
@@ -562,7 +565,7 @@ def build_server_search_diagnostic_evidence(
             )
         )
         comparable_wire = _comparable_row(wire["reply"]["exactRow"])
-        comparable_rest = _comparable_row(rest["result"])
+        comparable_rest = _comparable_row(rest["result"], rust_rest=client == "rust")
         wire_rest_equal = comparable_wire is not None and comparable_rest is not None and comparable_wire == comparable_rest
         client_ok = bool(rest["ok"] is True and wire["ok"] is True and lifecycle["ok"] is True and wire_rest_equal)
         clients[client] = {
@@ -577,7 +580,7 @@ def build_server_search_diagnostic_evidence(
 
     rust_wire_row = _comparable_wire_row(clients["rust"]["wire"]["reply"]["exactRow"])
     mfc_wire_row = _comparable_wire_row(clients["mfc"]["wire"]["reply"]["exactRow"])
-    rust_rest_row = _comparable_row(clients["rust"]["rest"]["result"])
+    rust_rest_row = _comparable_row(clients["rust"]["rest"]["result"], rust_rest=True)
     mfc_rest_row = _comparable_row(clients["mfc"]["rest"]["result"])
     comparison = {
         "requestPayloadEqual": (clients["rust"]["wire"]["request"]["payloadHex"] == clients["mfc"]["wire"]["request"]["payloadHex"]),

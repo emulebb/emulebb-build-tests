@@ -390,8 +390,12 @@ def test_vpn_guard_startup_block_assertion_accepts_log_snapshot(monkeypatch: pyt
     assert result["startupBlockMessages"]
 
 
-def test_network_diagnostics_contract_asserts_status_and_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("rust_contract", [False, True])
+def test_network_diagnostics_contract_asserts_status_and_snapshot(
+    monkeypatch: pytest.MonkeyPatch, rust_contract: bool,
+) -> None:
     module = load_rest_api_smoke_module()
+    monkeypatch.setattr(module, "RUST_CONTRACT_ONLY", rust_contract)
 
     network = {
         "ports": {"tcp": 4662, "udp": 4672, "serverUdp": 4665},
@@ -408,7 +412,7 @@ def test_network_diagnostics_contract_asserts_status_and_snapshot(monkeypatch: p
         "vpnGuard": {
             "enabled": True,
             "mode": "block",
-            "allowedPublicIpCidrs": "8.8.8.8/32",
+            "allowedPublicIpCidrs": ["8.8.8.8/32"] if rust_contract else "8.8.8.8/32",
             "startupBlocked": False,
             "startupBlockReason": "",
         },
@@ -433,6 +437,9 @@ def test_network_diagnostics_contract_asserts_status_and_snapshot(monkeypatch: p
 
     assert result["statusNetwork"]["vpnGuard"]["enabled"] is True
     assert result["snapshotNetwork"]["binding"]["activeInterfaceName"] == "hide.me"
+    network["vpnGuard"]["allowedPublicIpCidrs"] = "8.8.8.8/32" if rust_contract else ["8.8.8.8/32"]
+    with pytest.raises(AssertionError, match="allowedPublicIpCidrs"):
+        module.summarize_network_diagnostics_payload({"network": network}, label="status")
 
 
 def test_configure_webserver_profile_keeps_crash_endpoint_disabled_by_default(tmp_path: Path) -> None:

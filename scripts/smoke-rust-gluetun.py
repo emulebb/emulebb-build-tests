@@ -365,6 +365,7 @@ def main() -> int:
                 read_nat_status=lambda: request_json(
                     api + "/nat", api_key, timeout=90
                 ),
+                read_network=lambda: request_json(api + "/network", api_key, timeout=90),
                 daemon_alive=lambda: docker(
                     "inspect", "--format", "{{.State.Running}}", rust, check=False
                 ).stdout.strip()

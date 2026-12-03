@@ -29,13 +29,13 @@ def test_hash_validation_detects_corruption_even_when_row_counts_match(tmp_path:
     database = tmp_path / "emulebb-rust-metadata.db"
     with sqlite3.connect(database) as connection:
         connection.executescript("""
-            CREATE TABLE known_files(id,ed2k_hash,size_bytes);
-            CREATE TABLE verified_local_content(known_file_id,aich_root);
+            CREATE TABLE known_files(id,ed2k_hash,size_bytes,aich_root);
+            CREATE TABLE verified_local_content(known_file_id,aich_root_verified);
             CREATE TABLE verified_local_md4_hashes(known_file_id,part_index,md4_hash);
             CREATE TABLE verified_local_aich_hashes(known_file_id,part_index,aich_hash);
         """)
-        connection.execute("INSERT INTO known_files VALUES (1,?,1024)",(bytes.fromhex("11"*16),))
-        connection.execute("INSERT INTO verified_local_content VALUES(1,NULL)")
+        connection.execute("INSERT INTO known_files VALUES (1,?,1024,NULL)",(bytes.fromhex("11"*16),))
+        connection.execute("INSERT INTO verified_local_content VALUES(1,0)")
         connection.execute("INSERT INTO verified_local_md4_hashes VALUES(1,0,?)",(bytes.fromhex("22"*16),))
     manifest = {"knownFiles": [{
         "fileHash": "11" * 16, "displayName": "Sample.bin", "fileSize": 1024,
@@ -81,7 +81,7 @@ def test_aich_identity_conflict_proves_existing_hashes_and_binding_unchanged(mer
                                                            conflicting_paths=1, baseline=baseline)
     assert bindings["preservedConflictingBindings"] == 1
     with sqlite3.connect(database) as db:
-        db.execute("UPDATE verified_local_content SET aich_root=? WHERE known_file_id=1", (b"c" * 20,))
+        db.execute("UPDATE verified_local_content SET aich_root_verified=0 WHERE known_file_id=1")
     with pytest.raises(RuntimeError, match="hashset differs"):
         validate_imported_hashes(profile, job.output_manifest, baseline=baseline)
 
@@ -121,7 +121,7 @@ def test_merge_baseline_streams_100k_contents_and_bindings(merge_baseline):
     with sqlite3.connect(database) as db:
         db.executescript("CREATE INDEX known_id ON known_files(id); CREATE INDEX content_id ON verified_local_content(known_file_id); CREATE INDEX md4_id ON verified_local_md4_hashes(known_file_id); CREATE INDEX aich_id ON verified_local_aich_hashes(known_file_id); CREATE INDEX path_id ON local_paths(id);")
         db.executemany("INSERT INTO known_files VALUES(?,?,3,?)", ((i, i.to_bytes(16, "little"), b"a" * 20) for i in range(3, count + 3)))
-        db.executemany("INSERT INTO verified_local_content VALUES(?,?)", ((i, b"a" * 20) for i in range(3, count + 3)))
+        db.executemany("INSERT INTO verified_local_content VALUES(?,1)", ((i,) for i in range(3, count + 3)))
         db.executemany("INSERT INTO local_paths VALUES(?,'unix',?)", ((i, f"/data/sample/Sample-{i}.bin".encode()) for i in range(3, count + 3)))
         fingerprint = db.execute("SELECT verified_fingerprint FROM local_file_instances LIMIT 1").fetchone()[0]
         db.executemany("INSERT INTO local_file_instances VALUES(?,?,3,?)", ((i, i, fingerprint) for i in range(3, count + 3)))
@@ -204,7 +204,7 @@ def binding_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             CREATE TABLE local_paths(id,platform,native_path);
             CREATE TABLE local_file_instances(path_id,known_file_id,size_bytes,verified_fingerprint);
             CREATE TABLE known_files(id,ed2k_hash,size_bytes,aich_root);
-            CREATE TABLE verified_local_content(known_file_id,aich_root);
+            CREATE TABLE verified_local_content(known_file_id,aich_root_verified);
             CREATE TABLE verified_local_md4_hashes(known_file_id,part_index,md4_hash);
             CREATE TABLE verified_local_aich_hashes(known_file_id,part_index,aich_hash);
             CREATE TABLE aich_recovery_parts(root,size_bytes,part_index,leaves,part_root);
@@ -213,7 +213,7 @@ def binding_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         db.execute("INSERT INTO local_file_instances VALUES(1,1,3,?)", (fingerprint,))
         for i in (1, 2):
             db.execute("INSERT INTO known_files VALUES(?,?,3,?)", (i, bytes([i]) * 16, b"a" * 20))
-            db.execute("INSERT INTO verified_local_content VALUES(?,?)", (i, b"a" * 20))
+            db.execute("INSERT INTO verified_local_content VALUES(?,1)", (i,))
     exchange=tmp_path/"exchange.sqlite"
     with sqlite3.connect(exchange) as db:
         db.execute("CREATE TABLE known_files(id INTEGER PRIMARY KEY,record TEXT,md4 BLOB,aich BLOB)")
@@ -267,7 +267,7 @@ def test_native_binding_validation_checks_nfc_without_rewriting_the_link(binding
 
 @pytest.mark.parametrize(("mutation", "message"), [
     ("UPDATE local_file_instances SET known_file_id=2", "content identity differs"),
-    ("UPDATE verified_local_content SET aich_root=zeroblob(20)", "content identity differs"),
+    ("UPDATE verified_local_content SET aich_root_verified=0", "content identity differs"),
     ("UPDATE known_files SET record=json_set(record,'$.displayName','sample.bin')", "unambiguous stock identity"),
     ("UPDATE known_files SET record=json_set(record,'$.modifiedS',json_extract(record,'$.modifiedS')+1)", "unambiguous stock identity"),
     ("UPDATE known_files SET record=json_set(record,'$.fileSize',4)", "unambiguous stock identity"),
@@ -328,9 +328,9 @@ def test_recovery_rejections_only_allow_wholly_absent_sets(tmp_path, state, reje
         db.execute("INSERT INTO recovery_sets VALUES(?,3)", (root,))
         db.execute("INSERT INTO recovery_parts VALUES(?,3,0,?)", (root, leaves))
     with sqlite3.connect(tmp_path / "emulebb-rust-metadata.db") as db:
-        db.executescript("CREATE TABLE known_files(id,size_bytes); CREATE TABLE verified_local_content(known_file_id,aich_root); CREATE TABLE aich_recovery_sets(root,size_bytes); CREATE TABLE aich_recovery_parts(root,size_bytes,part_index,leaves);")
-        db.execute("INSERT INTO known_files VALUES(1,3)")
-        db.execute("INSERT INTO verified_local_content VALUES(1,?)",(root,))
+        db.executescript("CREATE TABLE known_files(id,size_bytes,aich_root); CREATE TABLE verified_local_content(known_file_id,aich_root_verified); CREATE TABLE aich_recovery_sets(root,size_bytes); CREATE TABLE aich_recovery_parts(root,size_bytes,part_index,leaves);")
+        db.execute("INSERT INTO known_files VALUES(1,3,?)", (root,))
+        db.execute("INSERT INTO verified_local_content VALUES(1,1)")
         if state not in ("absent", "orphan"):
             db.execute("INSERT INTO aich_recovery_sets VALUES(?,3)", (root,))
         if state not in ("absent", "partial"):

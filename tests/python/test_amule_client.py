@@ -96,6 +96,19 @@ def test_file_link_encodes_name_and_uppercases_hash() -> None:
     )
 
 
+def test_run_command_sends_ec_password_through_stdin(monkeypatch, tmp_path: Path) -> None:
+    executable = tmp_path / "amulecmd"
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="ready", stderr=""))
+    monkeypatch.setattr(amule_client.subprocess, "run", run)
+
+    assert amule_client.run_command(
+        executable, ec_port=4712, ec_password="fixture", command="status",
+    ) == "ready"
+    args, options = run.call_args
+    assert args[0] == [str(executable), "--host=127.0.0.1", "--port=4712", "--password-stdin", "--command=status"]
+    assert options["input"] == "fixture\n"
+
+
 def test_shared_file_count_accepts_prefixed_amulecmd_statistics_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     responses = iter([subprocess.TimeoutExpired("amulecmd", 0.1), " >   Number of Shared Files: 100000\n"])
 

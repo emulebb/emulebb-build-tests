@@ -22,7 +22,7 @@ def test_retained_download_scale_fixture_has_consistent_counts_and_no_storage_au
     with sqlite3.connect(database) as conn:
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT unfinished,completed FROM download_job_counts").fetchone() == (10, 990)
-        assert conn.execute("SELECT count(*) FROM download_history").fetchone() == (990,)
+        assert conn.execute("SELECT count(*) FROM download_content_verifications").fetchone() == (990,)
         assert conn.execute("SELECT count(*) FROM download_jobs WHERE storage_path_id IS NOT NULL OR delivery_ownership='owned'").fetchone() == (0,)
         assert conn.execute("SELECT count(*) FROM known_files k JOIN download_jobs j ON k.latest_download_job_id=j.id AND j.known_file_id=k.id").fetchone() == (1000,)
         before = conn.execute("SELECT count(*) FROM known_files").fetchone()
@@ -43,7 +43,7 @@ def test_retained_scale_fixture_rolls_back_the_whole_batch_on_a_write_failure(tm
     with pytest.raises(sqlite3.IntegrityError, match="fixture fault"):
         rust_metadata.seed_retained_download_scale(database, count=1000)
     with sqlite3.connect(database) as conn:
-        for table in ("download_jobs", "known_files", "local_paths", "download_history"):
+        for table in ("download_jobs", "known_files", "local_paths", "download_content_verifications"):
             assert conn.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
         assert conn.execute("SELECT unfinished,completed FROM download_job_counts").fetchone() == (0, 0)
 
@@ -331,11 +331,15 @@ def test_download_seed_owns_job_identity_hashsets_and_ranges(tmp_path: Path) -> 
         md4_hashset_acquired=True, md4_hashset=["11" * 16],
         aich_hashset_acquired=True, aich_root="22" * 20,
         aich_root_origin="operator_link", aich_hashset=["33" * 20],
+        upload_priority="auto",
     )
     manifest = rust_metadata.read_download_job_manifest(metadata_db, job_id)
     assert manifest is not None
     assert manifest["job_id"] == job_id and manifest["file_hash"] == ed2k_hash
     assert manifest["completed"] is True
+    assert manifest["upload_priority"] == "auto"
+    assert manifest["auto_upload_priority"] is True
+    assert manifest["intent"] == "started"
     assert manifest["md4_hashset"] == ["11" * 16]
     assert manifest["aich_hashset"] == ["33" * 20]
     assert (manifest["aich_root"], manifest["aich_root_origin"], manifest["aich_trust_generation"]) == (
@@ -353,9 +357,7 @@ def test_download_seed_owns_job_identity_hashsets_and_ranges(tmp_path: Path) -> 
         conn.execute("PRAGMA foreign_keys = ON")
         assert conn.execute("SELECT count(*) FROM verified_local_content").fetchone() == (0,)
         assert conn.execute("SELECT count(*) FROM local_file_instances").fetchone() == (0,)
-        assert conn.execute("SELECT lower(hex(aich_root)), aich_root_origin FROM known_files").fetchone() == (
-            "22" * 20, "operator_link",
-        )
+        assert conn.execute("SELECT aich_root, aich_root_origin FROM known_files").fetchone() == (None, None)
         assert conn.execute("SELECT latest_download_job_id FROM known_files").fetchone() == (int(job_id),)
         conn.execute("UPDATE known_files SET latest_download_job_id = NULL")
         conn.execute("DELETE FROM download_jobs")
@@ -476,7 +478,7 @@ def test_download_manifest_reads_job_identity_without_known_identity_fallback(tm
     )
     with sqlite3.connect(metadata_db) as conn:
         conn.execute(
-            "UPDATE known_files SET aich_root=?,aich_root_origin='operator_link'",
+            "UPDATE known_files SET size_bytes=8,aich_root=?,aich_root_origin='operator_link'",
             (bytes.fromhex("22" * 20),),
         )
     manifest = rust_metadata.read_download_job_manifest(metadata_db, job_id)
@@ -493,32 +495,35 @@ def test_download_manifest_reads_job_identity_without_known_identity_fallback(tm
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("conflict", ["root", "size", "inherited-root"])
-def test_download_seed_preserves_completed_history_authority(tmp_path: Path, conflict: str) -> None:
+@pytest.mark.parametrize("history_aich_verified", [0, 1])
+def test_download_manifest_reports_scoped_aich_evidence(tmp_path: Path, history_aich_verified: int) -> None:
     metadata_db = tmp_path / rust_metadata.RUST_PROFILE_METADATA_FILE
     rust_metadata.create_metadata_db(rust_repo(), metadata_db)
     with sqlite3.connect(metadata_db) as conn:
-        conn.execute(
-            "INSERT INTO download_history(ed2k_hash,size_bytes,display_name,aich_root,"
-            "first_completed_at_s,last_completed_at_s) VALUES (?,8,'History.bin',?,0,0)",
+        known_file_id = conn.execute(
+            "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,aich_root,aich_root_origin,"
+            "first_seen_at_s,last_seen_at_s,updated_at_s) VALUES (?,8,'Accepted.bin',?,'stock_import',0,0,0)",
             (bytes.fromhex("11" * 16), bytes.fromhex("22" * 20)),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO download_content_verifications(known_file_id,display_name,aich_root_verified,"
+            "first_verified_at_s,last_verified_at_s) VALUES (?,'History.bin',?,1,2)",
+            (known_file_id, history_aich_verified),
         )
-        if conflict == "inherited-root":
-            conn.execute(
-                "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,aich_root,aich_root_origin,"
-                "first_seen_at_s,last_seen_at_s,updated_at_s) VALUES (?,8,'Accepted.bin',?,'stock_import',0,0,0)",
-                (bytes.fromhex("11" * 16), bytes.fromhex("33" * 20)),
-            )
-        before = list(conn.iterdump())
-    supplied_root = None if conflict == "inherited-root" else ("33" * 20 if conflict == "root" else "22" * 20)
-    with pytest.raises(ValueError, match="conflicts with accepted download history"):
-        rust_metadata.seed_download_job(
-            metadata_db, ed2k_hash="11" * 16, name="Changed.bin", size_bytes=9 if conflict == "size" else 8,
-            piece_size=8, aich_root=supplied_root,
-            aich_root_origin="operator_link" if supplied_root is not None else None,
+        conn.execute(
+            "INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count,aich_root_verified) "
+            "VALUES (?,'Local.bin',8,1,?)", (known_file_id, 1 - history_aich_verified),
         )
-    with sqlite3.connect(metadata_db) as conn:
-        assert list(conn.iterdump()) == before
+    job_id = rust_metadata.seed_download_job(
+        metadata_db, ed2k_hash="11" * 16, name="Download.bin", size_bytes=8, piece_size=8,
+    )
+    manifest = rust_metadata.read_download_job_manifest(metadata_db, job_id)
+    assert manifest["aich_root"] == "22" * 20
+    assert manifest["completion_history"] == {
+        "size_bytes": 8, "aich_root": "22" * 20 if history_aich_verified else None,
+        "first_completed_at_s": 1, "last_completed_at_s": 2,
+    }
+    assert manifest["verified_local_content"]["aich_root"] == (None if history_aich_verified else "22" * 20)
 
 
 @pytest.mark.unit
@@ -610,6 +615,14 @@ def test_search_observation_fixture_preserves_session_and_global_count_boundarie
             "WHERE m.session_id=? ORDER BY o.id", (int(fixture["sessionId"]),),
         ).fetchall()
         assert counts == [(3,1,10,20),(1,1,30,30)]
+        assert connection.execute(
+            "SELECT source_count,complete_source_count,file_type,media_title,media_length_seconds,aich_root "
+            "FROM content_claim_observations ORDER BY id",
+        ).fetchall() == [(7, None, None, None, None, None), (9, 4, "pRo", "Sample Title", 0, bytes(range(20)))]
+        assert connection.execute(
+            "SELECT file_type,media_title,aich_root FROM search_results WHERE session_id=?", (int(fixture["sessionId"]),),
+        ).fetchone() == ("Pro", "Sample Title", bytes(range(20)))
+        assert fixture["reportedAichHash"] == "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT"
         assert connection.execute("SELECT result_count FROM search_sessions WHERE id=?",(int(fixture["sessionId"]),)).fetchone() == (1,)
 
 
@@ -617,23 +630,23 @@ def test_canonical_settings_fixture_seeds_every_leaf_and_preserves_modes_and_rev
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)
     defaults = rust_metadata.saved_settings_defaults(rust_repo())
-    assert rust_metadata.read_app_settings(database) == (1, defaults)
+    assert rust_metadata.read_app_settings(database) == (1, {})
     assert rust_metadata.edit_app_settings(rust_repo(), database, {
         "network.nickname": "Sample Client", "transfers.maxConcurrentDownloads": 8,
         "network.nat.backendOrder": ["upnp"],
     }) == 2
     _, saved = rust_metadata.read_app_settings(database)
-    assert saved["network"]["nickname"] == {"mode": "custom", "value": "Sample Client"}
-    assert saved["transfers"]["maxConcurrentDownloads"] == {"mode": "custom", "value": 8}
-    assert saved["network"]["nat"]["backendOrder"] == {"mode": "custom", "value": ["upnp"]}
-    assert saved["network"]["p2p"] == defaults["network"]["p2p"]
+    assert saved == {
+        "network": {"nickname": "Sample Client", "nat": {"backendOrder": ["upnp"]}},
+        "transfers": {"maxConcurrentDownloads": 8},
+    }
     assert rust_metadata.edit_app_settings(rust_repo(), database, {"transfers.maxConcurrentDownloads": None},
                                          reset=("network.nickname", "network.nat.backendOrder")) == 3
-    assert rust_metadata.read_app_settings(database) == (3, defaults)
+    assert rust_metadata.read_app_settings(database) == (3, {})
     assert rust_metadata.edit_app_settings(rust_repo(), database, {
         "network.nickname": defaults["network"]["nickname"]["value"],
     }) == 4
-    assert rust_metadata.read_app_settings(database) == (4, defaults)
+    assert rust_metadata.read_app_settings(database) == (4, {})
 
 
 @pytest.mark.parametrize("values,reset", [

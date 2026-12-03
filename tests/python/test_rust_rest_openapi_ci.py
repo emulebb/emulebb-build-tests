@@ -42,15 +42,28 @@ def test_api_key_meets_daemon_production_validation() -> None:
     assert not any(character.isspace() for character in module.API_KEY)
 
 
-def test_category_failure_exposes_stage_without_private_exception_text() -> None:
+@pytest.mark.parametrize(("stage", "error_type", "error_kind"), [
+    ("probe-disabled-file-status-after-reopen", TimeoutError, "timeout"),
+    ("verify-category-recreation-and-cursor", RuntimeError, "contract"),
+])
+def test_category_failure_exposes_stage_without_private_exception_text(stage, error_type, error_kind) -> None:
     module = load_module()
-    failure = module.CategoryPersistenceError("restart-and-durable-accounting",
-                                              TimeoutError("synthetic-private"), graceful=True)
+    failure = module.CategoryPersistenceError(stage, error_type("synthetic-private"), graceful=True)
     assert failure.evidence == {
-        "status": "failed", "stage": "restart-and-durable-accounting",
-        "errorKind": "timeout", "gracefulTeardown": True,
+        "status": "failed", "stage": stage,
+        "errorKind": error_kind, "gracefulTeardown": True,
     }
     assert "synthetic-private" not in str(failure)
+
+
+def test_category_filename_failure_keeps_share_witness() -> None:
+    module = load_module()
+    witness = {"libraryPresent": True, "sharingEnabled": True, "independentLocationPresent": True}
+    failure = module.CategoryPersistenceError(
+        "probe-reenabled-filename-after-reopen", TimeoutError(), graceful=True,
+        filename_witness=witness,
+    )
+    assert failure.evidence["reenabledFilenameFailure"] == witness
 
 
 def retained_scale_subject(tmp_path, monkeypatch):
@@ -169,11 +182,41 @@ def test_listener_receipt_wrong_endpoint_fails_before_connecting(tmp_path, monke
         module.verify_listener_receipt(tmp_path, "http://127.0.0.1:32123")
 
 
-def test_source_revision_prefers_ci_revision(tmp_path: Path, monkeypatch) -> None:
+def test_source_revision_prefers_replay_checkout(tmp_path: Path, monkeypatch) -> None:
     module = load_module()
     monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw:
+                        module.subprocess.CompletedProcess(a, 0, stdout="b" * 40 + "\n"))
 
-    assert module.source_revision(tmp_path) == "a" * 40
+    assert module.source_revision(tmp_path) == "b" * 40
+
+
+def test_category_reopen_replay_retains_only_the_selected_phase(tmp_path, monkeypatch):
+    module = load_module()
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    source = workspace / "repos/emulebb-rust"
+    source.mkdir(parents=True)
+    executable = module.staged_executable(output)
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"test executable")
+    monkeypatch.setattr(module, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(module, "get_workspace_output_root", lambda: output)
+    observed = {}
+
+    def replay(**kwargs):
+        observed.update(kwargs)
+        return {"status": "passed", "teardown": "graceful"}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("The full conformance profile was created during replay")
+
+    monkeypatch.setattr(module, "run_category_persistence_phase", replay)
+    monkeypatch.setattr(module.rust_client, "write_rust_profile", forbidden)
+    assert module.main(["--rust-repo", str(source), "--category-reopen-only"]) == 0
+    assert observed["executable"] == executable
+    report = json.loads(next(output.glob("reports/rust-rest-openapi-ci/*/report.json")).read_text())
+    assert report["scope"] == "category-reopen" and "conformance" not in report
+    assert report["categoryPersistencePhase"] == {"status": "passed", "teardown": "graceful"}
 
 
 def test_main_rejects_nonpositive_ready_timeout() -> None:
@@ -315,6 +358,65 @@ def friend_fixture(tmp_path):
     return module, database, document
 
 
+@pytest.mark.parametrize("paced", [True, False])
+def test_writer_contention_requires_in_lock_progress_and_always_releases_database(friend_fixture, monkeypatch, paced):
+    from threading import Lock
+
+    module, database, _ = friend_fixture
+    monkeypatch.setattr(module, "WRITER_CONTENTION_WRITE_SLOTS", 3)
+    # The unit witness substitutes the wire transport and checks the timer
+    # decision without introducing a wall-clock sleep.
+    monkeypatch.setattr(module, "WRITER_CONTENTION_MIN_PACING_SECONDS", 0.0 if paced else 2.0)
+    submitted = []
+    submission_lock = Lock()
+    sql_lock = Lock()
+    observed = []
+
+    def assert_writer_held(label):
+        with closing(sqlite3.connect(database, timeout=0)) as witness:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                witness.execute("BEGIN IMMEDIATE")
+        observed.append(label)
+
+    def add_friend(user_hash):
+        with submission_lock:
+            submitted.append(user_hash)
+            if len(submitted) == 4:
+                return 503, {"error": {"code": "PERSISTENCE_BUSY"}}
+        with sql_lock, closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("INSERT INTO friends(user_hash,name,first_seen_at_s) VALUES (?, 'Probe', 1)",
+                               (bytes.fromhex(user_hash),))
+        return 200, {"data": {"userHash": user_hash}}
+
+    def read_friends():
+        return {row[0] for row in module.friend_database_rows(database)}
+
+    def read_payload():
+        assert_writer_held("wire")
+        return b"synthetic"
+
+    def start_upload():
+        with closing(sqlite3.connect(database, timeout=0)) as witness:
+            witness.execute("BEGIN IMMEDIATE")
+        observed.append("upload admitted")
+
+    evidence = {}
+    options = dict(database=database, add_friend=add_friend, read_friends=read_friends,
+                   read_app=lambda: assert_writer_held("rest"), start_upload=start_upload, read_payload=read_payload,
+                   expected_payload=b"synthetic", evidence=evidence)
+    if paced:
+        assert module.prove_sqlite_writer_contention(**options) == set(submitted[:3])
+        assert evidence["drain"] == {"admitted": 3, "refused": 1, "cacheMatchesSqlite": True}
+        assert evidence["peer"]["verifiedPayloadBytes"] == len(b"synthetic")
+    else:
+        with pytest.raises(RuntimeError, match="throttle timer"):
+            module.prove_sqlite_writer_contention(**options)
+    assert observed == ["upload admitted", "rest", "wire"]
+    assert read_friends() == set(submitted[:3])
+    with closing(sqlite3.connect(database, timeout=0)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+
 @pytest.mark.parametrize("template", ["/uploads/{id}", "/upload-queue/{id}",
                                      "/downloads/{id}/sources/{clientId}"])
 def test_frontdoor_evidence_requires_sql_failure_consistency_and_retry(friend_fixture, template):
@@ -402,9 +504,9 @@ def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(friend_fi
     def fail_start(*args):
         profile = args[1]
         _, values = module.rust_metadata.read_app_settings(profile / module.rust_metadata.RUST_PROFILE_METADATA_FILE)
-        assert values["network"]["p2p"]["udpPort"]["value"] == 4665
-        assert values["transfers"]["uploadLimitBytesPerSecond"]["value"] == 8192
-        assert values["transfers"]["upload"]["baseSlots"]["value"] == 1
+        assert values["network"]["p2p"]["udpPort"] == 4665
+        assert values["transfers"]["uploadLimitBytesPerSecond"] == 8192
+        assert values["transfers"]["upload"]["baseSlots"] == 1
         raise RuntimeError("Daemon launch failed")
 
     package = SimpleNamespace(_available_unique_port=lambda *args, **kwargs: next(ports),

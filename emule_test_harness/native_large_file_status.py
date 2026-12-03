@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from emule_test_harness import ed2k_file_observer, ed2k_wire, emule_met_dump, rust_local_ed2k
+from emule_test_harness import native_server_login
 from emule_test_harness.scripted_actions import _md4_digest
 
 PART_SIZE = 9_728_000
@@ -129,43 +130,14 @@ def observe_tcp_source_requests(
         raise ValueError("TCP witness deadlines must be positive and finite")
     deadline = time.monotonic() + timeout_seconds
 
-    def read_exact(size: int) -> bytes:
-        data = bytearray()
-        while len(data) < size:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Native TCP witness exceeded its deadline inside a frame")
-            stream.settimeout(remaining)
-            chunk = stream.recv(size - len(data))
-            if not chunk:
-                raise ed2k_wire.Ed2kWireError("Native client disconnected during the TCP witness")
-            data.extend(chunk)
-        return bytes(data)
-
-    def read_frame() -> tuple[bytes, ed2k_wire.Ed2kFrame]:
-        header = read_exact(6)
-        length = int.from_bytes(header[1:5], "little")
-        if header[0] not in (ed2k_wire.PROTO_EDONKEY, ed2k_wire.PROTO_PACKED) or not 1 <= length <= ed2k_wire.MAX_FRAME_BYTES:
-            raise ed2k_wire.Ed2kWireError("Expected a bounded eD2K server frame")
-        raw = header + read_exact(length - 1)
-        return raw, ed2k_wire.decode_frame_bytes(raw)
-
     previous_timeout = stream.gettimeout()
     try:
-        _, login = read_frame()
-        if login.opcode != ed2k_wire.OP_LOGINREQUEST:
-            raise ed2k_wire.Ed2kWireError("Expected native server LOGINREQUEST")
-        identity = ed2k_wire.decode_login_request(login.payload)
-        if identity["user_hash"] != expected_user_hash.hex().upper():
-            raise ed2k_wire.Ed2kWireError("Native server login did not match the selected client")
-        assigned_id = int.from_bytes(socket.inet_aton(stream.getpeername()[0]), "little")
-        if assigned_id < ed2k_wire.LOW_ID_CEILING:
-            raise ValueError("A native TCP witness needs a client address that encodes as a HighID")
         flags = ed2k_wire.SRVCAP_LARGEFILES if capable else 0
         if require_partial_offers:
             flags |= ed2k_wire.SRVCAP_ZLIB
-        id_change = ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, struct.pack("<II", assigned_id, flags))
-        stream.sendall(id_change)
+        identity, id_change = native_server_login.send_assignment(
+            stream, deadline, expected_user_hash=expected_user_hash, flags=flags,
+        )
         requests = {}
         offers = {}
         targets = {digest: size for digest, size in expected.items() if capable or size <= LEGACY_MAX}
@@ -179,7 +151,9 @@ def observe_tcp_source_requests(
                 if observe_until is not None and time.monotonic() >= observe_until:
                     break
                 continue
-            raw, frame = read_frame()
+            received = native_server_login.receive_frame(stream, deadline)
+            assert received is not None
+            raw, frame = received
             if frame.opcode in {ed2k_wire.OP_GETSOURCES, ed2k_wire.OP_GETSOURCES_OBFU}:
                 digest = frame.payload[:16]
                 if digest not in expected:
