@@ -63,6 +63,8 @@ COUPLED_P2P_IP = "127.0.0.1"
 COUPLED_KAD_PORT = 20020
 PERSISTENCE_POLICY_ENV = "EMULEBB_PERSISTENCE_QUALIFICATION"
 PERSISTENCE_POLICIES = ("adaptive", "fixed", "scaled-bytes", "candidate-eight")
+PERSISTENCE_TRACE_TARGET = "transfer_persistence"
+PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES = 1024 * 1024
 LARGER_HOST_MEMORY_BYTES = 4 * 1024 ** 3
 LARGER_HOST_CPUS = 8
 DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60
@@ -1829,7 +1831,7 @@ def start_configured_daemon(
         process_env.pop(PERSISTENCE_POLICY_ENV, None)
         if persistence_policy is not None:
             process_env[PERSISTENCE_POLICY_ENV] = persistence_policy
-            process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",transfer_persistence=info"
+            process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{PERSISTENCE_TRACE_TARGET}=info"
     if heap_profile_dir is not None:
         heap_profile_dir.mkdir(parents=True, exist_ok=False)
         with log_path.open("w", encoding="utf-8") as output:
@@ -3606,7 +3608,7 @@ def container_capacity(
 
 def verify_persistence_policy(log_path: Path, evidence: dict, *, memory_bytes: int, cpus: int) -> None:
     """Require the receiver's startup decision and its exact admitted limits."""
-    marker = "transfer_persistence: resolved transfer persistence limits"
+    marker = f"{PERSISTENCE_TRACE_TARGET}: resolved transfer persistence limits"
     with log_path.open(encoding="utf-8", errors="replace") as output:
         messages = list(islice((line.split(marker, 1)[1] for line in output if marker in line), 2))
     if len(messages) != 1:
@@ -3634,6 +3636,75 @@ def verify_persistence_policy(log_path: Path, evidence: dict, *, memory_bytes: i
     evidence["verified"] = observed == expected
     if not evidence["verified"]:
         raise RuntimeError("Receiver persistence policy startup evidence differs from the required limits or source")
+
+
+def receiver_persistence_usage(log_path: Path, shutdown_offset: int, limits: dict) -> dict:
+    """Read the receiver's final registry report without retaining raw log fields."""
+    with log_path.open("rb") as output:
+        output.seek(shutdown_offset)
+        tail = output.read(PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES + 1)
+    if len(tail) > PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES:
+        raise RuntimeError("Receiver persistence shutdown evidence exceeded its read budget")
+
+    usage_fields = ("charged_bytes", "occupied_workers", "peak_charged_bytes", "peak_occupied_workers")
+    refusal_causes = {
+        "admission": {"worker_limit", "transient_bytes", "resident_workers", "filesystem_workers", "filesystem_bytes"},
+        "publication": {"transient_bytes"},
+        "upload_read": {"memory_pressure", "durable_work_waiting", "request_limit", "transient_bytes", "upload_bytes"},
+    }
+
+    def counter(value: str) -> int:
+        if not (1 <= len(value) <= 20 and value.isascii() and value.isdecimal()):
+            raise ValueError("invalid persistence counter")
+        return int(value)
+
+    usage = None
+    refusals = {}
+    target_marker = (" " + PERSISTENCE_TRACE_TARGET + ": ").encode("ascii")
+    for line in tail.splitlines(keepends=True):
+        _, _, message = line.partition(target_marker)
+        if message.startswith(b"transfer persistence usage"):
+            event, suffix = "usage", message[len(b"transfer persistence usage"):]
+        elif message.startswith(b"transfer persistence refusals"):
+            event, suffix = "refusal", message[len(b"transfer persistence refusals"):]
+        else:
+            continue
+        try:
+            if not suffix.startswith(b" ") or not line.endswith(b"\n"):
+                raise ValueError("unfinished persistence record")
+            parts = shlex.split(suffix.decode("ascii"))
+            fields = dict(part.split("=", 1) for part in parts)
+            if len(parts) != len(fields):
+                raise ValueError("duplicate persistence field")
+            if event == "usage":
+                if usage is not None or fields.keys() != set(usage_fields):
+                    raise ValueError("ambiguous persistence usage")
+                usage = tuple(counter(fields[name]) for name in usage_fields)
+            else:
+                if usage is None or fields.keys() != {"stage", "cause", "count"}:
+                    raise ValueError("invalid persistence refusal")
+                category = (fields["stage"], fields["cause"])
+                count = counter(fields["count"])
+                if count == 0 or category in refusals or category[1] not in refusal_causes.get(category[0], ()):
+                    raise ValueError("invalid persistence refusal category")
+                refusals[category] = count
+        except (UnicodeError, ValueError):
+            raise RuntimeError("Invalid receiver persistence shutdown evidence") from None
+
+    if usage is None:
+        raise RuntimeError("Receiver persistence usage is missing from shutdown evidence")
+    charged, workers, peak_charged, peak_workers = usage
+    if not (charged <= peak_charged <= limits["transientBytes"] and workers <= peak_workers <= limits["workUnits"]):
+        raise RuntimeError("Receiver persistence usage exceeds verified limits")
+    return {
+        "chargedBytes": charged,
+        "occupiedWorkers": workers,
+        "peakChargedBytes": peak_charged,
+        "peakOccupiedWorkers": peak_workers,
+        "refusals": [{"stage": stage, "cause": cause, "count": count}
+                     for (stage, cause), count in sorted(refusals.items())],
+        "totalRefusals": sum(refusals.values()),
+    }
 
 
 def run_campaign(
@@ -4095,6 +4166,10 @@ def run_campaign(
         report["mutationShutdown"] = stop_daemon(process, client)
         process = None
         client = None
+        if persistence_policy_evidence is not None:
+            persistence_policy_evidence["usage"] = receiver_persistence_usage(
+                mutation_log, shutdown_offset, persistence_policy_evidence["observed"],
+            )
         if kad_publications is not None:
             report["coupledTransfer"]["kadDatabaseWork"] = summarize_database_work(
                 mutation_log, shutdown_offset
@@ -4719,7 +4794,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
               "qualificationScope": {"containerLimitsEnforced": False}, "acceptance": {"ok": False}}
     policy_evidence = None
     if args.persistence_policy is not None:
-        policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False}
+        policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False, "usage": None}
         result["persistencePolicy"] = policy_evidence
     before = None
     try:
@@ -4756,8 +4831,8 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             paths, campaign_args, spec=spec, memory_bytes=memory_bytes,
             larger_host=args.larger_host, persistence_policy_evidence=policy_evidence,
         )
-        if policy_evidence is not None and policy_evidence["verified"] is not True:
-            raise RuntimeError("Container campaign did not verify the receiver persistence policy")
+        if policy_evidence is not None and (policy_evidence["verified"] is not True or policy_evidence["usage"] is None):
+            raise RuntimeError("Container campaign did not verify the receiver persistence policy and usage")
         result.update(status=report["status"], campaignReport=str(report_path),
                       sourceSha=args.source_sha, archiveSha256=manifest["sha256"],
                       acceptance={"ok": report.get("acceptance", {}).get("ok") is True})

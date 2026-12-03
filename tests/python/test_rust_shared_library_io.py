@@ -2170,6 +2170,13 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
                            'memory_bytes=4294967296 effective_cpus=8 transient_bytes=67108864 work_units=8\n',
                            encoding="utf-8")
             subject.verify_persistence_policy(log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=8)
+            offset = log.stat().st_size
+            with log.open("ab") as stream:
+                stream.write(b"INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
+                             b"occupied_workers=0 peak_charged_bytes=65536 peak_occupied_workers=2\n")
+            persistence_policy_evidence["usage"] = subject.receiver_persistence_usage(
+                log, offset, persistence_policy_evidence["observed"],
+            )
         stages.append("campaign")
         assert options.command == "run" and options.allow_non_ssd and options.watcher_replay_from is None
         ok = fault != "campaign-failure"
@@ -2213,8 +2220,11 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
             assert policy["observed"] == {"policy": "candidate-eight", "source": "linux_cgroup_and_process",
                                           "memoryBytes": expected_memory, "effectiveCpus": 8,
                                           "transientBytes": 64 * 1024 ** 2, "workUnits": 8}
+            assert policy["usage"]["peakOccupiedWorkers"] == 2
+            assert policy["usage"]["totalRefusals"] == 0
         else:
             assert policy["observed"] is None
+            assert policy["usage"] is None
 
 
 def test_container_run_parser_requires_explicit_policy_for_larger_host():
@@ -2259,6 +2269,61 @@ def test_receiver_policy_requires_matching_startup_source_and_limits(
         with pytest.raises(RuntimeError, match="differs"):
             subject.verify_persistence_policy(log, proof, memory_bytes=4 * 1024 ** 3, cpus=8)
         assert proof["verified"] is False
+
+
+PERSISTENCE_USAGE_LINE = (
+    b"INFO transfer_persistence: transfer persistence usage charged_bytes=32 occupied_workers=0 "
+    b"peak_charged_bytes=65536 peak_occupied_workers=2\n"
+)
+PERSISTENCE_WORKER_REFUSAL = (
+    b'INFO transfer_persistence: transfer persistence refusals stage="admission" cause="worker_limit" count=3\n'
+)
+
+
+def test_receiver_persistence_usage_keeps_only_final_bounded_evidence(tmp_path):
+    log = tmp_path / "receiver.log"
+    earlier = PERSISTENCE_USAGE_LINE + PERSISTENCE_WORKER_REFUSAL
+    upload_refusal = (
+        b'INFO transfer_persistence: transfer persistence refusals stage="upload_read" '
+        b'cause="durable_work_waiting" count=2\n'
+    )
+    log.write_bytes(earlier + PERSISTENCE_USAGE_LINE + upload_refusal + PERSISTENCE_WORKER_REFUSAL)
+    usage = subject.receiver_persistence_usage(log, len(earlier), {"transientBytes": 2 ** 23, "workUnits": 4})
+    assert usage == {
+        "chargedBytes": 32,
+        "occupiedWorkers": 0,
+        "peakChargedBytes": 65536,
+        "peakOccupiedWorkers": 2,
+        "refusals": [
+            {"stage": "admission", "cause": "worker_limit", "count": 3},
+            {"stage": "upload_read", "cause": "durable_work_waiting", "count": 2},
+        ],
+        "totalRefusals": 5,
+    }
+
+
+@pytest.mark.parametrize("content, error", [
+    (b"", "missing"),
+    (PERSISTENCE_USAGE_LINE * 2, "Invalid"),
+    (PERSISTENCE_WORKER_REFUSAL, "Invalid"),
+    (PERSISTENCE_USAGE_LINE + PERSISTENCE_WORKER_REFUSAL.rstrip(), "Invalid"),
+    (PERSISTENCE_USAGE_LINE + PERSISTENCE_WORKER_REFUSAL.replace(b"worker_limit", b"C:/private"), "Invalid"),
+    (PERSISTENCE_USAGE_LINE.replace(b"peak_occupied_workers=2", b"peak_occupied_workers=5"), "exceeds"),
+])
+def test_receiver_persistence_usage_does_not_infer_zero_after_bad_evidence(tmp_path, content, error):
+    log = tmp_path / "receiver.log"
+    log.write_bytes(content)
+    with pytest.raises(RuntimeError, match=error) as failure:
+        subject.receiver_persistence_usage(log, 0, {"transientBytes": 2 ** 23, "workUnits": 4})
+    assert "C:/private" not in str(failure.value)
+
+
+def test_receiver_persistence_usage_rejects_an_over_budget_shutdown_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(subject, "PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES", len(PERSISTENCE_USAGE_LINE))
+    log = tmp_path / "receiver.log"
+    log.write_bytes(PERSISTENCE_USAGE_LINE + b"extra\n")
+    with pytest.raises(RuntimeError, match="read budget"):
+        subject.receiver_persistence_usage(log, 0, {"transientBytes": 2 ** 23, "workUnits": 4})
 
 
 @pytest.mark.parametrize("io_available", [True, False])
