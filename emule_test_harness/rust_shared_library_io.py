@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import socket
 import sqlite3
 import shutil
@@ -60,6 +61,10 @@ FIXTURE_SCHEMA = fixture.FIXTURE_SCHEMA
 API_KEY = "rust-shared-library-io-local-only-key"
 COUPLED_P2P_IP = "127.0.0.1"
 COUPLED_KAD_PORT = 20020
+PERSISTENCE_POLICY_ENV = "EMULEBB_PERSISTENCE_QUALIFICATION"
+PERSISTENCE_POLICIES = ("adaptive", "fixed", "scaled-bytes", "candidate-eight")
+LARGER_HOST_MEMORY_BYTES = 4 * 1024 ** 3
+LARGER_HOST_CPUS = 8
 DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60
 DEFAULT_WATCHER_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_WATCHER_POLL_SECONDS = 0.5
@@ -1753,9 +1758,12 @@ def start_daemon(
     paths: HarnessPaths, profile_dir: Path, log_path: Path, port: int,
     *, retained_downloads: int = 0, trace_metadata: bool = False, heap_profile_dir: Path | None = None,
     p2p_bind_ip: str | None = None, coupled_kad: bool = False,
+    persistence_policy: str | None = None,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
     if coupled_kad and p2p_bind_ip != COUPLED_P2P_IP:
         raise ValueError("coupled Kad requires an IPv4 loopback receiver")
+    if persistence_policy is not None and (not coupled_kad or persistence_policy not in PERSISTENCE_POLICIES):
+        raise ValueError("persistence policy requires the coupled Kad receiver")
     rust_client.write_rust_profile(
         profile_dir,
         rust_repo=paths.rust_repo,
@@ -1797,6 +1805,7 @@ def start_daemon(
         rest_port=port,
         process_env=process_env,
         heap_profile_dir=heap_profile_dir,
+        persistence_policy=persistence_policy,
     )
 
 
@@ -1809,11 +1818,18 @@ def start_configured_daemon(
     rest_port: int,
     process_env: dict[str, str] | None = None,
     heap_profile_dir: Path | None = None,
+    persistence_policy: str | None = None,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
     """Start one already-configured profile and attach REST/resource observers."""
 
     if paths.staged_executable is None:
         raise RuntimeError("Campaign runtime bundle was not admitted")
+    if process_env is not None or persistence_policy is not None or PERSISTENCE_POLICY_ENV in os.environ:
+        process_env = dict(os.environ if process_env is None else process_env)
+        process_env.pop(PERSISTENCE_POLICY_ENV, None)
+        if persistence_policy is not None:
+            process_env[PERSISTENCE_POLICY_ENV] = persistence_policy
+            process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",transfer_persistence=info"
     if heap_profile_dir is not None:
         heap_profile_dir.mkdir(parents=True, exist_ok=False)
         with log_path.open("w", encoding="utf-8") as output:
@@ -3576,15 +3592,68 @@ def copy_replay_database(paths: HarnessPaths, run_id: str, profile_dir: Path, *,
     return {"sourceRunId": run_id, "sourceReportSha256": hashlib.sha256(report_bytes).hexdigest()}
 
 
+def container_capacity(
+    library_files: int, *, larger_host: bool, persistence_policy: str | None,
+) -> tuple[FixtureSpec, int, int]:
+    """Resolve the fixed capacity tiers or the explicit larger-host comparison."""
+    spec, memory_bytes = fixture.capacity_tier(library_files)
+    if not larger_host:
+        return spec, memory_bytes, 1
+    if spec != PRODUCTION_SPEC or persistence_policy not in PERSISTENCE_POLICIES:
+        raise ValueError("--larger-host requires 100000 library files and an explicit --persistence-policy")
+    return spec, LARGER_HOST_MEMORY_BYTES, LARGER_HOST_CPUS
+
+
+def verify_persistence_policy(log_path: Path, evidence: dict, *, memory_bytes: int, cpus: int) -> None:
+    """Require the receiver's startup decision and its exact admitted limits."""
+    marker = "transfer_persistence: resolved transfer persistence limits"
+    with log_path.open(encoding="utf-8", errors="replace") as output:
+        messages = list(islice((line.split(marker, 1)[1] for line in output if marker in line), 2))
+    if len(messages) != 1:
+        raise RuntimeError("Expected one receiver persistence policy startup event")
+    fields = dict(field.split("=", 1) for field in shlex.split(messages[0]))
+    observed = {"policy": fields.get("policy"), "source": fields.get("source")}
+    for field, key in (("memory_bytes", "memoryBytes"), ("effective_cpus", "effectiveCpus"),
+                       ("transient_bytes", "transientBytes"), ("work_units", "workUnits")):
+        value = fields.get(field)
+        observed[key] = None if value in (None, "None") else int(value)
+    evidence["observed"] = observed
+
+    policy = evidence["requested"]
+    fixed = policy == "fixed"
+    transient_bytes = 8 * 1024 ** 2 if fixed else memory_bytes // 64
+    work_cap = {"fixed": 4, "scaled-bytes": 4, "candidate-eight": 8, "adaptive": 12}[policy]
+    expected = {
+        "policy": policy,
+        "source": "fixed" if fixed else "linux_cgroup_and_process",
+        "memoryBytes": None if fixed else memory_bytes,
+        "effectiveCpus": None if fixed else cpus,
+        "transientBytes": transient_bytes,
+        "workUnits": min(work_cap, 3 + cpus, transient_bytes // (2 * 1024 ** 2)),
+    }
+    evidence["verified"] = observed == expected
+    if not evidence["verified"]:
+        raise RuntimeError("Receiver persistence policy startup evidence differs from the required limits or source")
+
+
 def run_campaign(
     paths: HarnessPaths, args: argparse.Namespace, *, replay_report: Path | None = None,
     heap_profile_dir: Path | None = None, stop_after_watcher_create: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC, memory_bytes: int | None = None,
+    larger_host: bool = False, persistence_policy_evidence: dict | None = None,
 ) -> tuple[Path, dict[str, object]]:
     """Run initial scan, watcher lifecycle, reload, and persistence phases."""
 
-    if memory_bytes is not None and fixture.capacity_tier(spec.file_count) != (spec, memory_bytes):
-        raise RuntimeError("Library fixture and memory limit are not an approved capacity tier")
+    policy = persistence_policy_evidence["requested"] if persistence_policy_evidence is not None else None
+    cpus = 1
+    if policy is not None and (memory_bytes is None or args.watcher_replay_from is not None):
+        raise ValueError("persistence policy requires a full container campaign")
+    if memory_bytes is not None:
+        capacity_spec, capacity_memory, cpus = container_capacity(
+            spec.file_count, larger_host=larger_host, persistence_policy=policy,
+        )
+        if (capacity_spec, capacity_memory) != (spec, memory_bytes):
+            raise RuntimeError("Library fixture and memory limit are not an approved capacity tier")
     resource_budget_before = rust_cgroup_budget.sample_budget()
     manifest = load_prepared_manifest(paths)
     if manifest.get("fileCount") != spec.file_count or manifest.get("totalBytes") != spec.total_bytes:
@@ -3671,6 +3740,8 @@ def run_campaign(
         "watcherLifecycle": [],
         "downloadSnapshots": [],
     }
+    if persistence_policy_evidence is not None:
+        report["persistencePolicy"] = persistence_policy_evidence
     process: subprocess.Popen[str] | None = None
     client: RestClient | None = None
     clients: list[RestClient] = []
@@ -3973,9 +4044,12 @@ def run_campaign(
         process, client, sampler = start_daemon(
             paths, profile_dir, mutation_log, choose_loopback_port(),
             p2p_bind_ip=COUPLED_P2P_IP, coupled_kad=kad_publications is not None,
+            persistence_policy=policy,
         )
         clients.append(client)
         samplers.append(sampler)
+        if persistence_policy_evidence is not None:
+            verify_persistence_policy(mutation_log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=cpus)
         report["downloadSnapshots"].append(retained_download_observation(client))
         report["coupledTransfer"] = {}
         changed = run_coupled_reload(
@@ -4201,7 +4275,7 @@ def run_campaign(
         report["rest"] = rest_summary(clients)
         report["watcherLogs"] = watcher_log_summary(log_paths)
         report["processes"] = [sampler.summary() for sampler in samplers]
-        rust_cgroup_budget.finish_report(report, resource_budget_before, memory_bytes=memory_bytes)
+        rust_cgroup_budget.finish_report(report, resource_budget_before, memory_bytes=memory_bytes, cpus=cpus)
         report["finishedAtUtc"] = utc_now()
         report["elapsedSeconds"] = round(time.monotonic() - overall_started, 3)
         write_json(report_path, report)
@@ -4622,7 +4696,9 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
-    spec, memory_bytes = fixture.capacity_tier(args.library_files)
+    spec, memory_bytes, cpus = container_capacity(
+        args.library_files, larger_host=args.larger_host, persistence_policy=args.persistence_policy,
+    )
     if sys.platform != "linux":
         raise RuntimeError("Container campaign requires native Linux execution")
     output = get_workspace_output_root().resolve()
@@ -4641,13 +4717,21 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
               "capacityTarget": {"libraryFiles": spec.file_count, "memoryBytes": memory_bytes,
                                  "retainedJobs": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"]},
               "qualificationScope": {"containerLimitsEnforced": False}, "acceptance": {"ok": False}}
-    before = rust_cgroup_budget.sample_budget()
+    policy_evidence = None
+    if args.persistence_policy is not None:
+        policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False}
+        result["persistencePolicy"] = policy_evidence
+    before = None
     try:
-        if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes):
+        before = rust_cgroup_budget.sample_budget()
+        if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes, cpus=cpus):
             raise RuntimeError("Container campaign kernel limits do not match the required budget")
         package = load_script_module("shared_library_portable_package", "smoke-rust-release-package.py")
-        manifest = package._verify_package_manifest(archive, args.source_sha, args.version,
-                                                    "x86_64-unknown-linux-gnu")
+        manifest = package._verify_package_manifest(
+            archive, args.source_sha, args.version, "x86_64-unknown-linux-gnu",
+            expected_schema=(package.PERSISTENCE_QUALIFICATION_PACKAGE_SCHEMA if policy_evidence is not None
+                             else package.RELEASE_PACKAGE_SCHEMA),
+        )
         unpacked = native / "runtime"
         executable = extract_container_archive(archive, unpacked)
         scenario = native / "scenario"
@@ -4668,7 +4752,12 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
         result["controllerMemory"]["afterPreparationWorkingSetBytes"] = int(controller.memory_info().rss)
         campaign_args = build_parser().parse_args(["run", "--allow-non-ssd"])
-        report_path, report = run_campaign(paths, campaign_args, spec=spec, memory_bytes=memory_bytes)
+        report_path, report = run_campaign(
+            paths, campaign_args, spec=spec, memory_bytes=memory_bytes,
+            larger_host=args.larger_host, persistence_policy_evidence=policy_evidence,
+        )
+        if policy_evidence is not None and policy_evidence["verified"] is not True:
+            raise RuntimeError("Container campaign did not verify the receiver persistence policy")
         result.update(status=report["status"], campaignReport=str(report_path),
                       sourceSha=args.source_sha, archiveSha256=manifest["sha256"],
                       acceptance={"ok": report.get("acceptance", {}).get("ok") is True})
@@ -4677,7 +4766,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         raise
     finally:
         # Cover extraction and fixture preparation as well as all daemon phases.
-        rust_cgroup_budget.finish_report(result, before, memory_bytes=memory_bytes)
+        rust_cgroup_budget.finish_report(result, before, memory_bytes=memory_bytes, cpus=cpus)
         write_json(reports / "container-result.json", result)
     return result
 
@@ -4719,6 +4808,10 @@ def build_parser() -> argparse.ArgumentParser:
     container.add_argument("--native-root", type=Path, required=True)
     container.add_argument("--report-root", type=Path, required=True)
     container.add_argument("--library-files", type=int, choices=(50_000, 100_000), required=True)
+    container.add_argument("--persistence-policy", choices=PERSISTENCE_POLICIES,
+                           help="Select and verify the coupled receiver's qualification policy")
+    container.add_argument("--larger-host", action="store_true",
+                           help="Use 4 GiB and eight CPUs with the 100000-file policy comparison")
     heap = subparsers.add_parser("container-heap-profile", help="diagnostic copied-profile watcher replay; never workload qualification")
     heap.add_argument("--archive", type=Path, required=True)
     heap.add_argument("--source-sha", required=True)
