@@ -88,7 +88,7 @@ def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, dis
         return {"status": "passed"}
 
     monkeypatch.setattr(smoke, "_audit_installed_musl", audit)
-    monkeypatch.setattr(smoke, "_smoke_native_musl_startup", fake_smoke)
+    monkeypatch.setattr(smoke, "_smoke_basic_startup", fake_smoke)
     result = smoke._smoke_installed_linux(asset, tmp_path, manifest=manifest, system_root=tmp_path,
                                           expected_identity=expected_identity)
     assert commands == [[manager, *install, str(asset)], [manager, *remove, "emulebb-rust"]]
@@ -1176,6 +1176,117 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     assert all(item["asset"] == asset.name and item["phase"] == "packaged-lifecycle" for item in progress)
     expected = (["running", "passed"] if len(harness_checks) == 2 else ["running"]) if launches else []
     assert [item["status"] for item in progress] == expected
+
+
+@pytest.mark.parametrize(("arch", "machine", "fault"), [
+    ("x64", "x86_64", None), ("arm64", "arm64", None),
+    ("arm64", "x86_64", "selected CPU"), ("x64", "x86_64", "native macOS"),
+    ("x64", "x86_64", "Rosetta"), ("arm64", "arm64", "Mach-O slices"),
+])
+def test_universal2_smoke_requires_native_cpu_and_both_slices(monkeypatch, tmp_path, arch, machine, fault):
+    asset = tmp_path / "candidate.dmg"
+    mounted_app = tmp_path / "mounted" / "eMuleBB Rust.app"
+    installed = tmp_path / mounted_app.name / "Contents" / "MacOS"
+    events = []
+
+    @contextmanager
+    def mount(path, scratch):
+        assert path == asset and scratch == tmp_path
+        events.append("mount")
+        yield mounted_app
+        events.append("detach")
+
+    def run(command, **kwargs):
+        events.append(command[0])
+        if command[0] == "ditto":
+            assert command[1:] == [str(mounted_app), str(tmp_path / mounted_app.name)]
+        elif command[0] == "codesign":
+            assert command[1:] == ["--verify", "--all-architectures", str(installed / "emulebb-rust")]
+        else:
+            pytest.fail(f"Unexpected command {command[0]}")
+
+    def check_output(command, **kwargs):
+        events.append(command[0])
+        if command[0] == "sysctl":
+            assert command[1:] == ["-in", "sysctl.proc_translated"]
+            return "1\n" if fault == "Rosetta" else "\n"
+        assert command == ["lipo", "-archs", str(installed / "emulebb-rust")]
+        return "arm64\n" if fault == "Mach-O slices" else "x86_64 arm64\n"
+
+    def startup(binary, webui, scratch, identity):
+        events.append("startup")
+        assert (binary, webui, scratch, identity) == (
+            installed / "emulebb-rust", installed / "webui", tmp_path, {"platform": arch})
+        return {"status": "passed"}
+
+    monkeypatch.setattr(smoke.platform, "system", lambda: "Linux" if fault == "native macOS" else "Darwin")
+    monkeypatch.setattr(smoke.platform, "machine", lambda: machine)
+    monkeypatch.setattr(smoke.platform, "mac_ver", lambda: ("15.7", (), machine))
+    monkeypatch.setattr(smoke, "_mounted_macos_app", mount)
+    monkeypatch.setattr(smoke, "_smoke_basic_startup", startup)
+    monkeypatch.setattr(smoke.subprocess, "run", run)
+    monkeypatch.setattr(smoke.subprocess, "check_output", check_output)
+    if fault:
+        with pytest.raises(RuntimeError, match=fault):
+            smoke._smoke_macos_universal2(asset, tmp_path, expected_identity={"platform": arch})
+        assert "startup" not in events
+        assert ("mount" in events) == (fault == "Mach-O slices")
+    else:
+        result = smoke._smoke_macos_universal2(asset, tmp_path, expected_identity={"platform": arch})
+        assert events == ["sysctl", "mount", "ditto", "detach", "lipo", "codesign", "startup"]
+        assert result == {"status": "passed", "installedApp": True, "machOSlices": ["arm64", "x86_64"],
+                          "executedSlice": machine, "macOSVersion": "15.7"}
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-source", "wrong-digest", "changed-dmg", "changed-receipt"])
+def test_universal2_cli_binds_dmg_and_candidate_before_and_after_execution(monkeypatch, tmp_path, fault):
+    source = "a" * 40
+    version = "0.1.0-beta.2"
+    asset = tmp_path / f"emulebb-rust-v{version}-macos-universal2.dmg"
+    asset.write_bytes(b"synthetic Universal2 DMG")
+    digest = smoke.file_sha256(asset)
+    receipt = tmp_path / "candidate.json"
+    receipt.write_text(json.dumps({"status": "candidate", "version": version, "asset": asset.name,
+                                   "sha256": digest, "source": {"emulebbRust": {
+                                       "commit": "b" * 40 if fault == "wrong-source" else source}}}),
+                       encoding="utf-8")
+    launches = []
+
+    def startup(path, scratch, *, expected_identity):
+        assert path == asset and scratch.is_dir()
+        assert expected_identity == {"version": version, "build": "release", "platform": "arm64",
+                                     "channel": "beta", "sourceRevision": source}
+        launches.append(path)
+        if fault == "changed-dmg":
+            asset.write_bytes(b"modified bytes")
+        elif fault == "changed-receipt":
+            receipt.write_bytes(receipt.read_bytes() + b"\n")
+        return {"status": "passed", "appVersion": version, "appBuild": "release", "appPlatform": "arm64",
+                "appChannel": "beta", "appSourceRevision": source}
+
+    report = tmp_path / "report.json"
+    monkeypatch.setattr(smoke.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(smoke.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(smoke, "require_clean_git_source", lambda *args, **kwargs: SimpleNamespace(revision="c" * 40))
+    monkeypatch.setattr(smoke, "_smoke_macos_universal2", startup)
+    monkeypatch.setattr(smoke.sys, "argv", ["smoke-rust-release-package.py", "--release-dir", str(tmp_path),
+                                           "--release-version", version, "--target-os", "macos",
+                                           "--platform", "ARM64", "--expected-source-sha", source,
+                                           "--expected-channel", "beta", "--report-path", str(report),
+                                           "--macos-universal2-sha256", "b" * 64 if fault == "wrong-digest" else digest])
+    if fault:
+        with pytest.raises(RuntimeError, match="candidate checksum|changed during smoke"):
+            smoke.main()
+        assert not report.exists()
+        assert bool(launches) == fault.startswith("changed-")
+    else:
+        assert smoke.main() == 0
+        data = json.loads(report.read_text(encoding="utf-8"))
+        assert data["runtimeExecution"] == "native" and data["harnessSha"] == "c" * 40
+        result, = data["results"]
+        assert result["assetSha256"] == digest
+        assert result["candidateManifestSha256"] == smoke.file_sha256(receipt)
+        assert result["sourceSha"] == source
 
 
 @pytest.mark.parametrize("missing", ["--render-webui", "--expected-channel", "--report-path"])

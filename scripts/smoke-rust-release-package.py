@@ -1278,8 +1278,8 @@ def _smoke_linux_deb(
     )
 
 
-def _smoke_native_musl_startup(binary: Path, webui: Path, temp_root: Path,
-                               expected_identity: dict[str, str]) -> dict[str, object]:
+def _smoke_basic_startup(binary: Path, webui: Path, temp_root: Path,
+                         expected_identity: dict[str, str]) -> dict[str, object]:
     """Use the packaged CLI to create a compatible, local-only profile before startup."""
     _probe_linux_interface_pinning()
     _verify_cli_identity(binary, expected_identity)
@@ -1397,7 +1397,7 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
     try:
         if distro:
             package_audit = _audit_installed_musl(manifest, distro, system_root=system_root)
-            result = _smoke_native_musl_startup(registered, root / "webui", temp_root, options["expected_identity"])
+            result = _smoke_basic_startup(registered, root / "webui", temp_root, options["expected_identity"])
             result["installedPackageAudit"] = package_audit
         else:
             result = _smoke_binary(registered, root / "webui", temp_root, **options)
@@ -1454,20 +1454,30 @@ def _smoke_linux_appimage(
     )
 
 
+@contextmanager
+def _mounted_macos_app(asset: Path, temp_root: Path):
+    mount = temp_root / "mounted"
+    mount.mkdir()
+    subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
+                    str(asset)], check=True, timeout=60, stdout=subprocess.DEVNULL)
+    try:
+        app = mount / "eMuleBB Rust.app"
+        if not (app / "Contents" / "MacOS" / "launch").is_file():
+            raise RuntimeError("DMG app is missing its browser launcher")
+        yield app
+    finally:
+        subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=60,
+                       stdout=subprocess.DEVNULL)
+
+
 def _smoke_macos(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
 ) -> dict[str, object]:
-    mount = temp_root / "mounted"
-    mount.mkdir()
-    subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
-                    str(asset)], check=True, timeout=60, stdout=subprocess.DEVNULL)
-    try:
-        root = mount / "eMuleBB Rust.app" / "Contents" / "MacOS"
-        if not (root / "launch").is_file():
-            raise RuntimeError("DMG app is missing its browser launcher")
+    with _mounted_macos_app(asset, temp_root) as app:
+        root = app / "Contents" / "MacOS"
         return _smoke_binary(
             root / "emulebb-rust",
             root / "webui",
@@ -1478,9 +1488,45 @@ def _smoke_macos(
             expected_identity=expected_identity,
             public_capture_path=public_capture_path,
         )
-    finally:
-        subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=60,
-                       stdout=subprocess.DEVNULL)
+
+
+def _verify_universal2_candidate(asset: Path, expected_source: str, expected_version: str,
+                                 expected_sha256: str) -> tuple[dict, str]:
+    """Bind the DMG and its producer receipt to the independently selected candidate."""
+    receipt = asset.parent / "candidate.json"
+    if asset.is_symlink() or receipt.is_symlink() or not receipt.is_file():
+        raise RuntimeError("Universal2 requires a regular DMG and producer receipt.")
+    raw = receipt.read_bytes()
+    manifest = json.loads(raw)
+    source = manifest.get("source", {}).get("emulebbRust", {}).get("commit")
+    if (manifest.get("status") != "candidate" or manifest.get("asset") != asset.name
+            or manifest.get("version") != expected_version or source != expected_source
+            or manifest.get("sha256") != expected_sha256 or file_sha256(asset) != expected_sha256):
+        raise RuntimeError("Universal2 candidate checksum, source, or asset identity mismatch.")
+    return manifest, hashlib.sha256(raw).hexdigest()
+
+
+def _smoke_macos_universal2(asset: Path, temp_root: Path, *, expected_identity: dict[str, str]) -> dict[str, object]:
+    """Install one Universal2 app copy and run the native slice on the selected macOS CPU."""
+    expected_machine = {"x64": "x86_64", "arm64": "arm64"}[expected_identity["platform"]]
+    if platform.system() != "Darwin" or platform.machine() != expected_machine:
+        raise RuntimeError("Universal2 lifecycle requires native macOS on the selected CPU.")
+    # Darwin may report x86_64 to a translated Python process on Apple Silicon.
+    translated = subprocess.check_output(["sysctl", "-in", "sysctl.proc_translated"], text=True, timeout=10).strip()
+    if translated not in ("", "0"):
+        raise RuntimeError("Universal2 lifecycle requires native execution outside Rosetta.")
+    with _mounted_macos_app(asset, temp_root) as mounted:
+        installed = temp_root / mounted.name
+        subprocess.run(["ditto", str(mounted), str(installed)], check=True, timeout=60)
+    root = installed / "Contents" / "MacOS"
+    binary = root / "emulebb-rust"
+    slices = sorted(subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).split())
+    if slices != ["arm64", "x86_64"]:
+        raise RuntimeError("Universal2 daemon must contain exactly arm64 and x86_64 Mach-O slices.")
+    subprocess.run(["codesign", "--verify", "--all-architectures", str(binary)], check=True, timeout=60)
+    result = _smoke_basic_startup(binary, root / "webui", temp_root, expected_identity)
+    return {**result, "installedApp": True, "machOSlices": slices, "executedSlice": expected_machine,
+            "macOSVersion": platform.mac_ver()[0]}
 
 
 def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: str,
@@ -1508,6 +1554,8 @@ def main() -> int:
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
     parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
+    parser.add_argument("--macos-universal2-sha256",
+                        help="Select the Universal2 candidate JSON and DMG by the producer's exact DMG digest.")
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
     parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained Windows ARM64 replay.")
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of a retained Windows ARM64 package.")
@@ -1530,11 +1578,18 @@ def main() -> int:
         parser.error("Linux package options require --target-os linux")
     if args.linux_libc and args.linux_install:
         parser.error("Select either a portable archive or an installed Linux package")
-    basic_musl = args.linux_install in {"arch", "alpine"}
-    if basic_musl and (not args.expected_channel or args.render_webui
-                       or args.verify_profile_ownership or args.capture_public_webui):
-        parser.error("Arch and Alpine basic startup requires --expected-channel and uses HTTP WebUI checks")
-    if not basic_musl and args.rust_repo is None:
+    universal2 = args.macos_universal2_sha256 is not None
+    if universal2:
+        if args.target_os != "macos" or re.fullmatch(r"[0-9a-f]{64}", args.macos_universal2_sha256) is None:
+            parser.error("Universal2 requires macOS and a full lowercase DMG SHA-256")
+        if args.report_path is None or args.report_path.exists() or args.report_path.is_symlink():
+            parser.error("Universal2 requires a fresh --report-path")
+    installed_musl = args.linux_install in {"arch", "alpine"}
+    basic_startup = installed_musl or universal2
+    if basic_startup and (not args.expected_channel or args.render_webui
+                          or args.verify_profile_ownership or args.capture_public_webui):
+        parser.error("Basic package startup requires --expected-channel and uses HTTP WebUI checks")
+    if not basic_startup and args.rust_repo is None:
         parser.error("The full package smoke requires --rust-repo")
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha must be a full lowercase commit SHA")
@@ -1599,6 +1654,8 @@ def main() -> int:
             deb_arch, image_arch = ("amd64", "x86_64") if arch == "x64" else ("arm64", "aarch64")
             assets = [(f"{stem}-linux-{deb_arch}.deb", _smoke_linux_deb),
                       (f"{stem}-linux-{image_arch}.AppImage", _smoke_linux_appimage)]
+        elif universal2:
+            assets = [(f"{stem}-macos-universal2.dmg", _smoke_macos_universal2)]
         else:
             assets = [(f"{stem}-macos-{arch}.dmg", _smoke_macos)]
         reports = []
@@ -1606,7 +1663,12 @@ def main() -> int:
             asset = args.release_dir / name
             if not asset.is_file():
                 raise RuntimeError(f"native package is missing: {asset}")
-            manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
+            if universal2:
+                candidate_inputs = (asset, args.expected_source_sha, args.release_version, args.macos_universal2_sha256)
+                manifest, candidate_digest = _verify_universal2_candidate(*candidate_inputs)
+                provenance = {"candidateManifestSha256": candidate_digest}
+            else:
+                manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
             child = temp_root / str(len(reports))
             child.mkdir()
             capture = args.report_path.parent / f"{asset.stem}-public-webui.png" if args.capture_public_webui else None
@@ -1616,13 +1678,16 @@ def main() -> int:
             started = time.monotonic()
             print(json.dumps({**progress, "status": "running"}), file=sys.stderr, flush=True)
             try:
-                result = smoke(
-                    asset, child, render_webui=args.render_webui,
-                    verify_profile_ownership=args.verify_profile_ownership,
-                    **({"manifest": manifest} if basic_musl else {"rust_repo": args.rust_repo.resolve()}),
-                    **({"expected_identity": expected_identity} if expected_identity is not None else {}),
-                    **({"public_capture_path": capture} if capture is not None else {}),
-                )
+                if universal2:
+                    result = smoke(asset, child, expected_identity=expected_identity)
+                else:
+                    result = smoke(
+                        asset, child, render_webui=args.render_webui,
+                        verify_profile_ownership=args.verify_profile_ownership,
+                        **({"manifest": manifest} if installed_musl else {"rust_repo": args.rust_repo.resolve()}),
+                        **({"expected_identity": expected_identity} if expected_identity is not None else {}),
+                        **({"public_capture_path": capture} if capture is not None else {}),
+                    )
             except Exception as error:
                 if args.failure_report_path is not None:
                     try:
@@ -1638,7 +1703,13 @@ def main() -> int:
                         (result.get("appChannel") != args.expected_channel or
                          result.get("appSourceRevision") != args.expected_source_sha))):
                 raise RuntimeError("Running package build identity does not match the selected release asset")
-            if _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target) != manifest:
+            if universal2:
+                unchanged = _verify_universal2_candidate(*candidate_inputs) == (manifest, candidate_digest)
+            else:
+                unchanged = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target) == manifest
+                provenance = {"packageManifestSha256": file_sha256(asset.with_name(asset.name + ".manifest.json")),
+                              "sbomSha256": manifest["sbomSha256"]}
+            if not unchanged:
                 raise RuntimeError("Package bytes or provenance changed during smoke validation")
             if capture is not None:
                 captured = result.get("publicWebuiCapture", {})
@@ -1647,8 +1718,7 @@ def main() -> int:
                         or (captured.get("width"), captured.get("height"), captured.get("view")) != (1280, 720, "Search")):
                     raise RuntimeError("Public WebUI capture bytes do not match the package proof")
             reports.append({"asset": name, "assetSha256": manifest["sha256"], "sourceSha": args.expected_source_sha,
-                            "packageManifestSha256": file_sha256(asset.with_name(asset.name + ".manifest.json")),
-                            "sbomSha256": manifest["sbomSha256"], **result})
+                            **provenance, **result})
             print(json.dumps({**progress, "status": "passed", "seconds": round(time.monotonic() - started, 3)}),
                   file=sys.stderr, flush=True)
     # WHY: a public pass must identify the exact clean validator, including
