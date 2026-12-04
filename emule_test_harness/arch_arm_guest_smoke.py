@@ -46,8 +46,14 @@ def _verify_rootfs(rootfs: Path, signature: Path, keyring: Path, output: Path) -
         raise ValueError("Arch Linux ARM generic rootfs differs from the observed publisher snapshot.")
     digest = file_sha256(rootfs)
     with tempfile.TemporaryDirectory(prefix="alarm-gpg-", dir=output) as home:
+        # The pinned publisher keyring is ASCII armored despite its filename.
+        binary_keyring = Path(home) / "archlinuxarm.gpg"
+        subprocess.run([
+            "gpg", "--batch", "--no-options", "--homedir", home, "--dearmor",
+            "--output", str(binary_keyring), str(keyring.resolve()),
+        ], check=True, timeout=30)
         status = subprocess.check_output([
-            "gpgv", "--homedir", home, "--keyring", str(keyring.resolve()), "--status-fd", "1",
+            "gpgv", "--homedir", home, "--keyring", str(binary_keyring), "--status-fd", "1",
             str(signature.resolve()), str(rootfs.resolve()),
         ], text=True, timeout=120)
     signers = [line.split()[2] for line in status.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]

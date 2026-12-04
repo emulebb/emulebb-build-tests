@@ -255,7 +255,8 @@ def _prepare_profile(staging: Path, api_key: str) -> None:
 def _configure_daemon(guest: Guest) -> None:
     values = {
         "network.nickname": "OpenWrt smoke",
-        "network.autoConnect": "false", "network.ed2kEnabled": "true", "network.kadEnabled": "true",
+        # The daemon starts both listeners through auto-connect. SLIRP restricts guest egress.
+        "network.autoConnect": "true", "network.ed2kEnabled": "true", "network.kadEnabled": "true",
         "network.nat.enabled": "false", "network.p2p.bindIp": ADDRESS,
         "network.p2p.tcpPort": str(TCP), "network.p2p.udpPort": str(UDP),
         "storage.incomingDirectory": "/mnt/smoke/incoming", "storage.tempDirectory": "/mnt/smoke/temp",
@@ -337,6 +338,18 @@ def _lan_probe(tcp_port: int, udp_port: int) -> dict:
     return {"tcpEd2kHelloAnswer": True, "udpKadPong": True}
 
 
+def _require_lan_peer(tcp_port: int, udp_port: int) -> dict:
+    # The daemon can report REST readiness before it opens both P2P listeners.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return _lan_probe(tcp_port, udp_port)
+        except (ConnectionError, TimeoutError) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("OpenWrt eD2K and Kad did not become ready on the forwarded ports") from error
+            time.sleep(0.5)
+
+
 def _smoke(args, receipt: dict) -> None:
     target = TARGETS[args.target]
     if platform.system() != "Linux" or platform.machine() != target.cpu:
@@ -376,8 +389,8 @@ def _smoke(args, receipt: dict) -> None:
     api_key = uuid.uuid4().hex
     _prepare_profile(staging, api_key)
     shutil.copyfile(args.apk, staging / "candidate.apk")
-    with gzip.open(args.firmware, "rb") as source, (work / "firmware.img").open("wb") as target:
-        shutil.copyfileobj(source, target)
+    with gzip.open(args.firmware, "rb") as source, (work / "firmware.img").open("wb") as firmware_image:
+        shutil.copyfileobj(source, firmware_image)
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(staging), "storage.img", "512M"],
                    cwd=work, check=True, timeout=30)
     ports = _host_ports()
@@ -414,7 +427,7 @@ def _smoke(args, receipt: dict) -> None:
                     stage["startupDiagnostics"] = {"available": False}
                 raise
             stage["startup"] = "rest-ready"
-            stage.update(_lan_probe(ports[1], ports[2]))
+            stage.update(_require_lan_peer(ports[1], ports[2]))
             stage["processMemoryKiB"] = guest.run("grep -E '^Vm(RSS|HWM):' /proc/$daemon/status")
             _request(ports[0], "/api/v1/app/shutdown", api_key, {"confirmShutdown": True})
             guest.run("wait \"$daemon\"", 35)

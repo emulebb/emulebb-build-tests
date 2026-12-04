@@ -56,7 +56,7 @@ def test_installed_package_removal_preserves_profile(tmp_path, monkeypatch, suff
 
 @pytest.mark.parametrize(("distro", "suffix", "manager", "install", "remove"), [
     ("arch", "-arch.pkg.tar.zst", "pacman", ["-U", "--noconfirm"], ["-R", "--noconfirm"]),
-    ("alpine", "-alpine.apk", "apk", ["add"], ["del"]),
+    ("alpine", "-alpine.apk", "apk", ["add", "--force-non-repository"], ["del"]),
 ])
 def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, distro, suffix, manager, install, remove):
     asset = tmp_path / ("candidate" + suffix)

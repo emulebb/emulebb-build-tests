@@ -338,7 +338,7 @@ def musl(args, asset: Path, helpers, receipt: dict) -> None:
     with daemon(args, helpers, binary, "trusted-profile", source_required=False) as (base, _, runtime):
         receipt["trustedLeaf"] = tls_import(args.work / "valid.pem", key, base, request, api_key, accept=True)
         imported = catalog(base)
-        if len(imported) != 1 or imported[0].get("host") != "203.0.113.8" or imported[0].get("port") != 4661:
+        if len(imported) != 1 or imported[0].get("address") != "203.0.113.8" or imported[0].get("port") != 4661:
             fail("The successful TLS import did not publish its exact synthetic server")
         receipt["expiredLeaf"] = tls_import(args.work / "expired.pem", key, base, request, api_key, accept=False)
         if catalog(base) != imported:

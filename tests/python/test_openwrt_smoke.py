@@ -1,11 +1,14 @@
 """Exercise OpenWrt input binding and isolated guest command construction."""
 
+from dataclasses import replace
+import gzip
 import io
 import json
 from pathlib import Path
 import re
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -34,6 +37,9 @@ class OpenWrtSmokeTests(unittest.TestCase):
                 self.assertEqual(command[command.index("-cpu") + 1], cpu)
                 self.assertIn("virtio-blk-pci,drive=firmware,bootindex=0", command)
                 self.assertIn("virtio-blk-pci,drive=storage", command)
+                self.assertEqual(command.count("-netdev"), 1)
+                self.assertEqual(command[command.index("-netdev") + 1],
+                                 smoke._qemu_command("tcg", (14471, 14662, 14672))[-1])
         self.assertEqual(target.boot_tcg_seconds, 300)
 
     def test_arm64_rejects_other_machine_or_dynamic_loader(self):
@@ -53,6 +59,27 @@ class OpenWrtSmokeTests(unittest.TestCase):
               mock.patch.object(smoke.time, "sleep") as sleep):
             self.assertTrue(smoke._require_service(14471, "synthetic")["authenticatedRest"])
         sleep.assert_called_once_with(0.5)
+
+    def test_guest_enables_automatic_p2p_startup_with_nat_disabled(self):
+        guest = mock.Mock()
+        smoke._configure_daemon(guest)
+        self.assertIn(mock.call(f"{smoke.APP} settings set network.autoConnect true"), guest.run.call_args_list)
+        self.assertIn(mock.call(f"{smoke.APP} settings set network.nat.enabled false"), guest.run.call_args_list)
+
+    def test_lan_peer_readiness_retries_initial_slirp_reset(self):
+        verified = {"tcpEd2kHelloAnswer": True, "udpKadPong": True}
+        with (mock.patch.object(smoke, "_lan_probe", side_effect=(ConnectionResetError(), verified)) as probe,
+              mock.patch.object(smoke.time, "sleep") as sleep):
+            self.assertEqual(smoke._require_lan_peer(14662, 14672), verified)
+        self.assertEqual(probe.call_args_list, [mock.call(14662, 14672)] * 2)
+        sleep.assert_called_once_with(0.5)
+
+    def test_lan_peer_readiness_stops_after_timeout(self):
+        with (mock.patch.object(smoke, "_lan_probe", side_effect=TimeoutError()) as probe,
+              mock.patch.object(smoke.time, "monotonic", side_effect=(0, 30)),
+              self.assertRaisesRegex(RuntimeError, "eD2K and Kad did not become ready")):
+            smoke._require_lan_peer(14662, 14672)
+        probe.assert_called_once_with(14662, 14672)
 
     def test_startup_diagnostics_report_only_bounded_facts(self):
         guest = mock.Mock()
@@ -111,6 +138,42 @@ class OpenWrtSmokeTests(unittest.TestCase):
         self.assertEqual(events.mock_calls[len(prelude)][0], "run")
         lan_command = events.run.call_args_list[1].args[0]
         self.assertLess(lan_command.index("network.interface.lan status"), lan_command.index("ip addr add"))
+
+    def test_firmware_expansion_preserves_the_target_passed_to_qemu(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            firmware = root / smoke.DEFAULT_TARGET.firmware
+            firmware.write_bytes(gzip.compress(b"synthetic firmware image"))
+            sdk = root / "sdk.tar.zst"
+            sdk.write_bytes(b"synthetic SDK")
+            package = root / "candidate.apk"
+            package.write_bytes(b"synthetic package")
+            target = replace(smoke.DEFAULT_TARGET, firmware_sha256=smoke._digest(firmware),
+                             sdk_sha256=smoke._digest(sdk))
+            args = SimpleNamespace(
+                target=target.cpu, accel="tcg", firmware=firmware, sdk=sdk, apk=package, payload=package,
+                version="0.1.0", uefi=None, builder_sha="a" * 40, harness_sha="b" * 40,
+                work_directory=root / "work", receipt=root / "receipt.json",
+            )
+            ports = (14471, 14662, 14672)
+            with (
+                mock.patch.dict(smoke.TARGETS, {target.cpu: target}),
+                mock.patch.object(smoke.platform, "system", return_value="Linux"),
+                mock.patch.object(smoke.platform, "machine", return_value=target.cpu),
+                mock.patch.object(smoke.shutil, "which", return_value="present"),
+                mock.patch.object(smoke.shutil, "disk_usage", return_value=SimpleNamespace(free=3 * 1024**3)),
+                mock.patch.object(smoke.subprocess, "check_output", return_value="QEMU version"),
+                mock.patch.object(smoke.subprocess, "run"),
+                mock.patch.object(smoke, "_payload_files", return_value={}),
+                mock.patch.object(smoke, "_host_ports", return_value=ports),
+                mock.patch.object(smoke, "Guest", side_effect=RuntimeError("stop before QEMU")) as guest,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stop before QEMU"):
+                    smoke._smoke(args, {})
+            guest.assert_called_once_with(
+                args.work_directory, root / "openwrt-console-1.log", "tcg", ports, target, None,
+            )
+            self.assertEqual((args.work_directory / "firmware.img").read_bytes(), b"synthetic firmware image")
 
     def test_payload_checksum_and_webui_inventory_are_bound(self):
         try:

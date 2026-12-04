@@ -72,20 +72,32 @@ def _write_report(path, report):
         stream.write("\n")
 
 
-def launch_leanback(adb):
-    """Require the TV feature and launch through the package's implicit TV filter."""
-    if adb("shell", "pm", "has-feature", "android.software.leanback").stdout.strip() != "true":
+def launch_leanback(adb, evidence):
+    """Resolve the app's implicit Leanback filter and launch the selected activity."""
+    feature = adb("shell", "pm", "has-feature", "android.software.leanback", check=False)
+    evidence["leanbackFeatureAvailable"] = feature.returncode == 0 and feature.stdout.strip() == "true"
+    if not evidence["leanbackFeatureAvailable"]:
         raise RuntimeError("Debug TV smoke requires a guest exposing the Leanback feature")
-    intent = ("-a", "android.intent.action.MAIN", "-c", LEANBACK_CATEGORY, "-p", APPLICATION_ID)
-    resolved = adb("shell", "cmd", "package", "resolve-activity", "--brief", *intent).stdout.split()
-    if not resolved or resolved[-1] not in MAIN_ACTIVITIES:
+    intent = ("-a", "android.intent.action.MAIN", "-c", LEANBACK_CATEGORY)
+    query = adb("shell", "cmd", "package", "resolve-activity", "--brief", *intent, "-p", APPLICATION_ID,
+                check=False)
+    resolved = query.stdout.split()
+    evidence.update(leanbackResolveExitCode=query.returncode,
+                    leanbackResolvedMainActivity=bool(resolved) and resolved[-1] in MAIN_ACTIVITIES)
+    if query.returncode or not evidence["leanbackResolvedMainActivity"]:
         raise RuntimeError("Leanback launcher intent did not resolve to eMuleBB MainActivity")
-    result = adb("shell", "am", "start", "-W", *intent).stdout
-    lines = result.splitlines()
+    component = resolved[-1]
+    # Leanback launchers start the component selected by the launcher filter.
+    # An implicit am start limits resolution to CATEGORY_DEFAULT filters.
+    result = adb("shell", "am", "start", "-W", *intent, "-n", component, check=False)
+    lines = result.stdout.splitlines()
     launched = [line.removeprefix("Activity: ") for line in lines if line.startswith("Activity: ")]
-    if "Status: ok" not in lines or len(launched) != 1 or launched[0] not in MAIN_ACTIVITIES:
+    evidence.update(activityCommandExitCode=result.returncode, activityStatusOk="Status: ok" in lines,
+                    activityReported=bool(launched),
+                    activityMatches=len(launched) == 1 and launched[0] in MAIN_ACTIVITIES)
+    if result.returncode or not evidence["activityStatusOk"] or not evidence["activityMatches"]:
         raise RuntimeError("Android did not start the resolved Leanback activity")
-    return resolved[-1]
+    return component
 
 
 def dpad_activate(ui, control):
@@ -231,15 +243,15 @@ def main() -> int:
         if args.min_sdk == 28 and api == 30:
             stage = "app-managed-storage"
             adb("shell", "appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
+        # Follow the production smoke's fresh-guest wake and insecure keyguard dismissal.
+        stage = "wake-display"
+        adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        stage = "dismiss-keyguard"
+        adb("shell", "wm", "dismiss-keyguard")
         if args.tv_dpad:
             stage = "launch-leanback"
-            tv_evidence["resolvedActivity"] = launch_leanback(adb)
+            tv_evidence["resolvedActivity"] = launch_leanback(adb, startup)
         else:
-            # Follow the production smoke's fresh-guest wake and insecure keyguard dismissal.
-            stage = "wake-display"
-            adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
-            stage = "dismiss-keyguard"
-            adb("shell", "wm", "dismiss-keyguard")
             stage = "launch-main"
             launch_main(adb, startup)
         stage = "native-profile"

@@ -9,30 +9,47 @@ from emule_test_harness.script_modules import load_script_module
 tv = load_script_module("smoke_android_debug_apk", "smoke-android-debug-apk.py")
 
 
-@pytest.mark.parametrize("fault", [None, "feature", "resolution", "launch"])
-def test_leanback_launch_proves_implicit_activity_resolution(fault):
+@pytest.mark.parametrize(
+    "fault", [None, "feature", "resolution", "resolve-exit", "launch", "launch-exit", "foreign-activity"],
+)
+def test_leanback_launch_dispatches_only_the_implicitly_resolved_component(fault):
     commands = []
+    evidence = {}
     component = f"{tv.APPLICATION_ID}/.MainActivity"
 
-    def adb(*args):
+    def adb(*args, check):
+        assert not check
         commands.append(args)
         if "has-feature" in args:
-            stdout = "false" if fault == "feature" else "true"
-        elif "resolve-activity" in args:
+            return SimpleNamespace(stdout="false" if fault == "feature" else "true", returncode=0)
+        if "resolve-activity" in args:
+            assert "-n" not in args and args[-2:] == ("-p", tv.APPLICATION_ID)
+            assert tv.LEANBACK_CATEGORY in args
             stdout = "No activity found" if fault == "resolution" else f"priority=0\n{component}\n"
-        else:
-            stdout = "Status: timeout" if fault == "launch" else f"Status: ok\nActivity: {component}\n"
-        return SimpleNamespace(stdout=stdout)
+            return SimpleNamespace(stdout=stdout, returncode=int(fault == "resolve-exit"))
+        assert args[-2:] == ("-n", component) and tv.LEANBACK_CATEGORY in args
+        status = "timeout" if fault == "launch" else "ok"
+        activity = "other.package/.Activity" if fault == "foreign-activity" else component
+        return SimpleNamespace(stdout=f"Status: {status}\nActivity: {activity}\n",
+                               returncode=int(fault == "launch-exit"))
 
     if fault:
         with pytest.raises(RuntimeError):
-            tv.launch_leanback(adb)
-        assert sum("am" in cmd for cmd in commands) == (fault == "launch")
+            tv.launch_leanback(adb, evidence)
     else:
-        assert tv.launch_leanback(adb) == component
-        for action in commands[1:]:
-            assert "-n" not in action and action[-2:] == ("-p", tv.APPLICATION_ID)
-            assert tv.LEANBACK_CATEGORY in action
+        assert tv.launch_leanback(adb, evidence) == component
+
+    dispatch = fault not in {"feature", "resolution", "resolve-exit"}
+    assert sum("am" in command for command in commands) == dispatch
+    assert evidence["leanbackFeatureAvailable"] is (fault != "feature")
+    if fault != "feature":
+        assert evidence["leanbackResolveExitCode"] == int(fault == "resolve-exit")
+        assert evidence["leanbackResolvedMainActivity"] is (fault != "resolution")
+    if dispatch:
+        assert evidence["activityCommandExitCode"] == int(fault == "launch-exit")
+        assert evidence["activityStatusOk"] is (fault != "launch")
+        assert evidence["activityMatches"] is (fault != "foreign-activity")
+        assert all(isinstance(value, (bool, int)) for value in evidence.values())
 
 
 @pytest.mark.parametrize("fault", [None, "foreign-window", "ambiguous-focus", "disabled"])

@@ -1414,7 +1414,8 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
     elif asset.name.endswith("-arch.pkg.tar.zst"):
         manager, install, remove = "pacman", ["-U", "--noconfirm"], ["-R", "--noconfirm"]
     elif asset.name.endswith("-alpine.apk"):
-        manager, install, remove = "apk", ["add"], ["del"]
+        # A diskless guest only needs the local candidate for this boot.
+        manager, install, remove = "apk", ["add", "--force-non-repository"], ["del"]
     else:
         raise ValueError("Installed Linux smoke requires a DEB, RPM, Arch package, or Alpine APK.")
     distro = {"pacman": "arch", "apk": "alpine"}.get(manager)

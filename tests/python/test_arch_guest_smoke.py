@@ -59,6 +59,8 @@ def test_offline_stage_preserves_package_and_signature_and_requires_both(tmp_pat
     userdata = smoke._guest_userdata("0.1.0-beta.2", "a" * 40, "beta")
     assert "LocalFileSigLevel = Required" in userdata
     assert "pacman --config /tmp/arch-smoke-pacman.conf -U " in userdata
+    assert 'export GIT_CONFIG_COUNT=1\n' in userdata
+    assert 'export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"\n' in userdata
     assert "/scripts/smoke-rust-release-package.py " in userdata
     assert "--target-os linux --platform x64 --linux-install arch" in userdata
     assert "trap finish EXIT" in userdata

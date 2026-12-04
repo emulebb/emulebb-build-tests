@@ -333,6 +333,18 @@ def _nas_image_identity(image: str, platform: str) -> dict[str, str]:
     return {"imageManifestDigest": matches[0], "imageConfigDigest": config}
 
 
+def _nas_lan_probe(tcp_port: int, udp_port: int) -> dict:
+    # REST is bound before background eD2K/Kad startup begins.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return _lan_probe(tcp_port, udp_port)
+        except (ConnectionError, TimeoutError) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("NAS eD2K and Kad did not become ready on the published ports") from error
+            time.sleep(0.5)
+
+
 def _nas_runtime(container: str, platform: str, version: str, project: str,
                  mounts: dict[str, Path], image_identity: dict[str, str]) -> dict:
     state, = json.loads(docker("container", "inspect", container).stdout)
@@ -378,7 +390,7 @@ def _nas_runtime(container: str, platform: str, version: str, project: str,
             != ["1234:1235"] * 3):
         raise RuntimeError("NAS daemon or its mounted directories do not use the configured PUID/PGID")
     return {"containerId": state["Id"], "startedAt": state["State"]["StartedAt"], "loopbackPorts": published,
-            **app, **_lan_probe(published[20019], published[20020]), "webui": True, "unauthenticatedStatus": 401}
+            **app, **_nas_lan_probe(published[20019], published[20020]), "webui": True, "unauthenticatedStatus": 401}
 
 
 def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
@@ -452,7 +464,9 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
         report["networkFixture"] = "ipv4-disposable-bridge-without-service-default-route; ephemeral-loopback-publications"
         marker_paths = ("/config/nas-smoke-proof", "/data/incoming/nas-smoke-proof", "/data/temp/nas-smoke-proof")
         try:
-            one_shot(container_profile_setup_script({"network.p2p.bindInterface": "eth0", "network.autoConnect": "false",
+            # The daemon opens both P2P listeners through its auto-connect task.
+            # The service entrypoint removes the default route before /init.
+            one_shot(container_profile_setup_script({"network.p2p.bindInterface": "eth0", "network.autoConnect": "true",
                                                     "network.kadEnabled": "true", "network.nat.enabled": "false"},
                                                    uid=1234, gid=1235))
             compose("up", "--detach", "--pull", "never", NAS_SERVICE)

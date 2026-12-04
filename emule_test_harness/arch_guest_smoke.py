@@ -144,14 +144,15 @@ pacman-key --populate {keyring}
 printf '%s\\n' '[options]' 'Architecture = auto' 'LocalFileSigLevel = Required' > /tmp/arch-smoke-pacman.conf
 pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm {deps}
 pacman -Q python git binutils > "$data/tool-versions"
-git config --global --add safe.directory "$data/harness"
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"
 {command}
 """
 
 
 def _x64_guest_userdata(version: str, source: str, channel: str) -> str:
     # The offline image's cloud-final waits for time synchronization. The
-    # NoCloud boothook runs at the network stage, even without external NTP.
+    # NoCloud queues the smoke during initialization without waiting for NTP.
     _, _, script = _guest_userdata(version, source, channel).partition("\n")
     return """#cloud-boothook
 #!/bin/bash

@@ -1,6 +1,7 @@
 """Check official rootfs custody and fail-closed ARM direct-boot assumptions."""
 
 import gzip
+from pathlib import Path
 
 import pytest
 
@@ -40,13 +41,25 @@ def test_rootfs_verification_binds_independent_trust_and_exact_bytes(tmp_path, m
     monkeypatch.setattr(arm, "KEYRING_SHA256", arm.file_sha256(ring))
     calls = []
 
+    def dearmor(command, *, check, timeout):
+        calls.append(command[0])
+        assert check and timeout == 30
+        home = Path(command[command.index("--homedir") + 1])
+        assert home.parent == tmp_path
+        assert command == ["gpg", "--batch", "--no-options", "--homedir", str(home), "--dearmor",
+                           "--output", str(home / "archlinuxarm.gpg"), str(ring.resolve())]
+        (home / "archlinuxarm.gpg").write_bytes(b"dearmored publisher keyring")
+
     def gpgv(command, **_):
         calls.append(command[0])
+        binary_ring = Path(command[command.index("--keyring") + 1])
+        assert binary_ring.read_bytes() == b"dearmored publisher keyring"
         if fault == "changed":
             root.write_bytes(b"changed archive ")
         signer = "F" * 40 if fault == "signer" else arm.SIGNER
         return f"[GNUPG:] VALIDSIG {signer} 2026-08-05 0\n"
 
+    monkeypatch.setattr(arm.subprocess, "run", dearmor)
     monkeypatch.setattr(arm.subprocess, "check_output", gpgv)
     if fault == "signature":
         signature.write_bytes(b"untrusted")
@@ -55,10 +68,10 @@ def test_rootfs_verification_binds_independent_trust_and_exact_bytes(tmp_path, m
     if fault:
         with pytest.raises((ValueError, RuntimeError), match="publisher verification|official keyring"):
             arm._verify_rootfs(root, signature, ring, tmp_path)
-        assert calls == (["gpgv"] if fault in {"signer", "changed"} else [])
+        assert calls == (["gpg", "gpgv"] if fault in {"signer", "changed"} else [])
     else:
         receipt = arm._verify_rootfs(root, signature, ring, tmp_path)
-        assert calls == ["gpgv"]
+        assert calls == ["gpg", "gpgv"]
         assert receipt["sha256"] == arm.file_sha256(root)
         assert receipt["signer"] == arm.SIGNER
 

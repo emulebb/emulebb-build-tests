@@ -298,3 +298,33 @@ def test_nas_compose_validates_the_exact_producer_topology(tmp_path, fault):
     else:
         with pytest.raises(RuntimeError):
             smoke._nas_config(config, image, mounts)
+
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError, TimeoutError])
+def test_nas_lan_probe_waits_for_both_protocols(monkeypatch, failure):
+    outcomes = iter([failure(), {"tcpEd2kHelloAnswer": True, "udpKadPong": True}])
+    calls = []
+
+    def probe(tcp_port, udp_port):
+        calls.append((tcp_port, udp_port))
+        result = next(outcomes)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(smoke, "_lan_probe", probe)
+    monkeypatch.setattr(smoke.time, "sleep", lambda seconds: None)
+    assert smoke._nas_lan_probe(30019, 30020) == {"tcpEd2kHelloAnswer": True, "udpKadPong": True}
+    assert calls == [(30019, 30020)] * 2
+
+
+def test_nas_lan_probe_reports_startup_timeout(monkeypatch):
+    def probe(tcp_port, udp_port):
+        raise ConnectionResetError()
+
+    clock = iter([20, 50])
+    monkeypatch.setattr(smoke, "_lan_probe", probe)
+    monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        smoke._nas_lan_probe(30019, 30020)
