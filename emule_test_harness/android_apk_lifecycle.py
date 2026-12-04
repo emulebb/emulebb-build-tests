@@ -18,6 +18,7 @@ from uuid import uuid4
 
 APPLICATION_ID = "org.emulebb.android"
 PREFIX = ("-s", "emulator-5554")
+TV_DEVELOPMENT_ABIS = ("arm64-v8a", "x86_64", "armeabi-v7a")
 SUPPORTED_ANDROID_APIS = frozenset({31, 32, 33, 34, 35, 36, 37})
 MIN_SCREEN_OFF_DWELL_SECONDS = 60
 MIN_SCREEN_OFF_SAMPLES = 3
@@ -139,20 +140,25 @@ def admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_s
                   expected_cert_sha256: str) -> dict:
     """Bind immutable release identities to one bounded, source-built signed APK."""
     return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
-                          expected_cert_sha256=expected_cert_sha256, debug_abi=None)
+                          expected_cert_sha256=expected_cert_sha256, debug_abis=None)
 
 
 def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                        expected_cert_sha256: str, abi: str, min_sdk: int = 31) -> dict:
-    """Admit a single-ABI debug package for an isolated development smoke."""
+                        expected_cert_sha256: str, abi: str, min_sdk: int = 31,
+                        universal_tv: bool = False) -> dict:
+    """Admit an ABI-specific or explicitly selected universal debug package."""
     if min_sdk not in {28, 31} or not (abi in {"arm64-v8a", "x86_64"} or (min_sdk == 28 and abi == "armeabi-v7a")):
         raise ValueError("Select a supported debug ABI and SDK floor")
+    if universal_tv and min_sdk != 28:
+        raise ValueError("Select API 28 for the universal TV development APK")
+    abis = TV_DEVELOPMENT_ABIS if universal_tv else (abi,)
     return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
-                          expected_cert_sha256=expected_cert_sha256, debug_abi=abi, min_sdk=min_sdk)
+                          expected_cert_sha256=expected_cert_sha256, debug_abis=abis, min_sdk=min_sdk)
 
 
 def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                   expected_cert_sha256: str, debug_abi: str | None, min_sdk: int = 31) -> dict:
+                   expected_cert_sha256: str, debug_abis: tuple[str, ...] | None,
+                   min_sdk: int = 31) -> dict:
     if (re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
             or re.fullmatch(r"[0-9a-f]{64}", manifest_sha256) is None
             or Path(manifest_name).name != manifest_name or "\\" in manifest_name):
@@ -167,11 +173,11 @@ def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise RuntimeError("APK receipt must contain an object")
-    if debug_abi is None:
+    if debug_abis is None:
         admit_production_certificate(value, expected_cert_sha256=expected_cert_sha256)
     elif (re.fullmatch(r"[0-9a-f]{64}", expected_cert_sha256) is None or value.get("debug") is not True
-          or value.get("abis") != [debug_abi] or value.get("signerSha256") != expected_cert_sha256):
-        raise RuntimeError("Debug smoke requires the selected single ABI and exact debug signer")
+          or value.get("abis") != list(debug_abis) or value.get("signerSha256") != expected_cert_sha256):
+        raise RuntimeError("Debug smoke requires the selected APK ABIs and exact debug signer")
     identity = value.get("buildIdentity", {})
     apk = value.get("apk", {})
     if (value.get("schema") != "emulebb.android.apk-package/2" or value.get("status") != "passed"

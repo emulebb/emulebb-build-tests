@@ -60,6 +60,7 @@ def main() -> int:
     parser.add_argument("--certificate-sha256", required=True)
     parser.add_argument("--abi", choices=("arm64-v8a", "x86_64", "armeabi-v7a"), required=True)
     parser.add_argument("--min-sdk", type=int, choices=(28, 31), default=31)
+    parser.add_argument("--universal-tv", action="store_true")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     output = get_workspace_output_root().resolve()
@@ -70,7 +71,7 @@ def main() -> int:
         parser.error("Select a local emulator, an explicit ADB tool and a new report path")
     package = admit_debug_payload(args.manifest.parent, args.manifest.name, source_sha=args.source_sha,
                                   manifest_sha256=args.manifest_sha256, expected_cert_sha256=args.certificate_sha256,
-                                  abi=args.abi, min_sdk=args.min_sdk)
+                                  abi=args.abi, min_sdk=args.min_sdk, universal_tv=args.universal_tv)
     server_version = existing_adb_server_version(args.server_port)
     version = subprocess.run([str(args.adb), "version"], check=True, capture_output=True, text=True, timeout=10)
     match = re.search(r"Android Debug Bridge version 1\.0\.(\d+)\b", version.stdout)
@@ -95,6 +96,10 @@ def main() -> int:
         raise RuntimeError("Debug smoke requires an emulator without an existing eMuleBB installation")
     adb("install", package["payloadPath"], timeout=120)
     try:
+        if args.universal_tv:
+            details = adb("shell", "dumpsys", "package", APPLICATION_ID).stdout
+            if re.findall(r"(?m)^\s*primaryCpuAbi=([^\s]+)\s*$", details) != [args.abi]:
+                raise RuntimeError("The universal development APK selected an unexpected ABI")
         adb("shell", "am", "start", "-W", "-n", f"{APPLICATION_ID}/.MainActivity")
         deadline = time.monotonic() + 45
         while True:
@@ -113,7 +118,7 @@ def main() -> int:
     with args.report.open("x", encoding="utf-8") as report:
         json.dump({"status": "passed", "abi": args.abi, "sourceSha": args.source_sha,
                    "apkSha256": package["apk"]["sha256"], "manifestSha256": args.manifest_sha256,
-                   "nativeProfileInitialized": True, "androidApiLevel": api,
+                   "nativeProfileInitialized": True, "androidApiLevel": api, "packagedAbis": package["abis"],
                    "authenticatedDaemonSmoke": args.min_sdk == 28, "publishable": False}, report, indent=2)
         report.write("\n")
     return 0

@@ -34,7 +34,8 @@ MEMORY_MIB = 512
 PROFILE = "/mnt/smoke/profile"
 APP = f"emulebb-rust --profile {PROFILE}"
 LOOPBACK = "127.0.0.1"
-BOOT_PROMPT = rb"(?:Please press Enter to activate this console|root@OpenWrt:[^\r\n]*# )"
+ROOT_PROMPT = rb"(?m:^root@[^:\r\n]+:[^\r\n]*# )"
+BOOT_PROMPT = rb"(?P<activate>Please press Enter to activate this console\.)|" + ROOT_PROMPT
 
 
 def _digest(path: Path) -> str:
@@ -121,14 +122,21 @@ class Guest:
         raise TimeoutError(f"Guest serial transaction timed out after {timeout:g}s")
 
     def boot(self) -> dict:
-        self._read(BOOT_PROMPT, 120)
-        self._write(b"\n")
+        _, prompt = self._read(BOOT_PROMPT, 120)
+        if prompt["activate"] is not None:
+            self._write(b"\n")
+            # WHY: procd can echo but discard input while login hands the TTY to ash.
+            self._read(ROOT_PROMPT, 45)
         release = self.run(". /etc/openwrt_release; printf '%s %s %s\\n' "
                            '"$DISTRIB_RELEASE" "$DISTRIB_TARGET" "$(uname -m)"')
         if release != "25.12.6 x86/64 x86_64":
             raise RuntimeError(f"Unexpected guest release: {release!r}")
-        self.run(f"ip link show br-lan && ip addr add {ADDRESS}/24 dev br-lan && "
-                 "mkdir -p /mnt/smoke && mount -t ext4 -o rw /dev/vdb /mnt/smoke")
+        # WHY: the console can become interactive before netifd configures br-lan.
+        self.run("attempts=0; until [ \"$(ubus -t 1 call network.interface.lan status 2>/dev/null | "
+                 "jsonfilter -e '@.up')\" = true ]; do attempts=$((attempts + 1)); "
+                 "[ \"$attempts\" -lt 30 ] || break; sleep 1; done; "
+                 f"[ \"$attempts\" -lt 30 ] && ip addr add {ADDRESS}/24 dev br-lan && "
+                 "mkdir -p /mnt/smoke && mount -t ext4 -o rw /dev/vdb /mnt/smoke", 100)
         return {"release": release, "kernel": self.run("uname -r"),
                 "apk": self.run("apk --version"), "storage": self.run("df -k /mnt/smoke")}
 

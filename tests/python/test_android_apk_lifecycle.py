@@ -253,7 +253,7 @@ def test_debug_smoke_admits_only_the_requested_abi_and_signer(tmp_path):
     options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
     admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi="arm64-v8a", **options)
     assert admitted["abis"] == ["arm64-v8a"]
-    with pytest.raises(RuntimeError, match="selected single ABI"):
+    with pytest.raises(RuntimeError, match="selected APK ABIs"):
         subject.admit_debug_payload(tmp_path, "manifest.json", abi="x86_64", **options)
     with pytest.raises(RuntimeError, match="production release"):
         subject.admit_payload(tmp_path, "manifest.json", **options)
@@ -270,6 +270,24 @@ def test_api28_armv7_debug_admission_preserves_the_production_sdk_gate(tmp_path)
     options["manifest_sha256"] = payload(tmp_path, lambda value: value.update(minSdk=28))
     with pytest.raises(RuntimeError, match="selected signed Android build"):
         subject.admit_payload(tmp_path, "manifest.json", **options)
+
+
+@pytest.mark.parametrize("abi", subject.TV_DEVELOPMENT_ABIS)
+def test_api28_universal_debug_smoke_requires_the_complete_abi_inventory(tmp_path, abi):
+    def create(abis):
+        return payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=list(abis)))
+
+    def admit(digest, universal_tv):
+        return subject.admit_debug_payload(tmp_path, "manifest.json", source_sha=SOURCE, manifest_sha256=digest,
+                                           expected_cert_sha256="b" * 64, abi=abi, min_sdk=28,
+                                           universal_tv=universal_tv)
+
+    all_abis = create(subject.TV_DEVELOPMENT_ABIS)
+    assert admit(all_abis, True)["abis"] == list(subject.TV_DEVELOPMENT_ABIS)
+    with pytest.raises(RuntimeError, match="selected APK ABIs"):
+        admit(all_abis, False)
+    with pytest.raises(RuntimeError, match="selected APK ABIs"):
+        admit(create((abi,)), True)
 
 
 @pytest.mark.parametrize("field,value", [("schema", "emulebb.android.apk-package/1"),

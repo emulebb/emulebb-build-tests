@@ -42,6 +42,39 @@ class OpenWrtSmokeTests(unittest.TestCase):
                     else:
                         self.assertEqual(guest.run("echo result"), "result")
 
+    def test_guest_waits_for_the_shell_after_console_activation(self):
+        self._assert_boot_order(
+            b"procd: - init -\r\nPlease press Enter to activate this console.\r\n",
+            b"login: root login on 'ttyS0'\r\n\r\nroot@(none):~# ",
+        )
+
+    def test_guest_can_use_an_already_active_shell(self):
+        self._assert_boot_order(b"\r\nroot@OpenWrt:~# ")
+
+    def _assert_boot_order(self, *console_output):
+        guest = smoke.Guest(Path("."), Path("guest.log"), "tcg", (14471, 14662, 14672))
+        events = mock.Mock()
+        pending = iter(console_output)
+
+        def read(pattern, timeout):
+            data = next(pending)
+            match = re.search(pattern, data)
+            self.assertIsNotNone(match)
+            return data, match
+
+        events.read.side_effect = read
+        events.run.side_effect = ("25.12.6 x86/64 x86_64", "", "6.12.112", "apk-tools 3.0.5", "storage")
+        with (mock.patch.object(guest, "_read", events.read), mock.patch.object(guest, "_write", events.write),
+              mock.patch.object(guest, "run", events.run)):
+            self.assertEqual(guest.boot()["kernel"], "6.12.112")
+        prelude = [mock.call.read(smoke.BOOT_PROMPT, 120)]
+        if len(console_output) == 2:
+            prelude.extend((mock.call.write(b"\n"), mock.call.read(smoke.ROOT_PROMPT, 45)))
+        self.assertEqual(events.mock_calls[:len(prelude)], prelude)
+        self.assertEqual(events.mock_calls[len(prelude)][0], "run")
+        lan_command = events.run.call_args_list[1].args[0]
+        self.assertLess(lan_command.index("network.interface.lan status"), lan_command.index("ip addr add"))
+
     def test_payload_checksum_and_webui_inventory_are_bound(self):
         try:
             import compression.zstd  # noqa: F401
