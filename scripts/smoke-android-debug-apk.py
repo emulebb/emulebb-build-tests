@@ -14,9 +14,11 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from emule_test_harness.android_adb_failure import AdbOperationFailure
 from emule_test_harness.android_apk_device import existing_adb_server_version
 from emule_test_harness.android_apk_lifecycle import (
-    APPLICATION_ID, ProductionUi, _request, _require_app_managed_storage, admit_debug_payload,
+    APPLICATION_ID, SETUP_SERVICE_PHASES, ProductionUi, _initial_visibility_facts,
+    _request, _require_app_managed_storage, admit_debug_payload,
 )
 from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
@@ -135,10 +137,39 @@ def _debug_tv_api_key(adb):
     raise RuntimeError("Debug TV profile did not contain its generated API key")
 
 
-def smoke_expanded_daemon(adb, identity, *, tv_dpad=False):
+def _ui_command(adb, *command):
+    try:
+        return adb(*command).stdout
+    except subprocess.CalledProcessError as error:
+        # The shared UI reader recognizes a missing fresh dump by this
+        # classification and retries within its existing attempt limit.
+        raise AdbOperationFailure(command, exit_code=error.returncode, stderr=error.stderr,
+                                  message="Owned Android UI ADB command failed") from None
+
+
+def _tv_initial_status(adb, ui):
+    observation = ui.setup_observation
+    present = observation.get("controls", {}).get("service_status", {}).get("present")
+    phase = observation.get("networkWait", {}).get("phase")
+    owner = ui.hierarchy_owner
+    resumed = _initial_visibility_facts(lambda *args: adb("shell", *args, timeout=3).stdout)["resumed"]
+    return {
+        "hierarchyOwner": owner if owner in {"owned", "mixed", "other", "empty"} else "unavailable",
+        "resumedActivity": resumed,
+        "serviceStatusVisible": present if type(present) is bool else None,
+        "servicePhase": phase if phase in SETUP_SERVICE_PHASES else "unavailable",
+    }
+
+
+def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, startup_evidence=None):
     """Exercise startup and shutdown through the app's own controls on an owned guest."""
-    ui = ProductionUi(lambda *command: adb(*command).stdout, prefix=())
-    ui.wait_state("Stopped", observe_only=tv_dpad)
+    ui = ProductionUi(lambda *command: _ui_command(adb, *command), prefix=())
+    try:
+        ui.wait_state("Stopped", observe_only=tv_dpad)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        if tv_dpad and startup_evidence is not None:
+            startup_evidence["tvInitialStatus"] = _tv_initial_status(adb, ui)
+        raise
     key = _debug_tv_api_key(adb) if tv_dpad else ui.find("api_key", enabled=True).get("text", "")
     if re.fullmatch(r"[0-9a-f]{64}", key) is None:
         raise RuntimeError("Debug app did not expose a generated API key")
@@ -267,7 +298,8 @@ def main() -> int:
             time.sleep(1)
         if args.min_sdk == 28:
             stage = "daemon-lifecycle"
-            smoke_expanded_daemon(adb, package["buildIdentity"], tv_dpad=args.tv_dpad)
+            smoke_expanded_daemon(adb, package["buildIdentity"], tv_dpad=args.tv_dpad,
+                                  startup_evidence=startup)
         if args.tv_dpad:
             tv_evidence.update(launcherCategory=LEANBACK_CATEGORY, startControl="start_service",
                                stopControl="stop_service", activation="dpad-center", appManagedStorage=True,

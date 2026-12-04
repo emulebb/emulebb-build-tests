@@ -1,4 +1,5 @@
 """Debug TV smoke proves the real TV launcher and app-owned D-pad activation."""
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -50,6 +51,88 @@ def test_leanback_launch_dispatches_only_the_implicitly_resolved_component(fault
         assert evidence["activityStatusOk"] is (fault != "launch")
         assert evidence["activityMatches"] is (fault != "foreign-activity")
         assert all(isinstance(value, (bool, int)) for value in evidence.values())
+
+
+@pytest.mark.parametrize(("outcome", "attempts"), [
+    ("one-missing", 2), ("always-missing", 3), ("permission", 1), ("malformed", 1),
+])
+def test_debug_ui_adapter_uses_the_bounded_missing_hierarchy_retry(monkeypatch, outcome, attempts):
+    commands = []
+    reads = 0
+    monkeypatch.setattr(tv.time, "sleep", lambda _seconds: None)
+
+    def adb(*command):
+        nonlocal reads
+        commands.append(command)
+        if command[:2] != ("shell", "cat"):
+            return SimpleNamespace(stdout="")
+        reads += 1
+        if outcome == "always-missing" or (outcome == "one-missing" and reads == 1):
+            stderr = "cat: private-debug-path: No such file or directory"
+        elif outcome == "permission":
+            stderr = "cat: private-debug-path: Permission denied"
+        else:
+            hierarchy = "<hierarchy>" if outcome == "malformed" else (
+                f'<hierarchy><node package="{tv.APPLICATION_ID}" /></hierarchy>'
+            )
+            return SimpleNamespace(stdout=hierarchy)
+        raise subprocess.CalledProcessError(1, command, output="private-debug-data", stderr=stderr)
+
+    ui = tv.ProductionUi(lambda *command: tv._ui_command(adb, *command), prefix=())
+    if outcome == "one-missing":
+        assert ui.elements()[0]["package"] == tv.APPLICATION_ID
+        assert ui.hierarchy_owner == "owned"
+    elif outcome == "malformed":
+        with pytest.raises(RuntimeError, match="dump is malformed"):
+            ui.elements()
+    else:
+        with pytest.raises(tv.AdbOperationFailure) as error:
+            ui.elements()
+        reason = "permission-denied" if outcome == "permission" else "missing-file"
+        assert error.value.safe_failure == {"operation": "shell-cat", "reason": reason, "exitCode": 1}
+        assert "private-debug" not in str(error.value)
+
+    assert reads == attempts
+    assert commands == [
+        ("shell", "rm", "-f", ui.path),
+        ("shell", "uiautomator", "dump", ui.path),
+        ("shell", "cat", ui.path),
+    ] * attempts
+
+
+@pytest.mark.parametrize(("owner", "present", "phase", "component"), [
+    ("owned", True, "Failed", ".MainActivity"),
+    ("mixed", True, "private-status", ".MainActivity"),
+    ("other", False, None, ".OtherActivity"),
+    (None, None, None, None),
+])
+def test_failed_initial_tv_wait_records_only_closed_status_facts(monkeypatch, owner, present, phase, component):
+    def wait_state(expected, *, observe_only):
+        assert expected == "Stopped" and observe_only
+        raise RuntimeError("APK did not reach expected service state: Stopped")
+
+    ui = SimpleNamespace(wait_state=wait_state, hierarchy_owner=owner, setup_observation={
+        "controls": {"service_status": {"present": present}, "api_key": {"text": "private-key"}},
+        "networkWait": {"phase": phase}, "servicePhase": "private-text",
+    })
+    monkeypatch.setattr(tv, "ProductionUi", lambda *args, **kwargs: ui)
+
+    def adb(*args, timeout):
+        assert args[:1] == ("shell",) and timeout == 3
+        stdout = ""
+        if args == ("shell", "dumpsys", "activity", "activities") and component:
+            stdout = f"topResumedActivity=ActivityRecord{{a u0 {tv.APPLICATION_ID}/{component} t1}}"
+        return SimpleNamespace(stdout=stdout)
+
+    evidence = {}
+    with pytest.raises(RuntimeError, match="expected service state: Stopped"):
+        tv.smoke_expanded_daemon(adb, {}, tv_dpad=True, startup_evidence=evidence)
+    assert evidence == {"tvInitialStatus": {
+        "hierarchyOwner": owner or "unavailable",
+        "resumedActivity": {".MainActivity": "owned", ".OtherActivity": "other", None: "unavailable"}[component],
+        "serviceStatusVisible": present,
+        "servicePhase": phase if phase == "Failed" else "unavailable",
+    }}
 
 
 @pytest.mark.parametrize("fault", [None, "foreign-window", "ambiguous-focus", "disabled"])
