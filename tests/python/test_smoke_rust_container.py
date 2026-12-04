@@ -319,6 +319,58 @@ def test_nas_lan_probe_waits_for_both_protocols(monkeypatch, failure):
     assert calls == [(30019, 30020)] * 2
 
 
+@pytest.mark.parametrize("fault", [None, "public-host", "wrong-port", "different-index", "rewritten-child"])
+def test_nas_mirror_reads_exact_index_and_child_only_from_loopback(monkeypatch, fault):
+    config = "sha256:" + "1" * 64
+    child = json.dumps({"schemaVersion": 2, "config": {"digest": config}}).encode()
+    child_digest = "sha256:" + hashlib.sha256(child).hexdigest()
+    index = json.dumps({"schemaVersion": 2, "manifests": [{
+        "platform": {"os": "linux", "architecture": "arm64"}, "digest": child_digest,
+    }]}).encode()
+    digest = "sha256:" + hashlib.sha256(index).hexdigest()
+    image = "ghcr.io/emulebb/emulebb-rust@" + digest
+    mirror = "127.0.0.1:54321/emulebb/emulebb-rust@" + digest
+    if fault == "public-host":
+        mirror = mirror.replace("127.0.0.1", "registry.example")
+    if fault == "wrong-port":
+        mirror = mirror.replace("54321", "65536")
+    if fault == "different-index":
+        mirror = mirror.replace(digest, "sha256:" + "2" * 64)
+    bodies = {digest: index, child_digest: child + (b" " if fault == "rewritten-child" else b"")}
+    requests = []
+
+    class Connection:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port) == ("127.0.0.1", 54321)
+
+        def request(self, method, path, *, headers):
+            assert (method, path.rpartition("/")[0]) == ("GET", "/v2/emulebb/emulebb-rust/manifests")
+            self.digest = path.rpartition("/")[2]
+            requests.append(self.digest)
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, getheader=lambda key: self.digest,
+                                   read=lambda _: bodies[self.digest])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(smoke.http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(smoke, "docker", lambda *args, **kwargs: pytest.fail("Mirror unexpectedly used Docker registry lookup"))
+    if fault in {"public-host", "wrong-port", "different-index"}:
+        with pytest.raises(ValueError, match="loopback"):
+            smoke._nas_image_identity(image, "linux/arm64", mirror=mirror)
+        assert requests == []
+    elif fault == "rewritten-child":
+        with pytest.raises(RuntimeError, match="differ from"):
+            smoke._nas_image_identity(image, "linux/arm64", mirror=mirror)
+    else:
+        assert smoke._nas_image_identity(image, "linux/arm64", mirror=mirror) == {
+            "imageManifestDigest": child_digest, "imageConfigDigest": config,
+        }
+        assert requests == [digest, child_digest]
+
+
 @pytest.mark.parametrize("fault", [None, "discarded-unverified", "resumed", "lost-verified-bytes", "new-part", "completed"])
 def test_nas_checkpoint_requires_the_same_stopped_verified_partial(monkeypatch, fault):
     checkpoint = {"partCount": 2, "presentBytes": 10_000_000, "verifiedBytes": 9_728_000}
