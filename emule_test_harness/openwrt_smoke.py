@@ -215,10 +215,18 @@ class Guest:
                  "[ \"$attempts\" -lt 30 ] || break; sleep 1; done; "
                  f"[ \"$attempts\" -lt 30 ] && ip addr add {ADDRESS}/24 dev br-lan && "
                  "mkdir -p /mnt/smoke && mount -t ext4 -o rw /dev/vdb /mnt/smoke", 100)
-        if self.target.cpu == "aarch64" and self.run("apk --print-arch") != "aarch64_generic":
-            raise RuntimeError("OpenWrt ARM64 guest does not expose the aarch64_generic package ABI")
-        return {"release": release, "kernel": self.run("uname -r"),
-                "apk": self.run("apk --version"), "storage": self.run("df -k /mnt/smoke")}
+        report = {"release": release}
+        if self.target.cpu == "aarch64":
+            # APK prints its compiled CPU default. Its database gets the
+            # vendor package architecture from /etc/apk/arch.
+            apk_cpu = self.run("apk --print-arch")
+            package_arch = self.run("cat /etc/apk/arch")
+            if apk_cpu != "aarch64" or package_arch != "aarch64_generic":
+                raise RuntimeError("OpenWrt ARM64 guest requires APK CPU aarch64 and package ABI aarch64_generic")
+            report.update(apkDefaultArchitecture=apk_cpu, apkPackageArchitecture=package_arch)
+        report.update(kernel=self.run("uname -r"), apk=self.run("apk --version"),
+                      storage=self.run("df -k /mnt/smoke"))
+        return report
 
     def run(self, command: str, timeout: float = 30) -> str:
         # WHY: actual delimiters distinguish results from the serial TTY's echoed command.

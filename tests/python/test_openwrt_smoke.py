@@ -228,6 +228,32 @@ class OpenWrtSmokeTests(unittest.TestCase):
         lan_command = events.run.call_args_list[1].args[0]
         self.assertLess(lan_command.index("network.interface.lan status"), lan_command.index("ip addr add"))
 
+    def test_arm64_boot_checks_apk_cpu_and_vendor_package_abi_separately(self):
+        target = smoke.TARGETS["aarch64"]
+        guest = smoke.Guest(Path("."), Path("guest.log"), "tcg", (14471, 14662, 14672), target, Path("QEMU_EFI.fd"))
+        console = b"\r\nroot@OpenWrt:~# "
+        prompt = re.search(smoke.BOOT_PROMPT, console)
+        for apk_cpu, package_arch, valid in (
+            ("aarch64", "aarch64_generic", True),
+            ("aarch64_generic", "aarch64_generic", False),
+            ("aarch64", "aarch64", False),
+        ):
+            with (self.subTest(apk_cpu=apk_cpu, package_arch=package_arch),
+                  mock.patch.object(guest, "_read", return_value=(console, prompt)),
+                  mock.patch.object(guest, "run", side_effect=(
+                      target.release, "", apk_cpu, package_arch, "6.12.112", "apk-tools 3.0.5", "storage",
+                  )) as run):
+                if valid:
+                    report = guest.boot()
+                    self.assertEqual(report["apkDefaultArchitecture"], apk_cpu)
+                    self.assertEqual(report["apkPackageArchitecture"], package_arch)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "package ABI aarch64_generic"):
+                        guest.boot()
+                self.assertEqual(run.call_args_list[2:4], [
+                    mock.call("apk --print-arch"), mock.call("cat /etc/apk/arch"),
+                ])
+
     def test_firmware_expansion_preserves_the_target_passed_to_qemu(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
