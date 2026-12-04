@@ -111,6 +111,32 @@ class OpenWrtSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "directed eD2K start"):
             smoke._start_isolated_lan_peer(request, "42")
 
+    def test_lan_peer_accepts_at_most_one_emule_info_before_exact_helloanswer(self):
+        protocol = smoke.ed2k_wire
+        info = bytes([protocol.PROTO_EMULE]) + protocol.encode_frame(protocol.OP_EMULEINFO)[1:]
+        answer = protocol.encode_frame(protocol.OP_HELLOANSWER)
+        wrong_protocol = bytes([protocol.PROTO_EMULE]) + answer[1:]
+        for response, error in (
+            (answer, None), (info + answer, None), (info, "response length"),
+            (info + info + answer, "marker=0xc5, opcode=0x01"),
+            (wrong_protocol, "marker=0xc5, opcode=0x4c"),
+        ):
+            with (self.subTest(error=error),
+                  mock.patch.object(smoke.socket, "create_connection") as connect,
+                  mock.patch.object(smoke.socket, "socket") as datagram):
+                tcp = connect.return_value.__enter__.return_value
+                tcp.makefile.return_value = io.BytesIO(response)
+                udp = datagram.return_value.__enter__.return_value
+                udp.recv.return_value = smoke.PONG + bytes(2)
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        smoke._lan_probe(14662, 14672)
+                    datagram.assert_not_called()
+                else:
+                    self.assertEqual(smoke._lan_probe(14662, 14672), {"tcpEd2kHelloAnswer": True, "udpKadPong": True})
+                    udp.connect.assert_called_once_with(("127.0.0.1", 14672))
+                    udp.send.assert_called_once_with(smoke.PING)
+
     def test_lan_peer_readiness_retries_initial_slirp_reset(self):
         verified = {"tcpEd2kHelloAnswer": True, "udpKadPong": True}
         with (mock.patch.object(smoke, "_lan_probe", side_effect=(ConnectionResetError(), verified)) as probe,

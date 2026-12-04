@@ -386,17 +386,25 @@ def _start_isolated_lan_peer(
     return fixture_server_id
 
 
+def _read_lan_peer_frame(wire) -> ed2k_wire.Ed2kFrame:
+    header = wire.read(5)
+    length = int.from_bytes(header[1:], "little")
+    if len(header) != 5 or not 1 <= length <= 65536:
+        raise RuntimeError("Invalid guest eD2K response length")
+    return ed2k_wire.decode_frame_bytes(header + wire.read(length), peer_protocol=True)
+
+
 def _lan_probe(tcp_port: int, udp_port: int) -> dict:
     with socket.create_connection((LOOPBACK, tcp_port), timeout=5) as peer, peer.makefile("rb") as wire:
         hello = ed2k_wire.peer_hello_payload(bytes.fromhex("aabbccddeeff00112233445566778899"), 0, 4663)
         peer.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_HELLO, hello))
-        header = wire.read(5)
-        length = int.from_bytes(header[1:], "little")
-        if not 1 <= length <= 65536:
-            raise RuntimeError("Invalid guest eD2K response length")
-        response = ed2k_wire.decode_frame_bytes(header + wire.read(length), peer_protocol=True)
-        if response.opcode != ed2k_wire.OP_HELLOANSWER:
-            raise RuntimeError("Guest did not answer the eD2K LAN peer hello")
+        response = _read_lan_peer_frame(wire)
+        # A classic HELLO without eMule tags elicits EMULEINFO before HELLOANSWER.
+        if (response.marker, response.opcode) == (ed2k_wire.PROTO_EMULE, ed2k_wire.OP_EMULEINFO):
+            response = _read_lan_peer_frame(wire)
+        if (response.marker, response.opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_HELLOANSWER):
+            raise RuntimeError(f"Guest did not answer the eD2K LAN peer hello (marker=0x{response.marker:02x}, "
+                               f"opcode=0x{response.opcode:02x})")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         peer.settimeout(5)
         peer.connect((LOOPBACK, udp_port))
