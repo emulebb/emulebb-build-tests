@@ -43,7 +43,7 @@ def fixture(tmp_path, *, abis=apk.ABIS, aligned=True, compressed=False, duplicat
 def auditor(path, abi, *, shared_library):
     assert path.read_bytes() == b"synthetic native " + abi.encode("ascii")
     assert shared_library is True
-    return {"abi": abi, "sharedLibrary": True, "pageSize": 16384}
+    return {"abi": abi, "sharedLibrary": True, "pageSize": 4096 if abi == "armeabi-v7a" else 16384}
 
 
 def test_both_native_payloads_are_bound_to_actual_apk_bytes(tmp_path):
@@ -54,6 +54,50 @@ def test_both_native_payloads_are_bound_to_actual_apk_bytes(tmp_path):
     assert all(item["zipOffset"] % 16384 == 0 for item in result["native"].values())
     assert result["runtimeExecution"] == "not-run"
     assert not list(tmp_path.glob("apk-native-*"))
+
+
+def test_signed_universal_api28_variant_requires_all_three_exact_jni_members(tmp_path):
+    from emule_test_harness.android_apk_lifecycle import TV_DEVELOPMENT_ABIS
+
+    assert apk.UNIVERSAL_API28_ABIS == TV_DEVELOPMENT_ABIS
+    path = fixture(tmp_path, abis=TV_DEVELOPMENT_ABIS)
+    result = apk.audit_native_payloads(path, scratch=tmp_path, elf_auditor=auditor, universal_api28=True)
+    assert tuple(result["native"]) == TV_DEVELOPMENT_ABIS
+    assert result["native"]["armeabi-v7a"]["elf"]["pageSize"] == 4096
+    assert all(record["zipOffset"] % 16384 == 0 and record["zipAlignment"] == 16384 for record in result["native"].values())
+    assert result["apkSha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert result["runtimeExecution"] == "not-run"
+    with pytest.raises(RuntimeError, match="exactly"):
+        apk.audit_native_payloads(path, scratch=tmp_path, elf_auditor=auditor)
+    with pytest.raises(RuntimeError, match="exactly"):
+        apk.audit_native_payloads(fixture(tmp_path), scratch=tmp_path, elf_auditor=auditor, universal_api28=True)
+
+
+def test_universal_api28_runtime_map_includes_armv7_and_uses_the_exact_elf_contract(tmp_path):
+    digest = hashlib.sha256(b"synthetic pinned NDK runtime").hexdigest()
+    path = fixture(tmp_path, abis=apk.UNIVERSAL_API28_ABIS, runtime=True)
+    inventory = {abi: {"libc++_shared.so": digest} for abi in apk.UNIVERSAL_API28_ABIS}
+
+    def runtime_auditor(path, abi, *, shared_library):
+        if path.name.endswith("libc++_shared.so"):
+            assert path.read_bytes() == b"synthetic pinned NDK runtime"
+            return {"abi": abi, "sharedLibrary": shared_library, "pageSize": 4096 if abi == "armeabi-v7a" else 16384}
+        return auditor(path, abi, shared_library=shared_library)
+
+    result = apk.audit_native_payloads(path, scratch=tmp_path, elf_auditor=runtime_auditor,
+                                       runtime_libraries=inventory, universal_api28=True)
+    assert result["runtime"]["armeabi-v7a"]["libc++_shared.so"]["sha256"] == digest
+    with pytest.raises(ValueError, match="exact map"):
+        apk.audit_native_payloads(path, scratch=tmp_path, elf_auditor=runtime_auditor, universal_api28=True,
+                                   runtime_libraries={abi: inventory[abi] for abi in apk.ABIS})
+
+    def inconsistent_auditor(path, abi, *, shared_library):
+        evidence = runtime_auditor(path, abi, shared_library=shared_library)
+        return {**evidence, "pageSize": 16384}
+
+    with pytest.raises(RuntimeError, match="inconsistent target"):
+        apk.audit_native_payloads(path, scratch=tmp_path, elf_auditor=inconsistent_auditor,
+                                   runtime_libraries=inventory, universal_api28=True)
 
 
 def test_pinned_runtime_requires_exact_per_abi_inventory_and_bytes(tmp_path):

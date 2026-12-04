@@ -17,15 +17,18 @@ import tempfile
 import zipfile
 
 ABIS = ("arm64-v8a", "x86_64")
+UNIVERSAL_API28_ABIS = (*ABIS, "armeabi-v7a")
 PAGE_SIZE = 16384
+ARMV7_PAGE_SIZE = 4096
 MAX_APK_SIZE = 512 * 1024 * 1024
 MAX_NATIVE_SIZE = 256 * 1024 * 1024
 
 
 def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[..., dict],
                           library_name: str = "libemulebb_android.so",
-                          runtime_libraries: dict[str, dict[str, str]] | None = None) -> dict:
-    """Bind both audited JNI libraries to stored, 16KB-aligned APK entries.
+                          runtime_libraries: dict[str, dict[str, str]] | None = None,
+                          universal_api28: bool = False) -> dict:
+    """Bind the selected JNI ABI inventory to stored, 16KB-aligned APK entries.
 
     Signature, package identity and source provenance require separate checks;
     successful static payload inspection does not qualify an Android runtime.
@@ -37,11 +40,12 @@ def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[...
         raise RuntimeError("Expected one bounded regular APK")
     if not scratch.is_absolute() or not scratch.is_dir() or scratch.is_symlink():
         raise RuntimeError("APK auditing requires an existing absolute owned scratch directory")
-    expected = {f"lib/{abi}/{library_name}": abi for abi in ABIS}
+    abis = UNIVERSAL_API28_ABIS if universal_api28 else ABIS
+    expected = {f"lib/{abi}/{library_name}": abi for abi in abis}
     runtime_expected = {}
     if runtime_libraries is not None:
-        if not isinstance(runtime_libraries, dict) or set(runtime_libraries) != set(ABIS):
-            raise ValueError("APK runtime inventory requires both explicit ABI maps")
+        if not isinstance(runtime_libraries, dict) or set(runtime_libraries) != set(abis):
+            raise ValueError("APK runtime inventory requires an exact map for each selected ABI")
         for abi, libraries in runtime_libraries.items():
             if not isinstance(libraries, dict):
                 raise ValueError("APK runtime inventory must map filenames to immutable hashes")
@@ -53,7 +57,7 @@ def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[...
                 expected[entry] = abi
                 runtime_expected[entry] = checksum
     evidence = {}
-    runtimes = {abi: {} for abi in ABIS}
+    runtimes = {abi: {} for abi in abis}
     with apk.open("rb") as raw, zipfile.ZipFile(raw) as archive:
         raw.seek(0)
         original_checksum = hashlib.file_digest(raw, "sha256").hexdigest()
@@ -69,7 +73,7 @@ def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[...
                 raise RuntimeError("APK ZIP inventory contains an unsafe path or symlink")
         native = {entry.filename: entry for entry in entries if entry.filename.startswith("lib/") and not entry.is_dir()}
         if set(native) != set(expected):
-            raise RuntimeError("Universal APK must contain exactly the ARM64 and x86_64 JNI libraries")
+            raise RuntimeError(f"Universal APK must contain exactly the selected native inventory for {', '.join(abis)}")
         with tempfile.TemporaryDirectory(prefix="apk-native-", dir=scratch) as temporary:
             for name, abi in expected.items():
                 entry = native[name]
@@ -95,8 +99,11 @@ def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[...
                 with archive.open(entry) as source, path.open("xb") as destination:
                     shutil.copyfileobj(source, destination)
                 result = elf_auditor(path, abi, shared_library=True)
+                # WHY: the ARMv7 ELF loader uses 4K pages, while the archive's
+                # ZIP alignment remains 16K for every stored library.
+                elf_page_size = ARMV7_PAGE_SIZE if abi == "armeabi-v7a" else PAGE_SIZE
                 if (result.get("abi") != abi or result.get("sharedLibrary") is not True
-                        or result.get("pageSize") != PAGE_SIZE):
+                        or result.get("pageSize") != elf_page_size):
                     raise RuntimeError("APK ELF auditor returned inconsistent target evidence")
                 with path.open("rb") as source:
                     checksum = hashlib.file_digest(source, "sha256").hexdigest()

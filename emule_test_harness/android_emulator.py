@@ -1,4 +1,4 @@
-"""Owned, isolated Android emulator boot proof; no APK qualification claims."""
+"""Boot and qualify one owned, isolated Android emulator guest."""
 from __future__ import annotations
 
 import json
@@ -549,7 +549,7 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                 apk_source_sha: str | None = None, apk_manifest_sha256: str | None = None,
                 apk_manifest_name: str | None = None, apk_soak_seconds: int = 0,
                 apk_peer_manifest_sha256: str | None = None, apk_rust_source: Path | None = None,
-                expected_cert_sha256: str | None = None) -> Path:
+                expected_cert_sha256: str | None = None, universal_api28: bool = False) -> Path:
     """Boot one fresh guest in an isolated container and stop only owned resources."""
     if (platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0
             or not Path("/.dockerenv").is_file() or {name for _, name in socket.if_nameindex()} != {"lo"}):
@@ -563,29 +563,35 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
     apk_values = (apk_source_sha, apk_manifest_sha256, apk_manifest_name, expected_cert_sha256)
     if any(value is not None for value in apk_values) and not all(value is not None for value in apk_values):
         raise ValueError("APK proof requires source, manifest hash, manifest filename and trusted expected certificate")
-    if apk_source_sha is not None:
-        from .android_apk_lifecycle import SUPPORTED_ANDROID_APIS
-        if payload is not None or api not in SUPPORTED_ANDROID_APIS:
-            raise ValueError("APK proof requires its own Android API 31–37 guest")
+    if universal_api28 and apk_source_sha is None:
+        raise ValueError("Universal API 28 qualification requires a selected signed APK")
     if type(apk_soak_seconds) is not int or not 0 <= apk_soak_seconds <= 7 * 86400:
         raise ValueError("APK observation must be bounded to at most seven days")
     if apk_soak_seconds and apk_source_sha is None:
         raise ValueError("APK observation requires an admitted APK")
-    apk_payload = None
+    apk_payload, peer_payload = None, None
+    older_apk = False
     if apk_source_sha is not None:
-        from .android_apk_lifecycle import admit_payload
+        from .android_apk_lifecycle import OLDER_ANDROID_APIS, SUPPORTED_ANDROID_APIS, admit_payload
+        older_apk = universal_api28 and api in OLDER_ANDROID_APIS
+        if payload is not None or (not older_apk and api not in SUPPORTED_ANDROID_APIS):
+            allowed = "28–37" if universal_api28 else "31–37"
+            raise ValueError(f"APK proof requires its own Android API {allowed} guest")
+        if older_apk and (page_size != 4096 or apk_peer_manifest_sha256 is not None
+                          or apk_rust_source is not None or apk_soak_seconds):
+            raise ValueError("Android API 28–30 basic qualification requires a 4K guest without peer or endurance inputs")
         apk_payload = admit_payload(Path("/apk-payload"), apk_manifest_name,
                                     source_sha=apk_source_sha, manifest_sha256=apk_manifest_sha256,
-                                    expected_cert_sha256=expected_cert_sha256)
-    peer_payload = None
-    if apk_payload is not None:
-        from .android_apk_peer import admit_peer
-        if apk_peer_manifest_sha256 is None or apk_rust_source is None or not apk_rust_source.is_dir():
-            raise ValueError("APK qualification requires its source-bound native peer and selected Rust source")
-        peer_payload = admit_peer(Path("/apk-peer-payload"), manifest_sha256=apk_peer_manifest_sha256,
-                                  identity=apk_payload["buildIdentity"], expected_abi="x86_64")
-        from .rust_webui_live_proof import require_file_link_browser
-        require_file_link_browser()
+                                    expected_cert_sha256=expected_cert_sha256, universal_api28=universal_api28)
+        if not older_apk:
+            from .android_apk_peer import admit_peer
+
+            if apk_peer_manifest_sha256 is None or apk_rust_source is None or not apk_rust_source.is_dir():
+                raise ValueError("APK qualification requires its source-bound native peer and selected Rust source")
+            peer_payload = admit_peer(Path("/apk-peer-payload"), manifest_sha256=apk_peer_manifest_sha256,
+                                      identity=apk_payload["buildIdentity"], expected_abi="x86_64")
+            from .rust_webui_live_proof import require_file_link_browser
+            require_file_link_browser()
     elif apk_peer_manifest_sha256 is not None or apk_rust_source is not None:
         raise ValueError("APK peer inputs require an admitted application payload")
     output_root, sdk_root, image_dir = output_root.resolve(), sdk_root.resolve(), image_dir.resolve()
@@ -699,11 +705,13 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             value["tls"] = _run_tls_payload(command, payload, adb=adb, child=child, report_dir=report_dir, progress=value["tlsProgress"])
         if apk_payload is not None:
             from .android_apk_lifecycle import exercise
-            value.update(phase="apk-lifecycle", scope="apk-lifecycle")
+            scope = "apk-basic" if older_apk else "apk-lifecycle"
+            value.update(phase=scope, scope=scope)
             value["apk"] = exercise(command, apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,
                                     peer_payload=peer_payload, rust_source=apk_rust_source, adb=adb, child=child,
-                                    qualify_file_links=True)
-            value["applicationQualification"] = "apk-lifecycle"
+                                    qualify_file_links=not older_apk, universal_api28=universal_api28,
+                                    expected_runtime_abi="x86_64")
+            value["applicationQualification"] = scope
         value["status"] = "passed"
         value["phase"] = "complete"
     except BaseException as error:
