@@ -261,7 +261,10 @@ def test_docker_wrapper_delivers_credentials_only_over_stdin(monkeypatch):
     assert "synthetic" not in str(command) and options["input"] == "X-API-Key: synthetic\n"
 
 
-@pytest.mark.parametrize("fault", [None, "unsafe-service", "wrong-protocol", "writable-share", "named-volume"])
+@pytest.mark.parametrize("fault", [
+    None, "unsafe-service", "wrong-protocol", "writable-share", "named-volume",
+    "command-override", "empty-entrypoint", "custom-ipam", "null-ipam",
+])
 def test_nas_compose_validates_the_exact_producer_topology(tmp_path, fault):
     image = "ghcr.io/emulebb/emulebb-rust@sha256:" + "a" * 64
     mounts = {target: tmp_path / target[1:] for target in ("/config", "/data", "/shared")}
@@ -270,7 +273,10 @@ def test_nas_compose_validates_the_exact_producer_topology(tmp_path, fault):
                          for (port, protocol), (host, published) in smoke.NAS_PORTS.items()],
                "volumes": [dict(type="bind", source=str(path), target=target, read_only=target == "/shared")
                            for target, path in mounts.items()]}
-    config = {"name": "fixture", "services": {"emulebb-rust": service}, "networks": {"default": {"name": "fixture_default"}}}
+    # Compose's JSON projection includes these fields even when omitted by the producer.
+    service.update(command=None, entrypoint=None)
+    default_network = {"name": "fixture_default", "ipam": {}}
+    config = {"name": "fixture", "services": {"emulebb-rust": service}, "networks": {"default": default_network}}
     if fault == "unsafe-service":
         service["network_mode"] = "host"
     elif fault == "wrong-protocol":
@@ -279,6 +285,14 @@ def test_nas_compose_validates_the_exact_producer_topology(tmp_path, fault):
         service["volumes"][-1]["read_only"] = False
     elif fault == "named-volume":
         service["volumes"][0]["type"] = "volume"
+    elif fault == "command-override":
+        service["command"] = ["true"]
+    elif fault == "empty-entrypoint":
+        service["entrypoint"] = []
+    elif fault == "custom-ipam":
+        default_network["ipam"] = {"driver": "custom"}
+    elif fault == "null-ipam":
+        default_network["ipam"] = None
     if fault is None:
         assert smoke._nas_config(config, image, mounts) is service
     else:

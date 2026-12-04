@@ -291,10 +291,15 @@ def _nas_config(config: dict, image: str, mounts: dict[str, Path]) -> dict:
     if set(config) - {"name", "services", "networks"} or set(services) != {NAS_SERVICE} or set(networks) != {"default"}:
         raise RuntimeError("NAS template requires one service and its project-owned default bridge")
     service = services[NAS_SERVICE]
-    if (set(service) - {"image", "environment", "networks", "ports", "volumes"}
+    default_network = networks["default"]
+    # WHY: Compose JSON serializes inherited command/entrypoint as null and default IPAM as an empty object.
+    # Explicit command, entrypoint, and IPAM settings can change the producer topology.
+    if (set(service) - {"image", "environment", "networks", "ports", "volumes", "command", "entrypoint"}
+            or service.get("command") is not None or service.get("entrypoint") is not None
             or service.get("image") != image or service.get("environment") != NAS_IDENTITY
             or set(service.get("networks", {})) != {"default"}
-            or set(networks["default"]) != {"name"} or networks["default"]["name"] != config["name"] + "_default"):
+            or set(default_network) - {"name", "ipam"} or default_network.get("ipam", {}) != {}
+            or default_network.get("name") != config["name"] + "_default"):
         raise RuntimeError("NAS template changed the digest, identity, service isolation, or default bridge")
     ports = service.get("ports", [])
     bindings = {(port["target"], port["protocol"]): (port.get("host_ip", ""), int(port["published"])) for port in ports}
