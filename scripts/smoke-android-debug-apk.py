@@ -9,20 +9,79 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from emule_test_harness.android_apk_device import existing_adb_server_version
-from emule_test_harness.android_apk_lifecycle import APPLICATION_ID, ProductionUi, _request, admit_debug_payload
+from emule_test_harness.android_apk_lifecycle import (
+    APPLICATION_ID, ProductionUi, _request, _require_app_managed_storage, admit_debug_payload,
+)
 from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
 
 
-def smoke_expanded_daemon(adb, identity):
+LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
+PROFILE_SETTINGS = "files/profile/emulebb-rust-settings.toml"
+
+
+def launch_leanback(adb):
+    """Require the TV feature and launch through the package's implicit TV filter."""
+    if adb("shell", "pm", "has-feature", "android.software.leanback").stdout.strip() != "true":
+        raise RuntimeError("Debug TV smoke requires a guest exposing the Leanback feature")
+    intent = ("-a", "android.intent.action.MAIN", "-c", LEANBACK_CATEGORY, "-p", APPLICATION_ID)
+    matches = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
+    resolved = adb("shell", "cmd", "package", "resolve-activity", "--brief", *intent).stdout.split()
+    if not resolved or resolved[-1] not in matches:
+        raise RuntimeError("Leanback launcher intent did not resolve to eMuleBB MainActivity")
+    result = adb("shell", "am", "start", "-W", *intent).stdout
+    lines = result.splitlines()
+    launched = [line.removeprefix("Activity: ") for line in lines if line.startswith("Activity: ")]
+    if "Status: ok" not in lines or len(launched) != 1 or launched[0] not in matches:
+        raise RuntimeError("Android did not start the resolved Leanback activity")
+    return resolved[-1]
+
+
+def dpad_activate(ui, control):
+    """Send Center only after the enabled control is the observed app-owned focus."""
+    resource = f"{APPLICATION_ID}:id/{control}"
+    for attempt in range(21):
+        nodes = ui.elements()
+        focused = [node for node in nodes if node.get("focused") == "true"]
+        if ui.hierarchy_owner != "owned" or len(focused) > 1:
+            raise RuntimeError("TV D-pad smoke requires an unambiguous, app-owned window and focus")
+        if focused and focused[0].get("resource-id") == resource:
+            if focused[0].get("enabled") == "true" and focused[0].get("clickable") == "true":
+                ui.shell("input", "dpad", "keyevent", "KEYCODE_DPAD_CENTER")
+                return
+        elif attempt < 20:
+            direction = "KEYCODE_DPAD_UP" if attempt < 10 else "KEYCODE_DPAD_DOWN"
+            ui.shell("input", "dpad", "keyevent", direction)
+        if attempt < 20:
+            time.sleep(0.25)
+    raise RuntimeError("TV D-pad did not reach the enabled eMuleBB control: " + control)
+
+
+def _debug_tv_api_key(adb):
+    """Read the masked TV key into memory through the admitted debug package."""
+    document = adb("exec-out", "run-as", APPLICATION_ID, "cat", PROFILE_SETTINGS).stdout
+    if len(document.encode("utf-8")) <= 16384:
+        try:
+            rest = tomllib.loads(document).get("rest")
+        except tomllib.TOMLDecodeError:
+            rest = None
+        if isinstance(rest, dict):
+            key = rest.get("api_key")
+            if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key):
+                return key
+    raise RuntimeError("Debug TV profile did not contain its generated API key")
+
+
+def smoke_expanded_daemon(adb, identity, *, tv_dpad=False):
     """Exercise startup and shutdown through the app's own controls on an owned guest."""
     ui = ProductionUi(lambda *command: adb(*command).stdout, prefix=())
-    ui.wait_state("Stopped")
-    key = ui.find("api_key", enabled=True).get("text", "")
+    ui.wait_state("Stopped", observe_only=tv_dpad)
+    key = _debug_tv_api_key(adb) if tv_dpad else ui.find("api_key", enabled=True).get("text", "")
     if re.fullmatch(r"[0-9a-f]{64}", key) is None:
         raise RuntimeError("Debug app did not expose a generated API key")
     forwarded = adb("forward", "--no-rebind", "tcp:0", "tcp:20017").stdout.strip()
@@ -30,8 +89,11 @@ def smoke_expanded_daemon(adb, identity):
         raise RuntimeError("Debug app smoke could not allocate a private ADB forward")
     port = int(forwarded)
     try:
-        ui.click("start_service")
-        ui.wait_state("Running")
+        if tv_dpad:
+            dpad_activate(ui, "start_service")
+        else:
+            ui.click("start_service")
+        ui.wait_state("Running", observe_only=tv_dpad)
         status, raw = _request(port, "/api/v1/app", key)
         if status != 200 or _request(port, "/api/v1/app")[0] != 401:
             raise RuntimeError("Debug app REST authentication did not pass")
@@ -39,8 +101,12 @@ def smoke_expanded_daemon(adb, identity):
         status, body = _request(port, "/")
         if status != 200 or b"<html" not in body.lower():
             raise RuntimeError("Debug app did not serve its bundled WebUI")
-        ui.click("stop_service")
-        ui.wait_state("Stopped")
+        if tv_dpad:
+            _require_app_managed_storage(port, key)
+            dpad_activate(ui, "stop_service")
+        else:
+            ui.click("stop_service")
+        ui.wait_state("Stopped", observe_only=tv_dpad)
         try:
             _request(port, "/api/v1/app", key)
         except ConnectionError:
@@ -63,10 +129,15 @@ def main() -> int:
     parser.add_argument("--certificate-sha256", required=True)
     parser.add_argument("--abi", choices=("arm64-v8a", "x86_64", "armeabi-v7a"), required=True)
     parser.add_argument("--min-sdk", type=int, choices=(28, 31), default=31)
-    parser.add_argument("--expected-api", type=int, choices=(28, 29, 30), default=28)
+    parser.add_argument("--expected-api", type=int, choices=(28, 29, 30, 36), default=28)
     parser.add_argument("--universal-tv", action="store_true")
+    parser.add_argument("--tv-dpad", action="store_true")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    if args.tv_dpad != (args.expected_api == 36) or (
+        args.tv_dpad and (not args.universal_tv or args.min_sdk != 28 or args.abi != "x86_64")
+    ):
+        parser.error("TV D-pad smoke requires the universal API 28 debug APK on the x86_64 API 36 TV guest")
     output = get_workspace_output_root().resolve()
     if not (args.manifest.resolve().is_relative_to(output) and args.report.resolve().is_relative_to(output)):
         parser.error("Package and report must be within the inherited output root")
@@ -99,6 +170,7 @@ def main() -> int:
     if f"package:{APPLICATION_ID}" in installed:
         raise RuntimeError("Debug smoke requires an emulator without an existing eMuleBB installation")
     adb("install", package["payloadPath"], timeout=120)
+    tv_evidence = {}
     try:
         if args.universal_tv:
             details = adb("shell", "dumpsys", "package", APPLICATION_ID).stdout
@@ -106,18 +178,25 @@ def main() -> int:
                 raise RuntimeError("The universal development APK selected an unexpected ABI")
         if args.min_sdk == 28 and api == 30:
             adb("shell", "appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
-        adb("shell", "am", "start", "-W", "-n", f"{APPLICATION_ID}/.MainActivity")
+        if args.tv_dpad:
+            tv_evidence["resolvedActivity"] = launch_leanback(adb)
+        else:
+            adb("shell", "am", "start", "-W", "-n", f"{APPLICATION_ID}/.MainActivity")
         deadline = time.monotonic() + 45
         while True:
             settings = adb("shell", "run-as", APPLICATION_ID, "test", "-s",
-                           "files/profile/emulebb-rust-settings.toml", check=False)
+                           PROFILE_SETTINGS, check=False)
             if settings.returncode == 0:
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError("The debug APK did not initialize its native settings profile")
             time.sleep(1)
         if args.min_sdk == 28:
-            smoke_expanded_daemon(adb, package["buildIdentity"])
+            smoke_expanded_daemon(adb, package["buildIdentity"], tv_dpad=args.tv_dpad)
+        if args.tv_dpad:
+            tv_evidence.update(launcherCategory=LEANBACK_CATEGORY, startControl="start_service",
+                               stopControl="stop_service", activation="dpad-center", appManagedStorage=True,
+                               televisionGuest="android-tv", deviceQualification="emulator-only")
     finally:
         adb("uninstall", APPLICATION_ID, timeout=60)
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -125,7 +204,8 @@ def main() -> int:
         json.dump({"status": "passed", "abi": args.abi, "sourceSha": args.source_sha,
                    "apkSha256": package["apk"]["sha256"], "manifestSha256": args.manifest_sha256,
                    "nativeProfileInitialized": True, "androidApiLevel": api, "packagedAbis": package["abis"],
-                   "authenticatedDaemonSmoke": args.min_sdk == 28, "publishable": False}, report, indent=2)
+                   "authenticatedDaemonSmoke": args.min_sdk == 28, "publishable": False,
+                   **({"tvEvidence": tv_evidence} if args.tv_dpad else {})}, report, indent=2)
         report.write("\n")
     return 0
 

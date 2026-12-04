@@ -781,11 +781,16 @@ class ProductionUi:
             self._require_app(self.inspect())
             self.shell("input", "swipe", str(width // 2), str(first), str(width // 2), str(last), "250")
 
-    def wait_state(self, expected, timeout=90):
+    def wait_state(self, expected, timeout=90, *, observe_only=False):
         deadline = time.monotonic() + timeout
         while True:
             try:
-                state = self.find("service_status").get("text", "")
+                if observe_only:
+                    nodes = self.inspect()
+                    self._require_app(nodes)
+                    state = nodes.get("service_status", {}).get("text", "")
+                else:
+                    state = self.find("service_status").get("text", "")
             except DeviceUiUnavailable as failure:
                 if failure.reason != "app-not-visible":
                     raise

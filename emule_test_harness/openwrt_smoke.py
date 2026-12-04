@@ -1,8 +1,9 @@
-"""Qualify an OpenWrt x86/64 APK in the matching, isolated QEMU firmware guest."""
+"""Qualify an OpenWrt x86/64 or armsr/armv8 APK in the matching, isolated QEMU firmware guest."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import gzip
 import hashlib
 import json
@@ -28,6 +29,28 @@ from .native_kad_admission import PING, PONG
 FIRMWARE = "openwrt-25.12.6-x86-64-generic-ext4-combined.img.gz"
 FIRMWARE_SHA256 = "f8538784d0288b4133a99ac2a68443e4922ffde6343e80df56a5882364b9d499"
 SDK_SHA256 = "1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc"
+@dataclass(frozen=True)
+class Target:
+    """Firmware, SDK and ELF identity for one OpenWrt guest."""
+    cpu: str
+    release: str
+    firmware: str
+    firmware_sha256: str
+    sdk_sha256: str
+    elf_machine: str
+    boot_tcg_seconds: int
+
+
+TARGETS = {
+    "x86_64": Target("x86_64", "25.12.6 x86/64 x86_64", FIRMWARE, FIRMWARE_SHA256, SDK_SHA256,
+                     "Advanced Micro Devices X86-64", 120),
+    "aarch64": Target(
+        "aarch64", "25.12.6 armsr/armv8 aarch64", "openwrt-25.12.6-armsr-armv8-generic-ext4-combined-efi.img.gz",
+        "77a3802b583a6964ccb868c80f83a6ea0eb5847d3835350b5f0bcbf6f141d1d3",
+        "cbf3343bc3d6dc6180fc84077b966c13596a79904adaadbfe68409d563b0b596", "AArch64", 300,
+    ),
+}
+DEFAULT_TARGET = TARGETS["x86_64"]
 ADDRESS = "192.0.2.15"
 REST, TCP, UDP = 4711, 4662, 4672
 MEMORY_MIB = 512
@@ -51,17 +74,30 @@ def _host_ports() -> tuple[int, int, int]:
         return rest.getsockname()[1], ed2k.getsockname()[1], kad.getsockname()[1]
 
 
-def _qemu_command(accel: str, ports: tuple[int, int, int]) -> list[str]:
+def _qemu_command(accel: str, ports: tuple[int, int, int], target: Target = DEFAULT_TARGET,
+                  uefi: Path | None = None) -> list[str]:
     forwards = ",".join(
         f"hostfwd={protocol}:{LOOPBACK}:{host}-{ADDRESS}:{guest}"
         for protocol, host, guest in zip(("tcp", "tcp", "udp"), ports, (REST, TCP, UDP), strict=True)
     )
+    if target.cpu == "aarch64":
+        if uefi is None:
+            raise ValueError("OpenWrt ARM64 requires an AArch64 UEFI ROM")
+        machine = ["-machine", "virt", "-cpu", "host" if accel == "kvm" else "cortex-a57", "-bios", str(uefi)]
+        drives = [
+            "-drive", "if=none,id=firmware,format=raw,file=firmware.img",
+            "-device", "virtio-blk-pci,drive=firmware,bootindex=0",
+            "-drive", "if=none,id=storage,format=raw,file=storage.img",
+            "-device", "virtio-blk-pci,drive=storage",
+        ]
+    else:
+        machine = ["-machine", "pc-i440fx-8.2", "-cpu", "qemu64"]
+        drives = ["-drive", "if=virtio,format=raw,file=firmware.img",
+                  "-drive", "if=virtio,format=raw,file=storage.img"]
     return [
-        "qemu-system-x86_64", "-machine", "pc-i440fx-8.2", "-accel", accel,
-        "-cpu", "qemu64", "-smp", "2", "-m", str(MEMORY_MIB), "-no-reboot",
-        "-display", "none", "-monitor", "none", "-serial", "stdio",
-        "-drive", "if=virtio,format=raw,file=firmware.img",
-        "-drive", "if=virtio,format=raw,file=storage.img",
+        f"qemu-system-{target.cpu}", *machine, "-accel", accel,
+        "-smp", "2", "-m", str(MEMORY_MIB), "-no-reboot",
+        "-display", "none", "-monitor", "none", "-serial", "stdio", *drives,
         "-device", "virtio-net-pci,netdev=lan",
         "-netdev", f"user,id=lan,restrict=on,net=192.0.2.0/24,host=192.0.2.2,{forwards}",
     ]
@@ -70,9 +106,12 @@ def _qemu_command(accel: str, ports: tuple[int, int, int]) -> list[str]:
 class Guest:
     """Bound serial console transactions and always reclaim the guest process."""
 
-    def __init__(self, directory: Path, log: Path, accel: str, ports: tuple[int, int, int]):
+    def __init__(self, directory: Path, log: Path, accel: str, ports: tuple[int, int, int],
+                 target: Target = DEFAULT_TARGET, uefi: Path | None = None):
         self.directory, self.log_path = directory, log
-        self.command = _qemu_command(accel, ports)
+        self.target = target
+        self.boot_timeout = target.boot_tcg_seconds if accel == "tcg" else 120
+        self.command = _qemu_command(accel, ports, target, uefi)
 
     def __enter__(self):
         self.log = self.log_path.open("wb")
@@ -122,14 +161,14 @@ class Guest:
         raise TimeoutError(f"Guest serial transaction timed out after {timeout:g}s")
 
     def boot(self) -> dict:
-        _, prompt = self._read(BOOT_PROMPT, 120)
+        _, prompt = self._read(BOOT_PROMPT, self.boot_timeout)
         if prompt["activate"] is not None:
             self._write(b"\n")
             # WHY: procd can echo but discard input while login hands the TTY to ash.
             self._read(ROOT_PROMPT, 45)
         release = self.run(". /etc/openwrt_release; printf '%s %s %s\\n' "
                            '"$DISTRIB_RELEASE" "$DISTRIB_TARGET" "$(uname -m)"')
-        if release != "25.12.6 x86/64 x86_64":
+        if release != self.target.release:
             raise RuntimeError(f"Unexpected guest release: {release!r}")
         # WHY: the console can become interactive before netifd configures br-lan.
         self.run("attempts=0; until [ \"$(ubus -t 1 call network.interface.lan status 2>/dev/null | "
@@ -137,6 +176,8 @@ class Guest:
                  "[ \"$attempts\" -lt 30 ] || break; sleep 1; done; "
                  f"[ \"$attempts\" -lt 30 ] && ip addr add {ADDRESS}/24 dev br-lan && "
                  "mkdir -p /mnt/smoke && mount -t ext4 -o rw /dev/vdb /mnt/smoke", 100)
+        if self.target.cpu == "aarch64" and self.run("apk --print-arch") != "aarch64_generic":
+            raise RuntimeError("OpenWrt ARM64 guest does not expose the aarch64_generic package ABI")
         return {"release": release, "kernel": self.run("uname -r"),
                 "apk": self.run("apk --version"), "storage": self.run("df -k /mnt/smoke")}
 
@@ -158,13 +199,13 @@ class Guest:
             raise RuntimeError("QEMU failed during guest poweroff")
 
 
-def _payload_files(payload: Path, staging: Path, version: str) -> dict:
+def _payload_files(payload: Path, staging: Path, version: str, target: Target = DEFAULT_TARGET) -> dict:
     manifest = json.loads(payload.with_name(payload.name + ".manifest.json").read_text(encoding="utf-8"))
     if (manifest["asset"] != payload.name or manifest["version"] != version
             or manifest["sha256"] != _digest(payload) or manifest["libc"] != "musl"
-            or manifest["target"] != "x86_64-unknown-linux-musl"
+            or manifest["target"] != f"{target.cpu}-unknown-linux-musl"
             or not re.fullmatch(r"[0-9a-f]{40}", manifest["source"]["emulebbRust"]["commit"])):
-        raise ValueError("Source manifest does not bind this x86_64 musl payload")
+        raise ValueError(f"Source manifest does not bind this {target.cpu} musl payload")
     hashes = {}
     with tarfile.open(payload, "r:zst") as archive:
         for entry in archive:
@@ -186,13 +227,21 @@ def _payload_files(payload: Path, staging: Path, version: str) -> dict:
         ["readelf", "-hlWd", staging.parent / "source-daemon"], text=True, timeout=15,
         env={**os.environ, "LC_ALL": "C"},
     )
-    if "ELF64" not in elf or "Advanced Micro Devices X86-64" not in elf or re.search(r"\b(?:INTERP|NEEDED)\b", elf):
-        raise ValueError("Source daemon must be a static x86-64 ELF")
+    _require_static_elf(elf, target)
     (staging / "source.sha256").write_text(
         "".join(f"{digest}  {name}\n" for name, digest in sorted(hashes.items())), encoding="ascii",
     )
     return {"source": manifest["source"], "payloadSha256": manifest["sha256"],
             "executableSha256": hashes["emulebb-rust"], "webuiFiles": len(hashes) - 1}
+
+
+def _require_static_elf(elf: str, target: Target) -> None:
+    """Verify the exact native ELF class, endianness, machine and dependency closure."""
+    if (not re.search(r"(?m)^\s*Class:\s+ELF64\s*$", elf)
+            or not re.search(r"(?m)^\s*Data:\s+2's complement, little endian\s*$", elf)
+            or not re.search(rf"(?m)^\s*Machine:\s+{re.escape(target.elf_machine)}\s*$", elf)
+            or re.search(r"\b(?:INTERP|NEEDED)\b", elf)):
+        raise ValueError(f"Source daemon must be a static little-endian ELF64 for {target.cpu}")
 
 
 def _prepare_profile(staging: Path, api_key: str) -> None:
@@ -229,7 +278,8 @@ def _require_service(port: int, api_key: str) -> dict:
         try:
             status = json.loads(_request(port, "/api/v1/app", api_key))
             break
-        except urllib.error.URLError:
+        # WHY: SLIRP can reset the forwarded socket while the guest listener is starting.
+        except (urllib.error.URLError, ConnectionResetError):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.5)
@@ -248,6 +298,23 @@ def _require_service(port: int, api_key: str) -> dict:
         raise RuntimeError("Packaged WebUI entrypoint or assets are missing")
     webui = {asset: hashlib.sha256(_request(port, "/" + asset, api_key)).hexdigest() for asset in assets}
     return {"authenticatedRest": True, "unauthenticatedRestRejected": True, "webuiAssets": webui}
+
+
+def _startup_diagnostics(guest: Guest) -> dict:
+    """Collect bounded guest state without exposing logs, profile bytes or keys."""
+    port = f"{REST:04X}"
+    flags = guest.run(
+        "if kill -0 \"$daemon\" 2>/dev/null; then echo running; "
+        "else wait \"$daemon\"; printf 'exit=%s\\n' \"$?\"; fi; "
+        f"if ip -4 addr show br-lan | grep -Fq '{ADDRESS}/24'; then echo lan; fi; "
+        f"if awk '$2 ~ /:{port}$/ && $4 == \"0A\" {{found=1}} END {{exit !found}}' /proc/net/tcp; "
+        "then echo listener; fi; "
+        "if test -s /tmp/emulebb-smoke.log; then echo log; fi",
+        15,
+    ).splitlines()
+    exit_code = next((int(line[5:]) for line in flags if re.fullmatch(r"exit=[0-9]{1,3}", line)), None)
+    return {"daemonRunning": "running" in flags, "daemonExitCode": exit_code, "lanAddressPresent": "lan" in flags,
+            "restIpv4SocketListening": "listener" in flags, "daemonLogPresent": "log" in flags}
 
 
 def _lan_probe(tcp_port: int, udp_port: int) -> dict:
@@ -271,22 +338,33 @@ def _lan_probe(tcp_port: int, udp_port: int) -> dict:
 
 
 def _smoke(args, receipt: dict) -> None:
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise RuntimeError("OpenWrt smoke requires a Linux x86_64 host")
-    for tool in ("qemu-system-x86_64", "mke2fs", "readelf"):
+    target = TARGETS[args.target]
+    if platform.system() != "Linux" or platform.machine() != target.cpu:
+        raise RuntimeError(f"OpenWrt smoke requires a native Linux {target.cpu} host")
+    qemu = f"qemu-system-{target.cpu}"
+    uefi = args.uefi.resolve(strict=True) if args.uefi else None
+    if target.cpu == "aarch64":
+        if uefi is None or not uefi.is_file():
+            raise ValueError("OpenWrt ARM64 requires the host package's AArch64 UEFI ROM")
+        receipt["uefiSha256"] = _digest(uefi)
+    elif uefi is not None:
+        raise ValueError("The x86/64 OpenWrt image does not use a UEFI ROM")
+    for tool in (qemu, "mke2fs", "readelf"):
         if not shutil.which(tool):
             raise RuntimeError(f"Missing required OpenWrt host tool: {tool}")
     if args.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise RuntimeError("OpenWrt smoke selected KVM but /dev/kvm is unavailable or inaccessible")
-    if args.firmware.name != FIRMWARE or _digest(args.firmware) != FIRMWARE_SHA256:
+    if args.firmware.name != target.firmware or _digest(args.firmware) != target.firmware_sha256:
         raise ValueError("OpenWrt firmware name or SHA-256 differs from the pinned image")
-    if _digest(args.sdk) != SDK_SHA256:
+    if _digest(args.sdk) != target.sdk_sha256:
         raise ValueError("OpenWrt SDK SHA-256 differs from the firmware-matched pin")
     if not re.fullmatch(r"[0-9a-f]{40}", args.builder_sha) or not re.fullmatch(r"[0-9a-f]{40}", args.harness_sha):
         raise ValueError("Exact Builder and Harness revisions are required")
-    receipt["qemu"] = subprocess.check_output(["qemu-system-x86_64", "--version"], text=True, timeout=15).splitlines()[0]
-    receipt.update({"acceleration": args.accel, "guestMemoryMiB": MEMORY_MIB, "firmwareSha256": FIRMWARE_SHA256,
-                    "sdkSha256": SDK_SHA256, "package": args.apk.name, "packageSha256": _digest(args.apk),
+    receipt["qemu"] = subprocess.check_output([qemu, "--version"], text=True, timeout=15).splitlines()[0]
+    receipt.update({"acceleration": args.accel, "hostArchitecture": platform.machine(), "guestArchitecture": target.cpu,
+                    "bootTimeoutSeconds": target.boot_tcg_seconds if args.accel == "tcg" else 120,
+                    "guestMemoryMiB": MEMORY_MIB, "firmwareSha256": target.firmware_sha256,
+                    "sdkSha256": target.sdk_sha256, "package": args.apk.name, "packageSha256": _digest(args.apk),
                     "packageBytes": args.apk.stat().st_size, "builderSha": args.builder_sha, "harnessSha": args.harness_sha})
     work = args.work_directory.resolve()
     work.mkdir(parents=True)
@@ -294,7 +372,7 @@ def _smoke(args, receipt: dict) -> None:
         raise RuntimeError("OpenWrt smoke needs 2 GiB free for the disposable guest")
     staging = work / "storage-input"
     staging.mkdir()
-    receipt.update(_payload_files(args.payload, staging, args.version))
+    receipt.update(_payload_files(args.payload, staging, args.version, target))
     api_key = uuid.uuid4().hex
     _prepare_profile(staging, api_key)
     shutil.copyfile(args.apk, staging / "candidate.apk")
@@ -304,7 +382,7 @@ def _smoke(args, receipt: dict) -> None:
                    cwd=work, check=True, timeout=30)
     ports = _host_ports()
     for boot in (1, 2):
-        with Guest(work, args.receipt.with_name(f"openwrt-console-{boot}.log"), args.accel, ports) as guest:
+        with Guest(work, args.receipt.with_name(f"openwrt-console-{boot}.log"), args.accel, ports, target, uefi) as guest:
             receipt["firmware"] = guest.boot()
             if boot == 1:
                 # The candidate is locally built and unsigned. Keep trust changes confined to this install.
@@ -324,7 +402,18 @@ def _smoke(args, receipt: dict) -> None:
                 if guest.run(f"{APP} settings get network.nickname") != "OpenWrt smoke":
                     raise RuntimeError("The saved profile setting did not survive the guest restart")
             guest.run(f"{APP} >/tmp/emulebb-smoke.log 2>&1 & daemon=$!")
-            stage = _require_service(ports[0], api_key)
+            stage = {"startup": "awaiting-rest"}
+            receipt[f"boot{boot}"] = stage
+            try:
+                stage.update(_require_service(ports[0], api_key))
+            except (OSError, RuntimeError, ValueError) as error:
+                stage.update({"startup": "failed", "startupErrorType": type(error).__name__})
+                try:
+                    stage["startupDiagnostics"] = _startup_diagnostics(guest)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    stage["startupDiagnostics"] = {"available": False}
+                raise
+            stage["startup"] = "rest-ready"
             stage.update(_lan_probe(ports[1], ports[2]))
             stage["processMemoryKiB"] = guest.run("grep -E '^Vm(RSS|HWM):' /proc/$daemon/status")
             _request(ports[0], "/api/v1/app/shutdown", api_key, {"confirmShutdown": True})
@@ -336,7 +425,6 @@ def _smoke(args, receipt: dict) -> None:
                 receipt["removalRetainedProfileAndData"] = True
             guest.shutdown()
             stage["gracefulShutdown"] = True
-            receipt[f"boot{boot}"] = stage
 
 
 def main() -> None:
@@ -346,8 +434,11 @@ def main() -> None:
     for arg in ("version", "builder-sha", "harness-sha"):
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
+    parser.add_argument("--target", choices=TARGETS, default=DEFAULT_TARGET.cpu)
+    parser.add_argument("--uefi", type=Path, help="AArch64 UEFI ROM from the recorded host package")
     args = parser.parse_args()
-    receipt = {"schemaVersion": 1, "version": args.version, "firmwareImage": FIRMWARE, "verdict": "failed"}
+    receipt = {"schemaVersion": 1, "version": args.version,
+               "firmwareImage": TARGETS[args.target].firmware, "verdict": "failed"}
     try:
         _smoke(args, receipt)
         receipt["verdict"] = "guest-basic-smoke"

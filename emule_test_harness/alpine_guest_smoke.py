@@ -141,7 +141,8 @@ apk --no-network add python3 git binutils
 apk list --installed python3 git binutils > "$data/tool-versions"
 test ! -e "/etc/apk/keys/$key"
 cp "$data/candidate/$key" "/etc/apk/keys/$key"
-git config --global --add safe.directory "$data/harness"
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"
 {command}
 """
 

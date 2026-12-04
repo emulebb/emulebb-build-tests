@@ -25,6 +25,43 @@ class OpenWrtSmokeTests(unittest.TestCase):
             "hostfwd=udp:127.0.0.1:14672-192.0.2.15:4672",
         )
 
+    def test_arm64_qemu_command_uses_firmware_and_native_or_emulated_cpu(self):
+        target = smoke.TARGETS["aarch64"]
+        for accel, cpu in (("kvm", "host"), ("tcg", "cortex-a57")):
+            with self.subTest(accel=accel):
+                command = smoke._qemu_command(accel, (14471, 14662, 14672), target, Path("QEMU_EFI.fd"))
+                self.assertEqual(command[0], "qemu-system-aarch64")
+                self.assertEqual(command[command.index("-cpu") + 1], cpu)
+                self.assertIn("virtio-blk-pci,drive=firmware,bootindex=0", command)
+                self.assertIn("virtio-blk-pci,drive=storage", command)
+        self.assertEqual(target.boot_tcg_seconds, 300)
+
+    def test_arm64_rejects_other_machine_or_dynamic_loader(self):
+        target = smoke.TARGETS["aarch64"]
+        elf = "Class: ELF64\nData: 2's complement, little endian\nMachine: AArch64\n"
+        smoke._require_static_elf(elf, target)
+        for unexpected in (elf.replace("AArch64", "ARM"), elf.replace("little", "big"),
+                           elf.replace("ELF64", "ELF32"), elf + "  INTERP\n", elf + "  (NEEDED)\n"):
+            with self.assertRaisesRegex(ValueError, "static little-endian ELF64"):
+                smoke._require_static_elf(unexpected, target)
+
+    def test_rest_readiness_retries_initial_slirp_reset(self):
+        responses = [ConnectionResetError("forward reset"), b'{"meta":{"apiVersion":"v1"},"data":{}}',
+                     smoke.urllib.error.HTTPError(None, 401, "unauthorized", None, None),
+                     b'eMuleBB WebUI <script src="assets/index.js"></script>', b"js"]
+        with (mock.patch.object(smoke, "_request", side_effect=responses),
+              mock.patch.object(smoke.time, "sleep") as sleep):
+            self.assertTrue(smoke._require_service(14471, "synthetic")["authenticatedRest"])
+        sleep.assert_called_once_with(0.5)
+
+    def test_startup_diagnostics_report_only_bounded_facts(self):
+        guest = mock.Mock()
+        guest.run.return_value = "exit=127\nlan\nlog\n"
+        self.assertEqual(smoke._startup_diagnostics(guest), {
+            "daemonRunning": False, "daemonExitCode": 127, "lanAddressPresent": True,
+            "restIpv4SocketListening": False, "daemonLogPresent": True,
+        })
+
     def test_guest_serial_transactions_ignore_terminal_echo_and_require_success(self):
         guest = smoke.Guest(Path("."), Path("guest.log"), "tcg", (14471, 14662, 14672))
         for status in (0, 1):
@@ -98,7 +135,7 @@ class OpenWrtSmokeTests(unittest.TestCase):
                 "source": {"emulebbRust": {"commit": "a" * 40}},
             }
             manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
-            elf = "Class: ELF64\nMachine: Advanced Micro Devices X86-64\n"
+            elf = "Class: ELF64\nData: 2's complement, little endian\nMachine: Advanced Micro Devices X86-64\n"
             with mock.patch.object(smoke.subprocess, "check_output", return_value=elf):
                 receipt = smoke._payload_files(payload, staging, "0.1.0")
             self.assertEqual(receipt["webuiFiles"], 2)

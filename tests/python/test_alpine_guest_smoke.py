@@ -44,6 +44,8 @@ def test_stock_boot_services_dispatch_the_existing_smoke_from_the_overlay(tmp_pa
             assert file.read().decode("utf-8") == script
     assert "apk --no-network add python3 git binutils" in script
     assert "apk --no-network update" in script
+    assert "export GIT_CONFIG_COUNT=1" in script
+    assert 'GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"' in script
     assert "--target-os linux --platform ARM64 --linux-install alpine" in script
     assert "test \"$(cat /etc/alpine-release)\" = 3.24.4" in script
     assert "test \"$(uname -m)\" = aarch64" in script

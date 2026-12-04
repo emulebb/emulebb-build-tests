@@ -1,0 +1,104 @@
+"""Debug TV smoke proves the real TV launcher and app-owned D-pad activation."""
+from types import SimpleNamespace
+
+import pytest
+
+from emule_test_harness.script_modules import load_script_module
+
+
+tv = load_script_module("smoke_android_debug_apk", "smoke-android-debug-apk.py")
+
+
+@pytest.mark.parametrize("fault", [None, "feature", "resolution", "launch"])
+def test_leanback_launch_proves_implicit_activity_resolution(fault):
+    commands = []
+    component = f"{tv.APPLICATION_ID}/.MainActivity"
+
+    def adb(*args):
+        commands.append(args)
+        if "has-feature" in args:
+            stdout = "false" if fault == "feature" else "true"
+        elif "resolve-activity" in args:
+            stdout = "No activity found" if fault == "resolution" else f"priority=0\n{component}\n"
+        else:
+            stdout = "Status: timeout" if fault == "launch" else f"Status: ok\nActivity: {component}\n"
+        return SimpleNamespace(stdout=stdout)
+
+    if fault:
+        with pytest.raises(RuntimeError):
+            tv.launch_leanback(adb)
+        assert sum("am" in cmd for cmd in commands) == (fault == "launch")
+    else:
+        assert tv.launch_leanback(adb) == component
+        for action in commands[1:]:
+            assert "-n" not in action and action[-2:] == ("-p", tv.APPLICATION_ID)
+            assert tv.LEANBACK_CATEGORY in action
+
+
+@pytest.mark.parametrize("fault", [None, "foreign-window", "ambiguous-focus", "disabled"])
+def test_dpad_center_requires_an_enabled_owned_focused_control(monkeypatch, fault):
+    commands = []
+    target = f"{tv.APPLICATION_ID}:id/start_service"
+
+    def elements():
+        control = {"resource-id": target, "focused": "true", "enabled": "true", "clickable": "true"}
+        if fault == "ambiguous-focus":
+            return [control, dict(control)]
+        if fault == "disabled":
+            control["enabled"] = "false"
+        if fault is None and not commands:
+            return [{"resource-id": f"{tv.APPLICATION_ID}:id/save_settings", "focused": "true"}]
+        return [control]
+
+    monkeypatch.setattr(tv.time, "sleep", lambda _seconds: None)
+    ui = SimpleNamespace(elements=elements, hierarchy_owner="mixed" if fault == "foreign-window" else "owned",
+                         shell=lambda *args: commands.append(args))
+    if fault:
+        with pytest.raises(RuntimeError):
+            tv.dpad_activate(ui, "start_service")
+        assert not commands
+    else:
+        tv.dpad_activate(ui, "start_service")
+        assert commands == [
+            ("input", "dpad", "keyevent", "KEYCODE_DPAD_UP"),
+            ("input", "dpad", "keyevent", "KEYCODE_DPAD_CENTER"),
+        ]
+
+
+def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch):
+    key = "a" * 64
+    identity = {"version": "synthetic"}
+    events = []
+    ui = SimpleNamespace(wait_state=lambda phase, **kwargs: events.append((phase, kwargs["observe_only"])),
+                         find=lambda *args, **kwargs: pytest.fail("TV must not read the masked UI field"),
+                         shell=lambda *args: events.append(args), path="/owned-ui.xml")
+
+    def adb(*args):
+        if args[:2] == ("exec-out", "run-as"):
+            assert args[-1] == tv.PROFILE_SETTINGS
+            return SimpleNamespace(stdout=f'[rest]\napi_key = "{key}"\n')
+        events.append(args)
+        return SimpleNamespace(stdout="49152")
+
+    def request(port, path, credential=None):
+        assert port == 49152
+        if ("activate", "stop_service") in events:
+            raise ConnectionError("Stopped")
+        if path == "/":
+            return 200, b"<html>"
+        assert path == "/api/v1/app"
+        return (200, b"{}") if credential == key else (401, b"")
+
+    monkeypatch.setattr(tv, "ProductionUi", lambda *a, **k: ui)
+    monkeypatch.setattr(tv, "dpad_activate", lambda selected, control: events.append(("activate", control)))
+    monkeypatch.setattr(tv, "_request", request)
+    monkeypatch.setattr(tv, "_app_identity", lambda _document, expected: events.append(("identity", expected)))
+    monkeypatch.setattr(tv, "_require_app_managed_storage", lambda port, credential: events.append(
+        ("app-managed", port, credential == key)))
+    tv.smoke_expanded_daemon(adb, identity, tv_dpad=True)
+    assert events == [
+        ("Stopped", True), ("forward", "--no-rebind", "tcp:0", "tcp:20017"),
+        ("activate", "start_service"), ("Running", True), ("identity", identity),
+        ("app-managed", 49152, True), ("activate", "stop_service"), ("Stopped", True),
+        ("forward", "--remove", "tcp:49152"), ("rm", "-f", "/owned-ui.xml"),
+    ]
