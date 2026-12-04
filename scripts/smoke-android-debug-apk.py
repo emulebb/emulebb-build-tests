@@ -18,7 +18,7 @@ from emule_test_harness.android_adb_failure import AdbOperationFailure
 from emule_test_harness.android_apk_device import existing_adb_server_version
 from emule_test_harness.android_apk_lifecycle import (
     APPLICATION_ID, SETUP_SERVICE_PHASES, ProductionUi, _initial_visibility_facts,
-    _request, _require_app_managed_storage, admit_debug_payload,
+    _request, _require_storage_defaults, admit_debug_payload,
 )
 from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
@@ -186,7 +186,7 @@ def _tv_initial_status(adb, ui):
     }
 
 
-def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, startup_evidence=None):
+def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, api=None, startup_evidence=None):
     """Exercise startup and shutdown through the app's own controls on an owned guest."""
     ui = ProductionUi(lambda *command: _ui_command(adb, *command), prefix=())
 
@@ -211,6 +211,10 @@ def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, startup_evidence=None
     port = int(forwarded)
     try:
         if tv_dpad:
+            if "use_app_storage" in ui.inspect():
+                dpad_activate(ui, "use_app_storage")
+                if startup_evidence is not None:
+                    startup_evidence["appStorageSelected"] = True
             dpad_activate(ui, "start_service")
         else:
             ui.click("start_service")
@@ -223,9 +227,13 @@ def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, startup_evidence=None
         if status != 200 or b"<html" not in body.lower():
             raise RuntimeError("Debug app did not serve its bundled WebUI")
         if tv_dpad:
-            _require_app_managed_storage(port, key)
+            _require_storage_defaults(port, key)
             dpad_activate(ui, "stop_service")
         else:
+            if api == 30:
+                _require_storage_defaults(port, key, shared_exchange=True)
+            elif api in (28, 29):
+                _require_storage_defaults(port, key)
             ui.click("stop_service")
         wait_state("Stopped")
         try:
@@ -330,7 +338,7 @@ def main() -> int:
             time.sleep(1)
         if args.min_sdk == 28:
             stage = "daemon-lifecycle"
-            smoke_expanded_daemon(adb, package["buildIdentity"], tv_dpad=args.tv_dpad,
+            smoke_expanded_daemon(adb, package["buildIdentity"], tv_dpad=args.tv_dpad, api=api,
                                   startup_evidence=startup)
         if args.tv_dpad:
             tv_evidence.update(launcherCategory=LEANBACK_CATEGORY, startControl="start_service",

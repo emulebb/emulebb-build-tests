@@ -245,12 +245,14 @@ def test_debug_profile_diagnostics_use_quoted_shell_builtins():
                         "applicationProcessPresent": True}
 
 
-def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch):
+@pytest.mark.parametrize("storage_choice", [False, True])
+def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch, storage_choice):
     key = "a" * 64
     identity = {"version": "synthetic"}
     events = []
     ui = SimpleNamespace(find=lambda *args, **kwargs: pytest.fail("TV must not read the masked UI field"),
-                         shell=lambda *args: events.append(args), path="/owned-ui.xml")
+                         shell=lambda *args: events.append(args), path="/owned-ui.xml",
+                         inspect=lambda: {"use_app_storage": {}} if storage_choice else {})
 
     def adb(*args):
         if args[:2] == ("exec-out", "run-as"):
@@ -273,11 +275,14 @@ def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch
     monkeypatch.setattr(tv, "dpad_activate", lambda selected, control: events.append(("activate", control)))
     monkeypatch.setattr(tv, "_request", request)
     monkeypatch.setattr(tv, "_app_identity", lambda _document, expected: events.append(("identity", expected)))
-    monkeypatch.setattr(tv, "_require_app_managed_storage", lambda port, credential: events.append(
+    monkeypatch.setattr(tv, "_require_storage_defaults", lambda port, credential: events.append(
         ("app-managed", port, credential == key)))
-    tv.smoke_expanded_daemon(adb, identity, tv_dpad=True)
+    evidence = {}
+    tv.smoke_expanded_daemon(adb, identity, tv_dpad=True, startup_evidence=evidence)
+    assert evidence.get("appStorageSelected", False) is storage_choice
     assert events == [
         ("Stopped", True), ("forward", "--no-rebind", "tcp:0", "tcp:20017"),
+        *([("activate", "use_app_storage")] if storage_choice else []),
         ("activate", "start_service"), ("Running", True), ("identity", identity),
         ("app-managed", 49152, True), ("activate", "stop_service"), ("Stopped", True),
         ("forward", "--remove", "tcp:49152"), ("rm", "-f", "/owned-ui.xml"),

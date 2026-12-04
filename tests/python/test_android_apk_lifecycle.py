@@ -587,7 +587,7 @@ def test_signed_older_guest_executes_only_its_contract(tmp_path, monkeypatch, ap
 def test_api29_rejects_public_defaults_even_after_authentication(tmp_path, monkeypatch):
     peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True)
     peer.api, peer.storage_defaults = 29, False
-    with pytest.raises(RuntimeError, match="defaults are not app-managed"):
+    with pytest.raises(RuntimeError, match="storage mode|temporary storage is not app-managed"):
         subject.exercise(peer.command, admitted, report_dir=tmp_path, universal_api28=True)
     receipt = json.loads((tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8"))
     assert receipt["status"] == "failed" and receipt["failure"]["stage"] == "app-managed-storage"

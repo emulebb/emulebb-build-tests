@@ -823,14 +823,14 @@ def _request(port: int, path: str, key: str | None = None) -> tuple[int, bytes]:
         connection.close()
 
 
-def _require_app_managed_storage(port: int, key: str) -> None:
-    """Read fresh storage defaults through authenticated REST, without reading private files."""
+def _require_storage_defaults(port: int, key: str, *, shared_exchange: bool = False) -> None:
+    """Verify fresh Android storage defaults through authenticated REST."""
     def read(path):
         status, raw = _request(port, path, key)
         document = json.loads(raw) if status == 200 else None
         if (not isinstance(document, dict) or not isinstance(document.get("meta"), dict)
                 or document["meta"].get("apiVersion") != "v1"):
-            raise RuntimeError("APK app-managed storage did not return the authenticated REST envelope")
+            raise RuntimeError("APK storage defaults did not return the authenticated REST envelope")
         return document
 
     settings = read("/api/v1/settings").get("data")
@@ -840,14 +840,16 @@ def _require_app_managed_storage(port: int, key: str) -> None:
     rows = roots.get("data")
     if (not isinstance(storage, dict) or not isinstance(rows, list) or len(rows) > 10
             or roots["meta"].get("hasMore") is not False or roots["meta"].get("nextCursor") is not None):
-        raise RuntimeError("APK app-managed storage did not return complete fresh storage defaults")
+        raise RuntimeError("APK did not return complete fresh storage defaults")
     bases = (f"/storage/emulated/0/Android/data/{APPLICATION_ID}/files",
              f"/data/user/0/{APPLICATION_ID}/files", f"/data/data/{APPLICATION_ID}/files")
+    if not any(storage.get("tempDirectory") == base + "/transfers" for base in bases):
+        raise RuntimeError("APK fresh temporary storage is not app-managed")
+    exchange_bases = ("/storage/emulated/0/Download/eMuleBB",) if shared_exchange else bases
     if not any(storage.get("incomingDirectory") == base + "/Incoming"
-               and storage.get("tempDirectory") == base + "/transfers"
                and any(isinstance(row, dict) and row.get("path") == base + "/Shared" and row.get("managed") is False
-                       for row in rows) for base in bases):
-        raise RuntimeError("APK fresh incoming, temporary, and shared defaults are not app-managed")
+                       for row in rows) for base in exchange_bases):
+        raise RuntimeError("APK fresh incoming and shared folders differ from the selected storage mode")
 
 
 def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
@@ -1146,7 +1148,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         passed("authenticated-source-bound-readiness")
         if api < 30:
             setup_stage = "app-managed-storage"
-            _require_app_managed_storage(port, key)
+            _require_storage_defaults(port, key)
             passed("app-managed-storage-defaults")
         setup_stage = "bundled-webui"
         status, body = _request(port, "/")
@@ -1212,7 +1214,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
                 click("start_service")
                 wait_state("Running")
                 authenticated()
-                _require_app_managed_storage(port, key)
+                _require_storage_defaults(port, key)
             click("stop_service")
             wait_state("Stopped")
             assert_listener_stopped()
