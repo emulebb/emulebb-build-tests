@@ -22,11 +22,37 @@ class OpenWrtSmokeTests(unittest.TestCase):
         netdev = command[command.index("-netdev") + 1]
         self.assertEqual(
             netdev,
-            "user,id=lan,restrict=on,net=192.0.2.0/24,host=192.0.2.2,"
+            "user,id=lan,restrict=off,ipv6=off,net=192.0.2.0/24,host=192.0.2.2,"
             "hostfwd=tcp:127.0.0.1:14471-192.0.2.15:4711,"
             "hostfwd=tcp:127.0.0.1:14662-192.0.2.15:4662,"
             "hostfwd=udp:127.0.0.1:14672-192.0.2.15:4672",
         )
+
+    def test_isolated_host_network_checks_both_route_families_and_privileges(self):
+        flags = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+        status = "NoNewPrivs: 1\n" + "".join(f"{flag}: 00\n" for flag in flags)
+        ipv4 = [{"dev": "lo", "dst": "127.0.0.0/8"}, {"dev": "lo", "dst": "127.0.0.1"}]
+        ipv6 = [{"dev": "lo", "dst": "::1"}]
+        for devices, process_status, v4, v6, failure in (
+            (["lo"], status, ipv4, ipv6, None),
+            (["lo", "eth0"], status, ipv4, ipv6, "only loopback"),
+            (["lo"], status.replace("NoNewPrivs: 1", "NoNewPrivs: 0"), ipv4, ipv6, "no_new_privs"),
+            (["lo"], status.replace("CapBnd: 00", "CapBnd: 01"), ipv4, ipv6, "no_new_privs"),
+            (["lo"], status, ipv4 + [{"dev": "lo", "dst": "default"}], ipv6, "non-loopback route"),
+            (["lo"], status, ipv4, ipv6 + [{"dev": "lo", "dst": "2001:db8::/32"}], "non-loopback route"),
+        ):
+            with (self.subTest(failure=failure, v4=v4, v6=v6),
+                  mock.patch.object(smoke.socket, "if_nameindex", return_value=list(enumerate(devices, 1))),
+                  mock.patch.object(smoke.Path, "read_text", return_value=process_status),
+                  mock.patch.object(smoke.os, "geteuid", return_value=1000, create=True),
+                  mock.patch.object(smoke.subprocess, "check_output",
+                                    side_effect=(json.dumps(v4), json.dumps(v6))) as routes):
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, failure):
+                        smoke._require_isolated_host_network()
+                else:
+                    smoke._require_isolated_host_network()
+                    self.assertEqual([call.args[0][2] for call in routes.call_args_list], ["-4", "-6"])
 
     def test_arm64_qemu_command_uses_firmware_and_native_or_emulated_cpu(self):
         target = smoke.TARGETS["aarch64"]
@@ -160,6 +186,7 @@ class OpenWrtSmokeTests(unittest.TestCase):
                 mock.patch.dict(smoke.TARGETS, {target.cpu: target}),
                 mock.patch.object(smoke.platform, "system", return_value="Linux"),
                 mock.patch.object(smoke.platform, "machine", return_value=target.cpu),
+                mock.patch.object(smoke, "_require_isolated_host_network"),
                 mock.patch.object(smoke.shutil, "which", return_value="present"),
                 mock.patch.object(smoke.shutil, "disk_usage", return_value=SimpleNamespace(free=3 * 1024**3)),
                 mock.patch.object(smoke.subprocess, "check_output", return_value="QEMU version"),

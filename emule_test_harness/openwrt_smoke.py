@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 import gzip
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,26 @@ def _host_ports() -> tuple[int, int, int]:
         return rest.getsockname()[1], ed2k.getsockname()[1], kad.getsockname()[1]
 
 
+def _require_isolated_host_network() -> None:
+    """Require an unprivileged network namespace with only loopback routes."""
+    if [name for _, name in socket.if_nameindex()] != ["lo"]:
+        raise RuntimeError("OpenWrt smoke requires a host network namespace with only loopback")
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    caps = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+    if (os.geteuid() == 0 or status.get("NoNewPrivs", "").strip() != "1"
+            or any(int(status.get(name, "1"), 16) for name in caps)):
+        raise RuntimeError("OpenWrt smoke requires an unprivileged host process with no_new_privs")
+    for family, allowed in (("-4", "127.0.0.0/8"), ("-6", "::1/128")):
+        routes = json.loads(subprocess.check_output(
+            ["ip", "-j", family, "route", "show", "table", "all"], text=True, timeout=10,
+        ))
+        for route in routes:
+            destination = route.get("dst", "default")
+            if (route.get("dev") != "lo" or "gateway" in route or "via" in route or "nexthops" in route
+                    or destination == "default" or not ipaddress.ip_network(destination).subnet_of(ipaddress.ip_network(allowed))):
+                raise RuntimeError("OpenWrt smoke host network namespace has a non-loopback route")
+
+
 def _qemu_command(accel: str, ports: tuple[int, int, int], target: Target = DEFAULT_TARGET,
                   uefi: Path | None = None) -> list[str]:
     forwards = ",".join(
@@ -99,7 +120,7 @@ def _qemu_command(accel: str, ports: tuple[int, int, int], target: Target = DEFA
         "-smp", "2", "-m", str(MEMORY_MIB), "-no-reboot",
         "-display", "none", "-monitor", "none", "-serial", "stdio", *drives,
         "-device", "virtio-net-pci,netdev=lan",
-        "-netdev", f"user,id=lan,restrict=on,net=192.0.2.0/24,host=192.0.2.2,{forwards}",
+        "-netdev", f"user,id=lan,restrict=off,ipv6=off,net=192.0.2.0/24,host=192.0.2.2,{forwards}",
     ]
 
 
@@ -255,7 +276,7 @@ def _prepare_profile(staging: Path, api_key: str) -> None:
 def _configure_daemon(guest: Guest) -> None:
     values = {
         "network.nickname": "OpenWrt smoke",
-        # The daemon starts both listeners through auto-connect. SLIRP restricts guest egress.
+        # Auto-connect starts both listeners within the loopback-only host namespace.
         "network.autoConnect": "true", "network.ed2kEnabled": "true", "network.kadEnabled": "true",
         "network.nat.enabled": "false", "network.p2p.bindIp": ADDRESS,
         "network.p2p.tcpPort": str(TCP), "network.p2p.udpPort": str(UDP),
@@ -354,6 +375,10 @@ def _smoke(args, receipt: dict) -> None:
     target = TARGETS[args.target]
     if platform.system() != "Linux" or platform.machine() != target.cpu:
         raise RuntimeError(f"OpenWrt smoke requires a native Linux {target.cpu} host")
+    # Restricted SLIRP drops the guest's forwarded UDP reply. The isolated host namespace
+    # denies egress for QEMU itself while preserving real TCP and UDP host forwards.
+    _require_isolated_host_network()
+    receipt["hostNetworkIsolation"] = "loopback-only-network-namespace-no-new-privs"
     qemu = f"qemu-system-{target.cpu}"
     uefi = args.uefi.resolve(strict=True) if args.uefi else None
     if target.cpu == "aarch64":
