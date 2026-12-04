@@ -221,12 +221,25 @@ def test_trusted_case_contract_rejects_implicit_or_future_api_coverage(api):
         subject.required_apk_cases(api)
 
 
+@pytest.mark.parametrize("api", [28, 29, 30])
+def test_older_case_contract_is_explicit_and_keeps_the_phone_permission_case(api):
+    cases = subject.required_apk_cases(api, universal_api28=True)
+    assert cases == {
+        "installed-apk-identity", "fresh-setup", "authenticated-source-bound-readiness", "bundled-webui",
+        "graceful-stop", "restart",
+        "all-files-denial-and-runtime-revocation" if api == 30 else "app-managed-storage-defaults",
+    }
+    for modern_api in subject.SUPPORTED_ANDROID_APIS:
+        assert subject.required_apk_cases(modern_api, universal_api28=True) == subject.required_apk_cases(modern_api)
+
+
 def payload(tmp_path, mutate=lambda value: None):
     apk = tmp_path / "application.apk"
     apk.write_bytes(b"synthetic signed APK")
     value = {"schema": "emulebb.android.apk-package/2", "status": "passed",
              "source": {"emulebbRust": {"commit": SOURCE}}, "applicationId": subject.APPLICATION_ID,
              "minSdk": 31, "targetSdk": 37, "debug": False, "versionCode": 42,
+             "abis": list(subject.PRODUCTION_ABIS),
              "buildIdentity": {"sourceRevision": SOURCE, "version": "0.1.0-test", "channel": "development"},
              "signerSha256": "b" * 64,
              "apk": {"path": apk.name, "sizeBytes": apk.stat().st_size,
@@ -253,10 +266,66 @@ def test_debug_smoke_admits_only_the_requested_abi_and_signer(tmp_path):
     options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
     admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi="arm64-v8a", **options)
     assert admitted["abis"] == ["arm64-v8a"]
-    with pytest.raises(RuntimeError, match="selected single ABI"):
+    with pytest.raises(RuntimeError, match="selected APK ABIs"):
         subject.admit_debug_payload(tmp_path, "manifest.json", abi="x86_64", **options)
     with pytest.raises(RuntimeError, match="production release"):
         subject.admit_payload(tmp_path, "manifest.json", **options)
+
+
+def test_api28_armv7_debug_admission_preserves_the_production_sdk_gate(tmp_path):
+    digest = payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=["armeabi-v7a"]))
+    options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
+    admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi="armeabi-v7a", min_sdk=28, **options)
+    assert admitted["minSdk"] == 28
+    with pytest.raises(ValueError, match="SDK floor"):
+        subject.admit_debug_payload(tmp_path, "manifest.json", abi="armeabi-v7a", **options)
+
+    options["manifest_sha256"] = payload(tmp_path, lambda value: value.update(minSdk=28))
+    with pytest.raises(RuntimeError, match="selected signed Android build"):
+        subject.admit_payload(tmp_path, "manifest.json", **options)
+
+
+@pytest.mark.parametrize("abi", subject.TV_DEVELOPMENT_ABIS)
+def test_api28_universal_debug_smoke_requires_the_complete_abi_inventory(tmp_path, abi):
+    def create(abis):
+        return payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=list(abis)))
+
+    def admit(digest, universal_tv):
+        return subject.admit_debug_payload(tmp_path, "manifest.json", source_sha=SOURCE, manifest_sha256=digest,
+                                           expected_cert_sha256="b" * 64, abi=abi, min_sdk=28,
+                                           universal_tv=universal_tv)
+
+    all_abis = create(subject.TV_DEVELOPMENT_ABIS)
+    assert admit(all_abis, True)["abis"] == list(subject.TV_DEVELOPMENT_ABIS)
+    with pytest.raises(RuntimeError, match="selected APK ABIs"):
+        admit(all_abis, False)
+    with pytest.raises(RuntimeError, match="selected APK ABIs"):
+        admit(create((abi,)), True)
+
+
+def universal_payload(tmp_path, **changes):
+    return payload(tmp_path, lambda value: value.update({"minSdk": 28, "abis": list(subject.TV_DEVELOPMENT_ABIS), **changes}))
+
+
+def test_signed_universal_api28_admission_requires_trusted_opt_in(tmp_path):
+    digest = universal_payload(tmp_path)
+    options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
+    with pytest.raises(RuntimeError, match="selected signed Android build"):
+        subject.admit_payload(tmp_path, "manifest.json", **options)
+    admitted = subject.admit_payload(tmp_path, "manifest.json", universal_api28=True, **options)
+    assert admitted["minSdk"] == 28 and admitted["abis"] == list(subject.TV_DEVELOPMENT_ABIS)
+    (tmp_path / "application.apk").write_bytes(b"synthetic signed apK")
+    with pytest.raises(RuntimeError, match="payload hash differs"):
+        subject.admit_payload(tmp_path, "manifest.json", universal_api28=True, **options)
+
+
+@pytest.mark.parametrize("changes", [{"minSdk": 31}, {"abis": list(subject.PRODUCTION_ABIS)},
+                                    {"debug": True}, {"signerSha256": "c" * 64}])
+def test_signed_universal_api28_rejects_incomplete_contract(tmp_path, changes):
+    digest = universal_payload(tmp_path, **changes)
+    with pytest.raises(RuntimeError, match="selected signed Android build|trusted certificate"):
+        subject.admit_payload(tmp_path, "manifest.json", source_sha=SOURCE, manifest_sha256=digest,
+                              expected_cert_sha256="b" * 64, universal_api28=True)
 
 
 @pytest.mark.parametrize("field,value", [("schema", "emulebb.android.apk-package/1"),
@@ -387,6 +456,9 @@ class Guest:
         self.local_allowed = True
         self.desired = False
         self.api = 37
+        self.guest_abi = self.installed_abi = "x86_64"
+        self.storage_root = f"/storage/emulated/0/Android/data/{subject.APPLICATION_ID}/files"
+        self.storage_defaults = True
         self.doze_state = "IDLE"
         self.pending_link = ""
         self.pending_error = ""
@@ -415,6 +487,8 @@ class Guest:
             return "Physical size: 1080x1920"
         if args == ("shell", "getprop", "ro.build.version.sdk"):
             return str(self.api)
+        if args == ("shell", "getprop", "ro.product.cpu.abi"):
+            return self.guest_abi
         if args == ("shell", "dumpsys", "deviceidle", "get", "deep"):
             return self.doze_state
         if args == ("shell", "sh", "-c", subject.shlex.quote(subject.POWER_WAKEFULNESS_SCRIPT)):
@@ -432,7 +506,8 @@ class Guest:
         if args[:3] == ("shell", "pm", "path"):
             return "package:/data/app/synthetic/base.apk"
         if args == ("shell", "dumpsys", "package", subject.APPLICATION_ID):
-            return "Package [org.emulebb.android]\n  versionCode=" + str(self.payload["versionCode"]) + " minSdk=31 targetSdk=37\n"
+            return (f"Package [org.emulebb.android]\n  versionCode={self.payload['versionCode']} "
+                    f"minSdk={self.payload['minSdk']} targetSdk=37\n  primaryCpuAbi={self.installed_abi}\n")
         if args[:2] == ("shell", "sha256sum"):
             return self.payload["apk"]["sha256"] + " /data/app/synthetic/base.apk"
         if args[:2] == ("shell", "cat"):
@@ -466,22 +541,81 @@ class Guest:
         if key is None:
             return (200 if self.allow_unauthenticated else 401), b"{}"
         assert key == self.key
+        if path == "/api/v1/settings":
+            incoming = self.storage_root if self.storage_defaults else "/storage/emulated/0/Download/eMuleBB"
+            return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {"effective": {"storage": {
+                "incomingDirectory": incoming + "/Incoming", "tempDirectory": self.storage_root + "/transfers",
+            }}}}).encode()
+        if path == "/api/v1/library/roots?limit=10":
+            return 200, json.dumps({"meta": {"apiVersion": "v1", "hasMore": False, "nextCursor": None},
+                                   "data": [{"managed": False, "path": self.storage_root + "/Shared"}]}).encode()
         return 200, json.dumps({"meta": {"apiVersion": "v1"},
                                 "data": {"name": "eMuleBB", "apiVersion": "v1",
                                          "sourceRevision": SOURCE, "version": "0.1.0-test",
                                          "channel": "development", "lifecycle": {"state": "running"}}}).encode()
 
 
-def guest(tmp_path, monkeypatch):
-    digest = payload(tmp_path)
+def guest(tmp_path, monkeypatch, *, universal_api28=False):
+    digest = universal_payload(tmp_path) if universal_api28 else payload(tmp_path)
     admitted = subject.admit_payload(tmp_path, "manifest.json", source_sha=SOURCE, manifest_sha256=digest,
-                                     expected_cert_sha256="b" * 64)
+                                     expected_cert_sha256="b" * 64, universal_api28=universal_api28)
     peer = Guest(admitted)
     monkeypatch.setattr(subject, "_request", peer.request)
     clock = [0.0]
     monkeypatch.setattr(subject.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(subject.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     return peer, admitted
+
+
+@pytest.mark.parametrize("api", [28, 29, 30])
+def test_signed_older_guest_executes_only_its_contract(tmp_path, monkeypatch, api):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True)
+    peer.api = api
+    result = subject.exercise(peer.command, admitted, report_dir=tmp_path, universal_api28=True)
+    required = subject.required_apk_cases(api, universal_api28=True)
+    assert result["status"] == "passed" and result["runtimeExecution"] == "executed"
+    assert result["qualificationMode"] == "older-api-basic" and result["androidApiLevel"] == api
+    assert result["runtimeAbi"] == "x86_64" and result["installedAbi"] == "x86_64"
+    assert result["localTransfer"] == result["fileLinks"] == "not-run" and "endurance" not in result
+    assert {case["name"] for case in result["cases"]} == required
+    operations = [args[-1] for args in peer.calls if "MANAGE_EXTERNAL_STORAGE" in args]
+    assert operations == (["allow", "deny", "allow", "deny", "allow"] if api == 30 else [])
+    receipt = (tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8")
+    assert peer.key not in receipt and peer.storage_root not in receipt
+
+
+def test_api29_rejects_public_defaults_even_after_authentication(tmp_path, monkeypatch):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True)
+    peer.api, peer.storage_defaults = 29, False
+    with pytest.raises(RuntimeError, match="storage mode|temporary storage is not app-managed"):
+        subject.exercise(peer.command, admitted, report_dir=tmp_path, universal_api28=True)
+    receipt = json.loads((tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "failed" and receipt["failure"]["stage"] == "app-managed-storage"
+    assert "app-managed-storage-defaults" not in {case["name"] for case in receipt["cases"]}
+
+
+@pytest.mark.parametrize("wrong_field", ["guest_abi", "installed_abi"])
+def test_older_signed_guest_cannot_claim_an_unexecuted_abi(tmp_path, monkeypatch, wrong_field):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True)
+    peer.api = 28
+    setattr(peer, wrong_field, "armeabi-v7a")
+    with pytest.raises(RuntimeError, match="do not match the selected runtime ABI"):
+        subject.exercise(peer.command, admitted, report_dir=tmp_path, universal_api28=True)
+    receipt = json.loads((tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8"))
+    assert receipt["runtimeExecution"] == "not-run" and "runtimeAbi" not in receipt
+
+
+def test_modern_universal_guest_cannot_select_the_older_basic_contract(tmp_path, monkeypatch):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True)
+    with pytest.raises(ValueError, match="requires its full transfer and file-link cases"):
+        subject.exercise(peer.command, admitted, report_dir=tmp_path, universal_api28=True)
+
+
+def test_signed_universal_exercise_requires_the_trusted_opt_in(tmp_path, monkeypatch):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True)
+    with pytest.raises(ValueError, match="explicit universal production contract"):
+        subject.exercise(peer.command, admitted, report_dir=tmp_path)
+    assert not peer.calls
 
 
 def test_transient_delayed_restart_after_task_manager_stop_cannot_pass_stopped_observation(tmp_path, monkeypatch):
@@ -871,9 +1005,10 @@ def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmat
 
 
 @pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
-def test_full_official_path_matches_source_owned_case_contract(tmp_path, monkeypatch, api):
+@pytest.mark.parametrize("universal_api28", [False, True])
+def test_full_official_path_matches_source_owned_case_contract(tmp_path, monkeypatch, api, universal_api28):
     from emule_test_harness import android_apk_peer, rust_local_ed2k, rust_webui_live_proof
-    peer, admitted = guest(tmp_path, monkeypatch)
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=universal_api28)
     peer.api = api
     digest = "d" * 64
     monkeypatch.setattr(android_apk_peer, "transfer_proof", lambda *args, **kwargs: {
@@ -882,8 +1017,11 @@ def test_full_official_path_matches_source_owned_case_contract(tmp_path, monkeyp
     monkeypatch.setattr(rust_local_ed2k, "request_json", lambda *args, **kwargs: {"data": [], "meta": {"hasMore": False, "nextCursor": None}})
     monkeypatch.setattr(rust_webui_live_proof, "run_file_link_browser_proof", lambda **kwargs: {"status": "passed"})
     result = subject.exercise(peer.command, admitted, report_dir=tmp_path, peer_payload={},
-                              rust_source=tmp_path, adb="adb", child={}, qualify_file_links=True)
+                              rust_source=tmp_path, adb="adb", child={}, qualify_file_links=True,
+                              universal_api28=universal_api28)
     assert result["status"] == "passed"
+    if universal_api28:
+        assert result["qualificationMode"] == "modern-full" and result["runtimeAbi"] == "x86_64"
     assert {case["name"] for case in result["cases"]} == subject.required_apk_cases(api)
     assert len(result["cases"]) == len(subject.required_apk_cases(api))
 

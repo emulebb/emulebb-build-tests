@@ -121,10 +121,72 @@ def test_apk_qualification_needs_independent_certificate_before_guest_execution(
     assert not arguments["report_dir"].exists()
 
 
+@pytest.mark.parametrize(("bad_input", "message"), [
+    ({"universal_api28": False}, "API 31–37 guest"),
+    ({"apk_source_sha": None, "apk_manifest_sha256": None, "apk_manifest_name": None,
+      "expected_cert_sha256": None}, "selected signed APK"),
+    ({"page_size": 16384}, "4K guest"),
+    ({"apk_peer_manifest_sha256": "d" * 64}, "without peer or endurance inputs"),
+    ({"apk_rust_source": Path("/synthetic-source")}, "without peer or endurance inputs"),
+    ({"apk_soak_seconds": 60}, "without peer or endurance inputs"),
+])
+def test_older_apk_preflight_rejects_inputs_outside_the_trusted_contract(isolated, monkeypatch, bad_input, message):
+    arguments, _ = isolated
+    arguments.update(api=28, page_size=4096, universal_api28=True, apk_source_sha="a" * 40,
+                     apk_manifest_sha256="b" * 64, apk_manifest_name="synthetic.apk.manifest.json",
+                     expected_cert_sha256="c" * 64)
+    arguments.update(bad_input)
+    spawn = Mock(side_effect=AssertionError("must not spawn"))
+    monkeypatch.setattr(subject.subprocess, "run", spawn)
+    with pytest.raises(ValueError, match=message):
+        subject.probe_guest(**arguments)
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("universal_api28", [False, True])
+def test_modern_apk_keeps_its_peer_prerequisite(isolated, monkeypatch, universal_api28):
+    from emule_test_harness import android_apk_lifecycle
+
+    arguments, _ = isolated
+    arguments.update(apk_source_sha="a" * 40, apk_manifest_sha256="b" * 64,
+                     apk_manifest_name="synthetic.apk.manifest.json", expected_cert_sha256="c" * 64,
+                     universal_api28=universal_api28)
+    monkeypatch.setattr(android_apk_lifecycle, "admit_payload", Mock(return_value={"buildIdentity": {}}))
+    spawn = Mock(side_effect=AssertionError("must not spawn"))
+    monkeypatch.setattr(subject.subprocess, "run", spawn)
+    with pytest.raises(ValueError, match="requires its source-bound native peer"):
+        subject.probe_guest(**arguments)
+    spawn.assert_not_called()
+
+
 @pytest.mark.parametrize("outcome", ["success", "guest-mismatch", "exit", "timeout", "capture", "adb-start",
-                                    "cleanup", "late-capture", "transient-adb", "tls-success", "tls-failure", "tls-shell-binary", "tls-adb-failure"])
+                                    "cleanup", "late-capture", "transient-adb", "tls-success", "tls-failure", "tls-shell-binary",
+                                    "tls-adb-failure", "apk-api28", "apk-api29", "apk-api30", "apk-wrong-api",
+                                    "apk-modern", "apk-legacy"])
 def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, outcome):
     arguments, _ = isolated
+    apk_scope = None
+    if outcome.startswith("apk-"):
+        from emule_test_harness import android_apk_lifecycle, android_apk_peer, rust_webui_live_proof
+
+        api = {"apk-api28": 28, "apk-api29": 29, "apk-api30": 30, "apk-wrong-api": 28}.get(outcome, 37)
+        older = api < 31
+        arguments.update(api=api, page_size=4096 if older else 16384, universal_api28=outcome != "apk-legacy",
+                         apk_source_sha="a" * 40, apk_manifest_sha256="b" * 64,
+                         apk_manifest_name="synthetic.apk.manifest.json", expected_cert_sha256="c" * 64)
+        if not older:
+            arguments.update(apk_peer_manifest_sha256="d" * 64, apk_rust_source=arguments["output_root"].parent)
+        signed = {"buildIdentity": {"sourceRevision": "a" * 40}}
+        peer = {"syntheticPeer": True}
+        admit = Mock(return_value=signed)
+        admit_peer = Mock(return_value=peer)
+        browser = Mock()
+        apk_proof = Mock(return_value={"status": "passed", "runtimeAbi": "x86_64"})
+        monkeypatch.setattr(android_apk_lifecycle, "admit_payload", admit)
+        monkeypatch.setattr(android_apk_lifecycle, "exercise", apk_proof)
+        monkeypatch.setattr(android_apk_peer, "admit_peer", admit_peer)
+        monkeypatch.setattr(rust_webui_live_proof, "require_file_link_browser", browser)
+        apk_scope = "apk-basic" if older else "apk-lifecycle"
     if outcome.startswith("tls-"):
         arguments.update(tls_source_sha="1" * 40, tls_manifest_sha256="2" * 64)
         monkeypatch.setattr(subject, "_tls_payload", lambda *args, **kwargs: {"synthetic": True})
@@ -162,7 +224,8 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     monkeypatch.setattr(subject.time, "sleep", lambda seconds: None)
     clock = iter([0, 1 if outcome == "transient-adb" else 301])
     monkeypatch.setattr(subject.time, "monotonic", lambda: next(clock))
-    by_property = {"ro.build.version.sdk": "37", "ro.build.version.codename": "REL",
+    by_property = {"ro.build.version.sdk": "29" if outcome == "apk-wrong-api" else str(arguments["api"]),
+                   "ro.build.version.codename": "REL",
                    "ro.product.cpu.abilist64": "x86_64", "ro.kernel.qemu": "1",
                    "-m": "x86_64"}
 
@@ -181,14 +244,15 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
             text = by_property.get(last, "")
         if last == "/proc/self/auxv":
             assert kwargs["text"] is False
-            text = struct.pack("<QQQQ", 6, 4096 if outcome == "guest-mismatch" else 16384, 0, 0)
+            text = struct.pack("<QQQQ", 6, 4096 if outcome == "guest-mismatch" else arguments["page_size"], 0, 0)
         if "find /owned -print0" in last:
             assert command[5:8] == ["shell", "sh", "-c"] and kwargs["text"] is False
             text = b"/owned/Android Sample (1).bin\0"
         return SimpleNamespace(returncode=0, stdout=text, stderr="")
 
     monkeypatch.setattr(subject.subprocess, "run", run)
-    passed = outcome in {"success", "transient-adb", "tls-success", "tls-shell-binary"}
+    passed = outcome in {"success", "transient-adb", "tls-success", "tls-shell-binary",
+                         "apk-api28", "apk-api29", "apk-api30", "apk-modern", "apk-legacy"}
     if passed:
         report = subject.probe_guest(**arguments)
         assert report == arguments["report_dir"] / "report.json"
@@ -197,10 +261,10 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
             subject.probe_guest(**arguments)
     result = json.loads((arguments["report_dir"] / "report.json").read_text())
     assert result["status"] == ("passed" if passed else "failed")
-    assert result["scope"] == "guest-boot"
-    assert result["applicationQualification"] == "not-run"
+    assert result["scope"] == (apk_scope if passed and apk_scope else "guest-boot")
+    assert result["applicationQualification"] == (apk_scope if passed and apk_scope else "not-run")
     expected_phase = {"adb-start": "adb-start", "exit": "guest-boot", "timeout": "guest-boot",
-                      "capture": "guest-boot", "guest-mismatch": "guest-validation",
+                      "capture": "guest-boot", "guest-mismatch": "guest-validation", "apk-wrong-api": "guest-validation",
                       "tls-failure": "tls-execution", "tls-adb-failure": "tls-execution"}.get(outcome, "complete")
     assert result["phase"] == expected_phase
     if outcome == "guest-mismatch":
@@ -211,6 +275,27 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     if outcome.startswith("tls-"):
         proof.assert_called_once()
         assert result.get("tls") == ({"status": "passed"} if passed else None)
+    if apk_scope:
+        admit.assert_called_once_with(Path("/apk-payload"), "synthetic.apk.manifest.json", source_sha="a" * 40,
+                                      manifest_sha256="b" * 64, expected_cert_sha256="c" * 64,
+                                      universal_api28=arguments["universal_api28"])
+        if older:
+            admit_peer.assert_not_called()
+            browser.assert_not_called()
+        else:
+            admit_peer.assert_called_once_with(Path("/apk-peer-payload"), manifest_sha256="d" * 64,
+                                              identity=signed["buildIdentity"], expected_abi="x86_64")
+            browser.assert_called_once_with()
+        if passed:
+            apk_proof.assert_called_once()
+            assert apk_proof.call_args.args[1] == signed
+            options = apk_proof.call_args.kwargs
+            assert options["universal_api28"] is arguments["universal_api28"]
+            assert options["expected_runtime_abi"] == "x86_64" and options["qualify_file_links"] is (not older)
+            assert options["peer_payload"] == (None if older else peer)
+            assert result["apk"]["runtimeAbi"] == "x86_64"
+        else:
+            apk_proof.assert_not_called()
     stopped.assert_called_once_with(None if outcome == "adb-start" else process)
     if outcome != "adb-start":
         capture.close.assert_called_once()
