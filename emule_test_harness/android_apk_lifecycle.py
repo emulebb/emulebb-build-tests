@@ -18,8 +18,10 @@ from uuid import uuid4
 
 APPLICATION_ID = "org.emulebb.android"
 PREFIX = ("-s", "emulator-5554")
-TV_DEVELOPMENT_ABIS = ("arm64-v8a", "x86_64", "armeabi-v7a")
+PRODUCTION_ABIS = ("arm64-v8a", "x86_64")
+TV_DEVELOPMENT_ABIS = (*PRODUCTION_ABIS, "armeabi-v7a")
 SUPPORTED_ANDROID_APIS = frozenset({31, 32, 33, 34, 35, 36, 37})
+OLDER_ANDROID_APIS = frozenset({28, 29, 30})
 MIN_SCREEN_OFF_DWELL_SECONDS = 60
 MIN_SCREEN_OFF_SAMPLES = 3
 # WHY: Android's power dump can exceed the ADB output bound. Consume it on
@@ -50,7 +52,7 @@ REST_CONTEXTS = frozenset({"ed2k-not-configured", "ed2k-disabled", "ed2k-no-serv
 FIXTURE_CODES = frozenset({"inventory-invalid", "inventory-limit", "nonce-invalid", "payload-authority-invalid", "protected-root", "unsafe-directory-type", "directory-redirected", "unknown-contents", "unsafe-entry-type", "entry-changed-before-delete", "entry-delete-failed", "directory-remove-failed"})
 APK_LIFECYCLE_STAGES = frozenset({
     "install", "installed-identity", "rest-forward", "initial-start", "initial-wait-running",
-    "initial-authentication", "bundled-webui", "graceful-stop", "notification-denial",
+    "initial-authentication", "app-managed-storage", "bundled-webui", "graceful-stop", "notification-denial",
     "notification-restoration", "all-files-denial", "all-files-revocation",
     "all-files-restoration-grant", "all-files-restoration-reopen", "all-files-restoration-start",
     "all-files-restoration-wait-running", "all-files-restoration-authentication",
@@ -102,21 +104,28 @@ APK_FILE_LINK_CASES = frozenset({
 FILE_LINK_BROWSER_REQUIRED_CHECKS = frozenset({
     "signInPreserved", "cancelWithoutEnqueue", "explicitConfirmation", "repeatedNavigationWithoutEnqueue",
 })
-_APK_BASE_CASES = frozenset({
+_APK_START_CASES = frozenset({
     "installed-apk-identity", "fresh-setup", "authenticated-source-bound-readiness", "bundled-webui",
-    "graceful-stop", "all-files-denial-and-runtime-revocation",
+    "graceful-stop",
+})
+_APK_BASE_CASES = _APK_START_CASES | {
+    "all-files-denial-and-runtime-revocation",
     "explicit-stop-remains-stopped",
     "force-stop-remains-stopped", "restart", "local-transfer-and-delivery-collision",
     "completed-delivery-survives-restart", "file-link-intents-and-webui-confirmation", "screen-off-doze-observation",
-})
+}
+_OLDER_APK_BASE_CASES = _APK_START_CASES | {"restart"}
 
 
-def required_apk_cases(api: int) -> set[str]:
-    """Return the exact full qualification contract for one supported guest API.
+def required_apk_cases(api: int, *, universal_api28: bool = False) -> set[str]:
+    """Return the exact trusted qualification contract for the observed guest API.
 
     Candidate admission imports this stdlib-only owner from a verified harness
-    revision. A report cannot select its own required cases or extend this range.
+    revision and authorizes the universal contract independently of the report.
     """
+    if universal_api28 and type(api) is int and api in OLDER_ANDROID_APIS:
+        storage = "all-files-denial-and-runtime-revocation" if api == 30 else "app-managed-storage-defaults"
+        return {*_OLDER_APK_BASE_CASES, storage}
     if type(api) is not int or api not in SUPPORTED_ANDROID_APIS:
         raise ValueError("APK qualification supports only Android APIs 31 through 37")
     cases = set(_APK_BASE_CASES)
@@ -137,10 +146,12 @@ def admit_production_certificate(payload: dict, *, expected_cert_sha256: str) ->
 
 
 def admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                  expected_cert_sha256: str) -> dict:
+                  expected_cert_sha256: str, universal_api28: bool = False) -> dict:
     """Bind immutable release identities to one bounded, source-built signed APK."""
     return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
-                          expected_cert_sha256=expected_cert_sha256, debug_abis=None)
+                          expected_cert_sha256=expected_cert_sha256, debug=False,
+                          abis=TV_DEVELOPMENT_ABIS if universal_api28 else PRODUCTION_ABIS,
+                          min_sdk=28 if universal_api28 else 31)
 
 
 def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
@@ -153,12 +164,11 @@ def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, mani
         raise ValueError("Select API 28 for the universal TV development APK")
     abis = TV_DEVELOPMENT_ABIS if universal_tv else (abi,)
     return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
-                          expected_cert_sha256=expected_cert_sha256, debug_abis=abis, min_sdk=min_sdk)
+                          expected_cert_sha256=expected_cert_sha256, debug=True, abis=abis, min_sdk=min_sdk)
 
 
 def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                   expected_cert_sha256: str, debug_abis: tuple[str, ...] | None,
-                   min_sdk: int = 31) -> dict:
+                   expected_cert_sha256: str, debug: bool, abis: tuple[str, ...], min_sdk: int) -> dict:
     if (re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
             or re.fullmatch(r"[0-9a-f]{64}", manifest_sha256) is None
             or Path(manifest_name).name != manifest_name or "\\" in manifest_name):
@@ -173,15 +183,17 @@ def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise RuntimeError("APK receipt must contain an object")
-    if debug_abis is None:
+    if debug:
+        if (re.fullmatch(r"[0-9a-f]{64}", expected_cert_sha256) is None or value.get("debug") is not True
+                or value.get("abis") != list(abis) or value.get("signerSha256") != expected_cert_sha256):
+            raise RuntimeError("Debug smoke requires the selected APK ABIs and exact debug signer")
+    else:
         admit_production_certificate(value, expected_cert_sha256=expected_cert_sha256)
-    elif (re.fullmatch(r"[0-9a-f]{64}", expected_cert_sha256) is None or value.get("debug") is not True
-          or value.get("abis") != list(debug_abis) or value.get("signerSha256") != expected_cert_sha256):
-        raise RuntimeError("Debug smoke requires the selected APK ABIs and exact debug signer")
     identity = value.get("buildIdentity", {})
     apk = value.get("apk", {})
     if (value.get("schema") != "emulebb.android.apk-package/2" or value.get("status") != "passed"
             or value.get("applicationId") != APPLICATION_ID or value.get("minSdk") != min_sdk
+            or value.get("abis") != list(abis)
             or value.get("targetSdk") != 37
             or type(value.get("versionCode")) is not int or not 1 <= value["versionCode"] <= 2_100_000_000
             or value.get("source", {}).get("emulebbRust", {}).get("commit") != source_sha
@@ -806,9 +818,37 @@ def _request(port: int, path: str, key: str | None = None) -> tuple[int, bytes]:
         connection.close()
 
 
+def _require_app_managed_storage(port: int, key: str) -> None:
+    """Read fresh storage defaults through authenticated REST, without reading private files."""
+    def read(path):
+        status, raw = _request(port, path, key)
+        document = json.loads(raw) if status == 200 else None
+        if (not isinstance(document, dict) or not isinstance(document.get("meta"), dict)
+                or document["meta"].get("apiVersion") != "v1"):
+            raise RuntimeError("APK app-managed storage did not return the authenticated REST envelope")
+        return document
+
+    settings = read("/api/v1/settings").get("data")
+    effective = settings.get("effective") if isinstance(settings, dict) else None
+    storage = effective.get("storage") if isinstance(effective, dict) else None
+    roots = read("/api/v1/library/roots?limit=10")
+    rows = roots.get("data")
+    if (not isinstance(storage, dict) or not isinstance(rows, list) or len(rows) > 10
+            or roots["meta"].get("hasMore") is not False or roots["meta"].get("nextCursor") is not None):
+        raise RuntimeError("APK app-managed storage did not return complete fresh storage defaults")
+    bases = (f"/storage/emulated/0/Android/data/{APPLICATION_ID}/files",
+             f"/data/user/0/{APPLICATION_ID}/files", f"/data/data/{APPLICATION_ID}/files")
+    if not any(storage.get("incomingDirectory") == base + "/Incoming"
+               and storage.get("tempDirectory") == base + "/transfers"
+               and any(isinstance(row, dict) and row.get("path") == base + "/Shared" and row.get("managed") is False
+                       for row in rows) for base in bases):
+        raise RuntimeError("APK fresh incoming, temporary, and shared defaults are not app-managed")
+
+
 def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
              peer_payload: dict | None = None, rust_source: Path | None = None,
-             adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False) -> dict:
+             adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False,
+             universal_api28: bool = False, expected_runtime_abi: str = "x86_64") -> dict:
     """Install and exercise the actual APK through its normal UI and loopback REST.
 
     The caller owns a fresh disposable guest. Long screen-off observation is an
@@ -816,6 +856,11 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
     """
     if type(soak_seconds) is not int or not 0 <= soak_seconds <= 7 * 86400:
         raise ValueError("APK observation must be bounded to at most seven days")
+    if universal_api28 and (payload.get("minSdk") != 28 or payload.get("abis") != list(TV_DEVELOPMENT_ABIS)
+                            or payload.get("debug") is not False or expected_runtime_abi not in TV_DEVELOPMENT_ABIS):
+        raise ValueError("Universal APK exercise requires an admitted signed API 28 APK and its selected runtime ABI")
+    if not universal_api28 and payload.get("minSdk") == 28:
+        raise ValueError("API 28 APK exercise requires the explicit universal production contract")
     cases = []
     result = {"schema": "emulebb.android.apk-lifecycle/1", "status": "failed",
               "apkSha256": payload["apk"]["sha256"], "sourceRevision": payload["buildIdentity"]["sourceRevision"],
@@ -887,6 +932,12 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
 
     def passed(name):
         cases.append({"name": name, "status": "passed"})
+
+    def require_coverage():
+        nonlocal setup_stage
+        setup_stage = "case-coverage"
+        if len(cases) != len(required) or {case["name"] for case in cases} != required:
+            raise RuntimeError("APK qualification case coverage differs from its trusted source contract")
 
     def file_link_intents():
         nonlocal setup_stage
@@ -1018,17 +1069,31 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             raise RuntimeError("APK installation must produce exactly one base package")
         if shell("sha256sum", paths[0][8:]).split()[0] != payload["apk"]["sha256"]:
             raise RuntimeError("Installed APK bytes differ from qualified payload")
-        codes = re.findall(r"\bversionCode=(\d+)\b", shell("dumpsys", "package", APPLICATION_ID))
+        package = shell("dumpsys", "package", APPLICATION_ID)
+        codes = re.findall(r"\bversionCode=(\d+)\b", package)
         if len(codes) != 1 or int(codes[0]) != payload["versionCode"]:
             raise RuntimeError("Installed APK versionCode differs from qualified payload")
         result["versionCode"] = int(codes[0])
+        if universal_api28:
+            selected = re.findall(r"(?m)^\s*primaryCpuAbi=([^\s]+)\s*$", package)
+            if selected != [expected_runtime_abi] or shell("getprop", "ro.product.cpu.abi") != expected_runtime_abi:
+                raise RuntimeError("Installed APK and guest CPU do not match the selected runtime ABI")
+            result["installedAbi"] = expected_runtime_abi
         passed("installed-apk-identity")
-        setup_stage = "all-files-access"
-        shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
         setup_stage = "android-api"
         api = int(shell("getprop", "ro.build.version.sdk"))
-        required_apk_cases(api)
+        required = required_apk_cases(api, universal_api28=universal_api28)
         result["androidApiLevel"] = api
+        older = api in OLDER_ANDROID_APIS
+        if universal_api28:
+            result["qualificationMode"] = "older-api-basic" if older else "modern-full"
+            if older and (peer_payload is not None or qualify_file_links or soak_seconds):
+                raise ValueError("Android APIs 28–30 basic qualification does not select transfer, file-link, or Doze cases")
+            if not older and (peer_payload is None or not qualify_file_links):
+                raise ValueError("Android APIs 31–37 universal qualification requires its full transfer and file-link cases")
+        if api >= 30:
+            setup_stage = "all-files-access"
+            shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
         if api >= 33:
             setup_stage = "notification-permission"
             shell("pm", "grant", APPLICATION_ID, "android.permission.POST_NOTIFICATIONS")
@@ -1061,6 +1126,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             raise RuntimeError("APK REST forward must allocate a private local port")
         port = int(forward)
         setup_stage = "initial-start"
+        if older:
+            assert_listener_stopped(fail_on_response=True)
         click("start_service")
         setup_stage = "initial-wait-running"
         wait_state("Running")
@@ -1069,7 +1136,13 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             raise RuntimeError("APK REST must require authentication")
         authenticated()
         result["runtimeExecution"] = "executed"
+        if universal_api28:
+            result["runtimeAbi"] = expected_runtime_abi
         passed("authenticated-source-bound-readiness")
+        if api < 30:
+            setup_stage = "app-managed-storage"
+            _require_app_managed_storage(port, key)
+            passed("app-managed-storage-defaults")
         setup_stage = "bundled-webui"
         status, body = _request(port, "/")
         if status != 200 or b"<html" not in body.lower():
@@ -1098,31 +1171,50 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             wait_state("Stopped")
             assert_listener_stopped()
 
-        setup_stage = "all-files-denial"
-        shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "deny")
-        reopen()
-        click("start_service")
-        assert_listener_stopped()
-        shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
-        reopen()
-        click("start_service")
-        wait_state("Running")
-        authenticated()
-        setup_stage = "all-files-revocation"
-        shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "deny")
-        reopen()
-        assert_listener_stopped()
-        passed("all-files-denial-and-runtime-revocation")
-        setup_stage = "all-files-restoration-grant"
-        shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
-        setup_stage = "all-files-restoration-reopen"
-        reopen()
-        setup_stage = "all-files-restoration-start"
-        click("start_service")
-        setup_stage = "all-files-restoration-wait-running"
-        wait_state("Running")
-        setup_stage = "all-files-restoration-authentication"
-        authenticated()
+        if api >= 30:
+            setup_stage = "all-files-denial"
+            shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "deny")
+            reopen()
+            click("start_service")
+            assert_listener_stopped()
+            shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
+            reopen()
+            click("start_service")
+            wait_state("Running")
+            authenticated()
+            setup_stage = "all-files-revocation"
+            shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "deny")
+            reopen()
+            assert_listener_stopped()
+            passed("all-files-denial-and-runtime-revocation")
+            setup_stage = "all-files-restoration-grant"
+            shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
+            setup_stage = "all-files-restoration-reopen"
+            reopen()
+            setup_stage = "all-files-restoration-start"
+            click("start_service")
+            setup_stage = "all-files-restoration-wait-running"
+            wait_state("Running")
+            setup_stage = "all-files-restoration-authentication"
+            authenticated()
+
+        if older:
+            setup_stage = "restart"
+            if api < 30:
+                reopen()
+                wait_state("Stopped")
+                assert_listener_stopped(fail_on_response=True)
+                click("start_service")
+                wait_state("Running")
+                authenticated()
+                _require_app_managed_storage(port, key)
+            click("stop_service")
+            wait_state("Stopped")
+            assert_listener_stopped()
+            passed("restart")
+            require_coverage()
+            result["status"] = "passed"
+            return result
 
         if api >= 37:
             setup_stage = "local-network-revocation"
@@ -1238,10 +1330,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             time.sleep(max(0, min(30, dwell - elapsed)))
         passed("screen-off-doze-observation")
         if peer_payload is not None and qualify_file_links:
-            setup_stage = "case-coverage"
-            required = required_apk_cases(api)
-            if len(cases) != len(required) or {case["name"] for case in cases} != required:
-                raise RuntimeError("APK qualification case coverage differs from its trusted source contract")
+            require_coverage()
         result["status"] = "passed"
         return result
     except Exception as error:
