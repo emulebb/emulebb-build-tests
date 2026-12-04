@@ -14,10 +14,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from emule_test_harness.android_apk_device import existing_adb_server_version
 from emule_test_harness.android_apk_lifecycle import APPLICATION_ID, ProductionUi, _request, admit_debug_payload
+from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
 
 
-def smoke_api28_daemon(adb):
+def smoke_api28_daemon(adb, identity):
     """Exercise startup and shutdown through the app's own controls on an owned guest."""
     ui = ProductionUi(lambda *command: adb(*command).stdout, prefix=())
     ui.wait_state("Stopped")
@@ -31,8 +32,10 @@ def smoke_api28_daemon(adb):
     try:
         ui.click("start_service")
         ui.wait_state("Running")
-        if _request(port, "/api/v1/app")[0] != 401 or _request(port, "/api/v1/app", key)[0] != 200:
+        status, raw = _request(port, "/api/v1/app", key)
+        if status != 200 or _request(port, "/api/v1/app")[0] != 401:
             raise RuntimeError("Debug app REST authentication did not pass")
+        _app_identity(json.loads(raw), identity)
         status, body = _request(port, "/")
         if status != 200 or b"<html" not in body.lower():
             raise RuntimeError("Debug app did not serve its bundled WebUI")
@@ -111,7 +114,7 @@ def main() -> int:
                 raise RuntimeError("The debug APK did not initialize its native settings profile")
             time.sleep(1)
         if args.min_sdk == 28:
-            smoke_api28_daemon(adb)
+            smoke_api28_daemon(adb, package["buildIdentity"])
     finally:
         adb("uninstall", APPLICATION_ID, timeout=60)
     args.report.parent.mkdir(parents=True, exist_ok=True)

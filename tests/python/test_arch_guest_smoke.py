@@ -1,0 +1,114 @@
+"""Check the offline Arch guest contract without booting a VM."""
+
+import json
+import subprocess
+
+import pytest
+
+from emule_test_harness import arch_guest_smoke as smoke
+
+
+def test_qemu_uses_kvm_and_no_network_with_a_readonly_seed():
+    command = smoke._qemu_command()
+    assert command[0] == "qemu-system-x86_64"
+    assert command[command.index("-machine") + 1] == "q35,accel=kvm"
+    assert command[command.index("-cpu") + 1] == "host"
+    assert command[command.index("-nic") + 1] == "none"
+    assert "if=virtio,format=qcow2,file=overlay.qcow2" in command
+    assert "if=virtio,format=raw,file=handoff.ext4" in command
+    assert "if=virtio,format=raw,file=cidata.img,readonly=on" in command
+    assert all(smoke.IMAGE not in part for part in command)
+
+
+def test_candidate_bytes_and_sbom_are_bound(tmp_path, monkeypatch):
+    image = tmp_path / smoke.IMAGE
+    image.write_bytes(b"arch image")
+    monkeypatch.setattr(smoke, "IMAGE_SHA256", smoke.file_sha256(image))
+    package = tmp_path / ("emulebb-rust-v0.1.0" + smoke.PACKAGE_SUFFIX)
+    package.write_bytes(b"native package")
+    package_digest = smoke.file_sha256(package)
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_bytes(b"sbom")
+    manifest = package.with_name(package.name + ".manifest.json")
+    manifest.write_text(json.dumps({"sbom": sbom.name, "sbomSha256": smoke.file_sha256(sbom)}), encoding="utf-8")
+    assert smoke._verify_artifacts(image, package, package_digest) == sbom
+
+    with pytest.raises(ValueError, match="independently selected"):
+        smoke._verify_artifacts(image, package, "a" * 64)
+    sbom.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="SBOM differs"):
+        smoke._verify_artifacts(image, package, package_digest)
+    image.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="pinned official"):
+        smoke._verify_artifacts(image, package, package_digest)
+
+
+def test_offline_stage_preserves_package_and_signature_and_requires_both(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    package = cache / "git-2.56.1-1-x86_64.pkg.tar.zst"
+    package.write_bytes(b"package")
+    with pytest.raises(ValueError, match="signed package pair"):
+        smoke._stage_dependencies(cache, tmp_path / "invalid")
+    signature = package.with_name(package.name + ".sig")
+    signature.write_bytes(b"signature")
+    stage = tmp_path / "dependencies"
+    inventory = smoke._stage_dependencies(cache, stage)
+    assert inventory == {file.name: smoke.file_sha256(file) for file in (package, signature)}
+    assert {file.name for file in stage.iterdir()} == set(inventory)
+    userdata = smoke._guest_userdata("0.1.0-beta.2", "a" * 40, "beta")
+    assert "LocalFileSigLevel = Required" in userdata
+    assert "pacman --config /tmp/arch-smoke-pacman.conf -U " in userdata
+    assert "/scripts/smoke-rust-release-package.py " in userdata
+    assert "--target-os linux --platform x64 --linux-install arch" in userdata
+    assert "trap finish EXIT" in userdata
+
+
+def test_stage_harness_preserves_shallow_detached_checkout(tmp_path):
+    origin = tmp_path / "origin"
+    shallow = tmp_path / "shallow"
+    staged = tmp_path / "staged"
+    subprocess.run(["git", "init", "--quiet", str(origin)], check=True)
+    (origin / "source.txt").write_text("fixture\n", encoding="utf-8")
+    git = ["git", "-C", str(origin)]
+    subprocess.run([*git, "add", "source.txt"], check=True)
+    for _ in range(2):
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Fixture"], check=True)
+    revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "clone", "--quiet", "--depth", "1", origin.as_uri(), str(shallow)], check=True)
+    subprocess.run(["git", "-C", str(shallow), "checkout", "--quiet", "--detach", revision], check=True)
+    smoke._stage_harness(shallow, staged, revision)
+    assert (staged / "source.txt").read_text(encoding="utf-8") == "fixture\n"
+    assert subprocess.check_output(["git", "-C", str(staged), "rev-list", "--count", "HEAD"], text=True).strip() == "1"
+
+
+@pytest.mark.parametrize("fault", ["none", "source", "harness", "digest", "cpu", "profile", "shutdown"])
+def test_only_exact_native_lifecycle_receipt_is_admitted(fault):
+    source, harness, digest = "a" * 40, "b" * 40, "c" * 64
+    asset = "emulebb-rust-v0.1.0-linux-x86_64-arch.pkg.tar.zst"
+    report = {
+        "schema": "emulebb.rust.package-smoke/3", "status": "passed", "platform": "linux-x64",
+        "runtimeExecution": "native", "sourceSha": source, "harnessSha": harness,
+    }
+    result = {
+        "asset": asset, "assetSha256": digest, "status": "passed", "sourceSha": source,
+        "appVersion": "0.1.0", "appChannel": "beta", "appSourceRevision": source, "appBuild": "release",
+        "appPlatform": "x64", "packageManager": "pacman", "unauthenticatedStatus": 401, "restStatus": True,
+        "gracefulShutdown": True, "uninstallPreservedProfiles": 1, "webuiAssets": 2,
+        "installedPackageAudit": {"distribution": "arch", "cpu": "x86_64", "kernel": "7.1.0", "trustedCACertificates": 118},
+    }
+    report["results"] = [result]
+    changes = {
+        "source": (report, "sourceSha", "d" * 40), "harness": (report, "harnessSha", "d" * 40),
+        "digest": (result, "assetSha256", "d" * 64), "cpu": (result["installedPackageAudit"], "cpu", "aarch64"),
+        "profile": (result, "uninstallPreservedProfiles", 0), "shutdown": (result, "gracefulShutdown", False),
+    }
+    options = dict(asset=asset, digest=digest, source=source, harness=harness, version="0.1.0", channel="beta")
+    if fault == "none":
+        smoke._verify_guest_smoke(report, **options)
+    else:
+        data, key, value = changes[fault]
+        data[key] = value
+        with pytest.raises(RuntimeError, match="Arch guest"):
+            smoke._verify_guest_smoke(report, **options)

@@ -1,0 +1,225 @@
+"""Run the installed Arch package smoke in a pinned, offline QEMU/KVM guest."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+
+from .build_provenance import require_clean_git_source
+from .paths import get_workspace_output_root
+from .rust_local_ed2k import file_sha256
+
+
+IMAGE = "Arch-Linux-x86_64-cloudimg-20261201.633489.qcow2"
+IMAGE_URL = f"https://geo.mirror.pkgbuild.com/images/v20261201.633489/{IMAGE}"
+IMAGE_SHA256 = "5f4797b16fa8a3eb8a0fcb1bb14ba779e5f229122a23c605715ad43a4d57f361"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DISK_LABEL = "EMULEBBPROOF"
+PACKAGE_SUFFIX = "-linux-x86_64-arch.pkg.tar.zst"
+
+
+def _qemu_command() -> list[str]:
+    return [
+        "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host",
+        "-smp", "2", "-m", "2048", "-nic", "none", "-no-reboot",
+        "-display", "none", "-monitor", "none", "-serial", "file:../arch-console.log",
+        "-drive", "if=virtio,format=qcow2,file=overlay.qcow2",
+        "-drive", "if=virtio,format=raw,file=handoff.ext4",
+        "-drive", "if=virtio,format=raw,file=cidata.img,readonly=on",
+    ]
+
+
+def _verify_artifacts(image: Path, package: Path, package_sha256: str) -> Path:
+    if image.name != IMAGE or image.is_symlink() or not image.is_file() or file_sha256(image) != IMAGE_SHA256:
+        raise ValueError("Arch KVM smoke requires the pinned official cloud image.")
+    if package.is_symlink() or not package.is_file() or file_sha256(package) != package_sha256:
+        raise ValueError("Arch package differs from the independently selected SHA-256.")
+    manifest_path = package.with_name(package.name + ".manifest.json")
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("Arch package requires its regular manifest sidecar.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sbom_name = manifest.get("sbom")
+    if not isinstance(sbom_name, str) or re.fullmatch(r"[A-Za-z0-9._-]+\.spdx\.json", sbom_name) is None:
+        raise ValueError("Arch package manifest has no valid SBOM filename.")
+    sbom = package.parent / sbom_name
+    if sbom.is_symlink() or not sbom.is_file() or file_sha256(sbom) != manifest.get("sbomSha256"):
+        raise ValueError("Arch package SBOM differs from its manifest.")
+    return sbom
+
+
+def _stage_dependencies(cache: Path, destination: Path) -> dict[str, str]:
+    """Only admit named packages with their detached signature into the guest."""
+    packages = sorted(cache.glob("*.pkg.tar.zst"))
+    if not packages:
+        raise ValueError("Provide the signed offline Arch guest dependency cache.")
+    destination.mkdir()
+    inventory = {}
+    for package in packages:
+        signature = package.with_name(package.name + ".sig")
+        for source in (package, signature):
+            if source.is_symlink() or not source.is_file():
+                raise ValueError(f"Offline dependency needs a regular signed package pair: {package.name}")
+            staged = destination / source.name
+            shutil.copyfile(source, staged)
+            inventory[staged.name] = file_sha256(staged)
+    return inventory
+
+
+def _stage_harness(source: Path, destination: Path, revision: str) -> None:
+    # WHY: actions/checkout is often shallow. Fetch the selected commit over a
+    # local file transport to give the guest its own portable, clean Git data.
+    subprocess.run(["git", "init", "--quiet", str(destination)], check=True, timeout=30)
+    git = ["git", "-C", str(destination)]
+    subprocess.run([*git, "fetch", "--quiet", "--depth", "1", "--no-tags", source.resolve().as_uri(), revision],
+                   check=True, timeout=120)
+    subprocess.run([*git, "checkout", "--quiet", "--detach", revision], check=True, timeout=60)
+    if require_clean_git_source(destination, label="Staged Arch smoke harness").revision != revision:
+        raise RuntimeError("Staged Arch smoke harness revision differs from its source.")
+
+
+def _guest_userdata(version: str, source: str, channel: str) -> str:
+    command = shlex.join([
+        "python", "-B", f"/mnt/{DISK_LABEL}/harness/scripts/smoke-rust-release-package.py",
+        "--release-dir", f"/mnt/{DISK_LABEL}/candidate", "--release-version", version,
+        "--target-os", "linux", "--platform", "x64", "--linux-install", "arch",
+        "--expected-source-sha", source, "--expected-channel", channel,
+        "--report-path", f"/mnt/{DISK_LABEL}/package-smoke.json",
+    ])
+    return f"""#!/bin/bash
+set -euo pipefail
+exec >/dev/ttyS0 2>&1
+data=/mnt/{DISK_LABEL}
+finish() {{
+    status=$?
+    trap - EXIT
+    if mountpoint -q "$data"; then
+        printf '%s\\n' "$status" > "$data/guest.exit"
+        sync
+        umount "$data"
+    fi
+    systemctl --no-block poweroff
+    exit "$status"
+}}
+trap finish EXIT
+mkdir -p "$data"
+mount -o rw /dev/disk/by-label/{DISK_LABEL} "$data"
+pacman-key --init
+pacman-key --populate archlinux
+printf '%s\\n' '[options]' 'Architecture = auto' 'LocalFileSigLevel = Required' > /tmp/arch-smoke-pacman.conf
+pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm "$data"/dependencies/*.pkg.tar.zst
+pacman -Q python git binutils > "$data/tool-versions"
+git config --global --add safe.directory "$data/harness"
+{command}
+"""
+
+
+def _read_guest_file(work: Path, name: str) -> str:
+    return subprocess.check_output(["debugfs", "-R", f"cat /{name}", "handoff.ext4"], cwd=work,
+                                   timeout=30, text=True, stderr=subprocess.DEVNULL)
+
+
+def _verify_guest_smoke(report: dict, *, asset: str, digest: str, source: str, harness: str,
+                        version: str, channel: str) -> None:
+    expected = {"schema": "emulebb.rust.package-smoke/3", "status": "passed",
+                "sourceSha": source, "harnessSha": harness, "platform": "linux-x64", "runtimeExecution": "native"}
+    results = report.get("results")
+    if (any(report.get(key) != value for key, value in expected.items())
+            or not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict)):
+        raise RuntimeError("Arch guest returned an unrelated package smoke receipt.")
+    result = results[0]
+    audit = result.get("installedPackageAudit", {})
+    package_checks = {
+        "asset": asset, "assetSha256": digest, "sourceSha": source, "status": "passed",
+        "appVersion": version, "appChannel": channel, "appSourceRevision": source,
+        "appBuild": "release", "appPlatform": "x64", "packageManager": "pacman",
+        "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True,
+        "uninstallPreservedProfiles": 1,
+    }
+    if (any(result.get(key) != value for key, value in package_checks.items())
+            or audit.get("distribution") != "arch" or audit.get("cpu") != "x86_64"
+            or not audit.get("kernel") or not audit.get("trustedCACertificates")
+            or not result.get("webuiAssets")):
+        raise RuntimeError("Arch guest receipt lacks the required native package lifecycle evidence.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", type=Path, required=True, help=IMAGE_URL)
+    parser.add_argument("--release-dir", type=Path, required=True, help="Directory with the Arch candidate and sidecars.")
+    parser.add_argument("--release-version", required=True)
+    parser.add_argument("--expected-source-sha", required=True)
+    parser.add_argument("--expected-channel", choices=("candidate", "beta", "nightly"), required=True)
+    parser.add_argument("--package-sha256", required=True, help="Independent digest of the built Arch candidate.")
+    parser.add_argument("--dependency-cache", type=Path, required=True, help="Offline Arch package and detached signature pairs.")
+    parser.add_argument("--output-directory", type=Path, required=True, help="Fresh directory below the workspace output root.")
+    args = parser.parse_args()
+    if (re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9]+)*", args.release_version) is None
+            or re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None
+            or re.fullmatch(r"[0-9a-f]{64}", args.package_sha256) is None):
+        parser.error("Select an exact release version, source SHA, and package SHA-256")
+    if platform.system() != "Linux" or platform.machine() != "x86_64" or not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise RuntimeError("Arch guest smoke requires a Linux x86_64 host with readable and writable /dev/kvm.")
+    for tool in ("qemu-system-x86_64", "qemu-img", "cloud-localds", "mke2fs", "debugfs", "git"):
+        if shutil.which(tool) is None:
+            raise RuntimeError(f"Missing Arch guest host tool: {tool}")
+    allowed_output = get_workspace_output_root().resolve(strict=True)
+    output = args.output_directory.resolve()
+    if output == allowed_output or not output.is_relative_to(allowed_output) or args.output_directory.is_symlink():
+        raise ValueError("Arch guest output must be a fresh folder below the workspace output root.")
+    if shutil.disk_usage(allowed_output).free < 6 * 1024**3:
+        raise RuntimeError("Arch guest smoke requires 6 GiB free in the workspace output.")
+    package = args.release_dir / f"emulebb-rust-v{args.release_version}{PACKAGE_SUFFIX}"
+    sbom = _verify_artifacts(args.image, package, args.package_sha256)
+    source = require_clean_git_source(REPO_ROOT, label="Arch smoke harness")
+    qemu_version = subprocess.check_output(["qemu-system-x86_64", "--version"], text=True, timeout=15).splitlines()[0]
+    output.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix="arch-vm-", dir=output) as scratch:
+        work = Path(scratch)
+        seed = work / "handoff"
+        candidate = seed / "candidate"
+        candidate.mkdir(parents=True)
+        for path in (package, package.with_name(package.name + ".manifest.json"), sbom):
+            shutil.copyfile(path, candidate / path.name)
+        dependency_hashes = _stage_dependencies(args.dependency_cache, seed / "dependencies")
+        _stage_harness(REPO_ROOT, seed / "harness", source.revision)
+        (work / "user-data").write_text(_guest_userdata(args.release_version, args.expected_source_sha,
+                                                       args.expected_channel), encoding="utf-8")
+        (work / "meta-data").write_text("instance-id: emulebb-arch-smoke\nlocal-hostname: arch-smoke\n"
+                                       "dsmode: local\n", encoding="utf-8")
+        (work / "network-config").write_text("version: 2\nethernets: {}\n", encoding="utf-8")
+        setup_commands = [
+            ["qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", str(args.image.resolve()), "overlay.qcow2"],
+            ["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", "handoff", "handoff.ext4", "2G"],
+            ["cloud-localds", "--network-config=network-config", "cidata.img", "user-data", "meta-data"],
+        ]
+        for command in setup_commands:
+            subprocess.run(command, cwd=work, check=True, timeout=120)
+        subprocess.run(_qemu_command(), cwd=work, check=True, timeout=480, stdin=subprocess.DEVNULL)
+        if _read_guest_file(work, "guest.exit").strip() != "0":
+            raise RuntimeError("Arch guest package smoke failed or did not complete; see arch-console.log.")
+        guest = json.loads(_read_guest_file(work, "package-smoke.json"))
+        tool_versions = _read_guest_file(work, "tool-versions").splitlines()
+        _verify_guest_smoke(guest, asset=package.name, digest=args.package_sha256, source=args.expected_source_sha,
+                            harness=source.revision, version=args.release_version, channel=args.expected_channel)
+    if require_clean_git_source(REPO_ROOT, label="Arch smoke harness") != source:
+        raise RuntimeError("Arch smoke harness changed during the guest run.")
+    receipt = {
+        "schema": "emulebb.rust.arch-guest-smoke/1", "status": "passed", "environment": "full-system-guest",
+        "image": IMAGE_URL, "imageSha256": IMAGE_SHA256, "acceleration": "kvm", "network": "none",
+        "qemu": qemu_version, "guestToolVersions": tool_versions, "stagedDependencySha256": dependency_hashes,
+        "packageSmoke": guest,
+    }
+    (output / "arch-guest-smoke.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
