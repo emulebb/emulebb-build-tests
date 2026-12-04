@@ -11,13 +11,13 @@ import shutil
 import signal
 import socket
 import subprocess
-import struct
 import re
 import shlex
 import time
 import tomllib
 from uuid import uuid4
 
+from .android_guest_properties import page_size_from_auxv
 from .bounded_process_output import AsyncBinaryCapture, rotated_path
 
 
@@ -500,18 +500,6 @@ def _fresh_profile_startup(command, payload: dict, directory: str, *, adb: str, 
                     command(*prefix, "forward", "--remove", "tcp:" + str(port))
     result["shutdown"]["forwardRemoved"] = True
     return result
-
-
-def page_size_from_auxv(data: bytes) -> int:
-    """Read AT_PAGESZ from the selected guest's little-endian ELF64 auxiliary vector."""
-    if not isinstance(data, bytes) or not 16 <= len(data) <= 65536 or len(data) % 16:
-        raise RuntimeError("Android guest auxiliary vector must be bounded ELF64 data")
-    entries = list(struct.iter_unpack("<QQ", data))
-    pages = [value for kind, value in entries if kind == 6]  # ELF AT_PAGESZ
-    if (entries[-1] != (0, 0) or any(kind == 0 for kind, _ in entries[:-1])
-            or len(pages) != 1 or pages[0] not in {4096, 16384}):
-        raise RuntimeError("Android guest auxiliary vector has no unambiguous supported page size")
-    return pages[0]
 
 
 def validate_guest(properties: dict[str, str], *, api: int, page_size: int) -> dict:
