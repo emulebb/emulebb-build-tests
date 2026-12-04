@@ -94,6 +94,18 @@ class OpenWrtSmokeTests(unittest.TestCase):
         self.assertIn(mock.call(f"{smoke.APP} settings set network.autoConnect false"), guest.run.call_args_list)
         self.assertIn(mock.call(f"{smoke.APP} settings set network.nat.enabled false"), guest.run.call_args_list)
 
+    def test_saved_nickname_is_compared_inside_guest_despite_kernel_output(self):
+        guest = mock.Mock()
+        guest.run.return_value = "[   18.467126] br-lan: port 1(eth0) entered forwarding state"
+        smoke._require_saved_nickname(guest)
+        guest.run.assert_called_once_with(
+            f'saved_nickname=$({smoke.APP} settings get network.nickname) && '
+            "test \"$saved_nickname\" = 'OpenWrt smoke'"
+        )
+        guest.run.side_effect = RuntimeError("Guest command failed with exit 1")
+        with self.assertRaisesRegex(RuntimeError, "Guest command failed with exit 1"):
+            smoke._require_saved_nickname(guest)
+
     def test_isolated_peer_starts_kad_before_directed_ed2k_and_reuses_server(self):
         request = mock.Mock(side_effect=((201, b'{"data":{"id":"42"}}'), (200, b"{}"), (200, b"{}"),
                                          (200, b"{}"), (200, b"{}")))

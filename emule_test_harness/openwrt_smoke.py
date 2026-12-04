@@ -57,6 +57,7 @@ ADDRESS = "192.0.2.15"
 REST, TCP, UDP = 4711, 4662, 4672
 MEMORY_MIB = 512
 PROFILE = "/mnt/smoke/profile"
+FIXTURE_NICKNAME = "OpenWrt smoke"
 APP = f"emulebb-rust --profile {PROFILE}"
 LOOPBACK = "127.0.0.1"
 ROOT_PROMPT = rb"(?m:^root@[^:\r\n]+:[^\r\n]*# )"
@@ -301,7 +302,7 @@ def _prepare_profile(staging: Path, api_key: str) -> None:
 
 def _configure_daemon(guest: Guest) -> None:
     values = {
-        "network.nickname": "OpenWrt smoke",
+        "network.nickname": FIXTURE_NICKNAME,
         "network.autoConnect": "false", "network.ed2kEnabled": "true", "network.kadEnabled": "true",
         "network.nat.enabled": "false", "network.p2p.bindIp": ADDRESS,
         "network.p2p.tcpPort": str(TCP), "network.p2p.udpPort": str(UDP),
@@ -309,6 +310,13 @@ def _configure_daemon(guest: Guest) -> None:
     }
     for key, value in values.items():
         guest.run(f"{APP} settings set {key} {shlex.quote(value)}")
+
+
+def _require_saved_nickname(guest: Guest) -> None:
+    # Kernel messages can arrive in the serial transaction independently of
+    # the getter. Compare its actual stdout inside the guest.
+    guest.run(f'saved_nickname=$({APP} settings get network.nickname) && '
+              f'test "$saved_nickname" = {shlex.quote(FIXTURE_NICKNAME)}')
 
 
 def _request_status(port: int, path: str, key: str, body: dict | None, *, timeout: int = 3) -> tuple[int, bytes]:
@@ -501,8 +509,8 @@ def _smoke(args, receipt: dict) -> None:
                 guest.run(f"test -s {PROFILE}/emulebb-rust-metadata.db && "
                           "test \"$(cat /mnt/smoke/incoming/proof)\" = retained && "
                           "test \"$(cat /mnt/smoke/temp/proof)\" = retained")
-                if guest.run(f"{APP} settings get network.nickname") != "OpenWrt smoke":
-                    raise RuntimeError("The saved profile setting did not survive the guest restart")
+                _require_saved_nickname(guest)
+                receipt["profileNicknameRetained"] = True
             guest.run(f"{APP} >/tmp/emulebb-smoke.log 2>&1 & daemon=$!")
             stage = {"startup": "awaiting-rest"}
             receipt[f"boot{boot}"] = stage
