@@ -1325,6 +1325,10 @@ def _smoke_basic_startup(binary: Path, webui: Path, temp_root: Path,
             "restStatus": True, "webuiAssets": len(assets), "gracefulShutdown": True}
 
 
+def _musl_guest_id(package_format: str, machine: str) -> str:
+    return "archarm" if package_format == "arch" and machine == "aarch64" else package_format
+
+
 def _audit_installed_musl(manifest: dict, distro: str, *, system_root: Path) -> dict[str, object]:
     """Match the entire installed payload and verify its static ABI and CA bundle."""
     import ssl
@@ -1341,7 +1345,7 @@ def _audit_installed_musl(manifest: dict, distro: str, *, system_root: Path) -> 
     candidates = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
     machine = platform.machine()
     os_release = platform.freedesktop_os_release()
-    if (os_release["ID"] != distro or machine not in candidates
+    if (os_release["ID"] != _musl_guest_id(distro, machine) or machine not in candidates
             or manifest.get("target") != f"{machine}-unknown-linux-musl"):
         raise RuntimeError("Installed native package requires its matching Linux distribution and CPU.")
     daemon = system_root / "usr/lib/emulebb-rust/emulebb-rust"
@@ -1363,7 +1367,7 @@ def _audit_installed_musl(manifest: dict, distro: str, *, system_root: Path) -> 
     trusted = ssl.create_default_context(cafile=str(bundle)).cert_store_stats()["x509_ca"]
     if trusted == 0:
         raise RuntimeError("Installed CA bundle has no trusted CA certificates.")
-    return {"distribution": distro, "distributionVersion": os_release.get("VERSION_ID"),
+    return {"distribution": os_release["ID"], "distributionVersion": os_release.get("VERSION_ID"),
             "distributionBuildId": os_release.get("BUILD_ID"), "kernel": platform.release(),
             "cpu": machine, "installedFileCount": len(files), "dynamicLibraries": [],
             "packageTools": inventory, "trustedCACertificates": trusted}
@@ -1415,7 +1419,7 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
         raise ValueError("Installed Linux smoke requires a DEB, RPM, Arch package, or Alpine APK.")
     distro = {"pacman": "arch", "apk": "alpine"}.get(manager)
     if distro and (manifest is None or manifest.get("format") != distro
-                   or platform.freedesktop_os_release()["ID"] != distro
+                   or platform.freedesktop_os_release()["ID"] != _musl_guest_id(distro, platform.machine())
                    or manifest.get("target") != f"{platform.machine()}-unknown-linux-musl"):
         raise RuntimeError("Installed native package requires its matching manifest, distribution, and CPU.")
     if basic_deb:

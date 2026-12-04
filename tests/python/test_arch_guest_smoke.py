@@ -64,6 +64,15 @@ def test_offline_stage_preserves_package_and_signature_and_requires_both(tmp_pat
     assert "trap finish EXIT" in userdata
 
 
+def test_x64_nocloud_boothook_queues_the_unchanged_package_smoke():
+    args = ("0.1.0-beta.2", "a" * 40, "beta")
+    userdata = smoke._x64_guest_userdata(*args)
+    assert userdata.startswith("#cloud-boothook\n#!/bin/bash\n")
+    assert 'if [[ "${1:-}" != --run-in-service ]]; then\n' in userdata
+    assert 'exec systemd-run --no-block --unit=emulebb-arch-smoke /bin/bash "$0" --run-in-service' in userdata
+    assert userdata.partition("\nfi\n")[2] == smoke._guest_userdata(*args).partition("\n")[2]
+
+
 def test_stage_harness_preserves_shallow_detached_checkout(tmp_path):
     origin = tmp_path / "origin"
     shallow = tmp_path / "shallow"

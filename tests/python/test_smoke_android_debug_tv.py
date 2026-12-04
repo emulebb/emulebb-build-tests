@@ -65,6 +65,46 @@ def test_dpad_center_requires_an_enabled_owned_focused_control(monkeypatch, faul
         ]
 
 
+@pytest.mark.parametrize(("status", "activity", "passed"), [
+    ("ok", ".MainActivity", True), ("ok", None, True), ("timeout", None, False),
+    ("ok", ".OtherActivity", False),
+])
+def test_debug_phone_launch_classifies_activity_result(status, activity, passed):
+    output = f"Status: {status}\n"
+    if activity:
+        output += f"Activity: {tv.APPLICATION_ID}/{activity}\n"
+    evidence = {}
+
+    def adb(*args, check):
+        assert not check and args[-2:] == ("-n", f"{tv.APPLICATION_ID}/.MainActivity")
+        return SimpleNamespace(stdout=output, returncode=0)
+
+    if passed:
+        tv.launch_main(adb, evidence)
+    else:
+        with pytest.raises(RuntimeError):
+            tv.launch_main(adb, evidence)
+    assert evidence["activityReported"] is bool(activity)
+    assert evidence["activityStatusOk"] is (status == "ok")
+
+
+def test_debug_profile_diagnostics_use_quoted_shell_builtins():
+    commands = []
+
+    def adb(*args, check):
+        assert not check
+        commands.append(args)
+        return SimpleNamespace(stdout="123 456", returncode=0 if args[-1] != "'test -s files/profile/emulebb-rust-settings.toml'" else 1)
+
+    evidence = {}
+    tv._startup_diagnostics(adb, evidence)
+    assert commands[3] == ("shell", "run-as", tv.APPLICATION_ID, "sh", "-c",
+                           "'test -s files/profile/emulebb-rust-settings.toml'")
+    assert evidence == {"runAsShellExitCode": 0, "profileDirectoryExitCode": 0,
+                        "profileSettingsExistsExitCode": 0, "profileSettingsNonemptyExitCode": 1,
+                        "applicationProcessPresent": True}
+
+
 def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch):
     key = "a" * 64
     identity = {"version": "synthetic"}

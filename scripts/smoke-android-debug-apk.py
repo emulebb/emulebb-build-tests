@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -23,6 +24,52 @@ from emule_test_harness.paths import get_workspace_output_root
 
 LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
 PROFILE_SETTINGS = "files/profile/emulebb-rust-settings.toml"
+MAIN_ACTIVITIES = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
+
+
+def launch_main(adb, evidence):
+    """Validate the explicitly requested MainActivity on an owned non-TV guest."""
+    result = adb("shell", "am", "start", "-W", "-n", f"{APPLICATION_ID}/.MainActivity", check=False)
+    lines = result.stdout.splitlines()
+    activities = [line.removeprefix("Activity: ") for line in lines if line.startswith("Activity: ")]
+    evidence.update(activityCommandExitCode=result.returncode, activityStatusOk="Status: ok" in lines,
+                    activityReported=bool(activities), activityMatches=activities == [] or (
+                        len(activities) == 1 and activities[0] in MAIN_ACTIVITIES))
+    if result.returncode or not evidence["activityStatusOk"] or not evidence["activityMatches"]:
+        raise RuntimeError("Android did not start the explicitly requested MainActivity")
+
+
+def _run_as_shell(adb, command):
+    # WHY: adb shell joins arguments remotely. Quote the full script and use the
+    # shell builtin rather than relying on a standalone test applet in old guests.
+    return adb("shell", "run-as", APPLICATION_ID, "sh", "-c", shlex.quote(command), check=False)
+
+
+def _startup_diagnostics(adb, evidence):
+    """Collect fixed booleans and exit codes while the failed app is still installed."""
+    for key, command in (
+        ("runAsShellExitCode", "true"),
+        ("profileDirectoryExitCode", "test -d files/profile"),
+        ("profileSettingsExistsExitCode", f"test -e {PROFILE_SETTINGS}"),
+        ("profileSettingsNonemptyExitCode", f"test -s {PROFILE_SETTINGS}"),
+    ):
+        try:
+            evidence[key] = _run_as_shell(adb, command).returncode
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            evidence[key] = None
+    try:
+        result = adb("shell", "pidof", APPLICATION_ID, check=False)
+        evidence["applicationProcessPresent"] = result.returncode == 0 and bool(
+            re.fullmatch(r"[0-9]+(?: [0-9]+)*", result.stdout.strip()))
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        evidence["applicationProcessPresent"] = None
+
+
+def _write_report(path, report):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2)
+        stream.write("\n")
 
 
 def launch_leanback(adb):
@@ -30,14 +77,13 @@ def launch_leanback(adb):
     if adb("shell", "pm", "has-feature", "android.software.leanback").stdout.strip() != "true":
         raise RuntimeError("Debug TV smoke requires a guest exposing the Leanback feature")
     intent = ("-a", "android.intent.action.MAIN", "-c", LEANBACK_CATEGORY, "-p", APPLICATION_ID)
-    matches = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
     resolved = adb("shell", "cmd", "package", "resolve-activity", "--brief", *intent).stdout.split()
-    if not resolved or resolved[-1] not in matches:
+    if not resolved or resolved[-1] not in MAIN_ACTIVITIES:
         raise RuntimeError("Leanback launcher intent did not resolve to eMuleBB MainActivity")
     result = adb("shell", "am", "start", "-W", *intent).stdout
     lines = result.splitlines()
     launched = [line.removeprefix("Activity: ") for line in lines if line.startswith("Activity: ")]
-    if "Status: ok" not in lines or len(launched) != 1 or launched[0] not in matches:
+    if "Status: ok" not in lines or len(launched) != 1 or launched[0] not in MAIN_ACTIVITIES:
         raise RuntimeError("Android did not start the resolved Leanback activity")
     return resolved[-1]
 
@@ -171,42 +217,60 @@ def main() -> int:
         raise RuntimeError("Debug smoke requires an emulator without an existing eMuleBB installation")
     adb("install", package["payloadPath"], timeout=120)
     tv_evidence = {}
+    startup = {}
+    stage = "package-abi"
+    native_initialized = False
+    report = {"abi": args.abi, "sourceSha": args.source_sha, "apkSha256": package["apk"]["sha256"],
+              "manifestSha256": args.manifest_sha256, "androidApiLevel": api,
+              "packagedAbis": package["abis"], "publishable": False}
     try:
         if args.universal_tv:
             details = adb("shell", "dumpsys", "package", APPLICATION_ID).stdout
             if re.findall(r"(?m)^\s*primaryCpuAbi=([^\s]+)\s*$", details) != [args.abi]:
                 raise RuntimeError("The universal development APK selected an unexpected ABI")
         if args.min_sdk == 28 and api == 30:
+            stage = "app-managed-storage"
             adb("shell", "appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
         if args.tv_dpad:
+            stage = "launch-leanback"
             tv_evidence["resolvedActivity"] = launch_leanback(adb)
         else:
-            adb("shell", "am", "start", "-W", "-n", f"{APPLICATION_ID}/.MainActivity")
+            # Follow the production smoke's fresh-guest wake and insecure keyguard dismissal.
+            stage = "wake-display"
+            adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+            stage = "dismiss-keyguard"
+            adb("shell", "wm", "dismiss-keyguard")
+            stage = "launch-main"
+            launch_main(adb, startup)
+        stage = "native-profile"
         deadline = time.monotonic() + 45
         while True:
-            settings = adb("shell", "run-as", APPLICATION_ID, "test", "-s",
-                           PROFILE_SETTINGS, check=False)
+            settings = _run_as_shell(adb, f"test -s {PROFILE_SETTINGS}")
+            startup["lastProfileProbeExitCode"] = settings.returncode
             if settings.returncode == 0:
+                native_initialized = True
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError("The debug APK did not initialize its native settings profile")
             time.sleep(1)
         if args.min_sdk == 28:
+            stage = "daemon-lifecycle"
             smoke_expanded_daemon(adb, package["buildIdentity"], tv_dpad=args.tv_dpad)
         if args.tv_dpad:
             tv_evidence.update(launcherCategory=LEANBACK_CATEGORY, startControl="start_service",
                                stopControl="stop_service", activation="dpad-center", appManagedStorage=True,
                                televisionGuest="android-tv", deviceQualification="emulator-only")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        _startup_diagnostics(adb, startup)
+        _write_report(args.report, {**report, "status": "failed", "failureStage": stage,
+                                    "nativeProfileInitialized": native_initialized,
+                                    "authenticatedDaemonSmoke": False, "startupEvidence": startup})
+        raise
     finally:
         adb("uninstall", APPLICATION_ID, timeout=60)
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    with args.report.open("x", encoding="utf-8") as report:
-        json.dump({"status": "passed", "abi": args.abi, "sourceSha": args.source_sha,
-                   "apkSha256": package["apk"]["sha256"], "manifestSha256": args.manifest_sha256,
-                   "nativeProfileInitialized": True, "androidApiLevel": api, "packagedAbis": package["abis"],
-                   "authenticatedDaemonSmoke": args.min_sdk == 28, "publishable": False,
-                   **({"tvEvidence": tv_evidence} if args.tv_dpad else {})}, report, indent=2)
-        report.write("\n")
+    _write_report(args.report, {**report, "status": "passed", "nativeProfileInitialized": native_initialized,
+                                "authenticatedDaemonSmoke": args.min_sdk == 28,
+                                **({"tvEvidence": tv_evidence} if args.tv_dpad else {"startupEvidence": startup})})
     return 0
 
 

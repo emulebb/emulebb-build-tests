@@ -40,6 +40,10 @@ def _qemu_command() -> list[str]:
 def _verify_artifacts(image: Path, package: Path, package_sha256: str) -> Path:
     if image.name != IMAGE or image.is_symlink() or not image.is_file() or file_sha256(image) != IMAGE_SHA256:
         raise ValueError("Arch KVM smoke requires the pinned official cloud image.")
+    return _verify_package_artifacts(package, package_sha256)
+
+
+def _verify_package_artifacts(package: Path, package_sha256: str) -> Path:
     if package.is_symlink() or not package.is_file() or file_sha256(package) != package_sha256:
         raise ValueError("Arch package differs from the independently selected SHA-256.")
     manifest_path = package.with_name(package.name + ".manifest.json")
@@ -55,9 +59,9 @@ def _verify_artifacts(image: Path, package: Path, package_sha256: str) -> Path:
     return sbom
 
 
-def _stage_dependencies(cache: Path, destination: Path) -> dict[str, str]:
+def _stage_dependencies(cache: Path, destination: Path, *, extensions=(".pkg.tar.zst",)) -> dict[str, str]:
     """Only admit named packages with their detached signature into the guest."""
-    packages = sorted(cache.glob("*.pkg.tar.zst"))
+    packages = sorted(path for extension in extensions for path in cache.glob("*" + extension))
     if not packages:
         raise ValueError("Provide the signed offline Arch guest dependency cache.")
     destination.mkdir()
@@ -85,17 +89,41 @@ def _stage_harness(source: Path, destination: Path, revision: str) -> None:
         raise RuntimeError("Staged Arch smoke harness revision differs from its source.")
 
 
-def _guest_userdata(version: str, source: str, channel: str) -> str:
+def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "x86_64") -> str:
+    arm = machine == "aarch64"
+    console, arch, keyring = ("ttyAMA0", "ARM64", "archlinuxarm") if arm else ("ttyS0", "x64", "archlinux")
+    handoff = f"LABEL={DISK_LABEL}" if arm else f"/dev/disk/by-label/{DISK_LABEL}"
+    deps = '"$data"/dependencies/*.pkg.tar.zst'
+    prepare_arm = ""
+    if arm:
+        # WHY: the dated generic rootfs and live repository can diverge.
+        # Refuse partial upgrades before changing the original stock guest.
+        deps = '"${dependency_files[@]}"'
+        prepare_arm = """test "$(uname -m)" = aarch64
+ip link set lo up
+pacman -Q linux-aarch64 > "$data/kernel-package"
+shopt -s nullglob
+dependency_files=("$data"/dependencies/*.pkg.tar.xz "$data"/dependencies/*.pkg.tar.zst)
+test "${#dependency_files[@]}" -gt 0
+for package in "${dependency_files[@]}"; do
+    requested=$(pacman -Qp "$package")
+    installed=$(pacman -Q "${requested%% *}" 2>/dev/null || :)
+    if [[ -n "$installed" && "$requested" != "$installed" ]]; then
+        echo "Rolling dependency plan would change the pinned Arch Linux ARM rootfs: $requested"
+        exit 1
+    fi
+done
+"""
     command = shlex.join([
         "python", "-B", f"/mnt/{DISK_LABEL}/harness/scripts/smoke-rust-release-package.py",
         "--release-dir", f"/mnt/{DISK_LABEL}/candidate", "--release-version", version,
-        "--target-os", "linux", "--platform", "x64", "--linux-install", "arch",
+        "--target-os", "linux", "--platform", arch, "--linux-install", "arch",
         "--expected-source-sha", source, "--expected-channel", channel,
         "--report-path", f"/mnt/{DISK_LABEL}/package-smoke.json",
     ])
     return f"""#!/bin/bash
 set -euo pipefail
-exec >/dev/ttyS0 2>&1
+exec >/dev/{console} 2>&1
 data=/mnt/{DISK_LABEL}
 finish() {{
     status=$?
@@ -110,15 +138,27 @@ finish() {{
 }}
 trap finish EXIT
 mkdir -p "$data"
-mount -o rw /dev/disk/by-label/{DISK_LABEL} "$data"
-pacman-key --init
-pacman-key --populate archlinux
+mount -o rw {handoff} "$data"
+{prepare_arm}pacman-key --init
+pacman-key --populate {keyring}
 printf '%s\\n' '[options]' 'Architecture = auto' 'LocalFileSigLevel = Required' > /tmp/arch-smoke-pacman.conf
-pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm "$data"/dependencies/*.pkg.tar.zst
+pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm {deps}
 pacman -Q python git binutils > "$data/tool-versions"
 git config --global --add safe.directory "$data/harness"
 {command}
 """
+
+
+def _x64_guest_userdata(version: str, source: str, channel: str) -> str:
+    # The offline image's cloud-final waits for time synchronization. The
+    # NoCloud boothook runs at the network stage, even without external NTP.
+    _, _, script = _guest_userdata(version, source, channel).partition("\n")
+    return """#cloud-boothook
+#!/bin/bash
+if [[ "${1:-}" != --run-in-service ]]; then
+    exec systemd-run --no-block --unit=emulebb-arch-smoke /bin/bash "$0" --run-in-service
+fi
+""" + script
 
 
 def _read_guest_file(work: Path, name: str) -> str:
@@ -127,9 +167,10 @@ def _read_guest_file(work: Path, name: str) -> str:
 
 
 def _verify_guest_smoke(report: dict, *, asset: str, digest: str, source: str, harness: str,
-                        version: str, channel: str) -> None:
+                        version: str, channel: str, machine: str = "x86_64") -> None:
+    arch, os_id = ("arm64", "archarm") if machine == "aarch64" else ("x64", "arch")
     expected = {"schema": "emulebb.rust.package-smoke/3", "status": "passed",
-                "sourceSha": source, "harnessSha": harness, "platform": "linux-x64", "runtimeExecution": "native"}
+                "sourceSha": source, "harnessSha": harness, "platform": f"linux-{arch}", "runtimeExecution": "native"}
     results = report.get("results")
     if (any(report.get(key) != value for key, value in expected.items())
             or not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict)):
@@ -139,12 +180,12 @@ def _verify_guest_smoke(report: dict, *, asset: str, digest: str, source: str, h
     package_checks = {
         "asset": asset, "assetSha256": digest, "sourceSha": source, "status": "passed",
         "appVersion": version, "appChannel": channel, "appSourceRevision": source,
-        "appBuild": "release", "appPlatform": "x64", "packageManager": "pacman",
+        "appBuild": "release", "appPlatform": arch, "packageManager": "pacman",
         "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True,
         "uninstallPreservedProfiles": 1,
     }
     if (any(result.get(key) != value for key, value in package_checks.items())
-            or audit.get("distribution") != "arch" or audit.get("cpu") != "x86_64"
+            or audit.get("distribution") != os_id or audit.get("cpu") != machine
             or not audit.get("kernel") or not audit.get("trustedCACertificates")
             or not result.get("webuiAssets")):
         raise RuntimeError("Arch guest receipt lacks the required native package lifecycle evidence.")
@@ -190,8 +231,8 @@ def main() -> int:
             shutil.copyfile(path, candidate / path.name)
         dependency_hashes = _stage_dependencies(args.dependency_cache, seed / "dependencies")
         _stage_harness(REPO_ROOT, seed / "harness", source.revision)
-        (work / "user-data").write_text(_guest_userdata(args.release_version, args.expected_source_sha,
-                                                       args.expected_channel), encoding="utf-8")
+        (work / "user-data").write_text(_x64_guest_userdata(args.release_version, args.expected_source_sha,
+                                                           args.expected_channel), encoding="utf-8")
         (work / "meta-data").write_text("instance-id: emulebb-arch-smoke\nlocal-hostname: arch-smoke\n"
                                        "dsmode: local\n", encoding="utf-8")
         (work / "network-config").write_text("version: 2\nethernets: {}\n", encoding="utf-8")
