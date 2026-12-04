@@ -319,6 +319,73 @@ def test_nas_lan_probe_waits_for_both_protocols(monkeypatch, failure):
     assert calls == [(30019, 30020)] * 2
 
 
+@pytest.mark.parametrize("fault", [None, "discarded-unverified", "resumed", "lost-verified-bytes", "new-part", "completed"])
+def test_nas_checkpoint_requires_the_same_stopped_verified_partial(monkeypatch, fault):
+    checkpoint = {"partCount": 2, "presentBytes": 10_000_000, "verifiedBytes": 9_728_000}
+    detail = {"intent": "stopped", "state": "stopped", "completedAt": None, "payloadVerified": False}
+    counters = dict(checkpoint)
+    if fault == "resumed":
+        detail["intent"] = "started"
+    elif fault == "lost-verified-bytes":
+        counters["verifiedBytes"] = 0
+    elif fault == "new-part":
+        counters["verifiedBytes"] = smoke.NAS_TRANSFER_SIZE
+    elif fault == "discarded-unverified":
+        counters["presentBytes"] = counters["verifiedBytes"]
+    elif fault == "completed":
+        detail["payloadVerified"] = True
+
+    def read(runtime, job, digest):
+        assert runtime["containerId"] == "new-container" and job == "4" and digest == "f" * 32
+        return detail, counters
+
+    monkeypatch.setattr(smoke, "_nas_transfer_state", read)
+    if fault not in {None, "discarded-unverified"}:
+        with pytest.raises(RuntimeError, match="changed the stopped verified transfer checkpoint"):
+            smoke._nas_require_checkpoint({"containerId": "new-container"}, "4", "f" * 32, checkpoint)
+    else:
+        smoke._nas_require_checkpoint({"containerId": "new-container"}, "4", "f" * 32, checkpoint)
+
+
+@pytest.mark.parametrize("fault", [None, "size", "hash", "symlink", "wrong-delivery"])
+def test_nas_resume_demands_exact_owned_delivery(monkeypatch, fault):
+    runtime = {"containerId": "new-container"}
+    digest = "b" * 64
+    destination = "/data/incoming/" + smoke.NAS_FILE
+    observed = []
+
+    monkeypatch.setattr(smoke, "_nas_rest", lambda peer: ("http://127.0.0.1:12345", "synthetic-key"))
+    monkeypatch.setattr(smoke, "_nas_transfer_action", lambda *action: observed.append(action))
+    monkeypatch.setattr(smoke, "download_detail", lambda *args, **kwargs: {
+        "state": "completed", "payloadVerified": True, "sizeBytes": smoke.NAS_TRANSFER_SIZE,
+        "delivery": {"state": "delivered", "ownership": "owned",
+                     "path": "/other/" + smoke.NAS_FILE if fault == "wrong-delivery" else destination},
+    })
+
+    def wait(probe, **kwargs):
+        if probe() is not True:
+            raise RuntimeError("No exact delivered fixture")
+        return True
+
+    def docker(*args, **kwargs):
+        assert args[:4] == ("exec", "--user", "1234:1235", "new-container") and args[-1] == destination
+        if "stat" in args:
+            size = smoke.NAS_TRANSFER_SIZE + int(fault == "size")
+            return SimpleNamespace(stdout=str(size))
+        if "sha256sum" in args:
+            return SimpleNamespace(stdout=f"{'e' * 64 if fault == 'hash' else digest}  {destination}")
+        return SimpleNamespace(returncode=0 if fault == "symlink" else 1)
+
+    monkeypatch.setattr(smoke, "wait_for", wait)
+    monkeypatch.setattr(smoke, "docker", docker)
+    if fault:
+        with pytest.raises(RuntimeError, match="exact fixture size or SHA-256|No exact delivered fixture"):
+            smoke._nas_finish_transfer(runtime, "4", "f" * 32, digest)
+    else:
+        smoke._nas_finish_transfer(runtime, "4", "f" * 32, digest)
+    assert observed == [(runtime, "start", "4")]
+
+
 def test_nas_lan_probe_reports_startup_timeout(monkeypatch):
     def probe(tcp_port, udp_port):
         raise ConnectionResetError()
