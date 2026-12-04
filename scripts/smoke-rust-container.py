@@ -370,8 +370,10 @@ def _nas_runtime(container: str, platform: str, version: str, project: str,
     state, = json.loads(docker("container", "inspect", container).stdout)
     bridge = project + "_default"
     networks = state["NetworkSettings"]["Networks"]
+    # Docker's containerd store reports the index in .Image. The verified
+    # platform manifest already binds its OCI config digest.
     if (state.get("ImageManifestDescriptor", {}).get("digest") != image_identity["imageManifestDigest"]
-            or state.get("Image") != image_identity["imageConfigDigest"]
+            or state["Config"].get("Image") != image_identity["image"]
             or state["Config"]["Labels"].get("com.docker.compose.project") != project
             or not state["State"]["Running"] or state["HostConfig"]["NetworkMode"] != bridge
             or set(networks) != {bridge}):

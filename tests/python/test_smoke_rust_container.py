@@ -386,6 +386,49 @@ def test_nas_resume_demands_exact_owned_delivery(monkeypatch, fault):
     assert observed == [(runtime, "start", "4")]
 
 
+@pytest.mark.parametrize("fault", [None, "image-reference", "native-manifest", "second-network"])
+def test_nas_runtime_accepts_docker_index_id_and_binds_native_manifest(monkeypatch, fault):
+    image_id = "sha256:" + "a" * 64
+    image = "ghcr.io/emulebb/emulebb-rust@" + image_id
+    manifest = "sha256:" + "b" * 64
+    expected = {"image": image, "imageManifestDigest": manifest, "imageConfigDigest": "sha256:" + "c" * 64}
+    networks = {"test_default": {"IPAddress": "172.17.0.2"}}
+    if fault == "second-network":
+        networks["other"] = {}
+    state = {
+        "Id": "container", "Image": image_id, "Mounts": [],
+        "ImageManifestDescriptor": {"digest": "sha256:" + "d" * 64 if fault == "native-manifest" else manifest},
+        "Config": {"Image": image if fault != "image-reference" else "another/index:tag",
+                   "Labels": {"com.docker.compose.project": "test"}},
+        "State": {"Running": True, "StartedAt": "start"},
+        "HostConfig": {"NetworkMode": "test_default", "Dns": ["127.0.0.1"]},
+        "NetworkSettings": {"Networks": networks, "Ports": {
+            f"{port}/{protocol}": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
+            for port, protocol in smoke.NAS_PORTS
+        }},
+    }
+
+    def docker(*args, **kwargs):
+        if args[:2] == ("container", "inspect"):
+            stdout = json.dumps([state])
+        else:
+            stdout = {"pgrep": "42", "ps": "1234 1235", "stat": "1234:1235\n" * 3, "sh": ""}[args[2]]
+        return SimpleNamespace(stdout=stdout, returncode=0)
+
+    monkeypatch.setattr(smoke, "docker", docker)
+    monkeypatch.setattr(smoke, "_host_http", lambda port, path: (200, "eMuleBB WebUI") if path == "/" else (401, ""))
+    monkeypatch.setattr(smoke, "authenticated_app", lambda *args, **kwargs: {"appVersion": "1.2.3"})
+    monkeypatch.setattr(smoke, "_configured_api_key", lambda container: "fixture-key")
+    monkeypatch.setattr(smoke, "_start_isolated_lan_peer", lambda *args: "1")
+    monkeypatch.setattr(smoke, "_nas_lan_probe", lambda *args: {})
+    if fault:
+        with pytest.raises(RuntimeError, match="does not match the pinned platform and owned Compose project"):
+            smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
+    else:
+        result = smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
+        assert result["bridgeIPv4"] == "172.17.0.2" and result["fixtureServerId"] == "1"
+
+
 def test_nas_lan_probe_reports_startup_timeout(monkeypatch):
     def probe(tcp_port, udp_port):
         raise ConnectionResetError()
