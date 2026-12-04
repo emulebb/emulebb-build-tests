@@ -107,15 +107,16 @@ def test_debug_ui_adapter_uses_the_bounded_missing_hierarchy_retry(monkeypatch, 
     (None, None, None, None),
 ])
 def test_failed_initial_tv_wait_records_only_closed_status_facts(monkeypatch, owner, present, phase, component):
-    def wait_state(expected, *, observe_only):
-        assert expected == "Stopped" and observe_only
+    def wait_state(selected_ui, expected):
+        assert selected_ui is ui and expected == "Stopped"
         raise RuntimeError("APK did not reach expected service state: Stopped")
 
-    ui = SimpleNamespace(wait_state=wait_state, hierarchy_owner=owner, setup_observation={
+    ui = SimpleNamespace(hierarchy_owner=owner, setup_observation={
         "controls": {"service_status": {"present": present}, "api_key": {"text": "private-key"}},
         "networkWait": {"phase": phase}, "servicePhase": "private-text",
     })
     monkeypatch.setattr(tv, "ProductionUi", lambda *args, **kwargs: ui)
+    monkeypatch.setattr(tv, "_wait_tv_state", wait_state)
 
     def adb(*args, timeout):
         assert args[:1] == ("shell",) and timeout == 3
@@ -133,6 +134,45 @@ def test_failed_initial_tv_wait_records_only_closed_status_facts(monkeypatch, ow
         "serviceStatusVisible": present,
         "servicePhase": phase if phase == "Failed" else "unavailable",
     }}
+
+
+@pytest.mark.parametrize("phase", ["Stopped", "Running"])
+def test_tv_wait_reveals_a_clipped_status_using_only_owned_dpad_up(monkeypatch, phase):
+    package = tv.APPLICATION_ID
+    lower = f'<node package="{package}" resource-id="{package}:id/save_settings" focused="true" />'
+    status = f'<node package="{package}" resource-id="{package}:id/service_status" text="{phase}" />'
+    other = '<node package="other.package" />'
+    # A mixed window displaying the expected text cannot qualify or get input.
+    snapshots = iter((other + status, lower, status))
+    inspected = []
+    commands = []
+    ui = tv.ProductionUi(lambda *command: commands.append(command), prefix=())
+
+    def hierarchy():
+        snapshot = next(snapshots)
+        inspected.append(snapshot)
+        return f'<hierarchy><node package="{package}" class="android.widget.ScrollView" scrollable="true">{snapshot}</node></hierarchy>'
+
+    monkeypatch.setattr(ui, "_hierarchy", hierarchy)
+    monkeypatch.setattr(tv.time, "sleep", lambda _seconds: None)
+    tv._wait_tv_state(ui, phase)
+    assert inspected == [other + status, lower, status]
+    assert commands == [("shell", "input", "dpad", "keyevent", "KEYCODE_DPAD_UP")]
+
+
+def test_tv_wait_bounds_navigation_when_status_remains_clipped(monkeypatch):
+    package = tv.APPLICATION_ID
+    commands = []
+    ui = tv.ProductionUi(lambda *command: commands.append(command), prefix=())
+    monkeypatch.setattr(ui, "_hierarchy", lambda: (
+        f'<hierarchy><node package="{package}" resource-id="{package}:id/save_settings" /></hierarchy>'
+    ))
+    ticks = iter(range(22))
+    monkeypatch.setattr(tv.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(tv.time, "sleep", lambda _seconds: None)
+    with pytest.raises(RuntimeError, match="expected service state: Stopped"):
+        tv._wait_tv_state(ui, "Stopped", timeout=20)
+    assert commands == [("shell", "input", "dpad", "keyevent", "KEYCODE_DPAD_UP")] * 12
 
 
 @pytest.mark.parametrize("fault", [None, "foreign-window", "ambiguous-focus", "disabled"])
@@ -209,8 +249,7 @@ def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch
     key = "a" * 64
     identity = {"version": "synthetic"}
     events = []
-    ui = SimpleNamespace(wait_state=lambda phase, **kwargs: events.append((phase, kwargs["observe_only"])),
-                         find=lambda *args, **kwargs: pytest.fail("TV must not read the masked UI field"),
+    ui = SimpleNamespace(find=lambda *args, **kwargs: pytest.fail("TV must not read the masked UI field"),
                          shell=lambda *args: events.append(args), path="/owned-ui.xml")
 
     def adb(*args):
@@ -230,6 +269,7 @@ def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch
         return (200, b"{}") if credential == key else (401, b"")
 
     monkeypatch.setattr(tv, "ProductionUi", lambda *a, **k: ui)
+    monkeypatch.setattr(tv, "_wait_tv_state", lambda selected, phase: events.append((phase, selected is ui)))
     monkeypatch.setattr(tv, "dpad_activate", lambda selected, control: events.append(("activate", control)))
     monkeypatch.setattr(tv, "_request", request)
     monkeypatch.setattr(tv, "_app_identity", lambda _document, expected: events.append(("identity", expected)))

@@ -102,6 +102,31 @@ def launch_leanback(adb, evidence):
     return component
 
 
+def _wait_tv_state(ui, expected, timeout=90):
+    # MainActivity keeps the status above the TV's focusable controls in a
+    # ScrollView. An owned lower viewport may omit it from the hierarchy.
+    deadline = time.monotonic() + timeout
+    up_moves = 0
+    while True:
+        nodes = ui.inspect()
+        status = nodes.get("service_status")
+        if ui.hierarchy_owner == "owned" and status is not None and status.get("package") == APPLICATION_ID:
+            state = status.get("text")
+            if state == expected:
+                return
+            if state == "Failed":
+                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if (ui.hierarchy_owner == "owned" and status is None and up_moves < 12
+                and ui.navigation_snapshot.get("focusedControl") != "ambiguous"):
+            ui.shell("input", "dpad", "keyevent", "KEYCODE_DPAD_UP")
+            up_moves += 1
+        time.sleep(min(1, remaining))
+    raise RuntimeError("APK did not reach expected service state: " + expected)
+
+
 def dpad_activate(ui, control):
     """Send Center only after the enabled control is the observed app-owned focus."""
     resource = f"{APPLICATION_ID}:id/{control}"
@@ -164,8 +189,15 @@ def _tv_initial_status(adb, ui):
 def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, startup_evidence=None):
     """Exercise startup and shutdown through the app's own controls on an owned guest."""
     ui = ProductionUi(lambda *command: _ui_command(adb, *command), prefix=())
+
+    def wait_state(expected):
+        if tv_dpad:
+            _wait_tv_state(ui, expected)
+        else:
+            ui.wait_state(expected)
+
     try:
-        ui.wait_state("Stopped", observe_only=tv_dpad)
+        wait_state("Stopped")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         if tv_dpad and startup_evidence is not None:
             startup_evidence["tvInitialStatus"] = _tv_initial_status(adb, ui)
@@ -182,7 +214,7 @@ def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, startup_evidence=None
             dpad_activate(ui, "start_service")
         else:
             ui.click("start_service")
-        ui.wait_state("Running", observe_only=tv_dpad)
+        wait_state("Running")
         status, raw = _request(port, "/api/v1/app", key)
         if status != 200 or _request(port, "/api/v1/app")[0] != 401:
             raise RuntimeError("Debug app REST authentication did not pass")
@@ -195,7 +227,7 @@ def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, startup_evidence=None
             dpad_activate(ui, "stop_service")
         else:
             ui.click("stop_service")
-        ui.wait_state("Stopped", observe_only=tv_dpad)
+        wait_state("Stopped")
         try:
             _request(port, "/api/v1/app", key)
         except ConnectionError:
