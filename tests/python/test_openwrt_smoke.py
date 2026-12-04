@@ -302,7 +302,7 @@ class OpenWrtSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "stop before QEMU"):
                     smoke._smoke(args, {})
             guest.assert_called_once_with(
-                args.work_directory, root / "openwrt-console-1.log", "tcg", ports, target, None,
+                args.work_directory.resolve(), root / "openwrt-console-1.log", "tcg", ports, target, None,
             )
             self.assertEqual((args.work_directory / "firmware.img").read_bytes(), b"synthetic firmware image")
 
