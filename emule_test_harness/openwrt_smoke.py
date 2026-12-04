@@ -220,11 +220,11 @@ class Guest:
         if self.target.cpu == "aarch64":
             # APK prints its compiled CPU default. Its database gets the
             # vendor package architecture from /etc/apk/arch.
-            apk_cpu = self.run("apk --print-arch")
-            package_arch = self.run("cat /etc/apk/arch")
-            if apk_cpu != "aarch64" or package_arch != "aarch64_generic":
-                raise RuntimeError("OpenWrt ARM64 guest requires APK CPU aarch64 and package ABI aarch64_generic")
-            report.update(apkDefaultArchitecture=apk_cpu, apkPackageArchitecture=package_arch)
+            # Compare each exact value inside the guest so asynchronous
+            # kernel messages on the serial console cannot affect it.
+            self.run('apk_cpu=$(apk --print-arch) && test "$apk_cpu" = aarch64')
+            self.run('package_arch=$(cat /etc/apk/arch) && test "$package_arch" = aarch64_generic')
+            report.update(apkDefaultArchitecture="aarch64", apkPackageArchitecture="aarch64_generic")
         report.update(kernel=self.run("uname -r"), apk=self.run("apk --version"),
                       storage=self.run("df -k /mnt/smoke"))
         return report
