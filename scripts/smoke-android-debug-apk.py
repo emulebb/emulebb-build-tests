@@ -18,7 +18,7 @@ from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
 
 
-def smoke_api28_daemon(adb, identity):
+def smoke_expanded_daemon(adb, identity):
     """Exercise startup and shutdown through the app's own controls on an owned guest."""
     ui = ProductionUi(lambda *command: adb(*command).stdout, prefix=())
     ui.wait_state("Stopped")
@@ -63,6 +63,7 @@ def main() -> int:
     parser.add_argument("--certificate-sha256", required=True)
     parser.add_argument("--abi", choices=("arm64-v8a", "x86_64", "armeabi-v7a"), required=True)
     parser.add_argument("--min-sdk", type=int, choices=(28, 31), default=31)
+    parser.add_argument("--expected-api", type=int, choices=(28, 29, 30), default=28)
     parser.add_argument("--universal-tv", action="store_true")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
@@ -92,7 +93,7 @@ def main() -> int:
             or adb("shell", "getprop", "ro.product.cpu.abi").stdout.strip() != args.abi):
         raise RuntimeError("Select a booted emulator with the package ABI")
     api = int(adb("shell", "getprop", "ro.build.version.sdk").stdout.strip())
-    if api < args.min_sdk or (args.min_sdk == 28 and api != 28):
+    if api < args.min_sdk or (args.min_sdk == 28 and api != args.expected_api):
         raise RuntimeError("Debug smoke requires a guest matching the selected SDK test path")
     installed = adb("shell", "pm", "list", "packages", APPLICATION_ID).stdout.splitlines()
     if f"package:{APPLICATION_ID}" in installed:
@@ -103,6 +104,8 @@ def main() -> int:
             details = adb("shell", "dumpsys", "package", APPLICATION_ID).stdout
             if re.findall(r"(?m)^\s*primaryCpuAbi=([^\s]+)\s*$", details) != [args.abi]:
                 raise RuntimeError("The universal development APK selected an unexpected ABI")
+        if args.min_sdk == 28 and api == 30:
+            adb("shell", "appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
         adb("shell", "am", "start", "-W", "-n", f"{APPLICATION_ID}/.MainActivity")
         deadline = time.monotonic() + 45
         while True:
@@ -114,7 +117,7 @@ def main() -> int:
                 raise RuntimeError("The debug APK did not initialize its native settings profile")
             time.sleep(1)
         if args.min_sdk == 28:
-            smoke_api28_daemon(adb, package["buildIdentity"])
+            smoke_expanded_daemon(adb, package["buildIdentity"])
     finally:
         adb("uninstall", APPLICATION_ID, timeout=60)
     args.report.parent.mkdir(parents=True, exist_ok=True)
