@@ -4,14 +4,21 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import hashlib
+import http.client
+from ipaddress import IPv4Address
 import json
+import os
+import platform as host_platform
 import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
+from urllib.request import getproxies, proxy_bypass
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,12 +26,27 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from emule_test_harness.openwrt_smoke import _lan_probe, _start_isolated_lan_peer
 from emule_test_harness.rust_client import container_profile_setup_script
+from emule_test_harness.rust_local_ed2k import (
+    download_detail, download_part_totals, ed2k_link_with_source, publish_shared_tree,
+    request_json, require_download_batch, require_download_id, wait_for,
+)
+
+NAS_SERVICE = "emulebb-rust"
+NAS_SEEDER = "fixture-seeder"
+NAS_FILE = "eMuleBB.NAS.Transfer.bin"
+NAS_TRANSFER_SIZE = 12 * 1024 * 1024
+NAS_PORTS = {(20017, "tcp"): ("127.0.0.1", 20017), (20019, "tcp"): ("", 20019), (20020, "udp"): ("", 20020)}
+NAS_IDENTITY = {"PUID": "1234", "PGID": "1235"}
+NAS_PUBLIC_IMAGE = re.compile(r"ghcr\.io/emulebb/emulebb-rust@sha256:[0-9a-f]{64}")
+NAS_MIRROR_IMAGE = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})/emulebb/emulebb-rust@sha256:[0-9a-f]{64}")
 
 
-def docker(*arguments: str, check: bool = True, input: str | None = None) -> subprocess.CompletedProcess[str]:
+def docker(*arguments: str, check: bool = True, input: str | None = None, env: dict[str, str] | None = None,
+           timeout: int = 60) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["docker", *arguments], text=True, capture_output=True, check=check, timeout=60, input=input
+        ["docker", *arguments], text=True, capture_output=True, check=check, timeout=timeout, input=input, env=env
     )
 
 
@@ -53,8 +75,22 @@ def verify_listener_health(container: str) -> dict[str, bool]:
     return {"missingRejected": True, "malformedRejected": True, "staleRejected": True}
 
 
-def authenticated_app(container: str, architecture: str) -> dict[str, object]:
-    """Prove the configured key works without placing it in argv or evidence."""
+def _host_http(port: int, path: str, key: str = "", *, body: dict | None = None, timeout: int = 2) -> tuple[int, str]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    headers = {"X-API-Key": key} if key else {}
+    try:
+        if body is None:
+            connection.request("GET", path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            connection.request("POST", path, body=json.dumps(body), headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read(64 * 1024 + 1).decode()
+    finally:
+        connection.close()
+
+
+def _configured_api_key(container: str) -> str:
     try:
         settings = docker("exec", container, "cat", "/config/emulebb-rust/emulebb-rust-settings.toml", check=False)
         if settings.returncode or len(settings.stdout) > 64 * 1024:
@@ -67,12 +103,26 @@ def authenticated_app(container: str, architecture: str) -> dict[str, object]:
         # WHY: parser diagnostics can include the private TOML input. Keep the
         # configured credential out of failure reports as well as successful ones.
         raise RuntimeError("Cannot read a valid configured image REST credential") from None
+    return key
+
+
+def authenticated_app(container: str, architecture: str, *, host_port: int | None = None,
+                      expected_source: str | None = None) -> dict[str, object]:
+    """Prove the configured key works without placing it in argv or evidence."""
+    key = _configured_api_key(container)
     try:
-        response = docker("exec", "--interactive", container, "curl", "--fail", "--silent", "--max-time", "2",
-                          "--header", "@-", "--write-out", "\n%{http_code}", "http://127.0.0.1:20017/api/v1/app",
-                          check=False, input=f"X-API-Key: {key}\n")
-        body, separator, status = response.stdout.rpartition("\n")
-        if response.returncode or not separator or status != "200" or len(body) > 64 * 1024:
+        if host_port is None:
+            response = docker("exec", "--interactive", container, "curl", "--fail", "--silent", "--max-time", "2",
+                              "--header", "@-", "--write-out", "\n%{http_code}", "http://127.0.0.1:20017/api/v1/app",
+                              check=False, input=f"X-API-Key: {key}\n")
+            body, separator, status = response.stdout.rpartition("\n")
+            if response.returncode or not separator or status != "200":
+                raise ValueError("invalid HTTP response")
+        else:
+            status, body = _host_http(host_port, "/api/v1/app", key)
+            if status != 200:
+                raise ValueError("invalid HTTP response")
+        if len(body) > 64 * 1024:
             raise ValueError("invalid HTTP response")
         document = json.loads(body)
         app = document.get("data") if isinstance(document, dict) else None
@@ -80,12 +130,16 @@ def authenticated_app(container: str, architecture: str) -> dict[str, object]:
         if (not isinstance(app, dict) or app.get("name") != "eMuleBB" or app.get("apiVersion") != "v1"
                 or not isinstance(app.get("version"), str) or not app["version"].strip()
                 or app.get("build") != "release" or app.get("platform") != expected_cpu
-                or not isinstance(app.get("lifecycle"), dict) or app["lifecycle"].get("state") != "running"):
+                or not isinstance(app.get("lifecycle"), dict) or app["lifecycle"].get("state") != "running"
+                or expected_source is not None and app.get("sourceRevision") != expected_source):
             raise ValueError("invalid app identity")
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError, http.client.HTTPException):
         raise RuntimeError("Authenticated image REST must return HTTP 200 and the running release app for the selected CPU") from None
-    return {"authenticatedStatus": 200, "appVersion": app["version"],
-            "appBuild": app["build"], "appPlatform": app["platform"]}
+    result = {"authenticatedStatus": 200, "appVersion": app["version"],
+              "appBuild": app["build"], "appPlatform": app["platform"]}
+    if expected_source is not None:
+        result["appSourceRevision"] = app["sourceRevision"]
+    return result
 
 
 def oci_platform_identities(path: Path) -> dict[str, dict[str, str]]:
@@ -257,14 +311,458 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             original_error.add_note(detail)
 
 
+def _nas_config(config: dict, image: str, mounts: dict[str, Path]) -> dict:
+    """Check the exact producer topology before adapting it to a local fixture."""
+    services = config.get("services", {})
+    networks = config.get("networks", {})
+    if set(config) - {"name", "services", "networks"} or set(services) != {NAS_SERVICE} or set(networks) != {"default"}:
+        raise RuntimeError("NAS template requires one service and its project-owned default bridge")
+    service = services[NAS_SERVICE]
+    default_network = networks["default"]
+    # WHY: Compose JSON serializes inherited command/entrypoint as null and default IPAM as an empty object.
+    # Explicit command, entrypoint, and IPAM settings can change the producer topology.
+    if (set(service) - {"image", "environment", "networks", "ports", "volumes", "command", "entrypoint"}
+            or service.get("command") is not None or service.get("entrypoint") is not None
+            or service.get("image") != image or service.get("environment") != NAS_IDENTITY
+            or set(service.get("networks", {})) != {"default"}
+            or set(default_network) - {"name", "ipam"} or default_network.get("ipam", {}) != {}
+            or default_network.get("name") != config["name"] + "_default"):
+        raise RuntimeError("NAS template changed the digest, identity, service isolation, or default bridge")
+    ports = service.get("ports", [])
+    bindings = {(port["target"], port["protocol"]): (port.get("host_ip", ""), int(port["published"])) for port in ports}
+    if len(ports) != len(NAS_PORTS) or bindings != NAS_PORTS:
+        raise RuntimeError("NAS template does not publish the documented REST, eD2K, and Kad ports")
+    volumes = service.get("volumes", [])
+    actual = {volume["target"]: (volume["type"], Path(volume["source"]), volume.get("read_only", False)) for volume in volumes}
+    expected = {target: ("bind", path, target == "/shared") for target, path in mounts.items()}
+    if len(volumes) != len(expected) or actual != expected:
+        raise RuntimeError("NAS template requires writable config/data bind mounts and an optional read-only share")
+    return service
+
+
+def _nas_loopback_mirror(image: str, mirror: str) -> int:
+    match = NAS_MIRROR_IMAGE.fullmatch(mirror)
+    if (NAS_PUBLIC_IMAGE.fullmatch(image) is None or match is None or int(match[1]) > 65535
+            or image.rpartition("@")[2] != mirror.rpartition("@")[2]):
+        raise ValueError("NAS mirror must use a loopback registry and the public OCI index digest")
+    return int(match[1])
+
+
+def _nas_image_identity(image: str, platform: str, *, mirror: str | None = None) -> dict[str, str]:
+    mirror_port = _nas_loopback_mirror(image, mirror) if mirror is not None else None
+
+    def manifest(reference: str) -> dict:
+        digest = reference.rpartition("@")[2]
+        if mirror_port is None:
+            raw = docker("buildx", "imagetools", "inspect", "--raw", reference).stdout.encode()
+            variants = (raw, raw.removesuffix(b"\n"))
+        else:
+            connection = http.client.HTTPConnection("127.0.0.1", mirror_port, timeout=15)
+            try:
+                connection.request("GET", "/v2/emulebb/emulebb-rust/manifests/" + digest, headers={
+                    "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
+                })
+                response = connection.getresponse()
+                if response.status != 200 or response.getheader("Docker-Content-Digest") != digest:
+                    raise RuntimeError("Loopback registry did not return the expected OCI manifest")
+                raw = response.read(1024 * 1024 + 1)
+                variants = (raw,)
+            finally:
+                connection.close()
+        if len(raw) > 1024 * 1024 or all("sha256:" + hashlib.sha256(data).hexdigest() != digest for data in variants):
+            raise RuntimeError("Registry returned bytes that differ from the requested OCI digest")
+        return json.loads(raw)
+
+    if NAS_PUBLIC_IMAGE.fullmatch(image) is None:
+        raise ValueError("NAS Compose smoke requires the immutable eMuleBB registry index")
+    runtime_image = mirror or image
+    matches = [entry["digest"] for entry in manifest(runtime_image)["manifests"]
+               if f"{entry['platform']['os']}/{entry['platform']['architecture']}" == platform]
+    if len(matches) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", matches[0]):
+        raise RuntimeError("NAS image index must name exactly one native platform manifest")
+    config = manifest(runtime_image.rpartition("@")[0] + "@" + matches[0])["config"]["digest"]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", config):
+        raise RuntimeError("NAS platform manifest has no valid OCI configuration digest")
+    return {"imageManifestDigest": matches[0], "imageConfigDigest": config}
+
+
+def _nas_lan_probe(tcp_port: int, udp_port: int) -> dict:
+    # REST is bound before background eD2K/Kad startup begins.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return _lan_probe(tcp_port, udp_port)
+        except (ConnectionError, TimeoutError) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("NAS eD2K and Kad did not become ready on the published ports") from error
+            time.sleep(0.5)
+
+
+def _nas_runtime(container: str, platform: str, version: str, project: str,
+                 mounts: dict[str, Path], image_identity: dict[str, str], fixture_server_id: str | None,
+                 *, expected_source: str | None = None) -> dict:
+    state, = json.loads(docker("container", "inspect", container).stdout)
+    bridge = project + "_default"
+    networks = state["NetworkSettings"]["Networks"]
+    # Docker's containerd store reports the index in .Image. The verified
+    # platform manifest already binds its OCI config digest.
+    if (state.get("ImageManifestDescriptor", {}).get("digest") != image_identity["imageManifestDigest"]
+            or state["Config"].get("Image") != image_identity.get("runtimeImage", image_identity["image"])
+            or state["Config"]["Labels"].get("com.docker.compose.project") != project
+            or not state["State"]["Running"] or state["HostConfig"]["NetworkMode"] != bridge
+            or set(networks) != {bridge}):
+        raise RuntimeError("NAS container does not match the pinned platform and owned Compose project")
+    bridge_address = IPv4Address(networks[bridge]["IPAddress"])
+    if not bridge_address.is_private or bridge_address.is_loopback or bridge_address.is_unspecified:
+        raise RuntimeError("NAS peer address is not on the private fixture bridge")
+    observed = {mount["Destination"]: (mount["Type"], Path(mount["Source"]), mount["RW"]) for mount in state["Mounts"]}
+    if observed != {target: ("bind", path, target != "/shared") for target, path in mounts.items()}:
+        raise RuntimeError("Running NAS mounts differ from the verified Compose contract")
+    ports = state["NetworkSettings"]["Ports"]
+    published = {}
+    for target, protocol in NAS_PORTS:
+        address, = ports[f"{target}/{protocol}"] or [{}]
+        if address.get("HostIp") != "127.0.0.1" or not 1 <= int(address["HostPort"]) <= 65535:
+            raise RuntimeError("NAS fixture requires real loopback-only TCP and UDP port bindings")
+        published[target] = int(address["HostPort"])
+    deadline = time.monotonic() + 75
+    while True:
+        try:
+            status, html = _host_http(published[20017], "/")
+            if status == 200 and "eMuleBB WebUI" in html:
+                break
+        except (OSError, http.client.HTTPException):
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError("NAS daemon did not serve the WebUI on the published REST port")
+        time.sleep(0.5)
+    if state["HostConfig"]["Dns"] != ["127.0.0.1"] or docker(
+        "exec", container, "sh", "-ec", 'test -z "$(ip -4 route show default)"; test -z "$(ip -6 route show default)"',
+        check=False,
+    ).returncode:
+        raise RuntimeError("NAS fixture unexpectedly has a public route or resolver")
+    if _host_http(published[20017], "/api/v1/app")[0] != 401:
+        raise RuntimeError("NAS REST accepted an unauthenticated request")
+    app = authenticated_app(container, platform.removeprefix("linux/"), host_port=published[20017],
+                            expected_source=expected_source)
+    if app["appVersion"] != version:
+        raise RuntimeError("NAS runtime version differs from the selected release")
+    pid = docker("exec", container, "pgrep", "-f", "/usr/lib/emulebb-rust/emulebb-rust").stdout.strip()
+    if (not re.fullmatch(r"[1-9][0-9]{0,9}", pid)
+            or docker("exec", container, "ps", "-o", "uid=,gid=", "-p", pid).stdout.split() != ["1234", "1235"]
+            or docker("exec", container, "stat", "-c", "%u:%g", "/config", "/data/incoming", "/data/temp").stdout.splitlines()
+            != ["1234:1235"] * 3):
+        raise RuntimeError("NAS daemon or its mounted directories do not use the configured PUID/PGID")
+    key = _configured_api_key(container)
+    fixture_server_id = _start_isolated_lan_peer(
+        lambda path, body: _host_http(published[20017], path, key, body=body, timeout=15), fixture_server_id,
+    )
+    return {"containerId": state["Id"], "startedAt": state["State"]["StartedAt"], "loopbackPorts": published,
+            "bridgeIPv4": str(bridge_address), "fixtureServerId": fixture_server_id,
+            **app, **_nas_lan_probe(published[20019], published[20020]), "webui": True, "unauthenticatedStatus": 401}
+
+
+def _pull_nas_image(image: str, platform: str) -> None:
+    try:
+        docker("pull", "--platform", platform, image, timeout=180)
+    except subprocess.CalledProcessError as error:
+        # Registry errors can include short-lived signed layer URLs.
+        stderr = re.sub(r"https?://\S+", "[registry URL]", error.stderr or "")
+        stderr = " ".join("".join(char if char.isprintable() else " " for char in stderr).split())
+        raise RuntimeError(f"NAS image pull failed for {platform}: {stderr[:600] or 'no Docker diagnostic'}") from None
+
+
+def _nas_rest(runtime: dict) -> tuple[str, str]:
+    return f"http://127.0.0.1:{runtime['loopbackPorts'][20017]}", _configured_api_key(runtime["containerId"])
+
+
+def _nas_transfer_state(runtime: dict, download_id: str, ed2k_hash: str) -> tuple[dict, dict]:
+    base, key = _nas_rest(runtime)
+    detail = download_detail(base, key, download_id, expected_hash=ed2k_hash)
+    if detail.get("sizeBytes") != NAS_TRANSFER_SIZE:
+        raise RuntimeError("NAS fixture transfer size changed")
+    return detail, download_part_totals(base, key, download_id)
+
+
+def _nas_transfer_action(runtime: dict, operation: str, download_id: str) -> None:
+    base, key = _nas_rest(runtime)
+    receipt = request_json(base, "POST", f"/api/v1/downloads/{operation}", key,
+                           {"ids": [download_id]}, expected_status=207)
+    require_download_batch(receipt, download_id)
+
+
+def _nas_begin_transfer(seeder: dict, receiver: dict) -> tuple[str, str, dict]:
+    seed_base, seed_key = _nas_rest(seeder)
+    shared = publish_shared_tree(seed_base, seed_key, root="/shared", file_name=NAS_FILE)
+    file = shared["sharedFiles"]["matched"]
+    ed2k_hash = file.get("hash", "")
+    if (not re.fullmatch(r"[0-9a-f]{32}", ed2k_hash) or file.get("sizeBytes") != NAS_TRANSFER_SIZE
+            or seeder["bridgeIPv4"] == receiver["bridgeIPv4"]):
+        raise RuntimeError("NAS seeder did not publish the deterministic fixture on its own bridge address")
+    link = ed2k_link_with_source(file["ed2kLink"], seeder["bridgeIPv4"], 20019)
+    base, key = _nas_rest(receiver)
+    job = request_json(base, "POST", "/api/v1/downloads", key,
+                       {"source": {"type": "ed2k-link", "link": link}, "intent": "started"}, expected_status=201)
+    download_id = require_download_id(job, expected_hash=ed2k_hash)
+
+    def partial(*, stopped=False):
+        detail, parts = _nas_transfer_state(receiver, download_id, ed2k_hash)
+        if (parts["partCount"] == 2 and 0 < parts["verifiedBytes"] <= parts["presentBytes"] < NAS_TRANSFER_SIZE
+                and detail.get("completedAt") is None and detail.get("payloadVerified") is False
+                and (not stopped or (detail.get("intent"), detail.get("state")) == ("stopped", "stopped"))):
+            return parts
+        return None
+
+    wait_for(partial, timeout_seconds=90, interval_seconds=0.25,
+             description="NAS previously verified partial download", retry_exceptions=())
+    _nas_transfer_action(receiver, "stop", download_id)
+    checkpoint = wait_for(lambda: partial(stopped=True), timeout_seconds=30, interval_seconds=0.25,
+                          description="NAS stopped partial download", retry_exceptions=())
+    return download_id, ed2k_hash, checkpoint
+
+
+def _nas_require_checkpoint(runtime: dict, download_id: str, ed2k_hash: str, checkpoint: dict) -> None:
+    detail, parts = _nas_transfer_state(runtime, download_id, ed2k_hash)
+    if ((detail.get("intent"), detail.get("state")) != ("stopped", "stopped")
+            or detail.get("completedAt") is not None or detail.get("payloadVerified") is not False
+            or parts["partCount"] != checkpoint["partCount"]
+            or parts["verifiedBytes"] != checkpoint["verifiedBytes"]
+            or not parts["verifiedBytes"] <= parts["presentBytes"] < NAS_TRANSFER_SIZE):
+        raise RuntimeError("NAS lifecycle transition changed the stopped verified transfer checkpoint")
+
+
+def _nas_finish_transfer(runtime: dict, download_id: str, ed2k_hash: str, digest: str) -> None:
+    base, key = _nas_rest(runtime)
+    destination = f"/data/incoming/{NAS_FILE}"
+    _nas_transfer_action(runtime, "start", download_id)
+
+    def completed():
+        detail = download_detail(base, key, download_id, expected_hash=ed2k_hash)
+        delivery = detail.get("delivery") or {}
+        return (detail.get("state") == "completed" and detail.get("payloadVerified") is True
+                and detail.get("sizeBytes") == NAS_TRANSFER_SIZE and delivery.get("state") == "delivered"
+                and delivery.get("ownership") == "owned" and delivery.get("path") == destination) or None
+
+    wait_for(completed, timeout_seconds=120, interval_seconds=1, description="NAS resumed file delivery",
+             retry_exceptions=())
+    owner = f"{NAS_IDENTITY['PUID']}:{NAS_IDENTITY['PGID']}"
+    container = runtime["containerId"]
+    size = docker("exec", "--user", owner, container, "stat", "-c", "%s", destination).stdout.strip()
+    checksum = docker("exec", "--user", owner, container, "sha256sum", destination).stdout.split()
+    if (size != str(NAS_TRANSFER_SIZE) or checksum != [digest, destination]
+            or docker("exec", "--user", owner, container, "test", "-L", destination, check=False).returncode != 1):
+        raise RuntimeError("NAS resumed payload differs from the exact fixture size or SHA-256")
+
+
+def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
+                      version: str, scratch_root: Path, report: dict, *, test_image: str | None = None,
+                      expected_source: str | None = None) -> None:
+    """Exercise the digest-pinned NAS template on a native Docker Compose host."""
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(host_platform.machine())
+    if (host_platform.system() != "Linux" or platform != f"linux/{architecture}"
+            or docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").stdout.strip() != platform):
+        raise RuntimeError("NAS Compose smoke requires Docker and Linux on the selected native CPU")
+    if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
+        raise RuntimeError("NAS transfer REST requires a direct loopback connection")
+    if test_image is not None:
+        _nas_loopback_mirror(image, test_image)
+        if not share_file or not re.fullmatch(r"[0-9a-f]{40}", expected_source or ""):
+            raise ValueError("NAS prerelease Compose needs its read-only template and exact source")
+        report.update({"runtimeImage": test_image, "runtimeExecution": "native"})
+    report.update(_nas_image_identity(image, platform, mirror=test_image))
+    report["composeVersion"] = docker("compose", "version", "--short").stdout.strip()
+    _pull_nas_image(test_image or image, platform)
+    with tempfile.TemporaryDirectory(prefix="nas-compose-smoke-", dir=scratch_root.resolve(strict=True)) as temporary:
+        root = Path(temporary)
+        project = "emulebb-nas-smoke-" + uuid4().hex
+        mounts = {"/config": root / "config", "/data": root / "data"}
+        if share_file:
+            mounts["/shared"] = root / "shared"
+        for path in mounts.values():
+            path.mkdir()
+        if share_file:
+            (mounts["/shared"] / "read-probe").write_text("nas-shared-fixture\n", encoding="ascii")
+        seed_mounts = {target: root / ("seed-" + target[1:]) for target in ("/config", "/data", "/shared")}
+        for path in seed_mounts.values():
+            path.mkdir()
+        payload = hashlib.shake_256(b"emulebb NAS Compose transfer").digest(NAS_TRANSFER_SIZE)
+        seed_digest = hashlib.sha256(payload).hexdigest()
+        (seed_mounts["/shared"] / NAS_FILE).write_bytes(payload)
+        del payload
+        variables = {"EMULEBB_PUID": NAS_IDENTITY["PUID"], "EMULEBB_PGID": NAS_IDENTITY["PGID"],
+                     "EMULEBB_CONFIG_DIR": str(mounts["/config"]), "EMULEBB_DATA_DIR": str(mounts["/data"]),
+                     "EMULEBB_SHARED_DIR": str(mounts.get("/shared", ""))}
+        environment = {**os.environ, **variables}
+        prefix = ("compose", "--project-name", project, "--project-directory", str(root), "--env-file", "/dev/null")
+        inputs = []
+        for name, source in (("compose.yaml", compose_file), ("compose.read-only-share.yaml", share_file)):
+            if source is not None:
+                data = source.read_bytes()
+                (root / name).write_bytes(data)
+                inputs.extend(("-f", str(root / name)))
+                report.setdefault("composeSha256", {})[name] = hashlib.sha256(data).hexdigest()
+        config = json.loads(docker(*prefix, *inputs, "config", "--format", "json", env=environment).stdout)
+        if config["name"] != project:
+            raise RuntimeError("NAS template escaped its disposable Compose project")
+        service = _nas_config(config, image, mounts)
+        report["templatePorts"] = service["ports"]
+        if test_image is not None:
+            override = root / "registry-override.json"
+            override.write_text(json.dumps({"services": {NAS_SERVICE: {"image": test_image}}}), encoding="utf-8")
+            adapted = json.loads(docker(*prefix, *inputs, "-f", str(override), "config", "--format", "json",
+                                        env=environment).stdout)
+            service["image"] = test_image
+            if adapted != config:
+                raise RuntimeError("NAS registry override changed fields other than the image reference")
+            report["registryOverride"] = "loopback-image-only"
+        # WHY: Docker drops publications on an internal bridge. Only the owned
+        # service gets NET_ADMIN to remove its own default route before /init.
+        isolate = 'ip -4 route del default; test -z "$(ip -6 route show default)"'
+        service.update({"platform": platform, "dns": ["127.0.0.1"], "cap_add": ["NET_ADMIN"],
+                        "entrypoint": ["/bin/sh", "-ec", isolate + "; exec /init"],
+                        "stop_grace_period": "30s",
+                        "ports": [{"target": port, "protocol": proto, "host_ip": "127.0.0.1", "published": "0"}
+                                  for port, proto in NAS_PORTS]})
+        service["environment"].update({key: "" for key in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+        )})
+        seed_service = deepcopy(service)
+        seed_service["volumes"] = [
+            {"type": "bind", "source": str(path), "target": target, "read_only": target == "/shared"}
+            for target, path in seed_mounts.items()
+        ]
+        config["services"][NAS_SEEDER] = seed_service
+        config["networks"]["default"].update({"driver": "bridge", "enable_ipv6": False})
+        isolated = root / "isolated-compose.json"
+        isolated.write_text(json.dumps(config), encoding="utf-8")
+
+        def compose(*arguments: str, timeout: int = 60):
+            return docker(*prefix, "-f", str(isolated), *arguments, env=environment, timeout=timeout)
+
+        def container_id(service_name: str = NAS_SERVICE) -> str:
+            container = compose("ps", "--all", "--quiet", service_name).stdout.strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", container):
+                raise RuntimeError("NAS fixture requires exactly one owned container ID")
+            return container
+
+        def one_shot(command: str, service_name: str = NAS_SERVICE) -> None:
+            compose("run", "--rm", "--no-deps", "--pull", "never", "--entrypoint", "/bin/sh", service_name,
+                    "-ec", isolate + "; " + command, timeout=120)
+
+        def capture(fixture_server_id: str | None = None) -> dict:
+            return _nas_runtime(container_id(), platform, version, project, mounts, report, fixture_server_id,
+                                expected_source=expected_source)
+
+        report["networkFixture"] = "ipv4-disposable-bridge-without-service-default-route; ephemeral-loopback-publications"
+        marker_paths = ("/config/nas-smoke-proof", "/data/incoming/nas-smoke-proof", "/data/temp/nas-smoke-proof")
+        try:
+            settings = {"network.p2p.bindInterface": "eth0", "network.autoConnect": "false",
+                        "network.kadEnabled": "true", "network.nat.enabled": "false"}
+            one_shot(container_profile_setup_script(settings, uid=1234, gid=1235), NAS_SEEDER)
+            # Bound the receiver below line rate so a verified partial is observable.
+            one_shot(container_profile_setup_script(
+                {**settings, "transfers.downloadLimitBytesPerSecond": str(512 * 1024)}, uid=1234, gid=1235))
+            compose("up", "--detach", "--pull", "never", NAS_SERVICE, NAS_SEEDER)
+            seeder = _nas_runtime(container_id(NAS_SEEDER), platform, version, project, seed_mounts, report, None,
+                                  expected_source=expected_source)
+            first = capture()
+            report["seeder"] = seeder
+            identity = docker("exec", first["containerId"], "sha256sum",
+                              "/config/emulebb-rust/emulebb-rust-settings.toml").stdout
+            docker("exec", "--user", "1234:1235", first["containerId"], "sh", "-ec",
+                   "for path; do echo nas-smoke-proof > \"$path\"; done", "sh", *marker_paths)
+            if share_file:
+                docker("exec", "--user", "1234:1235", first["containerId"], "grep", "-Fx", "nas-shared-fixture", "/shared/read-probe")
+                if not docker("exec", first["containerId"], "touch", "/shared/write-probe", check=False).returncode:
+                    raise RuntimeError("The running NAS container can write to the read-only share")
+            report["readOnlyShare"] = "passed" if share_file else "not-selected"
+
+            def require_persistence(container: str) -> None:
+                saved = docker("exec", container, "sha256sum", "/config/emulebb-rust/emulebb-rust-settings.toml").stdout
+                if saved != identity:
+                    raise RuntimeError("The NAS profile credential changed after the lifecycle transition")
+                docker("exec", "--user", "1234:1235", container, "sh", "-ec",
+                       "for path; do grep -Fx nas-smoke-proof \"$path\" || exit; done", "sh", *marker_paths)
+
+            download_id, ed2k_hash, checkpoint = _nas_begin_transfer(seeder, first)
+            report["transferResume"] = {"downloadId": download_id, "ed2kHash": ed2k_hash,
+                                        "sizeBytes": NAS_TRANSFER_SIZE, "sha256": seed_digest,
+                                        "verifiedPartialBytes": checkpoint["verifiedBytes"]}
+            compose("restart", "--timeout", "30", NAS_SERVICE)
+            restarted = capture(first["fixtureServerId"])
+            if restarted["containerId"] != first["containerId"] or restarted["startedAt"] == first["startedAt"]:
+                raise RuntimeError("NAS restart did not restart the same container")
+            require_persistence(restarted["containerId"])
+            _nas_require_checkpoint(restarted, download_id, ed2k_hash, checkpoint)
+            report["transferResume"]["checkpointAfterRestart"] = True
+            compose("up", "--detach", "--force-recreate", "--pull", "never", NAS_SERVICE)
+            replaced = capture(first["fixtureServerId"])
+            if replaced["containerId"] == first["containerId"]:
+                raise RuntimeError("NAS replacement did not create a new container")
+            require_persistence(replaced["containerId"])
+            _nas_require_checkpoint(replaced, download_id, ed2k_hash, checkpoint)
+            report["transferResume"]["checkpointAfterReplacement"] = True
+            _nas_finish_transfer(replaced, download_id, ed2k_hash, seed_digest)
+            report["transferResume"]["exactDeliveryVerified"] = True
+            compose("stop", "--timeout", "30", NAS_SERVICE, NAS_SEEDER)
+            if docker("inspect", "--format", "{{.State.ExitCode}}", replaced["containerId"]).stdout.strip() != "0":
+                raise RuntimeError("NAS daemon did not shut down gracefully")
+            report.update({"started": first, "restarted": restarted, "replaced": replaced, "mountOwnership": NAS_IDENTITY,
+                           "persistentProfileAndData": True, "gracefulShutdown": True})
+        finally:
+            try:
+                try:
+                    one_shot(f"chown -R {os.getuid()}:{os.getgid()} /config /data")
+                finally:
+                    one_shot(f"chown -R {os.getuid()}:{os.getgid()} /config /data", NAS_SEEDER)
+            finally:
+                compose("down", "--remove-orphans", "--timeout", "30")
+                if (docker("ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={project}").stdout.strip()
+                        or docker("network", "ls", "--quiet", "--filter",
+                                  f"label=com.docker.compose.project={project}").stdout.strip()):
+                    raise RuntimeError("NAS fixture left owned Compose containers or networks after teardown")
+                report["cleanup"] = "passed"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--archive", type=Path)
+    mode.add_argument("--nas-compose", type=Path)
+    parser.add_argument("--nas-share", type=Path)
+    parser.add_argument("--nas-test-image", help="Same OCI index at a disposable loopback registry.")
+    parser.add_argument("--nas-expected-source-sha")
+    parser.add_argument("--scratch-root", type=Path)
+    parser.add_argument("--release-version")
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--run-id", default=uuid4().hex, help="Owner token for orchestration cleanup.")
     args = parser.parse_args()
+    if args.nas_compose:
+        if not args.platform or len(args.platform) != 1 or not args.scratch_root or not args.release_version:
+            parser.error("NAS Compose requires one --platform, --scratch-root, and --release-version")
+        if bool(args.nas_test_image) != bool(args.nas_expected_source_sha):
+            parser.error("NAS local mirror and trusted source inputs are required together")
+        report = {"schema": "emulebb.rust.nas-compose-smoke/1", "status": "failed", "image": args.image,
+                  "platform": args.platform[0], "releaseVersion": args.release_version}
+        try:
+            smoke_nas_compose(args.nas_compose, args.nas_share, args.image, args.platform[0],
+                              args.release_version, args.scratch_root, report, test_image=args.nas_test_image,
+                              expected_source=args.nas_expected_source_sha)
+            report["status"] = "passed"
+        except Exception as error:
+            report["error"] = str(error)
+            raise
+        finally:
+            if args.report_path:
+                args.report_path.parent.mkdir(parents=True, exist_ok=True)
+                args.report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report, sort_keys=True))
+        return 0
+    if (args.nas_share or args.scratch_root or args.release_version or args.nas_test_image
+            or args.nas_expected_source_sha):
+        parser.error("NAS qualification options require --nas-compose")
     if re.fullmatch(r"[0-9a-f]{32}", args.run_id) is None:
         parser.error("--run-id must be a lowercase UUID hex owner token")
     if not args.archive.is_file():

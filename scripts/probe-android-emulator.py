@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove one pinned Android guest boot without claiming APK or ChromeOS support."""
+"""Prove one pinned Android guest boot and optionally qualify a signed APK."""
 from __future__ import annotations
 
 import argparse
@@ -27,6 +27,8 @@ def main() -> None:
     parser.add_argument("--apk-peer-manifest-sha256")
     parser.add_argument("--apk-rust-source", type=Path)
     parser.add_argument("--expected-cert-sha256")
+    parser.add_argument("--universal-api28", action="store_true",
+                        help="Select the signed API 28 APK with ARM64, x86_64, and ARMv7 slices.")
     arguments = parser.parse_args()
     print(probe_guest(**vars(arguments)))
 

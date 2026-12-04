@@ -1278,29 +1278,192 @@ def _smoke_linux_deb(
     )
 
 
-def _smoke_installed_linux(asset: Path, temp_root: Path, **options) -> dict[str, object]:
+def _smoke_basic_startup(binary: Path, webui: Path, temp_root: Path,
+                         expected_identity: dict[str, str]) -> dict[str, object]:
+    """Use the packaged CLI to create a compatible, local-only profile before startup."""
+    _probe_linux_interface_pinning()
+    _verify_cli_identity(binary, expected_identity)
+    profile = temp_root / "profile"
+    profile.mkdir()
+    rest_port = _available_port()
+    rust_client.write_private_text(profile / rust_client.RUST_PROFILE_SETTINGS_FILE,
+                                   f'[rest]\nbind_addr = "127.0.0.1:{rest_port}"\napi_key = "{API_KEY}"\n')
+    # WHY: the published daemon owns its SQLite schema. The full transfer
+    # fixture writes the current source schema and cannot seed older packages.
+    for key in ("network.autoConnect", "network.kadEnabled", "network.ed2kEnabled",
+                "network.nat.enabled", "sharing.scanOnStartup"):
+        subprocess.run([str(binary), "--profile", str(profile), "settings", "set", key, "false"],
+                       check=True, timeout=20)
+    base_url = f"http://127.0.0.1:{rest_port}"
+    log_path = temp_root / "daemon.log"
+    process, log = _start_daemon(binary, profile, log_path)
+    try:
+        app = _app_metadata(_wait_for_rest(base_url, process, log_path), expected_identity)
+        status_url = base_url + "/api/v1/status"
+        try:
+            _request(status_url)
+        except RustRestFailure as error:
+            if error.status != 401:
+                raise
+        else:
+            raise RuntimeError("Packaged status route granted unauthenticated access.")
+        status = request_json(base_url, "GET", "/api/v1/status", API_KEY)
+        if not isinstance(status.get("stats"), dict):
+            raise RuntimeError("Packaged REST status is invalid.")
+        index = _request(base_url + "/")
+        html = index.decode("utf-8")
+        assets = _webui_asset_paths(html)
+        if (WEBUI_TITLE not in html or '<div id="app"></div>' not in html or not assets
+                or index != (webui / "index.html").read_bytes()
+                or any(_request(base_url + path) != (webui / path.lstrip("/")).read_bytes() for path in assets)):
+            raise RuntimeError("The served WebUI does not match the complete installed package.")
+        _graceful_shutdown(base_url, process)
+    finally:
+        _shutdown_or_stop(base_url, process)
+        log.close()
+    return {"status": "passed", **app, "profile": "fresh-local-only", "unauthenticatedStatus": 401,
+            "restStatus": True, "webuiAssets": len(assets), "gracefulShutdown": True}
+
+
+def _musl_guest_id(package_format: str, machine: str) -> str:
+    return "archarm" if package_format == "arch" and machine == "aarch64" else package_format
+
+
+def _audit_installed_musl(manifest: dict, distro: str, *, system_root: Path) -> dict[str, object]:
+    """Match the entire installed payload and verify its static ABI and CA bundle."""
+    import ssl
+
+    files = manifest["files"]
+    actual = {"usr/bin/emulebb-rust"}
+    for directory in ("usr/lib/emulebb-rust", "usr/share/licenses/emulebb-rust"):
+        actual.update(path.relative_to(system_root).as_posix()
+                      for path in (system_root / directory).rglob("*") if path.is_file() or path.is_symlink())
+    if (actual != set(files) or any((system_root / path).is_symlink() or not (system_root / path).is_file()
+                                   or file_sha256(system_root / path) != files[path] for path in actual)):
+        raise RuntimeError("Installed package inventory or bytes differ from the source payload and launcher.")
+
+    candidates = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
+    machine = platform.machine()
+    os_release = platform.freedesktop_os_release()
+    if (os_release["ID"] != _musl_guest_id(distro, machine) or machine not in candidates
+            or manifest.get("target") != f"{machine}-unknown-linux-musl"):
+        raise RuntimeError("Installed native package requires its matching Linux distribution and CPU.")
+    daemon = system_root / "usr/lib/emulebb-rust/emulebb-rust"
+    headers = subprocess.check_output(["readelf", "--file-header", "--program-headers", "--dynamic", str(daemon)],
+                                      text=True, timeout=30, env={**os.environ, "LC_ALL": "C"})
+    if (not re.search(r"(?m)^\s*Class:\s+ELF64$", headers)
+            or not re.search(rf"(?m)^\s*Machine:\s+{candidates[machine]}$", headers)
+            or re.search(r"\bINTERP\b|\(NEEDED\)", headers)):
+        raise RuntimeError("Installed daemon has a mismatched architecture or needs dynamic runtime libraries.")
+    if distro == "alpine":
+        dependencies = subprocess.check_output(["apk", "info", "--depends", "emulebb-rust"], text=True, timeout=30)
+        if "ca-certificates" not in dependencies.splitlines():
+            raise RuntimeError("Alpine package does not declare its CA certificate dependency.")
+        tool_packages = ["apk", "list", "--installed", "apk-tools", "ca-certificates"]
+    else:
+        tool_packages = ["pacman", "-Q", "pacman", "ca-certificates"]
+    inventory = subprocess.check_output(tool_packages, text=True, timeout=30).splitlines()
+    bundle = system_root / "etc/ssl/certs/ca-certificates.crt"
+    trusted = ssl.create_default_context(cafile=str(bundle)).cert_store_stats()["x509_ca"]
+    if trusted == 0:
+        raise RuntimeError("Installed CA bundle has no trusted CA certificates.")
+    return {"distribution": os_release["ID"], "distributionVersion": os_release.get("VERSION_ID"),
+            "distributionBuildId": os_release.get("BUILD_ID"), "kernel": platform.release(),
+            "cpu": machine, "installedFileCount": len(files), "dynamicLibraries": [],
+            "packageTools": inventory, "trustedCACertificates": trusted}
+
+
+def _audit_installed_deb(asset: Path, temp_root: Path, system_root: Path, *, manifest: dict,
+                         os_release: dict[str, str], machine: str) -> dict[str, object]:
+    """Match installed DEB metadata and files against the selected package."""
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}[machine]
+    metadata = subprocess.check_output(
+        ["dpkg-query", "-W", "-f=${db:Status-Status}\\t${Architecture}\\t${Version}\\t${Depends}", "emulebb-rust"],
+        text=True, timeout=30,
+    ).strip()
+    dependencies = manifest["runtimeDependencies"]
+    if metadata.split("\t") != ["installed", architecture, manifest["version"], dependencies]:
+        raise RuntimeError("Installed DEB metadata differs from the selected package.")
+    extracted = temp_root / "deb"
+    subprocess.run(["dpkg-deb", "--extract", str(asset.resolve()), str(extracted)], check=True, timeout=30)
+    files = [path for path in extracted.rglob("*") if path.is_file() or path.is_symlink()]
+    for packaged in files:
+        installed = system_root / packaged.relative_to(extracted)
+        if packaged.is_symlink():
+            matches = installed.is_symlink() and installed.readlink() == packaged.readlink()
+        else:
+            matches = not installed.is_symlink() and installed.is_file() and file_sha256(installed) == file_sha256(packaged)
+        if not matches:
+            raise RuntimeError("Installed DEB bytes differ from the selected package.")
+    return {"distribution": os_release["ID"], "distributionVersion": os_release.get("VERSION_ID"),
+            "kernel": platform.release(), "cpu": machine, "packageArchitecture": architecture,
+            "runtimeDependencies": dependencies, "installedFileCount": len(files)}
+
+
+def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | None = None, basic_deb: bool = False,
+                           system_root: Path = Path("/"), **options) -> dict[str, object]:
     """Inside a disposable guest, exercise the installed binary and preserve profile data."""
-    root = Path("/usr/lib/emulebb-rust")
-    if root.exists() or Path("/usr/bin/emulebb-rust").exists():
+    root = system_root / "usr/lib/emulebb-rust"
+    registered = system_root / "usr/bin/emulebb-rust"
+    if root.exists() or registered.exists():
         raise RuntimeError("Installed-package smoke requires a disposable guest with no existing eMuleBB package.")
     if asset.suffix == ".deb":
-        manager = ["apt-get", "-y"]
+        manager, install, remove = "apt-get", ["-y", "install"], ["-y", "remove"]
     elif asset.suffix == ".rpm":
-        manager = ["dnf", "-y"]
+        manager, install, remove = "dnf", ["-y", "install"], ["-y", "remove"]
+    elif asset.name.endswith("-arch.pkg.tar.zst"):
+        manager, install, remove = "pacman", ["-U", "--noconfirm"], ["-R", "--noconfirm"]
+    elif asset.name.endswith("-alpine.apk"):
+        # A diskless guest only needs the local candidate for this boot.
+        manager, install, remove = "apk", ["add", "--force-non-repository"], ["del"]
     else:
-        raise ValueError("Installed Linux smoke requires a DEB or RPM.")
-    registered = Path("/usr/bin/emulebb-rust")
-    subprocess.run([*manager, "install", str(asset.resolve())], check=True, timeout=300)
+        raise ValueError("Installed Linux smoke requires a DEB, RPM, Arch package, or Alpine APK.")
+    distro = {"pacman": "arch", "apk": "alpine"}.get(manager)
+    if distro and (manifest is None or manifest.get("format") != distro
+                   or platform.freedesktop_os_release()["ID"] != _musl_guest_id(distro, platform.machine())
+                   or manifest.get("target") != f"{platform.machine()}-unknown-linux-musl"):
+        raise RuntimeError("Installed native package requires its matching manifest, distribution, and CPU.")
+    if basic_deb:
+        if manager != "apt-get" or platform.system() != "Linux":
+            raise RuntimeError("Basic installed DEB smoke requires a Linux DEB package and guest.")
+        launcher = system_root / "usr/bin/emulebb-rust-launch"
+        if launcher.exists() or launcher.is_symlink():
+            raise RuntimeError("Basic installed DEB smoke requires a guest with no existing eMuleBB launcher.")
+        os_release = platform.freedesktop_os_release()
+        machine = platform.machine()
+        expected_machine = {"x64": "x86_64", "arm64": "aarch64"}.get(
+            (options.get("expected_identity") or {}).get("platform"))
+        if (os_release["ID"] not in {"debian", "ubuntu"} or machine != expected_machine or manifest is None
+                or manifest.get("platform") != f"linux-{machine}" or not manifest.get("runtimeDependencies")):
+            raise RuntimeError("Basic installed DEB smoke requires matching Debian or Ubuntu, CPU, and manifest.")
+    if (distro or basic_deb) and not options.get("expected_identity"):
+        raise RuntimeError("Installed native package startup requires exact release identity.")
+    subprocess.run([manager, *install, str(asset.resolve())], check=True, timeout=300)
     try:
-        result = _smoke_binary(registered, root / "webui", temp_root, **options)
+        if distro or basic_deb:
+            if basic_deb:
+                package_audit = _audit_installed_deb(asset, temp_root, system_root, manifest=manifest,
+                                                     os_release=os_release, machine=machine)
+            else:
+                package_audit = _audit_installed_musl(manifest, distro, system_root=system_root)
+            result = _smoke_basic_startup(registered, root / "webui", temp_root, options["expected_identity"])
+            result["installedPackageAudit"] = package_audit
+        else:
+            result = _smoke_binary(registered, root / "webui", temp_root, **options)
         profiles = {path: file_sha256(path) for path in temp_root.rglob("emulebb-rust-metadata.db")}
         if not profiles:
             raise RuntimeError("Installed lifecycle did not create a profile database.")
+        retained_profiles = profiles.copy()
+        if distro or basic_deb:
+            config = temp_root / "profile" / rust_client.RUST_PROFILE_SETTINGS_FILE
+            retained_profiles[config] = file_sha256(config)
     finally:
-        subprocess.run([*manager, "remove", "emulebb-rust"], check=True, timeout=120)
-    if registered.exists() or any(not path.is_file() or file_sha256(path) != digest for path, digest in profiles.items()):
+        subprocess.run([manager, *remove, "emulebb-rust"], check=True, timeout=120)
+    if (registered.exists() or (distro and (root.exists() or (system_root / "usr/share/licenses/emulebb-rust").exists()))
+            or (basic_deb and (root.exists() or launcher.exists() or launcher.is_symlink()))
+            or any(not path.is_file() or file_sha256(path) != digest for path, digest in retained_profiles.items())):
         raise RuntimeError("Package removal left its command or changed a disposable profile database.")
-    result["packageManager"] = manager[0]
+    result["packageManager"] = manager
     result["uninstallPreservedProfiles"] = len(profiles)
     return result
 
@@ -1341,20 +1504,30 @@ def _smoke_linux_appimage(
     )
 
 
+@contextmanager
+def _mounted_macos_app(asset: Path, temp_root: Path):
+    mount = temp_root / "mounted"
+    mount.mkdir()
+    subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
+                    str(asset)], check=True, timeout=60, stdout=subprocess.DEVNULL)
+    try:
+        app = mount / "eMuleBB Rust.app"
+        if not (app / "Contents" / "MacOS" / "launch").is_file():
+            raise RuntimeError("DMG app is missing its browser launcher")
+        yield app
+    finally:
+        subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=60,
+                       stdout=subprocess.DEVNULL)
+
+
 def _smoke_macos(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
 ) -> dict[str, object]:
-    mount = temp_root / "mounted"
-    mount.mkdir()
-    subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
-                    str(asset)], check=True, timeout=60, stdout=subprocess.DEVNULL)
-    try:
-        root = mount / "eMuleBB Rust.app" / "Contents" / "MacOS"
-        if not (root / "launch").is_file():
-            raise RuntimeError("DMG app is missing its browser launcher")
+    with _mounted_macos_app(asset, temp_root) as app:
+        root = app / "Contents" / "MacOS"
         return _smoke_binary(
             root / "emulebb-rust",
             root / "webui",
@@ -1365,9 +1538,45 @@ def _smoke_macos(
             expected_identity=expected_identity,
             public_capture_path=public_capture_path,
         )
-    finally:
-        subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=60,
-                       stdout=subprocess.DEVNULL)
+
+
+def _verify_universal2_candidate(asset: Path, expected_source: str, expected_version: str,
+                                 expected_sha256: str) -> tuple[dict, str]:
+    """Bind the DMG and its producer receipt to the independently selected candidate."""
+    receipt = asset.parent / "candidate.json"
+    if asset.is_symlink() or receipt.is_symlink() or not receipt.is_file():
+        raise RuntimeError("Universal2 requires a regular DMG and producer receipt.")
+    raw = receipt.read_bytes()
+    manifest = json.loads(raw)
+    source = manifest.get("source", {}).get("emulebbRust", {}).get("commit")
+    if (manifest.get("status") != "candidate" or manifest.get("asset") != asset.name
+            or manifest.get("version") != expected_version or source != expected_source
+            or manifest.get("sha256") != expected_sha256 or file_sha256(asset) != expected_sha256):
+        raise RuntimeError("Universal2 candidate checksum, source, or asset identity mismatch.")
+    return manifest, hashlib.sha256(raw).hexdigest()
+
+
+def _smoke_macos_universal2(asset: Path, temp_root: Path, *, expected_identity: dict[str, str]) -> dict[str, object]:
+    """Install one Universal2 app copy and run the native slice on the selected macOS CPU."""
+    expected_machine = {"x64": "x86_64", "arm64": "arm64"}[expected_identity["platform"]]
+    if platform.system() != "Darwin" or platform.machine() != expected_machine:
+        raise RuntimeError("Universal2 lifecycle requires native macOS on the selected CPU.")
+    # Darwin may report x86_64 to a translated Python process on Apple Silicon.
+    translated = subprocess.check_output(["sysctl", "-in", "sysctl.proc_translated"], text=True, timeout=10).strip()
+    if translated not in ("", "0"):
+        raise RuntimeError("Universal2 lifecycle requires native execution outside Rosetta.")
+    with _mounted_macos_app(asset, temp_root) as mounted:
+        installed = temp_root / mounted.name
+        subprocess.run(["ditto", str(mounted), str(installed)], check=True, timeout=60)
+    root = installed / "Contents" / "MacOS"
+    binary = root / "emulebb-rust"
+    slices = sorted(subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).split())
+    if slices != ["arm64", "x86_64"]:
+        raise RuntimeError("Universal2 daemon must contain exactly arm64 and x86_64 Mach-O slices.")
+    subprocess.run(["codesign", "--verify", "--all-architectures", str(binary)], check=True, timeout=60)
+    result = _smoke_basic_startup(binary, root / "webui", temp_root, expected_identity)
+    return {**result, "installedApp": True, "machOSlices": slices, "executedSlice": expected_machine,
+            "macOSVersion": platform.mac_ver()[0]}
 
 
 def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: str,
@@ -1387,14 +1596,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True)
     parser.add_argument("--release-version", required=True)
-    parser.add_argument("--rust-repo", type=Path, required=True)
+    parser.add_argument("--rust-repo", type=Path, help="Rust source for the full transfer fixture.")
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
     parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos"))
     parser.add_argument("--platform", required=True, choices=("x64", "ARM64"))
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
-    parser.add_argument("--linux-install", choices=("deb", "rpm"),
+    parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
+    parser.add_argument("--basic-deb-sha256",
+                        help="Run schema-independent DEB install smoke against an independently selected package digest.")
+    parser.add_argument("--macos-universal2-sha256",
+                        help="Select the Universal2 candidate JSON and DMG by the producer's exact DMG digest.")
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
     parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained Windows ARM64 replay.")
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of a retained Windows ARM64 package.")
@@ -1417,6 +1630,22 @@ def main() -> int:
         parser.error("Linux package options require --target-os linux")
     if args.linux_libc and args.linux_install:
         parser.error("Select either a portable archive or an installed Linux package")
+    basic_deb = args.basic_deb_sha256 is not None
+    if basic_deb and (args.linux_install != "deb" or re.fullmatch(r"[0-9a-f]{64}", args.basic_deb_sha256) is None):
+        parser.error("--basic-deb-sha256 requires --linux-install deb and a full lowercase SHA-256")
+    universal2 = args.macos_universal2_sha256 is not None
+    if universal2:
+        if args.target_os != "macos" or re.fullmatch(r"[0-9a-f]{64}", args.macos_universal2_sha256) is None:
+            parser.error("Universal2 requires macOS and a full lowercase DMG SHA-256")
+        if args.report_path is None or args.report_path.exists() or args.report_path.is_symlink():
+            parser.error("Universal2 requires a fresh --report-path")
+    installed_musl = args.linux_install in {"arch", "alpine"}
+    basic_startup = installed_musl or basic_deb or universal2
+    if basic_startup and (not args.expected_channel or args.render_webui
+                          or args.verify_profile_ownership or args.capture_public_webui):
+        parser.error("Basic package startup requires --expected-channel and uses HTTP WebUI checks")
+    if not basic_startup and args.rust_repo is None:
+        parser.error("The full package smoke requires --rust-repo")
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha must be a full lowercase commit SHA")
     if args.capture_public_webui and not (args.render_webui and args.expected_channel and args.report_path):
@@ -1469,7 +1698,9 @@ def main() -> int:
         elif args.linux_install:
             package_arch = (("amd64" if arch == "x64" else "arm64") if args.linux_install == "deb"
                             else ("x86_64" if arch == "x64" else "aarch64"))
-            assets = [(f"{stem}-linux-{package_arch}.{args.linux_install}", _smoke_installed_linux)]
+            suffix = {"arch": "-arch.pkg.tar.zst", "alpine": "-alpine.apk"}.get(args.linux_install,
+                                                                            f".{args.linux_install}")
+            assets = [(f"{stem}-linux-{package_arch}{suffix}", _smoke_installed_linux)]
         elif args.target_os == "linux" and args.linux_libc:
             package_arch = "amd64" if arch == "x64" else "arm64"
             expected_target = f"{'x86_64' if arch == 'x64' else 'aarch64'}-unknown-linux-{args.linux_libc}"
@@ -1478,6 +1709,8 @@ def main() -> int:
             deb_arch, image_arch = ("amd64", "x86_64") if arch == "x64" else ("arm64", "aarch64")
             assets = [(f"{stem}-linux-{deb_arch}.deb", _smoke_linux_deb),
                       (f"{stem}-linux-{image_arch}.AppImage", _smoke_linux_appimage)]
+        elif universal2:
+            assets = [(f"{stem}-macos-universal2.dmg", _smoke_macos_universal2)]
         else:
             assets = [(f"{stem}-macos-{arch}.dmg", _smoke_macos)]
         reports = []
@@ -1485,7 +1718,14 @@ def main() -> int:
             asset = args.release_dir / name
             if not asset.is_file():
                 raise RuntimeError(f"native package is missing: {asset}")
-            manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
+            if universal2:
+                candidate_inputs = (asset, args.expected_source_sha, args.release_version, args.macos_universal2_sha256)
+                manifest, candidate_digest = _verify_universal2_candidate(*candidate_inputs)
+                provenance = {"candidateManifestSha256": candidate_digest}
+            else:
+                manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
+                if basic_deb and manifest["sha256"] != args.basic_deb_sha256:
+                    raise RuntimeError("DEB differs from the independently selected package SHA-256.")
             child = temp_root / str(len(reports))
             child.mkdir()
             capture = args.report_path.parent / f"{asset.stem}-public-webui.png" if args.capture_public_webui else None
@@ -1495,12 +1735,17 @@ def main() -> int:
             started = time.monotonic()
             print(json.dumps({**progress, "status": "running"}), file=sys.stderr, flush=True)
             try:
-                result = smoke(
-                    asset, child, rust_repo=args.rust_repo.resolve(), render_webui=args.render_webui,
-                    verify_profile_ownership=args.verify_profile_ownership,
-                    **({"expected_identity": expected_identity} if expected_identity is not None else {}),
-                    **({"public_capture_path": capture} if capture is not None else {}),
-                )
+                if universal2:
+                    result = smoke(asset, child, expected_identity=expected_identity)
+                else:
+                    result = smoke(
+                        asset, child, render_webui=args.render_webui,
+                        verify_profile_ownership=args.verify_profile_ownership,
+                        **({"manifest": manifest} if installed_musl or basic_deb else {"rust_repo": args.rust_repo.resolve()}),
+                        **({"basic_deb": True} if basic_deb else {}),
+                        **({"expected_identity": expected_identity} if expected_identity is not None else {}),
+                        **({"public_capture_path": capture} if capture is not None else {}),
+                    )
             except Exception as error:
                 if args.failure_report_path is not None:
                     try:
@@ -1516,7 +1761,13 @@ def main() -> int:
                         (result.get("appChannel") != args.expected_channel or
                          result.get("appSourceRevision") != args.expected_source_sha))):
                 raise RuntimeError("Running package build identity does not match the selected release asset")
-            if _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target) != manifest:
+            if universal2:
+                unchanged = _verify_universal2_candidate(*candidate_inputs) == (manifest, candidate_digest)
+            else:
+                unchanged = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target) == manifest
+                provenance = {"packageManifestSha256": file_sha256(asset.with_name(asset.name + ".manifest.json")),
+                              "sbomSha256": manifest["sbomSha256"]}
+            if not unchanged:
                 raise RuntimeError("Package bytes or provenance changed during smoke validation")
             if capture is not None:
                 captured = result.get("publicWebuiCapture", {})
@@ -1525,8 +1776,7 @@ def main() -> int:
                         or (captured.get("width"), captured.get("height"), captured.get("view")) != (1280, 720, "Search")):
                     raise RuntimeError("Public WebUI capture bytes do not match the package proof")
             reports.append({"asset": name, "assetSha256": manifest["sha256"], "sourceSha": args.expected_source_sha,
-                            "packageManifestSha256": file_sha256(asset.with_name(asset.name + ".manifest.json")),
-                            "sbomSha256": manifest["sbomSha256"], **result})
+                            **provenance, **result})
             print(json.dumps({**progress, "status": "passed", "seconds": round(time.monotonic() - started, 3)}),
                   file=sys.stderr, flush=True)
     # WHY: a public pass must identify the exact clean validator, including

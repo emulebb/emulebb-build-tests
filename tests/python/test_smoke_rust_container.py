@@ -259,3 +259,249 @@ def test_docker_wrapper_delivers_credentials_only_over_stdin(monkeypatch):
     smoke.docker("exec", "--interactive", "owned", "curl", "--header", "@-", input="X-API-Key: synthetic\n")
     command, options = calls[0]
     assert "synthetic" not in str(command) and options["input"] == "X-API-Key: synthetic\n"
+
+
+@pytest.mark.parametrize("fault", [
+    None, "unsafe-service", "wrong-protocol", "writable-share", "named-volume",
+    "command-override", "empty-entrypoint", "custom-ipam", "null-ipam",
+])
+def test_nas_compose_validates_the_exact_producer_topology(tmp_path, fault):
+    image = "ghcr.io/emulebb/emulebb-rust@sha256:" + "a" * 64
+    mounts = {target: tmp_path / target[1:] for target in ("/config", "/data", "/shared")}
+    service = {"image": image, "environment": dict(smoke.NAS_IDENTITY), "networks": {"default": None},
+               "ports": [dict(target=port, protocol=protocol, host_ip=host, published=str(published))
+                         for (port, protocol), (host, published) in smoke.NAS_PORTS.items()],
+               "volumes": [dict(type="bind", source=str(path), target=target, read_only=target == "/shared")
+                           for target, path in mounts.items()]}
+    # Compose's JSON projection includes these fields even when omitted by the producer.
+    service.update(command=None, entrypoint=None)
+    default_network = {"name": "fixture_default", "ipam": {}}
+    config = {"name": "fixture", "services": {"emulebb-rust": service}, "networks": {"default": default_network}}
+    if fault == "unsafe-service":
+        service["network_mode"] = "host"
+    elif fault == "wrong-protocol":
+        service["ports"][-1]["protocol"] = "tcp"
+    elif fault == "writable-share":
+        service["volumes"][-1]["read_only"] = False
+    elif fault == "named-volume":
+        service["volumes"][0]["type"] = "volume"
+    elif fault == "command-override":
+        service["command"] = ["true"]
+    elif fault == "empty-entrypoint":
+        service["entrypoint"] = []
+    elif fault == "custom-ipam":
+        default_network["ipam"] = {"driver": "custom"}
+    elif fault == "null-ipam":
+        default_network["ipam"] = None
+    if fault is None:
+        assert smoke._nas_config(config, image, mounts) is service
+    else:
+        with pytest.raises(RuntimeError):
+            smoke._nas_config(config, image, mounts)
+
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError, TimeoutError])
+def test_nas_lan_probe_waits_for_both_protocols(monkeypatch, failure):
+    outcomes = iter([failure(), {"tcpEd2kHelloAnswer": True, "udpKadPong": True}])
+    calls = []
+
+    def probe(tcp_port, udp_port):
+        calls.append((tcp_port, udp_port))
+        result = next(outcomes)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(smoke, "_lan_probe", probe)
+    monkeypatch.setattr(smoke.time, "sleep", lambda seconds: None)
+    assert smoke._nas_lan_probe(30019, 30020) == {"tcpEd2kHelloAnswer": True, "udpKadPong": True}
+    assert calls == [(30019, 30020)] * 2
+
+
+@pytest.mark.parametrize("fault", [None, "public-host", "wrong-port", "different-index", "rewritten-child"])
+def test_nas_mirror_reads_exact_index_and_child_only_from_loopback(monkeypatch, fault):
+    config = "sha256:" + "1" * 64
+    child = json.dumps({"schemaVersion": 2, "config": {"digest": config}}).encode()
+    child_digest = "sha256:" + hashlib.sha256(child).hexdigest()
+    index = json.dumps({"schemaVersion": 2, "manifests": [{
+        "platform": {"os": "linux", "architecture": "arm64"}, "digest": child_digest,
+    }]}).encode()
+    digest = "sha256:" + hashlib.sha256(index).hexdigest()
+    image = "ghcr.io/emulebb/emulebb-rust@" + digest
+    mirror = "127.0.0.1:54321/emulebb/emulebb-rust@" + digest
+    if fault == "public-host":
+        mirror = mirror.replace("127.0.0.1", "registry.example")
+    if fault == "wrong-port":
+        mirror = mirror.replace("54321", "65536")
+    if fault == "different-index":
+        mirror = mirror.replace(digest, "sha256:" + "2" * 64)
+    bodies = {digest: index, child_digest: child + (b" " if fault == "rewritten-child" else b"")}
+    requests = []
+
+    class Connection:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port) == ("127.0.0.1", 54321)
+
+        def request(self, method, path, *, headers):
+            assert (method, path.rpartition("/")[0]) == ("GET", "/v2/emulebb/emulebb-rust/manifests")
+            self.digest = path.rpartition("/")[2]
+            requests.append(self.digest)
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, getheader=lambda key: self.digest,
+                                   read=lambda _: bodies[self.digest])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(smoke.http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(smoke, "docker", lambda *args, **kwargs: pytest.fail("Mirror unexpectedly used Docker registry lookup"))
+    if fault in {"public-host", "wrong-port", "different-index"}:
+        with pytest.raises(ValueError, match="loopback"):
+            smoke._nas_image_identity(image, "linux/arm64", mirror=mirror)
+        assert requests == []
+    elif fault == "rewritten-child":
+        with pytest.raises(RuntimeError, match="differ from"):
+            smoke._nas_image_identity(image, "linux/arm64", mirror=mirror)
+    else:
+        assert smoke._nas_image_identity(image, "linux/arm64", mirror=mirror) == {
+            "imageManifestDigest": child_digest, "imageConfigDigest": config,
+        }
+        assert requests == [digest, child_digest]
+
+
+@pytest.mark.parametrize("fault", [None, "discarded-unverified", "resumed", "lost-verified-bytes", "new-part", "completed"])
+def test_nas_checkpoint_requires_the_same_stopped_verified_partial(monkeypatch, fault):
+    checkpoint = {"partCount": 2, "presentBytes": 10_000_000, "verifiedBytes": 9_728_000}
+    detail = {"intent": "stopped", "state": "stopped", "completedAt": None, "payloadVerified": False}
+    counters = dict(checkpoint)
+    if fault == "resumed":
+        detail["intent"] = "started"
+    elif fault == "lost-verified-bytes":
+        counters["verifiedBytes"] = 0
+    elif fault == "new-part":
+        counters["verifiedBytes"] = smoke.NAS_TRANSFER_SIZE
+    elif fault == "discarded-unverified":
+        counters["presentBytes"] = counters["verifiedBytes"]
+    elif fault == "completed":
+        detail["payloadVerified"] = True
+
+    def read(runtime, job, digest):
+        assert runtime["containerId"] == "new-container" and job == "4" and digest == "f" * 32
+        return detail, counters
+
+    monkeypatch.setattr(smoke, "_nas_transfer_state", read)
+    if fault not in {None, "discarded-unverified"}:
+        with pytest.raises(RuntimeError, match="changed the stopped verified transfer checkpoint"):
+            smoke._nas_require_checkpoint({"containerId": "new-container"}, "4", "f" * 32, checkpoint)
+    else:
+        smoke._nas_require_checkpoint({"containerId": "new-container"}, "4", "f" * 32, checkpoint)
+
+
+@pytest.mark.parametrize("fault", [None, "size", "hash", "symlink", "wrong-delivery"])
+def test_nas_resume_demands_exact_owned_delivery(monkeypatch, fault):
+    runtime = {"containerId": "new-container"}
+    digest = "b" * 64
+    destination = "/data/incoming/" + smoke.NAS_FILE
+    observed = []
+
+    monkeypatch.setattr(smoke, "_nas_rest", lambda peer: ("http://127.0.0.1:12345", "synthetic-key"))
+    monkeypatch.setattr(smoke, "_nas_transfer_action", lambda *action: observed.append(action))
+    monkeypatch.setattr(smoke, "download_detail", lambda *args, **kwargs: {
+        "state": "completed", "payloadVerified": True, "sizeBytes": smoke.NAS_TRANSFER_SIZE,
+        "delivery": {"state": "delivered", "ownership": "owned",
+                     "path": "/other/" + smoke.NAS_FILE if fault == "wrong-delivery" else destination},
+    })
+
+    def wait(probe, **kwargs):
+        if probe() is not True:
+            raise RuntimeError("No exact delivered fixture")
+        return True
+
+    def docker(*args, **kwargs):
+        assert args[:4] == ("exec", "--user", "1234:1235", "new-container") and args[-1] == destination
+        if "stat" in args:
+            size = smoke.NAS_TRANSFER_SIZE + int(fault == "size")
+            return SimpleNamespace(stdout=str(size))
+        if "sha256sum" in args:
+            return SimpleNamespace(stdout=f"{'e' * 64 if fault == 'hash' else digest}  {destination}")
+        return SimpleNamespace(returncode=0 if fault == "symlink" else 1)
+
+    monkeypatch.setattr(smoke, "wait_for", wait)
+    monkeypatch.setattr(smoke, "docker", docker)
+    if fault:
+        with pytest.raises(RuntimeError, match="exact fixture size or SHA-256|No exact delivered fixture"):
+            smoke._nas_finish_transfer(runtime, "4", "f" * 32, digest)
+    else:
+        smoke._nas_finish_transfer(runtime, "4", "f" * 32, digest)
+    assert observed == [(runtime, "start", "4")]
+
+
+@pytest.mark.parametrize("fault", [None, "image-reference", "native-manifest", "second-network"])
+def test_nas_runtime_accepts_docker_index_id_and_binds_native_manifest(monkeypatch, fault):
+    image_id = "sha256:" + "a" * 64
+    image = "ghcr.io/emulebb/emulebb-rust@" + image_id
+    manifest = "sha256:" + "b" * 64
+    expected = {"image": image, "imageManifestDigest": manifest, "imageConfigDigest": "sha256:" + "c" * 64}
+    networks = {"test_default": {"IPAddress": "172.17.0.2"}}
+    if fault == "second-network":
+        networks["other"] = {}
+    state = {
+        "Id": "container", "Image": image_id, "Mounts": [],
+        "ImageManifestDescriptor": {"digest": "sha256:" + "d" * 64 if fault == "native-manifest" else manifest},
+        "Config": {"Image": image if fault != "image-reference" else "another/index:tag",
+                   "Labels": {"com.docker.compose.project": "test"}},
+        "State": {"Running": True, "StartedAt": "start"},
+        "HostConfig": {"NetworkMode": "test_default", "Dns": ["127.0.0.1"]},
+        "NetworkSettings": {"Networks": networks, "Ports": {
+            f"{port}/{protocol}": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
+            for port, protocol in smoke.NAS_PORTS
+        }},
+    }
+
+    def docker(*args, **kwargs):
+        if args[:2] == ("container", "inspect"):
+            stdout = json.dumps([state])
+        else:
+            stdout = {"pgrep": "42", "ps": "1234 1235", "stat": "1234:1235\n" * 3, "sh": ""}[args[2]]
+        return SimpleNamespace(stdout=stdout, returncode=0)
+
+    monkeypatch.setattr(smoke, "docker", docker)
+    monkeypatch.setattr(smoke, "_host_http", lambda port, path: (200, "eMuleBB WebUI") if path == "/" else (401, ""))
+    monkeypatch.setattr(smoke, "authenticated_app", lambda *args, **kwargs: {"appVersion": "1.2.3"})
+    monkeypatch.setattr(smoke, "_configured_api_key", lambda container: "fixture-key")
+    monkeypatch.setattr(smoke, "_start_isolated_lan_peer", lambda *args: "1")
+    monkeypatch.setattr(smoke, "_nas_lan_probe", lambda *args: {})
+    if fault:
+        with pytest.raises(RuntimeError, match="does not match the pinned platform and owned Compose project"):
+            smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
+    else:
+        result = smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
+        assert result["bridgeIPv4"] == "172.17.0.2" and result["fixtureServerId"] == "1"
+
+
+def test_nas_lan_probe_reports_startup_timeout(monkeypatch):
+    def probe(tcp_port, udp_port):
+        raise ConnectionResetError()
+
+    clock = iter([20, 50])
+    monkeypatch.setattr(smoke, "_lan_probe", probe)
+    monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        smoke._nas_lan_probe(30019, 30020)
+
+
+
+def test_nas_pull_failure_retains_bounded_docker_error_without_signed_urls(monkeypatch):
+    def pull(*arguments, timeout):
+        assert timeout == 180
+        raise subprocess.CalledProcessError(
+            1, arguments, stderr="snapshot not found: https://registry.invalid/blob?signature=private\n" + "z" * 700,
+        )
+
+    monkeypatch.setattr(smoke, "docker", pull)
+    with pytest.raises(RuntimeError, match=r"snapshot not found: \[registry URL\]") as failure:
+        smoke._pull_nas_image("immutable-image", "linux/arm64")
+    assert "private" not in str(failure.value)
+    assert len(str(failure.value)) < 650
