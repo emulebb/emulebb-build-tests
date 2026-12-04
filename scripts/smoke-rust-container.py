@@ -24,7 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness.rust_client import container_profile_setup_script
-from emule_test_harness.openwrt_smoke import _lan_probe
+from emule_test_harness.openwrt_smoke import _lan_probe, _start_isolated_lan_peer
 
 NAS_SERVICE = "emulebb-rust"
 NAS_PORTS = {(20017, "tcp"): ("127.0.0.1", 20017), (20019, "tcp"): ("", 20019), (20020, "udp"): ("", 20020)}
@@ -63,18 +63,22 @@ def verify_listener_health(container: str) -> dict[str, bool]:
     return {"missingRejected": True, "malformedRejected": True, "staleRejected": True}
 
 
-def _host_http(port: int, path: str, key: str = "") -> tuple[int, str]:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+def _host_http(port: int, path: str, key: str = "", *, body: dict | None = None, timeout: int = 2) -> tuple[int, str]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    headers = {"X-API-Key": key} if key else {}
     try:
-        connection.request("GET", path, headers={"X-API-Key": key} if key else {})
+        if body is None:
+            connection.request("GET", path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            connection.request("POST", path, body=json.dumps(body), headers=headers)
         response = connection.getresponse()
         return response.status, response.read(64 * 1024 + 1).decode()
     finally:
         connection.close()
 
 
-def authenticated_app(container: str, architecture: str, *, host_port: int | None = None) -> dict[str, object]:
-    """Prove the configured key works without placing it in argv or evidence."""
+def _configured_api_key(container: str) -> str:
     try:
         settings = docker("exec", container, "cat", "/config/emulebb-rust/emulebb-rust-settings.toml", check=False)
         if settings.returncode or len(settings.stdout) > 64 * 1024:
@@ -87,6 +91,12 @@ def authenticated_app(container: str, architecture: str, *, host_port: int | Non
         # WHY: parser diagnostics can include the private TOML input. Keep the
         # configured credential out of failure reports as well as successful ones.
         raise RuntimeError("Cannot read a valid configured image REST credential") from None
+    return key
+
+
+def authenticated_app(container: str, architecture: str, *, host_port: int | None = None) -> dict[str, object]:
+    """Prove the configured key works without placing it in argv or evidence."""
+    key = _configured_api_key(container)
     try:
         if host_port is None:
             response = docker("exec", "--interactive", container, "curl", "--fail", "--silent", "--max-time", "2",
@@ -346,7 +356,7 @@ def _nas_lan_probe(tcp_port: int, udp_port: int) -> dict:
 
 
 def _nas_runtime(container: str, platform: str, version: str, project: str,
-                 mounts: dict[str, Path], image_identity: dict[str, str]) -> dict:
+                 mounts: dict[str, Path], image_identity: dict[str, str], fixture_server_id: str | None) -> dict:
     state, = json.loads(docker("container", "inspect", container).stdout)
     if (state.get("ImageManifestDescriptor", {}).get("digest") != image_identity["imageManifestDigest"]
             or state["Config"]["Labels"].get("com.docker.compose.project") != project
@@ -389,8 +399,23 @@ def _nas_runtime(container: str, platform: str, version: str, project: str,
             or docker("exec", container, "stat", "-c", "%u:%g", "/config", "/data/incoming", "/data/temp").stdout.splitlines()
             != ["1234:1235"] * 3):
         raise RuntimeError("NAS daemon or its mounted directories do not use the configured PUID/PGID")
+    key = _configured_api_key(container)
+    fixture_server_id = _start_isolated_lan_peer(
+        lambda path, body: _host_http(published[20017], path, key, body=body, timeout=15), fixture_server_id,
+    )
     return {"containerId": state["Id"], "startedAt": state["State"]["StartedAt"], "loopbackPorts": published,
+            "fixtureServerId": fixture_server_id,
             **app, **_nas_lan_probe(published[20019], published[20020]), "webui": True, "unauthenticatedStatus": 401}
+
+
+def _pull_nas_image(image: str, platform: str) -> None:
+    try:
+        docker("pull", "--platform", platform, image, timeout=180)
+    except subprocess.CalledProcessError as error:
+        # Registry errors can include short-lived signed layer URLs.
+        stderr = re.sub(r"https?://\S+", "[registry URL]", error.stderr or "")
+        stderr = " ".join("".join(char if char.isprintable() else " " for char in stderr).split())
+        raise RuntimeError(f"NAS image pull failed for {platform}: {stderr[:600] or 'no Docker diagnostic'}") from None
 
 
 def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
@@ -402,7 +427,7 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
         raise RuntimeError("NAS Compose smoke requires Docker and Linux on the selected native CPU")
     report.update(_nas_image_identity(image, platform))
     report["composeVersion"] = docker("compose", "version", "--short").stdout.strip()
-    docker("pull", "--platform", platform, image, timeout=180)
+    _pull_nas_image(image, platform)
     with tempfile.TemporaryDirectory(prefix="nas-compose-smoke-", dir=scratch_root.resolve(strict=True)) as temporary:
         root = Path(temporary)
         project = "emulebb-nas-smoke-" + uuid4().hex
@@ -458,15 +483,13 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
             compose("run", "--rm", "--no-deps", "--pull", "never", "--entrypoint", "/bin/sh", NAS_SERVICE,
                     "-ec", isolate + "; " + command, timeout=120)
 
-        def capture() -> dict:
-            return _nas_runtime(container_id(), platform, version, project, mounts, report)
+        def capture(fixture_server_id: str | None = None) -> dict:
+            return _nas_runtime(container_id(), platform, version, project, mounts, report, fixture_server_id)
 
         report["networkFixture"] = "ipv4-disposable-bridge-without-service-default-route; ephemeral-loopback-publications"
         marker_paths = ("/config/nas-smoke-proof", "/data/incoming/nas-smoke-proof", "/data/temp/nas-smoke-proof")
         try:
-            # The daemon opens both P2P listeners through its auto-connect task.
-            # The service entrypoint removes the default route before /init.
-            one_shot(container_profile_setup_script({"network.p2p.bindInterface": "eth0", "network.autoConnect": "true",
+            one_shot(container_profile_setup_script({"network.p2p.bindInterface": "eth0", "network.autoConnect": "false",
                                                     "network.kadEnabled": "true", "network.nat.enabled": "false"},
                                                    uid=1234, gid=1235))
             compose("up", "--detach", "--pull", "never", NAS_SERVICE)
@@ -489,12 +512,12 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
                        "for path; do grep -Fx nas-smoke-proof \"$path\" || exit; done", "sh", *marker_paths)
 
             compose("restart", "--timeout", "30", NAS_SERVICE)
-            restarted = capture()
+            restarted = capture(first["fixtureServerId"])
             if restarted["containerId"] != first["containerId"] or restarted["startedAt"] == first["startedAt"]:
                 raise RuntimeError("NAS restart did not restart the same container")
             require_persistence(restarted["containerId"])
             compose("up", "--detach", "--force-recreate", "--pull", "never", NAS_SERVICE)
-            replaced = capture()
+            replaced = capture(first["fixtureServerId"])
             if replaced["containerId"] == first["containerId"]:
                 raise RuntimeError("NAS replacement did not create a new container")
             require_persistence(replaced["containerId"])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 import gzip
 import hashlib
@@ -104,6 +105,8 @@ def _qemu_command(accel: str, ports: tuple[int, int, int], target: Target = DEFA
     if target.cpu == "aarch64":
         if uefi is None:
             raise ValueError("OpenWrt ARM64 requires an AArch64 UEFI ROM")
+        # Disk boot needs no iPXE option ROM. Ubuntu ARM QEMU only recommends it.
+        nic = "virtio-net-pci,netdev=lan,romfile="
         machine = ["-machine", "virt", "-cpu", "host" if accel == "kvm" else "cortex-a57", "-bios", str(uefi)]
         drives = [
             "-drive", "if=none,id=firmware,format=raw,file=firmware.img",
@@ -112,6 +115,7 @@ def _qemu_command(accel: str, ports: tuple[int, int, int], target: Target = DEFA
             "-device", "virtio-blk-pci,drive=storage",
         ]
     else:
+        nic = "virtio-net-pci,netdev=lan"
         machine = ["-machine", "pc-i440fx-8.2", "-cpu", "qemu64"]
         drives = ["-drive", "if=virtio,format=raw,file=firmware.img",
                   "-drive", "if=virtio,format=raw,file=storage.img"]
@@ -119,7 +123,7 @@ def _qemu_command(accel: str, ports: tuple[int, int, int], target: Target = DEFA
         f"qemu-system-{target.cpu}", *machine, "-accel", accel,
         "-smp", "2", "-m", str(MEMORY_MIB), "-no-reboot",
         "-display", "none", "-monitor", "none", "-serial", "stdio", *drives,
-        "-device", "virtio-net-pci,netdev=lan",
+        "-device", nic,
         "-netdev", f"user,id=lan,restrict=off,ipv6=off,net=192.0.2.0/24,host=192.0.2.2,{forwards}",
     ]
 
@@ -170,7 +174,21 @@ class Guest:
             while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
                 chunk = os.read(self.process.stdout.fileno(), 65536)
                 if not chunk:
-                    raise RuntimeError("QEMU exited before completing a serial transaction")
+                    message = "QEMU exited before completing a serial transaction"
+                    if marker == BOOT_PROMPT:
+                        try:
+                            message += f" (exit status {self.process.wait(timeout=1)})"
+                        except subprocess.TimeoutExpired:
+                            pass
+                        # Retain only an engine diagnostic, never guest console output or host paths.
+                        lines = data[-8192:].decode("utf-8", errors="replace").splitlines()
+                        prefixes = (f"{self.command[0]}:", "qemu:")
+                        for line in reversed(lines):
+                            if line.startswith(prefixes):
+                                line = re.sub(r'''https?://[^\s"'(),]+|/[^\s"'(),]+''', "[location]", line)
+                                message += ": " + "".join(char for char in line if char.isprintable())[:512]
+                                break
+                    raise RuntimeError(message)
                 self.log.write(chunk)
                 self.log.flush()
                 data.extend(chunk)
@@ -276,8 +294,7 @@ def _prepare_profile(staging: Path, api_key: str) -> None:
 def _configure_daemon(guest: Guest) -> None:
     values = {
         "network.nickname": "OpenWrt smoke",
-        # Auto-connect starts both listeners within the loopback-only host namespace.
-        "network.autoConnect": "true", "network.ed2kEnabled": "true", "network.kadEnabled": "true",
+        "network.autoConnect": "false", "network.ed2kEnabled": "true", "network.kadEnabled": "true",
         "network.nat.enabled": "false", "network.p2p.bindIp": ADDRESS,
         "network.p2p.tcpPort": str(TCP), "network.p2p.udpPort": str(UDP),
         "storage.incomingDirectory": "/mnt/smoke/incoming", "storage.tempDirectory": "/mnt/smoke/temp",
@@ -286,12 +303,16 @@ def _configure_daemon(guest: Guest) -> None:
         guest.run(f"{APP} settings set {key} {shlex.quote(value)}")
 
 
-def _request(port: int, path: str, key: str = "", body: dict | None = None) -> bytes:
+def _request_status(port: int, path: str, key: str, body: dict | None, *, timeout: int = 3) -> tuple[int, bytes]:
     request = urllib.request.Request(f"http://{LOOPBACK}:{port}{path}",
-                                     data=json.dumps(body).encode() if body else None,
+                                     data=json.dumps(body).encode() if body is not None else None,
                                      headers={"X-API-Key": key, "Content-Type": "application/json"})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3) as response:
-        return response.read(8 * 1024 * 1024)
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout) as response:
+        return response.status, response.read(8 * 1024 * 1024)
+
+
+def _request(port: int, path: str, key: str = "", body: dict | None = None) -> bytes:
+    return _request_status(port, path, key, body)[1]
 
 
 def _require_service(port: int, api_key: str) -> dict:
@@ -337,6 +358,32 @@ def _startup_diagnostics(guest: Guest) -> dict:
     exit_code = next((int(line[5:]) for line in flags if re.fullmatch(r"exit=[0-9]{1,3}", line)), None)
     return {"daemonRunning": "running" in flags, "daemonExitCode": exit_code, "lanAddressPresent": "lan" in flags,
             "restIpv4SocketListening": "listener" in flags, "daemonLogPresent": "log" in flags}
+
+
+def _start_isolated_lan_peer(
+        request: Callable[[str, dict], tuple[int, bytes | str]], fixture_server_id: str | None = None,
+) -> str:
+    # The retained daemon needs a configured eD2K server before it opens either
+    # P2P listener. Its public discovery sources are unreachable in these fixtures.
+    # A fixture-local endpoint satisfies admission without claiming a server login.
+    if fixture_server_id is None:
+        status, body = request("/api/v1/servers", {"address": "127.0.0.1", "port": 4761})
+        if status != 201:
+            raise RuntimeError(f"Could not create the isolated eD2K endpoint (HTTP {status})")
+        try:
+            fixture_server_id = json.loads(body)["data"]["id"]
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError("Isolated eD2K endpoint creation returned no server ID") from None
+    if not isinstance(fixture_server_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", fixture_server_id):
+        raise RuntimeError("Isolated eD2K endpoint returned an invalid server ID")
+    for path, name in (
+        ("/api/v1/kad/operations/start", "Kad start"),
+        (f"/api/v1/servers/{fixture_server_id}/operations/connect", "directed eD2K start"),
+    ):
+        status, _ = request(path, {})
+        if status != 200:
+            raise RuntimeError(f"Could not perform {name} (HTTP {status})")
+    return fixture_server_id
 
 
 def _lan_probe(tcp_port: int, udp_port: int) -> dict:
@@ -419,6 +466,7 @@ def _smoke(args, receipt: dict) -> None:
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(staging), "storage.img", "512M"],
                    cwd=work, check=True, timeout=30)
     ports = _host_ports()
+    fixture_server_id = None
     for boot in (1, 2):
         with Guest(work, args.receipt.with_name(f"openwrt-console-{boot}.log"), args.accel, ports, target, uefi) as guest:
             receipt["firmware"] = guest.boot()
@@ -452,6 +500,10 @@ def _smoke(args, receipt: dict) -> None:
                     stage["startupDiagnostics"] = {"available": False}
                 raise
             stage["startup"] = "rest-ready"
+            fixture_server_id = _start_isolated_lan_peer(
+                lambda path, body: _request_status(ports[0], path, api_key, body, timeout=15), fixture_server_id,
+            )
+            stage["fixtureServerId"] = fixture_server_id
             stage.update(_require_lan_peer(ports[1], ports[2]))
             stage["processMemoryKiB"] = guest.run("grep -E '^Vm(RSS|HWM):' /proc/$daemon/status")
             _request(ports[0], "/api/v1/app/shutdown", api_key, {"confirmShutdown": True})

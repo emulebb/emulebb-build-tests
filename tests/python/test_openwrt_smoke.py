@@ -61,6 +61,8 @@ class OpenWrtSmokeTests(unittest.TestCase):
                 command = smoke._qemu_command(accel, (14471, 14662, 14672), target, Path("QEMU_EFI.fd"))
                 self.assertEqual(command[0], "qemu-system-aarch64")
                 self.assertEqual(command[command.index("-cpu") + 1], cpu)
+                self.assertEqual(command[command.index("-bios") + 1], "QEMU_EFI.fd")
+                self.assertIn("virtio-net-pci,netdev=lan,romfile=", command)
                 self.assertIn("virtio-blk-pci,drive=firmware,bootindex=0", command)
                 self.assertIn("virtio-blk-pci,drive=storage", command)
                 self.assertEqual(command.count("-netdev"), 1)
@@ -86,11 +88,28 @@ class OpenWrtSmokeTests(unittest.TestCase):
             self.assertTrue(smoke._require_service(14471, "synthetic")["authenticatedRest"])
         sleep.assert_called_once_with(0.5)
 
-    def test_guest_enables_automatic_p2p_startup_with_nat_disabled(self):
+    def test_guest_requires_explicit_p2p_startup_with_nat_disabled(self):
         guest = mock.Mock()
         smoke._configure_daemon(guest)
-        self.assertIn(mock.call(f"{smoke.APP} settings set network.autoConnect true"), guest.run.call_args_list)
+        self.assertIn(mock.call(f"{smoke.APP} settings set network.autoConnect false"), guest.run.call_args_list)
         self.assertIn(mock.call(f"{smoke.APP} settings set network.nat.enabled false"), guest.run.call_args_list)
+
+    def test_isolated_peer_starts_kad_before_directed_ed2k_and_reuses_server(self):
+        request = mock.Mock(side_effect=((201, b'{"data":{"id":"42"}}'), (200, b"{}"), (200, b"{}"),
+                                         (200, b"{}"), (200, b"{}")))
+        endpoint = smoke._start_isolated_lan_peer(request)
+        self.assertEqual(smoke._start_isolated_lan_peer(request, endpoint), endpoint)
+        start = mock.call("/api/v1/kad/operations/start", {})
+        connect = mock.call("/api/v1/servers/42/operations/connect", {})
+        self.assertEqual(request.call_args_list, [
+            mock.call("/api/v1/servers", {"address": "127.0.0.1", "port": 4761}),
+            start, connect, start, connect,
+        ])
+
+    def test_isolated_peer_requires_successful_directed_start(self):
+        request = mock.Mock(side_effect=((200, b"{}"), (500, b"{}")))
+        with self.assertRaisesRegex(RuntimeError, "directed eD2K start"):
+            smoke._start_isolated_lan_peer(request, "42")
 
     def test_lan_peer_readiness_retries_initial_slirp_reset(self):
         verified = {"tcpEd2kHelloAnswer": True, "udpKadPong": True}
@@ -114,6 +133,24 @@ class OpenWrtSmokeTests(unittest.TestCase):
             "daemonRunning": False, "daemonExitCode": 127, "lanAddressPresent": True,
             "restIpv4SocketListening": False, "daemonLogPresent": True,
         })
+
+    def test_qemu_eof_before_login_retains_only_bounded_engine_diagnostic(self):
+        guest = smoke.Guest(Path("."), Path("guest.log"), "tcg", (14471, 14662, 14672),
+                            smoke.TARGETS["aarch64"], Path("QEMU_EFI.fd"))
+        guest.log = mock.Mock()
+        guest.process = mock.Mock()
+        guest.process.wait.return_value = 1
+        diagnostic = (
+            b"sensitive serial output\n"
+            b"qemu-system-aarch64: could not open /private/host/firmware.img\n"
+        )
+        with (mock.patch.object(smoke.selectors, "DefaultSelector") as selector,
+              mock.patch.object(smoke.os, "read", side_effect=(diagnostic, b""))):
+            selector.return_value.__enter__.return_value.select.return_value = [object()]
+            with self.assertRaisesRegex(RuntimeError, r"exit status 1.*could not open \[location\]") as failure:
+                guest._read(smoke.BOOT_PROMPT, 2)
+        self.assertNotIn("sensitive", str(failure.exception))
+        self.assertNotIn("/private", str(failure.exception))
 
     def test_guest_serial_transactions_ignore_terminal_echo_and_require_success(self):
         guest = smoke.Guest(Path("."), Path("guest.log"), "tcg", (14471, 14662, 14672))

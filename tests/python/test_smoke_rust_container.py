@@ -328,3 +328,18 @@ def test_nas_lan_probe_reports_startup_timeout(monkeypatch):
     monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     with pytest.raises(RuntimeError, match="did not become ready"):
         smoke._nas_lan_probe(30019, 30020)
+
+
+
+def test_nas_pull_failure_retains_bounded_docker_error_without_signed_urls(monkeypatch):
+    def pull(*arguments, timeout):
+        assert timeout == 180
+        raise subprocess.CalledProcessError(
+            1, arguments, stderr="snapshot not found: https://registry.invalid/blob?signature=private\n" + "z" * 700,
+        )
+
+    monkeypatch.setattr(smoke, "docker", pull)
+    with pytest.raises(RuntimeError, match=r"snapshot not found: \[registry URL\]") as failure:
+        smoke._pull_nas_image("immutable-image", "linux/arm64")
+    assert "private" not in str(failure.value)
+    assert len(str(failure.value)) < 650
