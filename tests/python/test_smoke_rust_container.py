@@ -259,3 +259,28 @@ def test_docker_wrapper_delivers_credentials_only_over_stdin(monkeypatch):
     smoke.docker("exec", "--interactive", "owned", "curl", "--header", "@-", input="X-API-Key: synthetic\n")
     command, options = calls[0]
     assert "synthetic" not in str(command) and options["input"] == "X-API-Key: synthetic\n"
+
+
+@pytest.mark.parametrize("fault", [None, "unsafe-service", "wrong-protocol", "writable-share", "named-volume"])
+def test_nas_compose_validates_the_exact_producer_topology(tmp_path, fault):
+    image = "ghcr.io/emulebb/emulebb-rust@sha256:" + "a" * 64
+    mounts = {target: tmp_path / target[1:] for target in ("/config", "/data", "/shared")}
+    service = {"image": image, "environment": dict(smoke.NAS_IDENTITY), "networks": {"default": None},
+               "ports": [dict(target=port, protocol=protocol, host_ip=host, published=str(published))
+                         for (port, protocol), (host, published) in smoke.NAS_PORTS.items()],
+               "volumes": [dict(type="bind", source=str(path), target=target, read_only=target == "/shared")
+                           for target, path in mounts.items()]}
+    config = {"name": "fixture", "services": {"emulebb-rust": service}, "networks": {"default": {"name": "fixture_default"}}}
+    if fault == "unsafe-service":
+        service["network_mode"] = "host"
+    elif fault == "wrong-protocol":
+        service["ports"][-1]["protocol"] = "tcp"
+    elif fault == "writable-share":
+        service["volumes"][-1]["read_only"] = False
+    elif fault == "named-volume":
+        service["volumes"][0]["type"] = "volume"
+    if fault is None:
+        assert smoke._nas_config(config, image, mounts) is service
+    else:
+        with pytest.raises(RuntimeError):
+            smoke._nas_config(config, image, mounts)
