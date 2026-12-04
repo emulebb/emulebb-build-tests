@@ -143,16 +143,16 @@ def admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_s
 
 
 def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                        expected_cert_sha256: str, abi: str) -> dict:
+                        expected_cert_sha256: str, abi: str, min_sdk: int = 31) -> dict:
     """Admit a single-ABI debug package for an isolated development smoke."""
-    if abi not in {"arm64-v8a", "x86_64"}:
-        raise ValueError("Select a supported debug ABI")
+    if min_sdk not in {28, 31} or not (abi in {"arm64-v8a", "x86_64"} or (min_sdk == 28 and abi == "armeabi-v7a")):
+        raise ValueError("Select a supported debug ABI and SDK floor")
     return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
-                          expected_cert_sha256=expected_cert_sha256, debug_abi=abi)
+                          expected_cert_sha256=expected_cert_sha256, debug_abi=abi, min_sdk=min_sdk)
 
 
 def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                   expected_cert_sha256: str, debug_abi: str | None) -> dict:
+                   expected_cert_sha256: str, debug_abi: str | None, min_sdk: int = 31) -> dict:
     if (re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
             or re.fullmatch(r"[0-9a-f]{64}", manifest_sha256) is None
             or Path(manifest_name).name != manifest_name or "\\" in manifest_name):
@@ -175,7 +175,7 @@ def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_
     identity = value.get("buildIdentity", {})
     apk = value.get("apk", {})
     if (value.get("schema") != "emulebb.android.apk-package/2" or value.get("status") != "passed"
-            or value.get("applicationId") != APPLICATION_ID or value.get("minSdk") != 31
+            or value.get("applicationId") != APPLICATION_ID or value.get("minSdk") != min_sdk
             or value.get("targetSdk") != 37
             or type(value.get("versionCode")) is not int or not 1 <= value["versionCode"] <= 2_100_000_000
             or value.get("source", {}).get("emulebbRust", {}).get("commit") != source_sha

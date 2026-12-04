@@ -13,8 +13,40 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from emule_test_harness.android_apk_device import existing_adb_server_version
-from emule_test_harness.android_apk_lifecycle import APPLICATION_ID, admit_debug_payload
+from emule_test_harness.android_apk_lifecycle import APPLICATION_ID, ProductionUi, _request, admit_debug_payload
 from emule_test_harness.paths import get_workspace_output_root
+
+
+def smoke_api28_daemon(adb):
+    """Exercise startup and shutdown through the app's own controls on an owned guest."""
+    ui = ProductionUi(lambda *command: adb(*command).stdout, prefix=())
+    ui.wait_state("Stopped")
+    key = ui.find("api_key", enabled=True).get("text", "")
+    if re.fullmatch(r"[0-9a-f]{64}", key) is None:
+        raise RuntimeError("Debug app did not expose a generated API key")
+    forwarded = adb("forward", "--no-rebind", "tcp:0", "tcp:20017").stdout.strip()
+    if not forwarded.isdecimal() or not 1 <= int(forwarded) <= 65535:
+        raise RuntimeError("Debug app smoke could not allocate a private ADB forward")
+    port = int(forwarded)
+    try:
+        ui.click("start_service")
+        ui.wait_state("Running")
+        if _request(port, "/api/v1/app")[0] != 401 or _request(port, "/api/v1/app", key)[0] != 200:
+            raise RuntimeError("Debug app REST authentication did not pass")
+        status, body = _request(port, "/")
+        if status != 200 or b"<html" not in body.lower():
+            raise RuntimeError("Debug app did not serve its bundled WebUI")
+        ui.click("stop_service")
+        ui.wait_state("Stopped")
+        try:
+            _request(port, "/api/v1/app", key)
+        except ConnectionError:
+            pass
+        else:
+            raise RuntimeError("Debug app listener still responds after shutdown")
+    finally:
+        adb("forward", "--remove", f"tcp:{port}")
+        ui.shell("rm", "-f", ui.path)
 
 
 def main() -> int:
@@ -26,7 +58,8 @@ def main() -> int:
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--certificate-sha256", required=True)
-    parser.add_argument("--abi", choices=("arm64-v8a", "x86_64"), required=True)
+    parser.add_argument("--abi", choices=("arm64-v8a", "x86_64", "armeabi-v7a"), required=True)
+    parser.add_argument("--min-sdk", type=int, choices=(28, 31), default=31)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     output = get_workspace_output_root().resolve()
@@ -37,7 +70,7 @@ def main() -> int:
         parser.error("Select a local emulator, an explicit ADB tool and a new report path")
     package = admit_debug_payload(args.manifest.parent, args.manifest.name, source_sha=args.source_sha,
                                   manifest_sha256=args.manifest_sha256, expected_cert_sha256=args.certificate_sha256,
-                                  abi=args.abi)
+                                  abi=args.abi, min_sdk=args.min_sdk)
     server_version = existing_adb_server_version(args.server_port)
     version = subprocess.run([str(args.adb), "version"], check=True, capture_output=True, text=True, timeout=10)
     match = re.search(r"Android Debug Bridge version 1\.0\.(\d+)\b", version.stdout)
@@ -54,6 +87,9 @@ def main() -> int:
             or adb("shell", "getprop", "sys.boot_completed").stdout.strip() != "1"
             or adb("shell", "getprop", "ro.product.cpu.abi").stdout.strip() != args.abi):
         raise RuntimeError("Select a booted emulator with the package ABI")
+    api = int(adb("shell", "getprop", "ro.build.version.sdk").stdout.strip())
+    if api < args.min_sdk or (args.min_sdk == 28 and api != 28):
+        raise RuntimeError("Debug smoke requires a guest matching the selected SDK test path")
     installed = adb("shell", "pm", "list", "packages", APPLICATION_ID).stdout.splitlines()
     if f"package:{APPLICATION_ID}" in installed:
         raise RuntimeError("Debug smoke requires an emulator without an existing eMuleBB installation")
@@ -69,13 +105,16 @@ def main() -> int:
             if time.monotonic() >= deadline:
                 raise RuntimeError("The debug APK did not initialize its native settings profile")
             time.sleep(1)
+        if args.min_sdk == 28:
+            smoke_api28_daemon(adb)
     finally:
         adb("uninstall", APPLICATION_ID, timeout=60)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with args.report.open("x", encoding="utf-8") as report:
         json.dump({"status": "passed", "abi": args.abi, "sourceSha": args.source_sha,
                    "apkSha256": package["apk"]["sha256"], "manifestSha256": args.manifest_sha256,
-                   "nativeProfileInitialized": True, "publishable": False}, report, indent=2)
+                   "nativeProfileInitialized": True, "androidApiLevel": api,
+                   "authenticatedDaemonSmoke": args.min_sdk == 28, "publishable": False}, report, indent=2)
         report.write("\n")
     return 0
 

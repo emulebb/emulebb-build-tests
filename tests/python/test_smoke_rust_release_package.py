@@ -54,6 +54,62 @@ def test_installed_package_removal_preserves_profile(tmp_path, monkeypatch, suff
     assert result["uninstallPreservedProfiles"] == 1
 
 
+@pytest.mark.parametrize(("distro", "suffix", "manager", "install", "remove"), [
+    ("arch", "-arch.pkg.tar.zst", "pacman", ["-U", "--noconfirm"], ["-R", "--noconfirm"]),
+    ("alpine", "-alpine.apk", "apk", ["add"], ["del"]),
+])
+def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, distro, suffix, manager, install, remove):
+    asset = tmp_path / ("candidate" + suffix)
+    manifest = {"format": distro, "target": "x86_64-unknown-linux-musl"}
+    commands = []
+    monkeypatch.setattr(smoke.platform, "freedesktop_os_release", lambda: {"ID": distro})
+    monkeypatch.setattr(smoke.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(smoke.subprocess, "run", lambda command, **_: commands.append(command))
+    with pytest.raises(RuntimeError, match="matching manifest, distribution, and CPU"):
+        smoke._smoke_installed_linux(asset, tmp_path, manifest=manifest, system_root=tmp_path)
+    assert commands == []
+
+    monkeypatch.setattr(smoke.platform, "machine", lambda: "x86_64")
+    expected_identity = {"version": "fixture"}
+
+    def audit(actual, os_id, *, system_root):
+        assert commands == [[manager, *install, str(asset)]]
+        assert actual == manifest and os_id == distro and system_root == tmp_path
+        return {"installedFileCount": 5}
+
+    def fake_smoke(binary, webui, profile_root, identity):
+        assert binary == tmp_path / "usr/bin/emulebb-rust"
+        assert webui == tmp_path / "usr/lib/emulebb-rust/webui"
+        assert identity == expected_identity
+        profile = profile_root / "profile"
+        profile.mkdir()
+        (profile / "emulebb-rust-metadata.db").write_bytes(b"fixture")
+        (profile / smoke.rust_client.RUST_PROFILE_SETTINGS_FILE).write_bytes(b"fixture")
+        return {"status": "passed"}
+
+    monkeypatch.setattr(smoke, "_audit_installed_musl", audit)
+    monkeypatch.setattr(smoke, "_smoke_native_musl_startup", fake_smoke)
+    result = smoke._smoke_installed_linux(asset, tmp_path, manifest=manifest, system_root=tmp_path,
+                                          expected_identity=expected_identity)
+    assert commands == [[manager, *install, str(asset)], [manager, *remove, "emulebb-rust"]]
+    assert result["packageManager"] == manager
+    assert result["uninstallPreservedProfiles"] == 1
+    assert result["installedPackageAudit"]["installedFileCount"] == 5
+
+
+def test_installed_musl_audit_checks_all_webui_bytes(tmp_path):
+    binary = tmp_path / "usr/bin/emulebb-rust"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"fixture")
+    web_asset = tmp_path / "usr/lib/emulebb-rust/webui/assets/index.js"
+    web_asset.parent.mkdir(parents=True)
+    web_asset.write_bytes(b"modified")
+    files = {binary.relative_to(tmp_path).as_posix(): smoke.file_sha256(binary),
+             web_asset.relative_to(tmp_path).as_posix(): "a" * 64}
+    with pytest.raises(RuntimeError, match="inventory or bytes differ"):
+        smoke._audit_installed_musl({"files": files}, "alpine", system_root=tmp_path)
+
+
 @pytest.mark.parametrize("body,code", [
     (b'{"error":{"code":"PERSISTENCE_BUSY","message":"private detail"}}', "PERSISTENCE_BUSY"),
     (b'not-json', None), (b'[]', None),
