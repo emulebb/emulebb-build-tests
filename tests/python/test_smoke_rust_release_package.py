@@ -21,6 +21,24 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_http_timeout_override_is_scoped_and_restores_default(monkeypatch):
+    timeouts = []
+
+    @contextmanager
+    def urlopen(request, *, timeout):
+        timeouts.append(timeout)
+        yield SimpleNamespace(status=200, read=lambda: b"response")
+
+    monkeypatch.setattr(smoke.urllib.request, "urlopen", urlopen)
+    assert smoke._request("http://localhost/") == b"response"
+    with pytest.raises(RuntimeError, match="fixture"):
+        with smoke._http_timeout(30):
+            assert smoke._request("http://localhost/") == b"response"
+            raise RuntimeError("fixture")
+    assert smoke._request("http://localhost/") == b"response"
+    assert timeouts == [3, 30, 3]
+
+
 @pytest.mark.parametrize(("host", "bind_ip"), [
     ("freebsd15", None),
     ("linux", "192.0.2.10"),

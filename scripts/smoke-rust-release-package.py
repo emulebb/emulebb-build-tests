@@ -30,6 +30,7 @@ import urllib.request
 import zipfile
 from contextlib import ExitStack, contextmanager
 from collections import deque
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, TextIO
 
@@ -51,6 +52,7 @@ from emule_test_harness.rust_local_ed2k import (  # noqa: E402
 from emule_test_harness.rust_webui_live_proof import run_webui_live_proof  # noqa: E402
 
 API_KEY = "native-package-smoke-secret-0001"
+HTTP_TIMEOUT_SECONDS = ContextVar("package_smoke_http_timeout_seconds", default=3)
 WEBUI_TITLE = "eMuleBB WebUI"
 TRANSFER_FILE_NAME = "eMuleBB.Native.Package.Transfer.bin"
 TRANSFER_SIZE_BYTES = 12 * 1024 * 1024
@@ -482,7 +484,7 @@ def _request(
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS.get()) as response:
             accepted = expected_statuses or ((200,) if method == "GET" else (200, 201, 202))
             if response.status not in accepted:
                 raise RuntimeError(f"unexpected HTTP {response.status} from {url}")
@@ -1655,6 +1657,18 @@ def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: st
         stream.write("\n")
 
 
+@contextmanager
+def _http_timeout(seconds: int | None):
+    if seconds is None:
+        yield
+        return
+    token = HTTP_TIMEOUT_SECONDS.set(seconds)
+    try:
+        yield
+    finally:
+        HTTP_TIMEOUT_SECONDS.reset(token)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True)
@@ -1674,6 +1688,8 @@ def main() -> int:
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
     parser.add_argument("--expected-harness-sha", help="Full harness revision for a Windows ARM64 replay or x86 proof.")
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the Windows ARM64 or x86 package.")
+    parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
+                        help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
     parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly"),
                         help="Require matching REST, CLI and rendered About build identity.")
     parser.add_argument("--capture-public-webui", action="store_true",
@@ -1690,6 +1706,9 @@ def main() -> int:
     )
     args = parser.parse_args()
     windows_x86 = args.platform == "x86"
+    guest_timeout = args.windows_x86_http_timeout_seconds
+    if guest_timeout is not None and (not windows_x86 or not 3 <= guest_timeout <= 30):
+        parser.error("--windows-x86-http-timeout-seconds requires Windows x86 and a value from 3 to 30")
     if windows_x86:
         if args.target_os != "windows" or sys.platform != "win32":
             parser.error("Windows x86 package smoke requires a Windows runner")
@@ -1751,6 +1770,8 @@ def main() -> int:
     windows_host = _windows_host_identity() if windows_x86 else None
     if windows_host is not None and windows_host["nativeMachine"] == 0x014C and not _native_windows_10_x86(windows_host):
         parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
+    if guest_timeout is not None and not _native_windows_10_x86(windows_host):
+        parser.error("--windows-x86-http-timeout-seconds requires native Windows 10 x86")
     expected_identity = None if args.expected_channel is None else {
         "version": args.release_version, "build": "release", "platform": arch,
         "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
@@ -1771,7 +1792,7 @@ def main() -> int:
         temporary = _temporary_root(directory=scratch)
     else:
         temporary = _temporary_root()
-    with temporary as temp_root:
+    with temporary as temp_root, _http_timeout(guest_timeout):
         if args.target_os == "windows":
             assets = [(f"{stem}-windows-{arch}.zip", _smoke_windows)]
         elif args.linux_install:
@@ -1885,6 +1906,7 @@ def main() -> int:
                       "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}.items()} if hosted else None,
         "runtimeExecution": "native" if native else "emulated",
         **({"windowsHost": windows_host} if windows_host is not None else {}),
+        **({"httpSocketTimeoutSeconds": guest_timeout} if guest_timeout is not None else {}),
         "platform": f"{args.target_os}-{arch}" + (f"-{args.linux_libc}" if args.linux_libc else ""),
         "results": reports,
     }
