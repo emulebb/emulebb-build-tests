@@ -14,6 +14,36 @@ def rust_repo() -> Path:
     return resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-rust")
 
 
+def test_create_metadata_db_preserves_existing_tables_on_schema_collision(tmp_path):
+    database = tmp_path / "metadata.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("CREATE TABLE discovery_initialization (label TEXT)")
+        conn.execute("INSERT INTO discovery_initialization VALUES ('preserved')")
+
+    with pytest.raises(sqlite3.OperationalError, match="discovery_initialization already exists"):
+        rust_metadata.create_metadata_db(rust_repo(), database)
+
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT name FROM sqlite_schema").fetchall() == [("discovery_initialization",)]
+        assert conn.execute("SELECT label FROM discovery_initialization").fetchall() == [("preserved",)]
+
+
+def test_create_metadata_db_rolls_back_schema_when_a_seed_fails(tmp_path, monkeypatch):
+    database = tmp_path / "metadata.db"
+    rust = rust_repo()
+    schema = rust_metadata._schema_sql(rust)
+    monkeypatch.setattr(rust_metadata, "_schema_sql", lambda _: schema + """
+        CREATE TRIGGER fail_settings_seed BEFORE INSERT ON app_settings
+        BEGIN SELECT RAISE(ABORT, 'fixture seed fault'); END;
+    """)
+
+    with pytest.raises(sqlite3.IntegrityError, match="fixture seed fault"):
+        rust_metadata.create_metadata_db(rust, database)
+
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT name FROM sqlite_schema").fetchall() == []
+
+
 def test_retained_download_scale_fixture_has_consistent_counts_and_no_storage_authority(tmp_path):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)

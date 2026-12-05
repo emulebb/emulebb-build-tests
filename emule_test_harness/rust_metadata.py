@@ -70,7 +70,9 @@ def create_metadata_db(rust_repo: Path, db_path: Path) -> None:
     schema_id, schema_version = _schema_marker(rust_repo)
     now = int(time.time())
     with closing(sqlite3.connect(db_path)) as conn:
-        conn.executescript(_schema_sql(rust_repo))
+        # WHY: executescript commits any pending transaction first. Start it
+        # here so the schema and seed rows commit together, once per profile.
+        conn.executescript("BEGIN IMMEDIATE;\n" + _schema_sql(rust_repo))
         conn.execute(
             "INSERT INTO metadata_schema(schema_id, schema_version, created_at_s) VALUES (?, ?, ?)",
             (schema_id, schema_version, now),
