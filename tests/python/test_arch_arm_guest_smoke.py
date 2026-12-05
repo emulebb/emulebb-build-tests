@@ -96,5 +96,8 @@ def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
     script = arch._guest_userdata("0.1.0-beta.2", "a" * 40, "beta", machine="aarch64")
     assert "--platform ARM64 --linux-install arch" in script
     assert "pacman-key --populate archlinuxarm" in script
-    assert "LocalFileSigLevel = Required" in script
-    assert 'Rolling dependency plan would change the pinned Arch Linux ARM rootfs' in script
+    assert "SigLevel = Required DatabaseOptional" in script
+    assert "IgnorePkg = linux-aarch64" in script
+    assert "file://$data/dependencies" in script
+    assert "-Syu --needed --noconfirm python git binutils ca-certificates" in script
+    assert "pacman -Q linux-aarch64" in script

@@ -152,6 +152,11 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         _verify_package_artifacts(candidate / package.name, args.package_sha256)
         dependencies = _stage_dependencies(args.dependency_cache, seed / "dependencies",
                                            extensions=(".pkg.tar.xz", ".pkg.tar.zst"))
+        index = args.dependency_cache / "emulebb-smoke.db.tar.gz"
+        if index.is_symlink() or not index.is_file() or not index.stat().st_size:
+            raise ValueError("Arch Linux ARM needs the frozen offline upgrade repository index.")
+        shutil.copyfile(index, seed / "dependencies/emulebb-smoke.db")
+        dependencies["emulebb-smoke.db"] = file_sha256(seed / "dependencies/emulebb-smoke.db")
         _stage_harness(REPO_ROOT, seed / "harness", harness.revision)
         kernel_sha256 = _prepare_boot(args, work)
         if file_sha256(args.rootfs) != rootfs_receipt["sha256"]:

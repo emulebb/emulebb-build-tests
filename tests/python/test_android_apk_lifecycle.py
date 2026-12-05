@@ -94,6 +94,25 @@ def test_focused_window_is_fresh_and_only_production_inspection_can_use_it():
     assert sum(call[:3] == ("shell", "input", "tap") for call in calls) == 1
 
 
+def test_recovery_fixture_only_replaces_ordinary_hierarchy_until_real_window_is_found(monkeypatch):
+    ui = subject.ProductionUi(lambda *_args: "", exercise_apk36_recovery=True)
+    selected = focused_windows(app_control("service_status", "Stopped"))
+    calls = []
+
+    def hierarchy(*, all_windows=False):
+        calls.append(all_windows)
+        return selected if all_windows else f'<hierarchy>{app_control("service_status", "Stopped")}</hierarchy>'
+
+    monkeypatch.setattr(ui, "_hierarchy", hierarchy)
+    ui._observe_hierarchy(allow_focused_window=True)
+    assert calls == [] and ui.hierarchy_owner == "other"
+    ui.focused_window_fallback = True
+    ui._observe_hierarchy(allow_focused_window=True)
+    assert calls == [True] and ui.focused_window_used and ui.hierarchy_owner == "owned"
+    ui._observe_hierarchy(allow_focused_window=True)
+    assert calls == [True, False] and ui.hierarchy_owner == "owned"
+
+
 def test_wait_state_reinspects_transient_absence_without_acting_on_unknown_ui(monkeypatch):
     calls = []
     clock = [0]

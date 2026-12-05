@@ -119,9 +119,12 @@ class OpenWrtSmokeTests(unittest.TestCase):
         ])
 
     def test_isolated_peer_requires_successful_directed_start(self):
-        request = mock.Mock(side_effect=((200, b"{}"), (500, b"{}")))
-        with self.assertRaisesRegex(RuntimeError, "directed eD2K start"):
-            smoke._start_isolated_lan_peer(request, "42")
+        request = mock.Mock(side_effect=((200, b"{}"),
+            (503, b'{"error":{"code":"PERSISTENCE_BUSY","message":"fixture-private"}}')))
+        evidence = {}
+        with self.assertRaisesRegex(RuntimeError, "connect-ed2k"):
+            smoke._start_isolated_lan_peer(request, "42", evidence=evidence)
+        self.assertEqual(evidence, {"operation": "connect-ed2k", "httpStatus": 503, "errorCode": "PERSISTENCE_BUSY"})
 
     def test_lan_peer_accepts_at_most_one_emule_info_before_exact_helloanswer(self):
         protocol = smoke.ed2k_wire

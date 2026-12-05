@@ -93,26 +93,22 @@ def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "
     arm = machine == "aarch64"
     console, arch, keyring = ("ttyAMA0", "ARM64", "archlinuxarm") if arm else ("ttyS0", "x64", "archlinux")
     handoff = f"LABEL={DISK_LABEL}" if arm else f"/dev/disk/by-label/{DISK_LABEL}"
-    deps = '"$data"/dependencies/*.pkg.tar.zst'
-    prepare_arm = ""
+    guest_prepare = ""
+    config = """printf '%s\\n' '[options]' 'Architecture = auto' 'LocalFileSigLevel = Required' > /tmp/arch-smoke-pacman.conf
+pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm "$data"/dependencies/*.pkg.tar.zst"""
     if arm:
-        # WHY: the dated generic rootfs and live repository can diverge.
-        # Refuse partial upgrades before changing the original stock guest.
-        deps = '"${dependency_files[@]}"'
-        prepare_arm = """test "$(uname -m)" = aarch64
+        guest_prepare = """test "$(uname -m)" = aarch64
 ip link set lo up
 pacman -Q linux-aarch64 > "$data/kernel-package"
-shopt -s nullglob
-dependency_files=("$data"/dependencies/*.pkg.tar.xz "$data"/dependencies/*.pkg.tar.zst)
-test "${#dependency_files[@]}" -gt 0
-for package in "${dependency_files[@]}"; do
-    requested=$(pacman -Qp "$package")
-    installed=$(pacman -Q "${requested%% *}" 2>/dev/null || :)
-    if [[ -n "$installed" && "$requested" != "$installed" ]]; then
-        echo "Rolling dependency plan would change the pinned Arch Linux ARM rootfs: $requested"
-        exit 1
-    fi
-done
+"""
+        # WHY: a partial install can introduce a new owner for libraries that
+        # the stock rootfs still owns. Use one offline upgrade transaction from
+        # the resolved mirror snapshot and require package signatures.
+        config = """test -s "$data/dependencies/emulebb-smoke.db"
+printf '%s\\n' '[options]' 'Architecture = auto' 'SigLevel = Required DatabaseOptional' \\
+    'IgnorePkg = linux-aarch64' '[emulebb-smoke]' "Server = file://$data/dependencies" > /tmp/arch-smoke-pacman.conf
+pacman --config /tmp/arch-smoke-pacman.conf -Syu --needed --noconfirm python git binutils ca-certificates
+test "$(pacman -Q linux-aarch64)" = "$(cat "$data/kernel-package")"
 """
     command = shlex.join([
         "python", "-B", f"/mnt/{DISK_LABEL}/harness/scripts/smoke-rust-release-package.py",
@@ -139,10 +135,9 @@ finish() {{
 trap finish EXIT
 mkdir -p "$data"
 mount -o rw {handoff} "$data"
-{prepare_arm}pacman-key --init
+{guest_prepare}pacman-key --init
 pacman-key --populate {keyring}
-printf '%s\\n' '[options]' 'Architecture = auto' 'LocalFileSigLevel = Required' > /tmp/arch-smoke-pacman.conf
-pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm {deps}
+{config}
 pacman -Q python git binutils > "$data/tool-versions"
 export GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"

@@ -1021,8 +1021,23 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                     witness["collectionError"] = type(evidence_error).__name__
                 raise
             stage = "probe-reenabled-upload-grant-after-reopen"
-            if not peer.start_upload(duplicate_hash):
-                raise RuntimeError("Re-enabled hash did not admit the new peer's upload")
+            try:
+                if not peer.start_upload(duplicate_hash):
+                    raise RuntimeError("Re-enabled hash did not admit the new peer's upload")
+            except Exception:
+                witness = {"wire": [{key: frame[key] for key in ("direction", "protocolMarker", "opcode")}
+                                    for frame in peer.transcript[-16:]]}
+                report["reenabledUploadGrantFailure"] = witness
+                try:
+                    witness["sharingEnabled"] = sharing_flags([duplicate_hash])[0]
+                    active = request("GET", "/api/v1/uploads")
+                    queued = request("GET", "/api/v1/upload-queue")
+                    witness["activeFileRows"] = sum(row.get("requestedFileHash") == duplicate_hash for row in active)
+                    witness["queuedFileRows"] = sum(row.get("requestedFileHash") == duplicate_hash for row in queued)
+                    witness["uploadCounts"] = list(live_upload_counts(duplicate_hash))
+                except Exception as evidence_error:
+                    witness["collectionError"] = type(evidence_error).__name__
+                raise
             stage = "probe-reenabled-upload-payload-after-reopen"
             if peer.request_range(duplicate_hash, 0, 10) != duplicate_bytes[:10]:
                 raise RuntimeError("Re-enabled restarted hash returned different bytes")
