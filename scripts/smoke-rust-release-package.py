@@ -776,6 +776,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             error.package_smoke_diagnostics = {
                 "phase": "parallel-source-publication", "sourceFixtures": [*fixtures, fixture],
             }
+            error.add_note("Parallel source fixtures: " + json.dumps([*fixtures, fixture], sort_keys=True))
             raise error
         hashes.add(file_hash)
         # WHY: tiny files can finish before the first status response. Pace the
@@ -879,6 +880,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         error.add_note("Parallel completion evidence: " + json.dumps({
             "sampledPeaks": peaks, "resourceSamples": samples,
             "history": list(progress_history), "latest": latest_progress,
+            "sourceFixtures": fixtures,
             "controlAttempts": control_attempts,
             "readAttempts": read_attempts,
         }, sort_keys=True))

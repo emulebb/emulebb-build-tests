@@ -1131,6 +1131,7 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         diagnostic = failure.value.package_smoke_diagnostics
         assert diagnostic["phase"] == "parallel-source-publication"
         fixture, = diagnostic["sourceFixtures"]
+        assert json.loads(failure.value.__notes__[0].split(": ", 1)[1]) == [fixture]
         assert fixture["sourceIndex"] == 0 and fixture["name"] == "Parallel-00.bin"
         assert fixture["publishedEd2kHash"] == "0" * 32
         assert fixture["expectedEd2kHash"] != fixture["publishedEd2kHash"]
@@ -1152,6 +1153,7 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         assert evidence["history"] == [evidence["latest"]]
         diagnostic = failure.value.package_smoke_diagnostics
         assert diagnostic["latestJobs"] == evidence["latest"]["jobs"]
+        assert diagnostic["sourceFixtures"] == evidence["sourceFixtures"]
         assert [fixture["jobId"] for fixture in diagnostic["sourceFixtures"]] == ["2", "3", "4"]
         assert all(fixture["expectedEd2kHash"] == fixture["publishedEd2kHash"]
                    for fixture in diagnostic["sourceFixtures"])
