@@ -1061,8 +1061,8 @@ def test_parallel_source_ownership_drains_every_started_peer(tmp_path, monkeypat
     assert all(log.closed for log in logs)
 
 
-@pytest.mark.parametrize("timeout", [False, True])
-def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(tmp_path, monkeypatch, timeout):
+@pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash"])
+def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(tmp_path, monkeypatch, outcome):
     from emule_test_harness import rust_shared_library_io
     monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 3)
     monkeypatch.setattr(smoke, "PARALLEL_PAYLOAD_BYTES", 1024)
@@ -1078,10 +1078,12 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
     monkeypatch.setattr(smoke, "request_document", lambda *args, **kwargs: {
         "data": {}, "meta": {"apiVersion": "v1", "settingsRevision": "1"}})
     sequence, snapshot_calls, page_calls = [], [], []
-    def publish(*args, **kwargs):
-        file_hash = f"{len(sequence) + 1:032x}"
+    def publish(url, key, *, root, file_name, timeout_seconds):
+        _, file_hash, _ = smoke.file_digests(root / file_name)
+        if outcome == "wrong-source-hash":
+            file_hash = "0" * 32
         return {"sharedFiles": {"matched": {"hash": file_hash,
-            "ed2kLink": f"ed2k://|file|Sample.bin|1024|{file_hash}|/"}}}
+            "ed2kLink": f"ed2k://|file|{file_name}|1024|{file_hash}|/"}}}
     def request(url, method, path, key, body=None, **kwargs):
         if path == "/api/v1/downloads":
             job = {"id": str(len(sequence) + 2), "hash": body["source"]["link"].split("|")[4]}
@@ -1116,7 +1118,18 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         {"url": f"http://127.0.0.1:{port}", "port": port, "process": object()} for port in (24001, 24002, 24003)],
         leecher_base_url="http://127.0.0.1:24000", p2p_ip="127.0.0.1", incoming=tmp_path / "incoming",
         leecher_process=object())
-    if timeout:
+    if outcome == "wrong-source-hash":
+        with pytest.raises(RuntimeError, match="mismatched payload hash") as failure:
+            smoke._parallel_download_jobs(tmp_path, **arguments)
+        diagnostic = failure.value.package_smoke_diagnostics
+        assert diagnostic["phase"] == "parallel-source-publication"
+        fixture, = diagnostic["sourceFixtures"]
+        assert fixture["sourceIndex"] == 0 and fixture["name"] == "Parallel-00.bin"
+        assert fixture["publishedEd2kHash"] == "0" * 32
+        assert fixture["expectedEd2kHash"] != fixture["publishedEd2kHash"]
+        assert sequence == [] and starts == []
+        return
+    if outcome == "timeout":
         def fail_after_observation(probe, **kwargs):
             assert kwargs["retry_exceptions"] == ()
             assert probe() is None
@@ -1130,6 +1143,11 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         assert [row["id"] for row in evidence["latest"]["jobs"]] == ["2", "3", "4"]
         assert all(row["state"] == "downloading" for row in evidence["latest"]["jobs"])
         assert evidence["history"] == [evidence["latest"]]
+        diagnostic = failure.value.package_smoke_diagnostics
+        assert diagnostic["latestJobs"] == evidence["latest"]["jobs"]
+        assert [fixture["jobId"] for fixture in diagnostic["sourceFixtures"]] == ["2", "3", "4"]
+        assert all(fixture["expectedEd2kHash"] == fixture["publishedEd2kHash"]
+                   for fixture in diagnostic["sourceFixtures"])
         return
     result = smoke._parallel_download_jobs(tmp_path, **arguments)
     assert len(page_calls) == 2

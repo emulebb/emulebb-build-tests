@@ -50,6 +50,8 @@ from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     wait_for,
 )
 from emule_test_harness.rust_webui_live_proof import run_webui_live_proof  # noqa: E402
+from emule_test_harness.scripted_actions import file_digests  # noqa: E402
+from emule_test_harness.transfer_diagnostic_evidence import normalize_ed2k_hash  # noqa: E402
 
 API_KEY = "native-package-smoke-secret-0001"
 HTTP_TIMEOUT_SECONDS = ContextVar("package_smoke_http_timeout_seconds", default=3)
@@ -753,15 +755,26 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     if baseline["unfinished"] != 0:
         raise RuntimeError("Parallel proof requires the preceding transfer to be complete")
     jobs, hashes = {}, set()
+    fixtures: list[dict[str, object]] = []
     create_attempts: list[dict] = []
     for index, source in enumerate(sources):
         name = f"Parallel-{index:02d}.bin"
         path = temp_root / "parallel-shared" / f"source-{index:02d}" / name
         payload = _write_transfer_payload(path, PARALLEL_PAYLOAD_BYTES, identity=name.encode("ascii"))
+        size, expected_hash, expected_sha256 = file_digests(path)
         published = publish_shared_tree(source["url"], API_KEY, root=path.parent,
                                         file_name=name, timeout_seconds=60.0)
         detail = published["sharedFiles"]["matched"]
-        file_hash = detail["hash"]
+        file_hash = normalize_ed2k_hash(detail["hash"])
+        fixture = {"sourceIndex": index, "name": name, "expectedEd2kHash": expected_hash,
+                   "publishedEd2kHash": file_hash, "payloadSha256": expected_sha256}
+        if (file_hash != expected_hash or size != payload["sizeBytes"]
+                or expected_sha256 != payload["sha256"]):
+            error = RuntimeError(f"Parallel source {index} published a mismatched payload hash")
+            error.package_smoke_diagnostics = {
+                "phase": "parallel-source-publication", "sourceFixtures": [*fixtures, fixture],
+            }
+            raise error
         hashes.add(file_hash)
         # WHY: tiny files can finish before the first status response. Pace the
         # real sources so overlapping charged owners remain observable, keeping
@@ -775,6 +788,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         job_id = _create_parallel_job(leecher_base_url, body, file_hash=file_hash,
                                       attempts=create_attempts)
         jobs[job_id] = (file_hash, payload)
+        fixtures.append({**fixture, "jobId": job_id})
     if len(jobs) != PARALLEL_DOWNLOAD_COUNT or len(hashes) != PARALLEL_DOWNLOAD_COUNT:
         raise RuntimeError("Parallel admission did not produce distinct jobs and hashes")
     samplers = {f"seeder-{index:02d}": ProcessSampler(source["process"], 0.5)
@@ -854,6 +868,8 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "phase": "parallel-transfer-completion",
             "elapsedSeconds": round(time.monotonic() - completion_started, 3),
             "resourceSamples": samples,
+            "sourceFixtures": fixtures,
+            "latestJobs": latest_progress.get("jobs", []),
             "appProbe": app_probe,
             "lastRead": {key: read_attempts[-1][key] for key in ("path", "attempt", "errorType", "httpStatus")
                          if key in read_attempts[-1]} if read_attempts else None,
