@@ -323,9 +323,12 @@ def _wait_for_verified_partial(base_url: str, download_id: str, expected_hash: s
 
 
 def _app_metadata(app: dict, expected_identity: dict[str, str] | None = None) -> dict:
+    platforms = {"x64", "arm64"}
+    if expected_identity is not None and expected_identity.get("platform") == "riscv64":
+        platforms.add("riscv64")
     if (app.get("name") != "eMuleBB" or app.get("apiVersion") != "v1" or app.get("build") != "release"
             or not isinstance(app.get("version"), str) or not app["version"]
-            or app.get("platform") not in {"x64", "arm64"}
+            or app.get("platform") not in platforms
             or not isinstance(app.get("lifecycle"), dict) or app["lifecycle"].get("state") != "running"):
         raise RuntimeError("Packaged REST must identify the running release app and CPU")
     result = {"appVersion": app["version"], "appBuild": app["build"], "appPlatform": app["platform"]}
@@ -888,6 +891,7 @@ def _smoke_binary(
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
+    transfer_checkpoint: Callable[[dict[str, object]], None] | None = None,
 ) -> dict[str, object]:
     if not binary.is_file() or not (webui / "index.html").is_file():
         raise RuntimeError("package is missing its daemon or embedded WebUI")
@@ -1078,6 +1082,21 @@ def _smoke_binary(
         counts = request_json(leecher_base_url, "GET", "/api/v1/snapshot", API_KEY)["downloads"]
         if counts != {"unfinished": 0, "completed": 1}:
             raise RuntimeError(f"Packaged download snapshot counts differ: {counts}")
+        local_download = {
+            "payload": {"name": payload["name"], "sizeBytes": payload["sizeBytes"], "sha256": payload["sha256"]},
+            "sharedFile": {"hash": transfer_hash, "displayName": matched.get("displayName"),
+                           "sizeBytes": matched.get("sizeBytes")},
+            "jobId": download_id,
+            "delivery": download_delivery,
+            "retainedCompletedJob": True,
+            "snapshotCounts": counts,
+            "sourceDiscovery": "ed2k-link-direct-source",
+            "publicDiscoveryDisabled": True,
+            "partialRestart": {"before": before, "after": after, "sameProfile": True, "sameBinary": True,
+                               "startRequested": True, "downloadLimitRestored": True},
+        }
+        if transfer_checkpoint is not None:
+            transfer_checkpoint(local_download)
 
         parallel_downloads = _parallel_download_proof(
             temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
@@ -1114,27 +1133,7 @@ def _smoke_binary(
             **({"webuiSettings": rendered_webui["checks"]["settingsForm"]} if rendered_webui else {}),
             **({"publicWebuiCapture": rendered_webui["checks"]["publicCapture"]}
                if public_capture_path is not None else {}),
-            "localDownload": {
-                "payload": {
-                    "name": payload["name"],
-                    "sizeBytes": payload["sizeBytes"],
-                    "sha256": payload["sha256"],
-                },
-                "sharedFile": {
-                    "hash": transfer_hash,
-                    "displayName": matched.get("displayName"),
-                    "sizeBytes": matched.get("sizeBytes"),
-                },
-                "jobId": download_id,
-                "delivery": download_delivery,
-                "retainedCompletedJob": True,
-                "snapshotCounts": counts,
-                "sourceDiscovery": "ed2k-link-direct-source",
-                "publicDiscoveryDisabled": True,
-                "partialRestart": {"before": before, "after": after, "sameProfile": True, "sameBinary": True,
-                                   "startRequested": True, "downloadLimitRestored": True},
-                "gracefulShutdowns": 3,
-            },
+            "localDownload": {**local_download, "gracefulShutdowns": 3},
         }
     except Exception as error:
         # Preserve bounded diagnostics before temporary profiles are removed.

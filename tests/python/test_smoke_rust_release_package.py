@@ -286,8 +286,9 @@ def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, ou
 
 
 @pytest.mark.parametrize("field", [None, "version", "build", "platform", "channel", "sourceRevision"])
-def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field):
-    expected = {"version": "0.1.0-beta.2", "build": "release", "platform": "x64",
+@pytest.mark.parametrize("cpu", ["x64", "riscv64"])
+def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field, cpu):
+    expected = {"version": "0.1.0-beta.2", "build": "release", "platform": cpu,
                 "channel": "nightly", "sourceRevision": "a" * 40}
     app = {"name": "eMuleBB", "apiVersion": "v1", "lifecycle": {"state": "running"}, **expected}
     if field is not None:
@@ -296,7 +297,10 @@ def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch,
             smoke._app_metadata(app, expected)
     else:
         assert smoke._app_metadata(app, expected)["appSourceRevision"] == "a" * 40
-    correct = "emulebb-rust 0.1.0-beta.2 (nightly; x64; " + "a" * 40 + ")"
+        if cpu == "riscv64":
+            with pytest.raises(RuntimeError, match="Packaged REST"):
+                smoke._app_metadata(app)
+    correct = f"emulebb-rust 0.1.0-beta.2 (nightly; {cpu}; {'a' * 40})"
     monkeypatch.setattr(smoke.subprocess, "run", lambda *args, **kwargs:
                         subprocess.CompletedProcess(args, 0, correct if field is None else "emulebb-rust wrong"))
     if field is None:
@@ -851,7 +855,7 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
     webui = tmp_path / "webui"
     webui.mkdir()
     (webui / "index.html").write_text("SPA")
-    processes, starts, operations, closed = [], [], [], []
+    processes, starts, operations, closed, checkpoints = [], [], [], [], []
     initial_limit = 12499968 if initial_mode == "default" else 2000000
     state = {"stopped": False, "limit": initial_limit, "mode": initial_mode,
              "revision": 9007199254740993, "leecherStarts": 0}
@@ -952,12 +956,22 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
         "ed2kLink": "ed2k://|file|Sample.Payload.bin|12582912|" + "a" * 32 + "|/"}}})
     monkeypatch.setattr(smoke, "_wait_for_download_delivery", lambda *args, **kwargs: {
         "id": args[1], "state": "completed", "deliveredSha256": kwargs["expected_sha256"]})
-    monkeypatch.setattr(smoke, "_parallel_download_proof", lambda *args, **kwargs: {"status": "passed"})
+    def parallel(*args, **kwargs):
+        assert len(checkpoints) == 1
+        assert checkpoints[0]["delivery"]["deliveredSha256"] == checkpoints[0]["payload"]["sha256"]
+        assert checkpoints[0]["partialRestart"]["after"]["verifiedPartIndices"] == [0]
+        assert "gracefulShutdowns" not in checkpoints[0]
+        return {"status": "passed"}
+
+    monkeypatch.setattr(smoke, "_parallel_download_proof", parallel)
     if fault:
         with pytest.raises(RuntimeError, match="did not survive|did not preserve"):
-            smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False)
+            smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
+                                transfer_checkpoint=checkpoints.append)
+        assert checkpoints == []
     else:
-        result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False)
+        result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
+                                     transfer_checkpoint=checkpoints.append)
         assert result["localDownload"]["gracefulShutdowns"] == 3
         assert result["localDownload"]["jobId"] == "7"
         assert result["localDownload"]["retainedCompletedJob"] is True
