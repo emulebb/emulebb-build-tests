@@ -286,7 +286,7 @@ def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, ou
 
 
 @pytest.mark.parametrize("field", [None, "version", "build", "platform", "channel", "sourceRevision"])
-@pytest.mark.parametrize("cpu", ["x64", "riscv64"])
+@pytest.mark.parametrize("cpu", ["x64", "riscv64", "x86", "arm"])
 def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field, cpu):
     expected = {"version": "0.1.0-beta.2", "build": "release", "platform": cpu,
                 "channel": "nightly", "sourceRevision": "a" * 40}
@@ -297,7 +297,7 @@ def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch,
             smoke._app_metadata(app, expected)
     else:
         assert smoke._app_metadata(app, expected)["appSourceRevision"] == "a" * 40
-        if cpu == "riscv64":
+        if cpu != "x64":
             with pytest.raises(RuntimeError, match="Packaged REST"):
                 smoke._app_metadata(app)
     correct = f"emulebb-rust 0.1.0-beta.2 (nightly; {cpu}; {'a' * 40})"

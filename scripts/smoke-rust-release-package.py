@@ -324,8 +324,9 @@ def _wait_for_verified_partial(base_url: str, download_id: str, expected_hash: s
 
 def _app_metadata(app: dict, expected_identity: dict[str, str] | None = None) -> dict:
     platforms = {"x64", "arm64"}
-    if expected_identity is not None and expected_identity.get("platform") == "riscv64":
-        platforms.add("riscv64")
+    expected_platform = expected_identity.get("platform") if expected_identity is not None else None
+    if expected_platform in {"riscv64", "x86", "arm"}:
+        platforms.add(expected_platform)
     if (app.get("name") != "eMuleBB" or app.get("apiVersion") != "v1" or app.get("build") != "release"
             or not isinstance(app.get("version"), str) or not app["version"]
             or app.get("platform") not in platforms
