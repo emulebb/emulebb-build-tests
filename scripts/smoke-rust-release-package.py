@@ -169,6 +169,21 @@ def _write_profile(
     runtime_server_port: int,
     p2p_ip: str,
 ) -> None:
+    settings = {
+        'storage.incomingDirectory': str(incoming),
+        'network.autoConnect': False,
+        'network.kadEnabled': False,
+        'network.p2p.tcpPort': ed2k_port,
+        'network.p2p.udpPort': kad_port,
+        'network.nat.enabled': False,
+        'sharing.scanOnStartup': False,
+        'network.connections.connectTimeoutSeconds': 10,
+        'network.servers.reconnectIntervalSeconds': 60,
+    }
+    # FreeBSD supports normal OS routing. An explicit bind requires interface
+    # pinning, which the product fails closed on FreeBSD.
+    if not sys.platform.startswith('freebsd'):
+        settings['network.p2p.bindIp'] = p2p_ip
     rust_client.write_rust_profile(
         profile,
         rust_repo=rust_repo,
@@ -178,18 +193,7 @@ def _write_profile(
         server_endpoint=f'127.0.0.1:{runtime_server_port}',
         replace_servers=True,
         local_only_discovery=True,
-        settings={
-            'storage.incomingDirectory': str(incoming),
-            'network.autoConnect': False,
-            'network.kadEnabled': False,
-            'network.p2p.bindIp': p2p_ip,
-            'network.p2p.tcpPort': ed2k_port,
-            'network.p2p.udpPort': kad_port,
-            'network.nat.enabled': False,
-            'sharing.scanOnStartup': False,
-            'network.connections.connectTimeoutSeconds': 10,
-            'network.servers.reconnectIntervalSeconds': 60,
-        },
+        settings=settings,
     )
 
 

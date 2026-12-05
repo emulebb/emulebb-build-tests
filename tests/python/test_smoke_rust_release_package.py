@@ -21,6 +21,24 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+@pytest.mark.parametrize(("host", "bind_ip"), [
+    ("freebsd15", None),
+    ("linux", "192.0.2.10"),
+    ("win32", "192.0.2.10"),
+])
+def test_smoke_profile_uses_normal_routing_on_freebsd(tmp_path, monkeypatch, host, bind_ip):
+    captured = {}
+    monkeypatch.setattr(smoke.sys, "platform", host)
+    monkeypatch.setattr(smoke.rust_client, "write_rust_profile", lambda _, **options: captured.update(options))
+    smoke._write_profile(tmp_path / "profile", rust_repo=tmp_path, incoming=tmp_path / "incoming",
+                         rest_port=10001, ed2k_port=10002, kad_port=10003,
+                         runtime_server_port=10004, p2p_ip="192.0.2.10")
+
+    assert captured["settings"].get("network.p2p.bindIp") == bind_ip
+    assert captured["local_only_discovery"] is True
+    assert captured["server_endpoint"] == "127.0.0.1:10004"
+
+
 def test_failure_receipt_omits_exception_details_and_cannot_overwrite(tmp_path):
     destination = tmp_path / "failure.json"
     failure = TimeoutError("private daemon detail")
