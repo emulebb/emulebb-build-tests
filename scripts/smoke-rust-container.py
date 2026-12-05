@@ -21,6 +21,7 @@ import tomllib
 from urllib.request import getproxies, proxy_bypass
 from pathlib import Path
 from uuid import uuid4
+from zipfile import ZipFile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -41,6 +42,10 @@ NAS_PORTS = {(20017, "tcp"): ("127.0.0.1", 20017), (20019, "tcp"): ("", 20019), 
 NAS_IDENTITY = {"PUID": "1234", "PGID": "1235"}
 NAS_PUBLIC_IMAGE = re.compile(r"ghcr\.io/emulebb/emulebb-rust@sha256:[0-9a-f]{64}")
 NAS_MIRROR_IMAGE = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})/emulebb/emulebb-rust@sha256:[0-9a-f]{64}")
+PLAIN_FILES = {"compose.example.yaml", ".env", "SETUP.md"}
+PLAIN_VOLUMES = {"/config": "emulebb-rust-config", "/data": "emulebb-rust-data"}
+PLAIN_IDENTITY = {"PUID": "1000", "PGID": "1000", "TZ": "UTC"}
+PLAIN_PORTS = {key: (host or "0.0.0.0", port) for key, (host, port) in NAS_PORTS.items()}
 
 
 def docker(*arguments: str, check: bool = True, input: str | None = None, env: dict[str, str] | None = None,
@@ -197,6 +202,50 @@ def oci_platform_identities(path: Path) -> dict[str, dict[str, str]]:
     return identities
 
 
+def debian_runtime(container: str, architecture: str) -> dict:
+    """Inspect the running image's actual GNU executables and runtime trust store."""
+    release = dict(line.split("=", 1) for line in
+                   docker("exec", container, "cat", "/etc/os-release").stdout.splitlines() if "=" in line)
+    if (release.get("ID", "").strip('"'), release.get("VERSION_ID", "").strip('"')) != ("debian", "13"):
+        raise RuntimeError("The Debian variant must run Debian 13")
+    libc = re.fullmatch(r"glibc (2\.\d+(?:\.\d+)?)", docker("exec", container, "getconf", "GNU_LIBC_VERSION").stdout.strip())
+    if libc is None:
+        raise RuntimeError("The Debian variant must run glibc")
+    def version(value: str) -> tuple[int, ...]:
+        return tuple(map(int, value.split(".")))
+    machine = {"amd64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[architecture]
+    binaries = {}
+    with tempfile.TemporaryDirectory(prefix="emulebb-image-elf-") as scratch:
+        for name in ("emulebb-rust", "emulebb-profile-init"):
+            packaged = f"/usr/lib/emulebb-rust/{name}"
+            target = str(Path(scratch) / name)
+            docker("cp", f"{container}:{packaged}", target)
+            elf = subprocess.check_output(["readelf", "--wide", "--file-header", "--version-info", target],
+                                          text=True, encoding="utf-8", env={**os.environ, "LC_ALL": "C"}, timeout=30)
+            if (re.search(r"(?m)^\s*Class:\s+ELF64\s*$", elf) is None
+                    or re.search(rf"(?m)^\s*Machine:\s+{re.escape(machine)}\s*$", elf) is None):
+                raise RuntimeError(f"{name} ELF machine does not match {architecture}")
+            required = re.findall(r"\bName: GLIBC_(\d+\.\d+(?:\.\d+)?)\b", elf)
+            if not required or "Name: GLIBC_PRIVATE" in elf:
+                raise RuntimeError(f"{name} must declare its public glibc requirements")
+            minimum = max(required, key=version)
+            if version(minimum) > version(libc[1]):
+                raise RuntimeError(f"{name} needs glibc {minimum}, image has {libc[1]}")
+            linked = docker("exec", container, "ldd", packaged).stdout
+            libraries = sorted(set(re.findall(r"(?m)^\s*(\S+) => /\S+ \(", linked)))
+            if "not found" in linked or "libc.so.6" not in libraries:
+                raise RuntimeError(f"{name} has unresolved Debian runtime libraries")
+            binaries[name] = {"elfMachine": machine, "minimumGlibc": minimum, "linkedLibraries": libraries}
+    trust_store = "/etc/ssl/certs/ca-certificates.crt"
+    certificates = docker("exec", container, "openssl", "storeutl", "-noout", "-certs", trust_store).stdout
+    count = re.search(r"(?m)^Total found: ([1-9]\d*)$", certificates)
+    digest = docker("exec", container, "sha256sum", trust_store).stdout.split()
+    if count is None or not digest or re.fullmatch(r"[0-9a-f]{64}", digest[0]) is None:
+        raise RuntimeError("Debian CA trust store must contain loadable certificates")
+    return {"distribution": "debian", "versionId": 13, "glibc": libc[1], "binaries": binaries,
+            "caCertificates": int(count[1]), "caCertificatesSha256": digest[0]}
+
+
 def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None) -> dict[str, object]:
     architecture = platform.removeprefix("linux/")
     run_id = run_id or uuid4().hex
@@ -261,14 +310,15 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
         daemon_owner = docker("exec", container, "ps", "-o", "uid=,gid=", "-p", pid).stdout.split()
         ports = docker("port", container).stdout.strip()
         variant = docker("inspect", "--format", '{{index .Config.Labels "io.emulebb.image.variant"}}', container).stdout.strip()
-        if variant == "ubuntu":
+        runtime = {}
+        if variant in {"debian", "ubuntu"}:
             actual_architecture = docker("exec", container, "dpkg", "--print-architecture").stdout.strip()
             expected_architecture = architecture
         elif variant == "alpine":
             actual_architecture = docker("exec", container, "apk", "--print-arch").stdout.strip()
             expected_architecture = {"amd64": "x86_64", "arm64": "aarch64"}[architecture]
         else:
-            raise RuntimeError("Image smoke requires an explicit Ubuntu or Alpine variant label")
+            raise RuntimeError("Image smoke requires an explicit Debian, Alpine or historical Ubuntu variant label")
         listener_health = verify_listener_health(container)
         auth_status = docker("exec", container, "curl", "--silent", "--max-time", "2", "--output", "/dev/null",
                              "--write-out", "%{http_code}", "http://127.0.0.1:20017/api/v1/status").stdout.strip()
@@ -277,6 +327,11 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             raise RuntimeError(f"image PUID/PGID or volume contract failed: uid={uid}, gid={gid}, daemonOwner={daemon_owner}, owners={owners}")
         if auth_status != "401":
             raise RuntimeError(f"Image REST API must reject unauthenticated access, got {auth_status}")
+        if variant == "debian":
+            exposed = json.loads(docker("inspect", "--format", "{{json .Config.ExposedPorts}}", container).stdout)
+            if not isinstance(exposed, dict) or set(exposed) != {"20017/tcp", "20019/tcp", "20020/udp"}:
+                raise RuntimeError("Debian image exposed ports differ from the WebUI and peer contract")
+            runtime = {"debianRuntime": debian_runtime(container, architecture), "exposedPorts": sorted(exposed)}
         app = authenticated_app(container, architecture)
         docker("stop", "--time", "30", container)
         exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
@@ -292,7 +347,7 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             "imageManifestDigest": actual_manifest, "imageConfigDigest": expected_identity["configDigest"],
             "unauthenticatedStatus": 401, **app, "restAuthentication": True, "gracefulShutdown": True,
             "networkIsolation": "internal-bridge", "dns": "loopback-only",
-            "listenerReceiptHealth": listener_health,
+            "listenerReceiptHealth": listener_health, **runtime,
         }
     finally:
         original_error = sys.exception()
@@ -337,6 +392,55 @@ def _nas_config(config: dict, image: str, mounts: dict[str, Path]) -> dict:
     expected = {target: ("bind", path, target == "/shared") for target, path in mounts.items()}
     if len(volumes) != len(expected) or actual != expected:
         raise RuntimeError("NAS template requires writable config/data bind mounts and an optional read-only share")
+    return service
+
+
+def _plain_bundle(bundle: Path, root: Path, image: str, report: dict) -> list[str]:
+    """Read and hash the exact producer entries without extracting member paths."""
+    with bundle.open("rb") as stream:
+        report["bundleSha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        with ZipFile(stream) as archive:
+            entries = archive.infolist()
+            if ({entry.filename for entry in entries} != PLAIN_FILES or len(entries) != len(PLAIN_FILES)
+                    or any(not 0 < entry.file_size <= 128 * 1024 for entry in entries)):
+                raise RuntimeError("Direct Compose bundle must contain exactly its YAML, .env, and setup guide")
+            materials = {entry.filename: archive.read(entry) for entry in entries}
+    lines = [line.strip() for line in materials[".env"].decode("utf-8").splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if lines != [f"EMULEBB_IMAGE={image}"]:
+        raise RuntimeError("Direct Compose .env must pin the selected Debian OCI index")
+    report["composeSha256"] = {name: hashlib.sha256(data).hexdigest() for name, data in materials.items()}
+    for name, data in materials.items():
+        (root / name).write_bytes(data)
+    return ["--env-file", str(root / ".env"), "-f", str(root / "compose.example.yaml")]
+
+
+def _plain_config(config: dict, image: str) -> dict:
+    """Require the distributed direct service before applying fixture-only changes."""
+    networks = config.get("networks", {})
+    services = config.get("services", {})
+    volumes = config.get("volumes", {})
+    project = config["name"]
+    if (set(config) != {"name", "services", "networks", "volumes"} or set(services) != {NAS_SERVICE}
+            or set(networks) != {"default"} or networks["default"].get("name") != project + "_default"
+            or set(networks["default"]) - {"name", "ipam"} or networks["default"].get("ipam", {}) != {}
+            or volumes != {name: {"name": f"{project}_{name}"} for name in PLAIN_VOLUMES.values()}):
+        raise RuntimeError("Direct Compose template requires one daemon, a project bridge, and two owned volumes")
+    service = services[NAS_SERVICE]
+    if (set(service) - {"image", "environment", "networks", "ports", "volumes", "command", "entrypoint", "restart"}
+            or service.get("command") is not None or service.get("entrypoint") is not None
+            or service.get("image") != image or service.get("environment") != PLAIN_IDENTITY
+            or set(service.get("networks", {})) != {"default"} or service.get("restart") != "unless-stopped"):
+        raise RuntimeError("Direct Compose changed its digest, identity, or service defaults")
+    ports = service.get("ports", [])
+    bindings = {(port["target"], port["protocol"]): (port.get("host_ip", ""), int(port["published"])) for port in ports}
+    if len(ports) != len(PLAIN_PORTS) or bindings != PLAIN_PORTS:
+        raise RuntimeError("Direct Compose does not publish loopback WebUI and the documented peer ports")
+    mounts = service.get("volumes", [])
+    actual = {mount["target"]: (mount["type"], mount.get("source"), mount.get("read_only", False)) for mount in mounts}
+    if len(mounts) != len(PLAIN_VOLUMES) or actual != {target: ("volume", name, False) for target, name in PLAIN_VOLUMES.items()}:
+        raise RuntimeError("Direct Compose requires writable named profile and data volumes")
     return service
 
 
@@ -400,7 +504,7 @@ def _nas_lan_probe(tcp_port: int, udp_port: int) -> dict:
 
 def _nas_runtime(container: str, platform: str, version: str, project: str,
                  mounts: dict[str, Path], image_identity: dict[str, str], fixture_server_id: str | None,
-                 *, expected_source: str | None = None) -> dict:
+                 *, expected_source: str | None = None, named_volumes: dict[str, str] | None = None) -> dict:
     state, = json.loads(docker("container", "inspect", container).stdout)
     bridge = project + "_default"
     networks = state["NetworkSettings"]["Networks"]
@@ -415,8 +519,15 @@ def _nas_runtime(container: str, platform: str, version: str, project: str,
     bridge_address = IPv4Address(networks[bridge]["IPAddress"])
     if not bridge_address.is_private or bridge_address.is_loopback or bridge_address.is_unspecified:
         raise RuntimeError("NAS peer address is not on the private fixture bridge")
-    observed = {mount["Destination"]: (mount["Type"], Path(mount["Source"]), mount["RW"]) for mount in state["Mounts"]}
-    if observed != {target: ("bind", path, target != "/shared") for target, path in mounts.items()}:
+    expected = {target: ("bind", str(path), target not in {"/shared", "/shares/media"})
+                for target, path in mounts.items()}
+    if named_volumes is not None:
+        expected.update({target: ("volume", name, True) for target, name in named_volumes.items()})
+        if state["Config"]["Labels"].get("io.emulebb.image.variant") != "debian":
+            raise RuntimeError("Direct Compose must run the qualified Debian image")
+    observed = {mount["Destination"]: (mount["Type"], mount.get("Name", mount["Source"]), mount["RW"])
+                for mount in state["Mounts"]}
+    if observed != expected:
         raise RuntimeError("Running NAS mounts differ from the verified Compose contract")
     ports = state["NetworkSettings"]["Ports"]
     published = {}
@@ -466,10 +577,14 @@ def _pull_nas_image(image: str, platform: str) -> None:
     try:
         docker("pull", "--platform", platform, image, timeout=180)
     except subprocess.CalledProcessError as error:
-        # Registry errors can include short-lived signed layer URLs.
-        stderr = re.sub(r"https?://\S+", "[registry URL]", error.stderr or "")
-        stderr = " ".join("".join(char if char.isprintable() else " " for char in stderr).split())
-        raise RuntimeError(f"NAS image pull failed for {platform}: {stderr[:600] or 'no Docker diagnostic'}") from None
+        raise RuntimeError(f"NAS image pull failed for {platform}: {_docker_diagnostic(error)}") from None
+
+
+def _docker_diagnostic(error: subprocess.CalledProcessError) -> str:
+    # Registry errors can include short-lived signed layer URLs.
+    stderr = re.sub(r"https?://\S+", "[registry URL]", error.stderr or "")
+    text = " ".join("".join(char if char.isprintable() else " " for char in stderr).split())
+    return text[:600] or f"exit {error.returncode}, no Docker diagnostic"
 
 
 def _nas_rest(runtime: dict) -> tuple[str, str]:
@@ -554,34 +669,36 @@ def _nas_finish_transfer(runtime: dict, download_id: str, ed2k_hash: str, digest
         raise RuntimeError("NAS resumed payload differs from the exact fixture size or SHA-256")
 
 
-def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
-                      version: str, scratch_root: Path, report: dict, *, test_image: str | None = None,
-                      expected_source: str | None = None) -> None:
-    """Exercise the digest-pinned NAS template on a native Docker Compose host."""
+def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
+                  version: str, scratch_root: Path, report: dict, *, plain: bool = False,
+                  test_image: str | None = None, expected_source: str | None = None) -> None:
+    """Run the direct or NAS bundle through the same native Compose lifecycle fixture."""
     architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(host_platform.machine())
     if (host_platform.system() != "Linux" or platform != f"linux/{architecture}"
             or docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").stdout.strip() != platform):
-        raise RuntimeError("NAS Compose smoke requires Docker and Linux on the selected native CPU")
+        raise RuntimeError("Compose smoke requires Docker and Linux on the selected native CPU")
     if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
-        raise RuntimeError("NAS transfer REST requires a direct loopback connection")
+        raise RuntimeError("Compose transfer REST requires a direct loopback connection")
     if test_image is not None:
         _nas_loopback_mirror(image, test_image)
-        if not share_file or not re.fullmatch(r"[0-9a-f]{40}", expected_source or ""):
-            raise ValueError("NAS prerelease Compose needs its read-only template and exact source")
+        if not (plain or share_file) or not re.fullmatch(r"[0-9a-f]{40}", expected_source or ""):
+            raise ValueError("Prerelease Compose needs a read-only share fixture and exact source")
         report.update({"runtimeImage": test_image, "runtimeExecution": "native"})
     report.update(_nas_image_identity(image, platform, mirror=test_image))
     report["composeVersion"] = docker("compose", "version", "--short").stdout.strip()
     _pull_nas_image(test_image or image, platform)
-    with tempfile.TemporaryDirectory(prefix="nas-compose-smoke-", dir=scratch_root.resolve(strict=True)) as temporary:
+    variant = "plain" if plain else "nas"
+    share_target = "/shares/media" if plain else "/shared"
+    with tempfile.TemporaryDirectory(prefix=f"{variant}-compose-smoke-", dir=scratch_root.resolve(strict=True)) as temporary:
         root = Path(temporary)
-        project = "emulebb-nas-smoke-" + uuid4().hex
-        mounts = {"/config": root / "config", "/data": root / "data"}
-        if share_file:
-            mounts["/shared"] = root / "shared"
+        project = f"emulebb-{variant}-smoke-" + uuid4().hex
+        mounts = {} if plain else {"/config": root / "config", "/data": root / "data"}
+        if plain or share_file:
+            mounts[share_target] = root / "shared"
         for path in mounts.values():
             path.mkdir()
-        if share_file:
-            (mounts["/shared"] / "read-probe").write_text("nas-shared-fixture\n", encoding="ascii")
+        if share_target in mounts:
+            (mounts[share_target] / "read-probe").write_text("nas-shared-fixture\n", encoding="ascii")
         seed_mounts = {target: root / ("seed-" + target[1:]) for target in ("/config", "/data", "/shared")}
         for path in seed_mounts.values():
             path.mkdir()
@@ -589,22 +706,27 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
         seed_digest = hashlib.sha256(payload).hexdigest()
         (seed_mounts["/shared"] / NAS_FILE).write_bytes(payload)
         del payload
-        variables = {"EMULEBB_PUID": NAS_IDENTITY["PUID"], "EMULEBB_PGID": NAS_IDENTITY["PGID"],
-                     "EMULEBB_CONFIG_DIR": str(mounts["/config"]), "EMULEBB_DATA_DIR": str(mounts["/data"]),
-                     "EMULEBB_SHARED_DIR": str(mounts.get("/shared", ""))}
-        environment = {**os.environ, **variables}
-        prefix = ("compose", "--project-name", project, "--project-directory", str(root), "--env-file", "/dev/null")
-        inputs = []
-        for name, source in (("compose.yaml", compose_file), ("compose.read-only-share.yaml", share_file)):
-            if source is not None:
-                data = source.read_bytes()
-                (root / name).write_bytes(data)
-                inputs.extend(("-f", str(root / name)))
-                report.setdefault("composeSha256", {})[name] = hashlib.sha256(data).hexdigest()
+        prefix = ("compose", "--project-name", project, "--project-directory", str(root))
+        environment = dict(os.environ)
+        if plain:
+            for key in (*PLAIN_IDENTITY, "EMULEBB_IMAGE", "EMULEBB_WEBUI_BIND", "EMULEBB_PEER_BIND"):
+                environment.pop(key, None)
+            inputs = _plain_bundle(compose_file, root, image, report)
+        else:
+            environment.update({"EMULEBB_PUID": NAS_IDENTITY["PUID"], "EMULEBB_PGID": NAS_IDENTITY["PGID"],
+                                "EMULEBB_CONFIG_DIR": str(mounts["/config"]), "EMULEBB_DATA_DIR": str(mounts["/data"]),
+                                "EMULEBB_SHARED_DIR": str(mounts.get("/shared", ""))})
+            inputs = ["--env-file", "/dev/null"]
+            for name, source in (("compose.yaml", compose_file), ("compose.read-only-share.yaml", share_file)):
+                if source is not None:
+                    data = source.read_bytes()
+                    (root / name).write_bytes(data)
+                    inputs.extend(("-f", str(root / name)))
+                    report.setdefault("composeSha256", {})[name] = hashlib.sha256(data).hexdigest()
         config = json.loads(docker(*prefix, *inputs, "config", "--format", "json", env=environment).stdout)
         if config["name"] != project:
-            raise RuntimeError("NAS template escaped its disposable Compose project")
-        service = _nas_config(config, image, mounts)
+            raise RuntimeError("Template escaped its disposable Compose project")
+        service = _plain_config(config, image) if plain else _nas_config(config, image, mounts)
         report["templatePorts"] = service["ports"]
         if test_image is not None:
             override = root / "registry-override.json"
@@ -613,8 +735,14 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
                                         env=environment).stdout)
             service["image"] = test_image
             if adapted != config:
-                raise RuntimeError("NAS registry override changed fields other than the image reference")
+                raise RuntimeError("Compose registry override changed fields other than the image reference")
             report["registryOverride"] = "loopback-image-only"
+        named_volumes = None
+        if plain:
+            named_volumes = {target: config["volumes"][name]["name"] for target, name in PLAIN_VOLUMES.items()}
+            service["environment"].update(NAS_IDENTITY)
+            service["volumes"].append({"type": "bind", "source": str(mounts[share_target]),
+                                       "target": share_target, "read_only": True})
         # WHY: Docker drops publications on an internal bridge. Only the owned
         # service gets NET_ADMIN to remove its own default route before /init.
         isolate = 'ip -4 route del default; test -z "$(ip -6 route show default)"'
@@ -637,7 +765,11 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
         isolated.write_text(json.dumps(config), encoding="utf-8")
 
         def compose(*arguments: str, timeout: int = 60):
-            return docker(*prefix, "-f", str(isolated), *arguments, env=environment, timeout=timeout)
+            try:
+                return docker(*prefix, "--env-file", "/dev/null", "-f", str(isolated), *arguments,
+                              env=environment, timeout=timeout)
+            except subprocess.CalledProcessError as error:
+                raise RuntimeError(f"Compose {arguments[0]} failed: {_docker_diagnostic(error)}") from None
 
         def container_id(service_name: str = NAS_SERVICE) -> str:
             container = compose("ps", "--all", "--quiet", service_name).stdout.strip()
@@ -651,7 +783,7 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
 
         def capture(fixture_server_id: str | None = None) -> dict:
             return _nas_runtime(container_id(), platform, version, project, mounts, report, fixture_server_id,
-                                expected_source=expected_source)
+                                expected_source=expected_source, named_volumes=named_volumes)
 
         report["networkFixture"] = "ipv4-disposable-bridge-without-service-default-route; ephemeral-loopback-publications"
         marker_paths = ("/config/nas-smoke-proof", "/data/incoming/nas-smoke-proof", "/data/temp/nas-smoke-proof")
@@ -671,11 +803,12 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
                               "/config/emulebb-rust/emulebb-rust-settings.toml").stdout
             docker("exec", "--user", "1234:1235", first["containerId"], "sh", "-ec",
                    "for path; do echo nas-smoke-proof > \"$path\"; done", "sh", *marker_paths)
-            if share_file:
-                docker("exec", "--user", "1234:1235", first["containerId"], "grep", "-Fx", "nas-shared-fixture", "/shared/read-probe")
-                if not docker("exec", first["containerId"], "touch", "/shared/write-probe", check=False).returncode:
-                    raise RuntimeError("The running NAS container can write to the read-only share")
-            report["readOnlyShare"] = "passed" if share_file else "not-selected"
+            if share_target in mounts:
+                docker("exec", "--user", "1234:1235", first["containerId"], "grep", "-Fx", "nas-shared-fixture",
+                       share_target + "/read-probe")
+                if not docker("exec", first["containerId"], "touch", share_target + "/write-probe", check=False).returncode:
+                    raise RuntimeError("The running Compose container can write to the read-only share")
+            report["readOnlyShare"] = "passed" if share_target in mounts else "not-selected"
 
             def require_persistence(container: str) -> None:
                 saved = docker("exec", container, "sha256sum", "/config/emulebb-rust/emulebb-rust-settings.toml").stdout
@@ -709,18 +842,34 @@ def smoke_nas_compose(compose_file: Path, share_file: Path | None, image: str, p
                 raise RuntimeError("NAS daemon did not shut down gracefully")
             report.update({"started": first, "restarted": restarted, "replaced": replaced, "mountOwnership": NAS_IDENTITY,
                            "persistentProfileAndData": True, "gracefulShutdown": True})
+            if plain:
+                report["persistentNamedVolumes"] = True
         finally:
-            try:
+            original_error = sys.exception()
+            cleanup_errors = []
+            for service_name in ((NAS_SEEDER,) if plain else (NAS_SERVICE, NAS_SEEDER)):
                 try:
-                    one_shot(f"chown -R {os.getuid()}:{os.getgid()} /config /data")
-                finally:
-                    one_shot(f"chown -R {os.getuid()}:{os.getgid()} /config /data", NAS_SEEDER)
-            finally:
-                compose("down", "--remove-orphans", "--timeout", "30")
-                if (docker("ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={project}").stdout.strip()
-                        or docker("network", "ls", "--quiet", "--filter",
-                                  f"label=com.docker.compose.project={project}").stdout.strip()):
-                    raise RuntimeError("NAS fixture left owned Compose containers or networks after teardown")
+                    one_shot(f"chown -R {os.getuid()}:{os.getgid()} /config /data", service_name)
+                except Exception as error:
+                    cleanup_errors.append(str(error))
+            try:
+                down = ("down", "--remove-orphans", "--timeout", "30")
+                compose(*down, *("--volumes",) if plain else ())
+                ownership = f"label=com.docker.compose.project={project}"
+                if (docker("ps", "--all", "--quiet", "--filter", ownership).stdout.strip()
+                        or docker("network", "ls", "--quiet", "--filter", ownership).stdout.strip()):
+                    raise RuntimeError("Fixture left owned Compose containers or networks after teardown")
+                if plain and docker("volume", "ls", "--quiet", "--filter", ownership).stdout.strip():
+                    raise RuntimeError("Fixture left owned Compose volumes after teardown")
+            except Exception as error:
+                cleanup_errors.append(str(error))
+            if cleanup_errors:
+                detail = "Compose fixture cleanup failed: " + "; ".join(cleanup_errors)
+                report["cleanupError"] = detail
+                if original_error is None:
+                    raise RuntimeError(detail)
+                original_error.add_note(detail)
+            else:
                 report["cleanup"] = "passed"
 
 
@@ -729,9 +878,12 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--archive", type=Path)
     mode.add_argument("--nas-compose", type=Path)
+    mode.add_argument("--plain-compose", type=Path, help="Exact direct Compose bundle ZIP.")
     parser.add_argument("--nas-share", type=Path)
     parser.add_argument("--nas-test-image", help="Same OCI index at a disposable loopback registry.")
     parser.add_argument("--nas-expected-source-sha")
+    parser.add_argument("--plain-test-image", help="Same Debian OCI index at a disposable loopback registry.")
+    parser.add_argument("--plain-expected-source-sha")
     parser.add_argument("--scratch-root", type=Path)
     parser.add_argument("--release-version")
     parser.add_argument("--image", required=True)
@@ -739,17 +891,25 @@ def main() -> int:
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--run-id", default=uuid4().hex, help="Owner token for orchestration cleanup.")
     args = parser.parse_args()
-    if args.nas_compose:
+    if not args.nas_compose and (args.nas_share or args.nas_test_image or args.nas_expected_source_sha):
+        parser.error("NAS qualification options require --nas-compose")
+    if not args.plain_compose and (args.plain_test_image or args.plain_expected_source_sha):
+        parser.error("Direct Compose qualification options require --plain-compose")
+    if args.nas_compose or args.plain_compose:
         if not args.platform or len(args.platform) != 1 or not args.scratch_root or not args.release_version:
-            parser.error("NAS Compose requires one --platform, --scratch-root, and --release-version")
-        if bool(args.nas_test_image) != bool(args.nas_expected_source_sha):
-            parser.error("NAS local mirror and trusted source inputs are required together")
-        report = {"schema": "emulebb.rust.nas-compose-smoke/1", "status": "failed", "image": args.image,
+            parser.error("Compose requires one --platform, --scratch-root, and --release-version")
+        plain = args.plain_compose is not None
+        test_image = args.plain_test_image if plain else args.nas_test_image
+        expected_source = args.plain_expected_source_sha if plain else args.nas_expected_source_sha
+        if bool(test_image) != bool(expected_source):
+            parser.error("Compose local mirror and trusted source inputs are required together")
+        variant = "plain" if plain else "nas"
+        report = {"schema": f"emulebb.rust.{variant}-compose-smoke/1", "status": "failed", "image": args.image,
                   "platform": args.platform[0], "releaseVersion": args.release_version}
         try:
-            smoke_nas_compose(args.nas_compose, args.nas_share, args.image, args.platform[0],
-                              args.release_version, args.scratch_root, report, test_image=args.nas_test_image,
-                              expected_source=args.nas_expected_source_sha)
+            smoke_compose(args.plain_compose or args.nas_compose, args.nas_share, args.image, args.platform[0],
+                          args.release_version, args.scratch_root, report, plain=plain, test_image=test_image,
+                          expected_source=expected_source)
             report["status"] = "passed"
         except Exception as error:
             report["error"] = str(error)
@@ -760,9 +920,8 @@ def main() -> int:
                 args.report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, sort_keys=True))
         return 0
-    if (args.nas_share or args.scratch_root or args.release_version or args.nas_test_image
-            or args.nas_expected_source_sha):
-        parser.error("NAS qualification options require --nas-compose")
+    if args.scratch_root or args.release_version:
+        parser.error("Compose qualification options require --nas-compose or --plain-compose")
     if re.fullmatch(r"[0-9a-f]{32}", args.run_id) is None:
         parser.error("--run-id must be a lowercase UUID hex owner token")
     if not args.archive.is_file():
@@ -774,7 +933,7 @@ def main() -> int:
         raise RuntimeError("OCI archive does not contain exactly one image for every requested platform")
     with args.archive.open("rb") as stream:
         archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-    report = {"schema": "emulebb.rust.image-smoke/4", "status": "failed", "image": args.image,
+    report = {"schema": "emulebb.rust.image-smoke/5", "status": "failed", "image": args.image,
               "archiveSha256": archive_sha256, "platforms": []}
     try:
         loaded = docker("load", "--input", str(args.archive), check=False)

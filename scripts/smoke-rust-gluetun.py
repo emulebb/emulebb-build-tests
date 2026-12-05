@@ -184,6 +184,10 @@ def main() -> int:
     parser.add_argument("--expected-executable-sha256")
     parser.add_argument("--expected-gluetun-image")
     parser.add_argument(
+        "--compose-dns",
+        help="DNS endpoint to seed through the packaged Compose fresh-profile initializer.",
+    )
+    parser.add_argument(
         "--nat-matrix",
         action="store_true",
         help="Run the capability-aware PCP/NAT-PMP and MiniUPnPc matrix.",
@@ -229,6 +233,9 @@ def main() -> int:
         raise RuntimeError("unsafe or existing test Compose project")
     before = project_states()
     env = {**os.environ, "EMULEBB_TEST_VPN_PRIVATE_ROOT": str(args.private_root.resolve())}
+    env["EMULEBB_IMAGE"] = args.image
+    if args.compose_dns:
+        env["EMULEBB_GLUETUN_DNS"] = args.compose_dns
     compose_args = ["docker", "compose", "--project-name", project, "--file", str(args.compose)]
     if args.compose_override:
         compose_args.extend(("--file", str(args.compose_override)))
@@ -257,9 +264,10 @@ def main() -> int:
         started = True
         command(*compose, "up", "--detach", "--no-build", "--pull", "never", "gluetun",
                 env=env, timeout=300)
-        rust_client.prepare_container_profile(command, compose, env=env, settings={
-            "network.p2p.bindInterface": "tun0", "security.vpnGuard.mode": "block",
-        })
+        if not args.compose_dns:
+            rust_client.prepare_container_profile(command, compose, env=env, settings={
+                "network.p2p.bindInterface": "tun0", "security.vpnGuard.mode": "block",
+            })
         command(*compose, "up", "--detach", "--no-build", "--pull", "never",
                 "emulebb-rust", env=env, timeout=300)
         gluetun = command(*compose, "ps", "--quiet", "gluetun", env=env).stdout.strip()
@@ -322,6 +330,11 @@ def main() -> int:
         if (effective["network"]["p2p"]["bindInterface"] != "tun0"
                 or effective["security"]["vpnGuard"]["mode"] != "block"):
             raise RuntimeError("Rust effective settings do not bind and guard tun0")
+        if args.compose_dns:
+            lookup = effective["network"]["hostnameLookup"]
+            if lookup["enabled"] is not True or lookup["dnsServers"] != [args.compose_dns]:
+                raise RuntimeError("The packaged Compose initializer did not seed the expected DNS")
+            report["freshComposeProfileDns"] = args.compose_dns
         status = request_json("http://127.0.0.1:20017/api/v1/status", api_key)
         report["tunnelHealthy"] = True
         report["p2pInterfacePinned"] = True

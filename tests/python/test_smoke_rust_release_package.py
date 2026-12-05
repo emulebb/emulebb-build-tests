@@ -4,9 +4,11 @@ import json
 import os
 import stat
 import io
+import struct
 import tarfile
 import subprocess
 import tempfile
+import zipfile
 from types import SimpleNamespace
 from pathlib import Path
 from contextlib import contextmanager
@@ -1261,6 +1263,76 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     assert all(item["asset"] == asset.name and item["phase"] == "packaged-lifecycle" for item in progress)
     expected = (["running", "passed"] if len(harness_checks) == 2 else ["running"]) if launches else []
     assert [item["status"] for item in progress] == expected
+
+
+@pytest.mark.parametrize(("machine", "magic", "valid"), [
+    (0x014C, 0x10B, True), (0x8664, 0x20B, False), (0x014C, 0x20B, False),
+])
+def test_windows_x86_payload_checks_i386_and_pe32(machine, magic, valid):
+    executable = bytearray(0x58 + 224)
+    executable[:2] = b"MZ"
+    struct.pack_into("<I", executable, 0x3C, 0x40)
+    struct.pack_into("<4sH", executable, 0x40, b"PE\0\0", machine)
+    struct.pack_into("<H", executable, 0x54, 224)
+    struct.pack_into("<H", executable, 0x58, magic)
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w") as archive:
+        archive.writestr("emulebb-rust/emulebb-rust.exe", executable)
+    with zipfile.ZipFile(archive_bytes) as archive:
+        if valid:
+            smoke._verify_windows_x86_payload(archive)
+        else:
+            with pytest.raises(RuntimeError, match="requires an i386 PE32 executable"):
+                smoke._verify_windows_x86_payload(archive)
+
+
+@pytest.mark.parametrize(("machine", "validator", "execution"), [
+    (0x014C, 0, "native"), (0x8664, 0x014C, "emulated"), (0x8664, 0, "emulated"),
+])
+def test_windows_x86_receipt_uses_kernel_machine_and_exact_package(monkeypatch, tmp_path, machine, validator, execution):
+    version, source, harness = "0.1.0-beta.2", "a" * 40, "b" * 40
+    host = {"nativeMachine": machine, "validatorProcessMachine": validator,
+            "majorVersion": 10, "minorVersion": 0, "build": 19045, "productType": 1}
+    asset = tmp_path / f"emulebb-rust-v{version}-windows-x86.zip"
+    asset.write_bytes(b"Windows x86 ZIP fixture")
+    digest = smoke.file_sha256(asset)
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}", encoding="utf-8")
+    manifest_path = asset.with_name(asset.name + ".manifest.json")
+    manifest = {"schema": "emulebb.rust.package/2", "version": version, "sourceDirty": False,
+                "asset": asset.name, "sha256": digest, "target": "i686-pc-windows-msvc", "sbom": sbom.name,
+                "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}}}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    report = tmp_path / "smoke.json"
+
+    def probe(actual, root, *, expected_identity, verify_x86, **kwargs):
+        assert actual == asset and verify_x86 and expected_identity["platform"] == "x86"
+        return {"status": "passed", "appVersion": version, "appBuild": "release",
+                "appPlatform": "x86", "appChannel": "nightly", "appSourceRevision": source}
+
+    monkeypatch.setattr(smoke.sys, "platform", "win32")
+    monkeypatch.setattr(smoke, "_windows_host_identity", lambda: host)
+    monkeypatch.setattr(smoke, "require_clean_git_source",
+                        lambda root, **_: SimpleNamespace(revision=harness if root == smoke.REPO_ROOT else source))
+    monkeypatch.setattr(smoke, "_smoke_windows", probe)
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", version,
+        "--rust-repo", str(tmp_path), "--target-os", "windows", "--platform", "x86",
+        "--expected-source-sha", source, "--expected-harness-sha", harness,
+        "--expected-channel", "nightly", "--retained-package-sha256", digest, "--report-path", str(report),
+    ])
+    assert smoke.main() == 0
+    receipt = json.loads(report.read_text(encoding="utf-8"))
+    assert receipt["windowsHost"] == host and receipt["runtimeExecution"] == execution
+    assert receipt["platform"] == "windows-x86" and receipt["harnessSha"] == harness
+    assert receipt["results"][0]["assetSha256"] == digest
+
+
+@pytest.mark.parametrize(("build", "product_type"), [(7601, 1), (22631, 1), (19045, 3)])
+def test_windows_x86_qualification_requires_windows_10_client(build, product_type):
+    host = {"nativeMachine": 0x014C, "validatorProcessMachine": 0,
+            "majorVersion": 10, "minorVersion": 0, "build": build, "productType": product_type}
+    assert not smoke._native_windows_10_x86(host)
 
 
 @pytest.mark.parametrize(("arch", "deb_arch", "fault"), [

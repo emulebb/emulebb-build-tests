@@ -19,6 +19,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1172,13 +1173,69 @@ def _attach_failure_diagnostics(error: Exception, name: str, base_url: str, log_
         error.add_note(f"{name} process diagnostics unavailable: {diagnostic_error}")
 
 
+def _windows_host_identity() -> dict[str, int]:
+    """Read the guest OS machine independently of the Python process bitness."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_process = kernel32.GetCurrentProcess
+    get_process.argtypes = ()
+    get_process.restype = wintypes.HANDLE
+    get_process_machines = getattr(kernel32, "IsWow64Process2", None)
+    if get_process_machines is None:
+        raise RuntimeError("Windows x86 host evidence requires Windows 10 version 1709 or later")
+    get_process_machines.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT),
+    )
+    get_process_machines.restype = wintypes.BOOL
+    process_machine, native_machine = wintypes.USHORT(), wintypes.USHORT()
+    if not get_process_machines(get_process(), ctypes.byref(process_machine), ctypes.byref(native_machine)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    version = sys.getwindowsversion()
+    return {
+        "nativeMachine": native_machine.value,
+        "validatorProcessMachine": process_machine.value,
+        "majorVersion": version.major, "minorVersion": version.minor, "build": version.build,
+        "productType": version.product_type,
+    }
+
+
+def _native_windows_10_x86(host: dict[str, int]) -> bool:
+    return (host["nativeMachine"] == 0x014C and host["validatorProcessMachine"] == 0
+            and (host["majorVersion"], host["minorVersion"], host["productType"]) == (10, 0, 1)
+            and 10240 <= host["build"] < 22000)
+
+
+def _verify_windows_x86_payload(archive: zipfile.ZipFile) -> None:
+    error = "Windows x86 package requires an i386 PE32 executable"
+    with archive.open("emulebb-rust/emulebb-rust.exe") as executable:
+        dos = executable.read(0x40)
+        if len(dos) != 0x40 or not dos.startswith(b"MZ"):
+            raise RuntimeError(error)
+        pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+        if pe_offset < len(dos):
+            raise RuntimeError(error)
+        executable.seek(pe_offset)
+        header = executable.read(24)
+        if len(header) != 24 or not header.startswith(b"PE\0\0\x4c\x01"):
+            raise RuntimeError(error)
+        size = struct.unpack_from("<H", header, 20)[0]
+        optional = executable.read(size)
+        if len(optional) != size or size < 96 or not optional.startswith(b"\x0b\x01"):
+            raise RuntimeError(error)
+
+
 def _smoke_windows(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
+    verify_x86: bool = False,
 ) -> dict[str, object]:
     with zipfile.ZipFile(asset) as archive:
+        if verify_x86:
+            _verify_windows_x86_payload(archive)
         archive.extractall(temp_root / "unpacked")
     root = temp_root / "unpacked" / "emulebb-rust"
     return _smoke_binary(
@@ -1600,7 +1657,7 @@ def main() -> int:
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
     parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos"))
-    parser.add_argument("--platform", required=True, choices=("x64", "ARM64"))
+    parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86"))
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
     parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
@@ -1609,8 +1666,8 @@ def main() -> int:
     parser.add_argument("--macos-universal2-sha256",
                         help="Select the Universal2 candidate JSON and DMG by the producer's exact DMG digest.")
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
-    parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained Windows ARM64 replay.")
-    parser.add_argument("--retained-package-sha256", help="Independently supplied digest of a retained Windows ARM64 package.")
+    parser.add_argument("--expected-harness-sha", help="Full harness revision for a Windows ARM64 replay or x86 proof.")
+    parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the Windows ARM64 or x86 package.")
     parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly"),
                         help="Require matching REST, CLI and rendered About build identity.")
     parser.add_argument("--capture-public-webui", action="store_true",
@@ -1626,6 +1683,14 @@ def main() -> int:
         help="Check that the running packaged daemon rejects offline writers to its disposable profile.",
     )
     args = parser.parse_args()
+    windows_x86 = args.platform == "x86"
+    if windows_x86:
+        if args.target_os != "windows" or sys.platform != "win32":
+            parser.error("Windows x86 package smoke requires a Windows runner")
+        if args.report_path is None or args.report_path.exists() or args.report_path.is_symlink():
+            parser.error("Windows x86 package smoke requires a fresh --report-path")
+        if args.expected_harness_sha is None or args.retained_package_sha256 is None:
+            parser.error("Windows x86 package smoke requires the harness SHA and package digest")
     if (args.linux_libc or args.linux_install) and args.target_os != "linux":
         parser.error("Linux package options require --target-os linux")
     if args.linux_libc and args.linux_install:
@@ -1658,25 +1723,33 @@ def main() -> int:
                 or (args.report_path is not None and args.failure_report_path.resolve() == args.report_path.resolve())):
             parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
+    if windows_x86:
+        rust_before = require_clean_git_source(args.rust_repo, label="Windows x86 package smoke Rust source")
+        if rust_before.revision != args.expected_source_sha:
+            raise RuntimeError("Windows x86 package smoke Rust checkout does not match --expected-source-sha")
     stem = f"emulebb-rust-v{args.release_version}"
     arch = args.platform.lower()
     if args.expected_harness_sha is not None or args.retained_package_sha256 is not None:
-        if (args.target_os, arch, platform.machine().lower()) not in {
+        arm64 = (args.target_os, arch, platform.machine().lower()) in {
             ("windows", "arm64", "arm64"), ("windows", "arm64", "aarch64"),
-        } or sys.platform != "win32":
+        }
+        if not windows_x86 and (sys.platform != "win32" or not arm64):
             parser.error("Retained package replay requires native Windows ARM64")
         if (not args.expected_channel or not args.report_path
                 or args.expected_harness_sha != harness_before.revision
                 or not re.fullmatch(r"[0-9a-f]{64}", args.retained_package_sha256 or "")):
             parser.error("Retained package replay requires matching harness identity, digest, channel and report")
-        retained = args.release_dir / f"{stem}-windows-arm64.zip"
+        retained = args.release_dir / f"{stem}-windows-{arch}.zip"
         if not retained.is_file() or file_sha256(retained) != args.retained_package_sha256:
-            parser.error("Retained Windows ARM64 package differs from its expected SHA-256")
+            parser.error(f"Retained Windows {args.platform} package differs from its expected SHA-256")
+    windows_host = _windows_host_identity() if windows_x86 else None
+    if windows_host is not None and windows_host["nativeMachine"] == 0x014C and not _native_windows_10_x86(windows_host):
+        parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
     expected_identity = None if args.expected_channel is None else {
         "version": args.release_version, "build": "release", "platform": arch,
         "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
     }
-    expected_target = None
+    expected_target = "i686-pc-windows-msvc" if windows_x86 else None
     if args.verify_profile_ownership or args.capture_public_webui:
         from emule_test_harness.paths import get_workspace_output_root
 
@@ -1724,6 +1797,8 @@ def main() -> int:
                 provenance = {"candidateManifestSha256": candidate_digest}
             else:
                 manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
+                if args.retained_package_sha256 and manifest["sha256"] != args.retained_package_sha256:
+                    raise RuntimeError("Package manifest differs from the independently selected SHA-256.")
                 if basic_deb and manifest["sha256"] != args.basic_deb_sha256:
                     raise RuntimeError("DEB differs from the independently selected package SHA-256.")
             child = temp_root / str(len(reports))
@@ -1743,6 +1818,7 @@ def main() -> int:
                         verify_profile_ownership=args.verify_profile_ownership,
                         **({"manifest": manifest} if installed_musl or basic_deb else {"rust_repo": args.rust_repo.resolve()}),
                         **({"basic_deb": True} if basic_deb else {}),
+                        **({"verify_x86": True} if windows_x86 else {}),
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
@@ -1756,7 +1832,7 @@ def main() -> int:
                         error.add_note(f"Could not retain the package smoke failure: {type(report_error).__name__}")
                 raise
             if (result.get("status") != "passed" or result.get("appVersion") != args.release_version or result.get("appBuild") != "release"
-                    or result.get("appPlatform") != ("x64" if arch == "x64" else "arm64")
+                    or result.get("appPlatform") != arch
                     or (expected_identity is not None and
                         (result.get("appChannel") != args.expected_channel or
                          result.get("appSourceRevision") != args.expected_source_sha))):
@@ -1784,9 +1860,15 @@ def main() -> int:
     harness_after = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
     if harness_after.revision != harness_before.revision:
         raise RuntimeError("Package smoke harness revision changed during validation")
+    if windows_x86:
+        rust_after = require_clean_git_source(args.rust_repo, label="Windows x86 package smoke Rust source")
+        if rust_after.revision != args.expected_source_sha:
+            raise RuntimeError("Windows x86 package smoke Rust checkout changed during validation")
     machine = platform.machine().lower()
     native_arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     native_os = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}.get(platform.system())
+    native = (_native_windows_10_x86(windows_host) if windows_host is not None
+              else (native_arch, native_os) == (arch, args.target_os))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     report = {
         "schema": "emulebb.rust.package-smoke/3", "status": "passed", "sourceSha": args.expected_source_sha,
@@ -1795,14 +1877,16 @@ def main() -> int:
         "workflow": {key: os.environ.get(name) for key, name in
                      {"repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
                       "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}.items()} if hosted else None,
-        "runtimeExecution": "native" if (native_arch, native_os) == (arch, args.target_os) else "emulated",
+        "runtimeExecution": "native" if native else "emulated",
+        **({"windowsHost": windows_host} if windows_host is not None else {}),
         "platform": f"{args.target_os}-{arch}" + (f"-{args.linux_libc}" if args.linux_libc else ""),
         "results": reports,
     }
     report_json = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        args.report_path.write_text(report_json, encoding="utf-8")
+        with args.report_path.open("x" if windows_x86 else "w", encoding="utf-8") as stream:
+            stream.write(report_json)
     print(report_json, end="")
     return 0
 

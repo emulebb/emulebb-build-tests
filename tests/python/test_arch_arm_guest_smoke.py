@@ -86,6 +86,8 @@ def test_arm_qemu_isolated_virt_with_original_kernel_and_separate_evidence(accel
     assert "-initrd" not in command
     assert f"systemd.run={arm.GUEST_ENTRY}" in command[command.index("-append") + 1]
     assert "if=none,id=handoff,format=raw,file=handoff.ext4" in command
+    overlay = next(argument for argument in command if "file=overlay.qcow2" in argument)
+    assert ("cache=unsafe" in overlay) is (accel == "tcg")
 
 
 def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
@@ -99,5 +101,5 @@ def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
     assert "SigLevel = Required DatabaseOptional" in script
     assert "IgnorePkg = linux-aarch64" in script
     assert "file://$data/dependencies" in script
-    assert "-Syu --needed --noconfirm python git binutils ca-certificates" in script
+    assert "-Syu --needed --noconfirm --noprogressbar python git binutils ca-certificates" in script
     assert "pacman -Q linux-aarch64" in script

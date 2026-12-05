@@ -35,6 +35,7 @@ KERNEL_CONFIG = {
     "CONFIG_EXT4_FS=y", "CONFIG_SERIAL_AMBA_PL011_CONSOLE=y",
     "CONFIG_DEVTMPFS_MOUNT=y", "CONFIG_ARM_GIC_V3=y", "CONFIG_ARM_PSCI_FW=y",
 }
+GUEST_TIMEOUT_SECONDS = {"kvm": 720, "tcg": 2400}
 
 
 def _verify_rootfs(rootfs: Path, signature: Path, keyring: Path, output: Path) -> dict:
@@ -85,11 +86,16 @@ def _qemu_command(accel: str) -> list[str]:
     gic, cpu = ("host", "host") if accel == "kvm" else ("3", "max")
     append = (f"root=/dev/vda rootfstype=ext4 rw rootwait console=ttyAMA0,115200 systemd.run={GUEST_ENTRY} "
               "systemd.run_success_action=poweroff systemd.run_failure_action=poweroff")
+    root_drive = "if=none,id=root,format=qcow2,file=overlay.qcow2"
+    if accel == "tcg":
+        # The signed backing disk is read-only and this overlay is discarded.
+        # Synchronous mirror-upgrade writes on TCG can otherwise dominate the test.
+        root_drive += ",cache=unsafe"
     return [
         "qemu-system-aarch64", "-machine", f"virt,accel={accel},gic-version={gic}", "-cpu", cpu,
         "-smp", "2", "-m", "2048", "-nic", "none", "-no-reboot", "-display", "none", "-monitor", "none",
         "-serial", "file:../arch-arm-console.log", "-kernel", "Image", "-append", append,
-        "-drive", "if=none,id=root,format=qcow2,file=overlay.qcow2", "-device", "virtio-blk-pci,drive=root",
+        "-drive", root_drive, "-device", "virtio-blk-pci,drive=root",
         "-drive", "if=none,id=handoff,format=raw,file=handoff.ext4", "-device", "virtio-blk-pci,drive=handoff",
     ]
 
@@ -163,7 +169,8 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
             raise RuntimeError("Arch Linux ARM rootfs changed during guest preparation.")
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", "handoff", "handoff.ext4", "2G"],
                        cwd=work, check=True, timeout=120)
-        subprocess.run(_qemu_command(args.accel), cwd=work, check=True, timeout=720, stdin=subprocess.DEVNULL)
+        subprocess.run(_qemu_command(args.accel), cwd=work, check=True,
+                       timeout=GUEST_TIMEOUT_SECONDS[args.accel], stdin=subprocess.DEVNULL)
         if _read_guest_file(work, "guest.exit").strip() != "0":
             raise RuntimeError("Arch Linux ARM package smoke failed; see arch-arm-console.log.")
         guest = json.loads(_read_guest_file(work, "package-smoke.json"))

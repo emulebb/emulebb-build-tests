@@ -793,7 +793,8 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
                           peer_launcher=None, peer_client_cleanup=None, probe_local_listeners: bool = False,
                           cleanup_transfer_report: Path | None = None, cleanup_transfer_report_sha256: str | None = None,
                           cleanup_transfer_fixture_sha256: str | None = None, reset_owned_profile: bool = False,
-                          verify_fresh_defaults: bool = False, check_system_theme: bool = False) -> Path:
+                          verify_fresh_defaults: bool = False, check_system_theme: bool = False,
+                          universal_api28: bool = False) -> Path:
     """Admit/install or run a bounded owned-phone smoke without resetting user state.
 
     Runtime is limited to a package installed here while previously absent, or a
@@ -801,6 +802,9 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
     read-only. Public first-run bootstrap is ordinary app behavior, not isolation.
     """
     admit_production_certificate(payload, expected_cert_sha256=expected_cert_sha256)
+    if universal_api28 and (payload.get("minSdk") != 28
+                           or set(payload.get("abis", ())) != {"arm64-v8a", "armeabi-v7a", "x86_64"}):
+        raise ValueError("Universal physical qualification requires the admitted API 28 APK and all three slices")
     cleanup_inputs = (cleanup_transfer_report, cleanup_transfer_report_sha256, cleanup_transfer_fixture_sha256)
     if any(type(flag) is not bool for flag in (reset_owned_profile, verify_fresh_defaults, check_system_theme)):
         raise ValueError("Physical opt-ins must be booleans")
@@ -931,7 +935,7 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
         if shell("am", "get-current-user") != "0":
             raise RuntimeError("Initial physical qualification supports only the primary Android user")
         api = int(shell("getprop", "ro.build.version.sdk"))
-        required_apk_cases(api)
+        required_apk_cases(api, universal_api28=universal_api28)
         page_size = int(shell("getconf", "PAGESIZE"))
         abis = shell("getprop", "ro.product.cpu.abilist64").split(",")
         if shell("getprop", "ro.kernel.qemu") not in {"", "0"} or page_size not in {4096, 16384}:
@@ -1067,6 +1071,19 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
                 or name[1] != payload["buildIdentity"]["version"]):
             raise RuntimeError("Physical installed APK version differs from its producer receipt")
         value["versionName"] = name[1]
+        if universal_api28:
+            installed_abi = re.search(r"(?m)^\s*primaryCpuAbi=([a-z0-9_-]+)\s*$", details)
+            if installed_abi is None or installed_abi[1] not in set(abis) & set(payload["abis"]):
+                raise RuntimeError("Selected physical APK ABI differs from the admitted 64-bit ABI set")
+            value["installedAbi"] = installed_abi[1]
+            firmware = shell("getprop", "ro.build.version.incremental").strip()
+            if re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", firmware):
+                value["firmwareBuild"] = firmware
+            launch = shell("cmd", "package", "resolve-activity", "--brief", "--user", "0", "-a",
+                           "android.intent.action.MAIN", "-c", "android.intent.category.LEANBACK_LAUNCHER",
+                           "-p", APPLICATION_ID, check=False)
+            value["leanbackLauncherResolved"] = any(
+                entry.startswith(APPLICATION_ID + "/") for entry in launch.splitlines())
         value["certificateAdmission"] = "exact-producer-admitted-apk-bytes"
         if reset_approval is not None:
             # WHY: a later smoke failure must not strand the newly verified

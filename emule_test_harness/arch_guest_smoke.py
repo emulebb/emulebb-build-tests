@@ -107,7 +107,7 @@ pacman -Q linux-aarch64 > "$data/kernel-package"
         config = """test -s "$data/dependencies/emulebb-smoke.db"
 printf '%s\\n' '[options]' 'Architecture = auto' 'SigLevel = Required DatabaseOptional' \\
     'IgnorePkg = linux-aarch64' '[emulebb-smoke]' "Server = file://$data/dependencies" > /tmp/arch-smoke-pacman.conf
-pacman --config /tmp/arch-smoke-pacman.conf -Syu --needed --noconfirm python git binutils ca-certificates
+pacman --config /tmp/arch-smoke-pacman.conf -Syu --needed --noconfirm --noprogressbar python git binutils ca-certificates
 test "$(pacman -Q linux-aarch64)" = "$(cat "$data/kernel-package")"
 """
     command = shlex.join([

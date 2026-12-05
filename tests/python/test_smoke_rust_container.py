@@ -5,6 +5,7 @@ import json
 import subprocess
 import tarfile
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 
@@ -103,12 +104,13 @@ def test_external_network_cannot_be_used_for_first_run_smoke(monkeypatch):
 def image_runtime(monkeypatch):
     key = "synthetic-image-smoke-credential-123456"
     runtime = SimpleNamespace(
-        calls=[], key=key, architecture="amd64", variant="ubuntu", os_architecture=None, owner="1234 1235", pid="42",
+        calls=[], key=key, architecture="amd64", variant="debian", os_architecture=None, owner="1234 1235", pid="42",
         settings=f'[rest]\napi_key = "{key}"\n', http_status="200", auth_exit=0,
         app={"name": "eMuleBB", "version": "0.1.0-beta.2", "apiVersion": "v1",
              "build": "release", "platform": "x64", "lifecycle": {"state": "running"}},
         body=None,
-        health_probes=0, ignore_health_proof=0,
+        health_probes=0, ignore_health_proof=0, libc="2.41", minimum_libc="2.38", machine=None,
+        libraries="libc.so.6 => /lib/libc.so.6 (0x1234)", certificates="Total found: 147",
     )
     def docker(*args, **kwargs):
         runtime.calls.append((args, kwargs))
@@ -121,10 +123,14 @@ def image_runtime(monkeypatch):
             stdout = json.dumps({"digest": "sha256:" + "a" * 64})
         elif "{{.State.ExitCode}}" in args:
             stdout = "0"
+        elif "{{json .Config.ExposedPorts}}" in args:
+            stdout = json.dumps({port: {} for port in ("20017/tcp", "20019/tcp", "20020/udp")})
         elif '{{index .Config.Labels "io.emulebb.image.variant"}}' in args:
             stdout = runtime.variant
         elif args[0] == "exec":
-            if "cat" in args:
+            if args[-1] == "/etc/os-release" and "cat" in args:
+                stdout = 'ID=debian\nVERSION_ID="13"\n'
+            elif "cat" in args:
                 stdout = (json.dumps({"boundAddress": "0.0.0.0:20017", "probeHost": "127.0.0.1",
                                       "probePort": 20017, "instanceId": "a" * 32})
                           if args[-1].endswith(".emulebb-rest-listener.json") else runtime.settings)
@@ -140,6 +146,14 @@ def image_runtime(monkeypatch):
                 stdout = runtime.os_architecture or runtime.architecture
             elif "apk" in args:
                 stdout = runtime.os_architecture or {"amd64": "x86_64", "arm64": "aarch64"}[runtime.architecture]
+            elif "getconf" in args:
+                stdout = "glibc " + runtime.libc
+            elif "ldd" in args:
+                stdout = runtime.libraries
+            elif "openssl" in args:
+                stdout = runtime.certificates
+            elif "sha256sum" in args:
+                stdout = "d" * 64 + "  " + args[-1]
             elif "curl" in args:
                 if "--header" in args:
                     assert args[args.index("--header") + 1] == "@-" and "--interactive" in args
@@ -157,10 +171,15 @@ def image_runtime(monkeypatch):
                     status = 0 if runtime.health_probes == runtime.ignore_health_proof else 1
             elif "test" not in args and "mkdir" not in args and "tee" not in args:
                 pytest.fail(f"Unexpected exec command: {args}")
-        elif args[0] not in {"network", "run", "port", "stop", "rm"}:
+        elif args[0] not in {"network", "run", "port", "stop", "rm", "cp"}:
             pytest.fail(f"Unexpected Docker command: {args}")
         return subprocess.CompletedProcess(args, status, stdout, "")
     monkeypatch.setattr(smoke, "docker", docker)
+    def readelf(args, **kwargs):
+        assert args[:4] == ["readelf", "--wide", "--file-header", "--version-info"]
+        machine = runtime.machine or {"amd64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[runtime.architecture]
+        return f"  Class:   ELF64\n  Machine:   {machine}\n  Name: GLIBC_{runtime.minimum_libc}\n"
+    monkeypatch.setattr(smoke.subprocess, "check_output", readelf)
     return runtime
 
 
@@ -170,7 +189,7 @@ def run_image_runtime(runtime):
 
 
 @pytest.mark.parametrize("architecture,app_cpu", [("amd64", "x64"), ("arm64", "arm64")])
-@pytest.mark.parametrize("variant", ["ubuntu", "alpine"])
+@pytest.mark.parametrize("variant", ["debian", "alpine", "ubuntu"])
 def test_image_proves_authenticated_release_and_real_daemon_identity(image_runtime, architecture, app_cpu, variant):
     image_runtime.architecture = architecture
     image_runtime.variant = variant
@@ -180,6 +199,9 @@ def test_image_proves_authenticated_release_and_real_daemon_identity(image_runti
     assert (result["daemonUid"], result["daemonGid"]) == (1234, 1235)
     assert (result["appBuild"], result["appPlatform"], result["appVersion"]) == ("release", app_cpu, "0.1.0-beta.2")
     assert result["imageVariant"] == variant
+    if variant == "debian":
+        assert result["debianRuntime"]["caCertificates"] == 147
+        assert result["debianRuntime"]["binaries"]["emulebb-profile-init"]["minimumGlibc"] == "2.38"
     assert result["listenerReceiptHealth"] == {
         "missingRejected": True, "malformedRejected": True, "staleRejected": True,
     }
@@ -198,10 +220,23 @@ def test_image_health_proof_refuses_false_positive_and_cleans_up(image_runtime, 
     assert image_runtime.calls[-1][0][:2] == ("network", "rm")
 
 
-@pytest.mark.parametrize("variant,os_architecture", [("unknown", None), ("ubuntu", "arm64"), ("alpine", "aarch64")])
+@pytest.mark.parametrize("variant,os_architecture", [("unknown", None), ("debian", "arm64"), ("alpine", "aarch64")])
 def test_image_rejects_unknown_variant_or_wrong_os_package_cpu(image_runtime, variant, os_architecture):
     image_runtime.variant, image_runtime.os_architecture = variant, os_architecture
     with pytest.raises(RuntimeError):
+        run_image_runtime(image_runtime)
+    assert image_runtime.calls[-1][0][:2] == ("network", "rm")
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("machine", "AArch64", "ELF machine"),
+    ("minimum_libc", "2.42", "needs glibc"),
+    ("libraries", "libc.so.6 => not found", "unresolved"),
+    ("certificates", "Total found: 0", "CA trust store"),
+])
+def test_debian_runtime_rejects_platform_or_runtime_incompatibility(image_runtime, field, value, message):
+    setattr(image_runtime, field, value)
+    with pytest.raises(RuntimeError, match=message):
         run_image_runtime(image_runtime)
     assert image_runtime.calls[-1][0][:2] == ("network", "rm")
 
@@ -299,6 +334,59 @@ def test_nas_compose_validates_the_exact_producer_topology(tmp_path, fault):
         with pytest.raises(RuntimeError):
             smoke._nas_config(config, image, mounts)
 
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-pin", "extra-entry"])
+def test_plain_bundle_checks_exact_entries_and_digest(tmp_path, fault):
+    image = "ghcr.io/emulebb/emulebb-rust@sha256:" + "a" * 64
+    archive_path = tmp_path / "plain.zip"
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    pinned = image if fault != "wrong-pin" else image[:-1] + "b"
+    members = {".env": f"EMULEBB_IMAGE={pinned}\n", "compose.example.yaml": "services: {}\n", "SETUP.md": "# Setup\n"}
+    if fault == "extra-entry":
+        members["../extra"] = "unexpected"
+    with ZipFile(archive_path, "w") as archive:
+        for name, contents in members.items():
+            archive.writestr(name, contents)
+    report = {}
+    if fault:
+        with pytest.raises(RuntimeError, match="exactly its YAML|must pin"):
+            smoke._plain_bundle(archive_path, stage, image, report)
+        assert list(stage.iterdir()) == []
+        return
+    assert smoke._plain_bundle(archive_path, stage, image, report) == [
+        "--env-file", str(stage / ".env"), "-f", str(stage / "compose.example.yaml"),
+    ]
+    assert report["bundleSha256"] == hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    assert report["composeSha256"] == {name: hashlib.sha256(data.encode()).hexdigest() for name, data in members.items()}
+
+
+@pytest.mark.parametrize("fault", [None, "public-webui", "wrong-volume", "external-volume", "vpn-env"])
+def test_plain_compose_validates_loopback_named_volumes_and_plain_environment(fault):
+    image = "ghcr.io/emulebb/emulebb-rust@sha256:" + "a" * 64
+    service = {"image": image, "environment": dict(smoke.PLAIN_IDENTITY), "networks": {"default": None},
+               "restart": "unless-stopped", "command": None, "entrypoint": None,
+               "ports": [dict(target=port, protocol=protocol, host_ip=host, published=str(published))
+                         for (port, protocol), (host, published) in smoke.PLAIN_PORTS.items()],
+               "volumes": [dict(type="volume", source=name, target=target, volume={})
+                           for target, name in smoke.PLAIN_VOLUMES.items()]}
+    config = {"name": "fixture", "services": {"emulebb-rust": service},
+              "networks": {"default": {"name": "fixture_default", "ipam": {}}},
+              "volumes": {name: {"name": f"fixture_{name}"} for name in smoke.PLAIN_VOLUMES.values()}}
+    if fault == "public-webui":
+        service["ports"][0]["host_ip"] = "0.0.0.0"
+    elif fault == "wrong-volume":
+        service["volumes"][0]["type"] = "bind"
+    elif fault == "external-volume":
+        config["volumes"][smoke.PLAIN_VOLUMES["/config"]]["external"] = True
+    elif fault == "vpn-env":
+        service["environment"]["EMULEBB_GLUETUN_DNS"] = "1.1.1.1:53"
+    if fault:
+        with pytest.raises(RuntimeError, match="Direct Compose"):
+            smoke._plain_config(config, image)
+    else:
+        assert smoke._plain_config(config, image) is service
 
 
 @pytest.mark.parametrize("failure", [ConnectionResetError, TimeoutError])
