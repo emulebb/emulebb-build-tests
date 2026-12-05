@@ -1770,11 +1770,13 @@ def _smoke_macos_universal2(asset: Path, temp_root: Path, *, expected_identity: 
 
 
 def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: str,
-                         source_sha: str, harness_sha: str) -> None:
+                         source_sha: str, harness_sha: str, http_socket_timeout_seconds: int | None = None) -> None:
     """Retain controlled failure fields without uploading exception text or daemon logs."""
     report = {"schema": "emulebb.rust.package-smoke-failure/1", "status": "failed",
               "asset": asset, "assetSha256": digest, "sourceSha": source_sha, "harnessSha": harness_sha,
               "errorType": type(error).__name__,
+              **({"httpSocketTimeoutSeconds": http_socket_timeout_seconds}
+                 if http_socket_timeout_seconds is not None else {}),
               **({"peerConnectionTimeout": "package-default"} if USE_PACKAGE_PEER_TIMEOUT.get() else {}),
               **getattr(error, "package_smoke_diagnostics", {"phase": "packaged-lifecycle"})}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1813,6 +1815,8 @@ def main() -> int:
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
     parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained or newly ported package.")
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the selected package.")
+    parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
+                        help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
     parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
@@ -1848,9 +1852,13 @@ def main() -> int:
             parser.error("Portable port qualification requires the harness SHA and archive digest")
     windows_x86 = args.platform == "x86"
     guest_timeout = args.windows_x86_http_timeout_seconds
+    portable_timeout = args.portable_http_timeout_seconds
     package_peer_timeout = args.windows_x86_use_package_peer_timeout
+    if portable_timeout is not None and (portable_port is None or not 3 <= portable_timeout <= 30):
+        parser.error("--portable-http-timeout-seconds requires a registered native portable port and a value from 3 to 30")
     if guest_timeout is not None and (not windows_x86 or not 3 <= guest_timeout <= 30):
         parser.error("--windows-x86-http-timeout-seconds requires Windows x86 and a value from 3 to 30")
+    http_timeout = portable_timeout if portable_timeout is not None else guest_timeout
     if windows_x86:
         if args.target_os != "windows" or sys.platform != "win32":
             parser.error("Windows x86 package smoke requires a Windows runner")
@@ -1937,7 +1945,7 @@ def main() -> int:
         temporary = _temporary_root(directory=scratch)
     else:
         temporary = _temporary_root()
-    with temporary as temp_root, _smoke_timeouts(guest_timeout, use_package_peer_timeout=package_peer_timeout):
+    with temporary as temp_root, _smoke_timeouts(http_timeout, use_package_peer_timeout=package_peer_timeout):
         if portable_asset is not None:
             assets = [(portable_asset, _smoke_portable_archive)]
         elif args.target_os == "windows":
@@ -2002,7 +2010,8 @@ def main() -> int:
                     try:
                         _write_smoke_failure(args.failure_report_path, error=error, asset=name,
                                              digest=manifest["sha256"], source_sha=args.expected_source_sha,
-                                             harness_sha=harness_before.revision)
+                                             harness_sha=harness_before.revision,
+                                             http_socket_timeout_seconds=portable_timeout)
                     except OSError as report_error:
                         error.add_note(f"Could not retain the package smoke failure: {type(report_error).__name__}")
                 raise
@@ -2055,7 +2064,7 @@ def main() -> int:
                       "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}.items()} if hosted else None,
         "runtimeExecution": "native" if native else "emulated",
         **({"windowsHost": windows_host} if windows_host is not None else {}),
-        **({"httpSocketTimeoutSeconds": guest_timeout} if guest_timeout is not None else {}),
+        **({"httpSocketTimeoutSeconds": http_timeout} if http_timeout is not None else {}),
         **({"peerConnectionTimeout": "package-default"} if package_peer_timeout else {}),
         "platform": f"{args.target_os}-{arch}" + (f"-{args.linux_libc}" if args.linux_libc else ""),
         "results": reports,

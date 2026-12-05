@@ -66,8 +66,17 @@ def test_portable_armv7_audit_binds_hashes_hard_float_abi_and_interpreter(tmp_pa
             "elfBits": 32, "elfMachine": 40, "interpreter": loader, "dynamicLibraries": ["libc.so.6"]}
 
 
-@pytest.mark.parametrize("wrong_guest", [False, True])
-def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest):
+@pytest.mark.parametrize(("wrong_guest", "timeout", "fails"), [
+    (False, None, False),
+    (False, 3, False),
+    (False, 20, False),
+    (False, 30, False),
+    (False, 2, False),
+    (False, 31, False),
+    (True, 20, False),
+    (False, 20, True),
+])
+def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest, timeout, fails):
     source = "a" * 40
     harness = "b" * 40
     version = "0.1.0-beta.2"
@@ -88,25 +97,56 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
     def probe(path, temp, **kwargs):
         assert path == asset and kwargs["portable_port"] == (smoke.PORTABLE_PORTS["linux", "riscv64"], manifest)
         assert kwargs["expected_identity"]["platform"] == "riscv64"
+        assert smoke.HTTP_TIMEOUT_SECONDS.get() == (3 if timeout is None else timeout)
+        if fails:
+            raise TimeoutError("fixture HTTP timeout")
         return {"status": "passed", "appVersion": version, "appBuild": "release", "appPlatform": "riscv64",
                 "appChannel": "nightly", "appSourceRevision": source}
 
     monkeypatch.setattr(smoke, "_smoke_portable_archive", probe)
     report = tmp_path / "smoke.json"
-    monkeypatch.setattr(smoke.sys, "argv", ["smoke-rust-release-package.py", "--release-dir", str(tmp_path),
-                                          "--release-version", version, "--rust-repo", str(tmp_path), "--target-os",
-                                          "linux", "--platform", "riscv64", "--linux-libc", "gnu", "--report-path",
-                                          str(report), "--expected-source-sha", source, "--expected-harness-sha",
-                                          harness, "--retained-package-sha256", manifest["sha256"],
-                                          "--expected-channel", "nightly"])
-    if wrong_guest:
+    arguments = ["smoke-rust-release-package.py", "--release-dir", str(tmp_path),
+                 "--release-version", version, "--rust-repo", str(tmp_path), "--target-os",
+                 "linux", "--platform", "riscv64", "--linux-libc", "gnu", "--report-path",
+                 str(report), "--expected-source-sha", source, "--expected-harness-sha",
+                 harness, "--retained-package-sha256", manifest["sha256"], "--expected-channel", "nightly"]
+    if timeout is not None:
+        arguments.extend(["--portable-http-timeout-seconds", str(timeout)])
+    if fails:
+        from emule_test_harness import paths
+
+        monkeypatch.setattr(paths, "get_workspace_output_root", lambda: tmp_path)
+        failure = tmp_path / "failure.json"
+        arguments.extend(["--failure-report-path", str(failure)])
+    monkeypatch.setattr(smoke.sys, "argv", arguments)
+    if wrong_guest or (timeout is not None and not 3 <= timeout <= 30):
         with pytest.raises(SystemExit):
             smoke.main()
         assert not report.exists()
+    elif fails:
+        with pytest.raises(TimeoutError, match="fixture HTTP timeout"):
+            smoke.main()
+        assert not report.exists()
+        assert json.loads(failure.read_text())["httpSocketTimeoutSeconds"] == timeout
     else:
         assert smoke.main() == 0
         data = json.loads(report.read_text())
         assert data["platform"] == "linux-riscv64-gnu" and data["runtimeExecution"] == "native"
+        assert data.get("httpSocketTimeoutSeconds") == timeout
+    assert smoke.HTTP_TIMEOUT_SECONDS.get() == 3
+
+
+def test_portable_http_timeout_requires_a_registered_lane(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path),
+        "--release-version", "0.1.0-beta.2", "--linux-libc", "gnu",
+        "--target-os", "linux", "--platform", "x64", "--expected-source-sha", "a" * 40,
+        "--portable-http-timeout-seconds", "20",
+    ])
+    with pytest.raises(SystemExit) as error:
+        smoke.main()
+    assert error.value.code == 2
+    assert "requires a registered native portable port" in capsys.readouterr().err
 
 
 def test_smoke_timeout_overrides_are_scoped_and_restore_defaults(monkeypatch):
