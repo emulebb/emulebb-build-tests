@@ -49,7 +49,7 @@ from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     RustRestFailure,
     wait_for,
 )
-from emule_test_harness.rust_webui_live_proof import run_webui_live_proof  # noqa: E402
+from emule_test_harness.rust_webui_live_proof import run_webui_live_proof, sanitize_report_text  # noqa: E402
 from emule_test_harness.scripted_actions import file_digests  # noqa: E402
 from emule_test_harness.transfer_diagnostic_evidence import normalize_ed2k_hash  # noqa: E402
 
@@ -667,12 +667,28 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
                            kad_port=_available_unique_port(reserved_ports, host=p2p_ip, socket_type=socket.SOCK_DGRAM),
                            runtime_server_port=_available_unique_port(reserved_ports), p2p_ip=p2p_ip)
             url = f"http://127.0.0.1:{rest_port}"
-            process, log = _start_daemon(binary, root / "profile", root / "daemon.log")
-            cleanup.callback(log.close)
-            cleanup.callback(_shutdown_or_stop, url, process)
-            _wait_for_rest(url, process, root / "daemon.log")
-            request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
-            sources.append({"url": url, "port": tcp_port, "process": process, "logPath": root / "daemon.log"})
+            log_path = root / "daemon.log"
+            stage = "daemon-start"
+            try:
+                process, log = _start_daemon(binary, root / "profile", log_path)
+                cleanup.callback(log.close)
+                cleanup.callback(_shutdown_or_stop, url, process)
+                stage = "rest-readiness"
+                _wait_for_rest(url, process, log_path)
+                stage = "ed2k-connect"
+                request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+            except Exception as error:
+                error.package_smoke_diagnostics = {
+                    "phase": "parallel-source-startup", "peerOrdinal": index, "stage": stage,
+                }
+                peer = f"parallel-source-{index:02d}"
+                error.add_note(f"{peer} startup stage: {stage}")
+                local_paths = tuple(value for path in (temp_root, rust_repo, binary)
+                                    if path.is_absolute() for value in (str(path), path.as_posix()))
+                _attach_failure_diagnostics(error, peer, url, log_path,
+                                            log_tail_redactions=(url, p2p_ip, *local_paths))
+                raise
+            sources.append({"url": url, "port": tcp_port, "process": process, "logPath": log_path})
         yield sources
     finally:
         cleanup.close()
@@ -1217,8 +1233,25 @@ def _smoke_binary(
 
 
 def _attach_failure_diagnostics(error: Exception, name: str, base_url: str, log_path: Path,
-                                *, api_key: str = API_KEY) -> None:
+                                *, api_key: str = API_KEY,
+                                log_tail_redactions: tuple[str, ...] | None = None) -> None:
     """Retain bounded daemon diagnostics without masking the original failure."""
+    if log_tail_redactions is not None:
+        # The auxiliary may not have a REST listener. Capture its log before
+        # cleanup without issuing another request or exposing fixture inputs.
+        try:
+            with log_path.open("rb") as stream:
+                offset = max(0, stream.seek(0, os.SEEK_END) - 6000)
+                stream.seek(offset)
+                tail = stream.read(6000)
+            if offset:
+                tail = tail.partition(b"\n")[2]
+            sanitized = sanitize_report_text(tail.decode("utf-8", errors="replace"),
+                                             (api_key, *log_tail_redactions))
+            error.add_note(f"{name} process log tail: {sanitized[-6000:]}")
+        except OSError as diagnostic_error:
+            error.add_note(f"{name} process diagnostics unavailable: {type(diagnostic_error).__name__}")
+        return
     try:
         logs = request_json(base_url, "GET", "/api/v1/logs?limit=20", api_key)
         error.add_note(f"{name} REST logs: {json.dumps(logs, ensure_ascii=True)[-12000:]}")

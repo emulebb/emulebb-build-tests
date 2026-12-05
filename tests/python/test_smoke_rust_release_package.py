@@ -1196,6 +1196,72 @@ def test_parallel_source_ownership_drains_every_started_peer(tmp_path, monkeypat
     assert all(log.closed for log in logs)
 
 
+@pytest.mark.parametrize("stage", ["daemon-start", "rest-readiness", "ed2k-connect"])
+def test_parallel_source_failure_keeps_sanitized_tail_before_cleanup(tmp_path, monkeypatch, stage):
+    monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 2)
+    ports = iter(range(24000, 24004))
+    monkeypatch.setattr(smoke, "_available_unique_port", lambda *args, **kwargs: next(ports))
+    monkeypatch.setattr(smoke, "_write_profile", lambda *args, **kwargs: None)
+    failure = smoke.RustRestFailure("auxiliary startup failed", status=503,
+                                    detail='{"error":{"code":"PERSISTENCE_BUSY"}}')
+    rest_url = "http://127.0.0.1:24000"
+    p2p_ip = "192.0.2.51"
+    private_path = "C:\\private\\fixture.db"
+    private_hash = "a" * 32
+    requests, stopped, open_logs = [], [], []
+
+    def start(binary, profile, log_path):
+        log_path.write_text(
+            "discarded head\n" + "x" * 9000 + f"\nlate failure {smoke.API_KEY} {private_hash} "
+            f"{profile.as_posix()} {private_path} {rest_url} {p2p_ip}\n", encoding="utf-8",
+        )
+        if stage == "daemon-start":
+            raise failure
+        log = log_path.open("a", encoding="utf-8")
+        open_logs.append(log)
+        return SimpleNamespace(pid=1), log
+
+    def ready(*args):
+        if stage == "rest-readiness":
+            raise failure
+
+    def request(url, method, path, key):
+        requests.append((method, path))
+        raise failure
+
+    def stop(url, process):
+        assert "late failure" in failure.__notes__[-1]
+        stopped.append(process.pid)
+
+    monkeypatch.setattr(smoke, "_start_daemon", start)
+    monkeypatch.setattr(smoke, "_wait_for_rest", ready)
+    monkeypatch.setattr(smoke, "request_json", request)
+    monkeypatch.setattr(smoke, "_shutdown_or_stop", stop)
+    with pytest.raises(smoke.RustRestFailure) as caught:
+        with smoke._parallel_sources(tmp_path / "daemon", tmp_path, rust_repo=tmp_path / "rust",
+                                     p2p_ip=p2p_ip, reserved_ports=set(), first_url="http://127.0.0.1:23000",
+                                     first_port=23001, first_process=SimpleNamespace(pid=0)):
+            pytest.fail("Failed auxiliary source entered the workload")
+
+    assert caught.value is failure
+    assert requests == ([("POST", "/api/v1/servers/operations/connect")] if stage == "ed2k-connect" else [])
+    assert stopped == ([] if stage == "daemon-start" else [1])
+    assert all(log.closed for log in open_logs)
+    assert failure.__notes__[0] == f"parallel-source-01 startup stage: {stage}"
+    tail = failure.__notes__[-1]
+    assert "parallel-source-01 process log tail: late failure" in tail
+    assert len(tail) < 6100
+    assert all(value not in tail for value in (
+        "discarded head", smoke.API_KEY, private_hash, tmp_path.as_posix(), private_path, rest_url, p2p_ip,
+    ))
+    receipt = tmp_path / "failure.json"
+    smoke._write_smoke_failure(receipt, error=failure, asset="package", digest="1" * 64,
+                               source_sha="2" * 40, harness_sha="3" * 40)
+    evidence = json.loads(receipt.read_bytes())
+    assert (evidence["phase"], evidence["peerOrdinal"], evidence["stage"]) == ("parallel-source-startup", 1, stage)
+    assert "late failure" not in receipt.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash"])
 def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(tmp_path, monkeypatch, outcome):
     from emule_test_harness import rust_shared_library_io
