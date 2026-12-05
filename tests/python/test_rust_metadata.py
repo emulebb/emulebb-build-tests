@@ -679,6 +679,39 @@ def test_canonical_settings_fixture_seeds_every_leaf_and_preserves_modes_and_rev
     assert rust_metadata.read_app_settings(database) == (4, {})
 
 
+def test_schema_122_settings_fixture_preserves_complete_document_modes_and_revision(tmp_path, monkeypatch):
+    database = tmp_path / "metadata.db"
+    rust = rust_repo()
+    defaults = rust_metadata.saved_settings_defaults(rust)
+    schema = rust_metadata._schema_sql(rust).replace("overrides_json", "document_json")
+    monkeypatch.setattr(rust_metadata, "_schema_sql", lambda _: schema)
+    monkeypatch.setattr(rust_metadata, "_schema_marker", lambda _: ("emulebb.metadata", 122))
+    rust_metadata.create_metadata_db(rust, database)
+    assert rust_metadata.read_app_settings(database) == (1, defaults)
+
+    assert rust_metadata.edit_app_settings(rust, database, {
+        "network.nickname": "Sample Client", "network.nat.backendOrder": ["upnp"],
+    }) == 2
+    _, saved = rust_metadata.read_app_settings(database)
+    assert saved["network"]["nickname"] == {"mode": "custom", "value": "Sample Client"}
+    assert saved["network"]["nat"]["backendOrder"] == {"mode": "custom", "value": ["upnp"]}
+    assert saved["storage"] == defaults["storage"]
+    assert rust_metadata.edit_app_settings(rust, database, {
+        "network.nickname": defaults["network"]["nickname"]["value"],
+    }, reset=("network.nat.backendOrder",)) == 3
+    assert rust_metadata.read_app_settings(database) == (3, defaults)
+
+    with pytest.raises(ValueError, match="Unknown canonical setting key"):
+        rust_metadata.edit_app_settings(rust, database, {"network.nickname": "New", "network.extension": True})
+    assert rust_metadata.read_app_settings(database) == (3, defaults)
+    with sqlite3.connect(database) as conn:
+        conn.execute("UPDATE metadata_schema SET schema_version=123")
+    with pytest.raises(RuntimeError, match="selected metadata schema marker"):
+        rust_metadata.edit_app_settings(rust, database, {"network.nickname": "Wrong schema"})
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT revision FROM app_settings").fetchone() == (3,)
+
+
 @pytest.mark.parametrize("values,reset", [
     ({"network.extension": True}, ()),
     ({"network.nickname": "Sample"}, ("network.nickname",)),

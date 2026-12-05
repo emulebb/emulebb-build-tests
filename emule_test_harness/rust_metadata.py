@@ -29,6 +29,7 @@ from typing import Any
 
 ED2K_PART_SIZE = 9_728_000
 RUST_PROFILE_METADATA_FILE = "emulebb-rust-metadata.db"
+_FULL_SETTINGS_SCHEMA = ("emulebb.metadata", 122)
 
 
 def _metadata_src_dir(rust_repo: Path) -> Path:
@@ -46,6 +47,10 @@ def _schema_marker(rust_repo: Path) -> tuple[str, int]:
     if schema_id is None or schema_version is None:
         raise RuntimeError("could not parse SCHEMA_ID/SCHEMA_VERSION from emulebb-metadata schema.rs")
     return schema_id.group(1), int(schema_version.group(1))
+
+
+def _settings_column(marker: tuple[str, int]) -> str:
+    return "document_json" if marker == _FULL_SETTINGS_SCHEMA else "overrides_json"
 
 
 def normalize_search_text(value: str) -> str:
@@ -84,7 +89,9 @@ def create_metadata_db(rust_repo: Path, db_path: Path) -> None:
             """,
             (str(uuid.uuid4()), now, now),
         )
-        conn.execute("INSERT INTO app_settings(id,revision,overrides_json) VALUES(1,1,'{}')")
+        column = _settings_column((schema_id, schema_version))
+        document = _settings_json(saved_settings_defaults(rust_repo)) if column == "document_json" else "{}"
+        conn.execute(f"INSERT INTO app_settings(id,revision,{column}) VALUES(1,1,?)", (document,))
         conn.commit()
 
 
@@ -136,11 +143,16 @@ def edit_app_settings(rust_repo: Path, db_path: Path, values: dict[str, Any], *,
         raise ValueError("Settings edit must contain a set or reset")
     if len(set(reset)) != len(reset) or set(values).intersection(reset):
         raise ValueError("Settings edit contains duplicate or overlapping resets")
+    marker = _schema_marker(rust_repo)
+    column = _settings_column(marker)
+    full_document = marker == _FULL_SETTINGS_SCHEMA
     defaults = saved_settings_defaults(rust_repo)
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT revision,overrides_json FROM app_settings WHERE id=1").fetchone()
+            if conn.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall() != [marker]:
+                raise RuntimeError("Settings fixture requires the selected metadata schema marker")
+            row = conn.execute(f"SELECT revision,{column} FROM app_settings WHERE id=1").fetchone()
             if row is None:
                 raise RuntimeError("Canonical settings singleton is missing")
             revision, encoded = row
@@ -148,15 +160,21 @@ def edit_app_settings(rust_repo: Path, db_path: Path, values: dict[str, Any], *,
                 raise ValueError("Settings revision cannot advance")
             document = json.loads(encoded)
             for key in reset:
-                _setting_leaf(defaults, key)
-                _write_override(document, key.split("."), None, custom=False)
+                default = _setting_leaf(defaults, key)["value"]
+                if full_document:
+                    _setting_leaf(document, key).update(mode="default", value=default)
+                else:
+                    _write_override(document, key.split("."), None, custom=False)
             for key, value in values.items():
                 default = _setting_leaf(defaults, key)["value"]
                 # JSON booleans and integers are distinct product types.
                 same = type(value) is type(default) and value == default
-                _write_override(document, key.split("."), value, custom=not same)
+                if full_document:
+                    _setting_leaf(document, key).update(mode="default" if same else "custom", value=value)
+                else:
+                    _write_override(document, key.split("."), value, custom=not same)
             encoded = _settings_json(document)
-            changed = conn.execute("UPDATE app_settings SET revision=?,overrides_json=? WHERE id=1 AND revision=?",
+            changed = conn.execute(f"UPDATE app_settings SET revision=?,{column}=? WHERE id=1 AND revision=?",
                                    (revision + 1, encoded, revision)).rowcount
             if changed != 1:
                 raise RuntimeError("Settings fixture revision changed during write")
@@ -164,9 +182,13 @@ def edit_app_settings(rust_repo: Path, db_path: Path, values: dict[str, Any], *,
 
 
 def read_app_settings(db_path: Path) -> tuple[int, dict[str, Any]]:
-    """Read the current custom overrides without creating or repairing a database."""
+    """Read stored overrides or the historical complete document without repairs."""
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        row = conn.execute("SELECT revision,overrides_json FROM app_settings WHERE id=1").fetchone()
+        markers = conn.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall()
+        if len(markers) != 1:
+            raise RuntimeError("Canonical metadata schema marker is missing or ambiguous")
+        column = _settings_column(markers[0])
+        row = conn.execute(f"SELECT revision,{column} FROM app_settings WHERE id=1").fetchone()
         if row is None:
             raise RuntimeError("Canonical settings singleton is missing")
         return row[0], json.loads(row[1])
