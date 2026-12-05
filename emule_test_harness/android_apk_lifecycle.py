@@ -159,10 +159,10 @@ def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, mani
                         expected_cert_sha256: str, abi: str, min_sdk: int = 31,
                         universal_tv: bool = False) -> dict:
     """Admit an ABI-specific or explicitly selected universal debug package."""
-    if min_sdk not in {28, 31} or not (abi in {"arm64-v8a", "x86_64"} or (min_sdk == 28 and abi == "armeabi-v7a")):
+    if min_sdk not in {28, 31} or not (abi in {"arm64-v8a", "x86_64"} or (min_sdk == 28 and abi in {"armeabi-v7a", "x86"})):
         raise ValueError("Select a supported debug ABI and SDK floor")
-    if universal_tv and min_sdk != 28:
-        raise ValueError("Select API 28 for the universal TV development APK")
+    if universal_tv and (min_sdk != 28 or abi == "x86"):
+        raise ValueError("Select an API 28 universal TV development ABI")
     abis = TV_DEVELOPMENT_ABIS if universal_tv else (abi,)
     return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
                           expected_cert_sha256=expected_cert_sha256, debug=True, abis=abis, min_sdk=min_sdk)

@@ -431,13 +431,17 @@ def test_debug_smoke_admits_only_the_requested_abi_and_signer(tmp_path):
         subject.admit_payload(tmp_path, "manifest.json", **options)
 
 
-def test_api28_armv7_debug_admission_preserves_the_production_sdk_gate(tmp_path):
-    digest = payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=["armeabi-v7a"]))
+@pytest.mark.parametrize("abi", ["armeabi-v7a", "x86"])
+def test_api28_32_bit_debug_admission_preserves_the_production_sdk_gate(tmp_path, abi):
+    digest = payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=[abi]))
     options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
-    admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi="armeabi-v7a", min_sdk=28, **options)
+    admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, min_sdk=28, **options)
     assert admitted["minSdk"] == 28
     with pytest.raises(ValueError, match="SDK floor"):
-        subject.admit_debug_payload(tmp_path, "manifest.json", abi="armeabi-v7a", **options)
+        subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, **options)
+    if abi == "x86":
+        with pytest.raises(ValueError, match="TV development ABI"):
+            subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, min_sdk=28, universal_tv=True, **options)
 
     options["manifest_sha256"] = payload(tmp_path, lambda value: value.update(minSdk=28))
     with pytest.raises(RuntimeError, match="selected signed Android build"):
