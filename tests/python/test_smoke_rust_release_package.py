@@ -547,6 +547,7 @@ def test_write_profile_isolated_before_first_launch(monkeypatch, tmp_path) -> No
     def fake_write_rust_profile(profile, **kwargs):
         calls.append((profile, kwargs))
 
+    monkeypatch.setattr(smoke.sys, "platform", "linux")
     monkeypatch.setattr(smoke.rust_client, "write_rust_profile", fake_write_rust_profile)
     profile = tmp_path / "nested" / "profile"
     rust_repo = tmp_path / "rust"
@@ -566,7 +567,7 @@ def test_write_profile_isolated_before_first_launch(monkeypatch, tmp_path) -> No
     assert calls == [(profile, {
         "rust_repo": rust_repo, "rest_addr": "127.0.0.1", "rest_port": 4711,
         "api_key": smoke.API_KEY, "server_endpoint": "127.0.0.1:4661",
-        "replace_servers": True, "local_only_discovery": True,
+        "replace_servers": True, "local_only_discovery": True, "use_system_route": False,
         "settings": {
             "storage.incomingDirectory": str(incoming), "network.autoConnect": False,
             "network.kadEnabled": False, "network.p2p.bindIp": "192.0.2.10",
