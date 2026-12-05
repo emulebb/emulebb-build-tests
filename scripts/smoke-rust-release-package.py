@@ -55,6 +55,7 @@ from emule_test_harness.transfer_diagnostic_evidence import normalize_ed2k_hash 
 
 API_KEY = "native-package-smoke-secret-0001"
 HTTP_TIMEOUT_SECONDS = ContextVar("package_smoke_http_timeout_seconds", default=3)
+USE_PACKAGE_PEER_TIMEOUT = ContextVar("package_smoke_use_package_peer_timeout", default=False)
 WEBUI_TITLE = "eMuleBB WebUI"
 TRANSFER_FILE_NAME = "eMuleBB.Native.Package.Transfer.bin"
 TRANSFER_SIZE_BYTES = 12 * 1024 * 1024
@@ -181,9 +182,10 @@ def _write_profile(
         'network.p2p.udpPort': kad_port,
         'network.nat.enabled': False,
         'sharing.scanOnStartup': False,
-        'network.connections.connectTimeoutSeconds': 10,
         'network.servers.reconnectIntervalSeconds': 60,
     }
+    if not USE_PACKAGE_PEER_TIMEOUT.get():
+        settings['network.connections.connectTimeoutSeconds'] = 10
     # FreeBSD supports normal OS routing. An explicit bind requires interface
     # pinning, which the product fails closed on FreeBSD.
     use_system_route = sys.platform.startswith('freebsd')
@@ -1666,6 +1668,7 @@ def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: st
     report = {"schema": "emulebb.rust.package-smoke-failure/1", "status": "failed",
               "asset": asset, "assetSha256": digest, "sourceSha": source_sha, "harnessSha": harness_sha,
               "errorType": type(error).__name__,
+              **({"peerConnectionTimeout": "package-default"} if USE_PACKAGE_PEER_TIMEOUT.get() else {}),
               **getattr(error, "package_smoke_diagnostics", {"phase": "packaged-lifecycle"})}
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as stream:
@@ -1674,15 +1677,14 @@ def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: st
 
 
 @contextmanager
-def _http_timeout(seconds: int | None):
-    if seconds is None:
-        yield
-        return
-    token = HTTP_TIMEOUT_SECONDS.set(seconds)
+def _smoke_timeouts(http_seconds: int | None, *, use_package_peer_timeout: bool = False):
+    http_token = HTTP_TIMEOUT_SECONDS.set(HTTP_TIMEOUT_SECONDS.get() if http_seconds is None else http_seconds)
+    peer_token = USE_PACKAGE_PEER_TIMEOUT.set(use_package_peer_timeout)
     try:
         yield
     finally:
-        HTTP_TIMEOUT_SECONDS.reset(token)
+        USE_PACKAGE_PEER_TIMEOUT.reset(peer_token)
+        HTTP_TIMEOUT_SECONDS.reset(http_token)
 
 
 def main() -> int:
@@ -1706,6 +1708,8 @@ def main() -> int:
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the Windows ARM64 or x86 package.")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
+    parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
+                        help="Leave the peer connection deadline at the package default on native Windows 10 x86.")
     parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly"),
                         help="Require matching REST, CLI and rendered About build identity.")
     parser.add_argument("--capture-public-webui", action="store_true",
@@ -1723,6 +1727,7 @@ def main() -> int:
     args = parser.parse_args()
     windows_x86 = args.platform == "x86"
     guest_timeout = args.windows_x86_http_timeout_seconds
+    package_peer_timeout = args.windows_x86_use_package_peer_timeout
     if guest_timeout is not None and (not windows_x86 or not 3 <= guest_timeout <= 30):
         parser.error("--windows-x86-http-timeout-seconds requires Windows x86 and a value from 3 to 30")
     if windows_x86:
@@ -1788,6 +1793,8 @@ def main() -> int:
         parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
     if guest_timeout is not None and not _native_windows_10_x86(windows_host):
         parser.error("--windows-x86-http-timeout-seconds requires native Windows 10 x86")
+    if package_peer_timeout and (windows_host is None or not _native_windows_10_x86(windows_host)):
+        parser.error("--windows-x86-use-package-peer-timeout requires native Windows 10 x86")
     expected_identity = None if args.expected_channel is None else {
         "version": args.release_version, "build": "release", "platform": arch,
         "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
@@ -1808,7 +1815,7 @@ def main() -> int:
         temporary = _temporary_root(directory=scratch)
     else:
         temporary = _temporary_root()
-    with temporary as temp_root, _http_timeout(guest_timeout):
+    with temporary as temp_root, _smoke_timeouts(guest_timeout, use_package_peer_timeout=package_peer_timeout):
         if args.target_os == "windows":
             assets = [(f"{stem}-windows-{arch}.zip", _smoke_windows)]
         elif args.linux_install:
@@ -1923,6 +1930,7 @@ def main() -> int:
         "runtimeExecution": "native" if native else "emulated",
         **({"windowsHost": windows_host} if windows_host is not None else {}),
         **({"httpSocketTimeoutSeconds": guest_timeout} if guest_timeout is not None else {}),
+        **({"peerConnectionTimeout": "package-default"} if package_peer_timeout else {}),
         "platform": f"{args.target_os}-{arch}" + (f"-{args.linux_libc}" if args.linux_libc else ""),
         "results": reports,
     }

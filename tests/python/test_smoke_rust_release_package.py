@@ -21,7 +21,7 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
-def test_http_timeout_override_is_scoped_and_restores_default(monkeypatch):
+def test_smoke_timeout_overrides_are_scoped_and_restore_defaults(monkeypatch):
     timeouts = []
 
     @contextmanager
@@ -32,10 +32,12 @@ def test_http_timeout_override_is_scoped_and_restores_default(monkeypatch):
     monkeypatch.setattr(smoke.urllib.request, "urlopen", urlopen)
     assert smoke._request("http://localhost/") == b"response"
     with pytest.raises(RuntimeError, match="fixture"):
-        with smoke._http_timeout(30):
+        with smoke._smoke_timeouts(30, use_package_peer_timeout=True):
+            assert smoke.USE_PACKAGE_PEER_TIMEOUT.get()
             assert smoke._request("http://localhost/") == b"response"
             raise RuntimeError("fixture")
     assert smoke._request("http://localhost/") == b"response"
+    assert not smoke.USE_PACKAGE_PEER_TIMEOUT.get()
     assert timeouts == [3, 30, 3]
 
 
@@ -44,15 +46,20 @@ def test_http_timeout_override_is_scoped_and_restores_default(monkeypatch):
     ("linux", "192.0.2.10"),
     ("win32", "192.0.2.10"),
 ])
-def test_smoke_profile_uses_normal_routing_on_freebsd(tmp_path, monkeypatch, host, bind_ip):
+@pytest.mark.parametrize("use_package_peer_timeout", [False, True])
+def test_smoke_profile_uses_normal_routing_on_freebsd(tmp_path, monkeypatch, host, bind_ip,
+                                                    use_package_peer_timeout):
     captured = {}
     monkeypatch.setattr(smoke.sys, "platform", host)
     monkeypatch.setattr(smoke.rust_client, "write_rust_profile", lambda _, **options: captured.update(options))
-    smoke._write_profile(tmp_path / "profile", rust_repo=tmp_path, incoming=tmp_path / "incoming",
-                         rest_port=10001, ed2k_port=10002, kad_port=10003,
-                         runtime_server_port=10004, p2p_ip="192.0.2.10")
+    with smoke._smoke_timeouts(None, use_package_peer_timeout=use_package_peer_timeout):
+        smoke._write_profile(tmp_path / "profile", rust_repo=tmp_path, incoming=tmp_path / "incoming",
+                             rest_port=10001, ed2k_port=10002, kad_port=10003,
+                             runtime_server_port=10004, p2p_ip="192.0.2.10")
 
     assert captured["settings"].get("network.p2p.bindIp") == bind_ip
+    assert captured["settings"].get("network.connections.connectTimeoutSeconds") == (
+        None if use_package_peer_timeout else 10)
     assert captured["use_system_route"] is (bind_ip is None)
     assert captured["local_only_discovery"] is True
     assert captured["server_endpoint"] == "127.0.0.1:10004"
