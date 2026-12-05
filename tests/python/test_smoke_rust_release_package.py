@@ -21,6 +21,94 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_portable_archive_rejects_duplicate_members(tmp_path):
+    archive_bytes = io.BytesIO()
+    with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
+        for name in ("emulebb-rust/README", "./emulebb-rust/README"):
+            member = tarfile.TarInfo(name)
+            member.size = 1
+            archive.addfile(member, io.BytesIO(b"a"))
+    archive_bytes.seek(0)
+    with pytest.raises(RuntimeError, match="unsafe portable archive member"):
+        smoke._extract_portable_stream(archive_bytes, tmp_path)
+
+
+@pytest.mark.parametrize("fault", [None, "abi", "loader", "inventory"])
+def test_portable_armv7_audit_binds_hashes_hard_float_abi_and_interpreter(tmp_path, monkeypatch, fault):
+    root = tmp_path / "emulebb-rust"
+    root.mkdir()
+    manifest = {"files": {}}
+    for name in ("emulebb-rust", "emulebb-profile-init"):
+        executable = root / name
+        header = bytearray(64)
+        header[:8] = b"\x7fELF\x01\x01\x01\x00"
+        struct.pack_into("<H", header, 18, 40)
+        struct.pack_into("<I", header, 36, 0x05000200 if fault == "abi" else 0x05000400)
+        executable.write_bytes(header)
+        executable.chmod(0o755)
+        manifest["files"][f"emulebb-rust/{name}"] = smoke.file_sha256(executable)
+    if fault == "inventory":
+        (root / "unexpected").write_text("unexpected member")
+    mode = smoke.stat.S_IMODE
+    monkeypatch.setattr(smoke.stat, "S_IMODE", lambda value: 0o755 if os.name == "nt" else mode(value))
+    loader = "/lib/ld-linux.so.2" if fault == "loader" else "/lib/ld-linux-armhf.so.3"
+    monkeypatch.setattr(smoke.subprocess, "check_output",
+                        lambda *args, **kwargs: f"[Requesting program interpreter: {loader}]\n(NEEDED) [libc.so.6]")
+    port = smoke.PORTABLE_PORTS["linux", "armv7"]
+    if fault:
+        with pytest.raises(RuntimeError, match={"abi": "ELF ABI", "loader": "dynamic runtime",
+                                               "inventory": "inventory"}[fault]):
+            smoke._verify_portable_port(root, manifest, port)
+    else:
+        result = smoke._verify_portable_port(root, manifest, port)
+        assert result["archiveFiles"] == 2
+        assert result["executables"]["emulebb-rust"] == {
+            "elfBits": 32, "elfMachine": 40, "interpreter": loader, "dynamicLibraries": ["libc.so.6"]}
+
+
+@pytest.mark.parametrize("wrong_guest", [False, True])
+def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest):
+    source = "a" * 40
+    harness = "b" * 40
+    version = "0.1.0-beta.2"
+    asset = tmp_path / f"emulebb-rust-v{version}-linux-riscv64-gnu.tar.zst"
+    asset.write_bytes(b"pinned tar.zst")
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}")
+    manifest = {"schema": smoke.RELEASE_PACKAGE_SCHEMA, "version": version, "sourceDirty": False,
+                "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
+                "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}},
+                "target": "riscv64gc-unknown-linux-gnu"}
+    asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(smoke, "require_clean_git_source", lambda path, **kwargs: SimpleNamespace(
+        revision=harness if path == smoke.REPO_ROOT else source))
+    monkeypatch.setattr(smoke.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(smoke.platform, "machine", lambda: "x86_64" if wrong_guest else "riscv64")
+
+    def probe(path, temp, **kwargs):
+        assert path == asset and kwargs["portable_port"] == (smoke.PORTABLE_PORTS["linux", "riscv64"], manifest)
+        assert kwargs["expected_identity"]["platform"] == "riscv64"
+        return {"status": "passed", "appVersion": version, "appBuild": "release", "appPlatform": "riscv64",
+                "appChannel": "nightly", "appSourceRevision": source}
+
+    monkeypatch.setattr(smoke, "_smoke_portable_archive", probe)
+    report = tmp_path / "smoke.json"
+    monkeypatch.setattr(smoke.sys, "argv", ["smoke-rust-release-package.py", "--release-dir", str(tmp_path),
+                                          "--release-version", version, "--rust-repo", str(tmp_path), "--target-os",
+                                          "linux", "--platform", "riscv64", "--linux-libc", "gnu", "--report-path",
+                                          str(report), "--expected-source-sha", source, "--expected-harness-sha",
+                                          harness, "--retained-package-sha256", manifest["sha256"],
+                                          "--expected-channel", "nightly"])
+    if wrong_guest:
+        with pytest.raises(SystemExit):
+            smoke.main()
+        assert not report.exists()
+    else:
+        assert smoke.main() == 0
+        data = json.loads(report.read_text())
+        assert data["platform"] == "linux-riscv64-gnu" and data["runtimeExecution"] == "native"
+
+
 def test_smoke_timeout_overrides_are_scoped_and_restore_defaults(monkeypatch):
     timeouts = []
 

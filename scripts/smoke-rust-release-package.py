@@ -32,7 +32,7 @@ from contextlib import ExitStack, contextmanager
 from collections import deque
 from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, NamedTuple, TextIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -64,6 +64,38 @@ PARALLEL_DOWNLOAD_COUNT = 16
 PARALLEL_PAYLOAD_BYTES = 4 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT_BYTES_PER_SECOND = 64 * 1024
 PARALLEL_START_ATTEMPTS = 5
+
+
+class PortablePort(NamedTuple):
+    target: str
+    asset_platform: str
+    application_arch: str
+    guest_machines: tuple[str, ...]
+    elf_bits: int
+    elf_machine: int
+    elf_os_abi: tuple[int, ...]
+    interpreter: str
+    abi_flags: tuple[int, int] = (0, 0)
+
+
+PORTABLE_PORTS = {
+    ("linux", "riscv64"): PortablePort(
+        "riscv64gc-unknown-linux-gnu", "linux-riscv64-gnu", "riscv64", ("riscv64",),
+        64, 243, (0, 3), "/lib/ld-linux-riscv64-lp64d.so.1", (0x6, 0x4)),
+    ("linux", "armv7"): PortablePort(
+        "armv7-unknown-linux-gnueabihf", "linux-armv7-gnu", "arm", ("armv7l",),
+        32, 40, (0, 3), "/lib/ld-linux-armhf.so.3", (0xFF000600, 0x05000400)),
+    ("linux", "i686"): PortablePort(
+        "i686-unknown-linux-gnu", "linux-i686-gnu", "x86", ("i386", "i486", "i586", "i686"),
+        32, 3, (0, 3), "/lib/ld-linux.so.2"),
+    ("freebsd", "x64"): PortablePort(
+        "x86_64-unknown-freebsd", "freebsd-x64", "x64", ("amd64",),
+        64, 62, (9,), "/libexec/ld-elf.so.1"),
+    ("freebsd", "arm64"): PortablePort(
+        "aarch64-unknown-freebsd", "freebsd-arm64", "arm64", ("aarch64", "arm64"),
+        64, 183, (9,), "/libexec/ld-elf.so.1"),
+}
+
 PANEL_ROUTES = {
     "overview": "/api/v1/status",
     "downloads": "/api/v1/downloads",
@@ -1280,12 +1312,15 @@ def _smoke_windows(
 
 def _extract_portable_stream(stream, destination: Path) -> None:
     """Extract only regular files/directories within the portable package root."""
+    members: set[PurePosixPath] = set()
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for member in archive:
             name = PurePosixPath(member.name)
             if (name.is_absolute() or ".." in name.parts or not name.parts
-                    or name.parts[0] != "emulebb-rust" or not (member.isfile() or member.isdir())):
+                    or name.parts[0] != "emulebb-rust" or name in members
+                    or not (member.isfile() or member.isdir())):
                 raise RuntimeError(f"unsafe portable archive member: {member.name}")
+            members.add(name)
             archive.extract(member, destination, filter="data")
 
 
@@ -1317,10 +1352,72 @@ def _verify_package_manifest(asset: Path, expected_source_sha: str, expected_ver
     return manifest
 
 
-def _smoke_linux_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
-                         render_webui: bool, verify_profile_ownership: bool = False,
-                         expected_identity: dict[str, str] | None = None,
-                         public_capture_path: Path | None = None) -> dict[str, object]:
+def _audit_portable_elf(executable: Path, port: PortablePort) -> dict[str, object]:
+    """Check the executable ABI independently of the manifest and REST identity."""
+    if not executable.is_file() or stat.S_IMODE(executable.stat().st_mode) != 0o755:
+        raise RuntimeError(f"Portable archive requires an executable 0755 {executable.name}")
+    with executable.open("rb") as stream:
+        header = stream.read(64)
+    elf_class = port.elf_bits // 32
+    offset = 48 if port.elf_bits == 64 else 36
+    if (len(header) < 64 or header[:7] != b"\x7fELF" + bytes((elf_class, 1, 1))
+            or header[7] not in port.elf_os_abi
+            or struct.unpack_from("<H", header, 18)[0] != port.elf_machine
+            or struct.unpack_from("<I", header, offset)[0] & port.abi_flags[0] != port.abi_flags[1]):
+        raise RuntimeError(f"Portable archive has the wrong ELF ABI in {executable.name}")
+    audit = subprocess.check_output(["readelf", "-l", "-d", str(executable)], text=True, timeout=30,
+                                    env={**os.environ, "LC_ALL": "C"})
+    interpreters = re.findall(r"Requesting program interpreter:\s*([^\]\s]+)", audit)
+    libraries = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", audit)
+    if interpreters != [port.interpreter] or not libraries:
+        raise RuntimeError(f"Portable archive has the wrong dynamic runtime in {executable.name}")
+    return {"elfBits": port.elf_bits, "elfMachine": port.elf_machine, "interpreter": port.interpreter,
+            "dynamicLibraries": libraries}
+
+
+def _verify_portable_port(root: Path, manifest: dict, port: PortablePort) -> dict[str, object]:
+    expected_files = manifest.get("files")
+    if not isinstance(expected_files, dict) or not expected_files:
+        raise RuntimeError("Portable archive manifest is missing its file inventory")
+    files = {path.relative_to(root.parent).as_posix(): file_sha256(path)
+             for path in root.rglob("*") if path.is_file()}
+    sbom_member = "emulebb-rust/SBOM.spdx.json"
+    if sbom_member in files:
+        if files[sbom_member] != manifest.get("sbomSha256"):
+            raise RuntimeError("Portable archive SBOM differs from its manifest")
+        if sbom_member not in expected_files:
+            files.pop(sbom_member)
+    if files != expected_files:
+        raise RuntimeError("Portable archive inventory or bytes differ from its manifest")
+    names = ("emulebb-rust", "emulebb-profile-init") if port.target.endswith(("gnu", "gnueabihf")) else ("emulebb-rust",)
+    return {"target": port.target, "guestOS": platform.system(), "guestMachine": platform.machine(),
+            "guestKernel": platform.release(), "archiveFiles": len(files),
+            "executables": {name: _audit_portable_elf(root / name, port) for name in names}}
+
+
+def _verify_sparse_large_offset(directory: Path) -> dict[str, int]:
+    """Exercise 64-bit file offsets on the filesystem used by the ARMv7 guest proof."""
+    offset = 4 * 1024**3 + 4096
+    token = b"eMuleBB portable offset fixture"
+    with tempfile.TemporaryFile(dir=directory) as fixture:
+        fixture.seek(offset)
+        fixture.write(token)
+        fixture.flush()
+        os.fsync(fixture.fileno())
+        storage = os.fstat(fixture.fileno())
+        fixture.seek(offset)
+        allocated = storage.st_blocks * 512
+        if (storage.st_size != offset + len(token) or fixture.read(len(token)) != token
+                or allocated > 1024 * 1024):
+            raise RuntimeError("ARMv7 guest failed the sparse file check above 4 GiB")
+    return {"offsetBytes": offset, "logicalSizeBytes": storage.st_size, "allocatedBytes": allocated}
+
+
+def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
+                            render_webui: bool, verify_profile_ownership: bool = False,
+                            expected_identity: dict[str, str] | None = None,
+                            public_capture_path: Path | None = None,
+                            portable_port: tuple[PortablePort, dict] | None = None) -> dict[str, object]:
     with subprocess.Popen(["zstd", "--decompress", "--stdout", "--", str(asset)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
@@ -1333,10 +1430,18 @@ def _smoke_linux_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
         if process.returncode:
             raise RuntimeError(f"portable archive decompression failed: {errors.decode(errors='replace')[-2000:]}")
     root = temp_root / "emulebb-rust"
+    evidence = None
+    if portable_port is not None:
+        port, manifest = portable_port
+        evidence = _verify_portable_port(root, manifest, port)
+        if port.application_arch == "arm":
+            evidence["sparseLargeFile"] = _verify_sparse_large_offset(temp_root)
     result = _smoke_binary(root / "emulebb-rust", root / "webui", temp_root,
                            rust_repo=rust_repo, render_webui=render_webui,
                            verify_profile_ownership=verify_profile_ownership, expected_identity=expected_identity,
                            public_capture_path=public_capture_path)
+    if evidence is not None:
+        result["portableAbi"] = evidence
     return result
 
 
@@ -1696,8 +1801,8 @@ def main() -> int:
     parser.add_argument("--rust-repo", type=Path, help="Rust source for the full transfer fixture.")
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
-    parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos"))
-    parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86"))
+    parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos", "freebsd"))
+    parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86", "riscv64", "armv7", "i686"))
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
     parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
@@ -1706,8 +1811,8 @@ def main() -> int:
     parser.add_argument("--macos-universal2-sha256",
                         help="Select the Universal2 candidate JSON and DMG by the producer's exact DMG digest.")
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
-    parser.add_argument("--expected-harness-sha", help="Full harness revision for a Windows ARM64 replay or x86 proof.")
-    parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the Windows ARM64 or x86 package.")
+    parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained or newly ported package.")
+    parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the selected package.")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
     parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
@@ -1727,6 +1832,20 @@ def main() -> int:
         help="Check that the running packaged daemon rejects offline writers to its disposable profile.",
     )
     args = parser.parse_args()
+    arch = args.platform.lower()
+    portable_port = PORTABLE_PORTS.get((args.target_os, arch))
+    if portable_port is None and (args.target_os == "freebsd" or arch in {"riscv64", "armv7", "i686"}):
+        parser.error("Select a supported portable OS and CPU combination")
+    if portable_port is not None:
+        if args.target_os == "linux" and args.linux_libc != "gnu":
+            parser.error("The selected Linux CPU requires --linux-libc gnu")
+        if (platform.system().lower() != args.target_os or platform.machine().lower() not in portable_port.guest_machines
+                or struct.calcsize("P") * 8 != portable_port.elf_bits):
+            parser.error("Portable port qualification requires the matching OS, CPU and native userspace ABI")
+        if not args.report_path or args.report_path.exists() or args.report_path.is_symlink():
+            parser.error("Portable port qualification requires a fresh --report-path")
+        if not args.expected_harness_sha or not args.retained_package_sha256:
+            parser.error("Portable port qualification requires the harness SHA and archive digest")
     windows_x86 = args.platform == "x86"
     guest_timeout = args.windows_x86_http_timeout_seconds
     package_peer_timeout = args.windows_x86_use_package_peer_timeout
@@ -1771,25 +1890,25 @@ def main() -> int:
                 or (args.report_path is not None and args.failure_report_path.resolve() == args.report_path.resolve())):
             parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
-    if windows_x86:
-        rust_before = require_clean_git_source(args.rust_repo, label="Windows x86 package smoke Rust source")
+    if windows_x86 or portable_port is not None:
+        rust_before = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_before.revision != args.expected_source_sha:
-            raise RuntimeError("Windows x86 package smoke Rust checkout does not match --expected-source-sha")
+            raise RuntimeError("Package smoke Rust checkout does not match --expected-source-sha")
     stem = f"emulebb-rust-v{args.release_version}"
-    arch = args.platform.lower()
+    portable_asset = f"{stem}-{portable_port.asset_platform}.tar.zst" if portable_port is not None else None
     if args.expected_harness_sha is not None or args.retained_package_sha256 is not None:
         arm64 = (args.target_os, arch, platform.machine().lower()) in {
             ("windows", "arm64", "arm64"), ("windows", "arm64", "aarch64"),
         }
-        if not windows_x86 and (sys.platform != "win32" or not arm64):
+        if portable_port is None and not windows_x86 and (sys.platform != "win32" or not arm64):
             parser.error("Retained package replay requires native Windows ARM64")
         if (not args.expected_channel or not args.report_path
                 or args.expected_harness_sha != harness_before.revision
                 or not re.fullmatch(r"[0-9a-f]{64}", args.retained_package_sha256 or "")):
             parser.error("Retained package replay requires matching harness identity, digest, channel and report")
-        retained = args.release_dir / f"{stem}-windows-{arch}.zip"
+        retained = args.release_dir / (portable_asset or f"{stem}-windows-{arch}.zip")
         if not retained.is_file() or file_sha256(retained) != args.retained_package_sha256:
-            parser.error(f"Retained Windows {args.platform} package differs from its expected SHA-256")
+            parser.error("Retained package differs from its expected SHA-256")
     windows_host = _windows_host_identity() if windows_x86 else None
     if windows_host is not None and windows_host["nativeMachine"] == 0x014C and not _native_windows_10_x86(windows_host):
         parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
@@ -1797,11 +1916,12 @@ def main() -> int:
         parser.error("--windows-x86-http-timeout-seconds requires native Windows 10 x86")
     if package_peer_timeout and (windows_host is None or not _native_windows_10_x86(windows_host)):
         parser.error("--windows-x86-use-package-peer-timeout requires native Windows 10 x86")
+    application_arch = arch if portable_port is None else portable_port.application_arch
     expected_identity = None if args.expected_channel is None else {
-        "version": args.release_version, "build": "release", "platform": arch,
+        "version": args.release_version, "build": "release", "platform": application_arch,
         "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
     }
-    expected_target = "i686-pc-windows-msvc" if windows_x86 else None
+    expected_target = portable_port.target if portable_port is not None else ("i686-pc-windows-msvc" if windows_x86 else None)
     if args.verify_profile_ownership or args.capture_public_webui:
         from emule_test_harness.paths import get_workspace_output_root
 
@@ -1818,7 +1938,9 @@ def main() -> int:
     else:
         temporary = _temporary_root()
     with temporary as temp_root, _smoke_timeouts(guest_timeout, use_package_peer_timeout=package_peer_timeout):
-        if args.target_os == "windows":
+        if portable_asset is not None:
+            assets = [(portable_asset, _smoke_portable_archive)]
+        elif args.target_os == "windows":
             assets = [(f"{stem}-windows-{arch}.zip", _smoke_windows)]
         elif args.linux_install:
             package_arch = (("amd64" if arch == "x64" else "arm64") if args.linux_install == "deb"
@@ -1829,7 +1951,7 @@ def main() -> int:
         elif args.target_os == "linux" and args.linux_libc:
             package_arch = "amd64" if arch == "x64" else "arm64"
             expected_target = f"{'x86_64' if arch == 'x64' else 'aarch64'}-unknown-linux-{args.linux_libc}"
-            assets = [(f"{stem}-linux-{package_arch}-{args.linux_libc}.tar.zst", _smoke_linux_archive)]
+            assets = [(f"{stem}-linux-{package_arch}-{args.linux_libc}.tar.zst", _smoke_portable_archive)]
         elif args.target_os == "linux":
             deb_arch, image_arch = ("amd64", "x86_64") if arch == "x64" else ("arm64", "aarch64")
             assets = [(f"{stem}-linux-{deb_arch}.deb", _smoke_linux_deb),
@@ -1871,6 +1993,7 @@ def main() -> int:
                         **({"manifest": manifest} if installed_musl or basic_deb else {"rust_repo": args.rust_repo.resolve()}),
                         **({"basic_deb": True} if basic_deb else {}),
                         **({"verify_x86": True} if windows_x86 else {}),
+                        **({"portable_port": (portable_port, manifest)} if portable_port is not None else {}),
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
@@ -1884,7 +2007,7 @@ def main() -> int:
                         error.add_note(f"Could not retain the package smoke failure: {type(report_error).__name__}")
                 raise
             if (result.get("status") != "passed" or result.get("appVersion") != args.release_version or result.get("appBuild") != "release"
-                    or result.get("appPlatform") != arch
+                    or result.get("appPlatform") != application_arch
                     or (expected_identity is not None and
                         (result.get("appChannel") != args.expected_channel or
                          result.get("appSourceRevision") != args.expected_source_sha))):
@@ -1912,15 +2035,16 @@ def main() -> int:
     harness_after = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
     if harness_after.revision != harness_before.revision:
         raise RuntimeError("Package smoke harness revision changed during validation")
-    if windows_x86:
-        rust_after = require_clean_git_source(args.rust_repo, label="Windows x86 package smoke Rust source")
+    if windows_x86 or portable_port is not None:
+        rust_after = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_after.revision != args.expected_source_sha:
-            raise RuntimeError("Windows x86 package smoke Rust checkout changed during validation")
+            raise RuntimeError("Package smoke Rust checkout changed during validation")
     machine = platform.machine().lower()
     native_arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     native_os = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}.get(platform.system())
-    native = (_native_windows_10_x86(windows_host) if windows_host is not None
-              else (native_arch, native_os) == (arch, args.target_os))
+    native = (portable_port is not None
+              or (_native_windows_10_x86(windows_host) if windows_host is not None
+                  else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     report = {
         "schema": "emulebb.rust.package-smoke/3", "status": "passed", "sourceSha": args.expected_source_sha,
@@ -1939,7 +2063,7 @@ def main() -> int:
     report_json = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        with args.report_path.open("x" if windows_x86 else "w", encoding="utf-8") as stream:
+        with args.report_path.open("x" if windows_x86 or portable_port is not None else "w", encoding="utf-8") as stream:
             stream.write(report_json)
     print(report_json, end="")
     return 0
