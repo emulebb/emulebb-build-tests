@@ -5,6 +5,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from emule_test_harness import rust_openapi_responses
 from emule_test_harness.rust_openapi_responses import (
     get_openapi_operation_response_schema,
     get_openapi_response_schema,
@@ -18,6 +19,26 @@ from emule_test_harness.rust_openapi_responses import (
 def write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def test_openapi_yaml_reuses_parsing_without_hiding_edits_or_sharing_mutations(tmp_path, monkeypatch):
+    path = write(tmp_path / "contract.yaml", "openapi: 3.1.0\ninfo: {description: cached-initial}\n")
+    safe_load = rust_openapi_responses.yaml.safe_load
+    parsed = []
+
+    def parse(contents):
+        parsed.append(contents)
+        return safe_load(contents)
+
+    monkeypatch.setattr(rust_openapi_responses.yaml, "safe_load", parse)
+    left = load_openapi_document(path)
+    left["info"]["description"] = "caller edit"
+    assert load_openapi_document(path)["info"]["description"] == "cached-initial"
+    assert len(parsed) == 1
+
+    write(path, "openapi: 3.1.0\ninfo: {description: cached-updated}\n")
+    assert load_openapi_document(path)["info"]["description"] == "cached-updated"
+    assert len(parsed) == 2
 
 
 @pytest.mark.parametrize("path", ["/servers/operations/connect", "/servers/{serverId}/operations/connect"])

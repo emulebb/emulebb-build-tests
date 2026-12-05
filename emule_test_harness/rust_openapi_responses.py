@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +16,20 @@ OPENAPI_CONTRACT_PATH = resolve_rust_openapi_contract()
 JSON_MEDIA_TYPE = "application/json"
 
 
+@lru_cache(maxsize=4)
+def _parse_openapi_yaml(contents: str) -> object:
+    return yaml.safe_load(contents)
+
+
 def load_openapi_document(openapi_path: Path = OPENAPI_CONTRACT_PATH) -> dict[str, Any]:
     """Loads the OpenAPI document with the harness-pinned YAML parser."""
 
-    document = yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
+    # Read the file for every request so a replaced contract is always detected.
+    # Reuse parsing for identical contents and keep mutable documents independent.
+    document = _parse_openapi_yaml(openapi_path.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise RuntimeError(f"OpenAPI document is not an object: {openapi_path}")
-    return document
+    return deepcopy(document)
 
 
 def get_openapi_response_schema(response_name: str, openapi_path: Path = OPENAPI_CONTRACT_PATH) -> dict[str, Any]:
