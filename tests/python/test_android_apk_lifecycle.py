@@ -392,8 +392,8 @@ def test_older_case_contract_is_explicit_and_keeps_the_phone_permission_case(api
         assert subject.required_apk_cases(modern_api, universal_api28=True) == subject.required_apk_cases(modern_api)
 
 
-def payload(tmp_path, mutate=lambda value: None):
-    apk = tmp_path / "application.apk"
+def payload(tmp_path, mutate=lambda value: None, *, apk_basename="application.apk"):
+    apk = tmp_path / apk_basename
     apk.write_bytes(b"synthetic signed APK")
     value = {"schema": "emulebb.android.apk-package/2", "status": "passed",
              "source": {"emulebbRust": {"commit": SOURCE}}, "applicationId": subject.APPLICATION_ID,
@@ -433,10 +433,12 @@ def test_debug_smoke_admits_only_the_requested_abi_and_signer(tmp_path):
 
 @pytest.mark.parametrize("abi", ["armeabi-v7a", "x86"])
 def test_api28_32_bit_debug_admission_preserves_the_production_sdk_gate(tmp_path, abi):
-    digest = payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=[abi]))
+    basename = "emulebb-rust-v0.1.0-nightly-android-x86-debug.apk" if abi == "x86" else "application.apk"
+    digest = payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=[abi]), apk_basename=basename)
     options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
     admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, min_sdk=28, **options)
     assert admitted["minSdk"] == 28
+    assert Path(admitted["payloadPath"]).name == basename
     with pytest.raises(ValueError, match="SDK floor"):
         subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, **options)
     if abi == "x86":
