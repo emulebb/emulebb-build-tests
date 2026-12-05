@@ -11,6 +11,89 @@ from emule_test_harness.android_adb_failure import AdbOperationFailure
 SOURCE = "a" * 40
 
 
+def focused_windows(controls: str, *, display="0", window_type="TYPE_APPLICATION",
+                    focused="true", extra_windows="") -> str:
+    return (f'<displays><display id="{display}">'
+            f'<window type="{window_type}" focused="{focused}" active="false">'
+            f'<hierarchy rotation="0"><node package="{subject.APPLICATION_ID}">{controls}</node></hierarchy>'
+            f'</window>{extra_windows}</display></displays>')
+
+
+def app_control(name, text=""):
+    return (f'<node package="{subject.APPLICATION_ID}" resource-id="{subject.APPLICATION_ID}:id/{name}" '
+            f'text="{text}" enabled="true" bounds="[400,500][500,600]"/>')
+
+
+@pytest.mark.parametrize("fault", ["secondary-display", "two-displays", "no-focus", "duplicate-focus",
+                                  "foreign-node", "foreign-window-type", "duplicate-control", "missing-status"])
+def test_focused_app_selection_rejects_unsafe_windows(fault):
+    status = app_control("service_status", "Stopped")
+    options = {
+        "secondary-display": {"display": "1"},
+        "no-focus": {"focused": "false"},
+        "duplicate-focus": {"extra_windows": '<window focused="true" type="TYPE_SYSTEM"/>'},
+        "foreign-window-type": {"window_type": "TYPE_SYSTEM"},
+    }
+    if fault == "foreign-node":
+        status += '<node package="synthetic.private"/>'
+    elif fault == "duplicate-control":
+        status += status
+    elif fault == "missing-status":
+        status = app_control("api_key")
+    xml = focused_windows(status, **options.get(fault, {}))
+    if fault == "two-displays":
+        xml = xml.replace("</displays>", '<display id="0"/></displays>')
+    assert subject._focused_app_hierarchy(xml, require_service_status=True) is None
+
+
+@pytest.mark.parametrize("xml, error", [("<displays>", "malformed"), ("<hierarchy/>", "unexpected root"),
+                                      ("x" * 65537, "inspection bound")],
+                         ids=["malformed", "incorrect-root", "oversized"])
+def test_focused_app_selection_rejects_invalid_dumps(xml, error):
+    with pytest.raises(RuntimeError, match=error):
+        subject._focused_app_hierarchy(xml, require_service_status=True)
+
+
+def test_focused_window_is_fresh_and_only_production_inspection_can_use_it():
+    calls = []
+    foreign = '<hierarchy><node package="synthetic.private" text="foreign-private-text"/></hierarchy>'
+    selected = focused_windows(app_control("service_status", "Stopped") + app_control("start_service"),
+                               extra_windows='<window focused="false" type="TYPE_SYSTEM"/>')
+    file_contents = {}
+
+    def command(*args, **kwargs):
+        call = args[2:]
+        calls.append(call)
+        if call == ("shell", "wm", "size"):
+            return "Physical size: 1080x1920"
+        if call[:3] == ("shell", "rm", "-f"):
+            file_contents.pop(call[-1], None)
+        if call[:3] == ("shell", "uiautomator", "dump"):
+            assert call[-1] not in file_contents
+            if "--windows" in call:
+                assert kwargs == {"timeout": 15}
+            file_contents[call[-1]] = selected if "--windows" in call else foreign
+        if call[:2] == ("shell", "cat"):
+            return file_contents[call[-1]]
+        return ""
+
+    ui = subject.ProductionUi(command)
+    assert not ui.inspect() and ui.hierarchy_owner == "other"
+    assert not any("--windows" in call for call in calls)
+    ui.focused_window_fallback = True
+    assert ui.elements()[0]["package"] == "synthetic.private"
+    assert not any("--windows" in call for call in calls)
+    ui.click("start_service")
+    assert ui.focused_window_used and ui.hierarchy_owner == "owned"
+    assert sum("--windows" in call for call in calls) == 2
+    assert calls[-1] == ("shell", "input", "tap", "450", "550")
+
+    selected = focused_windows(app_control("service_status", "Stopped") + app_control("start_service"), focused="false")
+    with pytest.raises(subject.DeviceUiUnavailable):
+        ui.click("start_service")
+    assert sum(call[:3] == ("shell", "input", "tap") for call in calls) == 1
+
+
 def test_wait_state_reinspects_transient_absence_without_acting_on_unknown_ui(monkeypatch):
     calls = []
     clock = [0]
@@ -163,6 +246,63 @@ def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tm
         ('shell', 'pidof', subject.APPLICATION_ID)))
     assert sum(call[2:5] == ('shell', 'am', 'start') for call in peer.calls) == 1 + eligible
     assert 'private' not in json.dumps(result)
+
+
+@pytest.mark.parametrize("api, origin, channel, universal_api28, eligible", [
+    (36, "github-actions", "nightly", True, True),
+    (35, "github-actions", "nightly", True, False),
+    (37, "github-actions", "nightly", True, False),
+    (36, "github-actions", "development", True, False),
+    (36, "local-development", "nightly", True, False),
+    (36, "github-actions", "nightly", False, False),
+])
+def test_focused_window_recovery_only_admits_the_hosted_api36_nightly(
+        tmp_path, monkeypatch, api, origin, channel, universal_api28, eligible):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=universal_api28)
+    peer.api = api
+    admitted["origin"] = origin
+    admitted["buildIdentity"]["channel"] = channel
+    use_windows = False
+    marker = RuntimeError("sentinel after successful setup")
+    activity = subject.APPLICATION_ID + "/" + subject.APPLICATION_ID + ".MainActivity"
+    foreign = '<hierarchy><node package="synthetic.private"/></hierarchy>'
+    selected = focused_windows(app_control("service_status", "Stopped") + app_control("api_key", peer.key))
+
+    def command(*arguments, **kwargs):
+        nonlocal use_windows
+        result = peer.command(*arguments, **kwargs)
+        args = arguments[2:]
+        if args == ("shell", "dumpsys", "activity", "activities"):
+            return f"topResumedActivity=ActivityRecord{{a u0 {activity} t1}}"
+        if args == ("shell", "dumpsys", "window", "windows"):
+            return f"Window #0 Window{{a u0 {activity}}}:"
+        if args == ("shell", "dumpsys", "window", "policy"):
+            return "mKeyguardShowing=false"
+        if args == ("shell", "pidof", subject.APPLICATION_ID):
+            return "123"
+        if args[:3] == ("shell", "uiautomator", "dump"):
+            use_windows = "--windows" in args
+        if args[:2] == ("shell", "cat") and "/emulebb-apk-ui-" in args[-1]:
+            return selected if use_windows else foreign
+        if args[:1] == ("forward",) and "--remove" not in args:
+            raise marker
+        return result
+
+    with pytest.raises(RuntimeError if eligible else subject.DeviceUiUnavailable) as error:
+        subject.exercise(command, admitted, report_dir=tmp_path, universal_api28=universal_api28,
+                         peer_payload={}, qualify_file_links=True)
+    result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
+    assert any("--windows" in call for call in peer.calls) is eligible
+    assert peer.key not in json.dumps(result)
+    recovery = result["initialVisibilityRecovery"]
+    if eligible:
+        assert error.value is marker
+        assert recovery["focusedWindowFallbackUsed"] is True
+        assert recovery["appControlsReturned"] is True
+        assert result["failure"]["stage"] == "rest-forward"
+    else:
+        assert "focusedWindowFallbackUsed" not in recovery
+        assert result["failure"]["code"] == "app-not-visible"
 
 
 def test_startup_routes_distinguish_framework_state_kernel_state_and_unavailable():

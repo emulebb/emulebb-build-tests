@@ -24,6 +24,7 @@ SUPPORTED_ANDROID_APIS = frozenset({31, 32, 33, 34, 35, 36, 37})
 OLDER_ANDROID_APIS = frozenset({28, 29, 30})
 MIN_SCREEN_OFF_DWELL_SECONDS = 60
 MIN_SCREEN_OFF_SAMPLES = 3
+UI_DUMP_BYTE_LIMIT = 65536
 # WHY: Android's power dump can exceed the ADB output bound. Consume it on
 # device and emit only a closed state while pipefail preserves dump errors.
 # AOSP's two-space global field is distinct from unindented power-group fields.
@@ -215,15 +216,47 @@ def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_
     return {**value, "payloadPath": str(path)}
 
 
-def ui_elements(xml: str) -> list[dict[str, str]]:
-    """Parse a bounded transient hierarchy; callers must not retain its values."""
-    if len(xml.encode("utf-8")) > 65536:
+def _ui_tree(xml: str) -> ET.Element:
+    if len(xml.encode("utf-8")) > UI_DUMP_BYTE_LIMIT:
         raise RuntimeError("APK UI exceeds its inspection bound")
     try:
-        tree = ET.fromstring(xml)
+        return ET.fromstring(xml)
     except ET.ParseError:
         raise RuntimeError("APK UI dump is malformed") from None
-    return [dict(node.attrib) for node in tree.iter("node")]
+
+
+def ui_elements(xml: str) -> list[dict[str, str]]:
+    """Parse a bounded transient hierarchy; callers must not retain its values."""
+    return [dict(node.attrib) for node in _ui_tree(xml).iter("node")]
+
+
+def _focused_app_hierarchy(xml: str, *, require_service_status: bool) -> str | None:
+    tree = _ui_tree(xml)
+    if tree.tag != "displays":
+        raise RuntimeError("APK UI all-windows dump has an unexpected root")
+    displays = tree.findall("./display[@id='0']")
+    if len(displays) != 1:
+        return None
+    windows = list(displays[0].iter("window"))
+    if any(window.get("focused") not in {"true", "false"} for window in windows):
+        return None
+    focused = [window for window in windows if window.get("focused") == "true"]
+    if len(focused) != 1 or focused[0].get("type") != "TYPE_APPLICATION":
+        return None
+    hierarchies = focused[0].findall("hierarchy")
+    if len(hierarchies) != 1 or len(hierarchies[0].findall("node")) != 1:
+        return None
+    hierarchy = hierarchies[0]
+    nodes = list(hierarchy.iter("node"))
+    if any(node.get("package") != APPLICATION_ID for node in nodes):
+        return None
+    control_ids = [node.get("resource-id", "") for node in nodes
+                   if node.get("resource-id", "").startswith(APPLICATION_ID + ":id/")]
+    if not control_ids or len(control_ids) != len(set(control_ids)):
+        return None
+    if require_service_status and APPLICATION_ID + ":id/service_status" not in control_ids:
+        return None
+    return ET.tostring(hierarchy, encoding="unicode")
 
 
 def ui_nodes(xml: str) -> dict[str, dict[str, str]]:
@@ -518,7 +551,8 @@ def _initial_visibility_facts(shell) -> dict:
     return facts
 
 
-def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, observed_hierarchy) -> None:
+def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, observed_hierarchy,
+                               enable_focused_window=None) -> None:
     """Reacquire only the owned fresh activity once, before exercising service startup."""
     try:
         wait_state("Stopped")
@@ -537,6 +571,8 @@ def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, o
         recovery["attempted"] = True
         relaunch()
         recovery["relaunchCompleted"] = True
+        if owner == "other" and enable_focused_window is not None:
+            enable_focused_window()
         wait_state("Stopped")
         recovery["appControlsReturned"] = True
 
@@ -555,11 +591,13 @@ class ProductionUi:
         self.navigation_snapshot = {}
         self.pointer_scroll = None
         self.hierarchy_owner = None
+        self.focused_window_fallback = False
+        self.focused_window_used = False
 
     def shell(self, *args):
         return self.command(*self.prefix, "shell", *args)
 
-    def _hierarchy(self):
+    def _hierarchy(self, *, all_windows=False):
         from .android_adb_failure import AdbOperationFailure
 
         # WHY: AOSP DumpCommand can return success without writing a hierarchy
@@ -567,7 +605,11 @@ class ProductionUi:
         # invalidate it every time so an old screen cannot authorize a tap.
         for attempt in range(3):
             self.shell("rm", "-f", self.path)
-            self.shell("uiautomator", "dump", self.path)
+            if all_windows:
+                # AOSP waits up to ten seconds for idle before dumping.
+                self.command(*self.prefix, "shell", "uiautomator", "dump", "--windows", self.path, timeout=15)
+            else:
+                self.shell("uiautomator", "dump", self.path)
             try:
                 # The hierarchy can contain the visible credential. Keep it
                 # in memory and out of diagnostic artifacts.
@@ -579,7 +621,7 @@ class ProductionUi:
                     raise
                 time.sleep(0.25)
 
-    def _observe_hierarchy(self):
+    def _observe_hierarchy(self, *, allow_focused_window=False):
         """Classify package ownership in the current snapshot without retaining its values."""
         self.hierarchy_owner = None
         hierarchy = self._hierarchy()
@@ -591,6 +633,13 @@ class ProductionUi:
             self.hierarchy_owner = "owned" if len(packages) == 1 else "mixed"
         elif packages:
             self.hierarchy_owner = "other"
+        if allow_focused_window and self.focused_window_fallback and self.hierarchy_owner == "other":
+            selected = _focused_app_hierarchy(self._hierarchy(all_windows=True),
+                                              require_service_status=not self.focused_window_used)
+            if selected is not None:
+                self.hierarchy_owner = "owned"
+                self.focused_window_used = True
+                return selected, ui_elements(selected)
         return hierarchy, elements
 
     def inspect(self):
@@ -598,7 +647,7 @@ class ProductionUi:
         # snapshot, including an explicit unknown for missing or duplicate IDs.
         self.setup_observation = {"networkWait": {"state": "unavailable"}}
         self.navigation_snapshot = {"focusedControl": "unavailable"}
-        hierarchy, elements = self._observe_hierarchy()
+        hierarchy, elements = self._observe_hierarchy(allow_focused_window=True)
         owned_nodes = [node for node in elements if node.get("package") == APPLICATION_ID]
         focused = [node for node in owned_nodes if node.get("focused") == "true"]
         if len(focused) == 1:
@@ -918,6 +967,9 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         ui.hierarchy_owner = None
         shell("am", "start", "-W", "-S", "-n", APPLICATION_ID + "/.MainActivity")
 
+    def enable_focused_window():
+        ui.focused_window_fallback = True
+
     def prepare_fresh_guest_ui(*, initial=False):
         nonlocal setup_stage
         # WHY: sys.boot_completed does not imply a visible unlocked display.
@@ -1115,11 +1167,19 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         statuses = re.findall(r"(?m)^Status:\s*(ok|timeout|error)\s*$", launch) if isinstance(launch, str) else []
         initial_launch_result = statuses[0] if len(statuses) == 1 else "unavailable"
         setup_stage = "wait-stopped"
+        # These are the verified producer and boot inputs carried into the
+        # isolated emulator container by Builder.
+        use_focused_window = (api == 36 and universal_api28 and expected_runtime_abi == "x86_64"
+                              and payload.get("origin") == "github-actions"
+                              and payload["buildIdentity"]["channel"] == "nightly")
         try:
             _wait_for_initial_controls(wait_state, diagnostic_shell, relaunch_initial_activity,
-                recovery, observed_hierarchy=lambda: ui.hierarchy_owner)
+                recovery, observed_hierarchy=lambda: ui.hierarchy_owner,
+                enable_focused_window=enable_focused_window if use_focused_window else None)
         finally:
             if recovery.get("attempted"):
+                if ui.focused_window_fallback:
+                    recovery["focusedWindowFallbackUsed"] = ui.focused_window_used
                 result["initialVisibilityRecovery"] = recovery
         setup_stage = "read-api-key"
         key = find("api_key", enabled=True).get("text", "")
