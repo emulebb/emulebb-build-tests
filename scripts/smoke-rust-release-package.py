@@ -182,7 +182,8 @@ def _write_profile(
     }
     # FreeBSD supports normal OS routing. An explicit bind requires interface
     # pinning, which the product fails closed on FreeBSD.
-    if not sys.platform.startswith('freebsd'):
+    use_system_route = sys.platform.startswith('freebsd')
+    if not use_system_route:
         settings['network.p2p.bindIp'] = p2p_ip
     rust_client.write_rust_profile(
         profile,
@@ -193,6 +194,7 @@ def _write_profile(
         server_endpoint=f'127.0.0.1:{runtime_server_port}',
         replace_servers=True,
         local_only_discovery=True,
+        use_system_route=use_system_route,
         settings=settings,
     )
 

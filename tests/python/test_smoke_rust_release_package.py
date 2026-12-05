@@ -35,6 +35,7 @@ def test_smoke_profile_uses_normal_routing_on_freebsd(tmp_path, monkeypatch, hos
                          runtime_server_port=10004, p2p_ip="192.0.2.10")
 
     assert captured["settings"].get("network.p2p.bindIp") == bind_ip
+    assert captured["use_system_route"] is (bind_ip is None)
     assert captured["local_only_discovery"] is True
     assert captured["server_endpoint"] == "127.0.0.1:10004"
 

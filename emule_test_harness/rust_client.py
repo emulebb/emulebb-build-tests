@@ -141,6 +141,7 @@ def write_rust_profile(
     server_entry: dict[str, object] | None = None, replace_servers: bool = False,
     kad_bootstrap_nodes: list[str] | None = None, local_only_discovery: bool = False,
     local_kad_seed: kad_nodes.BootstrapContact | None = None,
+    use_system_route: bool = False,
 ) -> None:
     """Prepare current canonical settings and separately owned discovery resources.
 
@@ -168,8 +169,16 @@ def write_rust_profile(
             values["network.kadEnabled"] = False
     if server_endpoint is not None:
         bound = values.get("network.p2p.bindIp") or values.get("network.p2p.bindInterface")
-        if not bound or not values.get("network.p2p.tcpPort") or not values.get("network.p2p.udpPort"):
+        if use_system_route:
+            if (bound or not local_only_discovery or not replace_servers or server_entry is not None
+                    or server_endpoint.rpartition(":")[0] != "127.0.0.1"
+                    or kad_bootstrap_nodes or values.get("network.autoConnect") or values.get("network.nat.enabled")):
+                raise ValueError("System routing requires an isolated ED2K fixture with a loopback server")
+        if ((not bound and not use_system_route)
+                or not values.get("network.p2p.tcpPort") or not values.get("network.p2p.udpPort")):
             raise ValueError("ED2K fixture requires explicit binding and shared TCP/UDP ports")
+    elif use_system_route:
+        raise ValueError("System routing requires a loopback ED2K fixture endpoint")
     if server_entry is not None:
         if server_endpoint is None or "host" not in server_entry or "port" not in server_entry:
             raise ValueError("Server fixture requires its endpoint, host and port")
