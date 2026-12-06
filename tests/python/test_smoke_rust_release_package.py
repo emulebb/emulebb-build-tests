@@ -640,6 +640,50 @@ def test_failure_diagnostics_survive_profile_cleanup(monkeypatch, tmp_path):
     assert "native error context" in error.__notes__[1]
 
 
+def test_transfer_persistence_diagnostics_keep_only_current_process_counters(tmp_path):
+    log = tmp_path / "daemon.log"
+    usage = (" INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
+             "occupied_workers=0 peak_charged_bytes=12000 peak_occupied_workers=4\n")
+    log.write_text(
+        "2026-12-06T00:00:00Z" + usage +
+        '2026-12-06T00:00:00Z INFO transfer_persistence: transfer persistence refusals '
+        'stage="admission" cause="worker_limit" count=999\n' +
+        smoke.DAEMON_START_MARKER + "\n" +
+        "2026-12-06T00:01:00Z" + usage +
+        '2026-12-06T00:01:00Z INFO transfer_persistence: transfer persistence refusals '
+        'stage="admission" cause="transient_bytes" count=4\n' +
+        '2026-12-06T00:01:00Z INFO transfer_persistence: transfer persistence refusals '
+        'stage="upload_read" cause="durable_work_waiting" count=7\n' +
+        "2026-12-06T00:01:00Z WARN unrelated: private-example.invalid\n",
+        encoding="utf-8",
+    )
+    error = RuntimeError("parallel telemetry failed")
+    error.package_smoke_diagnostics = {"phase": "parallel-transfer-completion"}
+    smoke._attach_transfer_persistence(error, "leecher", log)
+    assert error.package_smoke_diagnostics == {
+        "phase": "parallel-transfer-completion",
+        "transferPersistence": {"leecher": {
+            "chargedBytes": 0, "occupiedWorkers": 0, "peakChargedBytes": 12000, "peakOccupiedWorkers": 4,
+            "refusals": [{"stage": "admission", "cause": "transient_bytes", "count": 4},
+                         {"stage": "upload_read", "cause": "durable_work_waiting", "count": 7}],
+        }},
+    }
+    assert "private-example.invalid" not in error.__notes__[0] and "999" not in error.__notes__[0]
+
+
+def test_missing_current_shutdown_does_not_reuse_earlier_persistence_statistics(tmp_path):
+    log = tmp_path / "daemon.log"
+    log.write_text(
+        "2026-12-06T00:00:00Z INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
+        "occupied_workers=0 peak_charged_bytes=12000 peak_occupied_workers=4\n"
+        + smoke.DAEMON_START_MARKER + "\n",
+        encoding="utf-8",
+    )
+    error = RuntimeError("new daemon failed before orderly shutdown")
+    smoke._attach_transfer_persistence(error, "leecher", log)
+    assert not hasattr(error, "package_smoke_diagnostics")
+
+
 def test_failure_diagnostics_preserve_original_error_when_sources_unavailable(monkeypatch, tmp_path):
     def unavailable(*args):
         raise RuntimeError("daemon stopped")

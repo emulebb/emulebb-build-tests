@@ -54,6 +54,7 @@ from emule_test_harness.scripted_actions import file_digests  # noqa: E402
 from emule_test_harness.transfer_diagnostic_evidence import normalize_ed2k_hash  # noqa: E402
 
 API_KEY = "native-package-smoke-secret-0001"
+DAEMON_START_MARKER = "--- packaged daemon start ---"
 HTTP_TIMEOUT_SECONDS = ContextVar("package_smoke_http_timeout_seconds", default=3)
 USE_PACKAGE_PEER_TIMEOUT = ContextVar("package_smoke_use_package_peer_timeout", default=False)
 WEBUI_TITLE = "eMuleBB WebUI"
@@ -240,11 +241,13 @@ def _write_profile(
 def _start_daemon(binary: Path, profile: Path, log_path: Path) -> tuple[subprocess.Popen[str], TextIO]:
     log = log_path.open("a", encoding="utf-8")
     try:
+        log.write(DAEMON_START_MARKER + "\n")
+        log.flush()
         process = subprocess.Popen(
             [str(binary), "--profile", str(profile)],
             stdout=log,
             stderr=subprocess.STDOUT,
-            env={**os.environ, "RUST_LOG": "warn,emulebb_core::download_preparation=debug"},
+            env={**os.environ, "RUST_LOG": "warn,emulebb_core::download_preparation=debug,transfer_persistence=info"},
             text=True,
         )
     except Exception:
@@ -656,6 +659,7 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
     sources = [{"url": first_url, "port": first_port, "process": first_process,
                 "logPath": temp_root / "seeder.log"}]
     cleanup = ExitStack()
+    failed_startup = None
     try:
         for index in range(1, PARALLEL_DOWNLOAD_COUNT):
             root = temp_root / f"parallel-source-{index:02d}"
@@ -678,6 +682,7 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
                 stage = "ed2k-connect"
                 request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
             except Exception as error:
+                failed_startup = (error, index, log_path)
                 error.package_smoke_diagnostics = {
                     "phase": "parallel-source-startup", "peerOrdinal": index, "stage": stage,
                 }
@@ -692,6 +697,9 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
         yield sources
     finally:
         cleanup.close()
+        if failed_startup is not None:
+            error, index, log_path = failed_startup
+            _attach_transfer_persistence(error, f"parallel-source-{index:02d}", log_path)
 
 
 def _parallel_download_proof(
@@ -1023,6 +1031,7 @@ def _smoke_binary(
     seeder_process: subprocess.Popen[str] | None = None
     leecher_process: subprocess.Popen[str] | None = None
     log_handles: list[TextIO] = []
+    failure = None
     try:
         seeder_process, seeder_log = _start_daemon(binary, seeder_profile, seeder_log_path)
         leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path)
@@ -1213,6 +1222,7 @@ def _smoke_binary(
             "localDownload": {**local_download, "gracefulShutdowns": 3},
         }
     except Exception as error:
+        failure = error
         # Preserve bounded diagnostics before temporary profiles are removed.
         # REST operation errors can contain less context than the daemon logs.
         for name, base_url, log_path in (
@@ -1227,9 +1237,61 @@ def _smoke_binary(
         for handle in log_handles:
             if not handle.closed:
                 handle.close()
+        if failure is not None:
+            _attach_transfer_persistence(failure, "seeder", seeder_log_path)
+            _attach_transfer_persistence(failure, "leecher", leecher_log_path)
         if os.name == "nt":
             # The Windows loader can briefly retain the just-stopped EXE.
             time.sleep(1)
+
+
+def _attach_transfer_persistence(error: Exception, peer: str, log_path: Path) -> None:
+    """Keep numeric shutdown counters without copying daemon log text."""
+    try:
+        with log_path.open("rb") as stream:
+            offset = max(0, stream.seek(0, os.SEEK_END) - 64 * 1024)
+            stream.seek(offset)
+            tail = stream.read(64 * 1024)
+    except OSError:
+        return
+    if offset:
+        tail = tail.partition(b"\n")[2]
+    text = re.sub(r"\x1b\[[0-9;]*m", "", tail.decode("utf-8", errors="replace"))
+    usage = None
+    refusals = {}
+    for line in text.splitlines():
+        if line == DAEMON_START_MARKER:
+            usage = None
+            refusals.clear()
+            continue
+        match = re.search(
+            r"\btransfer_persistence: transfer persistence usage charged_bytes=([0-9]{1,20}) "
+            r"occupied_workers=([0-9]{1,20}) peak_charged_bytes=([0-9]{1,20}) "
+            r"peak_occupied_workers=([0-9]{1,20})\s*$", line,
+        )
+        if match:
+            usage = dict(zip(("chargedBytes", "occupiedWorkers", "peakChargedBytes", "peakOccupiedWorkers"),
+                             map(int, match.groups()), strict=True))
+            refusals.clear()
+        match = re.search(
+            r"\btransfer_persistence: transfer persistence refusals "
+            r'stage="?(admission|publication|upload_read)"? '
+            r'cause="?(worker_limit|transient_bytes|resident_workers|filesystem_workers|filesystem_bytes|'
+            r'upload_bytes|memory_pressure|durable_work_waiting|request_limit)"? count=([0-9]{1,20})\s*$', line,
+        )
+        if match and usage is not None:
+            stage, cause, count = match.groups()
+            refusals[stage, cause] = int(count)
+    if usage is None:
+        return
+    diagnostics = getattr(error, "package_smoke_diagnostics", {"phase": "packaged-lifecycle"})
+    summary = {
+        **usage, "refusals": [{"stage": stage, "cause": cause, "count": count}
+                            for (stage, cause), count in sorted(refusals.items())],
+    }
+    diagnostics.setdefault("transferPersistence", {})[peer] = summary
+    error.package_smoke_diagnostics = diagnostics
+    error.add_note(f"{peer} transfer persistence: {json.dumps(summary, sort_keys=True)}")
 
 
 def _attach_failure_diagnostics(error: Exception, name: str, base_url: str, log_path: Path,
