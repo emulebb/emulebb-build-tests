@@ -65,6 +65,12 @@ PARALLEL_DOWNLOAD_COUNT = 16
 PARALLEL_PAYLOAD_BYTES = 4 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT_BYTES_PER_SECOND = 64 * 1024
 PARALLEL_START_ATTEMPTS = 5
+PARALLEL_SOURCE_PROBE_LIMIT = 8
+DOWNLOAD_SOURCE_STATES = {
+    "downloading", "onqueue", "connected", "connecting", "waitcallback", "waitcallbackkad",
+    "reqhashset", "noneededparts", "toomanyconns", "toomanyconnskad", "lowtolowip",
+    "banned", "error", "none", "remotequeuefull", "remembered", "unknown",
+}
 
 
 class PortablePort(NamedTuple):
@@ -810,6 +816,50 @@ def _create_parallel_job(base_url: str, body: dict, *, file_hash: str, attempts:
             return job_id
 
 
+def _parallel_source_inventory(base_url: str, unfinished: set[str], fixtures: list[dict],
+                               sources: list[dict], p2p_ip: str) -> list[dict]:
+    """Capture one bounded source page per unfinished job after a failed run."""
+    results = []
+    # WHY: failure diagnostics must finish while all source peers are still live.
+    timeout = HTTP_TIMEOUT_SECONDS.set(3)
+    try:
+        for fixture in fixtures:
+            job_id = fixture["jobId"]
+            if job_id not in unfinished:
+                continue
+            index = fixture["sourceIndex"]
+            result = {"jobId": job_id, "sourceIndex": index}
+            results.append(result)
+            try:
+                document = request_document(
+                    base_url, "GET", f"/api/v1/downloads/{job_id}/sources?limit={PARALLEL_SOURCE_PROBE_LIMIT}", API_KEY,
+                )
+                rows, has_more = document["data"], document["meta"].get("hasMore")
+                if (not isinstance(rows, list) or len(rows) > PARALLEL_SOURCE_PROBE_LIMIT
+                        or any(not isinstance(row, dict) for row in rows) or type(has_more) is not bool):
+                    raise RuntimeError("Unexpected source page shape")
+            except Exception as error:
+                result["errorType"] = type(error).__name__
+                continue
+            fixture_sources = []
+            for row in rows:
+                if (row.get("address"), row.get("port")) != (p2p_ip, sources[index]["port"]):
+                    continue
+                state = row.get("downloadState")
+                if not isinstance(state, str) or state not in DOWNLOAD_SOURCE_STATES:
+                    state = "unknown"
+                fixture_sources.append({
+                    "state": state,
+                    **{key: row[key] for key in ("queueRank", "availableParts", "downloadRateBytesPerSecond")
+                       if type(row.get(key)) is int and row[key] >= 0},
+                    **({"lowId": row["lowId"]} if type(row.get("lowId")) is bool else {}),
+                })
+            result.update(sourceRows=len(rows), hasMore=has_more, fixtureSources=fixture_sources)
+    finally:
+        HTTP_TIMEOUT_SECONDS.reset(timeout)
+    return results
+
+
 def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_base_url: str,
                             p2p_ip: str, incoming: Path, leecher_process: subprocess.Popen[str]) -> dict:
     """Observe admission and verify every delivered byte across independent peers."""
@@ -926,6 +976,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                  description="parallel package transfers", retry_exceptions=())
     except Exception as error:
         app_probe = None
+        source_inventory = []
         if isinstance(error, TimeoutError):
             # WHY: this endpoint has no persistence reads. Distinguish a slow
             # status request from a listener that cannot answer a basic read.
@@ -934,6 +985,11 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                 app_probe = {"status": "responded"}
             except Exception as probe_error:
                 app_probe = {"status": "failed", "errorType": type(probe_error).__name__}
+            if app_probe["status"] == "responded":
+                unfinished = {row["id"] for row in latest_progress.get("jobs", [])
+                              if row["id"] is not None and row["state"] != "completed"}
+                source_inventory = _parallel_source_inventory(leecher_base_url, unfinished, fixtures, sources, p2p_ip)
+                error.add_note("Parallel source entries: " + json.dumps(source_inventory, sort_keys=True))
         error.package_smoke_diagnostics = {
             "phase": "parallel-transfer-completion",
             "elapsedSeconds": round(time.monotonic() - completion_started, 3),
@@ -941,6 +997,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "sourceFixtures": fixtures,
             "latestJobs": latest_progress.get("jobs", []),
             "appProbe": app_probe,
+            "parallelSourceEntries": source_inventory,
             "lastRead": {key: read_attempts[-1][key] for key in ("path", "attempt", "errorType", "httpStatus")
                          if key in read_attempts[-1]} if read_attempts else None,
         }

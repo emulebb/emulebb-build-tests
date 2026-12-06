@@ -21,6 +21,46 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_stalled_source_diagnostics_capture_only_bounded_fixture_state(monkeypatch):
+    calls = []
+
+    def request(_url, method, path, _key):
+        assert smoke.HTTP_TIMEOUT_SECONDS.get() == 3
+        calls.append((method, path))
+        if "/3/" in path:
+            raise TimeoutError("private endpoint")
+        if "/4/" in path:
+            return {"data": [{}] * 9, "meta": {"hasMore": True}}
+        return {
+            "data": [
+                {"address": "192.0.2.1", "port": 1001, "downloadState": "remembered", "queueRank": 2,
+                 "availableParts": 1, "downloadRateBytesPerSecond": 0, "lowId": False, "userName": "private"},
+                {"address": "192.0.2.2", "port": 1001, "downloadState": "downloading"},
+                {"address": "192.0.2.1", "port": 1001, "downloadState": ["private"]},
+            ],
+            "meta": {"hasMore": False},
+        }
+
+    monkeypatch.setattr(smoke, "request_document", request)
+    fixtures = [{"jobId": str(i + 1), "sourceIndex": i} for i in range(4)]
+    sources = [{"port": 1000 + i} for i in range(4)]
+    timeout = smoke.HTTP_TIMEOUT_SECONDS.set(20)
+    try:
+        result = smoke._parallel_source_inventory("http://127.0.0.1:20017", {"2", "3", "4"},
+                                                  fixtures, sources, "192.0.2.1")
+        assert smoke.HTTP_TIMEOUT_SECONDS.get() == 20
+    finally:
+        smoke.HTTP_TIMEOUT_SECONDS.reset(timeout)
+    assert calls == [("GET", f"/api/v1/downloads/{id}/sources?limit=8") for id in (2, 3, 4)]
+    assert result == [
+        {"jobId": "2", "sourceIndex": 1, "sourceRows": 3, "hasMore": False, "fixtureSources": [
+            {"state": "remembered", "queueRank": 2, "availableParts": 1,
+             "downloadRateBytesPerSecond": 0, "lowId": False}, {"state": "unknown"}]},
+        {"jobId": "3", "sourceIndex": 2, "errorType": "TimeoutError"},
+        {"jobId": "4", "sourceIndex": 3, "errorType": "RuntimeError"},
+    ]
+
+
 def test_portable_archive_rejects_duplicate_members(tmp_path):
     archive_bytes = io.BytesIO()
     with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
