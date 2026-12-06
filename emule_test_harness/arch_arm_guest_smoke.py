@@ -36,6 +36,7 @@ KERNEL_CONFIG = {
     "CONFIG_DEVTMPFS_MOUNT=y", "CONFIG_ARM_GIC_V3=y", "CONFIG_ARM_PSCI_FW=y",
 }
 GUEST_TIMEOUT_SECONDS = {"kvm": 720, "tcg": 2400}
+FULL_GUEST_TIMEOUT_SECONDS = {"kvm": 2100, "tcg": 3600}
 FULL_LOCAL_TIMEOUT_SECONDS = 5400
 
 
@@ -201,8 +202,10 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         # Serial evidence stays below the workspace output root even when the
         # local VM disks use another filesystem.
         command[command.index("-serial") + 1] = f"file:{output / 'arch-arm-console.log'}"
-        timeout = (FULL_LOCAL_TIMEOUT_SECONDS if args.local_tcg_work_dir is not None and args.rust_repo is not None
-                   else GUEST_TIMEOUT_SECONDS[args.accel])
+        timeout = GUEST_TIMEOUT_SECONDS[args.accel]
+        if args.rust_repo is not None:
+            timeout = (FULL_LOCAL_TIMEOUT_SECONDS if args.local_tcg_work_dir is not None
+                       else FULL_GUEST_TIMEOUT_SECONDS[args.accel])
         subprocess.run(command, cwd=work, check=True,
                        timeout=timeout, stdin=subprocess.DEVNULL)
         if _read_guest_file(work, "guest.exit").strip() != "0":
