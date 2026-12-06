@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import subprocess
 import sys
 import urllib.request
@@ -67,6 +68,79 @@ def test_sha256_file(tmp_path: Path) -> None:
     payload.write_bytes(b"same-image-input")
 
     assert module.sha256_file(payload) == hashlib.sha256(b"same-image-input").hexdigest()
+
+
+@pytest.fixture
+def provider_authority():
+    module = load_module().gluetun_release_evidence
+    authority = {
+        "schema": module.AUTHORITY_SCHEMA, "provider": "hide.me", "transport": "openvpn",
+        "releaseVersion": "0.1.0-beta.2.nightly.20261206.g1881bf51", "sourceSha": "a" * 40,
+        "platform": "linux/amd64", "image": module.PUBLIC_IMAGE + "sha256:" + "b" * 64,
+        "imageConfigDigest": "sha256:" + "c" * 64,
+        "gluetunImage": "qmcgaw/gluetun:v3.41.3@sha256:" + "d" * 64, "dnsEndpoint": "9.9.9.9:53",
+        **{name: str(index) * 64 for index, name in enumerate(module.AUTHORITY_DIGESTS, 1)},
+    }
+    return module, module.check_authority(authority)
+
+
+@pytest.mark.parametrize("change", [None, {"archive_sha256": "a" * 64}, {"compose_sha256": "a" * 64},
+                                    {"image": "ghcr.io/emulebb/emulebb-rust:nightly"},
+                                    {"image": "127.0.0.1:99999/emulebb/emulebb-rust@" + "sha256:" + "b" * 64},
+                                    {"gluetun_image": "qmcgaw/gluetun:latest"},
+                                    {"dns": "1.1.1.1:53"}, {"has_override": True}])
+def test_provider_release_inputs_require_exact_bundle_image_and_dns(provider_authority, change):
+    module, authority = provider_authority
+    values = {
+        "archive_sha256": authority["archiveSha256"], "compose_sha256": authority["composeSha256"],
+        "image": authority["image"].replace("ghcr.io", "127.0.0.1:32779"),
+        "gluetun_image": authority["gluetunImage"], "dns": authority["dnsEndpoint"], "has_override": False,
+    }
+    if change is None:
+        module.verify_inputs(authority, **values)
+    else:
+        with pytest.raises(ValueError, match="exact release archive"):
+            module.verify_inputs(authority, **{**values, **change})
+
+
+@pytest.mark.parametrize("field,value", [(None, None), ("sourceRevision", "e" * 40),
+                                         ("platform", "arm64"), ("build", "debug")])
+def test_provider_release_depends_on_running_app_identity(provider_authority, field, value):
+    module, authority = provider_authority
+    app = {"name": "eMuleBB", "apiVersion": "v1", "version": authority["releaseVersion"], "build": "release",
+           "sourceRevision": authority["sourceSha"], "platform": "x64", "lifecycle": {"state": "running"}}
+    args = {"image_id": authority["imageConfigDigest"], "platform": "linux/amd64"}
+    if field is None:
+        module.verify_app(authority, **args, app=app)
+        with pytest.raises(RuntimeError, match="OCI config"):
+            module.verify_app(authority, **{**args, "image_id": "sha256:" + "0" * 64}, app=app)
+    else:
+        with pytest.raises(RuntimeError, match="exact release daemon"):
+            module.verify_app(authority, **args, app={**app, field: value})
+
+
+@pytest.mark.parametrize("fault", [None, {"offTunnelPacketCount": 1}, {"offTunnelPacketCount": False},
+                                    {"releaseIdentityVerified": False}, {"cleanTeardown": False},
+                                    {"captureSensorPositive": False}, {"recoveryAccounting": {"passed": False}}])
+def test_public_provider_receipt_checks_live_results_and_allowlists_output(provider_authority, fault):
+    module, authority = provider_authority
+    private = {
+        **dict.fromkeys(module.PRIVATE_CHECKS, True), "status": "passed", "offTunnelPacketCount": 0,
+        "gluetunImage": authority["gluetunImage"], "freshComposeProfileDns": authority["dnsEndpoint"],
+        "releaseIdentityVerified": True, "tunnelFailureAccounting": {"passed": True},
+        "recoveryAccounting": {"passed": True, "endpoint": "private-must-not-leak"},
+        "preFailureStatus": {"host": "private-must-not-leak"},
+        "compose": "/private/private-must-not-leak", "offTunnelPcap": "private-must-not-leak.pcap",
+    }
+    if fault:
+        with pytest.raises(RuntimeError, match="routed traffic, isolation, recovery and clean teardown"):
+            module.public_receipt(authority, {**private, **fault})
+    else:
+        proof = module.public_receipt(authority, private)
+        assert "private-must-not-leak" not in json.dumps(proof)
+        assert set(proof) == set(authority) | {"status", "checks", "offTunnelPacketCount"}
+        assert proof["schema"] == module.PROOF_SCHEMA
+        assert proof["offTunnelPacketCount"] == 0
 
 
 def test_isolated_gluetun_compose_is_pinned_and_secret_safe() -> None:

@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness import (
+    gluetun_release_evidence,
     nat_live_matrix,
     rust_client,
     server_failure_accounting,
@@ -187,6 +188,10 @@ def main() -> int:
         "--compose-dns",
         help="DNS endpoint to seed through the packaged Compose fresh-profile initializer.",
     )
+    parser.add_argument("--release-proof-authority", type=Path,
+                        help="Independently selected exact Nightly image and Compose identities.")
+    parser.add_argument("--public-proof", type=Path,
+                        help="Write an allowlisted receipt after the private provider test passes.")
     parser.add_argument(
         "--nat-matrix",
         action="store_true",
@@ -207,6 +212,8 @@ def main() -> int:
         help="Explicit VPN IGD URL or IPv4 address used for strict MiniUPnPc cases.",
     )
     args = parser.parse_args()
+    if (args.release_proof_authority is None) != (args.public_proof is None):
+        parser.error("--release-proof-authority and --public-proof must be provided together")
     if not args.archive.is_file() or not args.compose.is_file():
         raise RuntimeError("the OCI archive and Compose file must exist")
     if args.compose_override and not args.compose_override.is_file():
@@ -217,6 +224,9 @@ def main() -> int:
     pcap = args.report.with_suffix(".off-tunnel.pcap")
     if args.report.exists() or pcap.exists():
         raise RuntimeError("refusing to overwrite an existing proof report or packet capture")
+    if args.public_proof and (args.public_proof.exists() or args.public_proof.is_symlink()
+                             or args.public_proof.resolve() in {args.report.resolve(), pcap.resolve()}):
+        raise RuntimeError("the public receipt requires a new path separate from the private evidence")
     expected_executable_sha256 = (args.expected_executable_sha256 or "").lower()
     if expected_executable_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_executable_sha256):
         raise RuntimeError("--expected-executable-sha256 must be a lowercase SHA-256 digest")
@@ -251,6 +261,15 @@ def main() -> int:
     if args.compose_override:
         report["composeOverride"] = str(args.compose_override.resolve())
         report["composeOverrideSha256"] = sha256_file(args.compose_override)
+    release_authority = None
+    if args.release_proof_authority:
+        release_authority = gluetun_release_evidence.check_authority(
+            json.loads(args.release_proof_authority.read_text(encoding="utf-8")))
+        gluetun_release_evidence.verify_inputs(
+            release_authority, archive_sha256=report["archiveSha256"], compose_sha256=report["composeSha256"],
+            image=args.image, gluetun_image=args.expected_gluetun_image,
+            dns=args.compose_dns, has_override=args.compose_override is not None,
+        )
     started = False
     evidence_checks_passed = False
     try:
@@ -336,6 +355,12 @@ def main() -> int:
                 raise RuntimeError("The packaged Compose initializer did not seed the expected DNS")
             report["freshComposeProfileDns"] = args.compose_dns
         status = request_json("http://127.0.0.1:20017/api/v1/status", api_key)
+        if release_authority:
+            image_id = docker("inspect", "--format", "{{.Image}}", rust).stdout.strip()
+            platform = docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image_id).stdout.strip()
+            app = response_data(request_json("http://127.0.0.1:20017/api/v1/app", api_key))
+            gluetun_release_evidence.verify_app(release_authority, image_id=image_id, platform=platform, app=app)
+            report["releaseIdentityVerified"] = True
         report["tunnelHealthy"] = True
         report["p2pInterfacePinned"] = True
         report["webuiAndRest"] = True
@@ -659,8 +684,19 @@ def main() -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
                                encoding="utf-8")
-        print(json.dumps({key: value for key, value in report.items()
-                          if key not in ("preFailureStatus", "containerLogTail")}, sort_keys=True))
+        if release_authority:
+            if report["status"] == "passed":
+                proof = gluetun_release_evidence.public_receipt(release_authority, report)
+                args.public_proof.parent.mkdir(parents=True, exist_ok=True)
+                with args.public_proof.open("x", encoding="utf-8", newline="\n") as target:
+                    json.dump(proof, target, indent=2, sort_keys=True)
+                    target.write("\n")
+                print(json.dumps(proof, sort_keys=True))
+            else:
+                print(json.dumps({"schema": gluetun_release_evidence.PROOF_SCHEMA, "status": "failed"}))
+        else:
+            print(json.dumps({key: value for key, value in report.items()
+                              if key not in ("preFailureStatus", "containerLogTail")}, sort_keys=True))
     return 0 if report["status"] == "passed" else 1
 
 
