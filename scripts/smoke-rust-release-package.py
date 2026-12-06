@@ -1779,7 +1779,8 @@ def _audit_installed_deb(asset: Path, temp_root: Path, system_root: Path, *, man
 
 
 def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | None = None, basic_deb: bool = False,
-                           system_root: Path = Path("/"), **options) -> dict[str, object]:
+                           full_installed_musl: bool = False, system_root: Path = Path("/"),
+                           **options) -> dict[str, object]:
     """Inside a disposable guest, exercise the installed binary and preserve profile data."""
     root = system_root / "usr/lib/emulebb-rust"
     registered = system_root / "usr/bin/emulebb-rust"
@@ -1797,6 +1798,8 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
     else:
         raise ValueError("Installed Linux smoke requires a DEB, RPM, Arch package, or Alpine APK.")
     distro = {"pacman": "arch", "apk": "alpine"}.get(manager)
+    if full_installed_musl and not distro:
+        raise ValueError("Full installed musl smoke requires an Arch package or Alpine APK.")
     if distro and (manifest is None or manifest.get("format") != distro
                    or platform.freedesktop_os_release()["ID"] != _musl_guest_id(distro, platform.machine())
                    or manifest.get("target") != f"{platform.machine()}-unknown-linux-musl"):
@@ -1818,21 +1821,29 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
         raise RuntimeError("Installed native package startup requires exact release identity.")
     subprocess.run([manager, *install, str(asset.resolve())], check=True, timeout=300)
     try:
+        package_audit = None
         if distro or basic_deb:
             if basic_deb:
                 package_audit = _audit_installed_deb(asset, temp_root, system_root, manifest=manifest,
                                                      os_release=os_release, machine=machine)
             else:
                 package_audit = _audit_installed_musl(manifest, distro, system_root=system_root)
+        if basic_deb or (distro and not full_installed_musl):
             result = _smoke_basic_startup(registered, root / "webui", temp_root, options["expected_identity"])
-            result["installedPackageAudit"] = package_audit
         else:
             result = _smoke_binary(registered, root / "webui", temp_root, **options)
+        if package_audit is not None:
+            result["installedPackageAudit"] = package_audit
         profiles = {path: file_sha256(path) for path in temp_root.rglob("emulebb-rust-metadata.db")}
         if not profiles:
             raise RuntimeError("Installed lifecycle did not create a profile database.")
         retained_profiles = profiles.copy()
-        if distro or basic_deb:
+        if full_installed_musl:
+            settings = list(temp_root.rglob(rust_client.RUST_PROFILE_SETTINGS_FILE))
+            if not settings:
+                raise RuntimeError("Installed musl lifecycle did not create profile settings.")
+            retained_profiles.update({path: file_sha256(path) for path in settings})
+        elif distro or basic_deb:
             config = temp_root / "profile" / rust_client.RUST_PROFILE_SETTINGS_FILE
             retained_profiles[config] = file_sha256(config)
     finally:
@@ -1997,6 +2008,8 @@ def main() -> int:
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
     parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
+    parser.add_argument("--full-installed-musl", action="store_true",
+                        help="Run the full transfer lifecycle on an installed native Arch or Alpine package.")
     parser.add_argument("--basic-deb-sha256",
                         help="Run schema-independent DEB install smoke against an independently selected package digest.")
     parser.add_argument("--macos-universal2-sha256",
@@ -2069,7 +2082,9 @@ def main() -> int:
         if args.report_path is None or args.report_path.exists() or args.report_path.is_symlink():
             parser.error("Universal2 requires a fresh --report-path")
     installed_musl = args.linux_install in {"arch", "alpine"}
-    basic_startup = installed_musl or basic_deb or universal2
+    if args.full_installed_musl and (not installed_musl or not args.expected_channel):
+        parser.error("--full-installed-musl requires --linux-install arch or alpine and --expected-channel")
+    basic_startup = (installed_musl and not args.full_installed_musl) or basic_deb or universal2
     if basic_startup and (not args.expected_channel or args.render_webui
                           or args.verify_profile_ownership or args.capture_public_webui):
         parser.error("Basic package startup requires --expected-channel and uses HTTP WebUI checks")
@@ -2087,7 +2102,8 @@ def main() -> int:
                 or (args.report_path is not None and args.failure_report_path.resolve() == args.report_path.resolve())):
             parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
-    if windows_x86 or portable_port is not None:
+    verify_rust = windows_x86 or portable_port is not None or args.full_installed_musl
+    if verify_rust:
         rust_before = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_before.revision != args.expected_source_sha:
             raise RuntimeError("Package smoke Rust checkout does not match --expected-source-sha")
@@ -2187,7 +2203,9 @@ def main() -> int:
                     result = smoke(
                         asset, child, render_webui=args.render_webui,
                         verify_profile_ownership=args.verify_profile_ownership,
-                        **({"manifest": manifest} if installed_musl or basic_deb else {"rust_repo": args.rust_repo.resolve()}),
+                        **({"manifest": manifest} if installed_musl or basic_deb else {}),
+                        **({"rust_repo": args.rust_repo.resolve()} if not basic_startup else {}),
+                        **({"full_installed_musl": True} if args.full_installed_musl else {}),
                         **({"basic_deb": True} if basic_deb else {}),
                         **({"verify_x86": True} if windows_x86 else {}),
                         **({"portable_port": (portable_port, manifest)} if portable_port is not None else {}),
@@ -2233,7 +2251,7 @@ def main() -> int:
     harness_after = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
     if harness_after.revision != harness_before.revision:
         raise RuntimeError("Package smoke harness revision changed during validation")
-    if windows_x86 or portable_port is not None:
+    if verify_rust:
         rust_after = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_after.revision != args.expected_source_sha:
             raise RuntimeError("Package smoke Rust checkout changed during validation")

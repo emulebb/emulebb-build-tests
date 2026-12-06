@@ -312,7 +312,8 @@ def test_installed_package_removal_preserves_profile(tmp_path, monkeypatch, suff
     ("arch", "-arch.pkg.tar.zst", "pacman", ["-U", "--noconfirm"], ["-R", "--noconfirm"]),
     ("alpine", "-alpine.apk", "apk", ["add", "--force-non-repository"], ["del"]),
 ])
-def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, distro, suffix, manager, install, remove):
+@pytest.mark.parametrize("full", [False, True])
+def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, distro, suffix, manager, install, remove, full):
     asset = tmp_path / ("candidate" + suffix)
     manifest = {"format": distro, "target": "x86_64-unknown-linux-musl"}
     commands = []
@@ -331,24 +332,31 @@ def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, dis
         assert actual == manifest and os_id == distro and system_root == tmp_path
         return {"installedFileCount": 5}
 
-    def fake_smoke(binary, webui, profile_root, identity):
+    def create_profile(binary, webui, profile_root, identity):
         assert binary == tmp_path / "usr/bin/emulebb-rust"
         assert webui == tmp_path / "usr/lib/emulebb-rust/webui"
         assert identity == expected_identity
-        profile = profile_root / "profile"
-        profile.mkdir()
+        profile = profile_root / ("leecher/profile" if full else "profile")
+        profile.mkdir(parents=True)
         (profile / "emulebb-rust-metadata.db").write_bytes(b"fixture")
         (profile / smoke.rust_client.RUST_PROFILE_SETTINGS_FILE).write_bytes(b"fixture")
-        return {"status": "passed"}
+        return {"status": "passed", "lifecycle": "full" if full else "basic"}
+
+    def fake_full_smoke(binary, webui, profile_root, *, expected_identity, rust_repo, render_webui):
+        assert full and rust_repo == tmp_path and not render_webui
+        return create_profile(binary, webui, profile_root, expected_identity)
 
     monkeypatch.setattr(smoke, "_audit_installed_musl", audit)
-    monkeypatch.setattr(smoke, "_smoke_basic_startup", fake_smoke)
+    monkeypatch.setattr(smoke, "_smoke_basic_startup", create_profile)
+    monkeypatch.setattr(smoke, "_smoke_binary", fake_full_smoke)
     result = smoke._smoke_installed_linux(asset, tmp_path, manifest=manifest, system_root=tmp_path,
-                                          expected_identity=expected_identity)
+                                          expected_identity=expected_identity, full_installed_musl=full,
+                                          **({"rust_repo": tmp_path, "render_webui": False} if full else {}))
     assert commands == [[manager, *install, str(asset)], [manager, *remove, "emulebb-rust"]]
     assert result["packageManager"] == manager
     assert result["uninstallPreservedProfiles"] == 1
     assert result["installedPackageAudit"]["installedFileCount"] == 5
+    assert result["lifecycle"] == ("full" if full else "basic")
 
 
 def test_installed_musl_audit_checks_all_webui_bytes(tmp_path):
