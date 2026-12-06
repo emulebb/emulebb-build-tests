@@ -14,5 +14,7 @@ def test_installer_and_qualification_discs_are_read_only(tmp_path):
     command = _qemu_command(tmp_path, tmp_path / "vars.fd", tmp_path / "serial.log", files)
     drives = [part for part in command if "media=cdrom" in part]
     assert len(drives) == 3 and all("readonly=on" in part for part in drives)
-    assert "user,model=virtio-net-pci,restrict=on,ipv6=off" in command
+    assert "user,id=setupnet,restrict=on,ipv6=off" in command
+    assert "virtio-net-pci,netdev=setupnet,romfile=" in command
+    assert all("hostfwd" not in argument for argument in command)
     assert "usb-storage,drive=installer,removable=on,bootindex=1" in command

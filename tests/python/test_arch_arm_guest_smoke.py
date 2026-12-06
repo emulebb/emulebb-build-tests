@@ -91,6 +91,12 @@ def test_arm_qemu_isolated_virt_with_original_kernel_and_separate_evidence(accel
     assert ("cache=unsafe" in overlay) is (accel == "tcg")
 
 
+def test_arm_qemu_local_handoff_uses_qcow2():
+    command = arm._qemu_command("tcg", handoff="handoff.qcow2", handoff_format="qcow2")
+    assert "if=none,id=handoff,format=qcow2,file=handoff.qcow2" in command
+    assert command[command.index("-nic") + 1] == "none"
+
+
 def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
     package_smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
     assert package_smoke._musl_guest_id("arch", "x86_64") == "arch"

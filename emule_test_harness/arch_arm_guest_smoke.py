@@ -85,7 +85,7 @@ def _verify_stock_kernel(image: Path) -> None:
         raise RuntimeError("Stock ARM64 Image does not have the built-in drivers required for direct virt boot.")
 
 
-def _qemu_command(accel: str) -> list[str]:
+def _qemu_command(accel: str, *, handoff: str = "handoff.ext4", handoff_format: str = "raw") -> list[str]:
     gic, cpu = ("host", "host") if accel == "kvm" else ("3", "max")
     append = (f"root=/dev/vda rootfstype=ext4 rw rootwait console=ttyAMA0,115200 systemd.run={GUEST_ENTRY} "
               "systemd.run_success_action=poweroff systemd.run_failure_action=poweroff")
@@ -99,8 +99,23 @@ def _qemu_command(accel: str) -> list[str]:
         "-smp", "2", "-m", "2048", "-nic", "none", "-no-reboot", "-display", "none", "-monitor", "none",
         "-serial", "file:../arch-arm-console.log", "-kernel", "Image", "-append", append,
         "-drive", root_drive, "-device", "virtio-blk-pci,drive=root",
-        "-drive", "if=none,id=handoff,format=raw,file=handoff.ext4", "-device", "virtio-blk-pci,drive=handoff",
+        "-drive", f"if=none,id=handoff,format={handoff_format},file={handoff}", "-device", "virtio-blk-pci,drive=handoff",
     ]
+
+
+def _create_guest_filesystem(command: list[str], *, work: Path, staging: Path,
+                             filename: str, size: str, timeout: int) -> tuple[Path, str]:
+    raw = staging / filename
+    subprocess.run([*command, raw.name, size], cwd=staging, check=True, timeout=timeout)
+    if staging == work:
+        return raw, "raw"
+    # WSL's Windows drive mounts allocate raw sparse copies at logical size.
+    # Build ext4 in tmpfs and write compact QCOW2 images to the VM volume.
+    image = (work / filename).with_suffix(".qcow2")
+    subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", "-S", "4096",
+                    str(raw), str(image)], check=True, timeout=600)
+    raw.unlink()
+    return image, "qcow2"
 
 
 def _prepare_boot(args, work: Path, *, rootfs_parent: Path | None = None) -> str:
@@ -123,11 +138,13 @@ def _prepare_boot(args, work: Path, *, rootfs_parent: Path | None = None) -> str
         shutil.copyfile(kernel, work / "Image")
         subprocess.run(["sudo", "install", "-D", "-m", "0755", str(guest_script),
                         str(rootfs / GUEST_ENTRY.lstrip("/"))], check=True, timeout=30)
-        subprocess.run(["sudo", "mke2fs", "-q", "-t", "ext4", "-d", str(rootfs), "base.ext4", "8G"],
-                       cwd=work, check=True, timeout=180)
-        subprocess.run(["sudo", "chmod", "a-w", str(work / "base.ext4")], check=True, timeout=30)
-        subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw",
-                        "-b", str(work / "base.ext4"), "overlay.qcow2"], cwd=work, check=True, timeout=30)
+        base, base_format = _create_guest_filesystem(
+            ["sudo", "mke2fs", "-q", "-t", "ext4", "-d", str(rootfs)],
+            work=work, staging=rootfs.parent, filename="base.ext4", size="8G", timeout=180,
+        )
+        subprocess.run(["sudo", "chmod", "a-w", str(base)], check=True, timeout=30)
+        subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", base_format,
+                        "-b", str(base), "overlay.qcow2"], cwd=work, check=True, timeout=30)
     finally:
         subprocess.run(["sudo", "chown", "-hR", f"{os.getuid()}:{os.getgid()}", str(rootfs)],
                        check=True, timeout=180)
@@ -204,9 +221,11 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         kernel_sha256 = _prepare_boot(args, work, rootfs_parent=staging_root)
         if file_sha256(args.rootfs) != rootfs_receipt["sha256"]:
             raise RuntimeError("Arch Linux ARM rootfs changed during guest preparation.")
-        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", str(seed), "handoff.ext4", "2G"],
-                       cwd=work, check=True, timeout=120)
-        command = _qemu_command(args.accel)
+        handoff, handoff_format = _create_guest_filesystem(
+            ["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", str(seed)],
+            work=work, staging=staging_root, filename="handoff.ext4", size="2G", timeout=120,
+        )
+        command = _qemu_command(args.accel, handoff=handoff.name, handoff_format=handoff_format)
         # Serial evidence stays below the workspace output root even when the
         # local VM disks use another filesystem.
         command[command.index("-serial") + 1] = f"file:{output / 'arch-arm-console.log'}"
@@ -216,11 +235,14 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
                        else FULL_GUEST_TIMEOUT_SECONDS[args.accel])
         subprocess.run(command, cwd=work, check=True,
                        timeout=timeout, stdin=subprocess.DEVNULL)
-        if _read_guest_file(work, "guest.exit").strip() != "0":
+        if handoff_format == "qcow2":
+            subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", str(handoff),
+                            str(staging_root / "handoff.ext4")], check=True, timeout=600)
+        if _read_guest_file(staging_root, "guest.exit").strip() != "0":
             raise RuntimeError("Arch Linux ARM package smoke failed; see arch-arm-console.log.")
-        guest = json.loads(_read_guest_file(work, "package-smoke.json"))
-        tool_versions = _read_guest_file(work, "tool-versions").splitlines()
-        kernel_package = _read_guest_file(work, "kernel-package").strip()
+        guest = json.loads(_read_guest_file(staging_root, "package-smoke.json"))
+        tool_versions = _read_guest_file(staging_root, "tool-versions").splitlines()
+        kernel_package = _read_guest_file(staging_root, "kernel-package").strip()
         _verify_guest_smoke(guest, asset=package.name, digest=args.package_sha256, source=args.expected_source_sha,
                             harness=harness.revision, version=args.release_version, channel=args.expected_channel,
                             machine="aarch64", full_musl=args.rust_repo is not None)

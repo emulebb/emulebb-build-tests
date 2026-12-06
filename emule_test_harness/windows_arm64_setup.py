@@ -83,7 +83,9 @@ def _qemu_command(temporary: Path, vars_file: Path, serial: Path, media: dict[st
     if not media:
         return [*command, "-S", "-nic", "none"]
     command.extend([
-        "-nic", "user,model=virtio-net-pci,restrict=on,ipv6=off",
+        # The installer boots from USB. Disable the NIC's optional PXE ROM.
+        "-netdev", "user,id=setupnet,restrict=on,ipv6=off",
+        "-device", "virtio-net-pci,netdev=setupnet,romfile=",
         "-drive", f"file={media['disk']},format=qcow2,if=none,id=system",
         "-device", "nvme,drive=system,serial=EMULEBBARM64,bootindex=2",
         "-device", "ramfb", "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
