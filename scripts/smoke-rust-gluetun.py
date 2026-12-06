@@ -46,6 +46,23 @@ def docker(*argv: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
     return command("docker", *argv, **kwargs)
 
 
+def prepare_images(archive: Path, image: str, authority: dict | None) -> None:
+    """Make the selected daemon digest available before starting Compose."""
+    if authority is None:
+        docker("load", "--input", str(archive), timeout=300)
+        docker("image", "inspect", image)
+        return
+
+    # WHY: Docker load does not preserve a lookup by the reviewed OCI index.
+    # The release image comes from the digest-preserving staged registry.
+    platform = authority["platform"]
+    docker("pull", "--platform", platform, image, timeout=300)
+    config = docker("image", "inspect", "--format", "{{.Id}}", image).stdout.strip()
+    if config != authority["imageConfigDigest"]:
+        raise RuntimeError("The pulled daemon does not match the reviewed release OCI config")
+    docker("pull", "--platform", platform, authority["gluetunImage"], timeout=300)
+
+
 def request_json(
     url: str,
     key: str,
@@ -274,8 +291,7 @@ def main() -> int:
     evidence_checks_passed = False
     try:
         command(*compose, "config", "--quiet", env=env)
-        docker("load", "--input", str(args.archive), timeout=300)
-        docker("image", "inspect", args.image)
+        prepare_images(args.archive, args.image, release_authority)
         if docker("image", "inspect", args.capture_image, check=False).returncode:
             docker("pull", args.capture_image, timeout=300)
         report["captureImageId"] = docker("image", "inspect", args.capture_image,

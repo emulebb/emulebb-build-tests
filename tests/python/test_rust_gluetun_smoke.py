@@ -70,6 +70,15 @@ def test_sha256_file(tmp_path: Path) -> None:
     assert module.sha256_file(payload) == hashlib.sha256(b"same-image-input").hexdigest()
 
 
+def test_legacy_provider_smoke_loads_the_archive(monkeypatch):
+    module = load_module()
+    calls = []
+    monkeypatch.setattr(module, "docker", lambda *args, **_: calls.append(args))
+    archive = Path("historical.oci.tar")
+    module.prepare_images(archive, "example/daemon:historical", None)
+    assert calls == [("load", "--input", str(archive)), ("image", "inspect", "example/daemon:historical")]
+
+
 @pytest.fixture
 def provider_authority():
     module = load_module().gluetun_release_evidence
@@ -82,6 +91,30 @@ def provider_authority():
         **{name: str(index) * 64 for index, name in enumerate(module.AUTHORITY_DIGESTS, 1)},
     }
     return module, module.check_authority(authority)
+
+
+@pytest.mark.parametrize("matches_config", [True, False])
+def test_release_provider_pulls_the_exact_platform_before_compose(monkeypatch, provider_authority, matches_config):
+    module = load_module()
+    _, authority = provider_authority
+    image = authority["image"].replace("ghcr.io", "127.0.0.1:32779")
+    calls = []
+
+    def docker(*args, **_):
+        calls.append(args)
+        config = authority["imageConfigDigest"] if matches_config else "sha256:" + "0" * 64
+        return subprocess.CompletedProcess(args, 0, stdout=config + "\n")
+
+    monkeypatch.setattr(module, "docker", docker)
+    if matches_config:
+        module.prepare_images(Path("exact.oci.tar"), image, authority)
+    else:
+        with pytest.raises(RuntimeError, match="reviewed release OCI config"):
+            module.prepare_images(Path("exact.oci.tar"), image, authority)
+    expected = [("pull", "--platform", "linux/amd64", image), ("image", "inspect", "--format", "{{.Id}}", image)]
+    if matches_config:
+        expected.append(("pull", "--platform", "linux/amd64", authority["gluetunImage"]))
+    assert calls == expected
 
 
 @pytest.mark.parametrize("change", [None, {"archive_sha256": "a" * 64}, {"compose_sha256": "a" * 64},
