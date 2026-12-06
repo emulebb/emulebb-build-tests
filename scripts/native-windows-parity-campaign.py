@@ -8,12 +8,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import IO, Sequence
 
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parent.parent
@@ -31,13 +32,14 @@ from emule_test_harness.native_parity_inputs import (  # noqa: E402
     load_native_parity_config,
     load_shared_path_fixture,
 )
-from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
+from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root  # noqa: E402
 
 
 @dataclass(frozen=True)
 class StepResult:
     name: str
     return_code: int
+    proof_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,24 @@ WINDOWS_RESERVED_NAMES = frozenset(
     | {f"LPT{index}" for index in range(1, 10)}
 )
 FRESH_BUILD_STEP_NAMES = tuple(f"fresh-build-{index}" for index in range(1, 6))
-DETERMINISTIC_STEP_NAMES = tuple(f"deterministic-{index}" for index in range(1, 5))
+CAMPAIGN_CASES = ("upnp", "firewalled")
+CAMPAIGN_CLIENTS = ("rust", "mfc")
+LIVE_STEP_NAMES = tuple(
+    name
+    for case in CAMPAIGN_CASES
+    for name in (*(f"capture-{case}-{client}" for client in CAMPAIGN_CLIENTS), f"offline-{case}")
+)
+CAMPAIGN_SCHEMA = "native_windows_parity_campaign_v3"
+CATALOG_STEP = "deterministic-catalog"
+STOCK_STEP = "deterministic-stock-oracle"
+DETERMINISTIC_STEP_NAMES = (CATALOG_STEP, STOCK_STEP)
+DETERMINISTIC_RECEIPTS = {
+    CATALOG_STEP: Path("stage-evidence/protocol-catalog.json"),
+    STOCK_STEP: Path("stage-evidence/stock-oracle/stock-protocol-oracle-proof-result.json"),
+}
+STOCK_PROOF_PACKAGES = (
+    "emulebb-ed2k", "emulebb-kad-dht", "emulebb-kad-net", "emulebb-kad-proto", "emulebb-core",
+)
 
 
 def _utc_stamp() -> str:
@@ -142,8 +161,8 @@ def build_commands(python: str = sys.executable) -> tuple[tuple[str, ...], ...]:
     )
 
 
-def _run(command: Sequence[str], *, cwd: Path) -> int:
-    return subprocess.run(tuple(command), cwd=cwd, check=False).returncode
+def _run(command: Sequence[str], *, cwd: Path, stdout: IO[str] | None = None) -> int:
+    return subprocess.run(tuple(command), cwd=cwd, check=False, stdout=stdout).returncode
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -153,7 +172,7 @@ def _git(repo: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
-def require_clean_current_repositories() -> dict[str, str]:
+def require_clean_current_repositories(*, fetch: bool = True) -> dict[str, str]:
     repositories = {
         "build_tests": REPO_ROOT,
         "rust": RUST_REPO,
@@ -162,7 +181,8 @@ def require_clean_current_repositories() -> dict[str, str]:
     }
     revisions: dict[str, str] = {}
     for name, repo in repositories.items():
-        _git(repo, "fetch", "--prune")
+        if fetch:
+            _git(repo, "fetch", "--prune")
         if _git(repo, "status", "--porcelain"):
             raise RuntimeError(f"Campaign repository {name} has uncommitted changes.")
         try:
@@ -259,48 +279,82 @@ def _validated_stage_steps(
     expected_names: tuple[str, ...],
 ) -> tuple[StepResult, ...]:
     stage_provenance = payload.get("stageProvenance")
-    rows: object = None
-    if isinstance(stage_provenance, dict):
-        section = stage_provenance.get(stage)
-        if isinstance(section, dict):
-            if section.get("validated") is not True:
-                raise RuntimeError(
-                    f"Prior provenance does not validate its {stage} stage."
-                )
-            rows = section.get("steps")
-    if rows is None:
-        all_steps = payload.get("steps")
-        if isinstance(all_steps, list):
-            rows = [
-                row
-                for row in all_steps
-                if isinstance(row, dict) and row.get("name") in expected_names
-            ]
+    section = stage_provenance.get(stage) if isinstance(stage_provenance, dict) else None
+    if not isinstance(section, dict) or section.get("validated") is not True:
+        raise RuntimeError(f"Prior provenance does not validate its {stage} stage.")
+    mode = section.get("mode")
+    source_digest = section.get("sourceReportSha256")
+    if (
+        mode not in ("executed", "reused")
+        or (mode == "reused" and (not isinstance(source_digest, str) or not SHA256_RE.fullmatch(source_digest)))
+        or (mode == "executed" and "sourceReportSha256" in section)
+    ):
+        raise RuntimeError(f"Prior provenance has invalid {stage} stage origin.")
+    rows = section.get("steps")
     if not isinstance(rows, list):
         raise RuntimeError(f"Prior provenance has no {stage} step evidence.")
 
-    parsed: dict[str, StepResult] = {}
+    parsed: list[StepResult] = []
     for row in rows:
         if not isinstance(row, dict):
             raise RuntimeError(f"Prior provenance has malformed {stage} step evidence.")
         name = row.get("name")
-        return_code = row.get("return_code", row.get("returnCode"))
+        return_code = row.get("returnCode")
+        proof_digest = row.get("proofSha256")
         if (
             not isinstance(name, str)
-            or name not in expected_names
-            or name in parsed
-            or not isinstance(return_code, int)
-            or isinstance(return_code, bool)
+            or type(return_code) is not int
+            or (stage == "build" and "proofSha256" in row)
+            or (stage == "deterministic" and (not isinstance(proof_digest, str) or not SHA256_RE.fullmatch(proof_digest)))
         ):
             raise RuntimeError(f"Prior provenance has malformed {stage} step evidence.")
-        parsed[name] = StepResult(name, return_code)
-    if set(parsed) != set(expected_names) or any(
-        step.return_code != 0 for step in parsed.values()
-    ):
+        parsed.append(StepResult(name, return_code, proof_digest))
+    if not _stage_passed(parsed, expected_names):
         raise RuntimeError(
-            f"Prior provenance does not prove a successful {stage} stage."
+            f"Prior provenance does not prove a complete, ordered {stage} stage."
         )
-    return tuple(parsed[name] for name in expected_names)
+    return tuple(parsed)
+
+
+def _stage_passed(steps: Sequence[StepResult], expected_names: Sequence[str]) -> bool:
+    return tuple(step.name for step in steps) == tuple(expected_names) and all(
+        step.return_code == 0 for step in steps
+    )
+
+
+def _deterministic_receipt_digest(name: str, directory: Path, revisions: dict[str, str]) -> str:
+    """Require the exact passing material from the two maintained deterministic tools."""
+
+    path = directory / DETERMINISTIC_RECEIPTS[name]
+    digest = _stable_file_digest(path, label=name)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{name} did not emit an evidence object.")
+    if name == CATALOG_STEP:
+        if payload.get("schema") != "emulebb-build-tests.protocol-parity-catalog-report" or payload.get("valid") is not True:
+            raise RuntimeError("Protocol catalog receipt failed validation.")
+    else:
+        source_revisions = {"rust": revisions["rust"], "builder": revisions["build"], "harness": revisions["build_tests"]}
+        checks = payload.get("checks")
+        requirements = checks.get("stock_protocol_oracle_requirements") if isinstance(checks, dict) else None
+        rows = payload.get("rustProofExecutions")
+        if (
+            payload.get("suite") != "stock-protocol-oracle-proof"
+            or payload.get("status") != "passed"
+            or payload.get("sourceRevisions") != source_revisions
+            or not isinstance(requirements, dict)
+            or not all(requirements.get(field) is True for field in (
+                "allRequirementsPassed", "rustProofExecutionRequired", "rustProofExecutionsPassed",
+            ))
+            or not isinstance(rows, list)
+            or not all(isinstance(row, dict) and row.get("status") == "passed" and type(row.get("returnCode")) is int
+                       and row["returnCode"] == 0 for row in rows)
+            or tuple(row.get("package") for row in rows) != STOCK_PROOF_PACKAGES
+        ):
+            raise RuntimeError("Stock oracle receipt does not prove all selected Rust package executions.")
+    if _stable_file_digest(path, label=name) != digest:
+        raise RuntimeError(f"{name} receipt changed while it was validated.")
+    return digest
 
 
 def validate_prior_stage_provenance(
@@ -322,10 +376,7 @@ def validate_prior_stage_provenance(
         raise RuntimeError("The prior provenance report is not valid JSON.") from None
     if not isinstance(payload, dict):
         raise RuntimeError("The prior provenance report must contain one JSON object.")
-    if payload.get("schema") not in {
-        "native_windows_parity_campaign_v1",
-        "native_windows_parity_campaign_v2",
-    }:
+    if payload.get("schema") != CAMPAIGN_SCHEMA:
         raise RuntimeError("The prior provenance report has an unsupported schema.")
     if payload.get("sourceRevisions") != current_revisions:
         raise RuntimeError(
@@ -353,6 +404,9 @@ def validate_prior_stage_provenance(
         if require_deterministic
         else ()
     )
+    for step in deterministic_steps:
+        if _deterministic_receipt_digest(step.name, report_path.parent, current_revisions) != step.proof_sha256:
+            raise RuntimeError("Prior provenance deterministic receipt digest does not match.")
     if (
         _stable_file_digest(report_path, label="prior provenance report")
         != report_digest
@@ -376,14 +430,16 @@ def stage_provenance_section(
 ) -> dict[str, object]:
     """Render self-contained, path-free proof for one campaign stage."""
 
-    expected = tuple(expected_names)
-    observed = tuple(step.name for step in steps)
     section: dict[str, object] = {
         "mode": "reused" if reused else "executed",
-        "validated": observed == expected
-        and all(step.return_code == 0 for step in steps),
+        "validated": _stage_passed(steps, expected_names),
         "steps": [
-            {"name": step.name, "returnCode": step.return_code} for step in steps
+            {
+                "name": step.name,
+                "returnCode": step.return_code,
+                **({"proofSha256": step.proof_sha256} if step.proof_sha256 is not None else {}),
+            }
+            for step in steps
         ],
     }
     if reused:
@@ -502,12 +558,14 @@ def adjudicate_campaign(
     completion_acceptance: dict[str, object],
     *,
     fixture_unchanged: bool,
+    stages_valid: bool,
 ) -> tuple[str, int]:
     """Reduce stage results with fixture/completion acceptance as hard gates."""
 
     return_codes = [step.return_code for step in steps]
     harness_step_failed = any(
         step.return_code != 0 and step.name.startswith("fresh-build-")
+        or step.return_code != 0 and step.name.startswith("deterministic-")
         or step.return_code == 2 and step.name.startswith("capture-")
         or step.return_code == 2 and step.name.startswith("offline-")
         or step.return_code != 0 and step.name.startswith("fixture-pin-")
@@ -515,16 +573,12 @@ def adjudicate_campaign(
         for step in steps
     )
     if (
-        harness_step_failed
+        not stages_valid
+        or harness_step_failed
         or any(code > 3 for code in return_codes)
         or not fixture_unchanged
     ):
         return "harness-failure", 2
-    if any(
-        step.return_code != 0 and step.name.startswith("deterministic-")
-        for step in steps
-    ):
-        return "divergence", 1
     capture_divergence = any(
         step.return_code == 1 and step.name.startswith("capture-") for step in steps
     )
@@ -537,14 +591,16 @@ def adjudicate_campaign(
     if completion_acceptance.get("equivalent") is not True:
         return "divergence", 1
     if any(
-        step.return_code != 0 and step.name.startswith("deterministic-")
-        or step.return_code == 1 and step.name.startswith("offline-")
+        step.return_code == 1 and step.name.startswith("offline-")
         or step.return_code == 1 and step.name.startswith("capture-")
         for step in steps
     ):
         return "divergence", 1
     if 3 in return_codes:
         return "inconclusive-external", 3
+    live_steps = [step for step in steps if step.name.startswith(("capture-", "offline-"))]
+    if not _stage_passed(live_steps, LIVE_STEP_NAMES):
+        return "harness-failure", 2
     return "parity", 0
 
 
@@ -588,15 +644,34 @@ def sanitized_binary_provenance(
     return sanitized
 
 
-def deterministic_commands(local_address: str, mfc_diagnostics: Path) -> tuple[tuple[str, ...], ...]:
+def deterministic_commands(summary_dir: Path) -> tuple[tuple[str, ...], ...]:
     return (
-        (sys.executable, str(REPO_ROOT / "scripts/validate-protocol-catalog.py")),
+        (sys.executable, str(REPO_ROOT / "scripts/validate-protocol-catalog.py"), "--format", "json"),
         (
             sys.executable,
             str(REPO_ROOT / "scripts/stock-protocol-oracle-proof.py"),
             "--execute-rust-proofs",
+            "--artifacts-dir", str((summary_dir / DETERMINISTIC_RECEIPTS[STOCK_STEP]).parent),
         ),
     )
+
+
+def run_deterministic_step(
+    name: str, command: Sequence[str], summary_dir: Path, revisions: dict[str, str],
+) -> StepResult:
+    path = summary_dir / DETERMINISTIC_RECEIPTS[name]
+    if name == CATALOG_STEP:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as stdout:
+            code = _run(command, cwd=REPO_ROOT, stdout=stdout)
+    else:
+        code = _run(command, cwd=REPO_ROOT)
+    if code != 0:
+        return StepResult(name, code)
+    try:
+        return StepResult(name, 0, _deterministic_receipt_digest(name, summary_dir, revisions))
+    except (OSError, RuntimeError, ValueError):
+        return StepResult(name, 2)
 
 
 def _capture_command(*, client: str, case: str, campaign: str, inputs: Path) -> tuple[str, ...]:
@@ -642,6 +717,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if get_required_emule_workspace_root().resolve() != WORKSPACE_ROOT:
+        raise RuntimeError("The native parity campaign requires its canonical workspace checkout.")
     local_address = os.environ.get("X_LOCAL_IP", "").strip()
     if not local_address:
         raise RuntimeError("X_LOCAL_IP must be inherited for the native campaign.")
@@ -675,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("Prior provenance must not be the current campaign summary.")
     reserved_output_dirs = (
         summary_dir,
-        *(reports_root / f"{campaign_root}-{case}" for case in ("upnp", "firewalled")),
+        *(reports_root / f"{campaign_root}-{case}" for case in CAMPAIGN_CASES),
     )
     if any(path.exists() for path in reserved_output_dirs):
         raise RuntimeError("Campaign output destinations must be new and unused.")
@@ -686,9 +763,9 @@ def main(argv: list[str] | None = None) -> int:
     prior_provenance: PriorStageProvenance | None = None
 
     if not args.skip_build:
-        for index, command in enumerate(build_commands(), start=1):
+        for name, command in zip(FRESH_BUILD_STEP_NAMES, build_commands(), strict=True):
             code = _run(command, cwd=BUILD_REPO)
-            steps.append(StepResult(f"fresh-build-{index}", code))
+            steps.append(StepResult(name, code))
             if code != 0:
                 break
 
@@ -706,23 +783,55 @@ def main(argv: list[str] | None = None) -> int:
             require_build=args.skip_build,
             require_deterministic=args.skip_deterministic,
         )
-    if binaries and not args.skip_deterministic:
-        mfc_diagnostics = Path(str(binaries["mfc_diagnostics_release"]["path"]))
-        for index, command in enumerate(
-            deterministic_commands(local_address, mfc_diagnostics), start=1
-        ):
-            code = _run(command, cwd=REPO_ROOT)
-            steps.append(StepResult(f"deterministic-{index}", code))
-            if code != 0:
+    build_steps = (
+        prior_provenance.build_steps if args.skip_build and prior_provenance is not None
+        else tuple(step for step in steps if step.name.startswith("fresh-build-"))
+    )
+    if binaries and _stage_passed(build_steps, FRESH_BUILD_STEP_NAMES) and not args.skip_deterministic:
+        for name, command in zip(DETERMINISTIC_STEP_NAMES, deterministic_commands(summary_dir), strict=True):
+            step = run_deterministic_step(name, command, summary_dir, revisions)
+            steps.append(step)
+            if step.return_code != 0:
                 break
 
+    deterministic_steps = (
+        prior_provenance.deterministic_steps if args.skip_deterministic and prior_provenance is not None
+        else tuple(step for step in steps if step.name.startswith("deterministic-"))
+    )
+    if args.skip_deterministic and prior_provenance is not None:
+        for step in deterministic_steps:
+            relative = DETERMINISTIC_RECEIPTS[step.name]
+            dest = summary_dir / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(args.prior_provenance.resolve().parent / relative, dest)
+    build_stage = stage_provenance_section(
+        reused=args.skip_build, steps=build_steps, expected_names=FRESH_BUILD_STEP_NAMES,
+        source_report_digest=prior_provenance.report_digest if args.skip_build and prior_provenance else None,
+    )
+    deterministic_stage = stage_provenance_section(
+        reused=args.skip_deterministic, steps=deterministic_steps, expected_names=DETERMINISTIC_STEP_NAMES,
+        source_report_digest=prior_provenance.report_digest if args.skip_deterministic and prior_provenance else None,
+    )
+
+    def material_matches() -> bool:
+        try:
+            return (
+                require_clean_current_repositories(fetch=False) == revisions
+                and sanitized_binary_provenance(collect_binary_provenance(output_root), output_root) == sanitized_binaries
+                and all(_deterministic_receipt_digest(step.name, summary_dir, revisions) == step.proof_sha256
+                        for step in deterministic_steps)
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+            return False
+
+    stages_valid = bool(binaries and build_stage["validated"] and deterministic_stage["validated"]) and material_matches()
     abort_live_matrix = False
-    if binaries and not any(step.return_code for step in steps):
-        for case in ("upnp", "firewalled"):
+    if stages_valid:
+        for case in CAMPAIGN_CASES:
             case_campaign = f"{campaign_root}-{case}"
             case_dir = output_root / "soak" / "reports" / case_campaign
             case_recordings: dict[str, Path] = {}
-            for client in ("rust", "mfc"):
+            for client in CAMPAIGN_CLIENTS:
                 try:
                     if pin_native_inputs(inputs) != input_pin:
                         raise RuntimeError("native input pin changed")
@@ -781,52 +890,26 @@ def main(argv: list[str] | None = None) -> int:
     completion_acceptance = compare_cross_case_completions(
         completion_sets, input_pin.download_count
     )
+    final_stages_valid = stages_valid and material_matches()
+    if build_stage["validated"] and deterministic_stage["validated"] and not final_stages_valid:
+        build_stage["validated"] = deterministic_stage["validated"] = False
     verdict, exit_code = adjudicate_campaign(
         steps,
         completion_acceptance,
         fixture_unchanged=fixture_unchanged,
+        stages_valid=final_stages_valid,
     )
 
     summary = {
-        "schema": "native_windows_parity_campaign_v2",
+        "schema": CAMPAIGN_SCHEMA,
         "campaign": campaign_root,
         "verdict": verdict,
         "exitCode": exit_code,
         "sourceRevisions": revisions,
         "binaryProvenance": sanitized_binaries,
         "stageProvenance": {
-            "build": stage_provenance_section(
-                reused=args.skip_build,
-                expected_names=FRESH_BUILD_STEP_NAMES,
-                steps=(
-                    prior_provenance.build_steps
-                    if args.skip_build and prior_provenance is not None
-                    else tuple(
-                        step for step in steps if step.name.startswith("fresh-build-")
-                    )
-                ),
-                source_report_digest=(
-                    prior_provenance.report_digest
-                    if args.skip_build and prior_provenance is not None
-                    else None
-                ),
-            ),
-            "deterministic": stage_provenance_section(
-                reused=args.skip_deterministic,
-                expected_names=DETERMINISTIC_STEP_NAMES,
-                steps=(
-                    prior_provenance.deterministic_steps
-                    if args.skip_deterministic and prior_provenance is not None
-                    else tuple(
-                        step for step in steps if step.name.startswith("deterministic-")
-                    )
-                ),
-                source_report_digest=(
-                    prior_provenance.report_digest
-                    if args.skip_deterministic and prior_provenance is not None
-                    else None
-                ),
-            ),
+            "build": build_stage,
+            "deterministic": deterministic_stage,
         },
         "fixturePin": {
             "fileCount": input_pin.download_count,
