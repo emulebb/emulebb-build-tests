@@ -714,6 +714,10 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
                                             log_tail_redactions=(url, p2p_ip, *local_paths))
                 raise
             sources.append({"url": url, "port": tcp_port, "process": process, "logPath": log_path})
+            ready = len(sources)
+            if ready % 4 == 0 or ready == PARALLEL_DOWNLOAD_COUNT:
+                print(f"packageLifecycle: {ready}/{PARALLEL_DOWNLOAD_COUNT} parallel sources ready",
+                      file=sys.stderr, flush=True)
         yield sources
     finally:
         cleanup.close()
@@ -1155,6 +1159,8 @@ def _smoke_binary(
         if not (leecher_profile / "emulebb-rust-metadata.db").exists():
             raise RuntimeError("packaged leecher did not create its profile database")
 
+        print("packageLifecycle: authenticated REST and WebUI verified, starting direct transfer",
+              file=sys.stderr, flush=True)
         payload = _write_transfer_payload(temp_root / "shared" / TRANSFER_FILE_NAME)
         shared_tree = publish_shared_tree(
             seeder_base_url,
@@ -1255,6 +1261,8 @@ def _smoke_binary(
         if transfer_checkpoint is not None:
             transfer_checkpoint(local_download)
 
+        print("packageLifecycle: retained direct transfer verified, starting parallel sources",
+              file=sys.stderr, flush=True)
         parallel_downloads = _parallel_download_proof(
             temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
             p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
