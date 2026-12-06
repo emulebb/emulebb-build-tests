@@ -7,6 +7,7 @@ import sys
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,71 @@ def test_api_key_meets_daemon_production_validation() -> None:
     assert module.API_KEY.isascii()
     assert module.API_KEY.isprintable()
     assert not any(character.isspace() for character in module.API_KEY)
+
+
+@pytest.fixture
+def request_body_fixture(monkeypatch):
+    module = load_module()
+    settings = {"meta": {"settingsRevision": "17"}, "data": {"saved": {}, "effective": {}}}
+    expected = [
+        (200, None, ""),
+        (400, "INVALID_ARGUMENT", "malformed JSON"),
+        (200, None, ""),
+        (413, "PAYLOAD_TOO_LARGE", "request body exceeds the 1048576-byte limit"),
+        (401, "UNAUTHORIZED", "unauthorized"),
+        (400, "INVALID_ARGUMENT", "DELETE request bodies are not supported"),
+        (200, None, ""),
+        (409, "SETTINGS_CONFLICT", "stale revision"),
+        (413, "PAYLOAD_TOO_LARGE", "request body exceeds the 262144-byte limit"),
+        (413, "PAYLOAD_TOO_LARGE", "Settings document exceeds its serialized byte limit."),
+        (200, None, ""),
+    ]
+    calls = []
+    validated = []
+
+    def http_request(base_url, path, **kwargs):
+        index = len(calls)
+        calls.append((base_url, path, kwargs))
+        status, code, message = expected[index]
+        payload = json.loads(json.dumps(settings)) if path.endswith("/settings") and status == 200 else {}
+        if code:
+            payload["error"] = {"code": code, "message": message}
+        return {"status": status, "raw_json": payload}
+
+    monkeypatch.setattr(module.rust_rest_conformance, "load_rest_smoke_module",
+                        lambda contract: SimpleNamespace(http_request=http_request))
+    monkeypatch.setattr(module, "load_openapi_document", lambda contract: {})
+    monkeypatch.setattr(module, "openapi_operation_response", lambda document, method, path, status: status)
+    monkeypatch.setattr(module, "response_json_schema", lambda response, operation: operation)
+    monkeypatch.setattr(module, "validate_openapi_schema", lambda document, schema, payload: validated.append(schema))
+    return module, calls, validated, expected, settings
+
+
+def test_request_body_limit_phase_exercises_boundaries_without_retaining_inputs(request_body_fixture):
+    module, calls, validated, expected, _ = request_body_fixture
+    result = module.prove_request_body_limits("http://127.0.0.1:1", Path("contract.yaml"))
+
+    assert result["status"] == "passed" and result["settingsUnchanged"] is True
+    assert len(result["cases"]) == len(validated) == len(expected)
+    assert [len(calls[index][2]["raw_body"]) for index in (2, 3, 7, 8)] == [
+        1_048_576, 1_048_577, 262_144, 262_145,
+    ]
+    assert [calls[index][2]["api_key"] for index in (3, 4)] == [module.API_KEY, None]
+    assert calls[5][1] == "/api/v1/friends/" + "ab" * 16
+    assert calls[5][2]["method"] == "DELETE" and calls[5][2]["raw_body"] == b"{}"
+    assert "DELETE /friends/{userHash} 400" in validated
+    assert json.loads(calls[7][2]["raw_body"])["expectedRevision"] != "17"
+    saved_request = calls[9][2]["raw_body"]
+    assert 131_072 < len(saved_request) < 262_144
+    assert json.loads(saved_request)["expectedRevision"] == "17"
+    assert module.API_KEY not in json.dumps(result)
+
+
+def test_request_body_limit_phase_distinguishes_settings_validation_layers(request_body_fixture):
+    module, _, _, expected, _ = request_body_fixture
+    expected[9] = expected[8]
+    with pytest.raises(RuntimeError, match="settingsOverSavedLimit: response came from a different validation layer"):
+        module.prove_request_body_limits("http://127.0.0.1:1", Path("contract.yaml"))
 
 
 @pytest.mark.parametrize(("stage", "error_type", "error_kind"), [

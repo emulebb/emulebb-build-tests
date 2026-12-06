@@ -81,6 +81,82 @@ def verify_listener_receipt(profile: Path, base_url: str) -> dict[str, object]:
     return {"status": "passed", "configuredPort": receipt["probePort"], "instanceMatched": True}
 
 
+def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str, object]:
+    """Replay authenticated body boundaries on the owned disposable listener."""
+    smoke = rust_rest_conformance.load_rest_smoke_module(openapi_contract)
+    document = load_openapi_document(openapi_contract)
+    cases: dict[str, dict[str, object]] = {}
+
+    def request(case: str, method: str, path: str, expected: int, *, body: bytes | None = None,
+                code: str | None = None, message: str | None = None,
+                contract_path: str | None = None, authenticated: bool = True) -> Any:
+        response = smoke.http_request(
+            base_url, "/api/v1" + path, method=method,
+            api_key=API_KEY if authenticated else None, raw_body=body,
+            content_type="application/json" if body is not None else None,
+        )
+        if response["status"] != expected:
+            raise RuntimeError(f"{case}: expected HTTP {expected}, got {response['status']}")
+        payload = response["raw_json"]
+        operation = f"{method} {contract_path or path} {expected}"
+        schema = response_json_schema(
+            openapi_operation_response(document, method, contract_path or path, expected), operation,
+        )
+        try:
+            validate_openapi_schema(document, schema, payload)
+        except Exception as exc:  # noqa: BLE001 - keep fixture values out of retained evidence
+            raise RuntimeError(f"{case}: response failed OpenAPI validation") from exc
+        if code is not None and payload["error"]["code"] != code:
+            raise RuntimeError(f"{case}: expected error code {code}")
+        if message is not None and payload["error"]["message"] != message:
+            raise RuntimeError(f"{case}: response came from a different validation layer")
+        cases[case] = {"method": method, "path": contract_path or path, "status": expected,
+                       "requestBytes": len(body) if body is not None else 0}
+        if code is not None:
+            cases[case]["code"] = code
+        return payload
+
+    normal_max = 1_048_576
+    settings_max = 262_144
+    root_path = "/library/roots"
+    maximum_body = b" " * normal_max
+    over_maximum_body = maximum_body + b" "
+    request("ordinaryRead", "GET", root_path, 200)
+    request("malformedJson", "GET", root_path, 400, body=b"{", code="INVALID_ARGUMENT")
+    request("generalAtLimit", "GET", root_path, 200, body=maximum_body)
+    request("generalOverLimit", "GET", root_path, 413, body=over_maximum_body,
+            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {normal_max}-byte limit")
+    request("authBeforeLimit", "GET", root_path, 401, body=over_maximum_body,
+            code="UNAUTHORIZED", authenticated=False)
+    request("unexpectedBody", "DELETE", "/friends/" + "ab" * 16, 400, body=b"{}",
+            code="INVALID_ARGUMENT", message="DELETE request bodies are not supported",
+            contract_path="/friends/{userHash}")
+
+    before = request("settingsBefore", "GET", "/settings", 200)
+    stale = settings_patch(before, set_values={"network": {"servers": {"safeConnect": True}}})
+    # Reaching the revision check proves the exact-sized request was admitted
+    # without mutating the fixture or changing subsequent conformance inputs.
+    stale["expectedRevision"] = "2" if stale["expectedRevision"] == "1" else "1"
+    at_settings_limit = json.dumps(stale).encode("utf-8").ljust(settings_max, b" ")
+    request("settingsAtTransportLimit", "PATCH", "/settings", 409, body=at_settings_limit,
+            code="SETTINGS_CONFLICT")
+    request("settingsOverTransportLimit", "PATCH", "/settings", 413, body=at_settings_limit + b" ",
+            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {settings_max}-byte limit")
+    # Reuse the Rust route test's synthetic saved-document witness. A valid
+    # current revision and a body below the transport limit reach save validation.
+    oversized = settings_patch(before, set_values={"storage": {
+        "incomingDirectory": "a" * 70_000, "tempDirectory": "b" * 70_000,
+    }})
+    request("settingsOverSavedLimit", "PATCH", "/settings", 413,
+            body=json.dumps(oversized).encode("utf-8"), code="PAYLOAD_TOO_LARGE",
+            message="Settings document exceeds its serialized byte limit.")
+    after = request("settingsAfter", "GET", "/settings", 200)
+    if (before["meta"]["settingsRevision"] != after["meta"]["settingsRevision"]
+            or any(before["data"][field] != after["data"][field] for field in ("saved", "effective"))):
+        raise RuntimeError("Rejected settings writes changed the saved revision or effective values")
+    return {"status": "passed", "cases": cases, "settingsUnchanged": True}
+
+
 def require_download_id(row: dict[str, Any], *, hash_value: str) -> str:
     """Keep the allocated job identity separate from the protocol content hash."""
     job_id = row.get("id")
@@ -1956,6 +2032,9 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
         if refused.returncode == 0 or "profile is already in use" not in refused.stderr:
             raise RuntimeError("Offline settings command bypassed the running daemon's profile lease")
         report["settingsCliPhase"]["runningProfileRefused"] = True
+        report["requestBodyLimitPhase"] = prove_request_body_limits(
+            base_url, openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH,
+        )
         previous_contract_shared_root = os.environ.get("EMULEBB_REST_CONTRACT_SHARED_ROOT")
         os.environ["EMULEBB_REST_CONTRACT_SHARED_ROOT"] = str(contract_shared_root)
         try:
