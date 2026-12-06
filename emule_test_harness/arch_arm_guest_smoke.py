@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import gzip
 import json
 import os
@@ -169,9 +170,16 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
             raise RuntimeError("Arch Linux ARM fixture checkout differs from the selected Rust source.")
     qemu = subprocess.check_output(["qemu-system-aarch64", "--version"], text=True, timeout=15).splitlines()[0]
     output.mkdir(parents=True)
-    with tempfile.TemporaryDirectory(prefix="arch-arm-vm-", dir=work_dir) as scratch:
+    with tempfile.TemporaryDirectory(prefix="arch-arm-vm-", dir=work_dir) as scratch, ExitStack() as staging:
         work = Path(scratch)
-        seed = work / "handoff"
+        staging_root = work
+        if args.local_tcg_work_dir is not None:
+            # Windows filesystems hold the disk images. Linux staging preserves
+            # package epoch colons, rootfs ownership, and Unix file modes.
+            staging_root = Path(staging.enter_context(
+                tempfile.TemporaryDirectory(prefix="arch-arm-staging-", dir="/dev/shm")
+            ))
+        seed = staging_root / "handoff"
         candidate = seed / "candidate"
         candidate.mkdir(parents=True)
         for path in (package, package.with_name(package.name + ".manifest.json"), sbom):
@@ -193,16 +201,10 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
             shutil.copyfile(args.openapi_contract, contract)
             if file_sha256(contract) != args.openapi_sha256:
                 raise RuntimeError("Arch Linux ARM OpenAPI contract differs from the selected digest.")
-        if args.local_tcg_work_dir is None:
-            kernel_sha256 = _prepare_boot(args, work)
-        else:
-            # Windows-backed paths hold the VM disks. Extract the signed tree
-            # in Linux tmpfs so mkfs can preserve Unix file modes and ownership.
-            with tempfile.TemporaryDirectory(prefix="arch-arm-rootfs-", dir="/dev/shm") as unpacked:
-                kernel_sha256 = _prepare_boot(args, work, rootfs_parent=Path(unpacked))
+        kernel_sha256 = _prepare_boot(args, work, rootfs_parent=staging_root)
         if file_sha256(args.rootfs) != rootfs_receipt["sha256"]:
             raise RuntimeError("Arch Linux ARM rootfs changed during guest preparation.")
-        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", "handoff", "handoff.ext4", "2G"],
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", str(seed), "handoff.ext4", "2G"],
                        cwd=work, check=True, timeout=120)
         command = _qemu_command(args.accel)
         # Serial evidence stays below the workspace output root even when the
