@@ -66,6 +66,37 @@ def test_portable_armv7_audit_binds_hashes_hard_float_abi_and_interpreter(tmp_pa
             "elfBits": 32, "elfMachine": 40, "interpreter": loader, "dynamicLibraries": ["libc.so.6"]}
 
 
+@pytest.mark.parametrize(("arch", "machine", "encoding", "endian", "flags", "loader"), [
+    ("ppc64le", 21, 1, "<", 0x2, "/lib64/ld64.so.2"),
+    ("s390x", 22, 2, ">", 0, "/lib/ld64.so.1"),
+    ("loong64", 258, 1, "<", 0x43, "/lib64/ld-linux-loongarch-lp64d.so.1"),
+])
+def test_portable_gnu_elf_requires_the_target_machine_byte_order_and_abi(
+    tmp_path, monkeypatch, arch, machine, encoding, endian, flags, loader
+):
+    executable = tmp_path / "emulebb-rust"
+    header = bytearray(64)
+    header[:8] = b"\x7fELF" + bytes((2, encoding, 1, 0))
+    struct.pack_into(f"{endian}H", header, 18, machine)
+    struct.pack_into(f"{endian}I", header, 48, flags)
+    executable.write_bytes(header)
+    monkeypatch.setattr(smoke.stat, "S_IMODE", lambda _: 0o755)
+    monkeypatch.setattr(smoke.subprocess, "check_output",
+                        lambda *args, **kwargs: f"[Requesting program interpreter: {loader}]\n(NEEDED) [libc.so.6]")
+    port = smoke.PORTABLE_PORTS["linux", arch]
+    assert smoke._audit_portable_elf(executable, port)["elfMachine"] == machine
+    header[5] = 3 - encoding
+    executable.write_bytes(header)
+    with pytest.raises(RuntimeError, match="ELF ABI"):
+        smoke._audit_portable_elf(executable, port)
+    if flags:
+        header[5] = encoding
+        struct.pack_into(f"{endian}I", header, 48, 0)
+        executable.write_bytes(header)
+        with pytest.raises(RuntimeError, match="ELF ABI"):
+            smoke._audit_portable_elf(executable, port)
+
+
 @pytest.mark.parametrize(("wrong_guest", "timeout", "fails"), [
     (False, None, False),
     (False, 3, False),
@@ -458,7 +489,7 @@ def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, ou
 
 
 @pytest.mark.parametrize("field", [None, "version", "build", "platform", "channel", "sourceRevision"])
-@pytest.mark.parametrize("cpu", ["x64", "riscv64", "x86", "arm"])
+@pytest.mark.parametrize("cpu", ["x64", "riscv64", "x86", "arm", "powerpc64", "s390x", "loongarch64"])
 def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field, cpu):
     expected = {"version": "0.1.0-beta.2", "build": "release", "platform": cpu,
                 "channel": "nightly", "sourceRevision": "a" * 40}

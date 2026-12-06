@@ -77,6 +77,7 @@ class PortablePort(NamedTuple):
     elf_os_abi: tuple[int, ...]
     interpreter: str
     abi_flags: tuple[int, int] = (0, 0)
+    byte_order: str = "little"
 
 
 PORTABLE_PORTS = {
@@ -89,6 +90,15 @@ PORTABLE_PORTS = {
     ("linux", "i686"): PortablePort(
         "i686-unknown-linux-gnu", "linux-i686-gnu", "x86", ("i386", "i486", "i586", "i686"),
         32, 3, (0, 3), "/lib/ld-linux.so.2"),
+    ("linux", "ppc64le"): PortablePort(
+        "powerpc64le-unknown-linux-gnu", "linux-ppc64le-gnu", "powerpc64", ("ppc64le",),
+        64, 21, (0, 3), "/lib64/ld64.so.2", (0x3, 0x2)),
+    ("linux", "s390x"): PortablePort(
+        "s390x-unknown-linux-gnu", "linux-s390x-gnu", "s390x", ("s390x",),
+        64, 22, (0, 3), "/lib/ld64.so.1", byte_order="big"),
+    ("linux", "loong64"): PortablePort(
+        "loongarch64-unknown-linux-gnu", "linux-loong64-gnu", "loongarch64", ("loongarch64",),
+        64, 258, (0, 3), "/lib64/ld-linux-loongarch-lp64d.so.1", (0x7, 0x3)),
     ("freebsd", "x64"): PortablePort(
         "x86_64-unknown-freebsd", "freebsd-x64", "x64", ("amd64",),
         64, 62, (9,), "/libexec/ld-elf.so.1"),
@@ -96,6 +106,7 @@ PORTABLE_PORTS = {
         "aarch64-unknown-freebsd", "freebsd-arm64", "arm64", ("aarch64", "arm64"),
         64, 183, (9,), "/libexec/ld-elf.so.1"),
 }
+PORTABLE_APP_ARCHES = {port.application_arch for port in PORTABLE_PORTS.values()}
 
 PANEL_ROUTES = {
     "overview": "/api/v1/status",
@@ -372,7 +383,7 @@ def _wait_for_verified_partial(base_url: str, download_id: str, expected_hash: s
 def _app_metadata(app: dict, expected_identity: dict[str, str] | None = None) -> dict:
     platforms = {"x64", "arm64"}
     expected_platform = expected_identity.get("platform") if expected_identity is not None else None
-    if expected_platform in {"riscv64", "x86", "arm"}:
+    if expected_platform in PORTABLE_APP_ARCHES:
         platforms.add(expected_platform)
     if (app.get("name") != "eMuleBB" or app.get("apiVersion") != "v1" or app.get("build") != "release"
             or not isinstance(app.get("version"), str) or not app["version"]
@@ -1454,11 +1465,12 @@ def _audit_portable_elf(executable: Path, port: PortablePort) -> dict[str, objec
     with executable.open("rb") as stream:
         header = stream.read(64)
     elf_class = port.elf_bits // 32
+    data_encoding, endian = (1, "<") if port.byte_order == "little" else (2, ">")
     offset = 48 if port.elf_bits == 64 else 36
-    if (len(header) < 64 or header[:7] != b"\x7fELF" + bytes((elf_class, 1, 1))
+    if (len(header) < 64 or header[:7] != b"\x7fELF" + bytes((elf_class, data_encoding, 1))
             or header[7] not in port.elf_os_abi
-            or struct.unpack_from("<H", header, 18)[0] != port.elf_machine
-            or struct.unpack_from("<I", header, offset)[0] & port.abi_flags[0] != port.abi_flags[1]):
+            or struct.unpack_from(f"{endian}H", header, 18)[0] != port.elf_machine
+            or struct.unpack_from(f"{endian}I", header, offset)[0] & port.abi_flags[0] != port.abi_flags[1]):
         raise RuntimeError(f"Portable archive has the wrong ELF ABI in {executable.name}")
     audit = subprocess.check_output(["readelf", "-l", "-d", str(executable)], text=True, timeout=30,
                                     env={**os.environ, "LC_ALL": "C"})
@@ -1899,7 +1911,8 @@ def main() -> int:
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
     parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos", "freebsd"))
-    parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86", "riscv64", "armv7", "i686"))
+    linux_ports = tuple(arch for os_name, arch in PORTABLE_PORTS if os_name == "linux")
+    parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86", *linux_ports))
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
     parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
@@ -1933,13 +1946,13 @@ def main() -> int:
     args = parser.parse_args()
     arch = args.platform.lower()
     portable_port = PORTABLE_PORTS.get((args.target_os, arch))
-    if portable_port is None and (args.target_os == "freebsd" or arch in {"riscv64", "armv7", "i686"}):
+    if portable_port is None and (args.target_os == "freebsd" or arch in linux_ports):
         parser.error("Select a supported portable OS and CPU combination")
     if portable_port is not None:
         if args.target_os == "linux" and args.linux_libc != "gnu":
             parser.error("The selected Linux CPU requires --linux-libc gnu")
         if (platform.system().lower() != args.target_os or platform.machine().lower() not in portable_port.guest_machines
-                or struct.calcsize("P") * 8 != portable_port.elf_bits):
+                or struct.calcsize("P") * 8 != portable_port.elf_bits or sys.byteorder != portable_port.byte_order):
             parser.error("Portable port qualification requires the matching OS, CPU and native userspace ABI")
         if not args.report_path or args.report_path.exists() or args.report_path.is_symlink():
             parser.error("Portable port qualification requires a fresh --report-path")
