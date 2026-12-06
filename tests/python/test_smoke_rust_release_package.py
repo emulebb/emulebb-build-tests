@@ -1482,11 +1482,15 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         assert evidence["resourceSamples"] == 5
         assert [row["id"] for row in evidence["latest"]["jobs"]] == ["2", "3", "4"]
         assert all(row["state"] == "downloading" for row in evidence["latest"]["jobs"])
+        assert evidence["latest"]["resources"] == {
+            "active": 0, "preparing": 0, "waiting": 0, "residentBytes": 1024, "target": 3, "burstActive": 0,
+        }
         assert evidence["history"] == [evidence["latest"]]
         diagnostic = failure.value.package_smoke_diagnostics
         assert diagnostic["appProbe"] == {"status": "responded"}
         assert diagnostic["parallelSourceEntries"] == [{"jobId": "3", "sourceRows": 1}]
         assert diagnostic["latestJobs"] == evidence["latest"]["jobs"]
+        assert diagnostic["latestResources"] == evidence["latest"]["resources"]
         assert diagnostic["sourceFixtures"] == evidence["sourceFixtures"]
         assert [fixture["jobId"] for fixture in diagnostic["sourceFixtures"]] == ["2", "3", "4"]
         assert all(fixture["expectedEd2kHash"] == fixture["publishedEd2kHash"]

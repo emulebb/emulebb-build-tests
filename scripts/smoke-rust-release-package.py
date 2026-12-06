@@ -656,8 +656,8 @@ def _reject_offline_profile_writers(binary: Path, profile: Path, base_url: str,
     return contenders
 
 
-def _record_download_resources(resources: dict, peaks: dict[str, int]) -> None:
-    """Validate live admission observations and retain only bounded maxima."""
+def _record_download_resources(resources: dict, peaks: dict[str, int]) -> dict[str, int]:
+    """Validate an admission observation and update the bounded maxima."""
     try:
         concurrency, resident = resources["concurrency"], resources["residentMemory"]
         values = {"active": resources["active"], "preparing": resources["preparing"],
@@ -677,6 +677,7 @@ def _record_download_resources(resources: dict, peaks: dict[str, int]) -> None:
         peaks[key] = max(peaks.get(key, 0), value)
     if values["residentBytes"] > 0:
         peaks["chargedActive"] = max(peaks.get("chargedActive", 0), values["active"])
+    return values
 
 
 @contextmanager
@@ -936,7 +937,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     samples = 0
     read_attempts: list[dict] = []
 
-    def observe_resources() -> None:
+    def observe_resources() -> dict[str, int]:
         nonlocal samples
         for sampler in samplers.values():
             sampler.maybe_sample()
@@ -944,8 +945,9 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             lambda: request_json(leecher_base_url, "GET", "/api/v1/status", API_KEY),
             read_attempts, path="/status",
         )
-        _record_download_resources(status["stats"]["downloadResources"], peaks)
+        observation = _record_download_resources(status["stats"]["downloadResources"], peaks)
         samples += 1
+        return observation
 
     # WHY: mutation admission shares bounded capacity with active payload work.
     # Keep each caller retry explicit in evidence; execution/storage failures
@@ -967,13 +969,14 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
 
     def completed() -> bool | None:
         nonlocal latest_progress
-        observe_resources()
+        resources = observe_resources()
         rows = {row["id"]: row for row in _parallel_read(
             lambda: _download_page(leecher_base_url, "/api/v1/downloads?view=all&limit=100"),
             read_attempts, path="/downloads?view=all&limit=100",
         )}
         latest_progress = {
             "seconds": round(time.monotonic() - completion_started, 3),
+            "resources": resources,
             "jobs": [{key: rows.get(job_id, {}).get(key) for key in
                       ("id", "state", "progress", "waitingReason")} for job_id in jobs],
         }
@@ -1012,6 +1015,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "resourceSamples": samples,
             "sourceFixtures": fixtures,
             "latestJobs": latest_progress.get("jobs", []),
+            "latestResources": latest_progress.get("resources"),
             "appProbe": app_probe,
             "parallelSourceEntries": source_inventory,
             "lastRead": {key: read_attempts[-1][key] for key in ("path", "attempt", "errorType", "httpStatus")
