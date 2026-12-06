@@ -680,6 +680,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Selected and paged result summaries disagree or lost the exact byte count")
         if selected["data"]["reportedSourceCounts"] != {"completeSources": 4, "partialSources": 5}:
             raise RuntimeError("Search summary did not project the paired source report")
+        if selected["data"]["rating"] is not None:
+            raise RuntimeError("Search summary assigned a rating to an unrated result")
         if (selected["data"]["aichHash"] != search_fixture["reportedAichHash"]
                 or selected["data"]["fileType"] != "Pro"
                 or selected["data"]["media"]["title"] != "Sample Title"):

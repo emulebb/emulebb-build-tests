@@ -908,7 +908,7 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
             connection.execute(
                 "INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,ed2k_source_count,ed2k_complete_source_count,file_type,media_artist,media_album,media_title,"
                 "media_length_seconds,media_bitrate_kbps,media_codec,rating,complete,directory,aich_root) "
-                "SELECT ?,id,size_sort_key,ed2k_hash,'Beta.bin',9,4,'Pro','','',?,0,0,'',0,0,'',? FROM content_claims WHERE id=?",
+                "SELECT ?,id,size_sort_key,ed2k_hash,'Beta.bin',9,4,'Pro','','',?,0,0,'',NULL,0,'',? FROM content_claims WHERE id=?",
                 (session, media_title, aich_root, claim),
             )
             observations = []

@@ -650,8 +650,8 @@ def test_search_observation_fixture_preserves_session_and_global_count_boundarie
             "FROM content_claim_observations ORDER BY id",
         ).fetchall() == [(7, None, None, None, None, None), (9, 4, "pRo", "Sample Title", 0, bytes(range(20)))]
         assert connection.execute(
-            "SELECT file_type,media_title,aich_root FROM search_results WHERE session_id=?", (int(fixture["sessionId"]),),
-        ).fetchone() == ("Pro", "Sample Title", bytes(range(20)))
+            "SELECT file_type,media_title,aich_root,rating FROM search_results WHERE session_id=?", (int(fixture["sessionId"]),),
+        ).fetchone() == ("Pro", "Sample Title", bytes(range(20)), None)
         assert fixture["reportedAichHash"] == "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT"
         assert connection.execute("SELECT result_count FROM search_sessions WHERE id=?",(int(fixture["sessionId"]),)).fetchone() == (1,)
 
