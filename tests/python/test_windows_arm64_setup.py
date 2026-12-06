@@ -5,6 +5,7 @@ def test_diskless_preflight_attaches_tpm_without_media_or_network(tmp_path):
     command = _qemu_command(tmp_path, tmp_path / "vars.fd", tmp_path / "serial.log", {})
     assert command[-3:] == ["-S", "-nic", "none"]
     assert "virt,gic-version=3,secure=off" in command
+    assert command[command.index("-cpu") + 1] == "cortex-a76"
     assert "tpm-tis-device,tpmdev=tpm0" in command
     assert not any("media=cdrom" in option for option in command)
 
