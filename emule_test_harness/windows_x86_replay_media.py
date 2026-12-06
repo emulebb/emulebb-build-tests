@@ -57,6 +57,21 @@ def _verify_executable(package: Path, manifest: dict, expected_version: str, scr
         raise ValueError(f"Packaged executable reports unexpected identity: {version}")
 
 
+def _verify_package_origin(manifest: dict, workflow: dict | None) -> None:
+    if workflow is not None and (
+        not isinstance(workflow, dict)
+        or set(workflow) != {"repository", "runId", "runAttempt", "workflowSha"}
+        or not all(isinstance(value, str) for value in workflow.values())
+        or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", workflow["repository"]) is None
+        or any(re.fullmatch(r"[1-9][0-9]*", workflow[name]) is None for name in ("runId", "runAttempt"))
+        or re.fullmatch(r"[0-9a-f]{40}", workflow["workflowSha"]) is None
+    ):
+        raise ValueError("Select the exact repository, run ID, attempt, and workflow revision")
+    origin = "github-actions" if workflow is not None else "local-development"
+    if manifest.get("origin") != origin or manifest.get("workflow") != workflow:
+        raise ValueError("Windows x86 manifest producer differs from the selected origin and workflow")
+
+
 def _write_iso(files: dict[str, Path], hashes: dict[str, str], staging: Path) -> None:
     from pycdlib import PyCdlib
 
@@ -87,10 +102,21 @@ def main() -> None:
         parser.add_argument(f"--{flag}", type=Path, required=True)
     for flag in ("source-sha", "harness-sha", "contract-sha256"):
         parser.add_argument(f"--{flag}", required=True)
+    parser.add_argument("--producer-workflow", type=Path, help="Independently selected Actions producer workflow JSON.")
+    parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
     args = parser.parse_args()
     for digest, length in ((args.source_sha, 40), (args.harness_sha, 40), (args.contract_sha256, 64)):
         if re.fullmatch(rf"[0-9a-f]{{{length}}}", digest) is None:
             parser.error("Select full lowercase source revisions and contract digest")
+    if (args.producer_workflow is None) != (args.manifest_sha256 is None):
+        parser.error("Hosted replay requires both the producer workflow and the manifest digest")
+    if args.manifest_sha256 is not None and re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256) is None:
+        parser.error("Select the full lowercase manifest digest")
+    workflow = None
+    if args.producer_workflow is not None:
+        workflow = json.loads(args.producer_workflow.read_text(encoding="utf-8-sig"))
+        if not isinstance(workflow, dict):
+            parser.error("Producer workflow must be a JSON object")
 
     root = get_workspace_output_root().resolve(strict=True)
     package, kit, receipt = (path.resolve() for path in (args.package, args.guest_inputs, args.receipt))
@@ -112,10 +138,13 @@ def main() -> None:
     for name in ("contract.yaml", "rust.bundle", "harness.bundle", "follow.py", "follow.cmd", "route.cmd", *GUEST_TOOLS):
         files[name] = kit / name
     hashes = {name: file_sha256(path) for name, path in files.items()}
+    if args.manifest_sha256 is not None and hashes["manifest.json"] != args.manifest_sha256:
+        raise ValueError("Windows x86 manifest differs from the independently selected digest")
     manifest = json.loads(files["manifest.json"].read_text(encoding="utf-8-sig"))
-    if (manifest["version"], manifest["origin"], manifest["target"], manifest["source"]["emulebbRust"]["commit"],
+    _verify_package_origin(manifest, workflow)
+    if (manifest["version"], manifest["target"], manifest["source"]["emulebbRust"]["commit"],
             manifest["sha256"], manifest["sbomSha256"], hashes["contract.yaml"]) != (
-            version, "local-development", "i686-pc-windows-msvc", args.source_sha,
+            version, "i686-pc-windows-msvc", args.source_sha,
             hashes["package.zip"], hashes["sbom.json"], args.contract_sha256):
         raise ValueError("Exact Windows x86 manifest, package, SBOM, or OpenAPI identity differs")
     for name, revision in (("rust.bundle", args.source_sha), ("harness.bundle", args.harness_sha)):
@@ -138,6 +167,7 @@ def main() -> None:
         _write_iso(files, hashes, staging)
     staging.rename(output)
     result = dict(spec, isoSha256=file_sha256(output), status="verified-media-only",
+                  packageOrigin=manifest["origin"], producerWorkflow=workflow,
                   wow64Version=expected_version, tools={name: hashes[name] for name in GUEST_TOOLS})
     with receipt.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")
