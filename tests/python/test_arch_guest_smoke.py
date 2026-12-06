@@ -95,7 +95,8 @@ def test_stage_harness_preserves_shallow_detached_checkout(tmp_path):
 
 
 @pytest.mark.parametrize("fault", ["none", "source", "harness", "digest", "cpu", "profile", "shutdown"])
-def test_only_exact_native_lifecycle_receipt_is_admitted(fault):
+@pytest.mark.parametrize("full", [False, True])
+def test_only_exact_native_lifecycle_receipt_is_admitted(fault, full):
     source, harness, digest = "a" * 40, "b" * 40, "c" * 64
     asset = "emulebb-rust-v0.1.0-linux-x86_64-arch.pkg.tar.zst"
     report = {
@@ -110,14 +111,22 @@ def test_only_exact_native_lifecycle_receipt_is_admitted(fault):
         "installedPackageAudit": {"distribution": "arch", "cpu": "x86_64", "kernel": "7.1.0", "trustedCACertificates": 118},
     }
     report["results"] = [result]
+    if full:
+        result.update(uninstallPreservedProfiles=2, localDownload={"gracefulShutdowns": 3},
+                      parallelDownloads={"status": "passed", "deliveries": [{}] * 16})
     changes = {
         "source": (report, "sourceSha", "d" * 40), "harness": (report, "harnessSha", "d" * 40),
         "digest": (result, "assetSha256", "d" * 64), "cpu": (result["installedPackageAudit"], "cpu", "aarch64"),
         "profile": (result, "uninstallPreservedProfiles", 0), "shutdown": (result, "gracefulShutdown", False),
     }
-    options = dict(asset=asset, digest=digest, source=source, harness=harness, version="0.1.0", channel="beta")
+    options = dict(asset=asset, digest=digest, source=source, harness=harness, version="0.1.0", channel="beta",
+                   full_musl=full)
     if fault == "none":
         smoke._verify_guest_smoke(report, **options)
+        if full:
+            result["parallelDownloads"]["deliveries"].pop()
+            with pytest.raises(RuntimeError, match="full transfer"):
+                smoke._verify_guest_smoke(report, **options)
     else:
         data, key, value = changes[fault]
         data[key] = value

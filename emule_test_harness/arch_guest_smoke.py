@@ -77,7 +77,7 @@ def _stage_dependencies(cache: Path, destination: Path, *, extensions=(".pkg.tar
     return inventory
 
 
-def _stage_harness(source: Path, destination: Path, revision: str) -> None:
+def _stage_harness(source: Path, destination: Path, revision: str, *, label: str = "Staged Arch smoke harness") -> None:
     # WHY: actions/checkout is often shallow. Fetch the selected commit over a
     # local file transport to give the guest its own portable, clean Git data.
     subprocess.run(["git", "init", "--quiet", str(destination)], check=True, timeout=30)
@@ -85,11 +85,12 @@ def _stage_harness(source: Path, destination: Path, revision: str) -> None:
     subprocess.run([*git, "fetch", "--quiet", "--depth", "1", "--no-tags", source.resolve().as_uri(), revision],
                    check=True, timeout=120)
     subprocess.run([*git, "checkout", "--quiet", "--detach", revision], check=True, timeout=60)
-    if require_clean_git_source(destination, label="Staged Arch smoke harness").revision != revision:
-        raise RuntimeError("Staged Arch smoke harness revision differs from its source.")
+    if require_clean_git_source(destination, label=label).revision != revision:
+        raise RuntimeError(f"{label} revision differs from its source.")
 
 
-def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "x86_64") -> str:
+def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "x86_64",
+                    full_musl: bool = False) -> str:
     arm = machine == "aarch64"
     console, arch, keyring = ("ttyAMA0", "ARM64", "archlinuxarm") if arm else ("ttyS0", "x64", "archlinux")
     handoff = f"LABEL={DISK_LABEL}" if arm else f"/dev/disk/by-label/{DISK_LABEL}"
@@ -101,13 +102,22 @@ pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm "$data"/depe
 ip link set lo up
 pacman -Q linux-aarch64 > "$data/kernel-package"
 """
+        if full_musl:
+            # The dummy route gives same-guest peers an IPv4 interface to bind.
+            # QEMU still has no network adapter.
+            guest_prepare += """ip link add name qa0 type dummy
+ip addr add 192.0.2.2/24 dev qa0
+ip link set qa0 up
+test -z "$(ip route show default)"
+"""
         # WHY: a partial install can introduce a new owner for libraries that
         # the stock rootfs still owns. Use one offline upgrade transaction from
         # the resolved mirror snapshot and require package signatures.
-        config = """test -s "$data/dependencies/emulebb-smoke.db"
+        full_dependencies = " python-psutil python-yaml python-jsonschema" if full_musl else ""
+        config = f"""test -s "$data/dependencies/emulebb-smoke.db"
 printf '%s\\n' '[options]' 'Architecture = auto' 'SigLevel = Required DatabaseOptional' \\
     'IgnorePkg = linux-aarch64' '[emulebb-smoke]' "Server = file://$data/dependencies" > /tmp/arch-smoke-pacman.conf
-pacman --config /tmp/arch-smoke-pacman.conf -Syu --needed --noconfirm --noprogressbar python git binutils ca-certificates
+pacman --config /tmp/arch-smoke-pacman.conf -Syu --needed --noconfirm --noprogressbar python git binutils ca-certificates{full_dependencies}
 test "$(pacman -Q linux-aarch64)" = "$(cat "$data/kernel-package")"
 """
     command = shlex.join([
@@ -116,7 +126,11 @@ test "$(pacman -Q linux-aarch64)" = "$(cat "$data/kernel-package")"
         "--target-os", "linux", "--platform", arch, "--linux-install", "arch",
         "--expected-source-sha", source, "--expected-channel", channel,
         "--report-path", f"/mnt/{DISK_LABEL}/package-smoke.json",
+        *(["--full-installed-musl", "--rust-repo", f"/mnt/{DISK_LABEL}/rust"] if full_musl else []),
     ])
+    git_sources = 'export GIT_CONFIG_COUNT=1\nexport GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"\n'
+    if full_musl:
+        git_sources += 'export GIT_CONFIG_COUNT=2\nexport GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$data/rust"\n'
     return f"""#!/bin/bash
 set -euo pipefail
 exec >/dev/{console} 2>&1
@@ -139,9 +153,7 @@ mount -o rw {handoff} "$data"
 pacman-key --populate {keyring}
 {config}
 pacman -Q python git binutils > "$data/tool-versions"
-export GIT_CONFIG_COUNT=1
-export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"
-{command}
+{git_sources}{command}
 """
 
 
@@ -163,7 +175,7 @@ def _read_guest_file(work: Path, name: str) -> str:
 
 
 def _verify_guest_smoke(report: dict, *, asset: str, digest: str, source: str, harness: str,
-                        version: str, channel: str, machine: str = "x86_64") -> None:
+                        version: str, channel: str, machine: str = "x86_64", full_musl: bool = False) -> None:
     arch, os_id = ("arm64", "archarm") if machine == "aarch64" else ("x64", "arch")
     expected = {"schema": "emulebb.rust.package-smoke/3", "status": "passed",
                 "sourceSha": source, "harnessSha": harness, "platform": f"linux-{arch}", "runtimeExecution": "native"}
@@ -178,8 +190,18 @@ def _verify_guest_smoke(report: dict, *, asset: str, digest: str, source: str, h
         "appVersion": version, "appChannel": channel, "appSourceRevision": source,
         "appBuild": "release", "appPlatform": arch, "packageManager": "pacman",
         "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True,
-        "uninstallPreservedProfiles": 1,
     }
+    profiles = result.get("uninstallPreservedProfiles")
+    if full_musl:
+        parallel = result.get("parallelDownloads", {})
+        direct = result.get("localDownload", {})
+        if (type(profiles) is not int or profiles < 2 or not isinstance(direct, dict)
+                or direct.get("gracefulShutdowns") != 3 or not isinstance(parallel, dict)
+                or parallel.get("status") != "passed" or not isinstance(parallel.get("deliveries"), list)
+                or len(parallel["deliveries"]) != 16):
+            raise RuntimeError("Arch guest is missing its full transfer, restart, or uninstall evidence.")
+    else:
+        package_checks["uninstallPreservedProfiles"] = 1
     if (any(result.get(key) != value for key, value in package_checks.items())
             or audit.get("distribution") != os_id or audit.get("cpu") != machine
             or not audit.get("kernel") or not audit.get("trustedCACertificates")

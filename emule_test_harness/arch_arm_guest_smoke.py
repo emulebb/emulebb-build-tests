@@ -36,6 +36,7 @@ KERNEL_CONFIG = {
     "CONFIG_DEVTMPFS_MOUNT=y", "CONFIG_ARM_GIC_V3=y", "CONFIG_ARM_PSCI_FW=y",
 }
 GUEST_TIMEOUT_SECONDS = {"kvm": 720, "tcg": 2400}
+FULL_LOCAL_TIMEOUT_SECONDS = 5400
 
 
 def _verify_rootfs(rootfs: Path, signature: Path, keyring: Path, output: Path) -> dict:
@@ -100,12 +101,13 @@ def _qemu_command(accel: str) -> list[str]:
     ]
 
 
-def _prepare_boot(args, work: Path) -> str:
-    rootfs = work / "rootfs"
+def _prepare_boot(args, work: Path, *, rootfs_parent: Path | None = None) -> str:
+    rootfs = (rootfs_parent or work) / "rootfs"
     rootfs.mkdir()
     guest_script = work / "guest-entry"
     guest_script.write_text(_guest_userdata(args.release_version, args.expected_source_sha,
-                                          args.expected_channel, machine="aarch64"), encoding="utf-8")
+                                          args.expected_channel, machine="aarch64", full_musl=args.rust_repo is not None),
+                            encoding="utf-8")
     try:
         subprocess.run(["sudo", "bsdtar", "-xpf", str(args.rootfs.resolve()), "-C", str(rootfs)],
                        check=True, timeout=180)
@@ -130,9 +132,22 @@ def _prepare_boot(args, work: Path) -> str:
     return file_sha256(work / "Image")
 
 
-def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
-    if platform.system() != "Linux" or platform.machine() != "aarch64":
+def _guest_work_directory(args, output: Path) -> Path:
+    if platform.system() != "Linux":
+        raise RuntimeError("Arch Linux ARM guest tooling requires a Linux host.")
+    local_work = args.local_tcg_work_dir
+    if local_work is not None:
+        if args.accel != "tcg" or os.environ.get("GITHUB_ACTIONS") == "true":
+            raise RuntimeError("Local Arch rehearsals require software emulation outside GitHub Actions.")
+        if local_work.is_symlink() or not local_work.is_dir():
+            raise ValueError("Select an existing local VM directory.")
+        return local_work.resolve(strict=True)
+    if platform.machine() != "aarch64":
         raise RuntimeError("Arch Linux ARM package qualification requires a matching AArch64 Linux host.")
+    return output
+
+
+def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
     if args.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise RuntimeError("Arch Linux ARM KVM requires access to /dev/kvm.")
     for tool in ("qemu-system-aarch64", "qemu-img", "mke2fs", "debugfs", "bsdtar", "git", "sudo"):
@@ -141,14 +156,19 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
     output = args.output_directory.resolve()
     if output == output_root or not output.is_relative_to(output_root) or args.output_directory.is_symlink():
         raise ValueError("Arch Linux ARM evidence must be a fresh folder below the output root.")
-    if shutil.disk_usage(output_root).free < 8 * 1024**3:
+    work_dir = _guest_work_directory(args, output)
+    if shutil.disk_usage(work_dir if args.local_tcg_work_dir else output_root).free < 8 * 1024**3:
         raise RuntimeError("Arch Linux ARM guest requires at least 8 GiB free.")
     package = args.release_dir / f"emulebb-rust-v{args.release_version}-linux-aarch64-arch.pkg.tar.zst"
     sbom = _verify_package_artifacts(package, args.package_sha256)
     harness = require_clean_git_source(REPO_ROOT, label="Arch Linux ARM smoke harness")
+    if args.rust_repo is not None:
+        rust_source = require_clean_git_source(args.rust_repo, label="Arch Linux ARM fixture source")
+        if rust_source.revision != args.expected_source_sha:
+            raise RuntimeError("Arch Linux ARM fixture checkout differs from the selected Rust source.")
     qemu = subprocess.check_output(["qemu-system-aarch64", "--version"], text=True, timeout=15).splitlines()[0]
     output.mkdir(parents=True)
-    with tempfile.TemporaryDirectory(prefix="arch-arm-vm-", dir=output) as scratch:
+    with tempfile.TemporaryDirectory(prefix="arch-arm-vm-", dir=work_dir) as scratch:
         work = Path(scratch)
         seed = work / "handoff"
         candidate = seed / "candidate"
@@ -164,13 +184,27 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         shutil.copyfile(index, seed / "dependencies/emulebb-smoke.db")
         dependencies["emulebb-smoke.db"] = file_sha256(seed / "dependencies/emulebb-smoke.db")
         _stage_harness(REPO_ROOT, seed / "harness", harness.revision)
-        kernel_sha256 = _prepare_boot(args, work)
+        if args.rust_repo is not None:
+            _stage_harness(args.rust_repo, seed / "rust", args.expected_source_sha, label="Staged Arch Rust fixture")
+        if args.local_tcg_work_dir is None:
+            kernel_sha256 = _prepare_boot(args, work)
+        else:
+            # Windows-backed paths hold the VM disks. Extract the signed tree
+            # in Linux tmpfs so mkfs can preserve Unix file modes and ownership.
+            with tempfile.TemporaryDirectory(prefix="arch-arm-rootfs-", dir="/dev/shm") as unpacked:
+                kernel_sha256 = _prepare_boot(args, work, rootfs_parent=Path(unpacked))
         if file_sha256(args.rootfs) != rootfs_receipt["sha256"]:
             raise RuntimeError("Arch Linux ARM rootfs changed during guest preparation.")
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", "handoff", "handoff.ext4", "2G"],
                        cwd=work, check=True, timeout=120)
-        subprocess.run(_qemu_command(args.accel), cwd=work, check=True,
-                       timeout=GUEST_TIMEOUT_SECONDS[args.accel], stdin=subprocess.DEVNULL)
+        command = _qemu_command(args.accel)
+        # Serial evidence stays below the workspace output root even when the
+        # local VM disks use another filesystem.
+        command[command.index("-serial") + 1] = f"file:{output / 'arch-arm-console.log'}"
+        timeout = (FULL_LOCAL_TIMEOUT_SECONDS if args.local_tcg_work_dir is not None and args.rust_repo is not None
+                   else GUEST_TIMEOUT_SECONDS[args.accel])
+        subprocess.run(command, cwd=work, check=True,
+                       timeout=timeout, stdin=subprocess.DEVNULL)
         if _read_guest_file(work, "guest.exit").strip() != "0":
             raise RuntimeError("Arch Linux ARM package smoke failed; see arch-arm-console.log.")
         guest = json.loads(_read_guest_file(work, "package-smoke.json"))
@@ -178,7 +212,7 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         kernel_package = _read_guest_file(work, "kernel-package").strip()
         _verify_guest_smoke(guest, asset=package.name, digest=args.package_sha256, source=args.expected_source_sha,
                             harness=harness.revision, version=args.release_version, channel=args.expected_channel,
-                            machine="aarch64")
+                            machine="aarch64", full_musl=args.rust_repo is not None)
     if require_clean_git_source(REPO_ROOT, label="Arch Linux ARM smoke harness") != harness:
         raise RuntimeError("Arch Linux ARM smoke harness changed during qualification.")
     receipt = {
@@ -188,6 +222,9 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         "qemu": qemu, "guestToolVersions": tool_versions, "stagedDependencySha256": dependencies,
         "packageSmoke": guest,
     }
+    if args.local_tcg_work_dir is not None:
+        receipt.update(schema="emulebb.rust.arch-arm-local-rehearsal/1", origin="local-development",
+                       publicationEligible=False)
     (output / "arch-arm-guest-smoke.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n",
                                                      encoding="utf-8")
 
@@ -203,11 +240,13 @@ def main() -> int:
     smoke.add_argument("--release-dir", type=Path, required=True)
     smoke.add_argument("--release-version", required=True)
     smoke.add_argument("--expected-source-sha", required=True)
-    smoke.add_argument("--expected-channel", choices=("candidate", "beta", "nightly"), required=True)
+    smoke.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly"), required=True)
     smoke.add_argument("--package-sha256", required=True)
     smoke.add_argument("--dependency-cache", type=Path, required=True)
+    smoke.add_argument("--rust-repo", type=Path, help="Supply the exact clean Rust checkout to exercise full transfers.")
     smoke.add_argument("--output-directory", type=Path, required=True)
     smoke.add_argument("--accel", choices=("kvm", "tcg"), required=True)
+    smoke.add_argument("--local-tcg-work-dir", type=Path, help="Place a local software-emulated guest's disks here.")
     args = parser.parse_args()
     if args.action == "smoke" and (
         re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9]+)*", args.release_version) is None
@@ -215,6 +254,8 @@ def main() -> int:
         or re.fullmatch(r"[0-9a-f]{64}", args.package_sha256) is None
     ):
         parser.error("Select a release version, full source revision, and independent package digest")
+    if args.action == "smoke" and args.expected_channel == "development" and args.local_tcg_work_dir is None:
+        parser.error("Development packages require an explicit local TCG work directory")
     output_root = get_workspace_output_root().resolve(strict=True)
     rootfs_receipt = _verify_rootfs(args.rootfs, args.signature, args.keyring, output_root)
     if args.action == "verify-rootfs":
