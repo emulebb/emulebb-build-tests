@@ -4,7 +4,7 @@ from emule_test_harness.windows_arm64_setup import _qemu_command
 def test_diskless_preflight_attaches_tpm_without_media_or_network(tmp_path):
     command = _qemu_command(tmp_path, tmp_path / "vars.fd", tmp_path / "serial.log", {})
     assert command[-3:] == ["-S", "-nic", "none"]
-    assert "virt,gic-version=3,secure=on" in command
+    assert "virt,gic-version=3,secure=off" in command
     assert "tpm-tis-device,tpmdev=tpm0" in command
     assert not any("media=cdrom" in option for option in command)
 

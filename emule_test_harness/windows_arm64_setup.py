@@ -72,7 +72,9 @@ def _verify_media(installer: Path, receipt: Path, kit: Path, driver: Path) -> di
 
 def _qemu_command(temporary: Path, vars_file: Path, serial: Path, media: dict[str, Path]) -> list[str]:
     command = [
-        "qemu-system-aarch64", "-name", GUEST_NAME, "-machine", "virt,gic-version=3,secure=on",
+        # AAVMF boots in the nonsecure CPU world. The signed firmware and
+        # enrolled variable store provide UEFI Secure Boot independently.
+        "qemu-system-aarch64", "-name", GUEST_NAME, "-machine", "virt,gic-version=3,secure=off",
         "-cpu", "max", "-accel", "tcg,thread=multi", "-smp", "2", "-m", "4096",
         "-display", "none", "-qmp", f"unix:{temporary / 'qmp.sock'},server=on,wait=off",
         "-serial", f"file:{serial}", "-chardev", f"socket,id=chrtpm,path={temporary / 'tpm.sock'}",
