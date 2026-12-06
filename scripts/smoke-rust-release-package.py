@@ -47,6 +47,7 @@ from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     publish_shared_tree,
     require_download_id,
     RustRestFailure,
+    WaitDeadlineExceeded,
     wait_for,
 )
 from emule_test_harness.rust_webui_live_proof import run_webui_live_proof, sanitize_report_text  # noqa: E402
@@ -984,7 +985,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     except Exception as error:
         app_probe = None
         source_inventory = []
-        if isinstance(error, TimeoutError):
+        if isinstance(error, (WaitDeadlineExceeded, TimeoutError)):
             # WHY: this endpoint has no persistence reads. Distinguish a slow
             # status request from a listener that cannot answer a basic read.
             try:

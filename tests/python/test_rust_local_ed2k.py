@@ -38,6 +38,23 @@ def test_wait_probe_retries_an_explicitly_declared_failure(monkeypatch):
     assert len(calls) == 2 and sleeps == [0.1]
 
 
+def test_wait_deadline_remains_a_runtime_error_and_chains_the_last_probe_failure(monkeypatch):
+    ticks = iter((0.0, 0.0, 2.0))
+    monkeypatch.setattr(rust_local_ed2k.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(rust_local_ed2k.time, "sleep", lambda _seconds: None)
+    failed = ValueError("fixture is still starting")
+
+    def probe():
+        raise failed
+
+    with pytest.raises(rust_local_ed2k.WaitDeadlineExceeded, match="Timed out waiting for fixture") as result:
+        rust_local_ed2k.wait_for(probe, timeout_seconds=1, interval_seconds=0.1,
+                                description="fixture", retry_exceptions=(ValueError,))
+
+    assert isinstance(result.value, RuntimeError)
+    assert result.value.__cause__ is failed
+
+
 def test_ed2k_link_with_source_appends_plain_source_hint() -> None:
     link = "ed2k://|file|payload.bin|4096|00112233445566778899aabbccddeeff|/"
 

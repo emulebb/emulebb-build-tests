@@ -1408,6 +1408,8 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         if path == "/api/v1/snapshot":
             snapshot_calls.append(path)
             return {"downloads": {"unfinished": 0, "completed": 1 if len(snapshot_calls) == 1 else 4}}
+        if path == "/api/v1/app" and outcome == "timeout":
+            return {}
         if path == "/api/v1/status":
             # The overlap ends before the final start. Sampling only the
             # completion loop must not manufacture evidence of this peak.
@@ -1447,20 +1449,34 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         assert sequence == [] and starts == []
         return
     if outcome == "timeout":
+        real_wait_for = smoke.wait_for
+
         def fail_after_observation(probe, **kwargs):
             assert kwargs["retry_exceptions"] == ()
             assert probe() is None
-            raise RuntimeError("completion deadline")
+            return real_wait_for(probe, timeout_seconds=-1, interval_seconds=0,
+                                 description="completion deadline", retry_exceptions=())
+
+        def source_inventory(url, unfinished, fixtures, sources, p2p_ip):
+            assert url == arguments["leecher_base_url"]
+            assert unfinished == {fixture["jobId"] for fixture in fixtures} == {"2", "3", "4"}
+            assert sources == arguments["sources"] and p2p_ip == arguments["p2p_ip"]
+            return [{"jobId": "3", "sourceRows": 1}]
+
         monkeypatch.setattr(smoke, "wait_for", fail_after_observation)
-        with pytest.raises(RuntimeError, match="completion deadline") as failure:
+        monkeypatch.setattr(smoke, "_parallel_source_inventory", source_inventory)
+        with pytest.raises(smoke.WaitDeadlineExceeded, match="completion deadline") as failure:
             smoke._parallel_download_jobs(tmp_path, **arguments)
-        evidence = json.loads(failure.value.__notes__[0].split(": ", 1)[1])
+        completion_note, = [note for note in failure.value.__notes__ if note.startswith("Parallel completion evidence: ")]
+        evidence = json.loads(completion_note.split(": ", 1)[1])
         assert evidence["sampledPeaks"]["chargedActive"] == 2
         assert evidence["resourceSamples"] == 5
         assert [row["id"] for row in evidence["latest"]["jobs"]] == ["2", "3", "4"]
         assert all(row["state"] == "downloading" for row in evidence["latest"]["jobs"])
         assert evidence["history"] == [evidence["latest"]]
         diagnostic = failure.value.package_smoke_diagnostics
+        assert diagnostic["appProbe"] == {"status": "responded"}
+        assert diagnostic["parallelSourceEntries"] == [{"jobId": "3", "sourceRows": 1}]
         assert diagnostic["latestJobs"] == evidence["latest"]["jobs"]
         assert diagnostic["sourceFixtures"] == evidence["sourceFixtures"]
         assert [fixture["jobId"] for fixture in diagnostic["sourceFixtures"]] == ["2", "3", "4"]
