@@ -699,7 +699,8 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
             path.mkdir()
         if share_target in mounts:
             (mounts[share_target] / "read-probe").write_text("nas-shared-fixture\n", encoding="ascii")
-        seed_mounts = {target: root / ("seed-" + target[1:]) for target in ("/config", "/data", "/shared")}
+        seed_targets = ("/shared",) if plain else ("/config", "/data", "/shared")
+        seed_mounts = {target: root / ("seed-" + target[1:]) for target in seed_targets}
         for path in seed_mounts.values():
             path.mkdir()
         payload = hashlib.shake_256(b"emulebb NAS Compose transfer").digest(NAS_TRANSFER_SIZE)
@@ -759,6 +760,17 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
             {"type": "bind", "source": str(path), "target": target, "read_only": target == "/shared"}
             for target, path in seed_mounts.items()
         ]
+        seed_named_volumes = None
+        if plain:
+            # The seeder needs the same owner-only profile modes as the main
+            # service, even when the fixture checkout is on a WSL Windows mount.
+            seed_named_volumes = {}
+            for target, name in PLAIN_VOLUMES.items():
+                key = f"{NAS_SEEDER}-{name}"
+                owned_name = f"{project}_{key}"
+                config["volumes"][key] = {"name": owned_name}
+                seed_service["volumes"].append({"type": "volume", "source": key, "target": target})
+                seed_named_volumes[target] = owned_name
         config["services"][NAS_SEEDER] = seed_service
         config["networks"]["default"].update({"driver": "bridge", "enable_ipv6": False})
         isolated = root / "isolated-compose.json"
@@ -796,7 +808,7 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
                 {**settings, "transfers.downloadLimitBytesPerSecond": str(512 * 1024)}, uid=1234, gid=1235))
             compose("up", "--detach", "--pull", "never", NAS_SERVICE, NAS_SEEDER)
             seeder = _nas_runtime(container_id(NAS_SEEDER), platform, version, project, seed_mounts, report, None,
-                                  expected_source=expected_source)
+                                  expected_source=expected_source, named_volumes=seed_named_volumes)
             first = capture()
             report["seeder"] = seeder
             identity = docker("exec", first["containerId"], "sha256sum",
@@ -847,7 +859,7 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
         finally:
             original_error = sys.exception()
             cleanup_errors = []
-            for service_name in ((NAS_SEEDER,) if plain else (NAS_SERVICE, NAS_SEEDER)):
+            for service_name in (() if plain else (NAS_SERVICE, NAS_SEEDER)):
                 try:
                     one_shot(f"chown -R {os.getuid()}:{os.getgid()} /config /data", service_name)
                 except Exception as error:
