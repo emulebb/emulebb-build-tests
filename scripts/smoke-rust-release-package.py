@@ -926,6 +926,10 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                                       attempts=create_attempts)
         jobs[job_id] = (file_hash, payload)
         fixtures.append({**fixture, "jobId": job_id})
+        prepared = len(fixtures)
+        if prepared % 4 == 0 or prepared == PARALLEL_DOWNLOAD_COUNT:
+            print(f"packageLifecycle: {prepared}/{PARALLEL_DOWNLOAD_COUNT} parallel fixtures published and jobs created",
+                  file=sys.stderr, flush=True)
     if len(jobs) != PARALLEL_DOWNLOAD_COUNT or len(hashes) != PARALLEL_DOWNLOAD_COUNT:
         raise RuntimeError("Parallel admission did not produce distinct jobs and hashes")
     samplers = {f"seeder-{index:02d}": ProcessSampler(source["process"], 0.5)
@@ -955,9 +959,12 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     control_attempts: list[dict] = []
     try:
         observe_resources()
-        for job_id in jobs:
+        for started, job_id in enumerate(jobs, start=1):
             _start_parallel_job(leecher_base_url, job_id, control_attempts, api_key=API_KEY)
             observe_resources()
+            if started % 4 == 0 or started == PARALLEL_DOWNLOAD_COUNT:
+                print(f"packageLifecycle: {started}/{PARALLEL_DOWNLOAD_COUNT} parallel jobs started",
+                      file=sys.stderr, flush=True)
     except Exception as error:
         error.add_note(f"Parallel control attempts: {json.dumps(control_attempts)}")
         error.add_note(f"Parallel read attempts: {json.dumps(read_attempts)}")
