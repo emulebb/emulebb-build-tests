@@ -264,7 +264,10 @@ def _start_daemon(binary: Path, profile: Path, log_path: Path) -> tuple[subproce
             [str(binary), "--profile", str(profile)],
             stdout=log,
             stderr=subprocess.STDOUT,
-            env={**os.environ, "RUST_LOG": "warn,emulebb_core::download_preparation=debug,transfer_persistence=info"},
+            # A connect POST can fail before starting the runtime or while building
+            # the acknowledgement. Keep the runtime's existing stage markers.
+            env={**os.environ, "RUST_LOG": "warn,emulebb_core::network_api=info,"
+                 "emulebb_core::download_preparation=debug,transfer_persistence=info"},
             text=True,
         )
     except Exception:
