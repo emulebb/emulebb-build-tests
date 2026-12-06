@@ -57,7 +57,8 @@ def prepare_images(archive: Path, image: str, authority: dict | None) -> None:
     # The release image comes from the digest-preserving staged registry.
     platform = authority["platform"]
     docker("pull", "--platform", platform, image, timeout=300)
-    config = docker("image", "inspect", "--format", "{{.Id}}", image).stdout.strip()
+    # The image store can report the index ID unless inspection selects a CPU.
+    config = docker("image", "inspect", "--platform", platform, "--format", "{{.Id}}", image).stdout.strip()
     if config != authority["imageConfigDigest"]:
         raise RuntimeError("The pulled daemon does not match the reviewed release OCI config")
     docker("pull", "--platform", platform, authority["gluetunImage"], timeout=300)

@@ -111,7 +111,10 @@ def test_release_provider_pulls_the_exact_platform_before_compose(monkeypatch, p
     else:
         with pytest.raises(RuntimeError, match="reviewed release OCI config"):
             module.prepare_images(Path("exact.oci.tar"), image, authority)
-    expected = [("pull", "--platform", "linux/amd64", image), ("image", "inspect", "--format", "{{.Id}}", image)]
+    expected = [
+        ("pull", "--platform", "linux/amd64", image),
+        ("image", "inspect", "--platform", "linux/amd64", "--format", "{{.Id}}", image),
+    ]
     if matches_config:
         expected.append(("pull", "--platform", "linux/amd64", authority["gluetunImage"]))
     assert calls == expected
