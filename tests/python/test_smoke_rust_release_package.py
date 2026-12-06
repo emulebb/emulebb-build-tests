@@ -246,22 +246,31 @@ def test_smoke_timeout_overrides_are_scoped_and_restore_defaults(monkeypatch):
     ("win32", "192.0.2.10"),
 ])
 @pytest.mark.parametrize("use_package_peer_timeout", [False, True])
-def test_smoke_profile_uses_normal_routing_on_freebsd(tmp_path, monkeypatch, host, bind_ip,
-                                                    use_package_peer_timeout):
+def test_smoke_profile_reserves_server_endpoint_on_the_peer_bind(tmp_path, monkeypatch, host, bind_ip,
+                                                               use_package_peer_timeout):
     captured = {}
     monkeypatch.setattr(smoke.sys, "platform", host)
     monkeypatch.setattr(smoke.rust_client, "write_rust_profile", lambda _, **options: captured.update(options))
+    reserved_on = []
+
+    def reserve(_ports, *, host):
+        reserved_on.append(host)
+        return 10004
+
+    monkeypatch.setattr(smoke, "_available_unique_port", reserve)
+    runtime_server_endpoint = smoke._reserve_runtime_server_endpoint(set(), "192.0.2.10")
     with smoke._smoke_timeouts(None, use_package_peer_timeout=use_package_peer_timeout):
         smoke._write_profile(tmp_path / "profile", rust_repo=tmp_path, incoming=tmp_path / "incoming",
                              rest_port=10001, ed2k_port=10002, kad_port=10003,
-                             runtime_server_port=10004, p2p_ip="192.0.2.10")
+                             runtime_server_endpoint=runtime_server_endpoint, p2p_ip="192.0.2.10")
 
     assert captured["settings"].get("network.p2p.bindIp") == bind_ip
     assert captured["settings"].get("network.connections.connectTimeoutSeconds") == (
         None if use_package_peer_timeout else 10)
     assert captured["use_system_route"] is (bind_ip is None)
     assert captured["local_only_discovery"] is True
-    assert captured["server_endpoint"] == "127.0.0.1:10004"
+    assert reserved_on == [bind_ip or "127.0.0.1"]
+    assert captured["server_endpoint"] == f"{reserved_on[0]}:10004"
 
 
 def test_failure_receipt_omits_exception_details_and_cannot_overwrite(tmp_path):
@@ -828,13 +837,13 @@ def test_write_profile_isolated_before_first_launch(monkeypatch, tmp_path) -> No
         rest_port=4711,
         ed2k_port=4662,
         kad_port=4672,
-        runtime_server_port=4661,
+        runtime_server_endpoint="192.0.2.10:4661",
         p2p_ip="192.0.2.10",
     )
 
     assert calls == [(profile, {
         "rust_repo": rust_repo, "rest_addr": "127.0.0.1", "rest_port": 4711,
-        "api_key": smoke.API_KEY, "server_endpoint": "127.0.0.1:4661",
+        "api_key": smoke.API_KEY, "server_endpoint": "192.0.2.10:4661",
         "replace_servers": True, "local_only_discovery": True, "use_system_route": False,
         "settings": {
             "storage.incomingDirectory": str(incoming), "network.autoConnect": False,

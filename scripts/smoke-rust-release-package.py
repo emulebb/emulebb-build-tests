@@ -214,6 +214,13 @@ def _available_unique_port(
             return port
 
 
+def _reserve_runtime_server_endpoint(reserved_ports: set[int], p2p_ip: str) -> str:
+    # This unused local endpoint starts the peer runtime. Match its interface to
+    # the P2P source bind so Windows can make the attempt without WSAEADDRNOTAVAIL.
+    host = "127.0.0.1" if sys.platform.startswith("freebsd") else p2p_ip
+    return f"{host}:{_available_unique_port(reserved_ports, host=host)}"
+
+
 def _write_profile(
     profile: Path,
     *,
@@ -222,7 +229,7 @@ def _write_profile(
     rest_port: int,
     ed2k_port: int,
     kad_port: int,
-    runtime_server_port: int,
+    runtime_server_endpoint: str,
     p2p_ip: str,
 ) -> None:
     settings = {
@@ -248,7 +255,7 @@ def _write_profile(
         rest_addr='127.0.0.1',
         rest_port=rest_port,
         api_key=API_KEY,
-        server_endpoint=f'127.0.0.1:{runtime_server_port}',
+        server_endpoint=runtime_server_endpoint,
         replace_servers=True,
         local_only_discovery=True,
         use_system_route=use_system_route,
@@ -690,7 +697,8 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
             _write_profile(root / "profile", rust_repo=rust_repo, incoming=root / "incoming",
                            rest_port=rest_port, ed2k_port=tcp_port,
                            kad_port=_available_unique_port(reserved_ports, host=p2p_ip, socket_type=socket.SOCK_DGRAM),
-                           runtime_server_port=_available_unique_port(reserved_ports), p2p_ip=p2p_ip)
+                           runtime_server_endpoint=_reserve_runtime_server_endpoint(reserved_ports, p2p_ip),
+                           p2p_ip=p2p_ip)
             url = f"http://127.0.0.1:{rest_port}"
             log_path = root / "daemon.log"
             stage = "daemon-start"
@@ -1078,7 +1086,7 @@ def _smoke_binary(
     leecher_rest_port = _available_unique_port(reserved_ports)
     leecher_ed2k_port = _available_unique_port(reserved_ports, host=p2p_ip)
     leecher_kad_port = _available_unique_port(reserved_ports, host=p2p_ip, socket_type=socket.SOCK_DGRAM)
-    runtime_server_port = _available_unique_port(reserved_ports)
+    runtime_server_endpoint = _reserve_runtime_server_endpoint(reserved_ports, p2p_ip)
     seeder_base_url = f"http://127.0.0.1:{seeder_rest_port}"
     leecher_base_url = f"http://127.0.0.1:{leecher_rest_port}"
     seeder_log_path = temp_root / "seeder.log"
@@ -1090,7 +1098,7 @@ def _smoke_binary(
         rest_port=seeder_rest_port,
         ed2k_port=seeder_ed2k_port,
         kad_port=seeder_kad_port,
-        runtime_server_port=runtime_server_port,
+        runtime_server_endpoint=runtime_server_endpoint,
         p2p_ip=p2p_ip,
     )
     _write_profile(
@@ -1100,7 +1108,7 @@ def _smoke_binary(
         rest_port=leecher_rest_port,
         ed2k_port=leecher_ed2k_port,
         kad_port=leecher_kad_port,
-        runtime_server_port=runtime_server_port,
+        runtime_server_endpoint=runtime_server_endpoint,
         p2p_ip=p2p_ip,
     )
 
