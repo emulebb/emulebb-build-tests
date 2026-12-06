@@ -201,7 +201,7 @@ def _verify_guest_smoke(report: dict, *, asset: str, digest: str, source: str, h
     if full_musl:
         parallel = result.get("parallelDownloads", {})
         direct = result.get("localDownload", {})
-        if (type(profiles) is not int or profiles < 2 or not isinstance(direct, dict)
+        if (type(profiles) is not int or profiles < 17 or not isinstance(direct, dict)
                 or direct.get("gracefulShutdowns") != 3 or not isinstance(parallel, dict)
                 or parallel.get("status") != "passed" or not isinstance(parallel.get("deliveries"), list)
                 or len(parallel["deliveries"]) != 16):

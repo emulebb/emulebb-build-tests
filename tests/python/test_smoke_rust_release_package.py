@@ -1206,6 +1206,8 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
             return {"downloads": {"unfinished": 0, "completed": 1}}
         return {"ok": True}
     def request(url, **kwargs):
+        if url.endswith("/api/v1/status") and "api_key" not in kwargs:
+            raise smoke.RustRestFailure("authentication required", status=401, detail='{"error":{"code":"UNAUTHORIZED"}}')
         if url.endswith("/api/v1/settings"):
             method = kwargs.get("method", "GET")
             body = kwargs.get("json_body")
@@ -1277,6 +1279,7 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
     else:
         result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
                                      transfer_checkpoint=checkpoints.append)
+        assert result["unauthenticatedStatus"] == 401
         assert result["localDownload"]["gracefulShutdowns"] == 3
         assert result["localDownload"]["jobId"] == "7"
         assert result["localDownload"]["retainedCompletedJob"] is True

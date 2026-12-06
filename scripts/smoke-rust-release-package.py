@@ -1054,6 +1054,16 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                 "maximumGeometry": False, "containerMemoryLimitQualified": False}}
 
 
+def _verify_unauthenticated_status(base_url: str) -> None:
+    try:
+        _request(base_url + "/api/v1/status")
+    except RustRestFailure as error:
+        if error.status != 401:
+            raise
+    else:
+        raise RuntimeError("Packaged status route granted unauthenticated access.")
+
+
 def _smoke_binary(
     binary: Path,
     webui: Path,
@@ -1127,6 +1137,8 @@ def _smoke_binary(
         app = _app_metadata(_wait_for_rest(seeder_base_url, seeder_process, seeder_log_path), expected_identity)
         if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
             raise RuntimeError("Packaged peers disagree about their release identity")
+        _verify_unauthenticated_status(seeder_base_url)
+        _verify_unauthenticated_status(leecher_base_url)
         contenders = None
         if verify_profile_ownership:
             contenders = _reject_offline_profile_writers(binary, leecher_profile, leecher_base_url, temp_root)
@@ -1301,6 +1313,7 @@ def _smoke_binary(
             **app,
             **ownership,
             "webuiAssets": len(assets),
+            "unauthenticatedStatus": 401,
             "restStatus": True,
             "webuiPanelBackends": panel_routes,
             "gracefulShutdown": True,
@@ -1677,14 +1690,7 @@ def _smoke_basic_startup(binary: Path, webui: Path, temp_root: Path,
     process, log = _start_daemon(binary, profile, log_path)
     try:
         app = _app_metadata(_wait_for_rest(base_url, process, log_path), expected_identity)
-        status_url = base_url + "/api/v1/status"
-        try:
-            _request(status_url)
-        except RustRestFailure as error:
-            if error.status != 401:
-                raise
-        else:
-            raise RuntimeError("Packaged status route granted unauthenticated access.")
+        _verify_unauthenticated_status(base_url)
         status = request_json(base_url, "GET", "/api/v1/status", API_KEY)
         if not isinstance(status.get("stats"), dict):
             raise RuntimeError("Packaged REST status is invalid.")

@@ -112,7 +112,7 @@ def test_only_exact_native_lifecycle_receipt_is_admitted(fault, full):
     }
     report["results"] = [result]
     if full:
-        result.update(uninstallPreservedProfiles=2, localDownload={"gracefulShutdowns": 3},
+        result.update(uninstallPreservedProfiles=17, localDownload={"gracefulShutdowns": 3},
                       parallelDownloads={"status": "passed", "deliveries": [{}] * 16})
     changes = {
         "source": (report, "sourceSha", "d" * 40), "harness": (report, "harnessSha", "d" * 40),
