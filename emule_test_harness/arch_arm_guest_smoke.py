@@ -107,7 +107,7 @@ def _prepare_boot(args, work: Path, *, rootfs_parent: Path | None = None) -> str
     rootfs.mkdir()
     guest_script = work / "guest-entry"
     guest_script.write_text(_guest_userdata(args.release_version, args.expected_source_sha,
-                                          args.expected_channel, machine="aarch64", full_musl=args.rust_repo is not None),
+                                           args.expected_channel, machine="aarch64", openapi_sha256=args.openapi_sha256),
                             encoding="utf-8")
     try:
         subprocess.run(["sudo", "bsdtar", "-xpf", str(args.rootfs.resolve()), "-C", str(rootfs)],
@@ -187,6 +187,12 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         _stage_harness(REPO_ROOT, seed / "harness", harness.revision)
         if args.rust_repo is not None:
             _stage_harness(args.rust_repo, seed / "rust", args.expected_source_sha, label="Staged Arch Rust fixture")
+            if args.openapi_contract.is_symlink() or not args.openapi_contract.is_file():
+                raise ValueError("Select an exact regular OpenAPI contract for the Arch ARM fixture.")
+            contract = seed / "openapi.yaml"
+            shutil.copyfile(args.openapi_contract, contract)
+            if file_sha256(contract) != args.openapi_sha256:
+                raise RuntimeError("Arch Linux ARM OpenAPI contract differs from the selected digest.")
         if args.local_tcg_work_dir is None:
             kernel_sha256 = _prepare_boot(args, work)
         else:
@@ -228,6 +234,8 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
     if args.local_tcg_work_dir is not None:
         receipt.update(schema="emulebb.rust.arch-arm-local-rehearsal/1", origin="local-development",
                        publicationEligible=False)
+    if args.openapi_sha256 is not None:
+        receipt["openapiSha256"] = args.openapi_sha256
     (output / "arch-arm-guest-smoke.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n",
                                                      encoding="utf-8")
 
@@ -247,6 +255,8 @@ def main() -> int:
     smoke.add_argument("--package-sha256", required=True)
     smoke.add_argument("--dependency-cache", type=Path, required=True)
     smoke.add_argument("--rust-repo", type=Path, help="Supply the exact clean Rust checkout to exercise full transfers.")
+    smoke.add_argument("--openapi-contract", type=Path, help="Pinned Tooling contract used by the full transfer fixture.")
+    smoke.add_argument("--openapi-sha256", help="Independently selected SHA-256 of the fixture contract.")
     smoke.add_argument("--output-directory", type=Path, required=True)
     smoke.add_argument("--accel", choices=("kvm", "tcg"), required=True)
     smoke.add_argument("--local-tcg-work-dir", type=Path, help="Place a local software-emulated guest's disks here.")
@@ -259,6 +269,12 @@ def main() -> int:
         parser.error("Select a release version, full source revision, and independent package digest")
     if args.action == "smoke" and args.expected_channel == "development" and args.local_tcg_work_dir is None:
         parser.error("Development packages require an explicit local TCG work directory")
+    if args.action == "smoke":
+        if args.rust_repo is not None and (args.openapi_contract is None or args.openapi_sha256 is None
+                                          or re.fullmatch(r"[0-9a-f]{64}", args.openapi_sha256) is None):
+            parser.error("Full Arch ARM transfers require the pinned OpenAPI contract and digest")
+        if args.rust_repo is None and (args.openapi_contract is not None or args.openapi_sha256 is not None):
+            parser.error("The OpenAPI contract is used only with the full transfer fixture")
     output_root = get_workspace_output_root().resolve(strict=True)
     rootfs_receipt = _verify_rootfs(args.rootfs, args.signature, args.keyring, output_root)
     if args.action == "verify-rootfs":

@@ -90,7 +90,8 @@ def _stage_harness(source: Path, destination: Path, revision: str, *, label: str
 
 
 def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "x86_64",
-                    full_musl: bool = False) -> str:
+                    openapi_sha256: str | None = None) -> str:
+    full_musl = openapi_sha256 is not None
     arm = machine == "aarch64"
     console, arch, keyring = ("ttyAMA0", "ARM64", "archlinuxarm") if arm else ("ttyS0", "x64", "archlinux")
     handoff = f"LABEL={DISK_LABEL}" if arm else f"/dev/disk/by-label/{DISK_LABEL}"
@@ -129,8 +130,13 @@ test "$(pacman -Q linux-aarch64)" = "$(cat "$data/kernel-package")"
         *(["--full-installed-musl", "--rust-repo", f"/mnt/{DISK_LABEL}/rust"] if full_musl else []),
     ])
     git_sources = 'export GIT_CONFIG_COUNT=1\nexport GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$data/harness"\n'
-    if full_musl:
+    if openapi_sha256 is not None:
         git_sources += 'export GIT_CONFIG_COUNT=2\nexport GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$data/rust"\n'
+        git_sources += (
+            'export EMULEBB_REST_OPENAPI_CONTRACT_PATH="$data/openapi.yaml"\n'
+            f'printf \'%s  %s\\n\' {shlex.quote(openapi_sha256)} "$EMULEBB_REST_OPENAPI_CONTRACT_PATH"'
+            ' | sha256sum --check --strict\n'
+        )
     return f"""#!/bin/bash
 set -euo pipefail
 exec >/dev/{console} 2>&1

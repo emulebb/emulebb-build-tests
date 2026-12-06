@@ -107,7 +107,10 @@ def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
 
 
 def test_full_arm_guest_supplies_exact_rust_and_an_isolated_peer_route():
-    script = arch._guest_userdata("0.1.0-beta.2", "a" * 40, "beta", machine="aarch64", full_musl=True)
+    contract_sha = "b" * 64
+    script = arch._guest_userdata("0.1.0-beta.2", "a" * 40, "beta", machine="aarch64", openapi_sha256=contract_sha)
+    assert 'EMULEBB_REST_OPENAPI_CONTRACT_PATH="$data/openapi.yaml"' in script
+    assert f"{contract_sha} " in script and "sha256sum --check --strict" in script
     assert "--full-installed-musl --rust-repo /mnt/EMULEBBPROOF/rust" in script
     assert 'GIT_CONFIG_VALUE_1="$data/rust"' in script
     assert "ip addr add 192.0.2.2/24 dev qa0" in script
