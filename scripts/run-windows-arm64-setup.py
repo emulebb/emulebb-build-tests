@@ -1,0 +1,13 @@
+"""Run the Windows ARM64 setup guest in Linux QEMU."""
+
+import sys
+from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from emule_test_harness.windows_arm64_setup import main  # noqa: E402
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
