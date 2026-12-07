@@ -378,12 +378,33 @@ def _startup_diagnostics(guest: Guest) -> dict:
 
 def _start_isolated_lan_peer(
         request: Callable[[str, dict], tuple[int, bytes | str]], fixture_server_id: str | None = None,
+        *, evidence: dict | None = None,
 ) -> str:
+    def post(operation: str, path: str, body: dict) -> tuple[int, bytes | str]:
+        try:
+            status, response = request(path, body)
+        except urllib.error.HTTPError as error:
+            with error:
+                status, response = error.code, error.read(4096)
+        if evidence is not None:
+            evidence.update(operation=operation, httpStatus=status)
+            if status >= 400:
+                try:
+                    code = json.loads(response)["error"]["code"]
+                except (ValueError, TypeError, KeyError):
+                    code = None
+                evidence["errorCode"] = code if code in (
+                    "SERVICE_BUSY", "EMULE_UNAVAILABLE", "EMULE_ERROR", "PERSISTENCE_BUSY",
+                    "PERSISTENCE_CLOSING", "PERSISTENCE_UNAVAILABLE", "PERSISTENCE_COMMITTED",
+                    "INVALID_STATE", "INVALID_ARGUMENT", "NOT_FOUND",
+                ) else "unrecognized"
+        return status, response
+
     # The retained daemon needs a configured eD2K server before it opens either
     # P2P listener. Its public discovery sources are unreachable in these fixtures.
     # A fixture-local endpoint satisfies admission without claiming a server login.
     if fixture_server_id is None:
-        status, body = request("/api/v1/servers", {"address": "127.0.0.1", "port": 4761})
+        status, body = post("create-server", "/api/v1/servers", {"address": "127.0.0.1", "port": 4761})
         if status != 201:
             raise RuntimeError(f"Could not create the isolated eD2K endpoint (HTTP {status})")
         try:
@@ -393,10 +414,10 @@ def _start_isolated_lan_peer(
     if not isinstance(fixture_server_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", fixture_server_id):
         raise RuntimeError("Isolated eD2K endpoint returned an invalid server ID")
     for path, name in (
-        ("/api/v1/kad/operations/start", "Kad start"),
-        (f"/api/v1/servers/{fixture_server_id}/operations/connect", "directed eD2K start"),
+        ("/api/v1/kad/operations/start", "start-kad"),
+        (f"/api/v1/servers/{fixture_server_id}/operations/connect", "connect-ed2k"),
     ):
-        status, _ = request(path, {})
+        status, _ = post(name, path, {})
         if status != 200:
             raise RuntimeError(f"Could not perform {name} (HTTP {status})")
     return fixture_server_id
@@ -524,8 +545,10 @@ def _smoke(args, receipt: dict) -> None:
                     stage["startupDiagnostics"] = {"available": False}
                 raise
             stage["startup"] = "rest-ready"
+            stage["fixtureRest"] = {}
             fixture_server_id = _start_isolated_lan_peer(
                 lambda path, body: _request_status(ports[0], path, api_key, body, timeout=15), fixture_server_id,
+                evidence=stage["fixtureRest"],
             )
             stage["fixtureServerId"] = fixture_server_id
             stage.update(_require_lan_peer(ports[1], ports[2]))

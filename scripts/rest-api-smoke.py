@@ -217,6 +217,7 @@ REST_SURFACE_TEST_SERVER = {
 }
 REST_SURFACE_MISSING_HASH = "0123456789abcdef0123456789abcdef"
 REST_SURFACE_MISSING_UPLOAD_ID = "12345678-1234-4234-8234-123456789abc"
+REST_SURFACE_MISSING_DOWNLOAD_ID = "9223372036854775807"
 REST_SURFACE_VALID_DOWNLOAD_HASH = "fedcba98765432100123456789abcdef"
 REST_SURFACE_UNICODE_DOWNLOAD_HASH = "abcdef0123456789fedcba9876543210"
 REST_SURFACE_RESERVED_DOWNLOAD_HASH = "00112233445566778899aabbccddeeff"
@@ -771,6 +772,10 @@ def concrete_contract_path(openapi_path: str, operation_id: str) -> str:
     path = "/api/v1" + openapi_path
     if openapi_path.startswith(("/uploads/", "/upload-queue/")):
         path = path.replace("{id}", REST_SURFACE_MISSING_UPLOAD_ID)
+    source_path = "/downloads/{id}/sources"
+    if openapi_path == source_path or openapi_path.startswith(f"{source_path}/"):
+        path = path.replace("{id}", REST_SURFACE_MISSING_DOWNLOAD_ID)
+        path = path.replace("{sourceId}", REST_SURFACE_MISSING_DOWNLOAD_ID)
     path = path.replace("{hash}", REST_SURFACE_MISSING_HASH)
     path = path.replace("{clientId}", REST_SURFACE_MISSING_HASH)
     path = path.replace("{userHash}", REST_SURFACE_MISSING_HASH)
@@ -862,6 +867,12 @@ def normalize_contract_path_for_openapi(path: str) -> str:
     normalized = normalized.replace(REST_SURFACE_MISSING_UPLOAD_ID, "{id}")
     normalized = normalized.replace(REST_SURFACE_MISSING_HASH, "{hash}")
     normalized = normalized.replace("/api/v1", "", 1) or "/"
+    download_id = REST_SURFACE_MISSING_DOWNLOAD_ID
+    source_path = f"/downloads/{download_id}/sources"
+    if normalized == source_path or normalized.startswith(f"{source_path}/"):
+        normalized = normalized.replace(source_path, "/downloads/{id}/sources", 1)
+        normalized = normalized.replace(f"/sources/{download_id}", "/sources/{sourceId}", 1)
+        normalized = normalized.replace("/operations/browse/123", "/operations/browse/{searchId}", 1)
     normalized = normalized.replace("/categories/999999", "/categories/{categoryId}")
     normalized = normalized.replace("/servers/192.0.2.254:4669", "/servers/{serverId}")
     normalized = normalized.replace("/searches/123/results/{hash}", "/searches/{searchId}/results/{hash}")
@@ -876,7 +887,8 @@ def normalize_contract_path_for_openapi(path: str) -> str:
     normalized = normalized.replace("/searches/123", "/searches/{searchId}")
     normalized = normalized.replace("/uploads/{hash}", "/uploads/{clientId}")
     normalized = normalized.replace("/upload-queue/{hash}", "/upload-queue/{clientId}")
-    normalized = normalized.replace("/sources/{hash}", "/sources/{clientId}")
+    if normalized.startswith("/transfers/"):
+        normalized = normalized.replace("/sources/{hash}", "/sources/{clientId}")
     normalized = normalized.replace("/friends/{hash}", "/friends/{userHash}")
     return normalized
 

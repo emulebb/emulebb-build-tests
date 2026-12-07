@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Qualify the pinned Gluetun bundle with a disposable, closed OpenVPN fixture."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack, closing, contextmanager
+import hashlib
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from emule_test_harness.rust_local_ed2k import wait_for
+from emule_test_harness.rust_client import container_profile_setup_script
+from emule_test_harness.gluetun_recovery_peer import KAD_ADDRESSES, NODES_PORT, SERVER_NAME
+from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
+from emule_test_harness.script_modules import load_script_module
+
+
+image_smoke = load_script_module("controlled_image_smoke", "smoke-rust-container.py")
+docker = image_smoke.docker
+GLUETUN = "qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027"
+TEMPLATE = "compose.gluetun.example.yaml"
+VPN_IP = "10.77.0.1"
+DNS_ENDPOINT = f"{VPN_IP}:53"
+TLS_PORT = 8443
+RUST = "emulebb-rust"
+SERVER = "openvpn-fixture"
+TLS = "tls-fixture"
+API = "http://127.0.0.1:20017/api/v1"
+CAPTURE_IMAGE = "nicolaka/netshoot:v0.13"
+
+
+def request_app(container: str, key: str, path: str, body: dict | None = None) -> dict:
+    command = ["exec", "--interactive", container, "curl", "--fail-with-body", "--silent",
+               "--max-time", "15", "--write-out", "\n%{http_code}", "--header", "@-"]
+    if body is not None:
+        command += ["--header", "Content-Type: application/json", "--data", json.dumps(body)]
+    result = docker(*command, API + path, input=f"X-API-Key: {key}\n", check=False)
+    payload, _, status = result.stdout.rpartition("\n")
+    if result.returncode != 0:
+        detail = ""
+        if status.isdecimal() and int(status) >= 400:
+            try:
+                message = json.loads(payload)["error"]["message"]
+                if isinstance(message, str) and re.fullmatch(r"[A-Za-z0-9 .,_:()-]{1,160}", message):
+                    detail = f" ({message})"
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
+        raise RuntimeError(f"Authenticated controlled daemon request failed at {path} "
+                           f"(HTTP {status or 'unavailable'}, curl exit {result.returncode}){detail}")
+    return json.loads(payload)["data"]
+
+
+def check_snapshot(path: Path, *, clear: bool = False) -> None:
+    """Read a stopped fixture's SQLite copy or blank its Kad contacts for the clear scenario."""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as connection, connection:
+        if connection.execute("SELECT status FROM discovery_initialization WHERE domain='kad'").fetchone() != ("initialized",):
+            raise RuntimeError("The fixture never completed initial Kad discovery")
+        if not connection.execute("SELECT 1 FROM kad_routing_contacts LIMIT 1").fetchone():
+            raise RuntimeError("The initialized fixture has no saved Kad routing contacts")
+        if clear:
+            connection.execute("DELETE FROM kad_routing_contacts")
+            connection.execute("DELETE FROM kad_bootstrap_endpoints")
+            connection.execute("UPDATE kad_routing_revision SET revision = revision + 1 WHERE id = 1")
+
+
+def wait_until(probe, seconds: int, description: str) -> None:
+    wait_for(lambda: probe() or None, timeout_seconds=seconds, interval_seconds=0.5,
+             description=description, retry_exceptions=())
+
+
+def materialize(bundle: Path, root: Path, image: str, report: dict) -> None:
+    """Bind the test to the exact bundle and reject any untrusted member paths."""
+    with bundle.open("rb") as stream:
+        report["bundleSha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        with ZipFile(stream) as archive:
+            entries = archive.infolist()
+            if (len(entries) != 3 or {entry.filename for entry in entries} != {TEMPLATE, ".env", "SETUP.md"}
+                    or any(not 0 < entry.file_size <= 32 * 1024 for entry in entries)):
+                raise RuntimeError("Gluetun bundle requires exactly its YAML, .env and setup guide")
+            files = {entry.filename: archive.read(entry) for entry in entries}
+    if files[".env"] != f"EMULEBB_IMAGE={image}\n".encode("ascii"):
+        raise RuntimeError("The bundled .env does not pin the selected Debian index")
+    report["composeSha256"] = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    for name, data in files.items():
+        (root / name).write_bytes(data)
+
+
+def setup_pki(private: Path) -> None:
+    """Create a unique CA and peers on the runner and save secrets with private permissions."""
+    def openssl(*args: str) -> None:
+        subprocess.run(("openssl", *args), cwd=private, capture_output=True, check=True, timeout=30)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Compose Fixture CA",
+            "-keyout", "ca.key", "-out", "ca.pem")
+    for role in ("server", "client"):
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN=Compose-Fixture-{role}",
+                "-keyout", f"{role}.key", "-out", f"{role}.csr")
+        extensions = f"keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage={role}Auth\n"
+        if role == "server":
+            extensions += f"subjectAltName=IP:{VPN_IP}\n"
+        (private / "extensions").write_text(extensions, encoding="ascii")
+        openssl("x509", "-req", "-in", f"{role}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+                "-days", "1", "-extfile", "extensions", "-out", f"{role}.pem")
+
+    for path in private.glob("*.key"):
+        path.chmod(0o600)
+    for name in ("openvpn_user", "openvpn_password"):
+        path = private / name
+        path.touch(mode=0o600, exist_ok=False)
+        path.write_text(secrets.token_hex(24) + "\n", encoding="ascii")
+    docker("run", "--rm", "--network", "none", "--volume", f"{private}:/fixture",
+           "--user", f"{os.getuid()}:{os.getgid()}", "--entrypoint", "/usr/sbin/openvpn2.6", GLUETUN,
+           "--genkey", "secret", "/fixture/StaticKey.pem")
+    (private / "StaticKey.pem").chmod(0o600)
+    (private / "custom.conf").touch(mode=0o600)
+    (private / "clients").mkdir()
+    set_fixture_tunnel_address(private, 240)
+    (private / "server.conf").write_text(
+        "port 1194\nproto udp4\ndev tun\ntopology subnet\nserver 10.77.0.0 255.255.255.0\n"
+        "client-config-dir /fixture/clients\n"
+        "ca /fixture/ca.pem\ncert /fixture/server.pem\nkey /fixture/server.key\ndh none\n"
+        "tls-auth /fixture/StaticKey.pem 0\nkeepalive 2 8\nverb 2\n", encoding="ascii",
+    )
+
+
+def set_fixture_tunnel_address(private: Path, suffix: int) -> str:
+    """Choose the address OpenVPN assigns the next authenticated client session."""
+    address = f"10.77.0.{suffix}"
+    path = private / "clients" / "Compose-Fixture-client"
+    staged = path.with_suffix(".pending")
+    staged.write_text(f"ifconfig-push {address} 255.255.255.0\n", encoding="ascii")
+    staged.replace(path)
+    return address
+
+
+def tunnel_identity(container: str) -> tuple[int, str] | None:
+    result = docker("exec", container, "ip", "-4", "-o", "addr", "show", "dev", "tun0", check=False)
+    entries = [re.match(r"^(\d+):\s+tun0\s+inet\s+(\S+)/\d+", line) for line in result.stdout.splitlines()]
+    if len(entries) != 1 or entries[0] is None:
+        return None
+    return int(entries[0][1]), str(IPv4Address(entries[0][2]))
+
+
+def daemon_pid(container: str) -> int:
+    processes = docker("top", container, "-eo", "pid,comm").stdout
+    matches = re.findall(r"^\s*(\d+)\s+emulebb-rust\s*$", processes, re.MULTILINE)
+    if len(matches) != 1:
+        raise RuntimeError("Expected one eMuleBB daemon process in the application container")
+    return int(matches[0])
+
+
+@contextmanager
+def peer_observer(server: str, root: Path):
+    """Run existing wire and lease fixture logic inside the owned VPN server namespace."""
+    pid = int(docker("inspect", "--format", "{{.State.Pid}}", server).stdout.strip())
+    if pid <= 1:
+        raise RuntimeError("The private OpenVPN server namespace is unavailable")
+    evidence = root / "peer-events.jsonl"
+    evidence.touch(mode=0o600)
+    stopped = root / "peer-stop"
+    with (root / "peer-fixture.log").open("wb") as log:
+        process = subprocess.Popen(
+            ["sudo", "-n", "nsenter", "--target", str(pid), "--net", "--", sys.executable,
+             "-B", "-m", "emule_test_harness.gluetun_recovery_peer", "--address", VPN_IP,
+             "--evidence", str(evidence), "--stop", str(stopped)],
+            cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+        )
+
+        def events() -> list[dict]:
+            if process.poll() is not None:
+                raise RuntimeError("The controlled eD2K/NAT-PMP fixture stopped")
+            lines = evidence.read_text(encoding="ascii").splitlines(keepends=True)
+            return [json.loads(line) for line in lines if line.endswith("\n")]
+
+        try:
+            wait_until(lambda: any(event["kind"] == "ready" for event in events()), 20,
+                       "the private eD2K and NAT-PMP witnesses")
+            yield events
+        finally:
+            stopped.touch()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                process.wait(timeout=10)
+
+
+@contextmanager
+def capture_off_tunnel(client: str, project: str, carrier: str, cycle: int):
+    """Observe outbound TCP/UDP with only the controlled OpenVPN carrier exempted."""
+    name = f"{project}-capture-{cycle}"
+    packet_filter = f"ip and (tcp or udp) and not (udp and dst host {carrier} and dst port 1194)"
+    docker("run", "--detach", "--name", name, "--label", f"com.docker.compose.project={project}",
+           "--network", f"container:{client}", "--cap-drop", "ALL", "--cap-add", "NET_RAW",
+           CAPTURE_IMAGE, "tcpdump", "-p", "-nn", "-Q", "out", "-i", "eth0", "-c", "1", packet_filter)
+    try:
+        def capture_ready() -> bool:
+            result = docker("logs", name)
+            return "listening on eth0" in result.stderr
+
+        wait_until(capture_ready, 15, "the physical egress packet sensor")
+        yield
+        if docker("inspect", "--format", "{{.State.Running}}", name).stdout.strip() != "true":
+            raise RuntimeError("The physical egress sensor stopped during the tunnel reset")
+        docker("kill", "--signal", "SIGINT", name)
+        wait_until(lambda: docker("inspect", "--format", "{{.State.Running}}", name).stdout.strip() == "false",
+                   10, "packet sensor shutdown")
+        result = docker("logs", name)
+        if not re.search(r"^0 packets captured$", result.stderr, re.MULTILINE):
+            raise RuntimeError("Peer or discovery traffic was observed on the physical interface")
+    finally:
+        docker("rm", "--force", name, check=False)
+
+
+def configure_client(private: Path, endpoint: str) -> None:
+    lines = ("client\nproto udp4\ndev tun\n", f"remote {endpoint} 1194\n", "nobind\nremote-cert-tls server\n",
+             "ca /gluetun/ca.pem\ntls-auth /gluetun/StaticKey.pem 1\nping 2\nping-restart 8\n")
+    with (private / "custom.conf").open("w", encoding="ascii") as stream:
+        stream.writelines(lines)
+        for tag, name in (("cert", "client.pem"), ("key", "client.key")):
+            stream.write(f"<{tag}>\n{(private / name).read_text(encoding='ascii')}</{tag}>\n")
+
+
+def fixture_config(config: dict, image: str, test_image: str, private: Path) -> dict:
+    services = config["services"]
+    client = services["gluetun"]
+    app = services[RUST]
+    ports = client.get("ports", [])
+    if (set(services) != {"gluetun", RUST} or set(config["networks"]) != {"default"}
+            or client["image"] != GLUETUN or client.get("cap_add") != ["NET_ADMIN"] or client.get("privileged")
+            or len(ports) != 1 or ports[0].get("host_ip") != "127.0.0.1"
+            or int(ports[0]["published"]) != 20017 or ports[0]["target"] != 20017 or ports[0]["protocol"] != "tcp"
+            or app["image"] != image or app.get("network_mode") != "service:gluetun"
+            or app.get("depends_on", {}).get("gluetun", {}).get("condition") != "service_healthy"
+            or any(app.get(key) for key in ("ports", "cap_add", "devices", "privileged", "entrypoint", "command"))
+            or app["environment"].get("EMULEBB_GLUETUN_DNS") != "1.1.1.1:53"):
+        raise RuntimeError("Bundle does not use the pinned and health-gated Gluetun topology")
+    config["networks"]["default"]["internal"] = True
+    client.pop("ports")
+    client["environment"].update({
+        "HEALTH_TARGET_ADDRESSES": f"{VPN_IP}:{TLS_PORT}", "HEALTH_ICMP_TARGET_IPS": VPN_IP,
+        "SSL_CERT_FILE": "/gluetun/ca.pem", "DNS_SERVER": "off",
+    })
+    app["image"] = test_image
+    app["environment"].update({"PUID": "1000", "PGID": "1000"})
+    app["environment"]["EMULEBB_GLUETUN_DNS"] = DNS_ENDPOINT
+    app["volumes"].append({"type": "bind", "source": str(private / "ca.pem"), "target": "/fixture-ca.pem",
+                           "read_only": True})
+    mount = {"type": "bind", "source": str(private), "target": "/fixture", "read_only": True}
+    services[SERVER] = {"image": GLUETUN, "cap_add": ["NET_ADMIN"], "devices": ["/dev/net/tun:/dev/net/tun"],
+                        "entrypoint": ["/usr/sbin/openvpn2.6", "--config", "/fixture/server.conf"],
+                        "volumes": [mount], "healthcheck": {"disable": True}}
+    services[TLS] = {"image": test_image, "network_mode": f"service:{SERVER}", "volumes": [mount],
+                     "entrypoint": ["openssl", "s_server", "-quiet", "-www", "-accept", str(TLS_PORT),
+                                    "-key", "/fixture/server.key", "-cert", "/fixture/server.pem"],
+                     "healthcheck": {"disable": True}}
+    return config
+
+
+def smoke(args: argparse.Namespace, report: dict) -> None:
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    if (platform.system() != "Linux" or args.platform != f"linux/{arch}"
+            or docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").stdout.strip() != args.platform):
+        raise RuntimeError("Controlled Gluetun requires native Linux Docker")
+    if not Path("/dev/net/tun").is_char_device():
+        raise RuntimeError("Controlled Gluetun requires an existing /dev/net/tun character device")
+    report.update(image_smoke._nas_image_identity(args.image, args.platform, mirror=args.test_image))
+    image_smoke._pull_nas_image(args.test_image, args.platform)
+    image_smoke._pull_nas_image(GLUETUN, args.platform)
+    docker("pull", "--platform", args.platform, CAPTURE_IMAGE, timeout=180)
+    with tempfile.TemporaryDirectory(prefix="controlled-gluetun-", dir=args.scratch_root.resolve(strict=True)) as tmp:
+        root = Path(tmp)
+        materialize(args.bundle, root, args.image, report)
+        private = root / "private"
+        private.mkdir(mode=0o700)
+        setup_pki(private)
+        project = "emulebb-gluetun-controlled-" + uuid4().hex
+        prefix = ("compose", "--project-name", project, "--project-directory", str(root))
+        env = dict(os.environ)
+        for key in ("EMULEBB_IMAGE", "EMULEBB_GLUETUN_DNS", "EMULEBB_GLUETUN_VPN_GUARD", "EMULEBB_WEBUI_BIND"):
+            env.pop(key, None)
+        env["EMULEBB_TEST_VPN_PRIVATE_ROOT"] = str(private)
+        config = json.loads(docker(*prefix, "--env-file", str(root / ".env"), "-f", str(root / TEMPLATE),
+                                   "config", "--format", "json", env=env).stdout)
+        path = root / "controlled.json"
+        fixture = fixture_config(config, args.image, args.test_image, private)
+        fixture["services"][RUST]["environment"]["EMULEBB_GLUETUN_VPN_GUARD"] = args.vpn_guard_mode
+        path.write_text(json.dumps(fixture), encoding="utf-8")
+
+        def compose(*command: str, timeout: int = 60) -> str:
+            try:
+                return docker(*prefix, "--env-file", "/dev/null", "-f", str(path), *command, timeout=timeout).stdout.strip()
+            except subprocess.CalledProcessError as error:
+                detail = re.sub(r"https?://\S+", "[URL]", error.stderr or "")[-600:].strip()
+                raise RuntimeError(f"Controlled Compose {command[0]} failed: {detail or error.returncode}") from None
+
+        def container(service: str) -> str:
+            value = compose("ps", "--all", "--quiet", service)
+            if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise RuntimeError(f"One owned container is required for {service}")
+            return value
+
+        target = f"https://{VPN_IP}:{TLS_PORT}/"
+        witnesses = ExitStack()
+        try:
+            compose("up", "--detach", "--pull", "never", SERVER, TLS)
+            server = container(SERVER)
+            endpoint = docker("inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", server).stdout.strip()
+            if not IPv4Address(endpoint).is_private:
+                raise RuntimeError("Controlled OpenVPN endpoint did not receive a private bridge IPv4 address")
+            wait_until(lambda: VPN_IP in docker("exec", server, "ip", "-4", "addr", "show", "dev", "tun0", check=False).stdout,
+                       20, "private OpenVPN server-side tun0")
+            for address in KAD_ADDRESSES:
+                docker("exec", server, "ip", "-4", "address", "add", f"{address}/32", "dev", "tun0")
+            events = witnesses.enter_context(peer_observer(server, root))
+            configure_client(private, endpoint)
+            # Gluetun requires a default gateway to initialize its firewall.
+            # This gateway stays inside the isolated bridge with no upstream route.
+            fixture["services"]["gluetun"]["entrypoint"] = [
+                "/bin/sh", "-ec", f"ip -4 route replace default via {endpoint}; exec /gluetun-entrypoint",
+            ]
+            path.write_text(json.dumps(fixture), encoding="utf-8")
+            compose("up", "--detach", "--pull", "never", "gluetun", timeout=110)
+            compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", RUST, "-ec",
+                    container_profile_setup_script({"security.vpnGuard.mode": args.vpn_guard_mode,
+                                                    "security.obfuscationEnabled": "false",
+                                                    "network.nat.enabled": "true", "network.nat.requireInitialMapping": "true",
+                                                    "network.nat.backendOrder": '["pcp-natpmp"]', "network.nat.pcpServerIp": VPN_IP}))
+            try:
+                compose("up", "--detach", "--pull", "never", RUST, timeout=110)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                logs = docker("logs", "--tail", "32", container("gluetun"), check=False)
+                report["startupDiagnostics"] = [line for line in (logs.stdout + logs.stderr).splitlines()
+                                                if re.search(r"\b(?:ERROR|WARN|TLS Error|key usage)\b", line)][-6:]
+                raise
+            client = container("gluetun")
+            app = container(RUST)
+            initial_state, = json.loads(docker("inspect", app).stdout)
+            if (initial_state["HostConfig"]["NetworkMode"] != f"container:{client}"
+                    or initial_state["Config"]["Image"] != args.test_image
+                    or initial_state["Config"]["Labels"].get("io.emulebb.image.variant") != "debian"
+                    or initial_state.get("ImageManifestDescriptor", {}).get("digest") != report["imageManifestDigest"]):
+                raise RuntimeError("Controlled app runtime does not match the pinned Debian manifest and Gluetun namespace")
+
+            def probe() -> bool:
+                result = docker("exec", app, "curl", "--fail", "--silent", "--max-time", "3", "--cacert",
+                                "/fixture-ca.pem", target, check=False)
+                return result.returncode == 0 and "s_server" in result.stdout
+
+            def tunnel_ready() -> bool:
+                status = docker("inspect", "--format", "{{.State.Health.Status}}", client).stdout.strip()
+                route = docker("exec", client, "ip", "-4", "route", "get", VPN_IP, check=False)
+                return status == "healthy" and " dev tun0 " in route.stdout and probe()
+
+            def webui_ready() -> bool:
+                page = docker("exec", app, "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:20017/", check=False)
+                return page.returncode == 0 and "eMuleBB WebUI" in page.stdout
+
+            wait_until(webui_ready, 75, "controlled Gluetun WebUI")
+            initial_pid = daemon_pid(app)
+            proof = image_smoke.authenticated_app(app, arch, expected_source=args.expected_source_sha)
+            if proof["appVersion"] != args.release_version:
+                raise RuntimeError("Controlled app version differs from the selected release")
+            report.update(proof, webui=True, serviceHealthGate=True)
+            secret = image_smoke._configured_api_key(app)
+            request_header = f"X-API-Key: {secret}\n"
+
+            def binding_status() -> dict:
+                result = docker("exec", "--interactive", app, "curl", "--fail", "--silent", "--max-time", "3",
+                                "--header", "@-", "http://127.0.0.1:20017/api/v1/status",
+                                input=request_header, check=False)
+                if result.returncode != 0:
+                    raise RuntimeError("Authenticated REST failed during the controlled tunnel reset")
+                return json.loads(result.stdout)["data"]["network"]["binding"]
+
+            if not args.compat_prior_nightly:
+                result = docker("exec", "--interactive", app, "curl", "--fail", "--silent", "--header", "@-",
+                                "http://127.0.0.1:20017/api/v1/settings", input=request_header)
+                settings = json.loads(result.stdout)["data"]["effective"]
+                lookup = settings["network"]["hostnameLookup"]
+                if (settings["network"]["p2p"]["bindInterface"] != "tun0" or settings["security"]["vpnGuard"]["mode"] != args.vpn_guard_mode
+                        or lookup["enabled"] is not True or lookup["dnsServers"] != [DNS_ENDPOINT]):
+                    raise RuntimeError("The fresh packaged profile did not configure its tunnel binding, guard, and DNS")
+                report["freshProfileSettings"] = True
+            wait_until(tunnel_ready, 30, "authenticated TLS through tun0")
+            report["tunnelTraffic"] = True
+            request_app(app, secret, "/servers", {"address": SERVER_NAME, "port": 4661})
+            request_app(app, secret, "/servers/operations/connect", {})
+            request_app(app, secret, "/kad/operations/start", {})
+            node_source = f"http://{VPN_IP}:{NODES_PORT}/nodes.dat"
+            request_app(app, secret, "/kad/operations/import-nodes-url", {"url": node_source})
+
+            def peer_services(address: str) -> bool:
+                kinds = {event["kind"] for event in events() if event.get("source") == address}
+                status = request_app(app, secret, "/status")
+                endpoints = {row["role"]: row for row in status["network"]["diagnostics"]["endpoints"]}
+                grants = all((endpoints.get(role, {}).get("gatewayGrant") or {}).get("leaseKind") == "finite"
+                             for role in ("ed2k_peer_tcp", "kad_udp"))
+                report["latestPeerServices"] = {
+                    "address": address, "witnesses": sorted(kinds), "finiteLeases": grants,
+                    "ed2kHighId": status["stats"]["ed2kHighId"],
+                    "kadRunning": status["kad"]["running"], "kadConnected": status["kad"]["connected"],
+                    "kadContacts": status["kad"]["contactCount"],
+                }
+                return (grants and {"ed2kLogin", "discoveryDns", "tcpGrant", "udpGrant", "kadExchange"} <= kinds
+                        and status["stats"]["ed2kHighId"] is True and status["kad"]["connected"] is True)
+
+            wait_until(lambda: peer_services("10.77.0.240"), 90, "initial eD2K, Kad and both NAT-PMP mappings")
+            nodes_path = root / "nodes.dat"
+            initial_tunnel = tunnel_identity(client)
+            if initial_tunnel is None or initial_tunnel[1] != "10.77.0.240":
+                raise RuntimeError("The controlled tunnel did not start with the assigned IPv4")
+            prior = initial_tunnel
+            resets = []
+            report["tunnelResets"] = resets
+            for suffix in (241, 242, 243):
+                expected_ip = set_fixture_tunnel_address(private, suffix)
+                with capture_off_tunnel(client, project, endpoint, suffix):
+                    docker("pause", server)
+                    try:
+                        docker("exec", client, "killall", "-TERM", "openvpn2.6")
+
+                        def outage() -> bool:
+                            return (binding_status()["resolveResult"] == "waiting"
+                                    and tunnel_identity(client) is None and not probe())
+
+                        wait_until(outage, 30, "loss of the controlled tun0 address")
+                        if "-P OUTPUT DROP" not in docker("exec", client, "iptables", "-S", "OUTPUT").stdout:
+                            raise RuntimeError("The namespace lost its deny-by-default egress firewall")
+                        if suffix == 243:
+                            request_app(app, secret, "/servers/operations/disconnect", {})
+                            request_app(app, secret, "/kad/operations/stop", {})
+                    finally:
+                        docker("unpause", server)
+
+                    def recovered() -> bool:
+                        binding = binding_status()
+                        observed = tunnel_identity(client)
+                        return (observed is not None and observed[1] == expected_ip and observed[0] != prior[0]
+                                and binding["resolveResult"] == "resolved"
+                                and binding["activeConfiguredAddress"] == expected_ip
+                                and binding["activeInterfaceIndex"] == observed[0] and tunnel_ready())
+
+                    wait_until(recovered, 90, "recreated controlled tun0 with a new address and index")
+                    if suffix != 243:
+                        wait_until(lambda: peer_services(expected_ip), 120,
+                                   "same-daemon eD2K, Kad and both lease recoveries")
+                    else:
+                        deadline = time.monotonic() + 25
+                        while time.monotonic() < deadline:
+                            status = request_app(app, secret, "/status")
+                            if (status["stats"]["ed2kConnected"] or status["kad"]["running"]
+                                    or any(event.get("source") == expected_ip for event in events())):
+                                raise RuntimeError("The daemon resumed a manually disconnected peer network")
+                            time.sleep(0.5)
+                current = tunnel_identity(client)
+                if current is None or current[0] == prior[0] or current[1] != expected_ip:
+                    raise RuntimeError("Recovered tun0 identity did not remain stable")
+                final, = json.loads(docker("inspect", app).stdout)
+                if (daemon_pid(app) != initial_pid
+                        or any(final["State"][key] != initial_state["State"][key] for key in ("Pid", "StartedAt"))):
+                    raise RuntimeError("The application process restarted during a tunnel reset")
+                if suffix != 243:
+                    resets.append({"beforeIfindex": prior[0], "afterIfindex": current[0],
+                                   "beforeIpv4": prior[1], "afterIpv4": current[1], "ipv4Changed": True,
+                                   "authenticatedRestContinuous": True, "sameDaemon": True, "ed2kHighId": True,
+                                   "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True,
+                                   "offTunnelPeerDnsPackets": 0})
+                prior = current
+            report["tunnelIsolation"] = True
+            report["tunnelRecovery"] = True
+            report["manualDisconnectPreserved"] = True
+
+            nodes_path.unlink()
+            if docker("exec", app, "curl", "--fail", "--silent", "--max-time", "3", node_source, check=False).returncode == 0:
+                raise RuntimeError("The nodes.dat fixture remained available during cold restore")
+            db = f"/config/emulebb-rust/{RUST_PROFILE_METADATA_FILE}"
+            snapshot = root / RUST_PROFILE_METADATA_FILE
+            compose("stop", "--timeout", "25", RUST)
+            docker("cp", f"{app}:{db}", str(snapshot))
+            check_snapshot(snapshot)
+            compose("start", RUST)
+            wait_until(webui_ready, 75, "REST after the initialized cold restart")
+            restored_pid = daemon_pid(app)
+            if restored_pid == initial_pid:
+                raise RuntimeError("Cold restore did not restart the daemon")
+            wait_until(lambda: request_app(app, secret, "/kad")["connected"] is True
+                       and any(event.get("source") == "10.77.0.243" and event["kind"] == "kadExchange"
+                               for event in events()), 120,
+                       "Kad cold restore from SQLite with nodes.dat unavailable")
+            report["kadColdRestoreFromSqlite"] = True
+
+            compose("stop", "--timeout", "25", RUST)
+            (root / "stop-kad").touch()
+            wait_until(lambda: any(event["kind"] == "kadStopped" for event in events()), 15,
+                       "the Kad witnesses to close")
+            docker("cp", f"{app}:{db}", str(snapshot))
+            check_snapshot(snapshot, clear=True)
+            docker("cp", str(snapshot), f"{app}:{db}")
+            compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", RUST, "-ec",
+                    f"chown 1000:1000 {db}; chmod 600 {db}")
+            compose("start", RUST)
+            wait_until(webui_ready, 75, "REST after the cleared Kad cold restart")
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                kad = request_app(app, secret, "/kad")
+                if kad["connected"] or kad["contactCount"] != 0:
+                    raise RuntimeError("The cleared Kad profile reloaded an old routing contact")
+                time.sleep(0.5)
+            report["kadClearedContactsPreserved"] = True
+        finally:
+            original_error = sys.exception()
+            try:
+                witnesses.close()
+            finally:
+                cleanup_fixture(compose, project, report, original_error)
+
+
+def cleanup_fixture(compose, project, report, original_error) -> None:
+    try:
+        compose("down", "--volumes", "--remove-orphans", "--timeout", "20")
+        label = f"label=com.docker.compose.project={project}"
+        for operation in (("ps", "--all"), ("network", "ls"), ("volume", "ls")):
+            if docker(*operation, "--quiet", "--filter", label).stdout.strip():
+                raise RuntimeError("Controlled fixture left owned resources")
+        report["cleanup"] = "passed"
+    except Exception as error:
+        if original_error is None:
+            raise
+        original_error.add_note(str(error))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--test-image", required=True)
+    parser.add_argument("--expected-source-sha", required=True)
+    parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), required=True)
+    parser.add_argument("--release-version", required=True)
+    parser.add_argument("--scratch-root", type=Path, required=True)
+    parser.add_argument("--report-path", type=Path, required=True)
+    parser.add_argument("--compat-prior-nightly", action="store_true", help="Local compatibility only, with an older packaged initializer.")
+    parser.add_argument("--vpn-guard-mode", choices=("off", "block"), default="off")
+    args = parser.parse_args()
+    if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
+        parser.error("--expected-source-sha requires a full source revision")
+    report = {"schema": "emulebb.rust.gluetun-controlled-smoke/2", "status": "failed", "platform": args.platform,
+              "image": args.image, "gluetunImage": GLUETUN, "releaseVersion": args.release_version,
+              "runtimeImage": args.test_image, "runtimeExecution": "native", "freshProfileSettings": False,
+              "vpnGuardMode": args.vpn_guard_mode,
+              "compatibilityOnly": args.compat_prior_nightly}
+    try:
+        smoke(args, report)
+        report["status"] = "passed"
+    except Exception as error:
+        report["error"] = str(error)
+        raise
+    finally:
+        args.report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

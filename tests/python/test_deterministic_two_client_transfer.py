@@ -273,13 +273,13 @@ def test_observe_native_peer_browse_matches_endpoint_and_fixture(
 ) -> None:
     module = load_suite_module()
     endpoint = {"address": "192.0.2.10", "port": 4662,
-                "viewSharedFiles": not disconnected, "clientId": "actual"}
+                "viewSharedFiles": not disconnected, "id": "9007199254740993"}
     fixture = {"fileHash": "22" * 16, "displayName": "fixture.bin", "sizeBytes": 10, "directory": None}
     replies = iter([
-        [{**endpoint, "port": 4663, "clientId": "other"},
-         {**endpoint, "viewSharedFiles": disconnected, "clientId": "other-session"}, endpoint],
-        {"searchId": "7"},
-        {"searchId": "7", "status": "complete", "total": 1, "files": [fixture]},
+        [{**endpoint, "port": 4663, "id": "2"},
+         {**endpoint, "viewSharedFiles": disconnected, "id": "3"}, endpoint],
+        {"browseId": "7"},
+        {"browseId": "7", "status": "complete", "total": 1, "files": [fixture]},
     ])
     calls = []
 
@@ -295,8 +295,8 @@ def test_observe_native_peer_browse_matches_endpoint_and_fixture(
     path = "/api/v1/downloads/1/sources"
     assert calls == [
         ("GET", path),
-        ("POST", f"{path}/actual/operations/browse"),
-        ("GET", f"{path}/actual/operations/browse/7?limit=200"),
+        ("POST", f"{path}/9007199254740993/operations/browse"),
+        ("GET", f"{path}/9007199254740993/operations/browse/7?limit=200"),
     ]
     assert report["file"] == fixture
     assert report.get("disconnectedAtStart", False) == disconnected
@@ -3940,7 +3940,7 @@ def test_rust_source_wait_uses_captured_job_id_and_paged_source_rows(monkeypatch
     module = load_suite_module()
     file_hash = module.SERVER_SOURCE_FILE_HASH.hex()
     paths = []
-    source_pages = [[], [{"clientId": "peer-1"}]]
+    source_pages = [[], [{"id": "1"}]]
     def request(_base, path, **_kwargs):
         paths.append(path)
         if path.endswith("/sources"):

@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import jsonschema
-import yaml
 
+from emule_test_harness.rust_openapi_yaml import read_openapi_yaml
 from emule_test_harness.workspace_layout import resolve_rust_openapi_contract
 
 OPENAPI_CONTRACT_PATH = resolve_rust_openapi_contract()
@@ -17,7 +17,7 @@ JSON_MEDIA_TYPE = "application/json"
 def load_openapi_document(openapi_path: Path = OPENAPI_CONTRACT_PATH) -> dict[str, Any]:
     """Loads the OpenAPI document with the harness-pinned YAML parser."""
 
-    document = yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
+    document = read_openapi_yaml(openapi_path)
     if not isinstance(document, dict):
         raise RuntimeError(f"OpenAPI document is not an object: {openapi_path}")
     return document

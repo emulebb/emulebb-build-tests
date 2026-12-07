@@ -51,6 +51,29 @@ def test_upload_uuid_fixture_paths_round_trip_to_openapi(template):
     assert module.normalize_contract_path_for_openapi(path) == template
 
 
+@pytest.mark.parametrize(("tail", "concrete_tail"), [
+    ("", ""),
+    ("/{sourceId}", "/9223372036854775807"),
+    ("/{sourceId}/operations/remove", "/9223372036854775807/operations/remove"),
+    ("/{sourceId}/operations/browse/{searchId}", "/9223372036854775807/operations/browse/123"),
+])
+def test_rust_download_source_fixture_paths_round_trip_to_openapi(tail, concrete_tail):
+    module = load_rest_api_smoke_module()
+    template = "/downloads/{id}/sources" + tail
+    concrete = module.concrete_contract_path(template, "sourceFixture")
+    assert concrete == "/api/v1/downloads/9223372036854775807/sources" + concrete_tail
+    assert module.normalize_contract_path_for_openapi(concrete + "?limit=5") == template
+
+
+def test_mfc_transfer_source_fixture_keeps_client_id_mapping():
+    module = load_rest_api_smoke_module()
+    template = "/transfers/{hash}/sources/{clientId}/operations/browse"
+    concrete = module.concrete_contract_path(template, "browseTransferSource")
+    token = module.REST_SURFACE_MISSING_HASH
+    assert concrete == f"/api/v1/transfers/{token}/sources/{token}/operations/browse"
+    assert module.normalize_contract_path_for_openapi(concrete) == template
+
+
 def section_text(text: str, section: str) -> str:
     start = text.index(f"[{section}]")
     next_section = text.find("\n[", start + 1)

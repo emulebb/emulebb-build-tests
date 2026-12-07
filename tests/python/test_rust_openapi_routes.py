@@ -99,6 +99,22 @@ def test_search_size_and_download_size_use_exact_standard_schema_bounds(selected
                 validate_openapi_schema(document, size, invalid)
 
 
+def test_search_claim_and_observation_ids_match_signed_sqlite_bounds(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    claim = document["components"]["parameters"]["SearchResultId"]["schema"]
+    result = openapi_schema_component(document, "SearchResult")["properties"]["id"]
+    observation = openapi_schema_component(document, "SearchObservation")["properties"]["id"]
+    assert claim == result == {"$ref": "#/components/schemas/ContentClaimId"}
+    assert observation == {"$ref": "#/components/schemas/ContentObservationId"}
+
+    for identity in (claim, observation):
+        for valid in ("1", "9007199254740993", "9223372036854775807"):
+            validate_openapi_schema(document, identity, valid)
+        for invalid in ("0", "01", "１", "1\n", "9223372036854775808", "9" * 19, 1):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, identity, invalid)
+
+
 def test_remote_note_observation_fields_preserve_text_and_claimed_identity(selected_rust_openapi):
     _, document = selected_rust_openapi
     schema = openapi_schema_component(document, "SearchObservation")
@@ -209,7 +225,7 @@ def test_selected_friend_frontdoors_document_current_persistence_errors(selected
     codes = schema["properties"]["error"]["properties"]["code"]["enum"]
     assert {code for code in codes if code.startswith("PERSISTENCE_")} == set(PERSISTENCE_ERROR_STATUSES)
     mutations = [("post", "/friends"), ("delete", "/friends/{userHash}")]
-    for prefix in ("/downloads/{id}/sources/{clientId}", "/uploads/{id}", "/upload-queue/{id}"):
+    for prefix in ("/downloads/{id}/sources/{sourceId}", "/uploads/{id}", "/upload-queue/{id}"):
         mutations.extend(("post", f"{prefix}/operations/{operation}")
                          for operation in ("add-friend", "remove-friend"))
     assert len(mutations) == 8
@@ -228,6 +244,64 @@ def test_selected_friend_frontdoors_document_current_persistence_errors(selected
     response = openapi_operation_response(document, "get", "/friends", 503)
     validate_openapi_schema(document, response_json_schema(response, "GET /friends 503"),
                             {"error": {"code": "PERSISTENCE_UNAVAILABLE", "message": "Friend read unavailable", "details": {}}})
+
+
+def test_selected_download_source_routes_and_rows_use_decimal_source_id(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    parameter_ref = "#/components/parameters/DownloadSourceId"
+    schema_ref = "#/components/schemas/DownloadSourceId"
+    parameter = document["components"]["parameters"]["DownloadSourceId"]
+    assert (parameter["name"], parameter["in"], parameter["required"]) == ("sourceId", "path", True)
+    assert parameter["schema"] == {"$ref": schema_ref}
+
+    row = openapi_schema_component(document, "DownloadSource")
+    assert row["additionalProperties"] is False
+    assert "id" in row["required"]
+    assert row["properties"]["id"] == {"$ref": schema_ref}
+    for value in ("1", "9007199254740993", "9223372036854775807"):
+        validate_openapi_schema(document, parameter["schema"], value)
+    for value in (1, "0", "01", "-1", "1\n", "１", "9223372036854775808", "9999999999999999999"):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, parameter["schema"], value)
+
+    prefix = "/downloads/{id}/sources/{sourceId}"
+    for suffix in ("", "/operations/browse", "/operations/browse/{browseId}",
+                   "/operations/add-friend", "/operations/remove-friend",
+                   "/operations/remove", "/operations/ban", "/operations/unban"):
+        assert {"$ref": parameter_ref} in document["paths"][prefix + suffix]["parameters"]
+
+
+def test_root_peer_and_server_routes_share_exact_signed_id_schemas(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    params = document["components"]["parameters"]
+    for name in ("LibraryRootId", "LibraryFileRootId", "KnownPeerId", "ServerId"):
+        resource = "LibraryRootId" if name == "LibraryFileRootId" else name
+        schema = params[name]["schema"]
+        assert schema == {"$ref": f"#/components/schemas/{resource}"}
+        validate_openapi_schema(document, schema, "9223372036854775807")
+        for invalid in ("0", "+1", "01", "1\n", "9223372036854775808", 1):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, schema, invalid)
+
+
+def test_peer_browse_contract_shares_exact_unsigned_ids(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    parameter = document["components"]["parameters"]["PeerBrowseId"]
+    identity = {"$ref": "#/components/schemas/PeerBrowseId"}
+    assert parameter["name"] == "browseId"
+    assert parameter["schema"] == identity
+    for path in ("/peers/{peerId}", "/downloads/{id}/sources/{sourceId}"):
+        parameters = document["paths"][path + "/operations/browse/{browseId}"]["parameters"]
+        assert {"$ref": "#/components/parameters/PeerBrowseId"} in parameters
+    for name in ("PeerBrowseStart", "PeerBrowsePage"):
+        payload = openapi_schema_component(document, name)
+        assert "browseId" in payload["required"]
+        assert payload["properties"]["browseId"] == identity
+    for valid in ("1", "9223372036854775808", "18446744073709551615"):
+        validate_openapi_schema(document, identity, valid)
+    for invalid in ("0", "01", "1\n", "18446744073709551616", "9" * 20, 1):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, identity, invalid)
 
 
 def test_selected_category_mutations_document_conflict_and_committed_failure(selected_rust_openapi):
@@ -868,7 +942,7 @@ components:
     assert openapi_parameter_metadata_drift(openapi_yaml) == (
         ParameterMetadataDrift(
             source="components.parameters.DownloadCategory.schema",
-            issue="download parameter must use current job-ID or bounded page shape",
+            issue="download parameter must use its current identity or bounded page shape",
         ),
         ParameterMetadataDrift(
             source="components.parameters.Limit.schema",
@@ -1108,28 +1182,23 @@ components:
       schema:
         type: string
         pattern: ".*"
-    ClientId:
-      name: clientId
+    DownloadSourceId:
+      name: sourceId
       in: path
       required: true
       schema:
         type: integer
-        pattern: "^[0-9a-f]{32}$"
 """,
     )
 
     assert openapi_parameter_metadata_drift(openapi_yaml) == (
         ParameterMetadataDrift(
-            source="components.parameters.ClientId.schema",
-            issue="clientId path parameter pattern must match REST path-token validation",
-        ),
-        ParameterMetadataDrift(
-            source="components.parameters.ClientId.schema",
-            issue="clientId path parameter type must be string",
+            source="components.parameters.DownloadSourceId.schema",
+            issue="download parameter must use its current identity or bounded page shape",
         ),
         ParameterMetadataDrift(
             source="components.parameters.ServerId.schema",
-            issue="serverId path parameter pattern must match REST path-token validation",
+            issue="server ID parameter must reference ServerId",
         ),
     )
 
@@ -1145,15 +1214,13 @@ components:
       in: path
       required: true
       schema:
-        type: string
-        pattern: "^[1-9][0-9]*$"
-    ClientId:
-      name: clientId
+        $ref: "#/components/schemas/ServerId"
+    DownloadSourceId:
+      name: sourceId
       in: path
       required: true
       schema:
-        type: string
-        pattern: "^([0-9a-f]{32}|[^/]+:(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3}))$"
+        $ref: "#/components/schemas/DownloadSourceId"
 """,
     )
 
@@ -2921,12 +2988,13 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
         assert operation["requestBody"]["content"]["application/json"]["schema"] == {
             "$ref": f"#/components/schemas/{component}",
         }
-    identity = openapi_schema_component(document, "DownloadId")
-    for valid in ("1", "9223372036854775807"):
-        validate_openapi_schema(document, identity, valid)
-    for invalid in ("0", "01", "1\n", 1, None, "1" * 20):
-        with pytest.raises(jsonschema.ValidationError):
-            validate_openapi_schema(document, identity, invalid)
+    for component in ("DownloadId", "SearchId"):
+        identity = openapi_schema_component(document, component)
+        for valid in ("1", "9223372036854775807"):
+            validate_openapi_schema(document, identity, valid)
+        for invalid in ("0", "01", "1\n", "１", 1, None, "9223372036854775808", "9" * 19, "1" * 20):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, identity, invalid)
 
     create = openapi_schema_component(document, "DownloadCreateRequest")
     validate_openapi_schema(document, create, {
@@ -3374,7 +3442,7 @@ def test_openapi_path_parameter_drift_requires_template_parameter_docs(tmp_path:
         tmp_path / "REST-API-OPENAPI.yaml",
         """
 paths:
-  /downloads/{id}/sources/{clientId}:
+  /downloads/{id}/sources/{sourceId}:
     parameters:
       - $ref: "#/components/parameters/DownloadId"
       - name: extra
@@ -3382,7 +3450,7 @@ paths:
         required: true
     get:
       parameters:
-        - name: clientId
+        - name: sourceId
           in: path
       responses: {}
 components:
@@ -3397,17 +3465,17 @@ components:
     assert set(openapi_path_parameter_drift(openapi_yaml)) == {
         PathParameterDrift(
             method="GET",
-            path="/downloads/{id}/sources/{clientId}",
-            template_parameters=("clientId", "id"),
-            documented_path_parameters=("clientId", "extra", "id"),
+            path="/downloads/{id}/sources/{sourceId}",
+            template_parameters=("id", "sourceId"),
+            documented_path_parameters=("extra", "id", "sourceId"),
             issue="path template parameters must match documented path parameters",
         ),
         PathParameterDrift(
             method="GET",
-            path="/downloads/{id}/sources/{clientId}",
-            template_parameters=("clientId", "id"),
-            documented_path_parameters=("clientId", "extra", "id"),
-            issue="path parameter 'clientId' must be required",
+            path="/downloads/{id}/sources/{sourceId}",
+            template_parameters=("id", "sourceId"),
+            documented_path_parameters=("extra", "id", "sourceId"),
+            issue="path parameter 'sourceId' must be required",
         ),
     }
 
@@ -4329,6 +4397,7 @@ paths:
     {"type": "sync.reset", "id": 7, "reason": "reconnect"},
     {"type": "sync.reset", "id": 8, "reason": "lagged", "missed": 2},
     {"type": "sync.reset", "id": 0, "reason": "epoch-changed"},
+    {"type": "sync.reset", "id": 9, "reason": "bulk-change"},
 ])
 def test_selected_download_events_require_epoch_and_valid_revision(selected_rust_openapi, event):
     _, document = selected_rust_openapi
@@ -4349,6 +4418,27 @@ def test_selected_download_parts_are_a_bounded_independent_page(selected_rust_op
     })
 
 
+def test_selected_download_creation_routes_return_summary_receipts(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    summary = {
+        "id": "1", "hash": "a" * 32, "name": "Sample.bin", "category": None,
+        "sizeBytes": 4096, "progress": 0, "intent": "stopped", "state": "stopped",
+        "waitingReason": None, "downloadRateBytesPerSecond": 0, "observedSourceCounts": None,
+        "createdAt": 1, "updatedAt": 1, "completedAt": None,
+    }
+    envelope = {"data": summary, "meta": {"apiVersion": "v1"}}
+    for path in ("/downloads", "/searches/{searchId}/results/{resultId}/download"):
+        for status in (200, 201):
+            response = openapi_operation_response(document, "post", path, status)
+            assert ("Location" in response["headers"]) is (status == 201)
+            schema = response_json_schema(response, f"POST {path} {status}")
+            validate_openapi_schema(document, schema, envelope)
+
+    detail = openapi_operation_response(document, "get", "/downloads/{id}", 200)
+    with pytest.raises(jsonschema.ValidationError):
+        validate_openapi_schema(document, response_json_schema(detail, "GET download detail"), envelope)
+
+
 def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projection(selected_rust_openapi):
     _, document = selected_rust_openapi
     detail = {
@@ -4358,7 +4448,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "downloadRateBytesPerSecond": 0,
         "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,
-        "delivery": {"path": None, "state": "pending", "ownership": "none"},
+        "delivery": {"path": None, "displayPath": None, "state": "pending", "ownership": "none"},
         "failure": {"code": "STORAGE_UNAVAILABLE", "message": "Storage is unavailable", "failedAt": 2},
     }
     validate_openapi_schema(document, openapi_schema_component(document, "Download"), detail)
@@ -4384,6 +4474,14 @@ def test_selected_library_tags_have_name_identity_and_bounded_bulk_contract(sele
             validate_openapi_schema(document, assignment, {"tag": "Rotate-1", "hashes": value})
     result = openapi_schema_component(document, "LibraryTagBatchItem")
     validate_openapi_schema(document, result, {"hash": "01" * 16, "status": "accepted", "httpStatus": 200})
+    for code, message in (
+        ("PERSISTENCE_UNAVAILABLE", "persistence commit outcome is unknown"),
+        ("PERSISTENCE_CLOSING", "persistence is shutting down"),
+    ):
+        validate_openapi_schema(document, result, {
+            "hash": "01" * 16, "status": "failed", "httpStatus": 503,
+            "error": {"code": code, "message": message, "details": {}},
+        })
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_schema(document, result, {"hash": "01" * 16, "status": "failed", "httpStatus": 404})
     parameters = document["components"]["parameters"]
@@ -4451,6 +4549,27 @@ def test_selected_library_collection_and_detail_preserve_nullable_identity(selec
     page = openapi_schema_component(document, "LibraryFilePageEnvelope")
     assert page["properties"]["data"]["maxItems"] == 200
     assert page["properties"]["data"]["items"] == {"$ref": "#/components/schemas/LibraryFile"}
+
+
+def test_selected_library_location_response_distinguishes_exact_and_display_paths(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    response = openapi_operation_response(document, "get", "/library/files/{hash}/locations", "200")
+    schema = response_json_schema(response, "library locations")
+    meta = {"apiVersion": "v1", "nextCursor": None, "hasMore": False}
+    display = r"/library/Sample-\xFF.bin"
+    exact = {"path": display, "present": True}
+    escaped = {"path": None, "displayPath": display, "present": True}
+    validate_openapi_schema(document, schema, {"data": [exact, escaped], "meta": meta})
+    for invalid in (
+        {"present": True, "displayPath": display},
+        {"path": None, "present": True},
+        {**escaped, "displayPath": None},
+        {**escaped, "displayPath": ""},
+        {**exact, "path": ""},
+        {**exact, "displayPath": display},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {"data": [invalid], "meta": meta})
 
 
 def test_selected_library_patch_finishes_without_a_response_read(selected_rust_openapi):

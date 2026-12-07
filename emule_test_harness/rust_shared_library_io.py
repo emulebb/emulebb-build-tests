@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import (
+    diagnostic_logs,
     ed2k_server as ed2k_harness,
     kad_nodes,
     rust_client,
@@ -881,29 +882,14 @@ def completed_reload_from_logs(
     fields = [field for field in PROGRESS_FIELDS if field not in {
         "phase", "running", "pending", "readRateBytesPerSec",
     }]
-    for path in sorted((profile_dir / "logs").glob("emulebb-rust*.jsonl")):
-        with path.open("rb") as handle:
-            offset = offsets.get(path, 0)
-            if offset:
-                handle.seek(offset - 1)
-                if handle.read(1) != b"\n":
-                    handle.readline()  # Discard a record already in flight at the phase boundary.
-            else:
-                handle.seek(0)
-            for line in handle:
-                if b'shared-directory reload completed' not in line:
-                    continue
-                if not line.endswith(b"\n"):
-                    continue  # The existing log worker may still be flushing.
-                event = json.loads(line)
-                data = event.get("fields", {})
-                if (event.get("target") != "emulebb_core::shared_directories"
-                        or data.get("message") != "shared-directory reload completed"):
-                    continue
-                if any(type(data.get(field)) is not int or data[field] < 0 for field in fields):
-                    raise RuntimeError("reload completion log has invalid counters")
-                if data["scannedCount"] == expected_scanned:
-                    return {field: data[field] for field in fields} | {"phase": "idle"}
+    for data in diagnostic_logs.rust_log_fields(
+        profile_dir / "logs", offsets, target="emulebb_core::shared_directories",
+        messages=("shared-directory reload completed",),
+    ):
+        if any(type(data.get(field)) is not int or data[field] < 0 for field in fields):
+            raise RuntimeError("reload completion log has invalid counters")
+        if data["scannedCount"] == expected_scanned:
+            return {field: data[field] for field in fields} | {"phase": "idle"}
     return None
 
 
@@ -1517,6 +1503,7 @@ def run_coupled_reload(
                         payloadSha256=payload["sha256"], sourceUploadLimitBytesPerSecond=512 * 1024)
         if poll_upload_lists:
             upload_poller = UploadListPoller({"source": source_client, "receiver": client})
+        delivery_log_offsets = reload_log_offsets(profile_dir)
         started_transfer = time.monotonic()
         native._start_parallel_job(base_url, job_id, start_attempts, api_key=API_KEY)
         previous_hashing_bytes = None
@@ -1617,6 +1604,9 @@ def run_coupled_reload(
         )
         evidence["delivery"] = {"state": delivered["state"], "ownership": delivered["deliveryOwnership"],
                                 "verifiedSha256": payload["sha256"]}
+        evidence["deliveryIo"] = diagnostic_logs.summarize_rust_delivery_io(
+            profile_dir / "logs", delivery_log_offsets,
+        )
         evidence["verifiedTransferBytesPerSecond"] = payload["sizeBytes"] / max(time.monotonic() - started_transfer, 0.001)
         if upload_poller is not None:
             evidence["uploadListPolling"] = upload_poller.finish()
@@ -1795,11 +1785,13 @@ def start_daemon(
         rust_metadata.seed_retained_download_scale(
             profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE, count=retained_downloads,
         )
-    process_env = os.environ.copy() if trace_metadata or coupled_kad else None
+    process_env = os.environ.copy() if trace_metadata or coupled_kad or p2p_bind_ip is not None else None
     if trace_metadata:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_metadata=debug,emulebb_core::shared_file_api=debug"
     if coupled_kad:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_core::persistence_owner::kad=debug"
+    if p2p_bind_ip is not None:
+        process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{diagnostic_logs.DELIVERY_IO_TARGET}=debug"
     return start_configured_daemon(
         paths,
         profile_dir,
@@ -3262,7 +3254,7 @@ def _sample_watcher_rest(
             str(row["hash"]).lower(),
         )
         matching_location = any(
-            location["present"] and _normalized_path_key(location["path"]) == key
+            location["present"] and location["path"] is not None and _normalized_path_key(location["path"]) == key
             for location in locations
         )
         if (

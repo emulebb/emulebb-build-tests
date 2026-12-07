@@ -174,6 +174,10 @@ def download_part_totals(base_url: str, api_key: str, download_id: str) -> dict[
         cursor = next_cursor
 
 
+class WaitDeadlineExceeded(RuntimeError):
+    """A polling deadline expired without a successful probe."""
+
+
 def wait_for(
     probe,
     *,
@@ -184,9 +188,9 @@ def wait_for(
 ):
     """Poll until non-None; callers can restrict which probe failures retry."""
 
-    deadline = time.time() + timeout_seconds
+    deadline = time.monotonic() + timeout_seconds
     last_error = None
-    while time.time() <= deadline:
+    while time.monotonic() <= deadline:
         try:
             result = probe()
             if result is not None:
@@ -197,8 +201,8 @@ def wait_for(
             last_error = exc
         time.sleep(interval_seconds)
     if last_error is not None:
-        raise RuntimeError(f"Timed out waiting for {description}: {last_error}")
-    raise RuntimeError(f"Timed out waiting for {description}.")
+        raise WaitDeadlineExceeded(f"Timed out waiting for {description}: {last_error}") from last_error
+    raise WaitDeadlineExceeded(f"Timed out waiting for {description}.")
 
 
 def wait_for_rest_ready(

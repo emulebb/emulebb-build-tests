@@ -25,6 +25,11 @@ def test_kernel_auxv_reads_page_size_without_exposing_process_addresses(page):
     assert subject.page_size_from_auxv(data) == page
 
 
+def test_kernel_auxv_can_explicitly_select_a_32_bit_guest():
+    data = struct.pack("<10I", 33, 0xABCDEF, 6, 4096, 0, 0, 0, 0, 0, 0)
+    assert subject.page_size_from_auxv(data, word_bytes=4) == 4096
+
+
 @pytest.mark.parametrize("data", [b"", b"x" * 17, b"x" * 65552,
     struct.pack("<QQ", 0, 0), struct.pack("<QQ", 6, 4096),
     struct.pack("<QQQQ", 6, 8192, 0, 0), struct.pack("<QQQQQQ", 6, 4096, 6, 4096, 0, 0),

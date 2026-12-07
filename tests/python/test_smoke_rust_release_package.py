@@ -4,9 +4,11 @@ import json
 import os
 import stat
 import io
+import struct
 import tarfile
 import subprocess
 import tempfile
+import zipfile
 from types import SimpleNamespace
 from pathlib import Path
 from contextlib import contextmanager
@@ -17,6 +19,258 @@ from emule_test_harness.script_modules import load_script_module
 
 
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
+
+
+def test_stalled_source_diagnostics_capture_only_bounded_fixture_state(monkeypatch):
+    calls = []
+
+    def request(_url, method, path, _key):
+        assert smoke.HTTP_TIMEOUT_SECONDS.get() == 3
+        calls.append((method, path))
+        if "/3/" in path:
+            raise TimeoutError("private endpoint")
+        if "/4/" in path:
+            return {"data": [{}] * 9, "meta": {"hasMore": True}}
+        return {
+            "data": [
+                {"address": "192.0.2.1", "port": 1001, "downloadState": "remembered", "queueRank": 2,
+                 "availableParts": 1, "downloadRateBytesPerSecond": 0, "lowId": False, "userName": "private"},
+                {"address": "192.0.2.2", "port": 1001, "downloadState": "downloading"},
+                {"address": "192.0.2.1", "port": 1001, "downloadState": ["private"]},
+            ],
+            "meta": {"hasMore": False},
+        }
+
+    monkeypatch.setattr(smoke, "request_document", request)
+    fixtures = [{"jobId": str(i + 1), "sourceIndex": i} for i in range(4)]
+    sources = [{"port": 1000 + i} for i in range(4)]
+    timeout = smoke.HTTP_TIMEOUT_SECONDS.set(20)
+    try:
+        result = smoke._parallel_source_inventory("http://127.0.0.1:20017", {"2", "3", "4"},
+                                                  fixtures, sources, "192.0.2.1")
+        assert smoke.HTTP_TIMEOUT_SECONDS.get() == 20
+    finally:
+        smoke.HTTP_TIMEOUT_SECONDS.reset(timeout)
+    assert calls == [("GET", f"/api/v1/downloads/{id}/sources?limit=8") for id in (2, 3, 4)]
+    assert result == [
+        {"jobId": "2", "sourceIndex": 1, "sourceRows": 3, "hasMore": False, "fixtureSources": [
+            {"state": "remembered", "queueRank": 2, "availableParts": 1,
+             "downloadRateBytesPerSecond": 0, "lowId": False}, {"state": "unknown"}]},
+        {"jobId": "3", "sourceIndex": 2, "errorType": "TimeoutError"},
+        {"jobId": "4", "sourceIndex": 3, "errorType": "RuntimeError"},
+    ]
+
+
+def test_portable_archive_rejects_duplicate_members(tmp_path):
+    archive_bytes = io.BytesIO()
+    with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
+        for name in ("emulebb-rust/README", "./emulebb-rust/README"):
+            member = tarfile.TarInfo(name)
+            member.size = 1
+            archive.addfile(member, io.BytesIO(b"a"))
+    archive_bytes.seek(0)
+    with pytest.raises(RuntimeError, match="unsafe portable archive member"):
+        smoke._extract_portable_stream(archive_bytes, tmp_path)
+
+
+@pytest.mark.parametrize("fault", [None, "abi", "loader", "inventory"])
+def test_portable_armv7_audit_binds_hashes_hard_float_abi_and_interpreter(tmp_path, monkeypatch, fault):
+    root = tmp_path / "emulebb-rust"
+    root.mkdir()
+    manifest = {"files": {}}
+    for name in ("emulebb-rust", "emulebb-profile-init"):
+        executable = root / name
+        header = bytearray(64)
+        header[:8] = b"\x7fELF\x01\x01\x01\x00"
+        struct.pack_into("<H", header, 18, 40)
+        struct.pack_into("<I", header, 36, 0x05000200 if fault == "abi" else 0x05000400)
+        executable.write_bytes(header)
+        executable.chmod(0o755)
+        manifest["files"][f"emulebb-rust/{name}"] = smoke.file_sha256(executable)
+    if fault == "inventory":
+        (root / "unexpected").write_text("unexpected member")
+    mode = smoke.stat.S_IMODE
+    monkeypatch.setattr(smoke.stat, "S_IMODE", lambda value: 0o755 if os.name == "nt" else mode(value))
+    loader = "/lib/ld-linux.so.2" if fault == "loader" else "/lib/ld-linux-armhf.so.3"
+    monkeypatch.setattr(smoke.subprocess, "check_output",
+                        lambda *args, **kwargs: f"[Requesting program interpreter: {loader}]\n(NEEDED) [libc.so.6]")
+    port = smoke.PORTABLE_PORTS["linux", "armv7"]
+    if fault:
+        with pytest.raises(RuntimeError, match={"abi": "ELF ABI", "loader": "dynamic runtime",
+                                               "inventory": "inventory"}[fault]):
+            smoke._verify_portable_port(root, manifest, port)
+    else:
+        result = smoke._verify_portable_port(root, manifest, port)
+        assert result["archiveFiles"] == 2
+        assert result["executables"]["emulebb-rust"] == {
+            "elfBits": 32, "elfMachine": 40, "interpreter": loader, "dynamicLibraries": ["libc.so.6"]}
+
+
+@pytest.mark.parametrize(("arch", "machine", "encoding", "endian", "flags", "loader"), [
+    ("ppc64le", 21, 1, "<", 0x2, "/lib64/ld64.so.2"),
+    ("s390x", 22, 2, ">", 0, "/lib/ld64.so.1"),
+    ("loong64", 258, 1, "<", 0x43, "/lib64/ld-linux-loongarch-lp64d.so.1"),
+])
+def test_portable_gnu_elf_requires_the_target_machine_byte_order_and_abi(
+    tmp_path, monkeypatch, arch, machine, encoding, endian, flags, loader
+):
+    executable = tmp_path / "emulebb-rust"
+    header = bytearray(64)
+    header[:8] = b"\x7fELF" + bytes((2, encoding, 1, 0))
+    struct.pack_into(f"{endian}H", header, 18, machine)
+    struct.pack_into(f"{endian}I", header, 48, flags)
+    executable.write_bytes(header)
+    monkeypatch.setattr(smoke.stat, "S_IMODE", lambda _: 0o755)
+    monkeypatch.setattr(smoke.subprocess, "check_output",
+                        lambda *args, **kwargs: f"[Requesting program interpreter: {loader}]\n(NEEDED) [libc.so.6]")
+    port = smoke.PORTABLE_PORTS["linux", arch]
+    assert smoke._audit_portable_elf(executable, port)["elfMachine"] == machine
+    header[5] = 3 - encoding
+    executable.write_bytes(header)
+    with pytest.raises(RuntimeError, match="ELF ABI"):
+        smoke._audit_portable_elf(executable, port)
+    if flags:
+        header[5] = encoding
+        struct.pack_into(f"{endian}I", header, 48, 0)
+        executable.write_bytes(header)
+        with pytest.raises(RuntimeError, match="ELF ABI"):
+            smoke._audit_portable_elf(executable, port)
+
+
+@pytest.mark.parametrize(("wrong_guest", "timeout", "fails"), [
+    (False, None, False),
+    (False, 3, False),
+    (False, 20, False),
+    (False, 30, False),
+    (False, 2, False),
+    (False, 31, False),
+    (True, 20, False),
+    (False, 20, True),
+])
+def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest, timeout, fails):
+    source = "a" * 40
+    harness = "b" * 40
+    version = "0.1.0-beta.2"
+    asset = tmp_path / f"emulebb-rust-v{version}-linux-riscv64-gnu.tar.zst"
+    asset.write_bytes(b"pinned tar.zst")
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}")
+    manifest = {"schema": smoke.RELEASE_PACKAGE_SCHEMA, "version": version, "sourceDirty": False,
+                "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
+                "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}},
+                "target": "riscv64gc-unknown-linux-gnu"}
+    asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(smoke, "require_clean_git_source", lambda path, **kwargs: SimpleNamespace(
+        revision=harness if path == smoke.REPO_ROOT else source))
+    monkeypatch.setattr(smoke.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(smoke.platform, "machine", lambda: "x86_64" if wrong_guest else "riscv64")
+
+    def probe(path, temp, **kwargs):
+        assert path == asset and kwargs["portable_port"] == (smoke.PORTABLE_PORTS["linux", "riscv64"], manifest)
+        assert kwargs["expected_identity"]["platform"] == "riscv64"
+        assert smoke.HTTP_TIMEOUT_SECONDS.get() == (3 if timeout is None else timeout)
+        if fails:
+            raise TimeoutError("fixture HTTP timeout")
+        return {"status": "passed", "appVersion": version, "appBuild": "release", "appPlatform": "riscv64",
+                "appChannel": "nightly", "appSourceRevision": source}
+
+    monkeypatch.setattr(smoke, "_smoke_portable_archive", probe)
+    report = tmp_path / "smoke.json"
+    arguments = ["smoke-rust-release-package.py", "--release-dir", str(tmp_path),
+                 "--release-version", version, "--rust-repo", str(tmp_path), "--target-os",
+                 "linux", "--platform", "riscv64", "--linux-libc", "gnu", "--report-path",
+                 str(report), "--expected-source-sha", source, "--expected-harness-sha",
+                 harness, "--retained-package-sha256", manifest["sha256"], "--expected-channel", "nightly"]
+    if timeout is not None:
+        arguments.extend(["--portable-http-timeout-seconds", str(timeout)])
+    if fails:
+        from emule_test_harness import paths
+
+        monkeypatch.setattr(paths, "get_workspace_output_root", lambda: tmp_path)
+        failure = tmp_path / "failure.json"
+        arguments.extend(["--failure-report-path", str(failure)])
+    monkeypatch.setattr(smoke.sys, "argv", arguments)
+    if wrong_guest or (timeout is not None and not 3 <= timeout <= 30):
+        with pytest.raises(SystemExit):
+            smoke.main()
+        assert not report.exists()
+    elif fails:
+        with pytest.raises(TimeoutError, match="fixture HTTP timeout"):
+            smoke.main()
+        assert not report.exists()
+        assert json.loads(failure.read_text())["httpSocketTimeoutSeconds"] == timeout
+    else:
+        assert smoke.main() == 0
+        data = json.loads(report.read_text())
+        assert data["platform"] == "linux-riscv64-gnu" and data["runtimeExecution"] == "native"
+        assert data.get("httpSocketTimeoutSeconds") == timeout
+    assert smoke.HTTP_TIMEOUT_SECONDS.get() == 3
+
+
+def test_portable_http_timeout_requires_a_registered_lane(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path),
+        "--release-version", "0.1.0-beta.2", "--linux-libc", "gnu",
+        "--target-os", "linux", "--platform", "x64", "--expected-source-sha", "a" * 40,
+        "--portable-http-timeout-seconds", "20",
+    ])
+    with pytest.raises(SystemExit) as error:
+        smoke.main()
+    assert error.value.code == 2
+    assert "requires a registered native portable port" in capsys.readouterr().err
+
+
+def test_smoke_timeout_overrides_are_scoped_and_restore_defaults(monkeypatch):
+    timeouts = []
+
+    @contextmanager
+    def urlopen(request, *, timeout):
+        timeouts.append(timeout)
+        yield SimpleNamespace(status=200, read=lambda: b"response")
+
+    monkeypatch.setattr(smoke.urllib.request, "urlopen", urlopen)
+    assert smoke._request("http://localhost/") == b"response"
+    with pytest.raises(RuntimeError, match="fixture"):
+        with smoke._smoke_timeouts(30, use_package_peer_timeout=True):
+            assert smoke.USE_PACKAGE_PEER_TIMEOUT.get()
+            assert smoke._request("http://localhost/") == b"response"
+            raise RuntimeError("fixture")
+    assert smoke._request("http://localhost/") == b"response"
+    assert not smoke.USE_PACKAGE_PEER_TIMEOUT.get()
+    assert timeouts == [3, 30, 3]
+
+
+@pytest.mark.parametrize(("host", "bind_ip"), [
+    ("freebsd15", None),
+    ("linux", "192.0.2.10"),
+    ("win32", "192.0.2.10"),
+])
+@pytest.mark.parametrize("use_package_peer_timeout", [False, True])
+def test_smoke_profile_reserves_server_endpoint_on_the_peer_bind(tmp_path, monkeypatch, host, bind_ip,
+                                                               use_package_peer_timeout):
+    captured = {}
+    monkeypatch.setattr(smoke.sys, "platform", host)
+    monkeypatch.setattr(smoke.rust_client, "write_rust_profile", lambda _, **options: captured.update(options))
+    reserved_on = []
+
+    def reserve(_ports, *, host):
+        reserved_on.append(host)
+        return 10004
+
+    monkeypatch.setattr(smoke, "_available_unique_port", reserve)
+    runtime_server_endpoint = smoke._reserve_runtime_server_endpoint(set(), "192.0.2.10")
+    with smoke._smoke_timeouts(None, use_package_peer_timeout=use_package_peer_timeout):
+        smoke._write_profile(tmp_path / "profile", rust_repo=tmp_path, incoming=tmp_path / "incoming",
+                             rest_port=10001, ed2k_port=10002, kad_port=10003,
+                             runtime_server_endpoint=runtime_server_endpoint, p2p_ip="192.0.2.10")
+
+    assert captured["settings"].get("network.p2p.bindIp") == bind_ip
+    assert captured["settings"].get("network.connections.connectTimeoutSeconds") == (
+        None if use_package_peer_timeout else 10)
+    assert captured["use_system_route"] is (bind_ip is None)
+    assert captured["local_only_discovery"] is True
+    assert reserved_on == [bind_ip or "127.0.0.1"]
+    assert captured["server_endpoint"] == f"{reserved_on[0]}:10004"
 
 
 def test_failure_receipt_omits_exception_details_and_cannot_overwrite(tmp_path):
@@ -58,7 +312,8 @@ def test_installed_package_removal_preserves_profile(tmp_path, monkeypatch, suff
     ("arch", "-arch.pkg.tar.zst", "pacman", ["-U", "--noconfirm"], ["-R", "--noconfirm"]),
     ("alpine", "-alpine.apk", "apk", ["add", "--force-non-repository"], ["del"]),
 ])
-def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, distro, suffix, manager, install, remove):
+@pytest.mark.parametrize("full", [False, True])
+def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, distro, suffix, manager, install, remove, full):
     asset = tmp_path / ("candidate" + suffix)
     manifest = {"format": distro, "target": "x86_64-unknown-linux-musl"}
     commands = []
@@ -77,24 +332,31 @@ def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, dis
         assert actual == manifest and os_id == distro and system_root == tmp_path
         return {"installedFileCount": 5}
 
-    def fake_smoke(binary, webui, profile_root, identity):
+    def create_profile(binary, webui, profile_root, identity):
         assert binary == tmp_path / "usr/bin/emulebb-rust"
         assert webui == tmp_path / "usr/lib/emulebb-rust/webui"
         assert identity == expected_identity
-        profile = profile_root / "profile"
-        profile.mkdir()
+        profile = profile_root / ("leecher/profile" if full else "profile")
+        profile.mkdir(parents=True)
         (profile / "emulebb-rust-metadata.db").write_bytes(b"fixture")
         (profile / smoke.rust_client.RUST_PROFILE_SETTINGS_FILE).write_bytes(b"fixture")
-        return {"status": "passed"}
+        return {"status": "passed", "lifecycle": "full" if full else "basic"}
+
+    def fake_full_smoke(binary, webui, profile_root, *, expected_identity, rust_repo, render_webui):
+        assert full and rust_repo == tmp_path and not render_webui
+        return create_profile(binary, webui, profile_root, expected_identity)
 
     monkeypatch.setattr(smoke, "_audit_installed_musl", audit)
-    monkeypatch.setattr(smoke, "_smoke_basic_startup", fake_smoke)
+    monkeypatch.setattr(smoke, "_smoke_basic_startup", create_profile)
+    monkeypatch.setattr(smoke, "_smoke_binary", fake_full_smoke)
     result = smoke._smoke_installed_linux(asset, tmp_path, manifest=manifest, system_root=tmp_path,
-                                          expected_identity=expected_identity)
+                                          expected_identity=expected_identity, full_installed_musl=full,
+                                          **({"rust_repo": tmp_path, "render_webui": False} if full else {}))
     assert commands == [[manager, *install, str(asset)], [manager, *remove, "emulebb-rust"]]
     assert result["packageManager"] == manager
     assert result["uninstallPreservedProfiles"] == 1
     assert result["installedPackageAudit"]["installedFileCount"] == 5
+    assert result["lifecycle"] == ("full" if full else "basic")
 
 
 def test_installed_musl_audit_checks_all_webui_bytes(tmp_path):
@@ -284,8 +546,9 @@ def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, ou
 
 
 @pytest.mark.parametrize("field", [None, "version", "build", "platform", "channel", "sourceRevision"])
-def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field):
-    expected = {"version": "0.1.0-beta.2", "build": "release", "platform": "x64",
+@pytest.mark.parametrize("cpu", ["x64", "riscv64", "x86", "arm", "powerpc64", "s390x", "loongarch64"])
+def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field, cpu):
+    expected = {"version": "0.1.0-beta.2", "build": "release", "platform": cpu,
                 "channel": "nightly", "sourceRevision": "a" * 40}
     app = {"name": "eMuleBB", "apiVersion": "v1", "lifecycle": {"state": "running"}, **expected}
     if field is not None:
@@ -294,7 +557,10 @@ def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch,
             smoke._app_metadata(app, expected)
     else:
         assert smoke._app_metadata(app, expected)["appSourceRevision"] == "a" * 40
-    correct = "emulebb-rust 0.1.0-beta.2 (nightly; x64; " + "a" * 40 + ")"
+        if cpu != "x64":
+            with pytest.raises(RuntimeError, match="Packaged REST"):
+                smoke._app_metadata(app)
+    correct = f"emulebb-rust 0.1.0-beta.2 (nightly; {cpu}; {'a' * 40})"
     monkeypatch.setattr(smoke.subprocess, "run", lambda *args, **kwargs:
                         subprocess.CompletedProcess(args, 0, correct if field is None else "emulebb-rust wrong"))
     if field is None:
@@ -462,6 +728,50 @@ def test_failure_diagnostics_survive_profile_cleanup(monkeypatch, tmp_path):
     assert "native error context" in error.__notes__[1]
 
 
+def test_transfer_persistence_diagnostics_keep_only_current_process_counters(tmp_path):
+    log = tmp_path / "daemon.log"
+    usage = (" INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
+             "occupied_workers=0 peak_charged_bytes=12000 peak_occupied_workers=4\n")
+    log.write_text(
+        "2026-12-06T00:00:00Z" + usage +
+        '2026-12-06T00:00:00Z INFO transfer_persistence: transfer persistence refusals '
+        'stage="admission" cause="worker_limit" count=999\n' +
+        smoke.DAEMON_START_MARKER + "\n" +
+        "2026-12-06T00:01:00Z" + usage +
+        '2026-12-06T00:01:00Z INFO transfer_persistence: transfer persistence refusals '
+        'stage="admission" cause="transient_bytes" count=4\n' +
+        '2026-12-06T00:01:00Z INFO transfer_persistence: transfer persistence refusals '
+        'stage="upload_read" cause="durable_work_waiting" count=7\n' +
+        "2026-12-06T00:01:00Z WARN unrelated: private-example.invalid\n",
+        encoding="utf-8",
+    )
+    error = RuntimeError("parallel telemetry failed")
+    error.package_smoke_diagnostics = {"phase": "parallel-transfer-completion"}
+    smoke._attach_transfer_persistence(error, "leecher", log)
+    assert error.package_smoke_diagnostics == {
+        "phase": "parallel-transfer-completion",
+        "transferPersistence": {"leecher": {
+            "chargedBytes": 0, "occupiedWorkers": 0, "peakChargedBytes": 12000, "peakOccupiedWorkers": 4,
+            "refusals": [{"stage": "admission", "cause": "transient_bytes", "count": 4},
+                         {"stage": "upload_read", "cause": "durable_work_waiting", "count": 7}],
+        }},
+    }
+    assert "private-example.invalid" not in error.__notes__[0] and "999" not in error.__notes__[0]
+
+
+def test_missing_current_shutdown_does_not_reuse_earlier_persistence_statistics(tmp_path):
+    log = tmp_path / "daemon.log"
+    log.write_text(
+        "2026-12-06T00:00:00Z INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
+        "occupied_workers=0 peak_charged_bytes=12000 peak_occupied_workers=4\n"
+        + smoke.DAEMON_START_MARKER + "\n",
+        encoding="utf-8",
+    )
+    error = RuntimeError("new daemon failed before orderly shutdown")
+    smoke._attach_transfer_persistence(error, "leecher", log)
+    assert not hasattr(error, "package_smoke_diagnostics")
+
+
 def test_failure_diagnostics_preserve_original_error_when_sources_unavailable(monkeypatch, tmp_path):
     def unavailable(*args):
         raise RuntimeError("daemon stopped")
@@ -522,6 +832,7 @@ def test_write_profile_isolated_before_first_launch(monkeypatch, tmp_path) -> No
     def fake_write_rust_profile(profile, **kwargs):
         calls.append((profile, kwargs))
 
+    monkeypatch.setattr(smoke.sys, "platform", "linux")
     monkeypatch.setattr(smoke.rust_client, "write_rust_profile", fake_write_rust_profile)
     profile = tmp_path / "nested" / "profile"
     rust_repo = tmp_path / "rust"
@@ -534,14 +845,14 @@ def test_write_profile_isolated_before_first_launch(monkeypatch, tmp_path) -> No
         rest_port=4711,
         ed2k_port=4662,
         kad_port=4672,
-        runtime_server_port=4661,
+        runtime_server_endpoint="192.0.2.10:4661",
         p2p_ip="192.0.2.10",
     )
 
     assert calls == [(profile, {
         "rust_repo": rust_repo, "rest_addr": "127.0.0.1", "rest_port": 4711,
-        "api_key": smoke.API_KEY, "server_endpoint": "127.0.0.1:4661",
-        "replace_servers": True, "local_only_discovery": True,
+        "api_key": smoke.API_KEY, "server_endpoint": "192.0.2.10:4661",
+        "replace_servers": True, "local_only_discovery": True, "use_system_route": False,
         "settings": {
             "storage.incomingDirectory": str(incoming), "network.autoConnect": False,
             "network.kadEnabled": False, "network.p2p.bindIp": "192.0.2.10",
@@ -583,12 +894,14 @@ def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, o
     expected_sha256 = smoke.file_sha256(delivered)
     transfer_hash = "00112233445566778899aabbccddeeff"
     requests = []
+    exact_delivery_path = "\\\\?\\" + str(delivered) if os.name == "nt" else str(delivered)
 
     def completed_shared_file(_base_url, method, path, _api_key):
         requests.append((method, path))
         if path == "/api/v1/downloads/7":
             return {"id": "7", "hash": transfer_hash, "state": "completed", "payloadVerified": True,
-                    "completedAt": 100, "delivery": {"path": str(delivered), "state": "delivered", "ownership": ownership}}
+                    "completedAt": 100, "delivery": {"path": exact_delivery_path, "displayPath": str(delivered),
+                                                        "state": "delivered", "ownership": ownership}}
         return {
             "hash": transfer_hash,
             "present": True,
@@ -600,8 +913,7 @@ def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, o
         "request_json",
         completed_shared_file,
     )
-    # The real Windows library route can retain the native verbatim prefix.
-    library_path = "\\\\?\\" + str(delivered) if os.name == "nt" else str(delivered)
+    library_path = str(delivered)
 
     def locations(_base, method, path, _key):
         requests.append((method, path))
@@ -646,7 +958,8 @@ def test_download_delivery_rejects_wrong_or_incomplete_shared_content(
     def response(_base, _method, path, _key):
         if path == "/api/v1/downloads/7":
             return {"id": "7", "hash": transfer_hash, "state": "completed", "payloadVerified": True,
-                    "completedAt": 100, "delivery": {"path": str(delivered), "state": "delivered", "ownership": "owned"}}
+                    "completedAt": 100, "delivery": {"path": str(delivered), "displayPath": str(delivered),
+                                                        "state": "delivered", "ownership": "owned"}}
         return shared
     monkeypatch.setattr(smoke, "request_json", response)
     monkeypatch.setattr(smoke, "request_document", lambda *_args: {
@@ -675,13 +988,33 @@ def test_download_delivery_rejects_none_ownership_even_with_matching_bytes(monke
     def response(_base, _method, path, _key):
         if path == "/api/v1/downloads/7":
             return {"id": "7", "hash": file_hash, "state": "completed", "payloadVerified": True,
-                    "completedAt": 100, "delivery": {"path": str(delivered), "state": "delivered", "ownership": "none"}}
+                    "completedAt": 100, "delivery": {"path": str(delivered), "displayPath": str(delivered),
+                                                        "state": "delivered", "ownership": "none"}}
         raise AssertionError("A job without delivery ownership must not reach shared-file proof")
     monkeypatch.setattr(smoke, "request_json", response)
     monkeypatch.setattr(smoke, "wait_for", lambda probe, **_kwargs: probe())
     assert smoke._wait_for_download_delivery("http://127.0.0.1:4711", "7", file_hash,
                                               incoming=tmp_path, expected_size=7,
                                               expected_sha256=smoke.file_sha256(delivered)) is None
+
+
+def test_download_delivery_never_opens_a_display_only_path(monkeypatch, tmp_path) -> None:
+    delivered = tmp_path / "payload.bin"
+    delivered.write_bytes(b"payload")
+    file_hash = "00112233445566778899aabbccddeeff"
+
+    def response(_base, _method, path, _key):
+        assert path == "/api/v1/downloads/7", "Display-only paths cannot reach shared-file proof"
+        return {"id": "7", "hash": file_hash, "state": "completed", "payloadVerified": True,
+                "completedAt": 100, "delivery": {"path": None, "displayPath": str(delivered),
+                                                    "state": "delivered", "ownership": "owned"}}
+
+    monkeypatch.setattr(smoke, "request_json", response)
+    monkeypatch.setattr(smoke, "wait_for", lambda probe, **_kwargs: probe())
+    assert smoke._wait_for_download_delivery(
+        "http://127.0.0.1:4711", "7", file_hash,
+        incoming=tmp_path, expected_size=7, expected_sha256=smoke.file_sha256(delivered),
+    ) is None
 
 
 def test_linux_appimage_restores_owner_execute_bit_on_its_disposable_copy(monkeypatch, tmp_path) -> None:
@@ -849,7 +1182,7 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
     webui = tmp_path / "webui"
     webui.mkdir()
     (webui / "index.html").write_text("SPA")
-    processes, starts, operations, closed = [], [], [], []
+    processes, starts, operations, closed, checkpoints = [], [], [], [], []
     initial_limit = 12499968 if initial_mode == "default" else 2000000
     state = {"stopped": False, "limit": initial_limit, "mode": initial_mode,
              "revision": 9007199254740993, "leecherStarts": 0}
@@ -895,6 +1228,8 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
             return {"downloads": {"unfinished": 0, "completed": 1}}
         return {"ok": True}
     def request(url, **kwargs):
+        if url.endswith("/api/v1/status") and "api_key" not in kwargs:
+            raise smoke.RustRestFailure("authentication required", status=401, detail='{"error":{"code":"UNAUTHORIZED"}}')
         if url.endswith("/api/v1/settings"):
             method = kwargs.get("method", "GET")
             body = kwargs.get("json_body")
@@ -950,12 +1285,23 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
         "ed2kLink": "ed2k://|file|Sample.Payload.bin|12582912|" + "a" * 32 + "|/"}}})
     monkeypatch.setattr(smoke, "_wait_for_download_delivery", lambda *args, **kwargs: {
         "id": args[1], "state": "completed", "deliveredSha256": kwargs["expected_sha256"]})
-    monkeypatch.setattr(smoke, "_parallel_download_proof", lambda *args, **kwargs: {"status": "passed"})
+    def parallel(*args, **kwargs):
+        assert len(checkpoints) == 1
+        assert checkpoints[0]["delivery"]["deliveredSha256"] == checkpoints[0]["payload"]["sha256"]
+        assert checkpoints[0]["partialRestart"]["after"]["verifiedPartIndices"] == [0]
+        assert "gracefulShutdowns" not in checkpoints[0]
+        return {"status": "passed"}
+
+    monkeypatch.setattr(smoke, "_parallel_download_proof", parallel)
     if fault:
         with pytest.raises(RuntimeError, match="did not survive|did not preserve"):
-            smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False)
+            smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
+                                transfer_checkpoint=checkpoints.append)
+        assert checkpoints == []
     else:
-        result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False)
+        result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
+                                     transfer_checkpoint=checkpoints.append)
+        assert result["unauthenticatedStatus"] == 401
         assert result["localDownload"]["gracefulShutdowns"] == 3
         assert result["localDownload"]["jobId"] == "7"
         assert result["localDownload"]["retainedCompletedJob"] is True
@@ -1007,8 +1353,74 @@ def test_parallel_source_ownership_drains_every_started_peer(tmp_path, monkeypat
     assert all(log.closed for log in logs)
 
 
-@pytest.mark.parametrize("timeout", [False, True])
-def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(tmp_path, monkeypatch, timeout):
+@pytest.mark.parametrize("stage", ["daemon-start", "rest-readiness", "ed2k-connect"])
+def test_parallel_source_failure_keeps_sanitized_tail_before_cleanup(tmp_path, monkeypatch, stage):
+    monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 2)
+    ports = iter(range(24000, 24004))
+    monkeypatch.setattr(smoke, "_available_unique_port", lambda *args, **kwargs: next(ports))
+    monkeypatch.setattr(smoke, "_write_profile", lambda *args, **kwargs: None)
+    failure = smoke.RustRestFailure("auxiliary startup failed", status=503,
+                                    detail='{"error":{"code":"PERSISTENCE_BUSY"}}')
+    rest_url = "http://127.0.0.1:24000"
+    p2p_ip = "192.0.2.51"
+    private_path = "C:\\private\\fixture.db"
+    private_hash = "a" * 32
+    requests, stopped, open_logs = [], [], []
+
+    def start(binary, profile, log_path):
+        log_path.write_text(
+            "discarded head\n" + "x" * 9000 + f"\nlate failure {smoke.API_KEY} {private_hash} "
+            f"{profile.as_posix()} {private_path} {rest_url} {p2p_ip}\n", encoding="utf-8",
+        )
+        if stage == "daemon-start":
+            raise failure
+        log = log_path.open("a", encoding="utf-8")
+        open_logs.append(log)
+        return SimpleNamespace(pid=1), log
+
+    def ready(*args):
+        if stage == "rest-readiness":
+            raise failure
+
+    def request(url, method, path, key):
+        requests.append((method, path))
+        raise failure
+
+    def stop(url, process):
+        assert "late failure" in failure.__notes__[-1]
+        stopped.append(process.pid)
+
+    monkeypatch.setattr(smoke, "_start_daemon", start)
+    monkeypatch.setattr(smoke, "_wait_for_rest", ready)
+    monkeypatch.setattr(smoke, "request_json", request)
+    monkeypatch.setattr(smoke, "_shutdown_or_stop", stop)
+    with pytest.raises(smoke.RustRestFailure) as caught:
+        with smoke._parallel_sources(tmp_path / "daemon", tmp_path, rust_repo=tmp_path / "rust",
+                                     p2p_ip=p2p_ip, reserved_ports=set(), first_url="http://127.0.0.1:23000",
+                                     first_port=23001, first_process=SimpleNamespace(pid=0)):
+            pytest.fail("Failed auxiliary source entered the workload")
+
+    assert caught.value is failure
+    assert requests == ([("POST", "/api/v1/servers/operations/connect")] if stage == "ed2k-connect" else [])
+    assert stopped == ([] if stage == "daemon-start" else [1])
+    assert all(log.closed for log in open_logs)
+    assert failure.__notes__[0] == f"parallel-source-01 startup stage: {stage}"
+    tail = failure.__notes__[-1]
+    assert "parallel-source-01 process log tail: late failure" in tail
+    assert len(tail) < 6100
+    assert all(value not in tail for value in (
+        "discarded head", smoke.API_KEY, private_hash, tmp_path.as_posix(), private_path, rest_url, p2p_ip,
+    ))
+    receipt = tmp_path / "failure.json"
+    smoke._write_smoke_failure(receipt, error=failure, asset="package", digest="1" * 64,
+                               source_sha="2" * 40, harness_sha="3" * 40)
+    evidence = json.loads(receipt.read_bytes())
+    assert (evidence["phase"], evidence["peerOrdinal"], evidence["stage"]) == ("parallel-source-startup", 1, stage)
+    assert "late failure" not in receipt.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash"])
+def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(tmp_path, monkeypatch, outcome):
     from emule_test_harness import rust_shared_library_io
     monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 3)
     monkeypatch.setattr(smoke, "PARALLEL_PAYLOAD_BYTES", 1024)
@@ -1024,10 +1436,12 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
     monkeypatch.setattr(smoke, "request_document", lambda *args, **kwargs: {
         "data": {}, "meta": {"apiVersion": "v1", "settingsRevision": "1"}})
     sequence, snapshot_calls, page_calls = [], [], []
-    def publish(*args, **kwargs):
-        file_hash = f"{len(sequence) + 1:032x}"
+    def publish(url, key, *, root, file_name, timeout_seconds):
+        _, file_hash, _ = smoke.file_digests(root / file_name)
+        if outcome == "wrong-source-hash":
+            file_hash = "0" * 32
         return {"sharedFiles": {"matched": {"hash": file_hash,
-            "ed2kLink": f"ed2k://|file|Sample.bin|1024|{file_hash}|/"}}}
+            "ed2kLink": f"ed2k://|file|{file_name}|1024|{file_hash}|/"}}}
     def request(url, method, path, key, body=None, **kwargs):
         if path == "/api/v1/downloads":
             job = {"id": str(len(sequence) + 2), "hash": body["source"]["link"].split("|")[4]}
@@ -1036,6 +1450,8 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         if path == "/api/v1/snapshot":
             snapshot_calls.append(path)
             return {"downloads": {"unfinished": 0, "completed": 1 if len(snapshot_calls) == 1 else 4}}
+        if path == "/api/v1/app" and outcome == "timeout":
+            return {}
         if path == "/api/v1/status":
             # The overlap ends before the final start. Sampling only the
             # completion loop must not manufacture evidence of this peak.
@@ -1062,20 +1478,56 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         {"url": f"http://127.0.0.1:{port}", "port": port, "process": object()} for port in (24001, 24002, 24003)],
         leecher_base_url="http://127.0.0.1:24000", p2p_ip="127.0.0.1", incoming=tmp_path / "incoming",
         leecher_process=object())
-    if timeout:
+    if outcome == "wrong-source-hash":
+        with pytest.raises(RuntimeError, match="mismatched payload hash") as failure:
+            smoke._parallel_download_jobs(tmp_path, **arguments)
+        diagnostic = failure.value.package_smoke_diagnostics
+        assert diagnostic["phase"] == "parallel-source-publication"
+        fixture, = diagnostic["sourceFixtures"]
+        assert json.loads(failure.value.__notes__[0].split(": ", 1)[1]) == [fixture]
+        assert fixture["sourceIndex"] == 0 and fixture["name"] == "Parallel-00.bin"
+        assert fixture["publishedEd2kHash"] == "0" * 32
+        assert fixture["expectedEd2kHash"] != fixture["publishedEd2kHash"]
+        assert sequence == [] and starts == []
+        return
+    if outcome == "timeout":
+        real_wait_for = smoke.wait_for
+
         def fail_after_observation(probe, **kwargs):
             assert kwargs["retry_exceptions"] == ()
             assert probe() is None
-            raise RuntimeError("completion deadline")
+            return real_wait_for(probe, timeout_seconds=-1, interval_seconds=0,
+                                 description="completion deadline", retry_exceptions=())
+
+        def source_inventory(url, unfinished, fixtures, sources, p2p_ip):
+            assert url == arguments["leecher_base_url"]
+            assert unfinished == {fixture["jobId"] for fixture in fixtures} == {"2", "3", "4"}
+            assert sources == arguments["sources"] and p2p_ip == arguments["p2p_ip"]
+            return [{"jobId": "3", "sourceRows": 1}]
+
         monkeypatch.setattr(smoke, "wait_for", fail_after_observation)
-        with pytest.raises(RuntimeError, match="completion deadline") as failure:
+        monkeypatch.setattr(smoke, "_parallel_source_inventory", source_inventory)
+        with pytest.raises(smoke.WaitDeadlineExceeded, match="completion deadline") as failure:
             smoke._parallel_download_jobs(tmp_path, **arguments)
-        evidence = json.loads(failure.value.__notes__[0].split(": ", 1)[1])
+        completion_note, = [note for note in failure.value.__notes__ if note.startswith("Parallel completion evidence: ")]
+        evidence = json.loads(completion_note.split(": ", 1)[1])
         assert evidence["sampledPeaks"]["chargedActive"] == 2
         assert evidence["resourceSamples"] == 5
         assert [row["id"] for row in evidence["latest"]["jobs"]] == ["2", "3", "4"]
         assert all(row["state"] == "downloading" for row in evidence["latest"]["jobs"])
+        assert evidence["latest"]["resources"] == {
+            "active": 0, "preparing": 0, "waiting": 0, "residentBytes": 1024, "target": 3, "burstActive": 0,
+        }
         assert evidence["history"] == [evidence["latest"]]
+        diagnostic = failure.value.package_smoke_diagnostics
+        assert diagnostic["appProbe"] == {"status": "responded"}
+        assert diagnostic["parallelSourceEntries"] == [{"jobId": "3", "sourceRows": 1}]
+        assert diagnostic["latestJobs"] == evidence["latest"]["jobs"]
+        assert diagnostic["latestResources"] == evidence["latest"]["resources"]
+        assert diagnostic["sourceFixtures"] == evidence["sourceFixtures"]
+        assert [fixture["jobId"] for fixture in diagnostic["sourceFixtures"]] == ["2", "3", "4"]
+        assert all(fixture["expectedEd2kHash"] == fixture["publishedEd2kHash"]
+                   for fixture in diagnostic["sourceFixtures"])
         return
     result = smoke._parallel_download_jobs(tmp_path, **arguments)
     assert len(page_calls) == 2
@@ -1261,6 +1713,76 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     assert all(item["asset"] == asset.name and item["phase"] == "packaged-lifecycle" for item in progress)
     expected = (["running", "passed"] if len(harness_checks) == 2 else ["running"]) if launches else []
     assert [item["status"] for item in progress] == expected
+
+
+@pytest.mark.parametrize(("machine", "magic", "valid"), [
+    (0x014C, 0x10B, True), (0x8664, 0x20B, False), (0x014C, 0x20B, False),
+])
+def test_windows_x86_payload_checks_i386_and_pe32(machine, magic, valid):
+    executable = bytearray(0x58 + 224)
+    executable[:2] = b"MZ"
+    struct.pack_into("<I", executable, 0x3C, 0x40)
+    struct.pack_into("<4sH", executable, 0x40, b"PE\0\0", machine)
+    struct.pack_into("<H", executable, 0x54, 224)
+    struct.pack_into("<H", executable, 0x58, magic)
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w") as archive:
+        archive.writestr("emulebb-rust/emulebb-rust.exe", executable)
+    with zipfile.ZipFile(archive_bytes) as archive:
+        if valid:
+            smoke._verify_windows_x86_payload(archive)
+        else:
+            with pytest.raises(RuntimeError, match="requires an i386 PE32 executable"):
+                smoke._verify_windows_x86_payload(archive)
+
+
+@pytest.mark.parametrize(("machine", "validator", "execution"), [
+    (0x014C, 0, "native"), (0x8664, 0x014C, "emulated"), (0x8664, 0, "emulated"),
+])
+def test_windows_x86_receipt_uses_kernel_machine_and_exact_package(monkeypatch, tmp_path, machine, validator, execution):
+    version, source, harness = "0.1.0-beta.2", "a" * 40, "b" * 40
+    host = {"nativeMachine": machine, "validatorProcessMachine": validator,
+            "majorVersion": 10, "minorVersion": 0, "build": 19045, "productType": 1}
+    asset = tmp_path / f"emulebb-rust-v{version}-windows-x86.zip"
+    asset.write_bytes(b"Windows x86 ZIP fixture")
+    digest = smoke.file_sha256(asset)
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}", encoding="utf-8")
+    manifest_path = asset.with_name(asset.name + ".manifest.json")
+    manifest = {"schema": "emulebb.rust.package/2", "version": version, "sourceDirty": False,
+                "asset": asset.name, "sha256": digest, "target": "i686-pc-windows-msvc", "sbom": sbom.name,
+                "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}}}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    report = tmp_path / "smoke.json"
+
+    def probe(actual, root, *, expected_identity, verify_x86, **kwargs):
+        assert actual == asset and verify_x86 and expected_identity["platform"] == "x86"
+        return {"status": "passed", "appVersion": version, "appBuild": "release",
+                "appPlatform": "x86", "appChannel": "nightly", "appSourceRevision": source}
+
+    monkeypatch.setattr(smoke.sys, "platform", "win32")
+    monkeypatch.setattr(smoke, "_windows_host_identity", lambda: host)
+    monkeypatch.setattr(smoke, "require_clean_git_source",
+                        lambda root, **_: SimpleNamespace(revision=harness if root == smoke.REPO_ROOT else source))
+    monkeypatch.setattr(smoke, "_smoke_windows", probe)
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", version,
+        "--rust-repo", str(tmp_path), "--target-os", "windows", "--platform", "x86",
+        "--expected-source-sha", source, "--expected-harness-sha", harness,
+        "--expected-channel", "nightly", "--retained-package-sha256", digest, "--report-path", str(report),
+    ])
+    assert smoke.main() == 0
+    receipt = json.loads(report.read_text(encoding="utf-8"))
+    assert receipt["windowsHost"] == host and receipt["runtimeExecution"] == execution
+    assert receipt["platform"] == "windows-x86" and receipt["harnessSha"] == harness
+    assert receipt["results"][0]["assetSha256"] == digest
+
+
+@pytest.mark.parametrize(("build", "product_type"), [(7601, 1), (22631, 1), (19045, 3)])
+def test_windows_x86_qualification_requires_windows_10_client(build, product_type):
+    host = {"nativeMachine": 0x014C, "validatorProcessMachine": 0,
+            "majorVersion": 10, "minorVersion": 0, "build": build, "productType": product_type}
+    assert not smoke._native_windows_10_x86(host)
 
 
 @pytest.mark.parametrize(("arch", "deb_arch", "fault"), [

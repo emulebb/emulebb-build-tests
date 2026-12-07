@@ -256,13 +256,15 @@ def main() -> int:
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--certificate-sha256", required=True)
-    parser.add_argument("--abi", choices=("arm64-v8a", "x86_64", "armeabi-v7a"), required=True)
+    parser.add_argument("--abi", choices=("arm64-v8a", "x86_64", "armeabi-v7a", "x86"), required=True)
     parser.add_argument("--min-sdk", type=int, choices=(28, 31), default=31)
     parser.add_argument("--expected-api", type=int, choices=(28, 29, 30, 36), default=28)
     parser.add_argument("--universal-tv", action="store_true")
     parser.add_argument("--tv-dpad", action="store_true")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    if args.abi == "x86" and (args.min_sdk != 28 or args.expected_api != 28 or args.universal_tv):
+        parser.error("The x86 diagnostic APK requires the 32-bit Android 9 API 28 guest")
     if args.tv_dpad != (args.expected_api == 36) or (
         args.tv_dpad and (not args.universal_tv or args.min_sdk != 28 or args.abi != "x86_64")
     ):
@@ -295,6 +297,14 @@ def main() -> int:
     api = int(adb("shell", "getprop", "ro.build.version.sdk").stdout.strip())
     if api < args.min_sdk or (args.min_sdk == 28 and api != args.expected_api):
         raise RuntimeError("Debug smoke requires a guest matching the selected SDK test path")
+    guest = {}
+    if args.abi == "x86":
+        machine = adb("shell", "uname", "-m").stdout.strip()
+        abi32 = adb("shell", "getprop", "ro.product.cpu.abilist32").stdout.strip()
+        abi64 = adb("shell", "getprop", "ro.product.cpu.abilist64").stdout.strip()
+        if (machine, abi32, abi64) != ("i686", "x86", ""):
+            raise RuntimeError("The x86 diagnostic APK requires an i686 kernel and x86-only userspace")
+        guest = {"kernelMachine": machine, "abis32": [abi32], "abis64": []}
     installed = adb("shell", "pm", "list", "packages", APPLICATION_ID).stdout.splitlines()
     if f"package:{APPLICATION_ID}" in installed:
         raise RuntimeError("Debug smoke requires an emulator without an existing eMuleBB installation")
@@ -305,12 +315,14 @@ def main() -> int:
     native_initialized = False
     report = {"abi": args.abi, "sourceSha": args.source_sha, "apkSha256": package["apk"]["sha256"],
               "manifestSha256": args.manifest_sha256, "androidApiLevel": api,
-              "packagedAbis": package["abis"], "publishable": False}
+              "packagedAbis": package["abis"], "publishable": False, **guest}
     try:
-        if args.universal_tv:
+        if args.universal_tv or args.abi == "x86":
             details = adb("shell", "dumpsys", "package", APPLICATION_ID).stdout
             if re.findall(r"(?m)^\s*primaryCpuAbi=([^\s]+)\s*$", details) != [args.abi]:
-                raise RuntimeError("The universal development APK selected an unexpected ABI")
+                raise RuntimeError("The installed debug package selected an unexpected ABI")
+            if args.abi == "x86":
+                report["installedPrimaryAbi"] = args.abi
         if args.min_sdk == 28 and api == 30:
             stage = "app-managed-storage"
             adb("shell", "appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")

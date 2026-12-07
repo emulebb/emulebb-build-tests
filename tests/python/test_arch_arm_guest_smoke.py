@@ -2,6 +2,7 @@
 
 import gzip
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,6 +87,14 @@ def test_arm_qemu_isolated_virt_with_original_kernel_and_separate_evidence(accel
     assert "-initrd" not in command
     assert f"systemd.run={arm.GUEST_ENTRY}" in command[command.index("-append") + 1]
     assert "if=none,id=handoff,format=raw,file=handoff.ext4" in command
+    overlay = next(argument for argument in command if "file=overlay.qcow2" in argument)
+    assert ("cache=unsafe" in overlay) is (accel == "tcg")
+
+
+def test_arm_qemu_local_handoff_uses_qcow2():
+    command = arm._qemu_command("tcg", handoff="handoff.qcow2", handoff_format="qcow2")
+    assert "if=none,id=handoff,format=qcow2,file=handoff.qcow2" in command
+    assert command[command.index("-nic") + 1] == "none"
 
 
 def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
@@ -96,5 +105,38 @@ def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
     script = arch._guest_userdata("0.1.0-beta.2", "a" * 40, "beta", machine="aarch64")
     assert "--platform ARM64 --linux-install arch" in script
     assert "pacman-key --populate archlinuxarm" in script
-    assert "LocalFileSigLevel = Required" in script
-    assert 'Rolling dependency plan would change the pinned Arch Linux ARM rootfs' in script
+    assert "SigLevel = Required DatabaseOptional" in script
+    assert "IgnorePkg = linux-aarch64" in script
+    assert "file://$data/dependencies" in script
+    assert "-Syu --needed --noconfirm --noprogressbar python git binutils ca-certificates" in script
+    assert "pacman -Q linux-aarch64" in script
+
+
+def test_full_arm_guest_supplies_exact_rust_and_an_isolated_peer_route():
+    contract_sha = "b" * 64
+    script = arch._guest_userdata("0.1.0-beta.2", "a" * 40, "beta", machine="aarch64", openapi_sha256=contract_sha)
+    assert 'EMULEBB_REST_OPENAPI_CONTRACT_PATH="$data/openapi.yaml"' in script
+    assert f"{contract_sha} " in script and "sha256sum --check --strict" in script
+    assert "--full-installed-musl --rust-repo /mnt/EMULEBBPROOF/rust" in script
+    assert 'GIT_CONFIG_VALUE_1="$data/rust"' in script
+    assert "ip addr add 192.0.2.2/24 dev qa0" in script
+    assert 'test -z "$(ip route show default)"' in script
+    assert "python-psutil python-yaml python-jsonschema" in script
+
+
+def test_local_tcg_is_explicit_and_stays_outside_hosted_qualification(tmp_path, monkeypatch):
+    monkeypatch.setattr(arm.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(arm.platform, "machine", lambda: "x86_64")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    args = SimpleNamespace(accel="tcg", local_tcg_work_dir=None)
+    with pytest.raises(RuntimeError, match="matching AArch64"):
+        arm._guest_work_directory(args, tmp_path)
+    args.local_tcg_work_dir = tmp_path
+    assert arm._guest_work_directory(args, tmp_path) == tmp_path
+    args.accel = "kvm"
+    with pytest.raises(RuntimeError, match="software emulation"):
+        arm._guest_work_directory(args, tmp_path)
+    args.accel = "tcg"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(RuntimeError, match="outside GitHub Actions"):
+        arm._guest_work_directory(args, tmp_path)

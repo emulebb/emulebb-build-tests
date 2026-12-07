@@ -41,12 +41,30 @@ def test_library_pages_preserve_descending_order_with_the_default_sort():
 
 def test_library_locations_use_separate_cached_pages():
     paths = []
+    display = r"/library/Sample-\xFF.bin"
+    rows = [{"path": display, "present": False}, {"path": None, "displayPath": display, "present": True}]
+
     def fetch(path):
         paths.append(path)
-        return {"data": [{"path": "/library/Sample.bin", "present": False}],
-                "meta": {"hasMore": False, "nextCursor": None}}
-    assert list(iter_library_locations(fetch, "41" * 16)) == [{"path": "/library/Sample.bin", "present": False}]
+        return {"data": rows, "meta": {"hasMore": False, "nextCursor": None}}
+
+    assert list(iter_library_locations(fetch, "41" * 16)) == rows
     assert paths == [f"/library/files/{'41' * 16}/locations?limit=200"]
+
+
+@pytest.mark.parametrize("row", [
+    {"present": True, "displayPath": "/library/Display"},
+    {"path": None, "present": True},
+    {"path": None, "displayPath": None, "present": True},
+    {"path": "/library/Sample.bin", "displayPath": "/library/Display", "present": True},
+    {"path": False, "present": True},
+])
+def test_library_locations_reject_ambiguous_path_shapes(row):
+    def fetch(_path):
+        return {"data": [row], "meta": {"hasMore": False, "nextCursor": None}}
+
+    with pytest.raises(RuntimeError, match="library location"):
+        list(iter_library_locations(fetch, "41" * 16))
 
 
 def test_shared_paging_owner_preserves_identity_order_and_refuses_stalled_cursor():

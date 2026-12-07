@@ -471,6 +471,29 @@ def test_write_rust_profile_requires_complete_ed2k_settings(tmp_path: Path) -> N
         )
 
 
+@pytest.mark.parametrize(("endpoint", "local_discovery"), [
+    ("127.0.0.1:4661", True),
+    ("192.0.2.10:4661", True),
+    ("127.0.0.1:4661", False),
+])
+def test_write_rust_profile_system_routing_requires_a_loopback_fixture(
+    tmp_path: Path, endpoint: str, local_discovery: bool,
+) -> None:
+    profile = tmp_path / "profile"
+    options = dict(
+        rust_repo=rust_repo(), rest_addr="127.0.0.1", rest_port=4711, api_key="key",
+        server_endpoint=endpoint, replace_servers=True, local_only_discovery=local_discovery,
+        use_system_route=True, settings={"network.p2p.tcpPort": 4662, "network.p2p.udpPort": 4672},
+    )
+    if not local_discovery or not endpoint.startswith("127.0.0.1:"):
+        with pytest.raises(ValueError, match="requires an isolated ED2K fixture"):
+            rust_client.write_rust_profile(profile, **options)
+        assert not profile.exists()
+    else:
+        rust_client.write_rust_profile(profile, **options)
+        assert setting_value(profile, "network.p2p.tcpPort") == 4662
+
+
 def test_write_rust_profile_uses_configurable_ed2k_connect_timeout(tmp_path: Path) -> None:
     profile_dir = tmp_path / "profile"
 

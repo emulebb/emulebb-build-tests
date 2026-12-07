@@ -129,12 +129,12 @@ def test_cli_maps_unexpected_failures_to_sanitized_harness_exit(
 
 def test_deterministic_stage_runs_catalog_and_stock_oracle() -> None:
     module = _load()
-    commands = module.deterministic_commands("192.0.2.10", Path("mfc-diag.exe"))
+    commands = module.deterministic_commands(Path("report"))
     rendered = [" ".join(command) for command in commands]
 
     assert any("validate-protocol-catalog.py" in command for command in rendered)
     assert any("stock-protocol-oracle-proof.py" in command for command in rendered)
-    assert len(commands) == 2
+    assert len(commands) == len(module.DETERMINISTIC_STEP_NAMES) == 2
 
 
 def test_native_input_pin_covers_config_and_both_fixture_files(
@@ -228,32 +228,60 @@ def test_binary_provenance_summary_uses_output_relative_paths(tmp_path: Path) ->
 
 
 def _prior_summary(
+    module: ModuleType, report: Path,
     *,
     revisions: dict[str, str],
     binaries: dict[str, dict[str, object]],
 ) -> dict[str, object]:
+    for name in module.DETERMINISTIC_STEP_NAMES:
+        _write_deterministic_receipt(module, name, report.parent, revisions)
     return {
-        "schema": "native_windows_parity_campaign_v1",
+        "schema": module.CAMPAIGN_SCHEMA,
         "sourceRevisions": revisions,
         "binaryProvenance": binaries,
-        "steps": [
-            *(
-                {"name": f"fresh-build-{index}", "return_code": 0}
-                for index in range(1, 6)
+        "stageProvenance": {
+            "build": module.stage_provenance_section(
+                reused=False, expected_names=module.FRESH_BUILD_STEP_NAMES,
+                steps=tuple(module.StepResult(name, 0) for name in module.FRESH_BUILD_STEP_NAMES),
             ),
-            *(
-                {"name": f"deterministic-{index}", "return_code": 0}
-                for index in range(1, 5)
+            "deterministic": module.stage_provenance_section(
+                reused=False, expected_names=module.DETERMINISTIC_STEP_NAMES,
+                steps=tuple(module.StepResult(
+                    name, 0, module._deterministic_receipt_digest(name, report.parent, revisions),
+                ) for name in module.DETERMINISTIC_STEP_NAMES),
             ),
-        ],
+        },
     }
+
+
+def _write_deterministic_receipt(module: ModuleType, name: str, directory: Path, revisions: dict[str, str]) -> None:
+    if name == module.CATALOG_STEP:
+        payload = {"schema": "emulebb-build-tests.protocol-parity-catalog-report", "valid": True}
+    else:
+        payload = {
+            "suite": "stock-protocol-oracle-proof", "status": "passed",
+            "sourceRevisions": {"rust": revisions["rust"], "builder": revisions["build"], "harness": revisions["build_tests"]},
+            "checks": {"stock_protocol_oracle_requirements": {
+                "allRequirementsPassed": True, "rustProofExecutionRequired": True, "rustProofExecutionsPassed": True,
+            }},
+            "rustProofExecutions": [
+                {"package": package, "status": "passed", "returnCode": 0}
+                for package in module.STOCK_PROOF_PACKAGES
+            ],
+        }
+    destination = directory / module.DETERMINISTIC_RECEIPTS[name]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(payload), encoding="utf-8")
+
+
+SELECTED_REVISIONS = {"rust": "1" * 40, "mfc": "2" * 40, "build": "3" * 40, "build_tests": "4" * 40}
 
 
 def test_skip_stage_provenance_requires_exact_revisions_binaries_and_steps(
     tmp_path: Path,
 ) -> None:
     module = _load()
-    revisions = {"rust": "1" * 40, "mfc": "2" * 40}
+    revisions = SELECTED_REVISIONS
     binaries = {
         "rust": {
             "stagedPath": "builds/rust/client.exe",
@@ -263,7 +291,7 @@ def test_skip_stage_provenance_requires_exact_revisions_binaries_and_steps(
     }
     report = tmp_path / "native-parity-summary.json"
     report.write_text(
-        json.dumps(_prior_summary(revisions=revisions, binaries=binaries)),
+        json.dumps(_prior_summary(module, report, revisions=revisions, binaries=binaries)),
         encoding="utf-8",
     )
 
@@ -284,13 +312,15 @@ def test_skip_stage_provenance_requires_exact_revisions_binaries_and_steps(
     assert proof.report_digest == hashlib.sha256(report.read_bytes()).hexdigest()
 
 
-@pytest.mark.parametrize("mismatch", ["revision", "binary", "step"])
+@pytest.mark.parametrize("mismatch", [
+    "revision", "binary", "step", "order", "duplicate", "nonzero", "wrong-mode", "modified-receipt", "missing-receipt",
+])
 def test_skip_stage_provenance_rejects_mismatched_or_incomplete_proof(
     tmp_path: Path,
     mismatch: str,
 ) -> None:
     module = _load()
-    revisions = {"rust": "1" * 40}
+    revisions = SELECTED_REVISIONS
     binaries = {
         "rust": {
             "stagedPath": "builds/rust/client.exe",
@@ -298,17 +328,33 @@ def test_skip_stage_provenance_rejects_mismatched_or_incomplete_proof(
             "sha256": "a" * 64,
         }
     }
-    payload = _prior_summary(revisions=revisions, binaries=binaries)
+    report = tmp_path / "native-parity-summary.json"
+    payload = _prior_summary(module, report, revisions=revisions, binaries=binaries)
+    section = payload["stageProvenance"]["deterministic"]
+    steps = section["steps"]
     if mismatch == "revision":
         payload["sourceRevisions"] = {"rust": "2" * 40}
     elif mismatch == "binary":
         payload["binaryProvenance"] = {}
+    elif mismatch == "step":
+        steps.pop()
+    elif mismatch == "order":
+        steps.reverse()
+    elif mismatch == "duplicate":
+        steps[1] = steps[0]
+    elif mismatch == "nonzero":
+        steps[0]["returnCode"] = 1
+    elif mismatch == "wrong-mode":
+        section["mode"] = "reused"
     else:
-        payload["steps"] = list(payload["steps"])[:-1]  # type: ignore[arg-type]
-    report = tmp_path / "native-parity-summary.json"
+        evidence = tmp_path / module.DETERMINISTIC_RECEIPTS[module.CATALOG_STEP]
+        if mismatch == "modified-receipt":
+            evidence.write_text(evidence.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        else:
+            evidence.unlink()
     report.write_text(json.dumps(payload), encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="provenance"):
+    with pytest.raises((RuntimeError, FileNotFoundError)):
         module.validate_prior_stage_provenance(
             report,
             current_revisions=revisions,
@@ -340,63 +386,15 @@ def test_reused_stage_provenance_is_self_contained_and_path_free() -> None:
     }
 
 
-def test_v2_reused_stage_provenance_can_be_validated_again(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [1, 2])
+def test_obsolete_stage_provenance_cannot_be_reused(tmp_path: Path, version: int) -> None:
     module = _load()
-    revisions = {"rust": "1" * 40}
-    binaries = {
-        "rust": {
-            "stagedPath": "builds/rust/client.exe",
-            "sizeBytes": 6,
-            "sha256": "a" * 64,
-        }
-    }
-    payload = {
-        "schema": "native_windows_parity_campaign_v2",
-        "sourceRevisions": revisions,
-        "binaryProvenance": binaries,
-        "stageProvenance": {
-            "build": {
-                "mode": "reused",
-                "validated": True,
-                "steps": [
-                    {"name": name, "returnCode": 0}
-                    for name in module.FRESH_BUILD_STEP_NAMES
-                ],
-            },
-            "deterministic": {
-                "mode": "reused",
-                "validated": True,
-                "steps": [
-                    {"name": name, "returnCode": 0}
-                    for name in module.DETERMINISTIC_STEP_NAMES
-                ],
-            },
-        },
-        "steps": [],
-    }
-    report = tmp_path / "native-parity-summary-v2.json"
-    report.write_text(json.dumps(payload), encoding="utf-8")
-
-    proof = module.validate_prior_stage_provenance(
-        report,
-        current_revisions=revisions,
-        current_binary_provenance=binaries,
-        require_build=True,
-        require_deterministic=True,
-    )
-
-    assert len(proof.build_steps) == 5
-    assert len(proof.deterministic_steps) == 4
-
-    payload["stageProvenance"]["deterministic"]["validated"] = False  # type: ignore[index]
-    report.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="does not validate"):
+    report = tmp_path / "obsolete-native-parity-summary.json"
+    report.write_text(json.dumps({"schema": f"native_windows_parity_campaign_v{version}"}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unsupported schema"):
         module.validate_prior_stage_provenance(
-            report,
-            current_revisions=revisions,
-            current_binary_provenance=binaries,
-            require_build=True,
-            require_deterministic=True,
+            report, current_revisions=SELECTED_REVISIONS, current_binary_provenance={},
+            require_build=True, require_deterministic=True,
         )
 
 
@@ -495,27 +493,50 @@ def test_aggregate_parity_is_blocked_by_missing_or_different_completion_sets() -
         [],
         {"complete": False, "equivalent": False},
         fixture_unchanged=True,
+        stages_valid=True,
     ) == ("harness-failure", 2)
     assert module.adjudicate_campaign(
         [],
         {"complete": True, "equivalent": False},
         fixture_unchanged=True,
+        stages_valid=True,
     ) == ("divergence", 1)
     assert module.adjudicate_campaign(
-        [module.StepResult("deterministic-2", 1)],
+        [module.StepResult(module.STOCK_STEP, 1)],
         {"complete": False, "equivalent": False},
         fixture_unchanged=True,
-    ) == ("divergence", 1)
+        stages_valid=False,
+    ) == ("harness-failure", 2)
     assert module.adjudicate_campaign(
         [],
         {"complete": True, "equivalent": True},
         fixture_unchanged=False,
+        stages_valid=True,
     ) == ("harness-failure", 2)
     assert module.adjudicate_campaign(
         [],
         {"complete": True, "equivalent": True},
         fixture_unchanged=True,
-    ) == ("parity", 0)
+        stages_valid=True,
+    ) == ("harness-failure", 2)
+
+
+@pytest.mark.parametrize("mutation", ["none", "missing-capture", "missing-offline", "reordered", "duplicate", "missing-stage"])
+def test_parity_requires_the_ordered_live_inventory_and_valid_stages(mutation: str) -> None:
+    module = _load()
+    steps = [module.StepResult(name, 0) for name in module.LIVE_STEP_NAMES]
+    if mutation == "missing-capture":
+        steps.pop(0)
+    elif mutation == "missing-offline":
+        steps.pop()
+    elif mutation == "reordered":
+        steps.reverse()
+    elif mutation == "duplicate":
+        steps.append(steps[0])
+    assert module.adjudicate_campaign(
+        steps, {"complete": True, "equivalent": True},
+        fixture_unchanged=True, stages_valid=mutation != "missing-stage",
+    ) == (("parity", 0) if mutation == "none" else ("harness-failure", 2))
 
 
 def test_capture_exit_taxonomy_preserves_divergence_and_external_cases() -> None:
@@ -526,14 +547,100 @@ def test_capture_exit_taxonomy_preserves_divergence_and_external_cases() -> None
         [module.StepResult("capture-upnp-rust", 1)],
         {"complete": False, "equivalent": False},
         fixture_unchanged=True,
+        stages_valid=True,
     ) == ("divergence", 1)
     assert module.adjudicate_campaign(
         [module.StepResult("capture-upnp-rust", 2)],
         {"complete": True, "equivalent": True},
         fixture_unchanged=True,
+        stages_valid=True,
     ) == ("harness-failure", 2)
     assert module.adjudicate_campaign(
         [module.StepResult("capture-upnp-rust", 3)],
         {"complete": True, "equivalent": True},
         fixture_unchanged=True,
+        stages_valid=True,
     ) == ("inconclusive-external", 3)
+
+
+@pytest.fixture
+def mocked_campaign(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    module = _load()
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text("{}", encoding="utf-8")
+    inputs_pin = module.NativeInputPin(1, 1, *("a" * 64 for _ in range(5)))
+    binaries = {"rust": {"path": str(tmp_path / "rust.exe"), "sizeBytes": 7, "sha256": "b" * 64}}
+    calls = []
+    controls = {"invalid_stock_source": False}
+    monkeypatch.setattr(module, "get_required_emule_workspace_root", lambda: module.WORKSPACE_ROOT)
+    monkeypatch.setattr(module, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(module, "pin_native_inputs", lambda path: inputs_pin)
+    monkeypatch.setattr(module, "require_clean_current_repositories", lambda **kwargs: SELECTED_REVISIONS)
+    monkeypatch.setattr(module, "collect_binary_provenance", lambda output: binaries)
+    monkeypatch.setattr(module, "_new_recording", lambda directory, client, previous: directory / f"{client}.zip")
+    monkeypatch.setattr(module, "load_completion_set", lambda recording, count: _completion_set(module, "c" * 64))
+    monkeypatch.setenv("X_LOCAL_IP", "192.0.2.10")
+
+    def run(command, *, cwd, stdout=None):
+        if "-m" in command:
+            calls.append("build")
+        else:
+            script = Path(command[1]).name
+            calls.append(script)
+            if script == "validate-protocol-catalog.py":
+                json.dump({"schema": "emulebb-build-tests.protocol-parity-catalog-report", "valid": True}, stdout)
+            elif script == "stock-protocol-oracle-proof.py":
+                receipt_dir = Path(command[command.index("--artifacts-dir") + 1])
+                revisions = SELECTED_REVISIONS
+                if controls["invalid_stock_source"]:
+                    revisions = {**revisions, "rust": "f" * 40}
+                _write_deterministic_receipt(module, module.STOCK_STEP, receipt_dir.parent.parent, revisions)
+        return 0
+
+    monkeypatch.setattr(module, "_run", run)
+
+    def run_campaign(name, *arguments):
+        code = module.main(["--inputs", str(inputs), "--campaign", name, *arguments])
+        report = tmp_path / "soak" / "reports" / name / "native-parity-summary.json"
+        return code, report, json.loads(report.read_text(encoding="utf-8"))
+
+    return module, run_campaign, calls, controls
+
+
+@pytest.mark.parametrize("mode", ["build", "deterministic", "both"])
+def test_fresh_and_reused_campaigns_require_the_same_evidence_inventory(mocked_campaign, mode: str) -> None:
+    module, run_campaign, calls, _ = mocked_campaign
+    code, prior, fresh = run_campaign("fresh")
+    assert code == 0 and fresh["verdict"] == "parity"
+    assert fresh["schema"] == module.CAMPAIGN_SCHEMA
+    assert all(section["validated"] for section in fresh["stageProvenance"].values())
+    assert [row["name"] for row in fresh["steps"] if row["name"].startswith(("capture-", "offline-"))] == list(module.LIVE_STEP_NAMES)
+
+    calls.clear()
+    skips = ("build", "deterministic") if mode == "both" else (mode,)
+    code, reused, report = run_campaign("reusing", "--prior-provenance", str(prior), *(f"--skip-{stage}" for stage in skips))
+    assert code == 0 and report["verdict"] == "parity"
+    for stage, section in report["stageProvenance"].items():
+        assert section["validated"] is True
+        assert section["mode"] == ("reused" if stage in skips else "executed")
+        assert ("sourceReportSha256" in section) == (stage in skips)
+    assert calls.count("build") == (0 if "build" in skips else 5)
+    assert calls.count("stock-protocol-oracle-proof.py") == (0 if "deterministic" in skips else 1)
+    assert calls.count("soak-scripted-capture.py") == 4
+    assert calls.count("soak-offline-diff.py") == 2
+    assert module.validate_prior_stage_provenance(
+        reused, current_revisions=SELECTED_REVISIONS, current_binary_provenance=report["binaryProvenance"],
+        require_build=True, require_deterministic=True,
+    )
+
+
+def test_zero_exit_with_inexact_stock_receipt_cannot_start_live_capture(mocked_campaign) -> None:
+    module, run_campaign, calls, controls = mocked_campaign
+    controls["invalid_stock_source"] = True
+
+    code, _, report = run_campaign("wrong-source")
+
+    assert code == 2 and report["verdict"] == "harness-failure"
+    assert report["stageProvenance"]["deterministic"]["validated"] is False
+    assert report["steps"][-1]["name"] == module.STOCK_STEP
+    assert calls[-1] == "stock-protocol-oracle-proof.py"

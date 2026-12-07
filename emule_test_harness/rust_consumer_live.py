@@ -523,10 +523,14 @@ def _shared_persistence_snapshot(
     matched = _matched_shared_catalog(
         files, fixtures, lambda file_hash: api_data(base_url, f"library/files/{file_hash}", api_key)
     )
-    paths = [Path(location["path"]).resolve()
-             for file in files
-             for location in iter_library_locations(fetch, file["hash"])
-             if location["present"]]
+    paths = []
+    for file in files:
+        for location in iter_library_locations(fetch, file["hash"]):
+            if location["present"]:
+                path = location["path"]
+                if path is None:
+                    raise RuntimeError("Cannot verify the persisted shared catalog without exact pathnames")
+                paths.append(Path(path).resolve())
     roots = [row for row in iter_library_roots(fetch)
              if matched and paths and all(path.is_relative_to(Path(row["path"]).resolve()) for path in paths)]
     if not isinstance(roots, list) or len(roots) != 1 or matched is None:
