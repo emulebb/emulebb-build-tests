@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import sqlite3
 import subprocess
 import sys
 import urllib.request
@@ -11,14 +12,47 @@ from pathlib import Path
 import pytest
 
 
-def load_module():
-    script = Path(__file__).resolve().parents[2] / "scripts" / "smoke-rust-gluetun.py"
-    spec = importlib.util.spec_from_file_location("rust_gluetun_smoke_under_test", script)
+def load_module(name: str = "smoke-rust-gluetun"):
+    script = Path(__file__).resolve().parents[2] / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_") + "_under_test", script)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:
+    module = load_module("smoke-rust-gluetun-controlled")
+    row = "41: tun0 inet 10.77.0.241/24 scope global tun0\n"
+    replies = iter((row, row * 2, ""))
+    monkeypatch.setattr(module, "docker", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, next(replies), ""))
+    assert module.tunnel_identity("owned") == (41, "10.77.0.241")
+    assert module.tunnel_identity("owned") is None
+    assert module.tunnel_identity("owned") is None
+
+
+def test_clearing_the_controlled_snapshot_preserves_initialization(tmp_path: Path) -> None:
+    module = load_module("smoke-rust-gluetun-controlled")
+    database = tmp_path / "fixture.db"
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            CREATE TABLE discovery_initialization(domain, status);
+            INSERT INTO discovery_initialization VALUES ('kad', 'initialized');
+            CREATE TABLE kad_routing_contacts(node_id);
+            INSERT INTO kad_routing_contacts VALUES ('fixture');
+            CREATE TABLE kad_bootstrap_endpoints(endpoint);
+            INSERT INTO kad_bootstrap_endpoints VALUES ('fixture');
+            CREATE TABLE kad_routing_revision(id, revision);
+            INSERT INTO kad_routing_revision VALUES (1, 7);
+        """)
+    module.check_snapshot(database)
+    module.check_snapshot(database, clear=True)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT status FROM discovery_initialization WHERE domain='kad'").fetchone() == ("initialized",)
+        assert connection.execute("SELECT revision FROM kad_routing_revision").fetchone() == (8,)
+        assert not connection.execute("SELECT * FROM kad_routing_contacts").fetchall()
+        assert not connection.execute("SELECT * FROM kad_bootstrap_endpoints").fetchall()
 
 
 def test_zero_packets_are_not_inferred_from_timeout_exit_code() -> None:

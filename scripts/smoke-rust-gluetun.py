@@ -206,6 +206,7 @@ def main() -> int:
         "--compose-dns",
         help="DNS endpoint to seed through the packaged Compose fresh-profile initializer.",
     )
+    parser.add_argument("--vpn-guard-mode", choices=("off", "block"), default="off")
     parser.add_argument("--release-proof-authority", type=Path,
                         help="Independently selected exact Nightly image and Compose identities.")
     parser.add_argument("--public-proof", type=Path,
@@ -264,6 +265,7 @@ def main() -> int:
     env["EMULEBB_IMAGE"] = args.image
     if args.compose_dns:
         env["EMULEBB_GLUETUN_DNS"] = args.compose_dns
+        env["EMULEBB_GLUETUN_VPN_GUARD"] = args.vpn_guard_mode
     compose_args = ["docker", "compose", "--project-name", project, "--file", str(args.compose)]
     if args.compose_override:
         compose_args.extend(("--file", str(args.compose_override)))
@@ -302,7 +304,7 @@ def main() -> int:
                 env=env, timeout=300)
         if not args.compose_dns:
             rust_client.prepare_container_profile(command, compose, env=env, settings={
-                "network.p2p.bindInterface": "tun0", "security.vpnGuard.mode": "block",
+                "network.p2p.bindInterface": "tun0", "security.vpnGuard.mode": args.vpn_guard_mode,
             })
         command(*compose, "up", "--detach", "--no-build", "--pull", "never",
                 "emulebb-rust", env=env, timeout=300)
@@ -364,8 +366,9 @@ def main() -> int:
         api_key = tomllib.loads(settings)["rest"]["api_key"]
         effective = response_data(request_json("http://127.0.0.1:20017/api/v1/settings", api_key))["effective"]
         if (effective["network"]["p2p"]["bindInterface"] != "tun0"
-                or effective["security"]["vpnGuard"]["mode"] != "block"):
-            raise RuntimeError("Rust effective settings do not bind and guard tun0")
+                or effective["security"]["vpnGuard"]["mode"] != args.vpn_guard_mode):
+            raise RuntimeError("Rust effective settings do not select tun0 and the requested VPN Guard mode")
+        report["vpnGuardMode"] = args.vpn_guard_mode
         if args.compose_dns:
             lookup = effective["network"]["hostnameLookup"]
             if lookup["enabled"] is not True or lookup["dnsServers"] != [args.compose_dns]:
