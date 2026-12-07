@@ -7,7 +7,7 @@ It exercises Rust with stock eMule, eMuleBB MFC, upstream aMule, and a local eD2
 The offline stock/MFC import tool can run from this checkout alone with Python
 and an installed Rust executable or Docker image. Start with
 `python scripts/import-emule-profile.py --config import.toml` and the
-[operator guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-PROFILE-IMPORT/).
+[operator guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-PROFILE-IMPORT/).
 Copy a `manifests/profile-import-*.example.toml` job and edit its paths first.
 It never starts networking or executes payload hashing.
 
