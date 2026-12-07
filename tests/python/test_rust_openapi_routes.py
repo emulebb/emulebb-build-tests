@@ -4474,6 +4474,14 @@ def test_selected_library_tags_have_name_identity_and_bounded_bulk_contract(sele
             validate_openapi_schema(document, assignment, {"tag": "Rotate-1", "hashes": value})
     result = openapi_schema_component(document, "LibraryTagBatchItem")
     validate_openapi_schema(document, result, {"hash": "01" * 16, "status": "accepted", "httpStatus": 200})
+    for code, message in (
+        ("PERSISTENCE_UNAVAILABLE", "persistence commit outcome is unknown"),
+        ("PERSISTENCE_CLOSING", "persistence is shutting down"),
+    ):
+        validate_openapi_schema(document, result, {
+            "hash": "01" * 16, "status": "failed", "httpStatus": 503,
+            "error": {"code": code, "message": message, "details": {}},
+        })
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_schema(document, result, {"hash": "01" * 16, "status": "failed", "httpStatus": 404})
     parameters = document["components"]["parameters"]
