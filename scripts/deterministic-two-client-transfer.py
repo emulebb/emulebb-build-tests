@@ -2826,7 +2826,7 @@ def wait_for_download_sources(base_url: str, api_key: str, *, download_id: str,
                 or (meta["hasMore"] is True and not isinstance(meta.get("nextCursor"), str))):
             raise AssertionError(rest_smoke.compact_http_result(result))
         observations.append({"sourceCount": len(rows), "observed_at": round(time.time(), 3)})
-        if any(isinstance(row, dict) and row.get("clientId") for row in rows):
+        if any(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in rows):
             return {**job, "sources": len(rows), "observations": observations[-20:]}
         return None
 
@@ -3129,10 +3129,10 @@ def observe_native_peer_browse(
         return next((row for row in rows_from_result(result)
                      if isinstance(row, dict) and row.get("address") == host
                      and row.get("port") == port and row.get("viewSharedFiles") is (not disconnected)
-                     and isinstance(row.get("clientId"), str) and row["clientId"]), None)
+                     and isinstance(row.get("id"), str) and row["id"]), None)
 
     source = live_common.wait_for(eligible_source, 30, 0.1, "native browse source")
-    path = f"{sources}/{source['clientId']}/operations/browse"
+    path = f"{sources}/{source['id']}/operations/browse"
     started = response_payload(rest_smoke.http_request(base_url, path, method="POST", api_key=api_key), 200)
     search_id = started.get("searchId") if isinstance(started, dict) else None
     if not isinstance(search_id, str) or not search_id.isascii() or not search_id.isdecimal():

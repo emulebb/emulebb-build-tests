@@ -1657,16 +1657,20 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         leecher = peers[1]
         source_path = f"/api/v1/downloads/{leecher['downloadId']}/sources"
         source = poll("real local transfer source identity", lambda: next((row for row in data(
-            leecher, "GET", source_path) if row.get("clientId") and row.get("userHash")), None))
-        source_prefix = f"{source_path}/{source['clientId']}"
+            leecher, "GET", source_path) if row.get("id") and row.get("userHash")), None))
+        source_id = source["id"]
+        if (not isinstance(source_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", source_id)
+                or int(source_id) > 9223372036854775807):
+            raise RuntimeError("Local transfer source returned an invalid source ID")
+        source_prefix = f"{source_path}/{source_id}"
         def source_ready():
             observed = data(leecher, "GET", source_prefix)
-            if observed.get("userHash") != source["userHash"]:
+            if observed.get("id") != source_id or observed.get("userHash") != source["userHash"]:
                 raise RuntimeError("Local transfer-source identity changed during proof")
         report["frontdoors"].append(prove_friend_frontdoor(
             request=lambda method, path, **kwargs: request(leecher, method, path, **kwargs),
             database=leecher["database"], prefix=source_prefix,
-            route_template="/downloads/{id}/sources/{clientId}", ready=source_ready,
+            route_template="/downloads/{id}/sources/{sourceId}", ready=source_ready,
             user_hash=source["userHash"], document=document))
         report["requiredRoutes"] = 6
         report["provenRoutes"] = sum(len(frontdoor["failures"]) for frontdoor in report["frontdoors"])

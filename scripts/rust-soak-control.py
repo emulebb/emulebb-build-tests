@@ -1841,7 +1841,7 @@ def sanitized_transfer_source_row(source: dict[str, object]) -> dict[str, object
     """Returns report-safe source state for one transfer peer."""
 
     return {
-        "clientIdFingerprint": text_fingerprint(source.get("clientId")),
+        "sourceIdFingerprint": text_fingerprint(source.get("id")),
         "userHashFingerprint": text_fingerprint(source.get("userHash")),
         "userNameFingerprint": text_fingerprint(source.get("userName")),
         "clientSoftware": source.get("clientSoftware"),

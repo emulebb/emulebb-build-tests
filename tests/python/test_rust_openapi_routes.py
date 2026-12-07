@@ -209,7 +209,7 @@ def test_selected_friend_frontdoors_document_current_persistence_errors(selected
     codes = schema["properties"]["error"]["properties"]["code"]["enum"]
     assert {code for code in codes if code.startswith("PERSISTENCE_")} == set(PERSISTENCE_ERROR_STATUSES)
     mutations = [("post", "/friends"), ("delete", "/friends/{userHash}")]
-    for prefix in ("/downloads/{id}/sources/{clientId}", "/uploads/{id}", "/upload-queue/{id}"):
+    for prefix in ("/downloads/{id}/sources/{sourceId}", "/uploads/{id}", "/upload-queue/{id}"):
         mutations.extend(("post", f"{prefix}/operations/{operation}")
                          for operation in ("add-friend", "remove-friend"))
     assert len(mutations) == 8
@@ -228,6 +228,31 @@ def test_selected_friend_frontdoors_document_current_persistence_errors(selected
     response = openapi_operation_response(document, "get", "/friends", 503)
     validate_openapi_schema(document, response_json_schema(response, "GET /friends 503"),
                             {"error": {"code": "PERSISTENCE_UNAVAILABLE", "message": "Friend read unavailable", "details": {}}})
+
+
+def test_selected_download_source_routes_and_rows_use_decimal_source_id(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    parameter_ref = "#/components/parameters/DownloadSourceId"
+    schema_ref = "#/components/schemas/DownloadSourceId"
+    parameter = document["components"]["parameters"]["DownloadSourceId"]
+    assert (parameter["name"], parameter["in"], parameter["required"]) == ("sourceId", "path", True)
+    assert parameter["schema"] == {"$ref": schema_ref}
+
+    row = openapi_schema_component(document, "DownloadSource")
+    assert row["additionalProperties"] is False
+    assert "id" in row["required"]
+    assert row["properties"]["id"] == {"$ref": schema_ref}
+    for value in ("1", "9007199254740993", "9223372036854775807"):
+        validate_openapi_schema(document, parameter["schema"], value)
+    for value in (1, "0", "01", "-1", "1\n"):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, parameter["schema"], value)
+
+    prefix = "/downloads/{id}/sources/{sourceId}"
+    for suffix in ("", "/operations/browse", "/operations/browse/{searchId}",
+                   "/operations/add-friend", "/operations/remove-friend",
+                   "/operations/remove", "/operations/ban", "/operations/unban"):
+        assert {"$ref": parameter_ref} in document["paths"][prefix + suffix]["parameters"]
 
 
 def test_selected_category_mutations_document_conflict_and_committed_failure(selected_rust_openapi):
@@ -868,7 +893,7 @@ components:
     assert openapi_parameter_metadata_drift(openapi_yaml) == (
         ParameterMetadataDrift(
             source="components.parameters.DownloadCategory.schema",
-            issue="download parameter must use current job-ID or bounded page shape",
+            issue="download parameter must use its current identity or bounded page shape",
         ),
         ParameterMetadataDrift(
             source="components.parameters.Limit.schema",
@@ -1108,24 +1133,19 @@ components:
       schema:
         type: string
         pattern: ".*"
-    ClientId:
-      name: clientId
+    DownloadSourceId:
+      name: sourceId
       in: path
       required: true
       schema:
         type: integer
-        pattern: "^[0-9a-f]{32}$"
 """,
     )
 
     assert openapi_parameter_metadata_drift(openapi_yaml) == (
         ParameterMetadataDrift(
-            source="components.parameters.ClientId.schema",
-            issue="clientId path parameter pattern must match REST path-token validation",
-        ),
-        ParameterMetadataDrift(
-            source="components.parameters.ClientId.schema",
-            issue="clientId path parameter type must be string",
+            source="components.parameters.DownloadSourceId.schema",
+            issue="download parameter must use its current identity or bounded page shape",
         ),
         ParameterMetadataDrift(
             source="components.parameters.ServerId.schema",
@@ -1147,13 +1167,12 @@ components:
       schema:
         type: string
         pattern: "^[1-9][0-9]*$"
-    ClientId:
-      name: clientId
+    DownloadSourceId:
+      name: sourceId
       in: path
       required: true
       schema:
-        type: string
-        pattern: "^([0-9a-f]{32}|[^/]+:(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3}))$"
+        $ref: "#/components/schemas/DownloadSourceId"
 """,
     )
 
@@ -3374,7 +3393,7 @@ def test_openapi_path_parameter_drift_requires_template_parameter_docs(tmp_path:
         tmp_path / "REST-API-OPENAPI.yaml",
         """
 paths:
-  /downloads/{id}/sources/{clientId}:
+  /downloads/{id}/sources/{sourceId}:
     parameters:
       - $ref: "#/components/parameters/DownloadId"
       - name: extra
@@ -3382,7 +3401,7 @@ paths:
         required: true
     get:
       parameters:
-        - name: clientId
+        - name: sourceId
           in: path
       responses: {}
 components:
@@ -3397,17 +3416,17 @@ components:
     assert set(openapi_path_parameter_drift(openapi_yaml)) == {
         PathParameterDrift(
             method="GET",
-            path="/downloads/{id}/sources/{clientId}",
-            template_parameters=("clientId", "id"),
-            documented_path_parameters=("clientId", "extra", "id"),
+            path="/downloads/{id}/sources/{sourceId}",
+            template_parameters=("id", "sourceId"),
+            documented_path_parameters=("extra", "id", "sourceId"),
             issue="path template parameters must match documented path parameters",
         ),
         PathParameterDrift(
             method="GET",
-            path="/downloads/{id}/sources/{clientId}",
-            template_parameters=("clientId", "id"),
-            documented_path_parameters=("clientId", "extra", "id"),
-            issue="path parameter 'clientId' must be required",
+            path="/downloads/{id}/sources/{sourceId}",
+            template_parameters=("id", "sourceId"),
+            documented_path_parameters=("extra", "id", "sourceId"),
+            issue="path parameter 'sourceId' must be required",
         ),
     }
 

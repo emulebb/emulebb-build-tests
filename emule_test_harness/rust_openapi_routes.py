@@ -38,14 +38,9 @@ PATH_LOWERCASE_MD4_PARAMETER_SCHEMAS = {
     "FileHash": "hash",
     "UserHash": "userHash",
 }
-ENDPOINT_PORT_PATTERN = (
-    r"6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3}"
-)
 SERVER_ID_PATTERN = r"^[1-9][0-9]*$"
-CLIENT_ID_PATTERN = rf"^([0-9a-f]{{32}}|[^/]+:({ENDPOINT_PORT_PATTERN}))$"
 PATH_TOKEN_PARAMETER_SCHEMAS = {
     "ServerId": ("serverId", SERVER_ID_PATTERN),
-    "ClientId": ("clientId", CLIENT_ID_PATTERN),
     "UploadId": ("id", r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])"),
 }
 QUERY_BOOLEAN_PARAMETER_SCHEMAS = {
@@ -1393,7 +1388,7 @@ def schema_rejects_empty_object(schema: dict[str, object]) -> bool:
 
 def assert_decimal_id_schema(drift: list[SchemaComponentDrift], component: str,
                              identity: object, label: str) -> None:
-    """Both durable job and search identities remain exact decimal strings."""
+    """Native decimal IDs keep their canonical string shape."""
     if (not isinstance(identity, dict) or identity.get("type") != "string"
             or identity.get("minLength") != 1 or identity.get("maxLength") != 19
             or identity.get("pattern") != DECIMAL_ID_PATTERN):
@@ -1402,6 +1397,7 @@ def assert_decimal_id_schema(drift: list[SchemaComponentDrift], component: str,
 
 def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dict[str, object]) -> None:
     assert_decimal_id_schema(drift, "DownloadId", schemas.get("DownloadId"), "job ID")
+    assert_decimal_id_schema(drift, "DownloadSourceId", schemas.get("DownloadSourceId"), "source ID")
 
     summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent", "observedSourceCounts",
                       "downloadRateBytesPerSecond", "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
@@ -1561,6 +1557,11 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
         drift.append(SchemaComponentDrift("DownloadBatchItem", "failed items need errors and unchanged items need 200"))
     source_row = schemas.get("DownloadSource")
     source_properties = source_row.get("properties") if isinstance(source_row, dict) else None
+    if (not isinstance(source_properties, dict)
+            or not isinstance(source_row.get("required"), list)
+            or "id" not in source_row["required"]
+            or source_properties.get("id") != {"$ref": "#/components/schemas/DownloadSourceId"}):
+        drift.append(SchemaComponentDrift("DownloadSource.properties.id", "source rows must require DownloadSourceId"))
     if (not isinstance(source_properties, dict)
             or not isinstance(source_row.get("required"), list)
             or "reportedFileNamesHasMore" not in source_row.get("required", [])
@@ -3097,6 +3098,7 @@ def append_download_parameter_schema_drift(
 ) -> None:
     expected = {
         "DownloadId": ("id", "path", {"$ref": "#/components/schemas/DownloadId"}),
+        "DownloadSourceId": ("sourceId", "path", {"$ref": "#/components/schemas/DownloadSourceId"}),
         "DownloadCategory": ("category", "query", {"$ref": "#/components/schemas/CategoryName"}),
         "DownloadView": ("view", "query", {"type": "string", "enum": ["unfinished", "completed", "all"],
                                                "default": "unfinished"}),
@@ -3109,7 +3111,7 @@ def append_download_parameter_schema_drift(
     name, location, schema = expected
     if (parameter.get("name") != name or parameter.get("in") != location
             or parameter.get("schema") != schema):
-        drift.append(ParameterMetadataDrift(f"{source}.schema", "download parameter must use current job-ID or bounded page shape"))
+        drift.append(ParameterMetadataDrift(f"{source}.schema", "download parameter must use its current identity or bounded page shape"))
 
 
 def rust_query_parameter_inventory(route_metadata_rs: Path, routes_rs: Path) -> dict[Route, tuple[str, ...]]:

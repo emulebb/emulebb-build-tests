@@ -484,7 +484,7 @@ def test_writer_contention_requires_in_lock_progress_and_always_releases_databas
 
 
 @pytest.mark.parametrize("template", ["/uploads/{id}", "/upload-queue/{id}",
-                                     "/downloads/{id}/sources/{clientId}"])
+                                     "/downloads/{id}/sources/{sourceId}"])
 def test_frontdoor_evidence_requires_sql_failure_consistency_and_retry(friend_fixture, template):
     """Exercise evidence qualification with independent SQLite connections, not live peer coverage."""
     module, database, document = friend_fixture
