@@ -646,6 +646,9 @@ def test_search_observation_fixture_preserves_session_and_global_count_boundarie
         ).fetchall()
         assert counts == [(3,1,10,20),(1,1,30,30)]
         assert connection.execute(
+            "SELECT session_id,claim_id,observation_id FROM search_result_source_evidence",
+        ).fetchall() == [(int(fixture["sessionId"]), int(fixture["resultId"]), int(fixture["observationIds"][1]))]
+        assert connection.execute(
             "SELECT source_count,complete_source_count,file_type,media_title,media_length_seconds,aich_root "
             "FROM content_claim_observations ORDER BY id",
         ).fetchall() == [(7, None, None, None, None, None), (9, 4, "pRo", "Sample Title", 0, bytes(range(20)))]

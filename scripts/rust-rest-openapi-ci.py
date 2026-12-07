@@ -89,12 +89,23 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
 
     def request(case: str, method: str, path: str, expected: int, *, body: bytes | None = None,
                 code: str | None = None, message: str | None = None,
-                contract_path: str | None = None, authenticated: bool = True) -> Any:
-        response = smoke.http_request(
-            base_url, "/api/v1" + path, method=method,
-            api_key=API_KEY if authenticated else None, raw_body=body,
-            content_type="application/json" if body is not None else None,
-        )
+                contract_path: str | None = None, authenticated: bool = True,
+                reject_before_body: bool = False) -> Any:
+        headers = None
+        if reject_before_body:
+            assert body is not None
+            # The server can reject from the headers before reading the body.
+            headers = {"Content-Length": str(len(body)), "Expect": "100-continue"}
+        try:
+            response = smoke.http_request(
+                base_url, "/api/v1" + path, method=method,
+                api_key=API_KEY if authenticated else None,
+                raw_body=None if reject_before_body else body,
+                content_type="application/json" if body is not None else None,
+                extra_headers=headers,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"{case}: HTTP transport failed: {exc}") from exc
         if response["status"] != expected:
             raise RuntimeError(f"{case}: expected HTTP {expected}, got {response['status']}")
         payload = response["raw_json"]
@@ -112,6 +123,8 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
             raise RuntimeError(f"{case}: response came from a different validation layer")
         cases[case] = {"method": method, "path": contract_path or path, "status": expected,
                        "requestBytes": len(body) if body is not None else 0}
+        if reject_before_body:
+            cases[case]["headersOnly"] = True
         if code is not None:
             cases[case]["code"] = code
         return payload
@@ -125,9 +138,10 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
     request("malformedJson", "GET", root_path, 400, body=b"{", code="INVALID_ARGUMENT")
     request("generalAtLimit", "GET", root_path, 200, body=maximum_body)
     request("generalOverLimit", "GET", root_path, 413, body=over_maximum_body,
-            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {normal_max}-byte limit")
+            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {normal_max}-byte limit",
+            reject_before_body=True)
     request("authBeforeLimit", "GET", root_path, 401, body=over_maximum_body,
-            code="UNAUTHORIZED", authenticated=False)
+            code="UNAUTHORIZED", authenticated=False, reject_before_body=True)
     request("unexpectedBody", "DELETE", "/friends/" + "ab" * 16, 400, body=b"{}",
             code="INVALID_ARGUMENT", message="DELETE request bodies are not supported",
             contract_path="/friends/{userHash}")
@@ -141,7 +155,8 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
     request("settingsAtTransportLimit", "PATCH", "/settings", 409, body=at_settings_limit,
             code="SETTINGS_CONFLICT")
     request("settingsOverTransportLimit", "PATCH", "/settings", 413, body=at_settings_limit + b" ",
-            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {settings_max}-byte limit")
+            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {settings_max}-byte limit",
+            reject_before_body=True)
     # Reuse the Rust route test's synthetic saved-document witness. A valid
     # current revision and a body below the transport limit reach save validation.
     oversized = settings_patch(before, set_values={"storage": {
@@ -656,12 +671,12 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
     failure = None
     try:
         ports = {port}
-        server_port = package._available_unique_port(ports)
+        server_endpoint = package._reserve_runtime_server_endpoint(ports, REST_ADDR)
         tcp_port = package._available_unique_port(ports)
         udp_port = package._available_unique_port(ports, socket_type=socket.SOCK_DGRAM)
         package._write_profile(
             profile, rust_repo=rust_repo, incoming=incoming, rest_port=port,
-            ed2k_port=tcp_port, kad_port=udp_port, runtime_server_port=server_port,
+            ed2k_port=tcp_port, kad_port=udp_port, runtime_server_endpoint=server_endpoint,
             p2p_ip=REST_ADDR,
         )
         search_fixture = rust_metadata.seed_search_observation_fixture(rust_repo, database)
@@ -1498,7 +1513,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         return wait_until(label, remaining(), callback)
 
     try:
-        unused_server_port = package._available_unique_port(ports)
+        unused_server_endpoint = package._reserve_runtime_server_endpoint(ports, REST_ADDR)
         for role in ("seeder", "leecher-one", "leecher-two"):
             profile = root / role
             peer = {"profile": profile, "database": profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
@@ -1506,7 +1521,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     "udp": package._available_unique_port(ports, socket_type=socket.SOCK_DGRAM)}
             peer["base"] = f"http://127.0.0.1:{peer['rest']}"
             package._write_profile(profile, rust_repo=rust_repo, incoming=profile / "incoming", rest_port=peer["rest"],
-                                   ed2k_port=peer["tcp"], kad_port=peer["udp"], runtime_server_port=unused_server_port,
+                                   ed2k_port=peer["tcp"], kad_port=peer["udp"], runtime_server_endpoint=unused_server_endpoint,
                                    p2p_ip=REST_ADDR)
             peer["userHash"] = hashlib.sha256(f"local-friend-contract-{role}".encode("ascii")).digest()[:16]
             rust_metadata.seed_local_user_hash(peer["database"], peer["userHash"])
