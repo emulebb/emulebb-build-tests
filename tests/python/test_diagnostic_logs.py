@@ -6,6 +6,41 @@ from pathlib import Path
 from emule_test_harness import diagnostic_logs
 
 
+def test_rust_delivery_io_uses_only_complete_records_in_the_observation_window(tmp_path: Path) -> None:
+    def event(message: str, **fields) -> bytes:
+        return json.dumps({
+            "target": diagnostic_logs.DELIVERY_IO_TARGET,
+            "fields": {"message": message, "path": "private-test-path", **fields},
+        }).encode()
+
+    copy = event(diagnostic_logs.DELIVERY_COPY_MESSAGE, phase="source-to-staging",
+                 outcome="copied", elapsed_us=40, logical_read_bytes=100)
+    verify = event(diagnostic_logs.DELIVERY_VERIFY_MESSAGE, phase="published-target",
+                   outcome="verified", elapsed_us=55, priming_read_bytes=1,
+                   completed_md4_passes=2, completed_md4_bytes=200)
+    in_flight = len(copy) // 2
+    first = tmp_path / "emulebb-rust-first.jsonl"
+    first.write_bytes(copy + b"\n" + copy[:in_flight])
+    offsets = {first: first.stat().st_size}
+    with first.open("ab") as log:
+        log.write(copy[in_flight:] + b"\n" + copy + b"\n")
+    (tmp_path / "emulebb-rust-rotated.jsonl").write_bytes(verify + b"\n" + copy)
+
+    report = diagnostic_logs.summarize_rust_delivery_io(tmp_path, offsets)
+
+    assert report == {
+        "observed": True,
+        "scope": "receiver-log-window",
+        "phases": {
+            "source-to-staging": {"operations": 1, "outcomes": {"copied": 1},
+                                  "elapsedMicroseconds": 40, "logicalCopyReadBytes": 100},
+            "published-target": {"operations": 1, "outcomes": {"verified": 1},
+                                 "elapsedMicroseconds": 55, "primingReadBytes": 1,
+                                 "completedMd4Passes": 2, "completedMd4ReadBytes": 200},
+        },
+    }
+
+
 def test_analyze_diagnostic_logs_summarizes_bad_peers_and_slot_summaries(tmp_path: Path) -> None:
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
