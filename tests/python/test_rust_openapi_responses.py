@@ -125,6 +125,27 @@ def test_download_resources_are_required_in_stats_and_counts_are_nonnegative():
             assert schemas[component]["properties"][field]["minimum"] == 0
 
 
+@pytest.mark.parametrize("fields,valid", [
+    ({"path": None, "displayPath": None}, True),
+    ({"path": "/incoming/é.bin", "displayPath": "/incoming/é.bin"}, True),
+    ({"path": r"\\?\C:\Incoming\file. ", "displayPath": r"C:\Incoming\file. "}, True),
+    ({"path": None, "displayPath": r"/incoming/raw\xff.bin"}, True),
+    ({"path": "/incoming/file.bin", "displayPath": None}, False),
+    ({"path": "", "displayPath": ""}, False),
+    ({"path": None, "displayPath": ""}, False),
+    ({"path": None}, False),
+    ({"displayPath": None}, False),
+])
+def test_download_delivery_requires_distinct_exact_and_display_path_fields(fields, valid):
+    state = "delivered" if fields.get("displayPath") else "pending"
+    payload = {"state": state, "ownership": "owned" if state == "delivered" else "none", **fields}
+    if valid:
+        validate_openapi_schema_component_payload("DownloadDelivery", payload)
+    else:
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema_component_payload("DownloadDelivery", payload)
+
+
 @pytest.mark.parametrize("component", ["DownloadSummary", "Download"])
 def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
     from emule_test_harness.rust_openapi_responses import validate_openapi_schema
@@ -137,6 +158,9 @@ def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
                "createdAt": 1, "updatedAt": 1, "completedAt": None}
     if component == "Download":
         payload.update(payloadVerified=False, delivery=None, failure=None)
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, payload)
+        payload["delivery"] = {"path": None, "displayPath": None, "state": "pending", "ownership": "none"}
     for reason in ("network", "sources", "resources"):
         payload["waitingReason"] = reason
         validate_openapi_schema(document, schema, payload)

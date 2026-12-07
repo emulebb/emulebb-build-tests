@@ -733,12 +733,15 @@ def _transfer_proof(command, peer: dict, *, apk_port: int, api_key: str, adb: st
                             and delivery.get("ownership") in {"owned", "unowned"})
                         if result is not None and verified:
                             campaign.mark("verify-delivered-path-and-size")
+                            delivered_value = delivery.get("path")
+                            if not isinstance(delivered_value, str) or not delivered_value:
+                                raise RuntimeError("APK delivered job has no exact native path")
                             locations = iter_library_locations(
                                 lambda path: request("GET", "/api/v1" + path), file_hash
                             )
-                            if not any(location["present"] and location["path"] == delivery.get("path") for location in locations):
+                            if not any(location["present"] and location["path"] == delivered_value for location in locations):
                                 raise RuntimeError("APK delivered job has no matching verified library location")
-                            path = PurePosixPath(delivery.get("path", ""))
+                            path = PurePosixPath(delivered_value)
                             if path.parent != PurePosixPath(incoming) or path.name == name or result.get("sizeBytes") != len(content):
                                 raise RuntimeError("APK delivered file has invalid size, location or collision handling")
                             campaign.mark("verify-delivered-bytes")

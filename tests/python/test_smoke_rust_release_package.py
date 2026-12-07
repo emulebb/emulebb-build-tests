@@ -894,12 +894,14 @@ def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, o
     expected_sha256 = smoke.file_sha256(delivered)
     transfer_hash = "00112233445566778899aabbccddeeff"
     requests = []
+    exact_delivery_path = "\\\\?\\" + str(delivered) if os.name == "nt" else str(delivered)
 
     def completed_shared_file(_base_url, method, path, _api_key):
         requests.append((method, path))
         if path == "/api/v1/downloads/7":
             return {"id": "7", "hash": transfer_hash, "state": "completed", "payloadVerified": True,
-                    "completedAt": 100, "delivery": {"path": str(delivered), "state": "delivered", "ownership": ownership}}
+                    "completedAt": 100, "delivery": {"path": exact_delivery_path, "displayPath": str(delivered),
+                                                        "state": "delivered", "ownership": ownership}}
         return {
             "hash": transfer_hash,
             "present": True,
@@ -911,8 +913,7 @@ def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, o
         "request_json",
         completed_shared_file,
     )
-    # The real Windows library route can retain the native verbatim prefix.
-    library_path = "\\\\?\\" + str(delivered) if os.name == "nt" else str(delivered)
+    library_path = str(delivered)
 
     def locations(_base, method, path, _key):
         requests.append((method, path))
@@ -957,7 +958,8 @@ def test_download_delivery_rejects_wrong_or_incomplete_shared_content(
     def response(_base, _method, path, _key):
         if path == "/api/v1/downloads/7":
             return {"id": "7", "hash": transfer_hash, "state": "completed", "payloadVerified": True,
-                    "completedAt": 100, "delivery": {"path": str(delivered), "state": "delivered", "ownership": "owned"}}
+                    "completedAt": 100, "delivery": {"path": str(delivered), "displayPath": str(delivered),
+                                                        "state": "delivered", "ownership": "owned"}}
         return shared
     monkeypatch.setattr(smoke, "request_json", response)
     monkeypatch.setattr(smoke, "request_document", lambda *_args: {
@@ -986,13 +988,33 @@ def test_download_delivery_rejects_none_ownership_even_with_matching_bytes(monke
     def response(_base, _method, path, _key):
         if path == "/api/v1/downloads/7":
             return {"id": "7", "hash": file_hash, "state": "completed", "payloadVerified": True,
-                    "completedAt": 100, "delivery": {"path": str(delivered), "state": "delivered", "ownership": "none"}}
+                    "completedAt": 100, "delivery": {"path": str(delivered), "displayPath": str(delivered),
+                                                        "state": "delivered", "ownership": "none"}}
         raise AssertionError("A job without delivery ownership must not reach shared-file proof")
     monkeypatch.setattr(smoke, "request_json", response)
     monkeypatch.setattr(smoke, "wait_for", lambda probe, **_kwargs: probe())
     assert smoke._wait_for_download_delivery("http://127.0.0.1:4711", "7", file_hash,
                                               incoming=tmp_path, expected_size=7,
                                               expected_sha256=smoke.file_sha256(delivered)) is None
+
+
+def test_download_delivery_never_opens_a_display_only_path(monkeypatch, tmp_path) -> None:
+    delivered = tmp_path / "payload.bin"
+    delivered.write_bytes(b"payload")
+    file_hash = "00112233445566778899aabbccddeeff"
+
+    def response(_base, _method, path, _key):
+        assert path == "/api/v1/downloads/7", "Display-only paths cannot reach shared-file proof"
+        return {"id": "7", "hash": file_hash, "state": "completed", "payloadVerified": True,
+                "completedAt": 100, "delivery": {"path": None, "displayPath": str(delivered),
+                                                    "state": "delivered", "ownership": "owned"}}
+
+    monkeypatch.setattr(smoke, "request_json", response)
+    monkeypatch.setattr(smoke, "wait_for", lambda probe, **_kwargs: probe())
+    assert smoke._wait_for_download_delivery(
+        "http://127.0.0.1:4711", "7", file_hash,
+        incoming=tmp_path, expected_size=7, expected_sha256=smoke.file_sha256(delivered),
+    ) is None
 
 
 def test_linux_appimage_restores_owner_execute_bit_on_its_disposable_copy(monkeypatch, tmp_path) -> None:

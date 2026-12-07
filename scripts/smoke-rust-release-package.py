@@ -428,8 +428,8 @@ def _verify_cli_identity(binary: Path, expected_identity: dict[str, str]) -> str
 
 def _resolved_delivery_path(path: str | Path) -> Path:
     resolved = Path(path).resolve()
-    # Library locations can preserve the Windows verbatim prefix that the
-    # download detail omits. Compare the same resolved pathname on both routes.
+    # Normalize verbatim drive and UNC prefixes for fixture-path comparison.
+    # The package proof opens the delivered file by its exact recorded path.
     drive = resolved.drive
     if drive.startswith("\\\\?\\UNC\\"):
         return Path("\\\\" + str(resolved)[8:])
@@ -466,6 +466,12 @@ def _wait_for_download_delivery(
                 or not isinstance(delivery, dict) or delivery.get("state") != "delivered"
                 or delivery.get("ownership") not in ("owned", "unowned")):
             return None
+        delivered_value = delivery.get("path")
+        if not isinstance(delivered_value, str) or not delivered_value:
+            return None
+        display_path = delivery.get("displayPath")
+        if not isinstance(display_path, str) or not display_path:
+            raise RuntimeError("Packaged delivery has no display path for the selected file")
         try:
             library_file = request_json(base_url, "GET", f"/api/v1/library/files/{expected_hash}", API_KEY)
         except RustRestFailure as error:
@@ -473,9 +479,6 @@ def _wait_for_download_delivery(
                 last_observation["libraryFile"] = "missing"
                 return None
             raise
-        delivered_value = delivery.get("path")
-        if not isinstance(delivered_value, str) or not delivered_value:
-            return None
         delivered_path = _resolved_delivery_path(delivered_value)
         locations = iter_library_locations(
             lambda path: request_document(base_url, "GET", "/api/v1" + path, API_KEY), expected_hash

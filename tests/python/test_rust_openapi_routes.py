@@ -4448,7 +4448,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "downloadRateBytesPerSecond": 0,
         "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,
-        "delivery": {"path": None, "state": "pending", "ownership": "none"},
+        "delivery": {"path": None, "displayPath": None, "state": "pending", "ownership": "none"},
         "failure": {"code": "STORAGE_UNAVAILABLE", "message": "Storage is unavailable", "failedAt": 2},
     }
     validate_openapi_schema(document, openapi_schema_component(document, "Download"), detail)

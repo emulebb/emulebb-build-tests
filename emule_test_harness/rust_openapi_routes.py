@@ -1465,10 +1465,12 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             drift.append(SchemaComponentDrift(f"{component}.properties.progress",
                                               "progress must be bounded and nullable"))
         delivery = properties.get("delivery")
-        if component == "Download" and (properties["payloadVerified"] != {"type": "boolean"}
-                                        or not isinstance(delivery, dict) or delivery.get("oneOf") != [
-                                            {"$ref": "#/components/schemas/DownloadDelivery"}, {"type": "null"}]):
-            drift.append(SchemaComponentDrift("Download", "verification and delivery must be separate details"))
+        if component == "Download" and (
+            properties["payloadVerified"] != {"type": "boolean"}
+            or not isinstance(delivery, dict)
+            or delivery.get("$ref") != "#/components/schemas/DownloadDelivery"
+        ):
+            drift.append(SchemaComponentDrift("Download", "verification and required delivery must be separate details"))
 
     size_bytes = schemas.get("DownloadSizeBytes")
     if (not isinstance(size_bytes, dict) or size_bytes.get("type") != "integer"
