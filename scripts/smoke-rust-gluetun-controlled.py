@@ -14,10 +14,10 @@ import platform
 import re
 import secrets
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
 
 from emule_test_harness.rust_local_ed2k import wait_for
 from emule_test_harness.rust_client import container_profile_setup_script
-from emule_test_harness.gluetun_recovery_peer import NODES_PORT, SERVER_NAME
+from emule_test_harness.gluetun_recovery_peer import KAD_ADDRESSES, NODES_PORT, SERVER_NAME
 from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
 from emule_test_harness.script_modules import load_script_module
 
@@ -43,20 +43,29 @@ TLS_PORT = 8443
 RUST = "emulebb-rust"
 SERVER = "openvpn-fixture"
 TLS = "tls-fixture"
-KAD = "kad-fixture"
 API = "http://127.0.0.1:20017/api/v1"
 CAPTURE_IMAGE = "nicolaka/netshoot:v0.13"
 
 
 def request_app(container: str, key: str, path: str, body: dict | None = None) -> dict:
-    command = ["exec", "--interactive", container, "curl", "--fail", "--silent", "--max-time", "6",
-               "--header", "@-"]
+    command = ["exec", "--interactive", container, "curl", "--fail-with-body", "--silent",
+               "--max-time", "15", "--write-out", "\n%{http_code}", "--header", "@-"]
     if body is not None:
         command += ["--header", "Content-Type: application/json", "--data", json.dumps(body)]
     result = docker(*command, API + path, input=f"X-API-Key: {key}\n", check=False)
+    payload, _, status = result.stdout.rpartition("\n")
     if result.returncode != 0:
-        raise RuntimeError(f"Authenticated controlled daemon request failed at {path}")
-    return json.loads(result.stdout)["data"]
+        detail = ""
+        if status.isdecimal() and int(status) >= 400:
+            try:
+                message = json.loads(payload)["error"]["message"]
+                if isinstance(message, str) and re.fullmatch(r"[A-Za-z0-9 .,_:()-]{1,160}", message):
+                    detail = f" ({message})"
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
+        raise RuntimeError(f"Authenticated controlled daemon request failed at {path} "
+                           f"(HTTP {status or 'unavailable'}, curl exit {result.returncode}){detail}")
+    return json.loads(payload)["data"]
 
 
 def check_snapshot(path: Path, *, clear: bool = False) -> None:
@@ -264,10 +273,6 @@ def fixture_config(config: dict, image: str, test_image: str, private: Path) -> 
                      "entrypoint": ["openssl", "s_server", "-quiet", "-www", "-accept", str(TLS_PORT),
                                     "-key", "/fixture/server.key", "-cert", "/fixture/server.pem"],
                      "healthcheck": {"disable": True}}
-    services[KAD] = {"image": test_image, "network_mode": f"service:{SERVER}",
-                     "environment": {"PUID": "1000", "PGID": "1000"},
-                     "volumes": ["kad-fixture-config:/config", "kad-fixture-data:/data"]}
-    config["volumes"].update({"kad-fixture-config": {}, "kad-fixture-data": {}})
     return config
 
 
@@ -324,11 +329,9 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 raise RuntimeError("Controlled OpenVPN endpoint did not receive a private bridge IPv4 address")
             wait_until(lambda: VPN_IP in docker("exec", server, "ip", "-4", "addr", "show", "dev", "tun0", check=False).stdout,
                        20, "private OpenVPN server-side tun0")
+            for address in KAD_ADDRESSES:
+                docker("exec", server, "ip", "-4", "address", "add", f"{address}/32", "dev", "tun0")
             events = witnesses.enter_context(peer_observer(server, root))
-            compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", KAD, "-ec",
-                    container_profile_setup_script({"network.p2p.bindInterface": "tun0", "network.ed2kEnabled": "false",
-                                                    "network.kadEnabled": "true", "network.nat.enabled": "false"}))
-            compose("up", "--detach", "--no-deps", "--pull", "never", KAD)
             configure_client(private, endpoint)
             # Gluetun requires a default gateway to initialize its firewall.
             # This gateway stays inside the isolated bridge with no upstream route.
@@ -400,15 +403,11 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 report["freshProfileSettings"] = True
             wait_until(tunnel_ready, 30, "authenticated TLS through tun0")
             report["tunnelTraffic"] = True
-            kad_peer = container(KAD)
-            wait_until(lambda: docker("exec", kad_peer, "curl", "--fail", "--silent", "--max-time", "2",
-                                      "http://127.0.0.1:20017/", check=False).returncode == 0,
-                       45, "the tunnel-side Kad peer")
-            peer_key = image_smoke._configured_api_key(kad_peer)
-            request_app(kad_peer, peer_key, "/kad/operations/start", {})
             request_app(app, secret, "/servers", {"address": SERVER_NAME, "port": 4661})
             request_app(app, secret, "/servers/operations/connect", {})
-            request_app(app, secret, "/kad/operations/bootstrap", {"address": VPN_IP, "port": 20020})
+            request_app(app, secret, "/kad/operations/start", {})
+            node_source = f"http://{VPN_IP}:{NODES_PORT}/nodes.dat"
+            request_app(app, secret, "/kad/operations/import-nodes-url", {"url": node_source})
 
             def peer_services(address: str) -> bool:
                 kinds = {event["kind"] for event in events() if event.get("source") == address}
@@ -416,24 +415,23 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 endpoints = {row["role"]: row for row in status["network"]["diagnostics"]["endpoints"]}
                 grants = all((endpoints.get(role, {}).get("gatewayGrant") or {}).get("leaseKind") == "finite"
                              for role in ("ed2k_peer_tcp", "kad_udp"))
-                return (grants and {"ed2kLogin", "discoveryDns", "tcpGrant", "udpGrant"} <= kinds
+                report["latestPeerServices"] = {
+                    "address": address, "witnesses": sorted(kinds), "finiteLeases": grants,
+                    "ed2kHighId": status["stats"]["ed2kHighId"],
+                    "kadRunning": status["kad"]["running"], "kadConnected": status["kad"]["connected"],
+                    "kadContacts": status["kad"]["contactCount"],
+                }
+                return (grants and {"ed2kLogin", "discoveryDns", "tcpGrant", "udpGrant", "kadExchange"} <= kinds
                         and status["stats"]["ed2kHighId"] is True and status["kad"]["connected"] is True)
 
             wait_until(lambda: peer_services("10.77.0.240"), 90, "initial eD2K, Kad and both NAT-PMP mappings")
-            contacts = request_app(app, secret, "/kad/nodes")["items"]
-            kad_contact = next((row for row in contacts if row["ip"] == VPN_IP and row["udpPort"] == 20020), None)
-            if kad_contact is None:
-                raise RuntimeError("The live Kad fixture contact was not observed")
             nodes_path = root / "nodes.dat"
-            nodes_path.write_bytes(struct.pack("<III", 0, 2, 1) + bytes.fromhex(kad_contact["nodeId"])
-                                   + struct.pack("<IHHBIIB", int(IPv4Address(VPN_IP)), 20020, 20019, 9, 0, 0, 1))
-            node_source = f"http://{VPN_IP}:{NODES_PORT}/nodes.dat"
-            request_app(app, secret, "/kad/operations/import-nodes-url", {"url": node_source})
             initial_tunnel = tunnel_identity(client)
             if initial_tunnel is None or initial_tunnel[1] != "10.77.0.240":
                 raise RuntimeError("The controlled tunnel did not start with the assigned IPv4")
             prior = initial_tunnel
             resets = []
+            report["tunnelResets"] = resets
             for suffix in (241, 242, 243):
                 expected_ip = set_fixture_tunnel_address(private, suffix)
                 with capture_off_tunnel(client, project, endpoint, suffix):
@@ -488,7 +486,6 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                                    "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True,
                                    "offTunnelPeerDnsPackets": 0})
                 prior = current
-            report["tunnelResets"] = resets
             report["tunnelIsolation"] = True
             report["tunnelRecovery"] = True
             report["manualDisconnectPreserved"] = True
@@ -506,12 +503,16 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             restored_pid = daemon_pid(app)
             if restored_pid == initial_pid:
                 raise RuntimeError("Cold restore did not restart the daemon")
-            wait_until(lambda: request_app(app, secret, "/kad")["connected"] is True, 120,
+            wait_until(lambda: request_app(app, secret, "/kad")["connected"] is True
+                       and any(event.get("source") == "10.77.0.243" and event["kind"] == "kadExchange"
+                               for event in events()), 120,
                        "Kad cold restore from SQLite with nodes.dat unavailable")
             report["kadColdRestoreFromSqlite"] = True
 
             compose("stop", "--timeout", "25", RUST)
-            compose("stop", "--timeout", "25", KAD)
+            (root / "stop-kad").touch()
+            wait_until(lambda: any(event["kind"] == "kadStopped" for event in events()), 15,
+                       "the Kad witnesses to close")
             docker("cp", f"{app}:{db}", str(snapshot))
             check_snapshot(snapshot, clear=True)
             docker("cp", str(snapshot), f"{app}:{db}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from ipaddress import IPv4Address
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -13,11 +14,14 @@ from threading import Lock, Thread
 import time
 
 from . import ed2k_wire
+from .kad_nodes import BootstrapContact, write_nodes_dat
+from .local_kad_peer import LocalKadPeer
 from .nat_pmp_gateway import NatPmpGateway, SERVICE_PORT, TCP_MAPPING, UDP_MAPPING
 
 SERVER_NAME = "server.gluetun.test"
 NODES_PORT = 8089
 SERVER_QUESTION = b"\x06server\x07gluetun\x04test\x00\x00\x01\x00\x01"
+KAD_ADDRESSES = tuple(f"10.77.0.{suffix}" for suffix in range(2, 12))
 
 
 def serve(address: str, evidence: Path, stop: Path) -> None:
@@ -88,6 +92,13 @@ def serve(address: str, evidence: Path, stop: Path) -> None:
     class Ed2kFixture(socketserver.ThreadingTCPServer):
         daemon_threads = True
 
+    class KadWitness(LocalKadPeer):
+        def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
+            reply = super()._kad_reply(packet, peer)
+            if reply is not None and reply[1] in (0x09, 0x29):
+                record({"source": peer[0], "kind": "kadExchange"})
+            return reply
+
     class Nodes(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             if self.path != "/nodes.dat" or self.client_address[0] not in clients:
@@ -104,17 +115,30 @@ def serve(address: str, evidence: Path, stop: Path) -> None:
             self.wfile.write(payload)
             record({"source": self.client_address[0], "kind": "nodesDownload"})
 
-    with (Ed2kFixture((address, 4661), Login) as ed2k,
+    with (ExitStack() as kad,
+          Ed2kFixture((address, 4661), Login) as ed2k,
           socketserver.UDPServer((address, SERVICE_PORT), Gateway) as nat,
           socketserver.UDPServer((address, 53), Dns) as dns,
           ThreadingHTTPServer((address, NODES_PORT), Nodes) as nodes):
+        peers = []
+        for bind_ip in KAD_ADDRESSES:
+            peer = KadWitness(bind_ip, clients)
+            kad.callback(peer.close)
+            peer.start()
+            peers.append(BootstrapContact(bind_ip, peer.udp_port, peer.tcp_port))
+        write_nodes_dat(evidence.with_name("nodes.dat"), peers)
         servers = (ed2k, nat, dns, nodes)
         threads = [Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}) for server in servers]
         for thread in threads:
             thread.start()
         try:
             record({"kind": "ready"})
+            kad_running = True
             while not stop.exists():
+                if kad_running and evidence.with_name("stop-kad").exists():
+                    kad.close()
+                    kad_running = False
+                    record({"kind": "kadStopped"})
                 time.sleep(0.2)
         finally:
             for server in servers:
