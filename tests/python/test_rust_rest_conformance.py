@@ -364,10 +364,14 @@ def test_rust_openapi_download_schema_separates_job_and_delivery_identity() -> N
     assert download["properties"]["hash"]["pattern"] == "^[0-9a-f]{32}$"
     assert download["properties"]["hash"]["minLength"] == 32
     assert download["properties"]["hash"]["maxLength"] == 32
-    assert download["properties"]["delivery"]["oneOf"] == [
-        {"$ref": "#/components/schemas/DownloadDelivery"}, {"type": "null"},
-    ]
-    assert "payloadVerified" in download["required"]
+    delivery = download["properties"]["delivery"]
+    assert delivery["$ref"] == "#/components/schemas/DownloadDelivery"
+    assert {"delivery", "payloadVerified"} <= set(download["required"])
+    delivery_schema = schemas["DownloadDelivery"]
+    assert delivery_schema["type"] == "object"
+    for field in ("path", "displayPath"):
+        assert field in delivery_schema["required"]
+        assert delivery_schema["properties"][field]["type"] == ["string", "null"]
 
 
 def test_rust_openapi_documents_ed2k_identity_and_server_connection_metadata() -> None:
