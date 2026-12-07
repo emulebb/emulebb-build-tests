@@ -880,7 +880,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         only_hash, duplicate_hash = only_row["hash"], duplicate_row["hash"]
         initial_copies = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
                                          "/library/files/{hash}/locations", 200)
-        if only_hash == duplicate_hash or len(initial_copies) != 1 or not Path(initial_copies[0]["path"]).samefile(category_copy):
+        if (only_hash == duplicate_hash or len(initial_copies) != 1 or initial_copies[0]["path"] is None
+                or not Path(initial_copies[0]["path"]).samefile(category_copy)):
             raise RuntimeError("Category root did not own the initial complete shares")
         library_request("POST", "/api/v1/library/tags", "/library/tags", 201, {"name": "Rotate"})
         library_request("GET", "/api/v1/library/tags/rotate", "/library/tags/{tagName}", 200)
@@ -924,7 +925,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         # WHY: Windows may return extended-length paths. Compare file identity,
         # preserving those native paths rather than interpreting their spelling.
         if (len(locations) != 2 or not all(row["present"] is True for row in locations)
-                or not all(any(Path(row["path"]).samefile(expected) for row in locations)
+                or not all(any(row["path"] is not None and Path(row["path"]).samefile(expected) for row in locations)
                            for expected in (category_copy, independent_copy))):
             raise RuntimeError(f"Library locations did not retain both current copies: {locations!r}; "
                                f"expected paths: {[str(category_copy.resolve()), str(independent_copy.resolve())]!r}")
@@ -975,7 +976,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             copies = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
                                     "/library/files/{hash}/locations", 200)
             if (only is not None and only["present"] is False and survivor is not None and survivor["present"] is True
-                    and any(row["present"] and Path(row["path"]).samefile(independent_copy) for row in copies)
+                    and any(row["present"] and row["path"] is not None
+                            and Path(row["path"]).samefile(independent_copy) for row in copies)
                     and len(library_files()) == 1):
                 return survivor
             return None
@@ -1091,7 +1093,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                     locations = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
                                                 "/library/files/{hash}/locations", 200)
                     witness["independentLocationPresent"] = any(
-                        location["present"] and Path(location["path"]).samefile(independent_copy)
+                        location["present"] and location["path"] is not None
+                        and Path(location["path"]).samefile(independent_copy)
                         for location in locations
                     )
                     witness["reloadSettled"] = bool(reload_settled())

@@ -3254,7 +3254,7 @@ def _sample_watcher_rest(
             str(row["hash"]).lower(),
         )
         matching_location = any(
-            location["present"] and _normalized_path_key(location["path"]) == key
+            location["present"] and location["path"] is not None and _normalized_path_key(location["path"]) == key
             for location in locations
         )
         if (

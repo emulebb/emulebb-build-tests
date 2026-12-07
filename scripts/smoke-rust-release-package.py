@@ -481,7 +481,8 @@ def _wait_for_download_delivery(
             lambda path: request_document(base_url, "GET", "/api/v1" + path, API_KEY), expected_hash
         )
         registered = any(
-            location["present"] and _resolved_delivery_path(location["path"]) == delivered_path
+            location["present"] and location["path"] is not None
+            and _resolved_delivery_path(location["path"]) == delivered_path
             for location in locations
         )
         observations.append(

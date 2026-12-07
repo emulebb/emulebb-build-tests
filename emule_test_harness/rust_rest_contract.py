@@ -140,13 +140,20 @@ def iter_library_files(fetch_page: Callable[[str], dict[str, Any]], *,
 
 
 def iter_library_locations(fetch_page: Callable[[str], dict[str, Any]], file_hash: str) -> Iterator[dict[str, Any]]:
-    """Read separate cached copy pages; no path is inferred from a hash row."""
+    """Read cached copies and distinguish exact paths from display-only names."""
     if len(file_hash) != 32 or any(character not in "0123456789abcdef" for character in file_hash):
         raise ValueError("library locations require a lowercase hexadecimal content hash")
     for rows in _iter_resource_pages(fetch_page, f"/library/files/{file_hash}/locations", {"limit": 200}):
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("path"), str) or type(row.get("present")) is not bool:
+            if not isinstance(row, dict) or "path" not in row or type(row.get("present")) is not bool:
                 raise RuntimeError("library location requires its cached path and presence")
+            path = row["path"]
+            if path is None:
+                display_path = row.get("displayPath")
+                if not isinstance(display_path, str) or not display_path:
+                    raise RuntimeError("library location with no exact path requires displayPath")
+            elif not isinstance(path, str) or not path or "displayPath" in row:
+                raise RuntimeError("library location with an exact path requires a string path and no displayPath")
             yield row
 
 

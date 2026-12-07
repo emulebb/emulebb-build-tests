@@ -4495,6 +4495,27 @@ def test_selected_library_collection_and_detail_preserve_nullable_identity(selec
     assert page["properties"]["data"]["items"] == {"$ref": "#/components/schemas/LibraryFile"}
 
 
+def test_selected_library_location_response_distinguishes_exact_and_display_paths(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    response = openapi_operation_response(document, "get", "/library/files/{hash}/locations", "200")
+    schema = response_json_schema(response, "library locations")
+    meta = {"apiVersion": "v1", "nextCursor": None, "hasMore": False}
+    display = r"/library/Sample-\xFF.bin"
+    exact = {"path": display, "present": True}
+    escaped = {"path": None, "displayPath": display, "present": True}
+    validate_openapi_schema(document, schema, {"data": [exact, escaped], "meta": meta})
+    for invalid in (
+        {"present": True, "displayPath": display},
+        {"path": None, "present": True},
+        {**escaped, "displayPath": None},
+        {**escaped, "displayPath": ""},
+        {**exact, "path": ""},
+        {**exact, "displayPath": display},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {"data": [invalid], "meta": meta})
+
+
 def test_selected_library_patch_finishes_without_a_response_read(selected_rust_openapi):
     _, document = selected_rust_openapi
     schema = openapi_schema_component(document, "LibraryFilePatch")

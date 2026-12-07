@@ -3328,7 +3328,9 @@ def iter_shared_copy_facts(base_url, api_key, *, page_size, timeout_seconds, sle
             )
             for location in locations:
                 if location["present"]:
-                    yield file["hash"], normalize_private_path(location["path"])
+                    path = location["path"]
+                    # Count display-only copies without inventing a path fingerprint.
+                    yield file["hash"], normalize_private_path(path) if path is not None else ""
     else:
         for page, _total in iter_mfc_shared_file_pages(base_url, api_key, **options):
             for row in page:
