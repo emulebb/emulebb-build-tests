@@ -4329,6 +4329,7 @@ paths:
     {"type": "sync.reset", "id": 7, "reason": "reconnect"},
     {"type": "sync.reset", "id": 8, "reason": "lagged", "missed": 2},
     {"type": "sync.reset", "id": 0, "reason": "epoch-changed"},
+    {"type": "sync.reset", "id": 9, "reason": "bulk-change"},
 ])
 def test_selected_download_events_require_epoch_and_valid_revision(selected_rust_openapi, event):
     _, document = selected_rust_openapi

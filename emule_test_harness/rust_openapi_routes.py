@@ -2826,7 +2826,7 @@ def append_download_event_schema_drift(
             drift.append(SchemaComponentDrift(component, "download event revision has wrong bounds"))
         if component == "DownloadSyncResetEvent" and set(
             properties.get("reason", {}).get("enum", [])
-        ) != {"initial", "reconnect", "lagged", "epoch-changed"}:
+        ) != {"initial", "reconnect", "lagged", "epoch-changed", "bulk-change"}:
             drift.append(SchemaComponentDrift(component, "download reset must describe stream re-baselining"))
         if component != "DownloadSyncResetEvent" and properties.get("downloadId") != {
             "$ref": "#/components/schemas/DownloadId"
