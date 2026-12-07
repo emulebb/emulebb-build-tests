@@ -336,6 +336,7 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 "/bin/sh", "-ec", f"ip -4 route replace default via {endpoint}; exec /gluetun-entrypoint",
             ]
             path.write_text(json.dumps(fixture), encoding="utf-8")
+            compose("up", "--detach", "--pull", "never", "gluetun", timeout=110)
             compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", RUST, "-ec",
                     container_profile_setup_script({"security.vpnGuard.mode": args.vpn_guard_mode,
                                                     "security.obfuscationEnabled": "false",
@@ -481,7 +482,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                         or any(final["State"][key] != initial_state["State"][key] for key in ("Pid", "StartedAt"))):
                     raise RuntimeError("The application process restarted during a tunnel reset")
                 if suffix != 243:
-                    resets.append({"beforeIfindex": prior[0], "afterIfindex": current[0], "ipv4Changed": True,
+                    resets.append({"beforeIfindex": prior[0], "afterIfindex": current[0],
+                                   "beforeIpv4": prior[1], "afterIpv4": current[1], "ipv4Changed": True,
                                    "authenticatedRestContinuous": True, "sameDaemon": True, "ed2kHighId": True,
                                    "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True,
                                    "offTunnelPeerDnsPackets": 0})
@@ -509,6 +511,7 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             report["kadColdRestoreFromSqlite"] = True
 
             compose("stop", "--timeout", "25", RUST)
+            compose("stop", "--timeout", "25", KAD)
             docker("cp", f"{app}:{db}", str(snapshot))
             check_snapshot(snapshot, clear=True)
             docker("cp", str(snapshot), f"{app}:{db}")
