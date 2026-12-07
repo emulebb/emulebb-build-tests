@@ -99,6 +99,22 @@ def test_search_size_and_download_size_use_exact_standard_schema_bounds(selected
                 validate_openapi_schema(document, size, invalid)
 
 
+def test_search_claim_and_observation_ids_match_signed_sqlite_bounds(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    claim = document["components"]["parameters"]["SearchResultId"]["schema"]
+    result = openapi_schema_component(document, "SearchResult")["properties"]["id"]
+    observation = openapi_schema_component(document, "SearchObservation")["properties"]["id"]
+    assert claim == result == {"$ref": "#/components/schemas/ContentClaimId"}
+    assert observation == {"$ref": "#/components/schemas/ContentObservationId"}
+
+    for identity in (claim, observation):
+        for valid in ("1", "9007199254740993", "9223372036854775807"):
+            validate_openapi_schema(document, identity, valid)
+        for invalid in ("0", "01", "１", "1\n", "9223372036854775808", "9" * 19, 1):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, identity, invalid)
+
+
 def test_remote_note_observation_fields_preserve_text_and_claimed_identity(selected_rust_openapi):
     _, document = selected_rust_openapi
     schema = openapi_schema_component(document, "SearchObservation")

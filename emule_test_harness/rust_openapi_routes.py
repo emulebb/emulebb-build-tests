@@ -1255,8 +1255,13 @@ def openapi_schema_component_drift(
         )
     if DOWNLOAD_ID_COMPONENT in schemas:
         append_download_schema_drift(drift, schemas)
-    if "SearchId" in schemas:
-        assert_decimal_id_schema(drift, "SearchId", schemas["SearchId"], "search session ID")
+    for component, label in (
+        ("SearchId", "search session ID"),
+        ("ContentClaimId", "content claim ID"),
+        ("ContentObservationId", "content observation ID"),
+    ):
+        if component in schemas:
+            assert_decimal_id_schema(drift, component, schemas[component], label)
     if LIBRARY_UPLOAD_PRIORITY_COMPONENT in schemas:
         assert_priority_enum_schema(
             drift,
