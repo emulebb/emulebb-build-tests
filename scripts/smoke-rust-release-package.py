@@ -19,6 +19,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,8 +30,9 @@ import urllib.request
 import zipfile
 from contextlib import ExitStack, contextmanager
 from collections import deque
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, NamedTuple, TextIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -45,11 +47,17 @@ from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     publish_shared_tree,
     require_download_id,
     RustRestFailure,
+    WaitDeadlineExceeded,
     wait_for,
 )
-from emule_test_harness.rust_webui_live_proof import run_webui_live_proof  # noqa: E402
+from emule_test_harness.rust_webui_live_proof import run_webui_live_proof, sanitize_report_text  # noqa: E402
+from emule_test_harness.scripted_actions import file_digests  # noqa: E402
+from emule_test_harness.transfer_diagnostic_evidence import normalize_ed2k_hash  # noqa: E402
 
 API_KEY = "native-package-smoke-secret-0001"
+DAEMON_START_MARKER = "--- packaged daemon start ---"
+HTTP_TIMEOUT_SECONDS = ContextVar("package_smoke_http_timeout_seconds", default=3)
+USE_PACKAGE_PEER_TIMEOUT = ContextVar("package_smoke_use_package_peer_timeout", default=False)
 WEBUI_TITLE = "eMuleBB WebUI"
 TRANSFER_FILE_NAME = "eMuleBB.Native.Package.Transfer.bin"
 TRANSFER_SIZE_BYTES = 12 * 1024 * 1024
@@ -58,6 +66,55 @@ PARALLEL_DOWNLOAD_COUNT = 16
 PARALLEL_PAYLOAD_BYTES = 4 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT_BYTES_PER_SECOND = 64 * 1024
 PARALLEL_START_ATTEMPTS = 5
+PARALLEL_SOURCE_PROBE_LIMIT = 8
+DOWNLOAD_SOURCE_STATES = {
+    "downloading", "onqueue", "connected", "connecting", "waitcallback", "waitcallbackkad",
+    "reqhashset", "noneededparts", "toomanyconns", "toomanyconnskad", "lowtolowip",
+    "banned", "error", "none", "remotequeuefull", "remembered", "unknown",
+}
+
+
+class PortablePort(NamedTuple):
+    target: str
+    asset_platform: str
+    application_arch: str
+    guest_machines: tuple[str, ...]
+    elf_bits: int
+    elf_machine: int
+    elf_os_abi: tuple[int, ...]
+    interpreter: str
+    abi_flags: tuple[int, int] = (0, 0)
+    byte_order: str = "little"
+
+
+PORTABLE_PORTS = {
+    ("linux", "riscv64"): PortablePort(
+        "riscv64gc-unknown-linux-gnu", "linux-riscv64-gnu", "riscv64", ("riscv64",),
+        64, 243, (0, 3), "/lib/ld-linux-riscv64-lp64d.so.1", (0x6, 0x4)),
+    ("linux", "armv7"): PortablePort(
+        "armv7-unknown-linux-gnueabihf", "linux-armv7-gnu", "arm", ("armv7l",),
+        32, 40, (0, 3), "/lib/ld-linux-armhf.so.3", (0xFF000600, 0x05000400)),
+    ("linux", "i686"): PortablePort(
+        "i686-unknown-linux-gnu", "linux-i686-gnu", "x86", ("i386", "i486", "i586", "i686"),
+        32, 3, (0, 3), "/lib/ld-linux.so.2"),
+    ("linux", "ppc64le"): PortablePort(
+        "powerpc64le-unknown-linux-gnu", "linux-ppc64le-gnu", "powerpc64", ("ppc64le",),
+        64, 21, (0, 3), "/lib64/ld64.so.2", (0x3, 0x2)),
+    ("linux", "s390x"): PortablePort(
+        "s390x-unknown-linux-gnu", "linux-s390x-gnu", "s390x", ("s390x",),
+        64, 22, (0, 3), "/lib/ld64.so.1", byte_order="big"),
+    ("linux", "loong64"): PortablePort(
+        "loongarch64-unknown-linux-gnu", "linux-loong64-gnu", "loongarch64", ("loongarch64",),
+        64, 258, (0, 3), "/lib64/ld-linux-loongarch-lp64d.so.1", (0x7, 0x3)),
+    ("freebsd", "x64"): PortablePort(
+        "x86_64-unknown-freebsd", "freebsd-x64", "x64", ("amd64",),
+        64, 62, (9,), "/libexec/ld-elf.so.1"),
+    ("freebsd", "arm64"): PortablePort(
+        "aarch64-unknown-freebsd", "freebsd-arm64", "arm64", ("aarch64", "arm64"),
+        64, 183, (9,), "/libexec/ld-elf.so.1"),
+}
+PORTABLE_APP_ARCHES = {port.application_arch for port in PORTABLE_PORTS.values()}
+
 PANEL_ROUTES = {
     "overview": "/api/v1/status",
     "downloads": "/api/v1/downloads",
@@ -157,6 +214,13 @@ def _available_unique_port(
             return port
 
 
+def _reserve_runtime_server_endpoint(reserved_ports: set[int], p2p_ip: str) -> str:
+    # This unused local endpoint starts the peer runtime. Match its interface to
+    # the P2P source bind so Windows can make the attempt without WSAEADDRNOTAVAIL.
+    host = "127.0.0.1" if sys.platform.startswith("freebsd") else p2p_ip
+    return f"{host}:{_available_unique_port(reserved_ports, host=host)}"
+
+
 def _write_profile(
     profile: Path,
     *,
@@ -165,41 +229,53 @@ def _write_profile(
     rest_port: int,
     ed2k_port: int,
     kad_port: int,
-    runtime_server_port: int,
+    runtime_server_endpoint: str,
     p2p_ip: str,
 ) -> None:
+    settings = {
+        'storage.incomingDirectory': str(incoming),
+        'network.autoConnect': False,
+        'network.kadEnabled': False,
+        'network.p2p.tcpPort': ed2k_port,
+        'network.p2p.udpPort': kad_port,
+        'network.nat.enabled': False,
+        'sharing.scanOnStartup': False,
+        'network.servers.reconnectIntervalSeconds': 60,
+    }
+    if not USE_PACKAGE_PEER_TIMEOUT.get():
+        settings['network.connections.connectTimeoutSeconds'] = 10
+    # FreeBSD supports normal OS routing. An explicit bind requires interface
+    # pinning, which the product fails closed on FreeBSD.
+    use_system_route = sys.platform.startswith('freebsd')
+    if not use_system_route:
+        settings['network.p2p.bindIp'] = p2p_ip
     rust_client.write_rust_profile(
         profile,
         rust_repo=rust_repo,
         rest_addr='127.0.0.1',
         rest_port=rest_port,
         api_key=API_KEY,
-        server_endpoint=f'127.0.0.1:{runtime_server_port}',
+        server_endpoint=runtime_server_endpoint,
         replace_servers=True,
         local_only_discovery=True,
-        settings={
-            'storage.incomingDirectory': str(incoming),
-            'network.autoConnect': False,
-            'network.kadEnabled': False,
-            'network.p2p.bindIp': p2p_ip,
-            'network.p2p.tcpPort': ed2k_port,
-            'network.p2p.udpPort': kad_port,
-            'network.nat.enabled': False,
-            'sharing.scanOnStartup': False,
-            'network.connections.connectTimeoutSeconds': 10,
-            'network.servers.reconnectIntervalSeconds': 60,
-        },
+        use_system_route=use_system_route,
+        settings=settings,
     )
 
 
 def _start_daemon(binary: Path, profile: Path, log_path: Path) -> tuple[subprocess.Popen[str], TextIO]:
     log = log_path.open("a", encoding="utf-8")
     try:
+        log.write(DAEMON_START_MARKER + "\n")
+        log.flush()
         process = subprocess.Popen(
             [str(binary), "--profile", str(profile)],
             stdout=log,
             stderr=subprocess.STDOUT,
-            env={**os.environ, "RUST_LOG": "warn,emulebb_core::download_preparation=debug"},
+            # Keep network startup stages and the local admission details needed
+            # to explain a source that stays remembered throughout the transfer.
+            env={**os.environ, "RUST_LOG": "warn,emulebb_core::network_api=info,"
+                 "emulebb_core::download_preparation=trace,transfer_persistence=info"},
             text=True,
         )
     except Exception:
@@ -322,9 +398,13 @@ def _wait_for_verified_partial(base_url: str, download_id: str, expected_hash: s
 
 
 def _app_metadata(app: dict, expected_identity: dict[str, str] | None = None) -> dict:
+    platforms = {"x64", "arm64"}
+    expected_platform = expected_identity.get("platform") if expected_identity is not None else None
+    if expected_platform in PORTABLE_APP_ARCHES:
+        platforms.add(expected_platform)
     if (app.get("name") != "eMuleBB" or app.get("apiVersion") != "v1" or app.get("build") != "release"
             or not isinstance(app.get("version"), str) or not app["version"]
-            or app.get("platform") not in {"x64", "arm64"}
+            or app.get("platform") not in platforms
             or not isinstance(app.get("lifecycle"), dict) or app["lifecycle"].get("state") != "running"):
         raise RuntimeError("Packaged REST must identify the running release app and CPU")
     result = {"appVersion": app["version"], "appBuild": app["build"], "appPlatform": app["platform"]}
@@ -348,8 +428,8 @@ def _verify_cli_identity(binary: Path, expected_identity: dict[str, str]) -> str
 
 def _resolved_delivery_path(path: str | Path) -> Path:
     resolved = Path(path).resolve()
-    # Library locations can preserve the Windows verbatim prefix that the
-    # download detail omits. Compare the same resolved pathname on both routes.
+    # Normalize verbatim drive and UNC prefixes for fixture-path comparison.
+    # The package proof opens the delivered file by its exact recorded path.
     drive = resolved.drive
     if drive.startswith("\\\\?\\UNC\\"):
         return Path("\\\\" + str(resolved)[8:])
@@ -386,6 +466,12 @@ def _wait_for_download_delivery(
                 or not isinstance(delivery, dict) or delivery.get("state") != "delivered"
                 or delivery.get("ownership") not in ("owned", "unowned")):
             return None
+        delivered_value = delivery.get("path")
+        if not isinstance(delivered_value, str) or not delivered_value:
+            return None
+        display_path = delivery.get("displayPath")
+        if not isinstance(display_path, str) or not display_path:
+            raise RuntimeError("Packaged delivery has no display path for the selected file")
         try:
             library_file = request_json(base_url, "GET", f"/api/v1/library/files/{expected_hash}", API_KEY)
         except RustRestFailure as error:
@@ -393,15 +479,13 @@ def _wait_for_download_delivery(
                 last_observation["libraryFile"] = "missing"
                 return None
             raise
-        delivered_value = delivery.get("path")
-        if not isinstance(delivered_value, str) or not delivered_value:
-            return None
         delivered_path = _resolved_delivery_path(delivered_value)
         locations = iter_library_locations(
             lambda path: request_document(base_url, "GET", "/api/v1" + path, API_KEY), expected_hash
         )
         registered = any(
-            location["present"] and _resolved_delivery_path(location["path"]) == delivered_path
+            location["present"] and location["path"] is not None
+            and _resolved_delivery_path(location["path"]) == delivered_path
             for location in locations
         )
         observations.append(
@@ -471,7 +555,7 @@ def _request(
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS.get()) as response:
             accepted = expected_statuses or ((200,) if method == "GET" else (200, 201, 202))
             if response.status not in accepted:
                 raise RuntimeError(f"unexpected HTTP {response.status} from {url}")
@@ -576,8 +660,8 @@ def _reject_offline_profile_writers(binary: Path, profile: Path, base_url: str,
     return contenders
 
 
-def _record_download_resources(resources: dict, peaks: dict[str, int]) -> None:
-    """Validate live admission observations and retain only bounded maxima."""
+def _record_download_resources(resources: dict, peaks: dict[str, int]) -> dict[str, int]:
+    """Validate an admission observation and update the bounded maxima."""
     try:
         concurrency, resident = resources["concurrency"], resources["residentMemory"]
         values = {"active": resources["active"], "preparing": resources["preparing"],
@@ -597,6 +681,7 @@ def _record_download_resources(resources: dict, peaks: dict[str, int]) -> None:
         peaks[key] = max(peaks.get(key, 0), value)
     if values["residentBytes"] > 0:
         peaks["chargedActive"] = max(peaks.get("chargedActive", 0), values["active"])
+    return values
 
 
 @contextmanager
@@ -607,6 +692,7 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
     sources = [{"url": first_url, "port": first_port, "process": first_process,
                 "logPath": temp_root / "seeder.log"}]
     cleanup = ExitStack()
+    failed_startup = None
     try:
         for index in range(1, PARALLEL_DOWNLOAD_COUNT):
             root = temp_root / f"parallel-source-{index:02d}"
@@ -616,17 +702,42 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
             _write_profile(root / "profile", rust_repo=rust_repo, incoming=root / "incoming",
                            rest_port=rest_port, ed2k_port=tcp_port,
                            kad_port=_available_unique_port(reserved_ports, host=p2p_ip, socket_type=socket.SOCK_DGRAM),
-                           runtime_server_port=_available_unique_port(reserved_ports), p2p_ip=p2p_ip)
+                           runtime_server_endpoint=_reserve_runtime_server_endpoint(reserved_ports, p2p_ip),
+                           p2p_ip=p2p_ip)
             url = f"http://127.0.0.1:{rest_port}"
-            process, log = _start_daemon(binary, root / "profile", root / "daemon.log")
-            cleanup.callback(log.close)
-            cleanup.callback(_shutdown_or_stop, url, process)
-            _wait_for_rest(url, process, root / "daemon.log")
-            request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
-            sources.append({"url": url, "port": tcp_port, "process": process, "logPath": root / "daemon.log"})
+            log_path = root / "daemon.log"
+            stage = "daemon-start"
+            try:
+                process, log = _start_daemon(binary, root / "profile", log_path)
+                cleanup.callback(log.close)
+                cleanup.callback(_shutdown_or_stop, url, process)
+                stage = "rest-readiness"
+                _wait_for_rest(url, process, log_path)
+                stage = "ed2k-connect"
+                request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+            except Exception as error:
+                failed_startup = (error, index, log_path)
+                error.package_smoke_diagnostics = {
+                    "phase": "parallel-source-startup", "peerOrdinal": index, "stage": stage,
+                }
+                peer = f"parallel-source-{index:02d}"
+                error.add_note(f"{peer} startup stage: {stage}")
+                local_paths = tuple(value for path in (temp_root, rust_repo, binary)
+                                    if path.is_absolute() for value in (str(path), path.as_posix()))
+                _attach_failure_diagnostics(error, peer, url, log_path,
+                                            log_tail_redactions=(url, p2p_ip, *local_paths))
+                raise
+            sources.append({"url": url, "port": tcp_port, "process": process, "logPath": log_path})
+            ready = len(sources)
+            if ready % 4 == 0 or ready == PARALLEL_DOWNLOAD_COUNT:
+                print(f"packageLifecycle: {ready}/{PARALLEL_DOWNLOAD_COUNT} parallel sources ready",
+                      file=sys.stderr, flush=True)
         yield sources
     finally:
         cleanup.close()
+        if failed_startup is not None:
+            error, index, log_path = failed_startup
+            _attach_transfer_persistence(error, f"parallel-source-{index:02d}", log_path)
 
 
 def _parallel_download_proof(
@@ -726,6 +837,50 @@ def _create_parallel_job(base_url: str, body: dict, *, file_hash: str, attempts:
             return job_id
 
 
+def _parallel_source_inventory(base_url: str, unfinished: set[str], fixtures: list[dict],
+                               sources: list[dict], p2p_ip: str) -> list[dict]:
+    """Capture one bounded source page per unfinished job after a failed run."""
+    results = []
+    # WHY: failure diagnostics must finish while all source peers are still live.
+    timeout = HTTP_TIMEOUT_SECONDS.set(3)
+    try:
+        for fixture in fixtures:
+            job_id = fixture["jobId"]
+            if job_id not in unfinished:
+                continue
+            index = fixture["sourceIndex"]
+            result = {"jobId": job_id, "sourceIndex": index}
+            results.append(result)
+            try:
+                document = request_document(
+                    base_url, "GET", f"/api/v1/downloads/{job_id}/sources?limit={PARALLEL_SOURCE_PROBE_LIMIT}", API_KEY,
+                )
+                rows, has_more = document["data"], document["meta"].get("hasMore")
+                if (not isinstance(rows, list) or len(rows) > PARALLEL_SOURCE_PROBE_LIMIT
+                        or any(not isinstance(row, dict) for row in rows) or type(has_more) is not bool):
+                    raise RuntimeError("Unexpected source page shape")
+            except Exception as error:
+                result["errorType"] = type(error).__name__
+                continue
+            fixture_sources = []
+            for row in rows:
+                if (row.get("address"), row.get("port")) != (p2p_ip, sources[index]["port"]):
+                    continue
+                state = row.get("downloadState")
+                if not isinstance(state, str) or state not in DOWNLOAD_SOURCE_STATES:
+                    state = "unknown"
+                fixture_sources.append({
+                    "state": state,
+                    **{key: row[key] for key in ("queueRank", "availableParts", "downloadRateBytesPerSecond")
+                       if type(row.get(key)) is int and row[key] >= 0},
+                    **({"lowId": row["lowId"]} if type(row.get("lowId")) is bool else {}),
+                })
+            result.update(sourceRows=len(rows), hasMore=has_more, fixtureSources=fixture_sources)
+    finally:
+        HTTP_TIMEOUT_SECONDS.reset(timeout)
+    return results
+
+
 def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_base_url: str,
                             p2p_ip: str, incoming: Path, leecher_process: subprocess.Popen[str]) -> dict:
     """Observe admission and verify every delivered byte across independent peers."""
@@ -740,15 +895,27 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     if baseline["unfinished"] != 0:
         raise RuntimeError("Parallel proof requires the preceding transfer to be complete")
     jobs, hashes = {}, set()
+    fixtures: list[dict[str, object]] = []
     create_attempts: list[dict] = []
     for index, source in enumerate(sources):
         name = f"Parallel-{index:02d}.bin"
         path = temp_root / "parallel-shared" / f"source-{index:02d}" / name
         payload = _write_transfer_payload(path, PARALLEL_PAYLOAD_BYTES, identity=name.encode("ascii"))
+        size, expected_hash, expected_sha256 = file_digests(path)
         published = publish_shared_tree(source["url"], API_KEY, root=path.parent,
                                         file_name=name, timeout_seconds=60.0)
         detail = published["sharedFiles"]["matched"]
-        file_hash = detail["hash"]
+        file_hash = normalize_ed2k_hash(detail["hash"])
+        fixture = {"sourceIndex": index, "name": name, "expectedEd2kHash": expected_hash,
+                   "publishedEd2kHash": file_hash, "payloadSha256": expected_sha256}
+        if (file_hash != expected_hash or size != payload["sizeBytes"]
+                or expected_sha256 != payload["sha256"]):
+            error = RuntimeError(f"Parallel source {index} published a mismatched payload hash")
+            error.package_smoke_diagnostics = {
+                "phase": "parallel-source-publication", "sourceFixtures": [*fixtures, fixture],
+            }
+            error.add_note("Parallel source fixtures: " + json.dumps([*fixtures, fixture], sort_keys=True))
+            raise error
         hashes.add(file_hash)
         # WHY: tiny files can finish before the first status response. Pace the
         # real sources so overlapping charged owners remain observable, keeping
@@ -762,6 +929,11 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         job_id = _create_parallel_job(leecher_base_url, body, file_hash=file_hash,
                                       attempts=create_attempts)
         jobs[job_id] = (file_hash, payload)
+        fixtures.append({**fixture, "jobId": job_id})
+        prepared = len(fixtures)
+        if prepared % 4 == 0 or prepared == PARALLEL_DOWNLOAD_COUNT:
+            print(f"packageLifecycle: {prepared}/{PARALLEL_DOWNLOAD_COUNT} parallel fixtures published and jobs created",
+                  file=sys.stderr, flush=True)
     if len(jobs) != PARALLEL_DOWNLOAD_COUNT or len(hashes) != PARALLEL_DOWNLOAD_COUNT:
         raise RuntimeError("Parallel admission did not produce distinct jobs and hashes")
     samplers = {f"seeder-{index:02d}": ProcessSampler(source["process"], 0.5)
@@ -773,7 +945,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     samples = 0
     read_attempts: list[dict] = []
 
-    def observe_resources() -> None:
+    def observe_resources() -> dict[str, int]:
         nonlocal samples
         for sampler in samplers.values():
             sampler.maybe_sample()
@@ -781,8 +953,9 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             lambda: request_json(leecher_base_url, "GET", "/api/v1/status", API_KEY),
             read_attempts, path="/status",
         )
-        _record_download_resources(status["stats"]["downloadResources"], peaks)
+        observation = _record_download_resources(status["stats"]["downloadResources"], peaks)
         samples += 1
+        return observation
 
     # WHY: mutation admission shares bounded capacity with active payload work.
     # Keep each caller retry explicit in evidence; execution/storage failures
@@ -790,9 +963,12 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     control_attempts: list[dict] = []
     try:
         observe_resources()
-        for job_id in jobs:
+        for started, job_id in enumerate(jobs, start=1):
             _start_parallel_job(leecher_base_url, job_id, control_attempts, api_key=API_KEY)
             observe_resources()
+            if started % 4 == 0 or started == PARALLEL_DOWNLOAD_COUNT:
+                print(f"packageLifecycle: {started}/{PARALLEL_DOWNLOAD_COUNT} parallel jobs started",
+                      file=sys.stderr, flush=True)
     except Exception as error:
         error.add_note(f"Parallel control attempts: {json.dumps(control_attempts)}")
         error.add_note(f"Parallel read attempts: {json.dumps(read_attempts)}")
@@ -804,13 +980,14 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
 
     def completed() -> bool | None:
         nonlocal latest_progress
-        observe_resources()
+        resources = observe_resources()
         rows = {row["id"]: row for row in _parallel_read(
             lambda: _download_page(leecher_base_url, "/api/v1/downloads?view=all&limit=100"),
             read_attempts, path="/downloads?view=all&limit=100",
         )}
         latest_progress = {
             "seconds": round(time.monotonic() - completion_started, 3),
+            "resources": resources,
             "jobs": [{key: rows.get(job_id, {}).get(key) for key in
                       ("id", "state", "progress", "waitingReason")} for job_id in jobs],
         }
@@ -829,7 +1006,8 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                  description="parallel package transfers", retry_exceptions=())
     except Exception as error:
         app_probe = None
-        if isinstance(error, TimeoutError):
+        source_inventory = []
+        if isinstance(error, (WaitDeadlineExceeded, TimeoutError)):
             # WHY: this endpoint has no persistence reads. Distinguish a slow
             # status request from a listener that cannot answer a basic read.
             try:
@@ -837,17 +1015,27 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                 app_probe = {"status": "responded"}
             except Exception as probe_error:
                 app_probe = {"status": "failed", "errorType": type(probe_error).__name__}
+            if app_probe["status"] == "responded":
+                unfinished = {row["id"] for row in latest_progress.get("jobs", [])
+                              if row["id"] is not None and row["state"] != "completed"}
+                source_inventory = _parallel_source_inventory(leecher_base_url, unfinished, fixtures, sources, p2p_ip)
+                error.add_note("Parallel source entries: " + json.dumps(source_inventory, sort_keys=True))
         error.package_smoke_diagnostics = {
             "phase": "parallel-transfer-completion",
             "elapsedSeconds": round(time.monotonic() - completion_started, 3),
             "resourceSamples": samples,
+            "sourceFixtures": fixtures,
+            "latestJobs": latest_progress.get("jobs", []),
+            "latestResources": latest_progress.get("resources"),
             "appProbe": app_probe,
+            "parallelSourceEntries": source_inventory,
             "lastRead": {key: read_attempts[-1][key] for key in ("path", "attempt", "errorType", "httpStatus")
                          if key in read_attempts[-1]} if read_attempts else None,
         }
         error.add_note("Parallel completion evidence: " + json.dumps({
             "sampledPeaks": peaks, "resourceSamples": samples,
             "history": list(progress_history), "latest": latest_progress,
+            "sourceFixtures": fixtures,
             "controlAttempts": control_attempts,
             "readAttempts": read_attempts,
         }, sort_keys=True))
@@ -877,6 +1065,16 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                 "maximumGeometry": False, "containerMemoryLimitQualified": False}}
 
 
+def _verify_unauthenticated_status(base_url: str) -> None:
+    try:
+        _request(base_url + "/api/v1/status")
+    except RustRestFailure as error:
+        if error.status != 401:
+            raise
+    else:
+        raise RuntimeError("Packaged status route granted unauthenticated access.")
+
+
 def _smoke_binary(
     binary: Path,
     webui: Path,
@@ -887,6 +1085,7 @@ def _smoke_binary(
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
+    transfer_checkpoint: Callable[[dict[str, object]], None] | None = None,
 ) -> dict[str, object]:
     if not binary.is_file() or not (webui / "index.html").is_file():
         raise RuntimeError("package is missing its daemon or embedded WebUI")
@@ -912,7 +1111,7 @@ def _smoke_binary(
     leecher_rest_port = _available_unique_port(reserved_ports)
     leecher_ed2k_port = _available_unique_port(reserved_ports, host=p2p_ip)
     leecher_kad_port = _available_unique_port(reserved_ports, host=p2p_ip, socket_type=socket.SOCK_DGRAM)
-    runtime_server_port = _available_unique_port(reserved_ports)
+    runtime_server_endpoint = _reserve_runtime_server_endpoint(reserved_ports, p2p_ip)
     seeder_base_url = f"http://127.0.0.1:{seeder_rest_port}"
     leecher_base_url = f"http://127.0.0.1:{leecher_rest_port}"
     seeder_log_path = temp_root / "seeder.log"
@@ -924,7 +1123,7 @@ def _smoke_binary(
         rest_port=seeder_rest_port,
         ed2k_port=seeder_ed2k_port,
         kad_port=seeder_kad_port,
-        runtime_server_port=runtime_server_port,
+        runtime_server_endpoint=runtime_server_endpoint,
         p2p_ip=p2p_ip,
     )
     _write_profile(
@@ -934,13 +1133,14 @@ def _smoke_binary(
         rest_port=leecher_rest_port,
         ed2k_port=leecher_ed2k_port,
         kad_port=leecher_kad_port,
-        runtime_server_port=runtime_server_port,
+        runtime_server_endpoint=runtime_server_endpoint,
         p2p_ip=p2p_ip,
     )
 
     seeder_process: subprocess.Popen[str] | None = None
     leecher_process: subprocess.Popen[str] | None = None
     log_handles: list[TextIO] = []
+    failure = None
     try:
         seeder_process, seeder_log = _start_daemon(binary, seeder_profile, seeder_log_path)
         leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path)
@@ -948,6 +1148,8 @@ def _smoke_binary(
         app = _app_metadata(_wait_for_rest(seeder_base_url, seeder_process, seeder_log_path), expected_identity)
         if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
             raise RuntimeError("Packaged peers disagree about their release identity")
+        _verify_unauthenticated_status(seeder_base_url)
+        _verify_unauthenticated_status(leecher_base_url)
         contenders = None
         if verify_profile_ownership:
             contenders = _reject_offline_profile_writers(binary, leecher_profile, leecher_base_url, temp_root)
@@ -993,6 +1195,8 @@ def _smoke_binary(
         if not (leecher_profile / "emulebb-rust-metadata.db").exists():
             raise RuntimeError("packaged leecher did not create its profile database")
 
+        print("packageLifecycle: authenticated REST and WebUI verified, starting direct transfer",
+              file=sys.stderr, flush=True)
         payload = _write_transfer_payload(temp_root / "shared" / TRANSFER_FILE_NAME)
         shared_tree = publish_shared_tree(
             seeder_base_url,
@@ -1077,7 +1281,24 @@ def _smoke_binary(
         counts = request_json(leecher_base_url, "GET", "/api/v1/snapshot", API_KEY)["downloads"]
         if counts != {"unfinished": 0, "completed": 1}:
             raise RuntimeError(f"Packaged download snapshot counts differ: {counts}")
+        local_download = {
+            "payload": {"name": payload["name"], "sizeBytes": payload["sizeBytes"], "sha256": payload["sha256"]},
+            "sharedFile": {"hash": transfer_hash, "displayName": matched.get("displayName"),
+                           "sizeBytes": matched.get("sizeBytes")},
+            "jobId": download_id,
+            "delivery": download_delivery,
+            "retainedCompletedJob": True,
+            "snapshotCounts": counts,
+            "sourceDiscovery": "ed2k-link-direct-source",
+            "publicDiscoveryDisabled": True,
+            "partialRestart": {"before": before, "after": after, "sameProfile": True, "sameBinary": True,
+                               "startRequested": True, "downloadLimitRestored": True},
+        }
+        if transfer_checkpoint is not None:
+            transfer_checkpoint(local_download)
 
+        print("packageLifecycle: retained direct transfer verified, starting parallel sources",
+              file=sys.stderr, flush=True)
         parallel_downloads = _parallel_download_proof(
             temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
             p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
@@ -1103,6 +1324,7 @@ def _smoke_binary(
             **app,
             **ownership,
             "webuiAssets": len(assets),
+            "unauthenticatedStatus": 401,
             "restStatus": True,
             "webuiPanelBackends": panel_routes,
             "gracefulShutdown": True,
@@ -1113,29 +1335,10 @@ def _smoke_binary(
             **({"webuiSettings": rendered_webui["checks"]["settingsForm"]} if rendered_webui else {}),
             **({"publicWebuiCapture": rendered_webui["checks"]["publicCapture"]}
                if public_capture_path is not None else {}),
-            "localDownload": {
-                "payload": {
-                    "name": payload["name"],
-                    "sizeBytes": payload["sizeBytes"],
-                    "sha256": payload["sha256"],
-                },
-                "sharedFile": {
-                    "hash": transfer_hash,
-                    "displayName": matched.get("displayName"),
-                    "sizeBytes": matched.get("sizeBytes"),
-                },
-                "jobId": download_id,
-                "delivery": download_delivery,
-                "retainedCompletedJob": True,
-                "snapshotCounts": counts,
-                "sourceDiscovery": "ed2k-link-direct-source",
-                "publicDiscoveryDisabled": True,
-                "partialRestart": {"before": before, "after": after, "sameProfile": True, "sameBinary": True,
-                                   "startRequested": True, "downloadLimitRestored": True},
-                "gracefulShutdowns": 3,
-            },
+            "localDownload": {**local_download, "gracefulShutdowns": 3},
         }
     except Exception as error:
+        failure = error
         # Preserve bounded diagnostics before temporary profiles are removed.
         # REST operation errors can contain less context than the daemon logs.
         for name, base_url, log_path in (
@@ -1150,14 +1353,83 @@ def _smoke_binary(
         for handle in log_handles:
             if not handle.closed:
                 handle.close()
+        if failure is not None:
+            _attach_transfer_persistence(failure, "seeder", seeder_log_path)
+            _attach_transfer_persistence(failure, "leecher", leecher_log_path)
         if os.name == "nt":
             # The Windows loader can briefly retain the just-stopped EXE.
             time.sleep(1)
 
 
+def _attach_transfer_persistence(error: Exception, peer: str, log_path: Path) -> None:
+    """Keep numeric shutdown counters without copying daemon log text."""
+    try:
+        with log_path.open("rb") as stream:
+            offset = max(0, stream.seek(0, os.SEEK_END) - 64 * 1024)
+            stream.seek(offset)
+            tail = stream.read(64 * 1024)
+    except OSError:
+        return
+    if offset:
+        tail = tail.partition(b"\n")[2]
+    text = re.sub(r"\x1b\[[0-9;]*m", "", tail.decode("utf-8", errors="replace"))
+    usage = None
+    refusals = {}
+    for line in text.splitlines():
+        if line == DAEMON_START_MARKER:
+            usage = None
+            refusals.clear()
+            continue
+        match = re.search(
+            r"\btransfer_persistence: transfer persistence usage charged_bytes=([0-9]{1,20}) "
+            r"occupied_workers=([0-9]{1,20}) peak_charged_bytes=([0-9]{1,20}) "
+            r"peak_occupied_workers=([0-9]{1,20})\s*$", line,
+        )
+        if match:
+            usage = dict(zip(("chargedBytes", "occupiedWorkers", "peakChargedBytes", "peakOccupiedWorkers"),
+                             map(int, match.groups()), strict=True))
+            refusals.clear()
+        match = re.search(
+            r"\btransfer_persistence: transfer persistence refusals "
+            r'stage="?(admission|publication|upload_read)"? '
+            r'cause="?(worker_limit|transient_bytes|resident_workers|filesystem_workers|filesystem_bytes|'
+            r'upload_bytes|memory_pressure|durable_work_waiting|request_limit)"? count=([0-9]{1,20})\s*$', line,
+        )
+        if match and usage is not None:
+            stage, cause, count = match.groups()
+            refusals[stage, cause] = int(count)
+    if usage is None:
+        return
+    diagnostics = getattr(error, "package_smoke_diagnostics", {"phase": "packaged-lifecycle"})
+    summary = {
+        **usage, "refusals": [{"stage": stage, "cause": cause, "count": count}
+                            for (stage, cause), count in sorted(refusals.items())],
+    }
+    diagnostics.setdefault("transferPersistence", {})[peer] = summary
+    error.package_smoke_diagnostics = diagnostics
+    error.add_note(f"{peer} transfer persistence: {json.dumps(summary, sort_keys=True)}")
+
+
 def _attach_failure_diagnostics(error: Exception, name: str, base_url: str, log_path: Path,
-                                *, api_key: str = API_KEY) -> None:
+                                *, api_key: str = API_KEY,
+                                log_tail_redactions: tuple[str, ...] | None = None) -> None:
     """Retain bounded daemon diagnostics without masking the original failure."""
+    if log_tail_redactions is not None:
+        # The auxiliary may not have a REST listener. Capture its log before
+        # cleanup without issuing another request or exposing fixture inputs.
+        try:
+            with log_path.open("rb") as stream:
+                offset = max(0, stream.seek(0, os.SEEK_END) - 6000)
+                stream.seek(offset)
+                tail = stream.read(6000)
+            if offset:
+                tail = tail.partition(b"\n")[2]
+            sanitized = sanitize_report_text(tail.decode("utf-8", errors="replace"),
+                                             (api_key, *log_tail_redactions))
+            error.add_note(f"{name} process log tail: {sanitized[-6000:]}")
+        except OSError as diagnostic_error:
+            error.add_note(f"{name} process diagnostics unavailable: {type(diagnostic_error).__name__}")
+        return
     try:
         logs = request_json(base_url, "GET", "/api/v1/logs?limit=20", api_key)
         error.add_note(f"{name} REST logs: {json.dumps(logs, ensure_ascii=True)[-12000:]}")
@@ -1172,13 +1444,69 @@ def _attach_failure_diagnostics(error: Exception, name: str, base_url: str, log_
         error.add_note(f"{name} process diagnostics unavailable: {diagnostic_error}")
 
 
+def _windows_host_identity() -> dict[str, int]:
+    """Read the guest OS machine independently of the Python process bitness."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_process = kernel32.GetCurrentProcess
+    get_process.argtypes = ()
+    get_process.restype = wintypes.HANDLE
+    get_process_machines = getattr(kernel32, "IsWow64Process2", None)
+    if get_process_machines is None:
+        raise RuntimeError("Windows x86 host evidence requires Windows 10 version 1709 or later")
+    get_process_machines.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT),
+    )
+    get_process_machines.restype = wintypes.BOOL
+    process_machine, native_machine = wintypes.USHORT(), wintypes.USHORT()
+    if not get_process_machines(get_process(), ctypes.byref(process_machine), ctypes.byref(native_machine)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    version = sys.getwindowsversion()
+    return {
+        "nativeMachine": native_machine.value,
+        "validatorProcessMachine": process_machine.value,
+        "majorVersion": version.major, "minorVersion": version.minor, "build": version.build,
+        "productType": version.product_type,
+    }
+
+
+def _native_windows_10_x86(host: dict[str, int]) -> bool:
+    return (host["nativeMachine"] == 0x014C and host["validatorProcessMachine"] == 0
+            and (host["majorVersion"], host["minorVersion"], host["productType"]) == (10, 0, 1)
+            and 10240 <= host["build"] < 22000)
+
+
+def _verify_windows_x86_payload(archive: zipfile.ZipFile) -> None:
+    error = "Windows x86 package requires an i386 PE32 executable"
+    with archive.open("emulebb-rust/emulebb-rust.exe") as executable:
+        dos = executable.read(0x40)
+        if len(dos) != 0x40 or not dos.startswith(b"MZ"):
+            raise RuntimeError(error)
+        pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+        if pe_offset < len(dos):
+            raise RuntimeError(error)
+        executable.seek(pe_offset)
+        header = executable.read(24)
+        if len(header) != 24 or not header.startswith(b"PE\0\0\x4c\x01"):
+            raise RuntimeError(error)
+        size = struct.unpack_from("<H", header, 20)[0]
+        optional = executable.read(size)
+        if len(optional) != size or size < 96 or not optional.startswith(b"\x0b\x01"):
+            raise RuntimeError(error)
+
+
 def _smoke_windows(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
+    verify_x86: bool = False,
 ) -> dict[str, object]:
     with zipfile.ZipFile(asset) as archive:
+        if verify_x86:
+            _verify_windows_x86_payload(archive)
         archive.extractall(temp_root / "unpacked")
     root = temp_root / "unpacked" / "emulebb-rust"
     return _smoke_binary(
@@ -1195,12 +1523,15 @@ def _smoke_windows(
 
 def _extract_portable_stream(stream, destination: Path) -> None:
     """Extract only regular files/directories within the portable package root."""
+    members: set[PurePosixPath] = set()
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for member in archive:
             name = PurePosixPath(member.name)
             if (name.is_absolute() or ".." in name.parts or not name.parts
-                    or name.parts[0] != "emulebb-rust" or not (member.isfile() or member.isdir())):
+                    or name.parts[0] != "emulebb-rust" or name in members
+                    or not (member.isfile() or member.isdir())):
                 raise RuntimeError(f"unsafe portable archive member: {member.name}")
+            members.add(name)
             archive.extract(member, destination, filter="data")
 
 
@@ -1232,10 +1563,73 @@ def _verify_package_manifest(asset: Path, expected_source_sha: str, expected_ver
     return manifest
 
 
-def _smoke_linux_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
-                         render_webui: bool, verify_profile_ownership: bool = False,
-                         expected_identity: dict[str, str] | None = None,
-                         public_capture_path: Path | None = None) -> dict[str, object]:
+def _audit_portable_elf(executable: Path, port: PortablePort) -> dict[str, object]:
+    """Check the executable ABI independently of the manifest and REST identity."""
+    if not executable.is_file() or stat.S_IMODE(executable.stat().st_mode) != 0o755:
+        raise RuntimeError(f"Portable archive requires an executable 0755 {executable.name}")
+    with executable.open("rb") as stream:
+        header = stream.read(64)
+    elf_class = port.elf_bits // 32
+    data_encoding, endian = (1, "<") if port.byte_order == "little" else (2, ">")
+    offset = 48 if port.elf_bits == 64 else 36
+    if (len(header) < 64 or header[:7] != b"\x7fELF" + bytes((elf_class, data_encoding, 1))
+            or header[7] not in port.elf_os_abi
+            or struct.unpack_from(f"{endian}H", header, 18)[0] != port.elf_machine
+            or struct.unpack_from(f"{endian}I", header, offset)[0] & port.abi_flags[0] != port.abi_flags[1]):
+        raise RuntimeError(f"Portable archive has the wrong ELF ABI in {executable.name}")
+    audit = subprocess.check_output(["readelf", "-l", "-d", str(executable)], text=True, timeout=30,
+                                    env={**os.environ, "LC_ALL": "C"})
+    interpreters = re.findall(r"Requesting program interpreter:\s*([^\]\s]+)", audit)
+    libraries = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", audit)
+    if interpreters != [port.interpreter] or not libraries:
+        raise RuntimeError(f"Portable archive has the wrong dynamic runtime in {executable.name}")
+    return {"elfBits": port.elf_bits, "elfMachine": port.elf_machine, "interpreter": port.interpreter,
+            "dynamicLibraries": libraries}
+
+
+def _verify_portable_port(root: Path, manifest: dict, port: PortablePort) -> dict[str, object]:
+    expected_files = manifest.get("files")
+    if not isinstance(expected_files, dict) or not expected_files:
+        raise RuntimeError("Portable archive manifest is missing its file inventory")
+    files = {path.relative_to(root.parent).as_posix(): file_sha256(path)
+             for path in root.rglob("*") if path.is_file()}
+    sbom_member = "emulebb-rust/SBOM.spdx.json"
+    if sbom_member in files:
+        if files[sbom_member] != manifest.get("sbomSha256"):
+            raise RuntimeError("Portable archive SBOM differs from its manifest")
+        if sbom_member not in expected_files:
+            files.pop(sbom_member)
+    if files != expected_files:
+        raise RuntimeError("Portable archive inventory or bytes differ from its manifest")
+    names = ("emulebb-rust", "emulebb-profile-init") if port.target.endswith(("gnu", "gnueabihf")) else ("emulebb-rust",)
+    return {"target": port.target, "guestOS": platform.system(), "guestMachine": platform.machine(),
+            "guestKernel": platform.release(), "archiveFiles": len(files),
+            "executables": {name: _audit_portable_elf(root / name, port) for name in names}}
+
+
+def _verify_sparse_large_offset(directory: Path) -> dict[str, int]:
+    """Exercise 64-bit file offsets on the filesystem used by the ARMv7 guest proof."""
+    offset = 4 * 1024**3 + 4096
+    token = b"eMuleBB portable offset fixture"
+    with tempfile.TemporaryFile(dir=directory) as fixture:
+        fixture.seek(offset)
+        fixture.write(token)
+        fixture.flush()
+        os.fsync(fixture.fileno())
+        storage = os.fstat(fixture.fileno())
+        fixture.seek(offset)
+        allocated = storage.st_blocks * 512
+        if (storage.st_size != offset + len(token) or fixture.read(len(token)) != token
+                or allocated > 1024 * 1024):
+            raise RuntimeError("ARMv7 guest failed the sparse file check above 4 GiB")
+    return {"offsetBytes": offset, "logicalSizeBytes": storage.st_size, "allocatedBytes": allocated}
+
+
+def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
+                            render_webui: bool, verify_profile_ownership: bool = False,
+                            expected_identity: dict[str, str] | None = None,
+                            public_capture_path: Path | None = None,
+                            portable_port: tuple[PortablePort, dict] | None = None) -> dict[str, object]:
     with subprocess.Popen(["zstd", "--decompress", "--stdout", "--", str(asset)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
@@ -1248,10 +1642,18 @@ def _smoke_linux_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
         if process.returncode:
             raise RuntimeError(f"portable archive decompression failed: {errors.decode(errors='replace')[-2000:]}")
     root = temp_root / "emulebb-rust"
+    evidence = None
+    if portable_port is not None:
+        port, manifest = portable_port
+        evidence = _verify_portable_port(root, manifest, port)
+        if port.application_arch == "arm":
+            evidence["sparseLargeFile"] = _verify_sparse_large_offset(temp_root)
     result = _smoke_binary(root / "emulebb-rust", root / "webui", temp_root,
                            rust_repo=rust_repo, render_webui=render_webui,
                            verify_profile_ownership=verify_profile_ownership, expected_identity=expected_identity,
                            public_capture_path=public_capture_path)
+    if evidence is not None:
+        result["portableAbi"] = evidence
     return result
 
 
@@ -1299,14 +1701,7 @@ def _smoke_basic_startup(binary: Path, webui: Path, temp_root: Path,
     process, log = _start_daemon(binary, profile, log_path)
     try:
         app = _app_metadata(_wait_for_rest(base_url, process, log_path), expected_identity)
-        status_url = base_url + "/api/v1/status"
-        try:
-            _request(status_url)
-        except RustRestFailure as error:
-            if error.status != 401:
-                raise
-        else:
-            raise RuntimeError("Packaged status route granted unauthenticated access.")
+        _verify_unauthenticated_status(base_url)
         status = request_json(base_url, "GET", "/api/v1/status", API_KEY)
         if not isinstance(status.get("stats"), dict):
             raise RuntimeError("Packaged REST status is invalid.")
@@ -1401,7 +1796,8 @@ def _audit_installed_deb(asset: Path, temp_root: Path, system_root: Path, *, man
 
 
 def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | None = None, basic_deb: bool = False,
-                           system_root: Path = Path("/"), **options) -> dict[str, object]:
+                           full_installed_musl: bool = False, system_root: Path = Path("/"),
+                           **options) -> dict[str, object]:
     """Inside a disposable guest, exercise the installed binary and preserve profile data."""
     root = system_root / "usr/lib/emulebb-rust"
     registered = system_root / "usr/bin/emulebb-rust"
@@ -1419,6 +1815,8 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
     else:
         raise ValueError("Installed Linux smoke requires a DEB, RPM, Arch package, or Alpine APK.")
     distro = {"pacman": "arch", "apk": "alpine"}.get(manager)
+    if full_installed_musl and not distro:
+        raise ValueError("Full installed musl smoke requires an Arch package or Alpine APK.")
     if distro and (manifest is None or manifest.get("format") != distro
                    or platform.freedesktop_os_release()["ID"] != _musl_guest_id(distro, platform.machine())
                    or manifest.get("target") != f"{platform.machine()}-unknown-linux-musl"):
@@ -1440,21 +1838,29 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
         raise RuntimeError("Installed native package startup requires exact release identity.")
     subprocess.run([manager, *install, str(asset.resolve())], check=True, timeout=300)
     try:
+        package_audit = None
         if distro or basic_deb:
             if basic_deb:
                 package_audit = _audit_installed_deb(asset, temp_root, system_root, manifest=manifest,
                                                      os_release=os_release, machine=machine)
             else:
                 package_audit = _audit_installed_musl(manifest, distro, system_root=system_root)
+        if basic_deb or (distro and not full_installed_musl):
             result = _smoke_basic_startup(registered, root / "webui", temp_root, options["expected_identity"])
-            result["installedPackageAudit"] = package_audit
         else:
             result = _smoke_binary(registered, root / "webui", temp_root, **options)
+        if package_audit is not None:
+            result["installedPackageAudit"] = package_audit
         profiles = {path: file_sha256(path) for path in temp_root.rglob("emulebb-rust-metadata.db")}
         if not profiles:
             raise RuntimeError("Installed lifecycle did not create a profile database.")
         retained_profiles = profiles.copy()
-        if distro or basic_deb:
+        if full_installed_musl:
+            settings = list(temp_root.rglob(rust_client.RUST_PROFILE_SETTINGS_FILE))
+            if not settings:
+                raise RuntimeError("Installed musl lifecycle did not create profile settings.")
+            retained_profiles.update({path: file_sha256(path) for path in settings})
+        elif distro or basic_deb:
             config = temp_root / "profile" / rust_client.RUST_PROFILE_SETTINGS_FILE
             retained_profiles[config] = file_sha256(config)
     finally:
@@ -1580,16 +1986,30 @@ def _smoke_macos_universal2(asset: Path, temp_root: Path, *, expected_identity: 
 
 
 def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: str,
-                         source_sha: str, harness_sha: str) -> None:
+                         source_sha: str, harness_sha: str, http_socket_timeout_seconds: int | None = None) -> None:
     """Retain controlled failure fields without uploading exception text or daemon logs."""
     report = {"schema": "emulebb.rust.package-smoke-failure/1", "status": "failed",
               "asset": asset, "assetSha256": digest, "sourceSha": source_sha, "harnessSha": harness_sha,
               "errorType": type(error).__name__,
+              **({"httpSocketTimeoutSeconds": http_socket_timeout_seconds}
+                 if http_socket_timeout_seconds is not None else {}),
+              **({"peerConnectionTimeout": "package-default"} if USE_PACKAGE_PEER_TIMEOUT.get() else {}),
               **getattr(error, "package_smoke_diagnostics", {"phase": "packaged-lifecycle"})}
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, sort_keys=True)
         stream.write("\n")
+
+
+@contextmanager
+def _smoke_timeouts(http_seconds: int | None, *, use_package_peer_timeout: bool = False):
+    http_token = HTTP_TIMEOUT_SECONDS.set(HTTP_TIMEOUT_SECONDS.get() if http_seconds is None else http_seconds)
+    peer_token = USE_PACKAGE_PEER_TIMEOUT.set(use_package_peer_timeout)
+    try:
+        yield
+    finally:
+        USE_PACKAGE_PEER_TIMEOUT.reset(peer_token)
+        HTTP_TIMEOUT_SECONDS.reset(http_token)
 
 
 def main() -> int:
@@ -1599,18 +2019,27 @@ def main() -> int:
     parser.add_argument("--rust-repo", type=Path, help="Rust source for the full transfer fixture.")
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
-    parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos"))
-    parser.add_argument("--platform", required=True, choices=("x64", "ARM64"))
+    parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos", "freebsd"))
+    linux_ports = tuple(arch for os_name, arch in PORTABLE_PORTS if os_name == "linux")
+    parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86", *linux_ports))
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
     parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
+    parser.add_argument("--full-installed-musl", action="store_true",
+                        help="Run the full transfer lifecycle on an installed native Arch or Alpine package.")
     parser.add_argument("--basic-deb-sha256",
                         help="Run schema-independent DEB install smoke against an independently selected package digest.")
     parser.add_argument("--macos-universal2-sha256",
                         help="Select the Universal2 candidate JSON and DMG by the producer's exact DMG digest.")
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
-    parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained Windows ARM64 replay.")
-    parser.add_argument("--retained-package-sha256", help="Independently supplied digest of a retained Windows ARM64 package.")
+    parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained or newly ported package.")
+    parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the selected package.")
+    parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
+                        help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
+    parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
+                        help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
+    parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
+                        help="Leave the peer connection deadline at the package default on native Windows 10 x86.")
     parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly"),
                         help="Require matching REST, CLI and rendered About build identity.")
     parser.add_argument("--capture-public-webui", action="store_true",
@@ -1626,6 +2055,36 @@ def main() -> int:
         help="Check that the running packaged daemon rejects offline writers to its disposable profile.",
     )
     args = parser.parse_args()
+    arch = args.platform.lower()
+    portable_port = PORTABLE_PORTS.get((args.target_os, arch))
+    if portable_port is None and (args.target_os == "freebsd" or arch in linux_ports):
+        parser.error("Select a supported portable OS and CPU combination")
+    if portable_port is not None:
+        if args.target_os == "linux" and args.linux_libc != "gnu":
+            parser.error("The selected Linux CPU requires --linux-libc gnu")
+        if (platform.system().lower() != args.target_os or platform.machine().lower() not in portable_port.guest_machines
+                or struct.calcsize("P") * 8 != portable_port.elf_bits or sys.byteorder != portable_port.byte_order):
+            parser.error("Portable port qualification requires the matching OS, CPU and native userspace ABI")
+        if not args.report_path or args.report_path.exists() or args.report_path.is_symlink():
+            parser.error("Portable port qualification requires a fresh --report-path")
+        if not args.expected_harness_sha or not args.retained_package_sha256:
+            parser.error("Portable port qualification requires the harness SHA and archive digest")
+    windows_x86 = args.platform == "x86"
+    guest_timeout = args.windows_x86_http_timeout_seconds
+    portable_timeout = args.portable_http_timeout_seconds
+    package_peer_timeout = args.windows_x86_use_package_peer_timeout
+    if portable_timeout is not None and (portable_port is None or not 3 <= portable_timeout <= 30):
+        parser.error("--portable-http-timeout-seconds requires a registered native portable port and a value from 3 to 30")
+    if guest_timeout is not None and (not windows_x86 or not 3 <= guest_timeout <= 30):
+        parser.error("--windows-x86-http-timeout-seconds requires Windows x86 and a value from 3 to 30")
+    http_timeout = portable_timeout if portable_timeout is not None else guest_timeout
+    if windows_x86:
+        if args.target_os != "windows" or sys.platform != "win32":
+            parser.error("Windows x86 package smoke requires a Windows runner")
+        if args.report_path is None or args.report_path.exists() or args.report_path.is_symlink():
+            parser.error("Windows x86 package smoke requires a fresh --report-path")
+        if args.expected_harness_sha is None or args.retained_package_sha256 is None:
+            parser.error("Windows x86 package smoke requires the harness SHA and package digest")
     if (args.linux_libc or args.linux_install) and args.target_os != "linux":
         parser.error("Linux package options require --target-os linux")
     if args.linux_libc and args.linux_install:
@@ -1640,7 +2099,9 @@ def main() -> int:
         if args.report_path is None or args.report_path.exists() or args.report_path.is_symlink():
             parser.error("Universal2 requires a fresh --report-path")
     installed_musl = args.linux_install in {"arch", "alpine"}
-    basic_startup = installed_musl or basic_deb or universal2
+    if args.full_installed_musl and (not installed_musl or not args.expected_channel):
+        parser.error("--full-installed-musl requires --linux-install arch or alpine and --expected-channel")
+    basic_startup = (installed_musl and not args.full_installed_musl) or basic_deb or universal2
     if basic_startup and (not args.expected_channel or args.render_webui
                           or args.verify_profile_ownership or args.capture_public_webui):
         parser.error("Basic package startup requires --expected-channel and uses HTTP WebUI checks")
@@ -1658,25 +2119,39 @@ def main() -> int:
                 or (args.report_path is not None and args.failure_report_path.resolve() == args.report_path.resolve())):
             parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
+    verify_rust = windows_x86 or portable_port is not None or args.full_installed_musl
+    if verify_rust:
+        rust_before = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
+        if rust_before.revision != args.expected_source_sha:
+            raise RuntimeError("Package smoke Rust checkout does not match --expected-source-sha")
     stem = f"emulebb-rust-v{args.release_version}"
-    arch = args.platform.lower()
+    portable_asset = f"{stem}-{portable_port.asset_platform}.tar.zst" if portable_port is not None else None
     if args.expected_harness_sha is not None or args.retained_package_sha256 is not None:
-        if (args.target_os, arch, platform.machine().lower()) not in {
+        arm64 = (args.target_os, arch, platform.machine().lower()) in {
             ("windows", "arm64", "arm64"), ("windows", "arm64", "aarch64"),
-        } or sys.platform != "win32":
+        }
+        if portable_port is None and not windows_x86 and (sys.platform != "win32" or not arm64):
             parser.error("Retained package replay requires native Windows ARM64")
         if (not args.expected_channel or not args.report_path
                 or args.expected_harness_sha != harness_before.revision
                 or not re.fullmatch(r"[0-9a-f]{64}", args.retained_package_sha256 or "")):
             parser.error("Retained package replay requires matching harness identity, digest, channel and report")
-        retained = args.release_dir / f"{stem}-windows-arm64.zip"
+        retained = args.release_dir / (portable_asset or f"{stem}-windows-{arch}.zip")
         if not retained.is_file() or file_sha256(retained) != args.retained_package_sha256:
-            parser.error("Retained Windows ARM64 package differs from its expected SHA-256")
+            parser.error("Retained package differs from its expected SHA-256")
+    windows_host = _windows_host_identity() if windows_x86 else None
+    if windows_host is not None and windows_host["nativeMachine"] == 0x014C and not _native_windows_10_x86(windows_host):
+        parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
+    if guest_timeout is not None and not _native_windows_10_x86(windows_host):
+        parser.error("--windows-x86-http-timeout-seconds requires native Windows 10 x86")
+    if package_peer_timeout and (windows_host is None or not _native_windows_10_x86(windows_host)):
+        parser.error("--windows-x86-use-package-peer-timeout requires native Windows 10 x86")
+    application_arch = arch if portable_port is None else portable_port.application_arch
     expected_identity = None if args.expected_channel is None else {
-        "version": args.release_version, "build": "release", "platform": arch,
+        "version": args.release_version, "build": "release", "platform": application_arch,
         "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
     }
-    expected_target = None
+    expected_target = portable_port.target if portable_port is not None else ("i686-pc-windows-msvc" if windows_x86 else None)
     if args.verify_profile_ownership or args.capture_public_webui:
         from emule_test_harness.paths import get_workspace_output_root
 
@@ -1692,8 +2167,10 @@ def main() -> int:
         temporary = _temporary_root(directory=scratch)
     else:
         temporary = _temporary_root()
-    with temporary as temp_root:
-        if args.target_os == "windows":
+    with temporary as temp_root, _smoke_timeouts(http_timeout, use_package_peer_timeout=package_peer_timeout):
+        if portable_asset is not None:
+            assets = [(portable_asset, _smoke_portable_archive)]
+        elif args.target_os == "windows":
             assets = [(f"{stem}-windows-{arch}.zip", _smoke_windows)]
         elif args.linux_install:
             package_arch = (("amd64" if arch == "x64" else "arm64") if args.linux_install == "deb"
@@ -1704,7 +2181,7 @@ def main() -> int:
         elif args.target_os == "linux" and args.linux_libc:
             package_arch = "amd64" if arch == "x64" else "arm64"
             expected_target = f"{'x86_64' if arch == 'x64' else 'aarch64'}-unknown-linux-{args.linux_libc}"
-            assets = [(f"{stem}-linux-{package_arch}-{args.linux_libc}.tar.zst", _smoke_linux_archive)]
+            assets = [(f"{stem}-linux-{package_arch}-{args.linux_libc}.tar.zst", _smoke_portable_archive)]
         elif args.target_os == "linux":
             deb_arch, image_arch = ("amd64", "x86_64") if arch == "x64" else ("arm64", "aarch64")
             assets = [(f"{stem}-linux-{deb_arch}.deb", _smoke_linux_deb),
@@ -1724,6 +2201,8 @@ def main() -> int:
                 provenance = {"candidateManifestSha256": candidate_digest}
             else:
                 manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
+                if args.retained_package_sha256 and manifest["sha256"] != args.retained_package_sha256:
+                    raise RuntimeError("Package manifest differs from the independently selected SHA-256.")
                 if basic_deb and manifest["sha256"] != args.basic_deb_sha256:
                     raise RuntimeError("DEB differs from the independently selected package SHA-256.")
             child = temp_root / str(len(reports))
@@ -1741,8 +2220,12 @@ def main() -> int:
                     result = smoke(
                         asset, child, render_webui=args.render_webui,
                         verify_profile_ownership=args.verify_profile_ownership,
-                        **({"manifest": manifest} if installed_musl or basic_deb else {"rust_repo": args.rust_repo.resolve()}),
+                        **({"manifest": manifest} if installed_musl or basic_deb else {}),
+                        **({"rust_repo": args.rust_repo.resolve()} if not basic_startup else {}),
+                        **({"full_installed_musl": True} if args.full_installed_musl else {}),
                         **({"basic_deb": True} if basic_deb else {}),
+                        **({"verify_x86": True} if windows_x86 else {}),
+                        **({"portable_port": (portable_port, manifest)} if portable_port is not None else {}),
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
@@ -1751,12 +2234,13 @@ def main() -> int:
                     try:
                         _write_smoke_failure(args.failure_report_path, error=error, asset=name,
                                              digest=manifest["sha256"], source_sha=args.expected_source_sha,
-                                             harness_sha=harness_before.revision)
+                                             harness_sha=harness_before.revision,
+                                             http_socket_timeout_seconds=portable_timeout)
                     except OSError as report_error:
                         error.add_note(f"Could not retain the package smoke failure: {type(report_error).__name__}")
                 raise
             if (result.get("status") != "passed" or result.get("appVersion") != args.release_version or result.get("appBuild") != "release"
-                    or result.get("appPlatform") != ("x64" if arch == "x64" else "arm64")
+                    or result.get("appPlatform") != application_arch
                     or (expected_identity is not None and
                         (result.get("appChannel") != args.expected_channel or
                          result.get("appSourceRevision") != args.expected_source_sha))):
@@ -1784,9 +2268,16 @@ def main() -> int:
     harness_after = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
     if harness_after.revision != harness_before.revision:
         raise RuntimeError("Package smoke harness revision changed during validation")
+    if verify_rust:
+        rust_after = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
+        if rust_after.revision != args.expected_source_sha:
+            raise RuntimeError("Package smoke Rust checkout changed during validation")
     machine = platform.machine().lower()
     native_arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     native_os = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}.get(platform.system())
+    native = (portable_port is not None
+              or (_native_windows_10_x86(windows_host) if windows_host is not None
+                  else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     report = {
         "schema": "emulebb.rust.package-smoke/3", "status": "passed", "sourceSha": args.expected_source_sha,
@@ -1795,14 +2286,18 @@ def main() -> int:
         "workflow": {key: os.environ.get(name) for key, name in
                      {"repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
                       "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}.items()} if hosted else None,
-        "runtimeExecution": "native" if (native_arch, native_os) == (arch, args.target_os) else "emulated",
+        "runtimeExecution": "native" if native else "emulated",
+        **({"windowsHost": windows_host} if windows_host is not None else {}),
+        **({"httpSocketTimeoutSeconds": http_timeout} if http_timeout is not None else {}),
+        **({"peerConnectionTimeout": "package-default"} if package_peer_timeout else {}),
         "platform": f"{args.target_os}-{arch}" + (f"-{args.linux_libc}" if args.linux_libc else ""),
         "results": reports,
     }
     report_json = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        args.report_path.write_text(report_json, encoding="utf-8")
+        with args.report_path.open("x" if windows_x86 or portable_port is not None else "w", encoding="utf-8") as stream:
+            stream.write(report_json)
     print(report_json, end="")
     return 0
 

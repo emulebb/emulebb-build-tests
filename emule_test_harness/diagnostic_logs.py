@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,67 @@ from typing import Any
 BAD_PEER_LOG_NAME = "emulebb-diagnostics-bad-peer.log"
 UPLOAD_SLOT_LOG_NAME = "emulebb-diagnostics-upload-slot.log"
 DOWNLOAD_SLOT_LOG_NAME = "emulebb-diagnostics-download-slot.log"
+
+DELIVERY_IO_TARGET = "emulebb_ed2k::ed2k_transfer::deliver"
+DELIVERY_COPY_MESSAGE = "delivery copy I/O finished"
+DELIVERY_VERIFY_MESSAGE = "delivery verification I/O finished"
+
+
+def rust_log_fields(
+    logs_dir: Path, offsets: dict[Path, int], *, target: str, messages: tuple[str, ...],
+) -> Iterator[dict[str, Any]]:
+    """Yield complete Rust records after a caller-owned log boundary."""
+    markers = tuple(message.encode() for message in messages)
+    for path in sorted(logs_dir.glob("emulebb-rust*.jsonl")):
+        with path.open("rb") as handle:
+            if offset := offsets.get(path, 0):
+                handle.seek(offset - 1)
+                if handle.read(1) != b"\n":
+                    handle.readline()
+            for line in handle:
+                if not line.endswith(b"\n") or not any(marker in line for marker in markers):
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict) or record.get("target") != target:
+                    continue
+                fields = record.get("fields")
+                if isinstance(fields, dict) and fields.get("message") in messages:
+                    yield fields
+
+
+def summarize_rust_delivery_io(logs_dir: Path, offsets: dict[Path, int]) -> dict[str, Any]:
+    """Aggregate logical I/O counters for the receiver's observed log window."""
+    copy_phases = ("source-to-staging", "staging-to-direct-target")
+    verify_phases = ("existing-artifact", "staging", "direct-target", "published-target")
+    phases: dict[str, Any] = {}
+    for fields in rust_log_fields(
+        logs_dir, offsets, target=DELIVERY_IO_TARGET,
+        messages=(DELIVERY_COPY_MESSAGE, DELIVERY_VERIFY_MESSAGE),
+    ):
+        phase = fields.get("phase")
+        outcome = fields.get("outcome")
+        copy = fields["message"] == DELIVERY_COPY_MESSAGE
+        if phase not in (copy_phases if copy else verify_phases):
+            raise RuntimeError("delivery I/O log has an invalid phase")
+        if outcome not in (("copied", "failed") if copy else ("verified", "mismatch", "failed")):
+            raise RuntimeError("delivery I/O log has an invalid outcome")
+        counters = {"elapsed_us": "elapsedMicroseconds"}
+        if copy and outcome == "copied":
+            counters["logical_read_bytes"] = "logicalCopyReadBytes"
+        if not copy:
+            counters.update({
+                "priming_read_bytes": "primingReadBytes",
+                "completed_md4_passes": "completedMd4Passes",
+                "completed_md4_bytes": "completedMd4ReadBytes",
+            })
+        if any(type(fields.get(name)) is not int or fields[name] < 0 for name in counters):
+            raise RuntimeError("delivery I/O log has invalid counters")
+        summary = phases.setdefault(phase, {"operations": 0, "outcomes": {}})
+        summary["operations"] += 1
+        summary["outcomes"][outcome] = summary["outcomes"].get(outcome, 0) + 1
+        for field, label in counters.items():
+            summary[label] = summary.get(label, 0) + fields[field]
+    return {"observed": bool(phases), "scope": "receiver-log-window", "phases": phases}
 
 
 def analyze_diagnostic_logs(logs_dir: Path, *, window_minutes: float = 15.0, top_count: int = 12) -> dict[str, Any]:

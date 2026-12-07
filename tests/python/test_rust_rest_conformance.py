@@ -295,16 +295,18 @@ def test_diagnostic_bundle_contract_body_uses_minimum_bounded_capture() -> None:
     }
 
 
-def test_rust_download_source_browse_probe_round_trips_its_path() -> None:
+def test_rust_peer_browse_probes_round_trip_their_paths() -> None:
     module = rust_rest_conformance.load_rest_smoke_module()
-    operation = "getDownloadSourceBrowse"
-    path = "/downloads/{id}/sources/{clientId}/operations/browse/{searchId}"
-
-    concrete = module.concrete_contract_path(path, operation)
-
-    assert concrete.endswith("/operations/browse/123")
-    assert module.normalize_contract_path_for_openapi(concrete) == path
-    assert module.REST_CONTRACT_EXPECTED_ERROR_STATUSES[operation] == (404,)
+    missing = rust_rest_conformance.RUST_MISSING_DOWNLOAD_ID
+    for operation, template, concrete in (
+        ("getDownloadSourceBrowse", "/downloads/{id}/sources/{sourceId}", f"/downloads/{missing}/sources/{missing}"),
+        ("getKnownPeerBrowse", "/peers/{peerId}", f"/peers/{missing}"),
+    ):
+        path = template + "/operations/browse/{browseId}"
+        target = module.concrete_contract_path(path, operation)
+        assert target == "/api/v1" + concrete + "/operations/browse/123"
+        assert module.normalize_contract_path_for_openapi(target) == path
+        assert module.REST_CONTRACT_EXPECTED_ERROR_STATUSES[operation] == (404,)
 
 
 def test_library_point_probes_have_valid_bodies_and_require_missing_hash_response() -> None:
@@ -362,10 +364,14 @@ def test_rust_openapi_download_schema_separates_job_and_delivery_identity() -> N
     assert download["properties"]["hash"]["pattern"] == "^[0-9a-f]{32}$"
     assert download["properties"]["hash"]["minLength"] == 32
     assert download["properties"]["hash"]["maxLength"] == 32
-    assert download["properties"]["delivery"]["oneOf"] == [
-        {"$ref": "#/components/schemas/DownloadDelivery"}, {"type": "null"},
-    ]
-    assert "payloadVerified" in download["required"]
+    delivery = download["properties"]["delivery"]
+    assert delivery["$ref"] == "#/components/schemas/DownloadDelivery"
+    assert {"delivery", "payloadVerified"} <= set(download["required"])
+    delivery_schema = schemas["DownloadDelivery"]
+    assert delivery_schema["type"] == "object"
+    for field in ("path", "displayPath"):
+        assert field in delivery_schema["required"]
+        assert delivery_schema["properties"][field]["type"] == ["string", "null"]
 
 
 def test_rust_openapi_documents_ed2k_identity_and_server_connection_metadata() -> None:

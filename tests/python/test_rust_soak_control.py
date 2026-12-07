@@ -709,7 +709,7 @@ def test_public_search_download_proof_starts_captured_job_and_requires_bytes(mon
             assert job_id in jobs and reads[job_id] == 1
             return {"data": [{"id": job_id, "status": "accepted", "httpStatus": 202}]}
         if path.endswith("/sources?limit=200"):
-            return {"data": [{"clientId": "private-source"}], "meta": {"hasMore": False}}
+            return {"data": [{"id": "9007199254740993"}], "meta": {"hasMore": False}}
         if path.startswith("/downloads/"):
             job_id = path.rsplit("/", 1)[1]
             reads[job_id] += 1
@@ -819,6 +819,7 @@ def test_public_download_debug_summary_reads_one_job_and_bounded_sources(monkeyp
     private_hash = "0123456789abcdef0123456789abcdef"
     private_path = "/private/incoming/public-document.pdf"
     private_client = "198.51.100.9:4662"
+    source_id = "9007199254740993"
     calls = []
     def request(_base, path, **_kwargs):
         calls.append(path)
@@ -827,7 +828,7 @@ def test_public_download_debug_summary_reads_one_job_and_bounded_sources(monkeyp
                     "state": "downloading", "sizeBytes": 1024, "payloadVerified": False,
                     "delivery": {"state": "pending", "path": private_path}}
         assert path == "/downloads/7/sources?limit=5"
-        return {"data": [{"clientId": private_client, "userName": "Private Peer",
+        return {"data": [{"id": source_id, "userName": "Private Peer",
                           "userHash": "a" * 32, "clientSoftware": "eMule",
                           "address": private_client, "downloadState": "queued",
                           "downloadRateBytesPerSecond": 0}],
@@ -840,8 +841,9 @@ def test_public_download_debug_summary_reads_one_job_and_bounded_sources(monkeyp
     assert result["downloadId"] == "7" and result["sourceCountLowerBound"] == 2
     assert result["sourcesHaveMore"] is True
     assert result["sourceWindowStateCounts"] == {"queued": 1}
+    assert result["sourceSamples"][0]["sourceIdFingerprint"] == control.text_fingerprint(source_id)
     assert result["sourceSamples"][0]["downloadRateBytesPerSecond"] == 0
-    for private in (private_hash, private_path, private_client, "public-document.pdf", "Private Peer"):
+    for private in (private_hash, private_path, private_client, source_id, "public-document.pdf", "Private Peer"):
         assert private not in repr(result)
 
 

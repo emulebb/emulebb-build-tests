@@ -14,6 +14,36 @@ def rust_repo() -> Path:
     return resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-rust")
 
 
+def test_create_metadata_db_preserves_existing_tables_on_schema_collision(tmp_path):
+    database = tmp_path / "metadata.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("CREATE TABLE discovery_initialization (label TEXT)")
+        conn.execute("INSERT INTO discovery_initialization VALUES ('preserved')")
+
+    with pytest.raises(sqlite3.OperationalError, match="discovery_initialization already exists"):
+        rust_metadata.create_metadata_db(rust_repo(), database)
+
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT name FROM sqlite_schema").fetchall() == [("discovery_initialization",)]
+        assert conn.execute("SELECT label FROM discovery_initialization").fetchall() == [("preserved",)]
+
+
+def test_create_metadata_db_rolls_back_schema_when_a_seed_fails(tmp_path, monkeypatch):
+    database = tmp_path / "metadata.db"
+    rust = rust_repo()
+    schema = rust_metadata._schema_sql(rust)
+    monkeypatch.setattr(rust_metadata, "_schema_sql", lambda _: schema + """
+        CREATE TRIGGER fail_settings_seed BEFORE INSERT ON app_settings
+        BEGIN SELECT RAISE(ABORT, 'fixture seed fault'); END;
+    """)
+
+    with pytest.raises(sqlite3.IntegrityError, match="fixture seed fault"):
+        rust_metadata.create_metadata_db(rust, database)
+
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT name FROM sqlite_schema").fetchall() == []
+
+
 def test_retained_download_scale_fixture_has_consistent_counts_and_no_storage_authority(tmp_path):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)
@@ -620,8 +650,8 @@ def test_search_observation_fixture_preserves_session_and_global_count_boundarie
             "FROM content_claim_observations ORDER BY id",
         ).fetchall() == [(7, None, None, None, None, None), (9, 4, "pRo", "Sample Title", 0, bytes(range(20)))]
         assert connection.execute(
-            "SELECT file_type,media_title,aich_root FROM search_results WHERE session_id=?", (int(fixture["sessionId"]),),
-        ).fetchone() == ("Pro", "Sample Title", bytes(range(20)))
+            "SELECT file_type,media_title,aich_root,rating FROM search_results WHERE session_id=?", (int(fixture["sessionId"]),),
+        ).fetchone() == ("Pro", "Sample Title", bytes(range(20)), None)
         assert fixture["reportedAichHash"] == "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT"
         assert connection.execute("SELECT result_count FROM search_sessions WHERE id=?",(int(fixture["sessionId"]),)).fetchone() == (1,)
 
@@ -647,6 +677,39 @@ def test_canonical_settings_fixture_seeds_every_leaf_and_preserves_modes_and_rev
         "network.nickname": defaults["network"]["nickname"]["value"],
     }) == 4
     assert rust_metadata.read_app_settings(database) == (4, {})
+
+
+def test_schema_122_settings_fixture_preserves_complete_document_modes_and_revision(tmp_path, monkeypatch):
+    database = tmp_path / "metadata.db"
+    rust = rust_repo()
+    defaults = rust_metadata.saved_settings_defaults(rust)
+    schema = rust_metadata._schema_sql(rust).replace("overrides_json", "document_json")
+    monkeypatch.setattr(rust_metadata, "_schema_sql", lambda _: schema)
+    monkeypatch.setattr(rust_metadata, "_schema_marker", lambda _: ("emulebb.metadata", 122))
+    rust_metadata.create_metadata_db(rust, database)
+    assert rust_metadata.read_app_settings(database) == (1, defaults)
+
+    assert rust_metadata.edit_app_settings(rust, database, {
+        "network.nickname": "Sample Client", "network.nat.backendOrder": ["upnp"],
+    }) == 2
+    _, saved = rust_metadata.read_app_settings(database)
+    assert saved["network"]["nickname"] == {"mode": "custom", "value": "Sample Client"}
+    assert saved["network"]["nat"]["backendOrder"] == {"mode": "custom", "value": ["upnp"]}
+    assert saved["storage"] == defaults["storage"]
+    assert rust_metadata.edit_app_settings(rust, database, {
+        "network.nickname": defaults["network"]["nickname"]["value"],
+    }, reset=("network.nat.backendOrder",)) == 3
+    assert rust_metadata.read_app_settings(database) == (3, defaults)
+
+    with pytest.raises(ValueError, match="Unknown canonical setting key"):
+        rust_metadata.edit_app_settings(rust, database, {"network.nickname": "New", "network.extension": True})
+    assert rust_metadata.read_app_settings(database) == (3, defaults)
+    with sqlite3.connect(database) as conn:
+        conn.execute("UPDATE metadata_schema SET schema_version=123")
+    with pytest.raises(RuntimeError, match="selected metadata schema marker"):
+        rust_metadata.edit_app_settings(rust, database, {"network.nickname": "Wrong schema"})
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT revision FROM app_settings").fetchone() == (3,)
 
 
 @pytest.mark.parametrize("values,reset", [

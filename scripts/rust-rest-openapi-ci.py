@@ -81,6 +81,82 @@ def verify_listener_receipt(profile: Path, base_url: str) -> dict[str, object]:
     return {"status": "passed", "configuredPort": receipt["probePort"], "instanceMatched": True}
 
 
+def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str, object]:
+    """Replay authenticated body boundaries on the owned disposable listener."""
+    smoke = rust_rest_conformance.load_rest_smoke_module(openapi_contract)
+    document = load_openapi_document(openapi_contract)
+    cases: dict[str, dict[str, object]] = {}
+
+    def request(case: str, method: str, path: str, expected: int, *, body: bytes | None = None,
+                code: str | None = None, message: str | None = None,
+                contract_path: str | None = None, authenticated: bool = True) -> Any:
+        response = smoke.http_request(
+            base_url, "/api/v1" + path, method=method,
+            api_key=API_KEY if authenticated else None, raw_body=body,
+            content_type="application/json" if body is not None else None,
+        )
+        if response["status"] != expected:
+            raise RuntimeError(f"{case}: expected HTTP {expected}, got {response['status']}")
+        payload = response["raw_json"]
+        operation = f"{method} {contract_path or path} {expected}"
+        schema = response_json_schema(
+            openapi_operation_response(document, method, contract_path or path, expected), operation,
+        )
+        try:
+            validate_openapi_schema(document, schema, payload)
+        except Exception as exc:  # noqa: BLE001 - keep fixture values out of retained evidence
+            raise RuntimeError(f"{case}: response failed OpenAPI validation") from exc
+        if code is not None and payload["error"]["code"] != code:
+            raise RuntimeError(f"{case}: expected error code {code}")
+        if message is not None and payload["error"]["message"] != message:
+            raise RuntimeError(f"{case}: response came from a different validation layer")
+        cases[case] = {"method": method, "path": contract_path or path, "status": expected,
+                       "requestBytes": len(body) if body is not None else 0}
+        if code is not None:
+            cases[case]["code"] = code
+        return payload
+
+    normal_max = 1_048_576
+    settings_max = 262_144
+    root_path = "/library/roots"
+    maximum_body = b" " * normal_max
+    over_maximum_body = maximum_body + b" "
+    request("ordinaryRead", "GET", root_path, 200)
+    request("malformedJson", "GET", root_path, 400, body=b"{", code="INVALID_ARGUMENT")
+    request("generalAtLimit", "GET", root_path, 200, body=maximum_body)
+    request("generalOverLimit", "GET", root_path, 413, body=over_maximum_body,
+            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {normal_max}-byte limit")
+    request("authBeforeLimit", "GET", root_path, 401, body=over_maximum_body,
+            code="UNAUTHORIZED", authenticated=False)
+    request("unexpectedBody", "DELETE", "/friends/" + "ab" * 16, 400, body=b"{}",
+            code="INVALID_ARGUMENT", message="DELETE request bodies are not supported",
+            contract_path="/friends/{userHash}")
+
+    before = request("settingsBefore", "GET", "/settings", 200)
+    stale = settings_patch(before, set_values={"network": {"servers": {"safeConnect": True}}})
+    # Reaching the revision check proves the exact-sized request was admitted
+    # without mutating the fixture or changing subsequent conformance inputs.
+    stale["expectedRevision"] = "2" if stale["expectedRevision"] == "1" else "1"
+    at_settings_limit = json.dumps(stale).encode("utf-8").ljust(settings_max, b" ")
+    request("settingsAtTransportLimit", "PATCH", "/settings", 409, body=at_settings_limit,
+            code="SETTINGS_CONFLICT")
+    request("settingsOverTransportLimit", "PATCH", "/settings", 413, body=at_settings_limit + b" ",
+            code="PAYLOAD_TOO_LARGE", message=f"request body exceeds the {settings_max}-byte limit")
+    # Reuse the Rust route test's synthetic saved-document witness. A valid
+    # current revision and a body below the transport limit reach save validation.
+    oversized = settings_patch(before, set_values={"storage": {
+        "incomingDirectory": "a" * 70_000, "tempDirectory": "b" * 70_000,
+    }})
+    request("settingsOverSavedLimit", "PATCH", "/settings", 413,
+            body=json.dumps(oversized).encode("utf-8"), code="PAYLOAD_TOO_LARGE",
+            message="Settings document exceeds its serialized byte limit.")
+    after = request("settingsAfter", "GET", "/settings", 200)
+    if (before["meta"]["settingsRevision"] != after["meta"]["settingsRevision"]
+            or any(before["data"][field] != after["data"][field] for field in ("saved", "effective"))):
+        raise RuntimeError("Rejected settings writes changed the saved revision or effective values")
+    return {"status": "passed", "cases": cases, "settingsUnchanged": True}
+
+
 def require_download_id(row: dict[str, Any], *, hash_value: str) -> str:
     """Keep the allocated job identity separate from the protocol content hash."""
     job_id = row.get("id")
@@ -604,6 +680,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Selected and paged result summaries disagree or lost the exact byte count")
         if selected["data"]["reportedSourceCounts"] != {"completeSources": 4, "partialSources": 5}:
             raise RuntimeError("Search summary did not project the paired source report")
+        if selected["data"]["rating"] is not None:
+            raise RuntimeError("Search summary assigned a rating to an unrated result")
         if (selected["data"]["aichHash"] != search_fixture["reportedAichHash"]
                 or selected["data"]["fileType"] != "Pro"
                 or selected["data"]["media"]["title"] != "Sample Title"):
@@ -802,7 +880,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         only_hash, duplicate_hash = only_row["hash"], duplicate_row["hash"]
         initial_copies = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
                                          "/library/files/{hash}/locations", 200)
-        if only_hash == duplicate_hash or len(initial_copies) != 1 or not Path(initial_copies[0]["path"]).samefile(category_copy):
+        if (only_hash == duplicate_hash or len(initial_copies) != 1 or initial_copies[0]["path"] is None
+                or not Path(initial_copies[0]["path"]).samefile(category_copy)):
             raise RuntimeError("Category root did not own the initial complete shares")
         library_request("POST", "/api/v1/library/tags", "/library/tags", 201, {"name": "Rotate"})
         library_request("GET", "/api/v1/library/tags/rotate", "/library/tags/{tagName}", 200)
@@ -846,7 +925,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         # WHY: Windows may return extended-length paths. Compare file identity,
         # preserving those native paths rather than interpreting their spelling.
         if (len(locations) != 2 or not all(row["present"] is True for row in locations)
-                or not all(any(Path(row["path"]).samefile(expected) for row in locations)
+                or not all(any(row["path"] is not None and Path(row["path"]).samefile(expected) for row in locations)
                            for expected in (category_copy, independent_copy))):
             raise RuntimeError(f"Library locations did not retain both current copies: {locations!r}; "
                                f"expected paths: {[str(category_copy.resolve()), str(independent_copy.resolve())]!r}")
@@ -897,7 +976,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             copies = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
                                     "/library/files/{hash}/locations", 200)
             if (only is not None and only["present"] is False and survivor is not None and survivor["present"] is True
-                    and any(row["present"] and Path(row["path"]).samefile(independent_copy) for row in copies)
+                    and any(row["present"] and row["path"] is not None
+                            and Path(row["path"]).samefile(independent_copy) for row in copies)
                     and len(library_files()) == 1):
                 return survivor
             return None
@@ -1013,7 +1093,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                     locations = library_request("GET", f"/api/v1/library/files/{duplicate_hash}/locations",
                                                 "/library/files/{hash}/locations", 200)
                     witness["independentLocationPresent"] = any(
-                        location["present"] and Path(location["path"]).samefile(independent_copy)
+                        location["present"] and location["path"] is not None
+                        and Path(location["path"]).samefile(independent_copy)
                         for location in locations
                     )
                     witness["reloadSettled"] = bool(reload_settled())
@@ -1021,8 +1102,23 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                     witness["collectionError"] = type(evidence_error).__name__
                 raise
             stage = "probe-reenabled-upload-grant-after-reopen"
-            if not peer.start_upload(duplicate_hash):
-                raise RuntimeError("Re-enabled hash did not admit the new peer's upload")
+            try:
+                if not peer.start_upload(duplicate_hash):
+                    raise RuntimeError("Re-enabled hash did not admit the new peer's upload")
+            except Exception:
+                witness = {"wire": [{key: frame[key] for key in ("direction", "protocolMarker", "opcode")}
+                                    for frame in peer.transcript[-16:]]}
+                report["reenabledUploadGrantFailure"] = witness
+                try:
+                    witness["sharingEnabled"] = sharing_flags([duplicate_hash])[0]
+                    active = request("GET", "/api/v1/uploads")
+                    queued = request("GET", "/api/v1/upload-queue")
+                    witness["activeFileRows"] = sum(row.get("requestedFileHash") == duplicate_hash for row in active)
+                    witness["queuedFileRows"] = sum(row.get("requestedFileHash") == duplicate_hash for row in queued)
+                    witness["uploadCounts"] = list(live_upload_counts(duplicate_hash))
+                except Exception as evidence_error:
+                    witness["collectionError"] = type(evidence_error).__name__
+                raise
             stage = "probe-reenabled-upload-payload-after-reopen"
             if peer.request_range(duplicate_hash, 0, 10) != duplicate_bytes[:10]:
                 raise RuntimeError("Re-enabled restarted hash returned different bytes")
@@ -1564,16 +1660,20 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         leecher = peers[1]
         source_path = f"/api/v1/downloads/{leecher['downloadId']}/sources"
         source = poll("real local transfer source identity", lambda: next((row for row in data(
-            leecher, "GET", source_path) if row.get("clientId") and row.get("userHash")), None))
-        source_prefix = f"{source_path}/{source['clientId']}"
+            leecher, "GET", source_path) if row.get("id") and row.get("userHash")), None))
+        source_id = source["id"]
+        if (not isinstance(source_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", source_id)
+                or int(source_id) > 9223372036854775807):
+            raise RuntimeError("Local transfer source returned an invalid source ID")
+        source_prefix = f"{source_path}/{source_id}"
         def source_ready():
             observed = data(leecher, "GET", source_prefix)
-            if observed.get("userHash") != source["userHash"]:
+            if observed.get("id") != source_id or observed.get("userHash") != source["userHash"]:
                 raise RuntimeError("Local transfer-source identity changed during proof")
         report["frontdoors"].append(prove_friend_frontdoor(
             request=lambda method, path, **kwargs: request(leecher, method, path, **kwargs),
             database=leecher["database"], prefix=source_prefix,
-            route_template="/downloads/{id}/sources/{clientId}", ready=source_ready,
+            route_template="/downloads/{id}/sources/{sourceId}", ready=source_ready,
             user_hash=source["userHash"], document=document))
         report["requiredRoutes"] = 6
         report["provenRoutes"] = sum(len(frontdoor["failures"]) for frontdoor in report["frontdoors"])
@@ -1941,6 +2041,9 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
         if refused.returncode == 0 or "profile is already in use" not in refused.stderr:
             raise RuntimeError("Offline settings command bypassed the running daemon's profile lease")
         report["settingsCliPhase"]["runningProfileRefused"] = True
+        report["requestBodyLimitPhase"] = prove_request_body_limits(
+            base_url, openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH,
+        )
         previous_contract_shared_root = os.environ.get("EMULEBB_REST_CONTRACT_SHARED_ROOT")
         os.environ["EMULEBB_REST_CONTRACT_SHARED_ROOT"] = str(contract_shared_root)
         try:

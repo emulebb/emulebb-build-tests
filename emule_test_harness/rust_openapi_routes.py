@@ -9,9 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-import yaml
-
 from .paths import get_required_emule_workspace_root
+from .rust_openapi_yaml import read_openapi_yaml
 from .rust_rest_contract import (
     REST_CONTRACT_VERSION,
     REST_CONTRACT_VERSION_HEADER,
@@ -39,14 +38,7 @@ PATH_LOWERCASE_MD4_PARAMETER_SCHEMAS = {
     "FileHash": "hash",
     "UserHash": "userHash",
 }
-ENDPOINT_PORT_PATTERN = (
-    r"6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3}"
-)
-SERVER_ID_PATTERN = r"^[1-9][0-9]*$"
-CLIENT_ID_PATTERN = rf"^([0-9a-f]{{32}}|[^/]+:({ENDPOINT_PORT_PATTERN}))$"
 PATH_TOKEN_PARAMETER_SCHEMAS = {
-    "ServerId": ("serverId", SERVER_ID_PATTERN),
-    "ClientId": ("clientId", CLIENT_ID_PATTERN),
     "UploadId": ("id", r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])"),
 }
 QUERY_BOOLEAN_PARAMETER_SCHEMAS = {
@@ -64,7 +56,16 @@ DOWNLOAD_EVENT_REQUIRED_FIELDS = {
     "DownloadSyncResetEvent": ("epoch", "id", "reason", "type"),
 }
 DOWNLOAD_ID_COMPONENT = "DownloadId"
-DECIMAL_ID_PATTERN = r"^[1-9][0-9]{0,18}(?![\s\S])"
+# The native route parsers accept canonical positive SQLite signed row IDs.
+DECIMAL_ID_PATTERN = (
+    r"^(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}"
+    r"|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}"
+    r"|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}"
+    r"|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}"
+    r"|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}"
+    r"|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}"
+    r"|922337203685477580[0-6]|9223372036854775807)(?![\s\S])"
+)
 DOWNLOAD_STATE_COMPONENT = "DownloadState"
 DOWNLOAD_STATE_VALUES = ("queued", "waiting-metadata", "downloading", "stopping", "stopped",
                          "verifying", "delivering", "completed", "removing", "failed")
@@ -108,6 +109,7 @@ def _search_size_pattern() -> str:
 
 
 SEARCH_SIZE_PATTERN = _search_size_pattern()
+PEER_BROWSE_ID_PATTERN = SEARCH_SIZE_PATTERN.replace("^(?:0|", "^(?:", 1)
 SEARCH_SIZE_REF = {"$ref": "#/components/schemas/SearchSizeBytes"}
 NULLABLE_SEARCH_SIZE = [SEARCH_SIZE_REF, {"type": "null"}]
 SEARCH_METHOD_VALUES = ("automatic", "server", "global", "kad")
@@ -795,7 +797,7 @@ def settings_section_resource_response_drift(
 ) -> tuple[SettingsSectionResourceResponseDrift, ...]:
     """Returns Settings section resources whose documented response is not a closed named DTO."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     responses = components.get("responses", {}) if isinstance(components, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
@@ -944,7 +946,7 @@ def schema_is_closed_object(schema: object) -> bool:
 def openapi_operation_metadata_drift(openapi_yaml: Path) -> tuple[OperationMetadataDrift, ...]:
     """Returns OpenAPI operations missing stable generator-facing metadata."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[OperationMetadataDrift] = []
     operation_ids: dict[str, Route] = {}
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -997,7 +999,7 @@ def openapi_operation_metadata_drift(openapi_yaml: Path) -> tuple[OperationMetad
 def openapi_tag_taxonomy_drift(openapi_yaml: Path) -> tuple[TagTaxonomyDrift, ...]:
     """Returns OpenAPI tag taxonomy drift for generator/client grouping."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[TagTaxonomyDrift] = []
     declared_tags: set[str] = set()
     tag_items = document.get("tags", []) if isinstance(document, dict) else []
@@ -1045,7 +1047,7 @@ def openapi_tag_taxonomy_drift(openapi_yaml: Path) -> tuple[TagTaxonomyDrift, ..
 def openapi_component_ref_drift(openapi_yaml: Path) -> tuple[ComponentRefDrift, ...]:
     """Returns OpenAPI $refs that are external, non-component, or unresolved."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ComponentRefDrift] = []
     for source, reference in openapi_refs(document):
         if not isinstance(reference, str):
@@ -1109,7 +1111,7 @@ def openapi_pointer_exists(document: object, reference: str) -> bool:
 def openapi_parameter_metadata_drift(openapi_yaml: Path) -> tuple[ParameterMetadataDrift, ...]:
     """Returns parameters missing explicit generator-facing metadata."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ParameterMetadataDrift] = []
     components = document.get("components", {}) if isinstance(document, dict) else {}
     component_parameters = components.get("parameters", {}) if isinstance(components, dict) else {}
@@ -1119,7 +1121,7 @@ def openapi_parameter_metadata_drift(openapi_yaml: Path) -> tuple[ParameterMetad
             append_parameter_metadata_drift(drift, source, parameter)
             append_query_numeric_parameter_schema_drift(drift, name, source, parameter)
             append_query_default_parameter_schema_drift(drift, name, source, parameter)
-            append_search_id_parameter_schema_drift(drift, name, source, parameter)
+            append_reference_id_parameter_schema_drift(drift, name, source, parameter)
             append_category_name_parameter_schema_drift(drift, name, source, parameter)
             append_path_lowercase_md4_parameter_schema_drift(drift, name, source, parameter)
             append_path_token_parameter_schema_drift(drift, name, source, parameter)
@@ -1142,7 +1144,7 @@ def openapi_parameter_metadata_drift(openapi_yaml: Path) -> tuple[ParameterMetad
 def openapi_parameter_ref_drift(openapi_yaml: Path) -> tuple[ParameterRefDrift, ...]:
     """Returns path/operation parameters that bypass shared parameter components."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ParameterRefDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
         if not isinstance(path_item, dict):
@@ -1198,7 +1200,7 @@ def openapi_schema_component_drift(
 ) -> tuple[SchemaComponentDrift, ...]:
     """Returns shared schema components with incomplete generator-facing shape."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
     responses = components.get("responses", {}) if isinstance(components, dict) else {}
@@ -1252,8 +1254,25 @@ def openapi_schema_component_drift(
         )
     if DOWNLOAD_ID_COMPONENT in schemas:
         append_download_schema_drift(drift, schemas)
-    if "SearchId" in schemas:
-        assert_decimal_id_schema(drift, "SearchId", schemas["SearchId"], "search session ID")
+    for component, label in (
+        ("SearchId", "search session ID"),
+        ("ContentClaimId", "content claim ID"),
+        ("ContentObservationId", "content observation ID"),
+        ("KnownPeerId", "known peer ID"),
+        ("LibraryRootId", "library root ID"),
+        ("ServerId", "server ID"),
+    ):
+        if component in schemas:
+            assert_decimal_id_schema(drift, component, schemas[component], label)
+    if "PeerBrowseId" in schemas:
+        browse_id = schemas["PeerBrowseId"]
+        if (not isinstance(browse_id, dict) or browse_id.get("type") != "string"
+                or browse_id.get("minLength") != 1 or browse_id.get("maxLength") != 20
+                or browse_id.get("pattern") != PEER_BROWSE_ID_PATTERN
+                or browse_id.get("x-maximumDecimalValue") != SEARCH_SIZE_MAXIMUM):
+            drift.append(SchemaComponentDrift(
+                "PeerBrowseId", "peer browse ID must be a canonical positive unsigned 64-bit decimal string",
+            ))
     if LIBRARY_UPLOAD_PRIORITY_COMPONENT in schemas:
         assert_priority_enum_schema(
             drift,
@@ -1394,15 +1413,18 @@ def schema_rejects_empty_object(schema: dict[str, object]) -> bool:
 
 def assert_decimal_id_schema(drift: list[SchemaComponentDrift], component: str,
                              identity: object, label: str) -> None:
-    """Both durable job and search identities remain exact decimal strings."""
+    """Native decimal IDs fit the same positive SQLite range as the route parsers."""
     if (not isinstance(identity, dict) or identity.get("type") != "string"
             or identity.get("minLength") != 1 or identity.get("maxLength") != 19
             or identity.get("pattern") != DECIMAL_ID_PATTERN):
-        drift.append(SchemaComponentDrift(component, f"{label} must be a canonical positive decimal string"))
+        drift.append(SchemaComponentDrift(
+            component, f"{label} must be a canonical positive signed 64-bit decimal string",
+        ))
 
 
 def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dict[str, object]) -> None:
     assert_decimal_id_schema(drift, "DownloadId", schemas.get("DownloadId"), "job ID")
+    assert_decimal_id_schema(drift, "DownloadSourceId", schemas.get("DownloadSourceId"), "source ID")
 
     summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent", "observedSourceCounts",
                       "downloadRateBytesPerSecond", "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
@@ -1443,10 +1465,12 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             drift.append(SchemaComponentDrift(f"{component}.properties.progress",
                                               "progress must be bounded and nullable"))
         delivery = properties.get("delivery")
-        if component == "Download" and (properties["payloadVerified"] != {"type": "boolean"}
-                                        or not isinstance(delivery, dict) or delivery.get("oneOf") != [
-                                            {"$ref": "#/components/schemas/DownloadDelivery"}, {"type": "null"}]):
-            drift.append(SchemaComponentDrift("Download", "verification and delivery must be separate details"))
+        if component == "Download" and (
+            properties["payloadVerified"] != {"type": "boolean"}
+            or not isinstance(delivery, dict)
+            or delivery.get("$ref") != "#/components/schemas/DownloadDelivery"
+        ):
+            drift.append(SchemaComponentDrift("Download", "verification and required delivery must be separate details"))
 
     size_bytes = schemas.get("DownloadSizeBytes")
     if (not isinstance(size_bytes, dict) or size_bytes.get("type") != "integer"
@@ -1562,6 +1586,11 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
         drift.append(SchemaComponentDrift("DownloadBatchItem", "failed items need errors and unchanged items need 200"))
     source_row = schemas.get("DownloadSource")
     source_properties = source_row.get("properties") if isinstance(source_row, dict) else None
+    if (not isinstance(source_properties, dict)
+            or not isinstance(source_row.get("required"), list)
+            or "id" not in source_row["required"]
+            or source_properties.get("id") != {"$ref": "#/components/schemas/DownloadSourceId"}):
+        drift.append(SchemaComponentDrift("DownloadSource.properties.id", "source rows must require DownloadSourceId"))
     if (not isinstance(source_properties, dict)
             or not isinstance(source_row.get("required"), list)
             or "reportedFileNamesHasMore" not in source_row.get("required", [])
@@ -2827,7 +2856,7 @@ def append_download_event_schema_drift(
             drift.append(SchemaComponentDrift(component, "download event revision has wrong bounds"))
         if component == "DownloadSyncResetEvent" and set(
             properties.get("reason", {}).get("enum", [])
-        ) != {"initial", "reconnect", "lagged", "epoch-changed"}:
+        ) != {"initial", "reconnect", "lagged", "epoch-changed", "bulk-change"}:
             drift.append(SchemaComponentDrift(component, "download reset must describe stream re-baselining"))
         if component != "DownloadSyncResetEvent" and properties.get("downloadId") != {
             "$ref": "#/components/schemas/DownloadId"
@@ -2838,7 +2867,7 @@ def append_download_event_schema_drift(
 def openapi_confirmation_contract_drift(openapi_yaml: Path) -> tuple[ConfirmationContractDrift, ...]:
     """Returns destructive confirmation schemas that are not explicit true sentinels."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     parameters = components.get("parameters", {}) if isinstance(components, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
@@ -2977,18 +3006,27 @@ def append_query_default_parameter_schema_drift(
         )
 
 
-def append_search_id_parameter_schema_drift(
+def append_reference_id_parameter_schema_drift(
     drift: list[ParameterMetadataDrift],
     component_name: str,
     source: str,
     parameter: object,
 ) -> None:
-    if component_name != "SearchId" or not isinstance(parameter, dict):
+    expected = {
+        "SearchId": ("search ID", "SearchId"),
+        "ServerId": ("server ID", "ServerId"),
+        "KnownPeerId": ("known peer ID", "KnownPeerId"),
+        "PeerBrowseId": ("peer browse ID", "PeerBrowseId"),
+        "LibraryRootId": ("library root ID", "LibraryRootId"),
+        "LibraryFileRootId": ("library file root ID", "LibraryRootId"),
+    }.get(component_name)
+    if expected is None or not isinstance(parameter, dict):
         return
-    if parameter.get("schema") != {"$ref": "#/components/schemas/SearchId"}:
+    label, schema = expected
+    if parameter.get("schema") != {"$ref": f"#/components/schemas/{schema}"}:
         drift.append(ParameterMetadataDrift(
             source=f"{source}.schema",
-            issue="search ID parameter must reference SearchId",
+            issue=f"{label} parameter must reference {schema}",
         ))
 
 
@@ -3098,6 +3136,7 @@ def append_download_parameter_schema_drift(
 ) -> None:
     expected = {
         "DownloadId": ("id", "path", {"$ref": "#/components/schemas/DownloadId"}),
+        "DownloadSourceId": ("sourceId", "path", {"$ref": "#/components/schemas/DownloadSourceId"}),
         "DownloadCategory": ("category", "query", {"$ref": "#/components/schemas/CategoryName"}),
         "DownloadView": ("view", "query", {"type": "string", "enum": ["unfinished", "completed", "all"],
                                                "default": "unfinished"}),
@@ -3110,7 +3149,7 @@ def append_download_parameter_schema_drift(
     name, location, schema = expected
     if (parameter.get("name") != name or parameter.get("in") != location
             or parameter.get("schema") != schema):
-        drift.append(ParameterMetadataDrift(f"{source}.schema", "download parameter must use current job-ID or bounded page shape"))
+        drift.append(ParameterMetadataDrift(f"{source}.schema", "download parameter must use its current identity or bounded page shape"))
 
 
 def rust_query_parameter_inventory(route_metadata_rs: Path, routes_rs: Path) -> dict[Route, tuple[str, ...]]:
@@ -3181,7 +3220,7 @@ def parameterized_query_overrides(route_metadata_rs_text: str) -> dict[Route, st
 def openapi_query_parameter_inventory(openapi_yaml: Path) -> dict[Route, tuple[str, ...]]:
     """Returns OpenAPI query parameter names for every documented route."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_parameters = document.get("components", {}).get("parameters", {})
     inventory: dict[Route, tuple[str, ...]] = {}
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3202,7 +3241,7 @@ def openapi_query_parameter_inventory(openapi_yaml: Path) -> dict[Route, tuple[s
 def openapi_path_parameter_drift(openapi_yaml: Path) -> tuple[PathParameterDrift, ...]:
     """Returns OpenAPI path-template parameters that are missing, extra, or not required."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_parameters = document.get("components", {}).get("parameters", {})
     drift: list[PathParameterDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3315,7 +3354,7 @@ def parameterized_body_field_returns(route_body_metadata_rs_text: str) -> dict[R
 def openapi_body_field_inventory(openapi_yaml: Path) -> dict[Route, tuple[str, ...]]:
     """Returns top-level JSON request body fields for documented routes."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     schemas = document.get("components", {}).get("schemas", {})
     inventory: dict[Route, tuple[str, ...]] = {}
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3335,7 +3374,7 @@ def openapi_body_field_inventory(openapi_yaml: Path) -> dict[Route, tuple[str, .
 def openapi_request_body_metadata_drift(openapi_yaml: Path) -> tuple[RequestBodyMetadataDrift, ...]:
     """Returns request bodies that are ambiguous for JSON-only native clients."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
     drift: list[RequestBodyMetadataDrift] = []
@@ -3413,7 +3452,7 @@ def openapi_request_body_metadata_drift(openapi_yaml: Path) -> tuple[RequestBody
 def openapi_response_header_drift(openapi_yaml: Path) -> tuple[ResponseHeaderDrift, ...]:
     """Returns documented native responses missing the contract-version header."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_responses = document.get("components", {}).get("responses", {}) or {}
     drift: list[ResponseHeaderDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3438,7 +3477,7 @@ def openapi_response_header_drift(openapi_yaml: Path) -> tuple[ResponseHeaderDri
 def openapi_response_component_drift(openapi_yaml: Path) -> tuple[ResponseComponentDrift, ...]:
     """Returns shared response components that weaken client-facing metadata."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     component_responses = components.get("responses", {}) if isinstance(components, dict) else {}
     drift: list[ResponseComponentDrift] = []
@@ -3507,7 +3546,7 @@ def openapi_response_component_drift(openapi_yaml: Path) -> tuple[ResponseCompon
 def openapi_success_response_drift(openapi_yaml: Path) -> tuple[SuccessResponseDrift, ...]:
     """Returns absent, inline, or schema-less declared success responses."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_responses = document.get("components", {}).get("responses", {}) or {}
     drift: list[SuccessResponseDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3579,7 +3618,7 @@ def response_component_has_media_schema(component: object) -> bool:
 def openapi_auth_drift(openapi_yaml: Path) -> tuple[AuthDrift, ...]:
     """Returns native OpenAPI auth contract gaps for the global X-API-Key surface."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[AuthDrift] = []
     security = document.get("security", []) or []
     has_global_api_key = any(
@@ -3644,7 +3683,7 @@ def openapi_auth_drift(openapi_yaml: Path) -> tuple[AuthDrift, ...]:
 def openapi_error_response_drift(openapi_yaml: Path) -> tuple[ErrorResponseDrift, ...]:
     """Returns native OpenAPI gaps in shared ErrorResponse references."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ErrorResponseDrift] = []
     error_response = (
         document.get("components", {})
@@ -3727,7 +3766,7 @@ def openapi_error_response_drift(openapi_yaml: Path) -> tuple[ErrorResponseDrift
 def openapi_method_not_allowed_drift(openapi_yaml: Path) -> tuple[MethodNotAllowedDrift, ...]:
     """Returns native OpenAPI gaps in the 405 MethodNotAllowedResponse contract."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[MethodNotAllowedDrift] = []
     method_not_allowed = (
         document.get("components", {})
@@ -3783,7 +3822,7 @@ def openapi_contract_version_drift(
 ) -> tuple[ContractVersionDrift, ...]:
     """Returns Rust/OpenAPI version-value drift from the shared harness constant."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ContractVersionDrift] = []
     rust_version = rust_contract_version(responses_rs)
     if rust_version is None:

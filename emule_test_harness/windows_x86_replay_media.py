@@ -1,0 +1,174 @@
+"""Verify inputs and assemble a read-only Windows x86 package replay disc."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from zipfile import ZipFile
+
+from .paths import get_required_emule_workspace_root, get_workspace_output_root
+from .rust_local_ed2k import file_sha256
+
+
+GUEST_TOOLS = ("python.zip", "git.zip", "deps.zip", "psutil.zip")
+PRIMARY_NAMES = {
+    "input.json": "INPUT.JSN", "manifest.json": "MANIFEST.JSN", "sbom.json": "SBOM.JSN",
+    "contract.yaml": "CONTRACT.YML", "harness.bundle": "HARNESS.BDL", "rust.bundle": "RUST.BDL",
+}
+
+
+class _DigestWriter:
+    """Hash PyCdlib's ISO member readback without making a second copy."""
+
+    def __init__(self) -> None:
+        self.digest = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:
+        self.digest.update(data)
+        return len(data)
+
+
+def _verify_executable(package: Path, manifest: dict, expected_version: str, scratch: Path) -> None:
+    with ZipFile(package) as archive:
+        daemons = [name for name in archive.namelist() if name.rsplit("/", 1)[-1] == "emulebb-rust.exe"]
+        if len(daemons) != 1:
+            raise ValueError("Expected one Windows daemon in the package")
+        with archive.open(daemons[0]) as executable:
+            header = executable.read(64)
+            if len(header) != 64 or header[:2] != b"MZ":
+                raise ValueError("Packaged daemon has no DOS executable header")
+            executable.seek(int.from_bytes(header[60:64], "little"))
+            if executable.read(6) != b"PE\0\0\x4c\x01":
+                raise ValueError("Packaged daemon has no x86 PE header")
+            executable.seek(0)
+            binary = scratch / "emulebb-rust.exe"
+            with binary.open("xb") as destination:
+                shutil.copyfileobj(executable, destination)
+    if file_sha256(binary) != manifest["executableSha256"]:
+        raise ValueError("Packaged executable differs from its manifest")
+    version = subprocess.check_output([str(binary), "--version"], text=True, timeout=15).strip()
+    if version != expected_version:
+        raise ValueError(f"Packaged executable reports unexpected identity: {version}")
+
+
+def _verify_package_origin(manifest: dict, workflow: dict | None) -> None:
+    if workflow is not None and (
+        not isinstance(workflow, dict)
+        or set(workflow) != {"repository", "runId", "runAttempt", "workflowSha"}
+        or not all(isinstance(value, str) for value in workflow.values())
+        or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", workflow["repository"]) is None
+        or any(re.fullmatch(r"[1-9][0-9]*", workflow[name]) is None for name in ("runId", "runAttempt"))
+        or re.fullmatch(r"[0-9a-f]{40}", workflow["workflowSha"]) is None
+    ):
+        raise ValueError("Select the exact repository, run ID, attempt, and workflow revision")
+    origin = "github-actions" if workflow is not None else "local-development"
+    if manifest.get("origin") != origin or manifest.get("workflow") != workflow:
+        raise ValueError("Windows x86 manifest producer differs from the selected origin and workflow")
+
+
+def _write_iso(files: dict[str, Path], hashes: dict[str, str], staging: Path) -> None:
+    from pycdlib import PyCdlib
+
+    image = PyCdlib()
+    image.new(joliet=3, vol_ident="EMULEBB_X86_QA")
+    try:
+        for name, path in files.items():
+            primary = PRIMARY_NAMES.get(name, name.upper())
+            image.add_file(str(path), iso_path=f"/{primary};1", joliet_path=f"/{name}")
+        image.write(str(staging))
+    finally:
+        image.close()
+
+    image.open(str(staging))
+    try:
+        for name, expected in hashes.items():
+            reader = _DigestWriter()
+            image.get_file_from_iso_fp(reader, joliet_path=f"/{name}")
+            if reader.digest.hexdigest() != expected:
+                raise ValueError(f"ISO readback differs for {name}")
+    finally:
+        image.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("package", "guest-inputs", "output", "receipt"):
+        parser.add_argument(f"--{flag}", type=Path, required=True)
+    for flag in ("source-sha", "harness-sha", "contract-sha256"):
+        parser.add_argument(f"--{flag}", required=True)
+    parser.add_argument("--producer-workflow", type=Path, help="Independently selected Actions producer workflow JSON.")
+    parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
+    args = parser.parse_args()
+    for digest, length in ((args.source_sha, 40), (args.harness_sha, 40), (args.contract_sha256, 64)):
+        if re.fullmatch(rf"[0-9a-f]{{{length}}}", digest) is None:
+            parser.error("Select full lowercase source revisions and contract digest")
+    if (args.producer_workflow is None) != (args.manifest_sha256 is None):
+        parser.error("Hosted replay requires both the producer workflow and the manifest digest")
+    if args.manifest_sha256 is not None and re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256) is None:
+        parser.error("Select the full lowercase manifest digest")
+    workflow = None
+    if args.producer_workflow is not None:
+        workflow = json.loads(args.producer_workflow.read_text(encoding="utf-8-sig"))
+        if not isinstance(workflow, dict):
+            parser.error("Producer workflow must be a JSON object")
+
+    root = get_workspace_output_root().resolve(strict=True)
+    package, kit, receipt = (path.resolve() for path in (args.package, args.guest_inputs, args.receipt))
+    if not all(path.is_relative_to(root) for path in (package, kit, receipt)):
+        parser.error("Package, guest inputs, and receipt must be below the workspace output root")
+    output = args.output.resolve()
+    if output.is_relative_to(get_required_emule_workspace_root().resolve(strict=True)):
+        parser.error("Replay media must be outside the source workspace")
+    staging = output.with_suffix(".partial.iso")
+    match = re.fullmatch(r"emulebb-rust-v(\d+\.\d+\.\d+(?:[.-][A-Za-z0-9]+)*)-windows-x86\.zip", package.name)
+    if (match is None or output.suffix != ".iso" or receipt.suffix != ".json"
+            or any(path.exists() for path in (output, staging, receipt))):
+        parser.error("Select a Windows x86 package and fresh ISO and receipt paths")
+    version = match[1]
+    files = {
+        "package.zip": package, "manifest.json": package.with_name(package.name + ".manifest.json"),
+        "sbom.json": package.with_suffix(".sbom.spdx.json"),
+    }
+    for name in ("contract.yaml", "rust.bundle", "harness.bundle", "follow.py", "follow.cmd", "route.cmd", *GUEST_TOOLS):
+        files[name] = kit / name
+    hashes = {name: file_sha256(path) for name, path in files.items()}
+    if args.manifest_sha256 is not None and hashes["manifest.json"] != args.manifest_sha256:
+        raise ValueError("Windows x86 manifest differs from the independently selected digest")
+    manifest = json.loads(files["manifest.json"].read_text(encoding="utf-8-sig"))
+    _verify_package_origin(manifest, workflow)
+    if (manifest["version"], manifest["target"], manifest["source"]["emulebbRust"]["commit"],
+            manifest["sha256"], manifest["sbomSha256"], hashes["contract.yaml"]) != (
+            version, "i686-pc-windows-msvc", args.source_sha,
+            hashes["package.zip"], hashes["sbom.json"], args.contract_sha256):
+        raise ValueError("Exact Windows x86 manifest, package, SBOM, or OpenAPI identity differs")
+    for name, revision in (("rust.bundle", args.source_sha), ("harness.bundle", args.harness_sha)):
+        heads = subprocess.check_output(["git", "bundle", "list-heads", str(files[name])], text=True, timeout=15)
+        if not any(line.startswith(revision + " ") for line in heads.splitlines()):
+            raise ValueError(f"{name} does not advertise {revision}")
+    spec = {
+        "version": version, "channel": "nightly", "sourceSha": args.source_sha, "harnessSha": args.harness_sha,
+        "packageSha256": hashes["package.zip"], "manifestSha256": hashes["manifest.json"], "sbomSha256": hashes["sbom.json"],
+        "contractSha256": hashes["contract.yaml"], "rustBundleSha256": hashes["rust.bundle"],
+        "harnessBundleSha256": hashes["harness.bundle"],
+    }
+    expected_version = f"emulebb-rust {version} (nightly; x86; {args.source_sha})"
+    with tempfile.TemporaryDirectory(dir=kit, prefix="x86-replay-") as temporary:
+        scratch = Path(temporary)
+        _verify_executable(package, manifest, expected_version, scratch)
+        files["input.json"] = scratch / "input.json"
+        files["input.json"].write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+        hashes["input.json"] = file_sha256(files["input.json"])
+        _write_iso(files, hashes, staging)
+    staging.rename(output)
+    result = dict(spec, isoSha256=file_sha256(output), status="verified-media-only",
+                  packageOrigin=manifest["origin"], producerWorkflow=workflow,
+                  wow64Version=expected_version, tools={name: hashes[name] for name in GUEST_TOOLS})
+    with receipt.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(result, indent=2) + "\n")
+    print(receipt)

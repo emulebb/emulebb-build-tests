@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness import (
+    gluetun_release_evidence,
     nat_live_matrix,
     rust_client,
     server_failure_accounting,
@@ -43,6 +44,24 @@ def command(*argv: str, timeout: int = 60, check: bool = True,
 
 def docker(*argv: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
     return command("docker", *argv, **kwargs)
+
+
+def prepare_images(archive: Path, image: str, authority: dict | None) -> None:
+    """Make the selected daemon digest available before starting Compose."""
+    if authority is None:
+        docker("load", "--input", str(archive), timeout=300)
+        docker("image", "inspect", image)
+        return
+
+    # WHY: Docker load does not preserve a lookup by the reviewed OCI index.
+    # The release image comes from the digest-preserving staged registry.
+    platform = authority["platform"]
+    docker("pull", "--platform", platform, image, timeout=300)
+    # The image store can report the index ID unless inspection selects a CPU.
+    config = docker("image", "inspect", "--platform", platform, "--format", "{{.Id}}", image).stdout.strip()
+    if config != authority["imageConfigDigest"]:
+        raise RuntimeError("The pulled daemon does not match the reviewed release OCI config")
+    docker("pull", "--platform", platform, authority["gluetunImage"], timeout=300)
 
 
 def request_json(
@@ -184,6 +203,15 @@ def main() -> int:
     parser.add_argument("--expected-executable-sha256")
     parser.add_argument("--expected-gluetun-image")
     parser.add_argument(
+        "--compose-dns",
+        help="DNS endpoint to seed through the packaged Compose fresh-profile initializer.",
+    )
+    parser.add_argument("--vpn-guard-mode", choices=("off", "block"), default="off")
+    parser.add_argument("--release-proof-authority", type=Path,
+                        help="Independently selected exact Nightly image and Compose identities.")
+    parser.add_argument("--public-proof", type=Path,
+                        help="Write an allowlisted receipt after the private provider test passes.")
+    parser.add_argument(
         "--nat-matrix",
         action="store_true",
         help="Run the capability-aware PCP/NAT-PMP and MiniUPnPc matrix.",
@@ -203,6 +231,8 @@ def main() -> int:
         help="Explicit VPN IGD URL or IPv4 address used for strict MiniUPnPc cases.",
     )
     args = parser.parse_args()
+    if (args.release_proof_authority is None) != (args.public_proof is None):
+        parser.error("--release-proof-authority and --public-proof must be provided together")
     if not args.archive.is_file() or not args.compose.is_file():
         raise RuntimeError("the OCI archive and Compose file must exist")
     if args.compose_override and not args.compose_override.is_file():
@@ -213,6 +243,9 @@ def main() -> int:
     pcap = args.report.with_suffix(".off-tunnel.pcap")
     if args.report.exists() or pcap.exists():
         raise RuntimeError("refusing to overwrite an existing proof report or packet capture")
+    if args.public_proof and (args.public_proof.exists() or args.public_proof.is_symlink()
+                             or args.public_proof.resolve() in {args.report.resolve(), pcap.resolve()}):
+        raise RuntimeError("the public receipt requires a new path separate from the private evidence")
     expected_executable_sha256 = (args.expected_executable_sha256 or "").lower()
     if expected_executable_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_executable_sha256):
         raise RuntimeError("--expected-executable-sha256 must be a lowercase SHA-256 digest")
@@ -229,6 +262,10 @@ def main() -> int:
         raise RuntimeError("unsafe or existing test Compose project")
     before = project_states()
     env = {**os.environ, "EMULEBB_TEST_VPN_PRIVATE_ROOT": str(args.private_root.resolve())}
+    env["EMULEBB_IMAGE"] = args.image
+    if args.compose_dns:
+        env["EMULEBB_GLUETUN_DNS"] = args.compose_dns
+        env["EMULEBB_GLUETUN_VPN_GUARD"] = args.vpn_guard_mode
     compose_args = ["docker", "compose", "--project-name", project, "--file", str(args.compose)]
     if args.compose_override:
         compose_args.extend(("--file", str(args.compose_override)))
@@ -244,12 +281,20 @@ def main() -> int:
     if args.compose_override:
         report["composeOverride"] = str(args.compose_override.resolve())
         report["composeOverrideSha256"] = sha256_file(args.compose_override)
+    release_authority = None
+    if args.release_proof_authority:
+        release_authority = gluetun_release_evidence.check_authority(
+            json.loads(args.release_proof_authority.read_text(encoding="utf-8")))
+        gluetun_release_evidence.verify_inputs(
+            release_authority, archive_sha256=report["archiveSha256"], compose_sha256=report["composeSha256"],
+            image=args.image, gluetun_image=args.expected_gluetun_image,
+            dns=args.compose_dns, has_override=args.compose_override is not None,
+        )
     started = False
     evidence_checks_passed = False
     try:
         command(*compose, "config", "--quiet", env=env)
-        docker("load", "--input", str(args.archive), timeout=300)
-        docker("image", "inspect", args.image)
+        prepare_images(args.archive, args.image, release_authority)
         if docker("image", "inspect", args.capture_image, check=False).returncode:
             docker("pull", args.capture_image, timeout=300)
         report["captureImageId"] = docker("image", "inspect", args.capture_image,
@@ -257,9 +302,10 @@ def main() -> int:
         started = True
         command(*compose, "up", "--detach", "--no-build", "--pull", "never", "gluetun",
                 env=env, timeout=300)
-        rust_client.prepare_container_profile(command, compose, env=env, settings={
-            "network.p2p.bindInterface": "tun0", "security.vpnGuard.mode": "block",
-        })
+        if not args.compose_dns:
+            rust_client.prepare_container_profile(command, compose, env=env, settings={
+                "network.p2p.bindInterface": "tun0", "security.vpnGuard.mode": args.vpn_guard_mode,
+            })
         command(*compose, "up", "--detach", "--no-build", "--pull", "never",
                 "emulebb-rust", env=env, timeout=300)
         gluetun = command(*compose, "ps", "--quiet", "gluetun", env=env).stdout.strip()
@@ -320,9 +366,21 @@ def main() -> int:
         api_key = tomllib.loads(settings)["rest"]["api_key"]
         effective = response_data(request_json("http://127.0.0.1:20017/api/v1/settings", api_key))["effective"]
         if (effective["network"]["p2p"]["bindInterface"] != "tun0"
-                or effective["security"]["vpnGuard"]["mode"] != "block"):
-            raise RuntimeError("Rust effective settings do not bind and guard tun0")
+                or effective["security"]["vpnGuard"]["mode"] != args.vpn_guard_mode):
+            raise RuntimeError("Rust effective settings do not select tun0 and the requested VPN Guard mode")
+        report["vpnGuardMode"] = args.vpn_guard_mode
+        if args.compose_dns:
+            lookup = effective["network"]["hostnameLookup"]
+            if lookup["enabled"] is not True or lookup["dnsServers"] != [args.compose_dns]:
+                raise RuntimeError("The packaged Compose initializer did not seed the expected DNS")
+            report["freshComposeProfileDns"] = args.compose_dns
         status = request_json("http://127.0.0.1:20017/api/v1/status", api_key)
+        if release_authority:
+            image_id = docker("inspect", "--format", "{{.Image}}", rust).stdout.strip()
+            platform = docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image_id).stdout.strip()
+            app = response_data(request_json("http://127.0.0.1:20017/api/v1/app", api_key))
+            gluetun_release_evidence.verify_app(release_authority, image_id=image_id, platform=platform, app=app)
+            report["releaseIdentityVerified"] = True
         report["tunnelHealthy"] = True
         report["p2pInterfacePinned"] = True
         report["webuiAndRest"] = True
@@ -646,8 +704,19 @@ def main() -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
                                encoding="utf-8")
-        print(json.dumps({key: value for key, value in report.items()
-                          if key not in ("preFailureStatus", "containerLogTail")}, sort_keys=True))
+        if release_authority:
+            if report["status"] == "passed":
+                proof = gluetun_release_evidence.public_receipt(release_authority, report)
+                args.public_proof.parent.mkdir(parents=True, exist_ok=True)
+                with args.public_proof.open("x", encoding="utf-8", newline="\n") as target:
+                    json.dump(proof, target, indent=2, sort_keys=True)
+                    target.write("\n")
+                print(json.dumps(proof, sort_keys=True))
+            else:
+                print(json.dumps({"schema": gluetun_release_evidence.PROOF_SCHEMA, "status": "failed"}))
+        else:
+            print(json.dumps({key: value for key, value in report.items()
+                              if key not in ("preFailureStatus", "containerLogTail")}, sort_keys=True))
     return 0 if report["status"] == "passed" else 1
 
 

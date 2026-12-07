@@ -94,6 +94,25 @@ def test_focused_window_is_fresh_and_only_production_inspection_can_use_it():
     assert sum(call[:3] == ("shell", "input", "tap") for call in calls) == 1
 
 
+def test_recovery_fixture_only_replaces_ordinary_hierarchy_until_real_window_is_found(monkeypatch):
+    ui = subject.ProductionUi(lambda *_args: "", exercise_apk36_recovery=True)
+    selected = focused_windows(app_control("service_status", "Stopped"))
+    calls = []
+
+    def hierarchy(*, all_windows=False):
+        calls.append(all_windows)
+        return selected if all_windows else f'<hierarchy>{app_control("service_status", "Stopped")}</hierarchy>'
+
+    monkeypatch.setattr(ui, "_hierarchy", hierarchy)
+    ui._observe_hierarchy(allow_focused_window=True)
+    assert calls == [] and ui.hierarchy_owner == "other"
+    ui.focused_window_fallback = True
+    ui._observe_hierarchy(allow_focused_window=True)
+    assert calls == [True] and ui.focused_window_used and ui.hierarchy_owner == "owned"
+    ui._observe_hierarchy(allow_focused_window=True)
+    assert calls == [True, False] and ui.hierarchy_owner == "owned"
+
+
 def test_wait_state_reinspects_transient_absence_without_acting_on_unknown_ui(monkeypatch):
     calls = []
     clock = [0]
@@ -373,8 +392,8 @@ def test_older_case_contract_is_explicit_and_keeps_the_phone_permission_case(api
         assert subject.required_apk_cases(modern_api, universal_api28=True) == subject.required_apk_cases(modern_api)
 
 
-def payload(tmp_path, mutate=lambda value: None):
-    apk = tmp_path / "application.apk"
+def payload(tmp_path, mutate=lambda value: None, *, apk_basename="application.apk"):
+    apk = tmp_path / apk_basename
     apk.write_bytes(b"synthetic signed APK")
     value = {"schema": "emulebb.android.apk-package/2", "status": "passed",
              "source": {"emulebbRust": {"commit": SOURCE}}, "applicationId": subject.APPLICATION_ID,
@@ -412,13 +431,19 @@ def test_debug_smoke_admits_only_the_requested_abi_and_signer(tmp_path):
         subject.admit_payload(tmp_path, "manifest.json", **options)
 
 
-def test_api28_armv7_debug_admission_preserves_the_production_sdk_gate(tmp_path):
-    digest = payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=["armeabi-v7a"]))
+@pytest.mark.parametrize("abi", ["armeabi-v7a", "x86"])
+def test_api28_32_bit_debug_admission_preserves_the_production_sdk_gate(tmp_path, abi):
+    basename = "emulebb-rust-v0.1.0-nightly-android-x86-debug.apk" if abi == "x86" else "application.apk"
+    digest = payload(tmp_path, lambda value: value.update(minSdk=28, debug=True, abis=[abi]), apk_basename=basename)
     options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
-    admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi="armeabi-v7a", min_sdk=28, **options)
+    admitted = subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, min_sdk=28, **options)
     assert admitted["minSdk"] == 28
+    assert Path(admitted["payloadPath"]).name == basename
     with pytest.raises(ValueError, match="SDK floor"):
-        subject.admit_debug_payload(tmp_path, "manifest.json", abi="armeabi-v7a", **options)
+        subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, **options)
+    if abi == "x86":
+        with pytest.raises(ValueError, match="TV development ABI"):
+            subject.admit_debug_payload(tmp_path, "manifest.json", abi=abi, min_sdk=28, universal_tv=True, **options)
 
     options["manifest_sha256"] = payload(tmp_path, lambda value: value.update(minSdk=28))
     with pytest.raises(RuntimeError, match="selected signed Android build"):

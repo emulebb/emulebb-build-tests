@@ -890,6 +890,8 @@ def shared_catalog(phone: Phone, receipt: dict):
             if not location["present"]:
                 continue
             path = location["path"]
+            if path is None:
+                raise RuntimeError("Shared catalog contains a present copy without an exact pathname")
             if path not in expected or row.get("sizeBytes") != expected[path][1]:
                 raise RuntimeError("Shared catalog contains an unapproved file")
             stable &= path not in seen_paths

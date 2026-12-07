@@ -7,7 +7,7 @@ It exercises Rust with stock eMule, eMuleBB MFC, upstream aMule, and a local eD2
 The offline stock/MFC import tool can run from this checkout alone with Python
 and an installed Rust executable or Docker image. Start with
 `python scripts/import-emule-profile.py --config import.toml` and the
-[operator guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-PROFILE-IMPORT/).
+[operator guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-PROFILE-IMPORT/).
 Copy a `manifests/profile-import-*.example.toml` job and edit its paths first.
 It never starts networking or executes payload hashing.
 
@@ -302,7 +302,8 @@ Rust-only watches write each sample to history without duplicating it in stdout.
 Native Windows Rust/MFC parity campaign:
 
 - put exact download links and share roots in the two ignored `live-wire.local.*-fixtures.txt` files and configure only their filenames, capture selection, and forbidden roots under `native_parity` in ignored `live-wire-inputs.local.json`
-- run `python scripts\native-windows-parity-campaign.py`; by default it creates fresh Rust regular/diagnostics and MFC Debug/Release/diagnostics builds, runs the tracked protocol/state oracle plus both four-case protocol matrices, then records Rust and MFC sequentially in UPnP and forced-firewalled direct-route cases; either skip option requires a prior campaign summary proving the same revisions, binary hashes, and successful skipped stages
+- From the canonical workspace checkouts, run `python scripts\native-windows-parity-campaign.py`. It builds Rust regular and diagnostics and MFC Debug, Release and diagnostics. Then it validates the protocol catalog and executes the stock oracle's Rust proofs before recording the four direct-route cases and comparing both pairs offline.
+- Either skip option requires a v3 campaign summary with the same revisions and binary hashes and the ordered skipped-stage results. Deterministic reuse also validates the two sibling receipts and their digests. Use the focused Builder lanes for workstream-native proof.
 - each direct recording uses a fresh profile, a dynamically resolved Npcap adapter, one exact-protocol-port PCAPNG, converged diagnostics dumps, filtered server/global/Kad Linux PDF searches, approved shares, and every exact eD2K fixture; PCAP acceptance requires Tshark-readable relevant frames and rejects premature or size-limit capture termination
 - the ignored configuration plus download/share fixture files are pinned before the campaign and rechecked before every capture and at final adjudication; approved roots must finish hashing and advertise exactly the locally counted files before actions proceed, with bounded retries for non-atomic inventory snapshots while the catalog is growing and fail-fast rejection of malformed or unapproved identities; download action windows stay open through terminal byte/hash verification
 - completed payloads are never opened or executed; size and eD2K are verified locally, SHA-256 is compared privately across all four Rust/MFC and UPnP/firewalled copies, and retained summaries expose only counts and booleans; each ZIP is a sanitized report while raw PCAPNG, diagnostics, completion identities, and payloads remain in its `-private-artifacts` sibling for local re-verification and offline diffing

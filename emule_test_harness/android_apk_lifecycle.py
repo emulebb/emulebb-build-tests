@@ -159,10 +159,10 @@ def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, mani
                         expected_cert_sha256: str, abi: str, min_sdk: int = 31,
                         universal_tv: bool = False) -> dict:
     """Admit an ABI-specific or explicitly selected universal debug package."""
-    if min_sdk not in {28, 31} or not (abi in {"arm64-v8a", "x86_64"} or (min_sdk == 28 and abi == "armeabi-v7a")):
+    if min_sdk not in {28, 31} or not (abi in {"arm64-v8a", "x86_64"} or (min_sdk == 28 and abi in {"armeabi-v7a", "x86"})):
         raise ValueError("Select a supported debug ABI and SDK floor")
-    if universal_tv and min_sdk != 28:
-        raise ValueError("Select API 28 for the universal TV development APK")
+    if universal_tv and (min_sdk != 28 or abi == "x86"):
+        raise ValueError("Select an API 28 universal TV development ABI")
     abis = TV_DEVELOPMENT_ABIS if universal_tv else (abi,)
     return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
                           expected_cert_sha256=expected_cert_sha256, debug=True, abis=abis, min_sdk=min_sdk)
@@ -580,7 +580,7 @@ def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, o
 class ProductionUi:
     """Inspect only the production app UI on one explicitly selected device."""
 
-    def __init__(self, command, *, prefix=PREFIX):
+    def __init__(self, command, *, prefix=PREFIX, exercise_apk36_recovery=False):
         self.command = command
         self.prefix = tuple(prefix)
         self.path = "/data/local/tmp/emulebb-apk-ui-" + uuid4().hex + ".xml"
@@ -593,6 +593,7 @@ class ProductionUi:
         self.hierarchy_owner = None
         self.focused_window_fallback = False
         self.focused_window_used = False
+        self.exercise_apk36_recovery = exercise_apk36_recovery
 
     def shell(self, *args):
         return self.command(*self.prefix, "shell", *args)
@@ -624,7 +625,12 @@ class ProductionUi:
     def _observe_hierarchy(self, *, allow_focused_window=False):
         """Classify package ownership in the current snapshot without retaining its values."""
         self.hierarchy_owner = None
-        hierarchy = self._hierarchy()
+        if self.exercise_apk36_recovery and not self.focused_window_used:
+            # Inject only the ordinary observation. The all-window dump,
+            # owned-window selection and following interactions use the real guest.
+            hierarchy = '<hierarchy><node package="org.example.fixture"/></hierarchy>'
+        else:
+            hierarchy = self._hierarchy()
         elements = ui_elements(hierarchy)
         packages = {node["package"] for node in elements if node.get("package")}
         if not elements:
@@ -904,7 +910,8 @@ def _require_storage_defaults(port: int, key: str, *, shared_exchange: bool = Fa
 def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
              peer_payload: dict | None = None, rust_source: Path | None = None,
              adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False,
-             universal_api28: bool = False, expected_runtime_abi: str = "x86_64") -> dict:
+             universal_api28: bool = False, expected_runtime_abi: str = "x86_64",
+             exercise_apk36_recovery: bool = False) -> dict:
     """Install and exercise the actual APK through its normal UI and loopback REST.
 
     The caller owns a fresh disposable guest. Long screen-off observation is an
@@ -930,7 +937,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
     screen_substage = None
     post_failure_ui = None
     primary_ui_observation = None
-    ui = ProductionUi(command)
+    ui = ProductionUi(command, exercise_apk36_recovery=exercise_apk36_recovery)
     ui_path = ui.path
     inspect, find, click, wait_state = ui.inspect, ui.find, ui.click, ui.wait_state
 
@@ -1172,10 +1179,19 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         use_focused_window = (api == 36 and universal_api28 and expected_runtime_abi == "x86_64"
                               and payload.get("origin") == "github-actions"
                               and payload["buildIdentity"]["channel"] == "nightly")
+        if exercise_apk36_recovery and not use_focused_window:
+            raise RuntimeError("Recovery replay requires the hosted API 36 Nightly proof inputs")
+
+        def wait_initial_state(expected):
+            timeout = 3 if exercise_apk36_recovery and not ui.focused_window_fallback else 90
+            return wait_state(expected, timeout=timeout)
+
         try:
-            _wait_for_initial_controls(wait_state, diagnostic_shell, relaunch_initial_activity,
+            _wait_for_initial_controls(wait_initial_state, diagnostic_shell, relaunch_initial_activity,
                 recovery, observed_hierarchy=lambda: ui.hierarchy_owner,
                 enable_focused_window=enable_focused_window if use_focused_window else None)
+            if exercise_apk36_recovery and not ui.focused_window_used:
+                raise RuntimeError("Recovery replay did not exercise the focused-window path")
         finally:
             if recovery.get("attempted"):
                 if ui.focused_window_fallback:

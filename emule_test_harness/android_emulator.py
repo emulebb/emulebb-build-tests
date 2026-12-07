@@ -549,7 +549,8 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                 apk_source_sha: str | None = None, apk_manifest_sha256: str | None = None,
                 apk_manifest_name: str | None = None, apk_soak_seconds: int = 0,
                 apk_peer_manifest_sha256: str | None = None, apk_rust_source: Path | None = None,
-                expected_cert_sha256: str | None = None, universal_api28: bool = False) -> Path:
+                expected_cert_sha256: str | None = None, universal_api28: bool = False,
+                exercise_apk36_recovery: bool = False) -> Path:
     """Boot one fresh guest in an isolated container and stop only owned resources."""
     if (platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0
             or not Path("/.dockerenv").is_file() or {name for _, name in socket.if_nameindex()} != {"lo"}):
@@ -567,6 +568,8 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         raise ValueError("Universal API 28 qualification requires a selected signed APK")
     if type(apk_soak_seconds) is not int or not 0 <= apk_soak_seconds <= 7 * 86400:
         raise ValueError("APK observation must be bounded to at most seven days")
+    if exercise_apk36_recovery and (api != 36 or not universal_api28 or apk_source_sha is None):
+        raise ValueError("Recovery replay requires the API 36 guest and signed APK")
     if apk_soak_seconds and apk_source_sha is None:
         raise ValueError("APK observation requires an admitted APK")
     apk_payload, peer_payload = None, None
@@ -710,7 +713,8 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             value["apk"] = exercise(command, apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,
                                     peer_payload=peer_payload, rust_source=apk_rust_source, adb=adb, child=child,
                                     qualify_file_links=not older_apk, universal_api28=universal_api28,
-                                    expected_runtime_abi="x86_64")
+                                    expected_runtime_abi="x86_64",
+                                    exercise_apk36_recovery=exercise_apk36_recovery)
             value["applicationQualification"] = scope
         value["status"] = "passed"
         value["phase"] = "complete"

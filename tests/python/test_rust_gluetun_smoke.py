@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
+import sqlite3
 import subprocess
 import sys
 import urllib.request
@@ -10,14 +12,47 @@ from pathlib import Path
 import pytest
 
 
-def load_module():
-    script = Path(__file__).resolve().parents[2] / "scripts" / "smoke-rust-gluetun.py"
-    spec = importlib.util.spec_from_file_location("rust_gluetun_smoke_under_test", script)
+def load_module(name: str = "smoke-rust-gluetun"):
+    script = Path(__file__).resolve().parents[2] / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_") + "_under_test", script)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:
+    module = load_module("smoke-rust-gluetun-controlled")
+    row = "41: tun0 inet 10.77.0.241/24 scope global tun0\n"
+    replies = iter((row, row * 2, ""))
+    monkeypatch.setattr(module, "docker", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, next(replies), ""))
+    assert module.tunnel_identity("owned") == (41, "10.77.0.241")
+    assert module.tunnel_identity("owned") is None
+    assert module.tunnel_identity("owned") is None
+
+
+def test_clearing_the_controlled_snapshot_preserves_initialization(tmp_path: Path) -> None:
+    module = load_module("smoke-rust-gluetun-controlled")
+    database = tmp_path / "fixture.db"
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            CREATE TABLE discovery_initialization(domain, status);
+            INSERT INTO discovery_initialization VALUES ('kad', 'initialized');
+            CREATE TABLE kad_routing_contacts(node_id);
+            INSERT INTO kad_routing_contacts VALUES ('fixture');
+            CREATE TABLE kad_bootstrap_endpoints(endpoint);
+            INSERT INTO kad_bootstrap_endpoints VALUES ('fixture');
+            CREATE TABLE kad_routing_revision(id, revision);
+            INSERT INTO kad_routing_revision VALUES (1, 7);
+        """)
+    module.check_snapshot(database)
+    module.check_snapshot(database, clear=True)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT status FROM discovery_initialization WHERE domain='kad'").fetchone() == ("initialized",)
+        assert connection.execute("SELECT revision FROM kad_routing_revision").fetchone() == (8,)
+        assert not connection.execute("SELECT * FROM kad_routing_contacts").fetchall()
+        assert not connection.execute("SELECT * FROM kad_bootstrap_endpoints").fetchall()
 
 
 def test_zero_packets_are_not_inferred_from_timeout_exit_code() -> None:
@@ -67,6 +102,115 @@ def test_sha256_file(tmp_path: Path) -> None:
     payload.write_bytes(b"same-image-input")
 
     assert module.sha256_file(payload) == hashlib.sha256(b"same-image-input").hexdigest()
+
+
+def test_legacy_provider_smoke_loads_the_archive(monkeypatch):
+    module = load_module()
+    calls = []
+    monkeypatch.setattr(module, "docker", lambda *args, **_: calls.append(args))
+    archive = Path("historical.oci.tar")
+    module.prepare_images(archive, "example/daemon:historical", None)
+    assert calls == [("load", "--input", str(archive)), ("image", "inspect", "example/daemon:historical")]
+
+
+@pytest.fixture
+def provider_authority():
+    module = load_module().gluetun_release_evidence
+    authority = {
+        "schema": module.AUTHORITY_SCHEMA, "provider": "hide.me", "transport": "openvpn",
+        "releaseVersion": "0.1.0-beta.2.nightly.20261206.g1881bf51", "sourceSha": "a" * 40,
+        "platform": "linux/amd64", "image": module.PUBLIC_IMAGE + "sha256:" + "b" * 64,
+        "imageConfigDigest": "sha256:" + "c" * 64,
+        "gluetunImage": "qmcgaw/gluetun:v3.41.3@sha256:" + "d" * 64, "dnsEndpoint": "9.9.9.9:53",
+        **{name: str(index) * 64 for index, name in enumerate(module.AUTHORITY_DIGESTS, 1)},
+    }
+    return module, module.check_authority(authority)
+
+
+@pytest.mark.parametrize("matches_config", [True, False])
+def test_release_provider_pulls_the_exact_platform_before_compose(monkeypatch, provider_authority, matches_config):
+    module = load_module()
+    _, authority = provider_authority
+    image = authority["image"].replace("ghcr.io", "127.0.0.1:32779")
+    calls = []
+
+    def docker(*args, **_):
+        calls.append(args)
+        config = authority["imageConfigDigest"] if matches_config else "sha256:" + "0" * 64
+        return subprocess.CompletedProcess(args, 0, stdout=config + "\n")
+
+    monkeypatch.setattr(module, "docker", docker)
+    if matches_config:
+        module.prepare_images(Path("exact.oci.tar"), image, authority)
+    else:
+        with pytest.raises(RuntimeError, match="reviewed release OCI config"):
+            module.prepare_images(Path("exact.oci.tar"), image, authority)
+    expected = [
+        ("pull", "--platform", "linux/amd64", image),
+        ("image", "inspect", "--platform", "linux/amd64", "--format", "{{.Id}}", image),
+    ]
+    if matches_config:
+        expected.append(("pull", "--platform", "linux/amd64", authority["gluetunImage"]))
+    assert calls == expected
+
+
+@pytest.mark.parametrize("change", [None, {"archive_sha256": "a" * 64}, {"compose_sha256": "a" * 64},
+                                    {"image": "ghcr.io/emulebb/emulebb-rust:nightly"},
+                                    {"image": "127.0.0.1:99999/emulebb/emulebb-rust@" + "sha256:" + "b" * 64},
+                                    {"gluetun_image": "qmcgaw/gluetun:latest"},
+                                    {"dns": "1.1.1.1:53"}, {"has_override": True}])
+def test_provider_release_inputs_require_exact_bundle_image_and_dns(provider_authority, change):
+    module, authority = provider_authority
+    values = {
+        "archive_sha256": authority["archiveSha256"], "compose_sha256": authority["composeSha256"],
+        "image": authority["image"].replace("ghcr.io", "127.0.0.1:32779"),
+        "gluetun_image": authority["gluetunImage"], "dns": authority["dnsEndpoint"], "has_override": False,
+    }
+    if change is None:
+        module.verify_inputs(authority, **values)
+    else:
+        with pytest.raises(ValueError, match="exact release archive"):
+            module.verify_inputs(authority, **{**values, **change})
+
+
+@pytest.mark.parametrize("field,value", [(None, None), ("sourceRevision", "e" * 40),
+                                         ("platform", "arm64"), ("build", "debug")])
+def test_provider_release_depends_on_running_app_identity(provider_authority, field, value):
+    module, authority = provider_authority
+    app = {"name": "eMuleBB", "apiVersion": "v1", "version": authority["releaseVersion"], "build": "release",
+           "sourceRevision": authority["sourceSha"], "platform": "x64", "lifecycle": {"state": "running"}}
+    args = {"image_id": authority["imageConfigDigest"], "platform": "linux/amd64"}
+    if field is None:
+        module.verify_app(authority, **args, app=app)
+        with pytest.raises(RuntimeError, match="OCI config"):
+            module.verify_app(authority, **{**args, "image_id": "sha256:" + "0" * 64}, app=app)
+    else:
+        with pytest.raises(RuntimeError, match="exact release daemon"):
+            module.verify_app(authority, **args, app={**app, field: value})
+
+
+@pytest.mark.parametrize("fault", [None, {"offTunnelPacketCount": 1}, {"offTunnelPacketCount": False},
+                                    {"releaseIdentityVerified": False}, {"cleanTeardown": False},
+                                    {"captureSensorPositive": False}, {"recoveryAccounting": {"passed": False}}])
+def test_public_provider_receipt_checks_live_results_and_allowlists_output(provider_authority, fault):
+    module, authority = provider_authority
+    private = {
+        **dict.fromkeys(module.PRIVATE_CHECKS, True), "status": "passed", "offTunnelPacketCount": 0,
+        "gluetunImage": authority["gluetunImage"], "freshComposeProfileDns": authority["dnsEndpoint"],
+        "releaseIdentityVerified": True, "tunnelFailureAccounting": {"passed": True},
+        "recoveryAccounting": {"passed": True, "endpoint": "private-must-not-leak"},
+        "preFailureStatus": {"host": "private-must-not-leak"},
+        "compose": "/private/private-must-not-leak", "offTunnelPcap": "private-must-not-leak.pcap",
+    }
+    if fault:
+        with pytest.raises(RuntimeError, match="routed traffic, isolation, recovery and clean teardown"):
+            module.public_receipt(authority, {**private, **fault})
+    else:
+        proof = module.public_receipt(authority, private)
+        assert "private-must-not-leak" not in json.dumps(proof)
+        assert set(proof) == set(authority) | {"status", "checks", "offTunnelPacketCount"}
+        assert proof["schema"] == module.PROOF_SCHEMA
+        assert proof["offTunnelPacketCount"] == 0
 
 
 def test_isolated_gluetun_compose_is_pinned_and_secret_safe() -> None:
