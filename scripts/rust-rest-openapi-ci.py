@@ -1763,7 +1763,8 @@ def run_settings_cli_phase(executable: Path, profile: Path, rust_repo: Path) -> 
     backends = json.dumps(list(reversed(backend_default)), separators=(",", ":"))
     if command("set", "network.nat.backendOrder", backends) != "" or command("get", "network.nat.backendOrder") != backends:
         raise RuntimeError("Offline list values did not use one inline JSON argument")
-    if command("reset", "network.nickname") != "" or command("get", "network.nickname") != "https://emulebb.github.io":
+    nickname_default = defaults["network"]["nickname"]["value"]
+    if command("reset", "network.nickname") != "" or command("get", "network.nickname") != nickname_default:
         raise RuntimeError("Offline reset did not select the compiled default")
     before = snapshot()
     if before[0] != 5:
