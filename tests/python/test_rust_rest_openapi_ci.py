@@ -87,9 +87,11 @@ def test_request_body_limit_phase_exercises_boundaries_without_retaining_inputs(
 
     assert result["status"] == "passed" and result["settingsUnchanged"] is True
     assert len(result["cases"]) == len(validated) == len(expected)
-    assert [len(calls[index][2]["raw_body"]) for index in (2, 3, 7, 8)] == [
-        1_048_576, 1_048_577, 262_144, 262_145,
-    ]
+    assert [len(calls[index][2]["raw_body"]) for index in (2, 7)] == [1_048_576, 262_144]
+    header_rejections = [(3, 1_048_577), (4, 1_048_577), (8, 262_145)]
+    for index, size in header_rejections:
+        assert calls[index][2]["raw_body"] is None
+        assert calls[index][2]["extra_headers"] == {"Content-Length": str(size), "Expect": "100-continue"}
     assert [calls[index][2]["api_key"] for index in (3, 4)] == [module.API_KEY, None]
     assert calls[5][1] == "/api/v1/friends/" + "ab" * 16
     assert calls[5][2]["method"] == "DELETE" and calls[5][2]["raw_body"] == b"{}"
@@ -558,7 +560,8 @@ def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(friend_fi
     stopped = []
     ports = iter(range(24001, 24020))
 
-    def write_profile(profile, **kwargs):
+    def write_profile(profile, *, runtime_server_endpoint, p2p_ip, **kwargs):
+        assert runtime_server_endpoint == f"{p2p_ip}:24001"
         profile.mkdir(parents=True)
         with closing(sqlite3.connect(database)) as source:
             with closing(sqlite3.connect(profile / module.rust_metadata.RUST_PROFILE_METADATA_FILE)) as target:
@@ -576,6 +579,7 @@ def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(friend_fi
         raise RuntimeError("Daemon launch failed")
 
     package = SimpleNamespace(_available_unique_port=lambda *args, **kwargs: next(ports),
+                              _reserve_runtime_server_endpoint=lambda _, address: f"{address}:{next(ports)}",
                               _write_profile=write_profile, _start_daemon=fail_start,
                               _shutdown_or_stop=lambda base, process: stopped.append(process))
     monkeypatch.setattr(module, "load_script_module", lambda *args: package)

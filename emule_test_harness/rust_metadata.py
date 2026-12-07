@@ -937,6 +937,11 @@ def seed_search_observation_fixture(rust_repo: Path, db_path: Path) -> dict[str,
                     "INSERT INTO search_result_observations(session_id,claim_id,observation_id,first_seen_at_s,last_seen_at_s,observation_count) "
                     "VALUES(?,?,?,?,?,1)", (session, claim, observation, last, last),
                 )
+                if complete is not None:
+                    connection.execute(
+                        "INSERT INTO search_result_source_evidence(session_id,claim_id,observation_id) VALUES(?,?,?)",
+                        (session, claim, observation),
+                    )
                 connection.execute(
                     "INSERT INTO search_name_reporters(session_id,claim_id,normalized_name,reporter_endpoint,unknown_origin,"
                     "quality_useful,quality_sources,quality_complete_sources,quality_rating) VALUES(?,?,?,'192.0.2.10:4661','',1,?,?,0)",
