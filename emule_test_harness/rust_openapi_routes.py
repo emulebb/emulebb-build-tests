@@ -9,9 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-import yaml
-
 from .paths import get_required_emule_workspace_root
+from .rust_openapi_yaml import read_openapi_yaml
 from .rust_rest_contract import (
     REST_CONTRACT_VERSION,
     REST_CONTRACT_VERSION_HEADER,
@@ -795,7 +794,7 @@ def settings_section_resource_response_drift(
 ) -> tuple[SettingsSectionResourceResponseDrift, ...]:
     """Returns Settings section resources whose documented response is not a closed named DTO."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     responses = components.get("responses", {}) if isinstance(components, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
@@ -944,7 +943,7 @@ def schema_is_closed_object(schema: object) -> bool:
 def openapi_operation_metadata_drift(openapi_yaml: Path) -> tuple[OperationMetadataDrift, ...]:
     """Returns OpenAPI operations missing stable generator-facing metadata."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[OperationMetadataDrift] = []
     operation_ids: dict[str, Route] = {}
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -997,7 +996,7 @@ def openapi_operation_metadata_drift(openapi_yaml: Path) -> tuple[OperationMetad
 def openapi_tag_taxonomy_drift(openapi_yaml: Path) -> tuple[TagTaxonomyDrift, ...]:
     """Returns OpenAPI tag taxonomy drift for generator/client grouping."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[TagTaxonomyDrift] = []
     declared_tags: set[str] = set()
     tag_items = document.get("tags", []) if isinstance(document, dict) else []
@@ -1045,7 +1044,7 @@ def openapi_tag_taxonomy_drift(openapi_yaml: Path) -> tuple[TagTaxonomyDrift, ..
 def openapi_component_ref_drift(openapi_yaml: Path) -> tuple[ComponentRefDrift, ...]:
     """Returns OpenAPI $refs that are external, non-component, or unresolved."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ComponentRefDrift] = []
     for source, reference in openapi_refs(document):
         if not isinstance(reference, str):
@@ -1109,7 +1108,7 @@ def openapi_pointer_exists(document: object, reference: str) -> bool:
 def openapi_parameter_metadata_drift(openapi_yaml: Path) -> tuple[ParameterMetadataDrift, ...]:
     """Returns parameters missing explicit generator-facing metadata."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ParameterMetadataDrift] = []
     components = document.get("components", {}) if isinstance(document, dict) else {}
     component_parameters = components.get("parameters", {}) if isinstance(components, dict) else {}
@@ -1142,7 +1141,7 @@ def openapi_parameter_metadata_drift(openapi_yaml: Path) -> tuple[ParameterMetad
 def openapi_parameter_ref_drift(openapi_yaml: Path) -> tuple[ParameterRefDrift, ...]:
     """Returns path/operation parameters that bypass shared parameter components."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ParameterRefDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
         if not isinstance(path_item, dict):
@@ -1198,7 +1197,7 @@ def openapi_schema_component_drift(
 ) -> tuple[SchemaComponentDrift, ...]:
     """Returns shared schema components with incomplete generator-facing shape."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
     responses = components.get("responses", {}) if isinstance(components, dict) else {}
@@ -2838,7 +2837,7 @@ def append_download_event_schema_drift(
 def openapi_confirmation_contract_drift(openapi_yaml: Path) -> tuple[ConfirmationContractDrift, ...]:
     """Returns destructive confirmation schemas that are not explicit true sentinels."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     parameters = components.get("parameters", {}) if isinstance(components, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
@@ -3181,7 +3180,7 @@ def parameterized_query_overrides(route_metadata_rs_text: str) -> dict[Route, st
 def openapi_query_parameter_inventory(openapi_yaml: Path) -> dict[Route, tuple[str, ...]]:
     """Returns OpenAPI query parameter names for every documented route."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_parameters = document.get("components", {}).get("parameters", {})
     inventory: dict[Route, tuple[str, ...]] = {}
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3202,7 +3201,7 @@ def openapi_query_parameter_inventory(openapi_yaml: Path) -> dict[Route, tuple[s
 def openapi_path_parameter_drift(openapi_yaml: Path) -> tuple[PathParameterDrift, ...]:
     """Returns OpenAPI path-template parameters that are missing, extra, or not required."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_parameters = document.get("components", {}).get("parameters", {})
     drift: list[PathParameterDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3315,7 +3314,7 @@ def parameterized_body_field_returns(route_body_metadata_rs_text: str) -> dict[R
 def openapi_body_field_inventory(openapi_yaml: Path) -> dict[Route, tuple[str, ...]]:
     """Returns top-level JSON request body fields for documented routes."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     schemas = document.get("components", {}).get("schemas", {})
     inventory: dict[Route, tuple[str, ...]] = {}
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3335,7 +3334,7 @@ def openapi_body_field_inventory(openapi_yaml: Path) -> dict[Route, tuple[str, .
 def openapi_request_body_metadata_drift(openapi_yaml: Path) -> tuple[RequestBodyMetadataDrift, ...]:
     """Returns request bodies that are ambiguous for JSON-only native clients."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     schemas = components.get("schemas", {}) if isinstance(components, dict) else {}
     drift: list[RequestBodyMetadataDrift] = []
@@ -3413,7 +3412,7 @@ def openapi_request_body_metadata_drift(openapi_yaml: Path) -> tuple[RequestBody
 def openapi_response_header_drift(openapi_yaml: Path) -> tuple[ResponseHeaderDrift, ...]:
     """Returns documented native responses missing the contract-version header."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_responses = document.get("components", {}).get("responses", {}) or {}
     drift: list[ResponseHeaderDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3438,7 +3437,7 @@ def openapi_response_header_drift(openapi_yaml: Path) -> tuple[ResponseHeaderDri
 def openapi_response_component_drift(openapi_yaml: Path) -> tuple[ResponseComponentDrift, ...]:
     """Returns shared response components that weaken client-facing metadata."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
     component_responses = components.get("responses", {}) if isinstance(components, dict) else {}
     drift: list[ResponseComponentDrift] = []
@@ -3507,7 +3506,7 @@ def openapi_response_component_drift(openapi_yaml: Path) -> tuple[ResponseCompon
 def openapi_success_response_drift(openapi_yaml: Path) -> tuple[SuccessResponseDrift, ...]:
     """Returns absent, inline, or schema-less declared success responses."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     component_responses = document.get("components", {}).get("responses", {}) or {}
     drift: list[SuccessResponseDrift] = []
     for path, path_item in (document.get("paths", {}) or {}).items():
@@ -3579,7 +3578,7 @@ def response_component_has_media_schema(component: object) -> bool:
 def openapi_auth_drift(openapi_yaml: Path) -> tuple[AuthDrift, ...]:
     """Returns native OpenAPI auth contract gaps for the global X-API-Key surface."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[AuthDrift] = []
     security = document.get("security", []) or []
     has_global_api_key = any(
@@ -3644,7 +3643,7 @@ def openapi_auth_drift(openapi_yaml: Path) -> tuple[AuthDrift, ...]:
 def openapi_error_response_drift(openapi_yaml: Path) -> tuple[ErrorResponseDrift, ...]:
     """Returns native OpenAPI gaps in shared ErrorResponse references."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ErrorResponseDrift] = []
     error_response = (
         document.get("components", {})
@@ -3727,7 +3726,7 @@ def openapi_error_response_drift(openapi_yaml: Path) -> tuple[ErrorResponseDrift
 def openapi_method_not_allowed_drift(openapi_yaml: Path) -> tuple[MethodNotAllowedDrift, ...]:
     """Returns native OpenAPI gaps in the 405 MethodNotAllowedResponse contract."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[MethodNotAllowedDrift] = []
     method_not_allowed = (
         document.get("components", {})
@@ -3783,7 +3782,7 @@ def openapi_contract_version_drift(
 ) -> tuple[ContractVersionDrift, ...]:
     """Returns Rust/OpenAPI version-value drift from the shared harness constant."""
 
-    document = yaml.safe_load(openapi_yaml.read_text(encoding="utf-8")) or {}
+    document = read_openapi_yaml(openapi_yaml) or {}
     drift: list[ContractVersionDrift] = []
     rust_version = rust_contract_version(responses_rs)
     if rust_version is None:
