@@ -265,10 +265,30 @@ def test_selected_download_source_routes_and_rows_use_decimal_source_id(selected
             validate_openapi_schema(document, parameter["schema"], value)
 
     prefix = "/downloads/{id}/sources/{sourceId}"
-    for suffix in ("", "/operations/browse", "/operations/browse/{searchId}",
+    for suffix in ("", "/operations/browse", "/operations/browse/{browseId}",
                    "/operations/add-friend", "/operations/remove-friend",
                    "/operations/remove", "/operations/ban", "/operations/unban"):
         assert {"$ref": parameter_ref} in document["paths"][prefix + suffix]["parameters"]
+
+
+def test_peer_browse_contract_shares_exact_unsigned_ids(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    parameter = document["components"]["parameters"]["PeerBrowseId"]
+    identity = {"$ref": "#/components/schemas/PeerBrowseId"}
+    assert parameter["name"] == "browseId"
+    assert parameter["schema"] == identity
+    for path in ("/peers/{peerId}", "/downloads/{id}/sources/{sourceId}"):
+        parameters = document["paths"][path + "/operations/browse/{browseId}"]["parameters"]
+        assert {"$ref": "#/components/parameters/PeerBrowseId"} in parameters
+    for name in ("PeerBrowseStart", "PeerBrowsePage"):
+        payload = openapi_schema_component(document, name)
+        assert "browseId" in payload["required"]
+        assert payload["properties"]["browseId"] == identity
+    for valid in ("1", "9223372036854775808", "18446744073709551615"):
+        validate_openapi_schema(document, identity, valid)
+    for invalid in ("0", "01", "1\n", "18446744073709551616", "9" * 20, 1):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, identity, invalid)
 
 
 def test_selected_category_mutations_document_conflict_and_committed_failure(selected_rust_openapi):

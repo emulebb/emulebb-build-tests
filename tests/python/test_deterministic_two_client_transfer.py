@@ -278,8 +278,8 @@ def test_observe_native_peer_browse_matches_endpoint_and_fixture(
     replies = iter([
         [{**endpoint, "port": 4663, "id": "2"},
          {**endpoint, "viewSharedFiles": disconnected, "id": "3"}, endpoint],
-        {"searchId": "7"},
-        {"searchId": "7", "status": "complete", "total": 1, "files": [fixture]},
+        {"browseId": "7"},
+        {"browseId": "7", "status": "complete", "total": 1, "files": [fixture]},
     ])
     calls = []
 

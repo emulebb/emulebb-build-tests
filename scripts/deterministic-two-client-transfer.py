@@ -3134,17 +3134,17 @@ def observe_native_peer_browse(
     source = live_common.wait_for(eligible_source, 30, 0.1, "native browse source")
     path = f"{sources}/{source['id']}/operations/browse"
     started = response_payload(rest_smoke.http_request(base_url, path, method="POST", api_key=api_key), 200)
-    search_id = started.get("searchId") if isinstance(started, dict) else None
-    if not isinstance(search_id, str) or not search_id.isascii() or not search_id.isdecimal():
+    browse_id = started.get("browseId") if isinstance(started, dict) else None
+    if not isinstance(browse_id, str) or not browse_id.isascii() or not browse_id.isdecimal():
         raise RuntimeError("Rust did not return a peer browse identifier")
 
     def fetch_page(offset: int) -> dict[str, object]:
         query = "limit=200"
         if offset:
             query += f"&offset={offset}"
-        result = rest_smoke.http_request(base_url, f"{path}/{search_id}?{query}", api_key=api_key)
+        result = rest_smoke.http_request(base_url, f"{path}/{browse_id}?{query}", api_key=api_key)
         page = response_payload(result, 200)
-        if not isinstance(page, dict) or page.get("searchId") != search_id:
+        if not isinstance(page, dict) or page.get("browseId") != browse_id:
             raise RuntimeError("Peer browse page has a different request identity")
         return page
 
@@ -3166,7 +3166,7 @@ def observe_native_peer_browse(
         raise RuntimeError("Native peer browse did not return a file list")
     if expected_catalog is not None:
         verify_native_browse_catalog(fetch_page, page, expected_catalog)
-        return {"status": page["status"], "searchId": search_id, "userHash": source.get("userHash"),
+        return {"status": page["status"], "browseId": browse_id, "userHash": source.get("userHash"),
                 "total": page["total"], "verifiedCatalog": True,
                 "elapsedSecondsIncludingPaging": round(time.monotonic() - started_at, 3)}
     matches = [
@@ -3176,7 +3176,7 @@ def observe_native_peer_browse(
     ]
     if len(matches) != 1:
         raise RuntimeError("Native peer browse did not list exactly one matching fixture")
-    report = {"status": page["status"], "searchId": search_id, "userHash": source.get("userHash"),
+    report = {"status": page["status"], "browseId": browse_id, "userHash": source.get("userHash"),
               "total": page["total"], "file": matches[0]}
     if disconnected:
         report["disconnectedAtStart"] = True

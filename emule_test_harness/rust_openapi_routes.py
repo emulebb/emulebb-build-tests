@@ -111,6 +111,7 @@ def _search_size_pattern() -> str:
 
 
 SEARCH_SIZE_PATTERN = _search_size_pattern()
+PEER_BROWSE_ID_PATTERN = SEARCH_SIZE_PATTERN.replace("^(?:0|", "^(?:", 1)
 SEARCH_SIZE_REF = {"$ref": "#/components/schemas/SearchSizeBytes"}
 NULLABLE_SEARCH_SIZE = [SEARCH_SIZE_REF, {"type": "null"}]
 SEARCH_METHOD_VALUES = ("automatic", "server", "global", "kad")
@@ -1262,6 +1263,15 @@ def openapi_schema_component_drift(
     ):
         if component in schemas:
             assert_decimal_id_schema(drift, component, schemas[component], label)
+    if "PeerBrowseId" in schemas:
+        browse_id = schemas["PeerBrowseId"]
+        if (not isinstance(browse_id, dict) or browse_id.get("type") != "string"
+                or browse_id.get("minLength") != 1 or browse_id.get("maxLength") != 20
+                or browse_id.get("pattern") != PEER_BROWSE_ID_PATTERN
+                or browse_id.get("x-maximumDecimalValue") != SEARCH_SIZE_MAXIMUM):
+            drift.append(SchemaComponentDrift(
+                "PeerBrowseId", "peer browse ID must be a canonical positive unsigned 64-bit decimal string",
+            ))
     if LIBRARY_UPLOAD_PRIORITY_COMPONENT in schemas:
         assert_priority_enum_schema(
             drift,

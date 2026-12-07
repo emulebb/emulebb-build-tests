@@ -295,17 +295,18 @@ def test_diagnostic_bundle_contract_body_uses_minimum_bounded_capture() -> None:
     }
 
 
-def test_rust_download_source_browse_probe_round_trips_its_path() -> None:
+def test_rust_peer_browse_probes_round_trip_their_paths() -> None:
     module = rust_rest_conformance.load_rest_smoke_module()
-    operation = "getDownloadSourceBrowse"
-    path = "/downloads/{id}/sources/{sourceId}/operations/browse/{searchId}"
-
-    concrete = module.concrete_contract_path(path, operation)
-
     missing = rust_rest_conformance.RUST_MISSING_DOWNLOAD_ID
-    assert concrete == f"/api/v1/downloads/{missing}/sources/{missing}/operations/browse/123"
-    assert module.normalize_contract_path_for_openapi(concrete) == path
-    assert module.REST_CONTRACT_EXPECTED_ERROR_STATUSES[operation] == (404,)
+    for operation, template, concrete in (
+        ("getDownloadSourceBrowse", "/downloads/{id}/sources/{sourceId}", f"/downloads/{missing}/sources/{missing}"),
+        ("getKnownPeerBrowse", "/peers/{peerId}", f"/peers/{missing}"),
+    ):
+        path = template + "/operations/browse/{browseId}"
+        target = module.concrete_contract_path(path, operation)
+        assert target == "/api/v1" + concrete + "/operations/browse/123"
+        assert module.normalize_contract_path_for_openapi(target) == path
+        assert module.REST_CONTRACT_EXPECTED_ERROR_STATUSES[operation] == (404,)
 
 
 def test_library_point_probes_have_valid_bodies_and_require_missing_hash_response() -> None:

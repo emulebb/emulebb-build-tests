@@ -58,7 +58,8 @@ def load_rest_smoke_module(openapi_path: Path | None = None) -> Any:
 
     def rust_concrete_path(path: str, operation_id: str) -> str:
         concrete = concrete_path(path.replace("{serverId}", RUST_MISSING_DOWNLOAD_ID)
-                                 .replace("{peerId}", RUST_MISSING_DOWNLOAD_ID), operation_id).replace("{resultId}", RUST_MISSING_DOWNLOAD_ID).replace("{categoryName}", RUST_MISSING_CATEGORY_NAME).replace("{tagName}", RUST_MISSING_TAG_NAME)
+                                 .replace("{peerId}", RUST_MISSING_DOWNLOAD_ID)
+                                 .replace("{browseId}", "123"), operation_id).replace("{resultId}", RUST_MISSING_DOWNLOAD_ID).replace("{categoryName}", RUST_MISSING_CATEGORY_NAME).replace("{tagName}", RUST_MISSING_TAG_NAME)
         return concrete.replace("{id}", RUST_MISSING_DOWNLOAD_ID) if path.startswith(("/downloads/", "/library/roots/")) else concrete
 
     def rust_normalize_path(path: str) -> str:
@@ -69,10 +70,10 @@ def load_rest_smoke_module(openapi_path: Path | None = None) -> Any:
         path = path.replace(f"/library/tags/{RUST_MISSING_TAG_NAME}", "/library/tags/{tagName}")
         path = path.replace(f"/library/ignores/defaults/{smoke.REST_CONTRACT_IGNORE_RULE_KEY}",
                             "/library/ignores/defaults/{ruleKey}")
+        path = path.replace("/operations/browse/123", "/operations/browse/{browseId}")
         normalized = normalize_path(path.replace(f"/categories/{RUST_MISSING_CATEGORY_NAME}",
                                                  "/categories/{categoryName}"))
-        return (normalized.replace(f"/downloads/{RUST_MISSING_DOWNLOAD_ID}", "/downloads/{id}")
-                .replace("/operations/browse/123", "/operations/browse/{searchId}"))
+        return normalized.replace(f"/downloads/{RUST_MISSING_DOWNLOAD_ID}", "/downloads/{id}")
 
     def rust_contract_body(operation_id: str) -> dict[str, object] | None:
         if operation_id == "patchSettings":
