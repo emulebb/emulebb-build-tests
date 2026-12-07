@@ -244,7 +244,7 @@ def test_selected_download_source_routes_and_rows_use_decimal_source_id(selected
     assert row["properties"]["id"] == {"$ref": schema_ref}
     for value in ("1", "9007199254740993", "9223372036854775807"):
         validate_openapi_schema(document, parameter["schema"], value)
-    for value in (1, "0", "01", "-1", "1\n"):
+    for value in (1, "0", "01", "-1", "1\n", "１", "9223372036854775808", "9999999999999999999"):
         with pytest.raises(jsonschema.ValidationError):
             validate_openapi_schema(document, parameter["schema"], value)
 
@@ -2940,12 +2940,13 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
         assert operation["requestBody"]["content"]["application/json"]["schema"] == {
             "$ref": f"#/components/schemas/{component}",
         }
-    identity = openapi_schema_component(document, "DownloadId")
-    for valid in ("1", "9223372036854775807"):
-        validate_openapi_schema(document, identity, valid)
-    for invalid in ("0", "01", "1\n", 1, None, "1" * 20):
-        with pytest.raises(jsonschema.ValidationError):
-            validate_openapi_schema(document, identity, invalid)
+    for component in ("DownloadId", "SearchId"):
+        identity = openapi_schema_component(document, component)
+        for valid in ("1", "9223372036854775807"):
+            validate_openapi_schema(document, identity, valid)
+        for invalid in ("0", "01", "1\n", "１", 1, None, "9223372036854775808", "9" * 19, "1" * 20):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, identity, invalid)
 
     create = openapi_schema_component(document, "DownloadCreateRequest")
     validate_openapi_schema(document, create, {

@@ -58,7 +58,16 @@ DOWNLOAD_EVENT_REQUIRED_FIELDS = {
     "DownloadSyncResetEvent": ("epoch", "id", "reason", "type"),
 }
 DOWNLOAD_ID_COMPONENT = "DownloadId"
-DECIMAL_ID_PATTERN = r"^[1-9][0-9]{0,18}(?![\s\S])"
+# The native route parsers accept canonical positive SQLite signed row IDs.
+DECIMAL_ID_PATTERN = (
+    r"^(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}"
+    r"|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}"
+    r"|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}"
+    r"|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}"
+    r"|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}"
+    r"|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}"
+    r"|922337203685477580[0-6]|9223372036854775807)(?![\s\S])"
+)
 DOWNLOAD_STATE_COMPONENT = "DownloadState"
 DOWNLOAD_STATE_VALUES = ("queued", "waiting-metadata", "downloading", "stopping", "stopped",
                          "verifying", "delivering", "completed", "removing", "failed")
@@ -1388,11 +1397,13 @@ def schema_rejects_empty_object(schema: dict[str, object]) -> bool:
 
 def assert_decimal_id_schema(drift: list[SchemaComponentDrift], component: str,
                              identity: object, label: str) -> None:
-    """Native decimal IDs keep their canonical string shape."""
+    """Native decimal IDs fit the same positive SQLite range as the route parsers."""
     if (not isinstance(identity, dict) or identity.get("type") != "string"
             or identity.get("minLength") != 1 or identity.get("maxLength") != 19
             or identity.get("pattern") != DECIMAL_ID_PATTERN):
-        drift.append(SchemaComponentDrift(component, f"{label} must be a canonical positive decimal string"))
+        drift.append(SchemaComponentDrift(
+            component, f"{label} must be a canonical positive signed 64-bit decimal string",
+        ))
 
 
 def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dict[str, object]) -> None:
