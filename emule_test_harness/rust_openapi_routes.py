@@ -38,9 +38,7 @@ PATH_LOWERCASE_MD4_PARAMETER_SCHEMAS = {
     "FileHash": "hash",
     "UserHash": "userHash",
 }
-SERVER_ID_PATTERN = r"^[1-9][0-9]*$"
 PATH_TOKEN_PARAMETER_SCHEMAS = {
-    "ServerId": ("serverId", SERVER_ID_PATTERN),
     "UploadId": ("id", r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])"),
 }
 QUERY_BOOLEAN_PARAMETER_SCHEMAS = {
@@ -1123,7 +1121,7 @@ def openapi_parameter_metadata_drift(openapi_yaml: Path) -> tuple[ParameterMetad
             append_parameter_metadata_drift(drift, source, parameter)
             append_query_numeric_parameter_schema_drift(drift, name, source, parameter)
             append_query_default_parameter_schema_drift(drift, name, source, parameter)
-            append_search_id_parameter_schema_drift(drift, name, source, parameter)
+            append_reference_id_parameter_schema_drift(drift, name, source, parameter)
             append_category_name_parameter_schema_drift(drift, name, source, parameter)
             append_path_lowercase_md4_parameter_schema_drift(drift, name, source, parameter)
             append_path_token_parameter_schema_drift(drift, name, source, parameter)
@@ -1260,6 +1258,9 @@ def openapi_schema_component_drift(
         ("SearchId", "search session ID"),
         ("ContentClaimId", "content claim ID"),
         ("ContentObservationId", "content observation ID"),
+        ("KnownPeerId", "known peer ID"),
+        ("LibraryRootId", "library root ID"),
+        ("ServerId", "server ID"),
     ):
         if component in schemas:
             assert_decimal_id_schema(drift, component, schemas[component], label)
@@ -3003,18 +3004,27 @@ def append_query_default_parameter_schema_drift(
         )
 
 
-def append_search_id_parameter_schema_drift(
+def append_reference_id_parameter_schema_drift(
     drift: list[ParameterMetadataDrift],
     component_name: str,
     source: str,
     parameter: object,
 ) -> None:
-    if component_name != "SearchId" or not isinstance(parameter, dict):
+    expected = {
+        "SearchId": ("search ID", "SearchId"),
+        "ServerId": ("server ID", "ServerId"),
+        "KnownPeerId": ("known peer ID", "KnownPeerId"),
+        "PeerBrowseId": ("peer browse ID", "PeerBrowseId"),
+        "LibraryRootId": ("library root ID", "LibraryRootId"),
+        "LibraryFileRootId": ("library file root ID", "LibraryRootId"),
+    }.get(component_name)
+    if expected is None or not isinstance(parameter, dict):
         return
-    if parameter.get("schema") != {"$ref": "#/components/schemas/SearchId"}:
+    label, schema = expected
+    if parameter.get("schema") != {"$ref": f"#/components/schemas/{schema}"}:
         drift.append(ParameterMetadataDrift(
             source=f"{source}.schema",
-            issue="search ID parameter must reference SearchId",
+            issue=f"{label} parameter must reference {schema}",
         ))
 
 

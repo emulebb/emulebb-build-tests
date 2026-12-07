@@ -271,6 +271,19 @@ def test_selected_download_source_routes_and_rows_use_decimal_source_id(selected
         assert {"$ref": parameter_ref} in document["paths"][prefix + suffix]["parameters"]
 
 
+def test_root_peer_and_server_routes_share_exact_signed_id_schemas(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    params = document["components"]["parameters"]
+    for name in ("LibraryRootId", "LibraryFileRootId", "KnownPeerId", "ServerId"):
+        resource = "LibraryRootId" if name == "LibraryFileRootId" else name
+        schema = params[name]["schema"]
+        assert schema == {"$ref": f"#/components/schemas/{resource}"}
+        validate_openapi_schema(document, schema, "9223372036854775807")
+        for invalid in ("0", "+1", "01", "1\n", "9223372036854775808", 1):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, schema, invalid)
+
+
 def test_peer_browse_contract_shares_exact_unsigned_ids(selected_rust_openapi):
     _, document = selected_rust_openapi
     parameter = document["components"]["parameters"]["PeerBrowseId"]
@@ -1185,7 +1198,7 @@ components:
         ),
         ParameterMetadataDrift(
             source="components.parameters.ServerId.schema",
-            issue="serverId path parameter pattern must match REST path-token validation",
+            issue="server ID parameter must reference ServerId",
         ),
     )
 
@@ -1201,8 +1214,7 @@ components:
       in: path
       required: true
       schema:
-        type: string
-        pattern: "^[1-9][0-9]*$"
+        $ref: "#/components/schemas/ServerId"
     DownloadSourceId:
       name: sourceId
       in: path
