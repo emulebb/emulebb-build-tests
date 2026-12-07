@@ -4370,6 +4370,27 @@ def test_selected_download_parts_are_a_bounded_independent_page(selected_rust_op
     })
 
 
+def test_selected_download_creation_routes_return_summary_receipts(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    summary = {
+        "id": "1", "hash": "a" * 32, "name": "Sample.bin", "category": None,
+        "sizeBytes": 4096, "progress": 0, "intent": "stopped", "state": "stopped",
+        "waitingReason": None, "downloadRateBytesPerSecond": 0, "observedSourceCounts": None,
+        "createdAt": 1, "updatedAt": 1, "completedAt": None,
+    }
+    envelope = {"data": summary, "meta": {"apiVersion": "v1"}}
+    for path in ("/downloads", "/searches/{searchId}/results/{resultId}/download"):
+        for status in (200, 201):
+            response = openapi_operation_response(document, "post", path, status)
+            assert ("Location" in response["headers"]) is (status == 201)
+            schema = response_json_schema(response, f"POST {path} {status}")
+            validate_openapi_schema(document, schema, envelope)
+
+    detail = openapi_operation_response(document, "get", "/downloads/{id}", 200)
+    with pytest.raises(jsonschema.ValidationError):
+        validate_openapi_schema(document, response_json_schema(detail, "GET download detail"), envelope)
+
+
 def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projection(selected_rust_openapi):
     _, document = selected_rust_openapi
     detail = {
