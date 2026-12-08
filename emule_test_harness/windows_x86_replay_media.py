@@ -17,6 +17,7 @@ from .rust_local_ed2k import file_sha256
 
 
 GUEST_TOOLS = ("python.zip", "git.zip", "deps.zip", "psutil.zip")
+GUEST_BOOTSTRAP = ("follow.py", "follow.cmd", "route.cmd")
 PRIMARY_NAMES = {
     "input.json": "INPUT.JSN", "manifest.json": "MANIFEST.JSN", "sbom.json": "SBOM.JSN",
     "contract.yaml": "CONTRACT.YML", "harness.bundle": "HARNESS.BDL", "rust.bundle": "RUST.BDL",
@@ -104,6 +105,8 @@ def main() -> None:
         parser.add_argument(f"--{flag}", required=True)
     parser.add_argument("--producer-workflow", type=Path, help="Independently selected Actions producer workflow JSON.")
     parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
+    parser.add_argument("--retained-bootstrap", action="store_true",
+                        help="Use retained guest scripts from the kit for a historical local replay.")
     args = parser.parse_args()
     for digest, length in ((args.source_sha, 40), (args.harness_sha, 40), (args.contract_sha256, 64)):
         if re.fullmatch(rf"[0-9a-f]{{{length}}}", digest) is None:
@@ -112,6 +115,8 @@ def main() -> None:
         parser.error("Hosted replay requires both the producer workflow and the manifest digest")
     if args.manifest_sha256 is not None and re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256) is None:
         parser.error("Select the full lowercase manifest digest")
+    if args.retained_bootstrap and args.producer_workflow is not None:
+        parser.error("Hosted replay requires the maintained guest scripts")
     workflow = None
     if args.producer_workflow is not None:
         workflow = json.loads(args.producer_workflow.read_text(encoding="utf-8-sig"))
@@ -135,8 +140,11 @@ def main() -> None:
         "package.zip": package, "manifest.json": package.with_name(package.name + ".manifest.json"),
         "sbom.json": package.with_suffix(".sbom.spdx.json"),
     }
-    for name in ("contract.yaml", "rust.bundle", "harness.bundle", "follow.py", "follow.cmd", "route.cmd", *GUEST_TOOLS):
+    for name in ("contract.yaml", "rust.bundle", "harness.bundle", *GUEST_TOOLS):
         files[name] = kit / name
+    bootstrap = kit if args.retained_bootstrap else Path(__file__).resolve().parents[1] / "scripts" / "windows-x86-replay"
+    for name in GUEST_BOOTSTRAP:
+        files[name] = bootstrap / name
     hashes = {name: file_sha256(path) for name, path in files.items()}
     if args.manifest_sha256 is not None and hashes["manifest.json"] != args.manifest_sha256:
         raise ValueError("Windows x86 manifest differs from the independently selected digest")
@@ -168,7 +176,8 @@ def main() -> None:
     staging.rename(output)
     result = dict(spec, isoSha256=file_sha256(output), status="verified-media-only",
                   packageOrigin=manifest["origin"], producerWorkflow=workflow,
-                  wow64Version=expected_version, tools={name: hashes[name] for name in GUEST_TOOLS})
+                  wow64Version=expected_version, tools={name: hashes[name] for name in GUEST_TOOLS},
+                  bootstrap={name: hashes[name] for name in GUEST_BOOTSTRAP})
     with receipt.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")
     print(receipt)

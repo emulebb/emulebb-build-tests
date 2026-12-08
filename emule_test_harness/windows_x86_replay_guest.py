@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import json
 from pathlib import Path
 import re
@@ -43,14 +43,15 @@ def _checked_base(qemu_img: Path, disk: Path, receipt: Path) -> None:
         raise ValueError("Expected the standalone cold-checked Windows base")
 
 
-def _power_down(port: int, name: str) -> None:
+@contextmanager
+def _replay_monitor(port: int, name: str):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as connection, connection.makefile("rwb") as stream:
         greeting = json.loads(stream.readline())
         if "QMP" not in greeting:
             raise RuntimeError("Replay port did not respond with a QMP greeting")
 
-        def call(command: str):
-            request = {"execute": command, "id": command}
+        def call(command: str, **arguments):
+            request = {"execute": command, "id": command, "arguments": arguments}
             stream.write(json.dumps(request).encode("ascii") + b"\n")
             stream.flush()
             for raw in stream:
@@ -64,7 +65,58 @@ def _power_down(port: int, name: str) -> None:
         call("qmp_capabilities")
         if call("query-name")["name"] != name:
             raise RuntimeError("Replay QMP belongs to another guest")
+        yield call
+
+
+def _power_down(port: int, name: str) -> None:
+    with _replay_monitor(port, name) as call:
         call("system_powerdown")
+
+
+def control_main() -> int:
+    """Inspect or operate the exact disposable replay selected by its receipt."""
+    parser = argparse.ArgumentParser(description=control_main.__doc__)
+    parser.add_argument("state", type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument("operation", choices=("status", "screen", "launch", "approve-elevation", "powerdown"))
+    parser.add_argument("--drive", choices=("d", "e", "f"), default="d")
+    args = parser.parse_args()
+    output = get_workspace_output_root().resolve(strict=True)
+    if args.state.name != "running.json" or not args.state.is_relative_to(output):
+        parser.error("Select the replay launcher receipt under the workspace output root")
+    state = json.loads(args.state.read_bytes())
+    if (not re.fullmatch(r"emulebb-phase2-win10x86-[0-9a-f]{8}", state["name"])
+            or state["restrictedNetworking"] is not True or state["installerIsoAttached"] is not False
+            or not re.fullmatch(r"[0-9a-f]{64}", state["replayIsoSha256"])):
+        parser.error("Select an isolated Windows x86 replay guest")
+    if (args.state.parent / "runtime-exit.json").exists():
+        parser.error("The selected guest already exited")
+    with _replay_monitor(state["qmpPort"], state["name"]) as call:
+        def press(*keys: str) -> None:
+            call("send-key", keys=[{"type": "qcode", "data": key} for key in keys], **{"hold-time": 80})
+            time.sleep(0.2)
+
+        if args.operation == "status":
+            print(json.dumps(call("query-status")))
+        elif args.operation == "screen":
+            image = args.state.parent / "guest-screen.png"
+            call("screendump", filename=str(image), format="png")
+            print(image)
+        elif args.operation == "launch":
+            press("meta_l", "r")
+            time.sleep(3)
+            press("ctrl", "a")
+            # The optical disc carries the only commands accepted by this controller.
+            command = f"cmd /c {args.drive}:\\route.cmd && {args.drive}:\\follow.cmd"
+            punctuation = {" ": ("spc",), "/": ("slash",), ":": ("shift", "semicolon"),
+                           "\\": ("backslash",), ".": ("dot",), "&": ("shift", "7")}
+            for character in command:
+                press(*punctuation.get(character, (character,)))
+            press("ctrl", "shift", "ret")
+        elif args.operation == "approve-elevation":
+            press("alt", "y")
+        else:
+            call("system_powerdown")
+    return 0
 
 
 def _run(args: argparse.Namespace) -> int:
