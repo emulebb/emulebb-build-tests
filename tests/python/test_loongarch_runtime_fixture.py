@@ -55,7 +55,7 @@ def inputs(tmp_path):
         package=[str(package), file_sha256(package)], manifest_sha256=file_sha256(manifest),
         rust_repo=rust, harness_repo=harness, source_sha=source_sha, harness_sha=harness_sha,
         contract=[str(contract), file_sha256(contract)], tools_iso=[str(tools), file_sha256(tools)],
-        output=tmp_path / "fixture", hosted_run=False,
+        output=tmp_path / "fixture", hosted_run=False, retained_hosted_run=None,
     )
     return args, manifest, payload
 
@@ -107,3 +107,21 @@ def test_hosted_mode_requires_the_exact_clean_nightly_run_and_attempt(inputs, mo
     del result["schema"]
     with pytest.raises(ValueError, match="staged package and provenance"):
         _prepare_payload(Path(args.package[0]), args.output, result)
+
+
+def test_retained_hosted_package_keeps_producer_identity_and_local_scope(inputs):
+    args, manifest, payload = inputs
+    args.retained_hosted_run = ("100", "2", "c" * 40)
+    context = {"repository": "emulebb/emulebb-build", "runId": "100", "runAttempt": "2", "workflowSha": "c" * 40}
+    payload.update(origin="github-actions", channel="nightly", workflow={**context, "runId": "101"})
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    args.manifest_sha256 = file_sha256(manifest)
+    with pytest.raises(ValueError, match="exact Nightly archive from this workflow run and attempt"):
+        stage_fixture(args)
+    payload["workflow"] = context
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    args.manifest_sha256 = file_sha256(manifest)
+    result = stage_fixture(args)
+    assert result["workflow"] == context
+    assert result["replayScope"] == "retained-hosted-package-local-replay" and result["publicationEligible"] is False
+    _prepare_payload(Path(args.package[0]), args.output, result)

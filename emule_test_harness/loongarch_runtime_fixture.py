@@ -45,6 +45,13 @@ def _capsule(repo: Path, revision: str, output: Path, scratch: Path) -> None:
 def stage_fixture(args: argparse.Namespace) -> dict:
     package = Input.read(args.package)
     workflow = _hosted_workflow() if args.hosted_run else None
+    if args.retained_hosted_run is not None:
+        run_id, attempt, revision = args.retained_hosted_run
+        if (args.hosted_run or any(re.fullmatch(r"[1-9][0-9]*", value) is None for value in (run_id, attempt))
+                or re.fullmatch(r"[0-9a-f]{40}", revision) is None):
+            raise ValueError("Select a separate retained LoongArch build run, attempt, and exact Builder commit")
+        workflow = {"repository": "emulebb/emulebb-build", "runId": run_id,
+                    "runAttempt": attempt, "workflowSha": revision}
     manifest, archive_pin, sbom_pin = _archive("loong64", package, args.manifest_sha256, args.source_sha, workflow)
     contract = Input.read(args.contract)
     tools = Input.read(args.tools_iso)
@@ -71,6 +78,8 @@ def stage_fixture(args: argparse.Namespace) -> dict:
         }
         if workflow is not None:
             result["workflow"] = workflow
+        if args.retained_hosted_run is not None:
+            result["replayScope"] = "retained-hosted-package-local-replay"
         stage.rename(args.output)
     return result
 
@@ -83,8 +92,11 @@ def main() -> None:
         parser.add_argument(f"--{flag}", required=True)
     for flag in ("rust-repo", "harness-repo", "output", "receipt"):
         parser.add_argument(f"--{flag}", type=lambda value: Path(value).resolve(), required=True)
-    parser.add_argument("--hosted-run", action="store_true",
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument("--hosted-run", action="store_true",
                         help="Require a Nightly package produced by the current GitHub Actions attempt")
+    origin.add_argument("--retained-hosted-run", nargs=3, metavar=("RUN_ID", "ATTEMPT", "BUILDER_SHA"),
+                        help="Replay a previously verified GitHub Actions package locally")
     args = parser.parse_args()
     root = get_workspace_output_root().resolve(strict=True)
     if (any(not path.is_relative_to(root) or path.exists() or not path.parent.is_dir()
