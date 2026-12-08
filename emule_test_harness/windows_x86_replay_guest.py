@@ -85,7 +85,7 @@ def control_main() -> int:
     parser = argparse.ArgumentParser(description=control_main.__doc__)
     parser.add_argument("state", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("operation", choices=(
-        "status", "screen", "launch", "provision-startup", "approve-elevation", "powerdown", "shutdown",
+        "status", "screen", "launch", "provision-startup", "focus-window", "approve-elevation", "powerdown", "shutdown",
     ))
     parser.add_argument("--drive", choices=("d", "e", "f"), default="d")
     args = parser.parse_args()
@@ -131,6 +131,8 @@ def control_main() -> int:
             run_command(f"cmd /c {args.drive}:\\route.cmd && {args.drive}:\\follow.cmd", elevated=True)
         elif args.operation == "provision-startup":
             run_command(f"cmd /k {args.drive}:\\setup.cmd", elevated=True)
+        elif args.operation == "focus-window":
+            press("alt", "tab")
         elif args.operation == "approve-elevation":
             press("alt", "y")
         elif args.operation == "shutdown":
