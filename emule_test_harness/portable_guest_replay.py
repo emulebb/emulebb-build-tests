@@ -95,6 +95,11 @@ def _compose_authority(pins: dict[str, Input]) -> dict:
         raise ValueError("Compose preparation receipt lacks both disc roles and the Builder authority") from error
     if roles != (pins["iso"].digest, pins["runtime_iso"].digest, pins["authority"].digest) or roles[0] == roles[1]:
         raise ValueError("Compose optical disc roles or Builder authority differ from the preparation receipt")
+    helpers = runtime["members"].get("preloaded-helpers.json")
+    if helpers is not None:
+        if not isinstance(helpers, str) or re.fullmatch(r"[a-f0-9]{64}", helpers) is None:
+            raise ValueError("Compose preparation receipt contains an invalid helper-receipt SHA-256")
+        authority["preloadedHelpersSha256"] = helpers
     return authority
 
 

@@ -15,6 +15,7 @@ from .arm64_compose_receipt import MAC, PLATFORM, _pins
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
 from .portable_guest_replay import Input
+from .preloaded_compose_helpers import read_preloaded_helpers
 from .rust_local_ed2k import file_sha256
 
 GUEST_MEDIA = "reports/distribution-phase-2/arm64-compose"
@@ -141,8 +142,11 @@ def _seed_files(directory: Path, pins: dict[str, Input], arguments: list[str]) -
     network = {"version": 2, "ethernets": {"qemu": {
         "match": {"macaddress": MAC}, "dhcp4": True, "dhcp6": False, "accept-ra": False,
     }}}
+    instance = f"emulebb-arm64-compose-{arguments[2][:16]}-{arguments[1][:12]}"
+    if len(arguments) == 5:
+        instance += f"-{arguments[4][:12]}"
     outputs = {
-        "meta-data": json.dumps({"instance-id": f"emulebb-arm64-compose-{arguments[2][:16]}-{arguments[1][:12]}",
+        "meta-data": json.dumps({"instance-id": instance,
                                  "local-hostname": "emulebb-arm64-test"}) + "\n",
         "user-data": "#cloud-config\n" + json.dumps(user) + "\n",
         "network-config": json.dumps(network) + "\n",
@@ -156,6 +160,7 @@ def _seed_files(directory: Path, pins: dict[str, Input], arguments: list[str]) -
 
 def seal_arm64_compose_media(
     runtime: Input, inputs: Input, authority: Input, builder: Input, wheel_receipt: Input, output: Path,
+    *, preloaded_helpers: Input | None = None,
 ) -> dict:
     """Produce the read-only discs without running Docker, QEMU, or a network fetch."""
     if output.exists():
@@ -165,6 +170,9 @@ def seal_arm64_compose_media(
     builder_revision = _builder_revision(builder, wheel_data)
     runtime_files = {"runtime.tar": runtime, "builder.tar": builder, "runtime-inputs.json": inputs,
                      "arm64-compose-authority.json": authority}
+    if preloaded_helpers:
+        read_preloaded_helpers(preloaded_helpers.path, preloaded_helpers.digest)
+        runtime_files["preloaded-helpers.json"] = preloaded_helpers
     seed_files = _wheel_inputs(wheel_receipt, wheel_data)
     with TemporaryDirectory(dir=output.parent, prefix="arm64-compose-media-") as scratch:
         directory = Path(scratch)
@@ -189,6 +197,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("runtime", "inputs", "authority", "builder", "wheel-receipt"):
         parser.add_argument(f"--{flag}", nargs=2, required=True, metavar=("PATH", "SHA256"))
+    parser.add_argument("--preloaded-helpers", nargs=2, metavar=("PATH", "SHA256"),
+                        help="Seal the independently pinned local ARM64 helper receipt.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
@@ -202,7 +212,9 @@ def main() -> None:
         pins = [Input(Path(path).resolve(strict=True), sha) for path, sha in (
             args.runtime, args.inputs, args.authority, args.builder, args.wheel_receipt,
         )]
-        result = seal_arm64_compose_media(*pins, output)
+        helpers = Input(Path(args.preloaded_helpers[0]).resolve(strict=True), args.preloaded_helpers[1]) \
+            if args.preloaded_helpers else None
+        result = seal_arm64_compose_media(*pins, output, preloaded_helpers=helpers)
         with receipt.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(result, stream, indent=2, sort_keys=True)
             stream.write("\n")

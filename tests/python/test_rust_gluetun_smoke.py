@@ -8,8 +8,11 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from emule_test_harness import preloaded_compose_helpers as local_helpers
 
 
 def load_module(name: str = "smoke-rust-gluetun"):
@@ -30,6 +33,48 @@ def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:
     assert module.tunnel_identity("owned") == (41, "10.77.0.241")
     assert module.tunnel_identity("owned") is None
     assert module.tunnel_identity("owned") is None
+
+
+@pytest.mark.parametrize("mode", ["default", "preloaded", "wrong-cpu", "wrong-config", "mutable-tag"])
+def test_controlled_helper_acquisition_distinguishes_validated_local_and_default_pulls(tmp_path, monkeypatch, mode):
+    module = load_module("smoke-rust-gluetun-controlled")
+    capture = module.CAPTURE_IMAGE if mode == "mutable-tag" else module.CAPTURE_IMAGE + "@sha256:" + "d" * 64
+    images = {name: {"reference": reference, "configDigest": "sha256:" + digit * 64}
+              for name, reference, digit in (
+                  ("registry", local_helpers.REGISTRY, "a"), ("gluetun", local_helpers.GLUETUN, "b"),
+                  ("capture", capture, "c"),
+              )}
+    data = json.dumps({"schema": local_helpers.SCHEMA, "platform": "linux/arm64", "images": images}).encode()
+    path = tmp_path / "helpers.json"
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    report = {}
+    calls = []
+    refs = {image["reference"]: image["configDigest"] for image in images.values()}
+
+    def docker(*args, **_kwargs):
+        calls.append(args)
+        if args[0] == "image":
+            arch = "amd64" if mode == "wrong-cpu" else "arm64"
+            config = "sha256:" + "0" * 64 if mode == "wrong-config" else refs[args[-1]]
+            return subprocess.CompletedProcess(args, 0, json.dumps([{"Os": "linux", "Architecture": arch, "Id": config}]))
+
+    monkeypatch.setattr(module, "docker", docker)
+    monkeypatch.setattr(module.image_smoke, "_pull_nas_image", lambda *args: calls.append(("pull", *args)))
+    args = SimpleNamespace(platform="linux/arm64", preloaded_helpers=None if mode == "default" else [str(path), digest])
+    if mode == "default":
+        assert module.prepare_helpers(args, report) == (module.CAPTURE_IMAGE, ())
+        assert calls == [("pull", local_helpers.GLUETUN, "linux/arm64"),
+                         ("pull", "--platform", "linux/arm64", module.CAPTURE_IMAGE)]
+        return
+    if mode == "preloaded":
+        assert module.prepare_helpers(args, report) == (capture, ("--pull", "never", "--platform", "linux/arm64"))
+        assert report == {"preloadedHelpers": images, "preloadedHelpersSha256": digest}
+        assert [call[-1] for call in calls] == list(refs)
+    else:
+        with pytest.raises(ValueError, match="ARM64 config|digest-pinned netshoot"):
+            module.prepare_helpers(args, report)
+    assert all(call[:4] == ("image", "inspect", "--platform", "linux/arm64") for call in calls)
 
 
 def test_clearing_the_controlled_snapshot_preserves_initialization(tmp_path: Path) -> None:

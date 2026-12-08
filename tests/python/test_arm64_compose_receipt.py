@@ -134,3 +134,24 @@ def test_local_default_guard_run_keeps_its_single_smoke_schema(evidence):
     proof = receipt.verify_arm64_compose_serial(console_with(files), authority)
     assert proof["smokeSchemas"]["gluetun"] == "emulebb.rust.gluetun-controlled-smoke/2"
     assert proof["publicationEligible"] is False
+
+
+def test_preloaded_helper_proof_must_match_the_pinned_media_and_guest_stage(evidence):
+    authority, files = evidence
+    pin = "a" * 64
+    authority["preloadedHelpersSha256"] = pin
+    with pytest.raises(ValueError, match="preloadedHelpersSha256"):
+        receipt.verify_arm64_compose_serial(console_with(files), authority)
+    metadata = {"preloadedHelpersSha256": pin, "preloadedHelpers": {"capture": {"configDigest": "sha256:" + "c" * 64}}}
+    gluetun = json.loads(files["gluetun-smoke.json"])["guardModes"]["off"]
+    files["gluetun-smoke.json"] = json.dumps({**gluetun, **metadata}).encode()
+    index = json.loads(files[receipt.INDEX])
+    index.update(metadata)
+    index["stages"]["gluetun"]["reportSha256"] = digest(files["gluetun-smoke.json"])
+    files[receipt.INDEX] = json.dumps(index).encode()
+    assert receipt.verify_arm64_compose_serial(console_with(files), authority)["preloadedHelpersSha256"] == pin
+    files["gluetun-smoke.json"] = json.dumps({**gluetun, **metadata, "preloadedHelpersSha256": "b" * 64}).encode()
+    index["stages"]["gluetun"]["reportSha256"] = digest(files["gluetun-smoke.json"])
+    files[receipt.INDEX] = json.dumps(index).encode()
+    with pytest.raises(ValueError, match="gluetun preloadedHelpersSha256"):
+        receipt.verify_arm64_compose_serial(console_with(files), authority)

@@ -108,13 +108,21 @@ def _pins(authority: dict) -> dict:
     return templates
 
 
-def _validate_reports(files: dict[str, bytes], authority: dict) -> dict[str, str]:
+def _validate_reports(files: dict[str, bytes], authority: dict) -> dict:
     templates = _pins(authority)
     index = _object(files[INDEX])
     _fields(index, {
         **{key: authority[key] for key in ("archiveSha256", "harnessSha", "ociManifestDigest", "sourceSha", "version")},
         "origin": "local-development", "publicationEligible": False, "registryCleanup": "passed", "platform": PLATFORM,
     }, INDEX)
+    helpers = index.get("preloadedHelpersSha256")
+    if "preloadedHelpersSha256" in authority:
+        _fields(index, {"preloadedHelpersSha256": authority["preloadedHelpersSha256"]}, INDEX)
+    if helpers is not None and (
+        not isinstance(helpers, str) or re.fullmatch(r"[a-f0-9]{64}", helpers) is None
+        or not isinstance(index.get("preloadedHelpers"), dict)
+    ):
+        raise ValueError("Invalid preloaded helper-image evidence")
     stages = index.get("stages")
     if not isinstance(stages, dict) or stages.keys() != REPORTS.keys():
         raise ValueError("ARM64 Compose index must contain both smoke stages")
@@ -146,6 +154,9 @@ def _validate_reports(files: dict[str, bytes], authority: dict) -> dict[str, str
         template = TEMPLATES[lane]
         _fields(report.get("composeSha256"), {template: templates[template]}, report_name)
         schema = report.get("schema")
+        if lane == "gluetun" and helpers is not None:
+            _fields(report, {"schema": "emulebb.rust.gluetun-controlled-smoke/2",
+                            "preloadedHelpersSha256": helpers, "preloadedHelpers": index["preloadedHelpers"]}, lane)
         if lane == "plain" and schema == "emulebb.rust.plain-compose-smoke/1":
             for state in ("started", "restarted", "replaced"):
                 _fields(report.get(state), app, f"{lane} {state}")
@@ -163,13 +174,16 @@ def _validate_reports(files: dict[str, bytes], authority: dict) -> dict[str, str
         else:
             raise ValueError(f"Unknown {lane} smoke schema")
         smoke_schemas[lane] = schema
-    return smoke_schemas
+    proof = {"smokeSchemas": smoke_schemas}
+    if helpers is not None:
+        proof["preloadedHelpersSha256"] = helpers
+    return proof
 
 
 def verify_arm64_compose_serial(console: bytes, authority: dict, host_report: dict | None = None) -> dict:
     """Verify local guest evidence against externally pinned artifacts and optional host lifecycle evidence."""
     files = _read_frames(console)
-    smoke_schemas = _validate_reports(files, authority)
+    proof = _validate_reports(files, authority)
     artifacts = {name: _sha256(data) for name, data in sorted(files.items())}
     serial_sha256 = _sha256(console)
     if host_report is not None:
@@ -182,7 +196,7 @@ def verify_arm64_compose_serial(console: bytes, authority: dict, host_report: di
         "origin": "local-development", "publicationEligible": False,
         "platform": PLATFORM, "status": "serial-evidence-verified",
         "serialSha256": serial_sha256, "artifacts": artifacts, "hostLifecycleVerified": host_report is not None,
-        "sourceSha": authority["sourceSha"], "version": authority["version"], "smokeSchemas": smoke_schemas,
+        "sourceSha": authority["sourceSha"], "version": authority["version"], **proof,
     }
 
 

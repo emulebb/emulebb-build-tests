@@ -7,6 +7,7 @@ from zipfile import ZipFile
 import pytest
 
 from emule_test_harness import arm64_compose_media as media
+from emule_test_harness import preloaded_compose_helpers as helpers
 
 
 def pin(path):
@@ -66,17 +67,32 @@ def kit(tmp_path):
     return runtime, inputs, json_pin(tmp_path / "auth.json", authority), builder, dependencies
 
 
-def test_two_pinned_read_only_discs_round_trip(kit, tmp_path):
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_two_pinned_read_only_discs_round_trip(kit, tmp_path, preloaded):
     cdlib = pytest.importorskip("pycdlib")
     runtime, inputs, authority, builder, _ = kit
     disc_dir = tmp_path / "discs"
-    result = media.seal_arm64_compose_media(*kit, disc_dir)
+    helper_pin = None
+    if preloaded:
+        helper_pin = json_pin(tmp_path / "helper-source.json", {
+            "schema": helpers.SCHEMA, "platform": helpers.PLATFORM,
+            "images": {name: {"reference": reference, "configDigest": "sha256:" + "a" * 64} for name, reference in (
+                ("registry", helpers.REGISTRY), ("gluetun", helpers.GLUETUN),
+                ("capture", "nicolaka/netshoot:v0.13@sha256:" + "d" * 64),
+            )},
+        })
+    result = media.seal_arm64_compose_media(*kit, disc_dir, preloaded_helpers=helper_pin)
     assert result["builderReplaySha"] == "c" * 40
     assert result["publicationEligible"] is result["runtimeExecuted"] is False
-    assert result["discs"]["runtime.iso"]["members"] == {
+    expected = {
         "runtime.tar": runtime.digest, "builder.tar": builder.digest, "runtime-inputs.json": inputs.digest,
         "arm64-compose-authority.json": authority.digest,
     }
+    args = [runtime.digest, builder.digest, inputs.digest, authority.digest]
+    if helper_pin:
+        expected["preloaded-helpers.json"] = helper_pin.digest
+        args.append(helper_pin.digest)
+    assert result["discs"]["runtime.iso"]["members"] == expected
     for name, label in (("runtime.iso", b"EMULEBB_ARM64_RUNTIME"), ("cidata.iso", b"CIDATA")):
         disc = cdlib.PyCdlib()
         disc.open(str(disc_dir / name))
@@ -86,7 +102,7 @@ def test_two_pinned_read_only_discs_round_trip(kit, tmp_path):
                 user = io.BytesIO()
                 disc.get_file_from_iso_fp(user, rr_path="/user-data")
                 proof = json.loads(user.getvalue().removeprefix(b"#cloud-config\n"))
-                assert proof["runcmd"][0][1:] == [runtime.digest, builder.digest, inputs.digest, authority.digest]
+                assert proof["runcmd"][0][1:] == args
                 assert "emule_workspace.arm64_compose_replay" in proof["write_files"][0]["content"]
         finally:
             disc.close()
