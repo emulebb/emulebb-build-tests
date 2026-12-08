@@ -76,7 +76,7 @@ def _configuration() -> bytes:
     return output.getvalue()
 
 
-def _read_stock_media(iso: Path, kernel: Path, initrd: Path) -> None:
+def _read_stock_media(iso: Path, kernel: Path, initrd: Path) -> set[str]:
     from pycdlib import PyCdlib
     from pycdlib.pycdlibexception import PyCdlibException
 
@@ -89,6 +89,20 @@ def _read_stock_media(iso: Path, kernel: Path, initrd: Path) -> None:
                 raise ValueError(f"Unexpected size or type in the signed installer: {name}")
             with destination.open("xb") as output:
                 disc.get_file_from_iso_fp(output, rr_path=name)
+        indexes = [
+            directory + "/Packages.gz"
+            for directory, _, files in disc.walk(rr_path="/dists")
+            if re.fullmatch(r"/dists/[^/]+/main/debian-installer/binary-loong64", directory) and "Packages.gz" in files
+        ]
+        if len(indexes) != 1 or not 0 < disc.get_record(rr_path=indexes[0]).data_length <= 2 * 1024**2:
+            raise ValueError("Signed installer requires one bounded native Debian installer package index")
+        compressed = BytesIO()
+        disc.get_file_from_iso_fp(compressed, rr_path=indexes[0])
+        compressed.seek(0)
+        with gzip.GzipFile(fileobj=compressed) as index:
+            index_bytes = index.read(16 * 1024**2 + 1)
+        if len(index_bytes) > 16 * 1024**2:
+            raise ValueError("Signed installer package index exceeds its decoded size limit")
     except PyCdlibException as error:
         raise ValueError("Signed installer does not expose the stock LoongArch kernel and initrd") from error
     finally:
@@ -101,9 +115,14 @@ def _read_stock_media(iso: Path, kernel: Path, initrd: Path) -> None:
         stream.seek(offset)
         if stream.read(6) != b"PE\0\0\x64\x62":
             raise ValueError("Stock Debian installer kernel is not a LoongArch64 EFI image")
+    return {
+        release.decode("ascii")
+        for release in re.findall(rb"^Package: [a-z0-9+.-]+-modules-([a-z0-9+.-]+)-di\r?$", index_bytes, re.M)
+    }
 
 
-def _require_clean_stock_initrd(path: Path) -> None:
+def _require_clean_stock_initrd(path: Path) -> str:
+    module_releases = set()
     with gzip.open(path, "rb") as stream:
         for _ in range(MAX_ENTRIES):
             name, fields, _header = _entry(stream)
@@ -115,9 +134,14 @@ def _require_clean_stock_initrd(path: Path) -> None:
                 tail = stream.read(4097)
                 if size or len(tail) > 4096 or any(tail):
                     raise ValueError("Stock Debian installer initrd has an unexpected trailer")
-                return
+                if len(module_releases) != 1:
+                    raise ValueError("Stock Debian installer initrd requires one native kernel module release")
+                return module_releases.pop()
             if name in {"preseed.cfg", "fixture"} or name.startswith("fixture/"):
                 raise ValueError(f"Stock Debian installer initrd already contains fixture member {name}")
+            module = re.fullmatch(r"(?:usr/)?lib/modules/([a-z0-9+.-]+-loong64)/.+\.ko(?:\.[a-z0-9]+)?", name)
+            if module:
+                module_releases.add(module[1])
             stream.seek(end)
     raise ValueError("Stock Debian installer initrd lacks a newc trailer")
 
@@ -135,8 +159,13 @@ def stage_installer_media(
         media = stage / "media"
         media.mkdir()
         kernel, original, initrd = media / KERNEL, stage / "stock-initrd.gz", media / INITRD
-        _read_stock_media(iso.path, kernel, original)
-        _require_clean_stock_initrd(original)
+        available_releases = _read_stock_media(iso.path, kernel, original)
+        initrd_release = _require_clean_stock_initrd(original)
+        # Debian weekly images can combine an older installer with newer udebs.
+        # The offline installer waits for input indefinitely when the ABI differs.
+        if initrd_release not in available_releases:
+            available = ", ".join(sorted(available_releases)) or "none"
+            raise ValueError(f"Signed LoongArch installer initrd uses {initrd_release}; media module releases: {available}")
         compressed = gzip.compress(configuration, compresslevel=9, mtime=0)
         with original.open("rb") as prior, initrd.open("xb") as combined:
             shutil.copyfileobj(prior, combined)
@@ -153,6 +182,7 @@ def stage_installer_media(
             "initrd": {"file": INITRD, "sha256": file_sha256(initrd)}, "originalInitrdSha256": file_sha256(original),
             "configurationSha256": hashlib.sha256(configuration).hexdigest(),
             "configurationFiles": {name: digest for name, (_mode, digest) in INPUTS.items()},
+            "installerKernelRelease": initrd_release,
             "targetDisk": "/dev/vda", "mediaNetwork": "none", "kernelAppend": KERNEL_APPEND,
             "runtimeExecuted": False, "publicationEligible": False,
         }
