@@ -150,13 +150,16 @@ def _rebind(
     return hashes
 
 
-def _assemble(path: Path, target: str, files: dict[str, Path], hashes: dict[str, str]) -> None:
+def _assemble(
+    path: Path, target: str, files: dict[str, Path], hashes: dict[str, str], *, volume: str | None = None,
+) -> None:
     from pycdlib import PyCdlib
 
     disc = PyCdlib()
     use_joliet = target in {"i686", "freebsd-arm64"}
     joliet = {"joliet": 3} if use_joliet else {}
-    disc.new(rock_ridge="1.09", vol_ident="EMULEI686" if target == "i686" else "CIDATA", **joliet)
+    label = volume or ("EMULEI686" if target == "i686" else "CIDATA")
+    disc.new(rock_ridge="1.09", vol_ident=label, **joliet)
     try:
         for directory in sorted({name.partition("/")[0] for name in files if "/" in name}):
             options = {"joliet_path": "/" + directory} if use_joliet else {}
