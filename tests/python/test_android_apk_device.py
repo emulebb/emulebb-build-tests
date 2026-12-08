@@ -43,9 +43,9 @@ def test_physical_wrapper_forwards_explicit_opt_ins(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, 'argv', ['probe', '--adb', 'adb', '--serial', SERIAL, '--apk-payload', 'apk',
         '--apk-manifest-name', 'manifest', '--apk-manifest-sha256', 'a', '--apk-source-sha', 'b',
         '--expected-cert-sha256', 'c', '--report-dir', 'report', '--execute', '--reset-owned-profile',
-        '--verify-fresh-defaults', '--check-system-theme'])
+        '--verify-fresh-defaults', '--check-system-theme', '--tv-dpad'])
     module.main()
-    assert all(seen[name] is True for name in ('reset_owned_profile', 'verify_fresh_defaults', 'check_system_theme'))
+    assert all(seen[name] is True for name in ('reset_owned_profile', 'verify_fresh_defaults', 'check_system_theme', 'tv_dpad'))
 
 
 def test_reset_uninstall_is_exact_device_and_package_only(monkeypatch):
@@ -632,10 +632,11 @@ def test_untrusted_or_unresolved_platform_chooser_never_opens_share_or_sends_inp
     assert not subject._owned_system_chooser("", resolved_component=resolved)
 
 
-def payload():
+def payload(*, universal_api28=False):
     return {"apk": {"sha256": "a" * 64}, "signerSha256": "b" * 64, "versionCode": 42, "debug": False,
             "buildIdentity": {"sourceRevision": "c" * 40, "version": "0.1.0-test", "channel": "development"},
-            "payloadPath": "synthetic.apk"}
+            "payloadPath": "synthetic.apk", "minSdk": 28 if universal_api28 else 31,
+            "abis": list(subject.TV_DEVELOPMENT_ABIS if universal_api28 else subject.PRODUCTION_ABIS)}
 
 
 class Phone:
@@ -656,6 +657,10 @@ class Phone:
         self.start_fails = False
         self.phase = "Stopped"
         self.api = 36
+        self.advertised_abis = "arm64-v8a"
+        self.installed_abi = "arm64-v8a"
+        self.leanback_component = ""
+        self.clipped_tv_status = False
         self.version_code = 42
         self.version_name = "0.1.0-test"
         self.build_identity = payload()["buildIdentity"]
@@ -677,13 +682,14 @@ class Phone:
         if args == ("shell", "getconf", "PAGESIZE"):
             return str(self.page_size)
         if args[:2] == ("shell", "getprop"):
-            return {"ro.build.version.sdk": str(self.api), "ro.product.cpu.abilist64": "arm64-v8a",
-                    "ro.kernel.qemu": "0"}[args[2]]
+            return {"ro.build.version.sdk": str(self.api), "ro.product.cpu.abilist": self.advertised_abis,
+                    "ro.build.version.incremental": "synthetic-firmware", "ro.kernel.qemu": "0"}[args[2]]
         if args[:3] == ("shell", "pm", "path"):
             return "package:/data/app/synthetic/base.apk" if self.installed else ""
         if args[:3] == ("shell", "dumpsys", "package"):
             return ("  Package [org.emulebb.android] (synthetic):\n"
                     "    versionCode=" + str(self.version_code) + "\n    versionName=" + self.version_name + "\n"
+                    "    primaryCpuAbi=" + self.installed_abi + "\n"
                     "    User 0: installed=true hidden=false stopped=false\n"
                     "      runtime permissions:\n"
                     "        android.permission.POST_NOTIFICATIONS: granted=" + str(self.notifications).lower() + ", flags=[ USER_SET ]\n"
@@ -710,6 +716,8 @@ class Phone:
         if args[:4] == ("shell", "cmd", "package", "check-permission"):
             raise RuntimeError("Unknown command: check-permission")
         if args[:4] == ("shell", "cmd", "package", "resolve-activity"):
+            if subject.LEANBACK_CATEGORY in args:
+                return self.leanback_component
             return "com.android.intentresolver/.ChooserActivityLauncher"
         if args[:4] == ("shell", "dumpsys", "activity", "activities"):
             if self.screen == "chooser":
@@ -723,6 +731,10 @@ class Phone:
             return "ACTIVITY MANAGER SERVICES\nServiceRecord org.emulebb.android/.DaemonService\nisForeground=" + active + " startRequested=" + active
         if args[:3] == ("shell", "am", "start") or args[:3] == ("shell", "input", "keyevent"):
             self.screen = "app"
+            if subject.LEANBACK_CATEGORY in args:
+                return "Status: ok\nActivity: " + self.leanback_component
+        if args == ("shell", "input", "dpad", "keyevent", "KEYCODE_DPAD_UP"):
+            self.clipped_tv_status = False
         if args[:2] == ("shell", "sh"):
             return "safe" if self.incoming in {"", "absent"} else self.incoming
         if args == ("shell", "wm", "size"):
@@ -736,6 +748,12 @@ class Phone:
                 return ('<hierarchy><node package="com.google.android.permissioncontroller" text="Allow eMuleBB?"/>'
                         '<node package="com.google.android.permissioncontroller" clickable="true" enabled="true" '
                         'resource-id="com.google.android.permissioncontroller:id/permission_allow_button" bounds="[0,0][100,100]"/></hierarchy>')
+            if self.leanback_component:
+                package = subject.APPLICATION_ID
+                status = ("" if self.clipped_tv_status else
+                          f'<node package="{package}" resource-id="{package}:id/service_status" text="{self.phase}"/>')
+                return (f'<hierarchy><node package="{package}" resource-id="{package}:id/save_settings" focused="true"/>'
+                        f'{status}</hierarchy>')
             return ('<hierarchy><node resource-id="org.emulebb.android:id/service_status" text="' + self.phase + '"/>'
                     '<node resource-id="org.emulebb.android:id/app_version" text="eMuleBB ' + self.version_name + '" bounds="[0,100][700,180]"/>'
                     '<node resource-id="org.emulebb.android:id/api_key" enabled="true" text="' + self.api_key + '"/>'
@@ -799,10 +817,68 @@ def run(tmp_path, monkeypatch, phone, *, execute=False, receipt=None, configure=
     monkeypatch.setattr(subject.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(subject.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     report_dir = tmp_path / ("resume" if receipt else "initial")
-    return subject.probe_physical_device(phone.command, payload(), serial=SERIAL, output_root=tmp_path,
+    return subject.probe_physical_device(phone.command, payload(universal_api28=kwargs.get("universal_api28", False)),
+        serial=SERIAL, output_root=tmp_path,
         expected_cert_sha256="b" * 64,
         report_dir=report_dir, execute=execute, configure_storage=configure, dwell_seconds=15, installation_receipt=receipt,
         installation_receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest() if receipt else None, **kwargs)
+
+
+@pytest.mark.parametrize(("universal_api28", "advertised", "installed", "error"), [
+    (True, "armeabi-v7a,armeabi", "armeabi-v7a", None),
+    (True, "arm64-v8a,armeabi-v7a", "armeabi-v7a", None),
+    (True, "x86", "x86", "no supported APK ABI"),
+    (True, "armeabi-v7a", "arm64-v8a", "device's runnable APK slices"),
+    (False, "armeabi-v7a", "armeabi-v7a", "no supported APK ABI"),
+])
+def test_physical_admission_matches_the_installed_abi_to_the_exact_apk_and_device(
+        tmp_path, monkeypatch, universal_api28, advertised, installed, error):
+    phone = Phone()
+    phone.api = 28 if universal_api28 else 31
+    phone.advertised_abis = advertised
+    phone.installed_abi = installed
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            run(tmp_path, monkeypatch, phone, universal_api28=universal_api28)
+        if error == "no supported APK ABI":
+            assert not phone.installed
+        assert not any(call[:3] == ("shell", "am", "start") for call in phone.calls)
+    else:
+        receipt = json.loads(run(tmp_path, monkeypatch, phone, universal_api28=universal_api28).read_bytes())
+        assert receipt["status"] == "passed"
+        assert receipt["installedAbi"] == installed
+        assert receipt["runnableApkAbis"] == (
+            ["arm64-v8a", "armeabi-v7a"] if advertised.startswith("arm64-v8a") else ["armeabi-v7a"])
+        assert receipt["runtimeExecution"] == "not-run"
+
+
+def test_signed_physical_tv_launch_uses_owned_dpad_observation_without_daemon_start(tmp_path, monkeypatch):
+    phone = Phone()
+    phone.api = 28
+    phone.advertised_abis = phone.installed_abi = "armeabi-v7a"
+    phone.leanback_component = subject.APPLICATION_ID + "/.MainActivity"
+    phone.clipped_tv_status = True
+    receipt = json.loads(run(tmp_path, monkeypatch, phone, execute=True, universal_api28=True,
+                             tv_dpad=True).read_bytes())
+    assert receipt["status"] == "passed"
+    assert receipt["scope"] == "physical-tv-leanback-launch"
+    assert receipt["runtimeExecution"] == "not-run"
+    assert receipt["tvLauncher"]["observedServicePhase"] == "Stopped"
+    assert ("shell", "input", "dpad", "keyevent", "KEYCODE_DPAD_UP") in phone.calls
+    assert not any(call[0] == "forward" or call[:3] == ("shell", "input", "tap")
+                   or "KEYCODE_DPAD_CENTER" in call or "run-as" in call for call in phone.calls)
+    assert not phone.running and not phone.forward
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_signed_physical_tv_refuses_unresolved_launcher_and_unknown_profile(tmp_path, monkeypatch, owned):
+    phone = Phone()
+    phone.installed = not owned
+    phone.leanback_component = subject.APPLICATION_ID + "/.OtherActivity"
+    error = "Leanback launcher intent" if owned else "profile is read-only"
+    with pytest.raises(RuntimeError, match=error):
+        run(tmp_path, monkeypatch, phone, execute=True, universal_api28=True, tv_dpad=True)
+    assert not any(call[:3] in {("shell", "am", "start"), ("shell", "input", "dpad")} for call in phone.calls)
 
 
 @pytest.mark.parametrize('fault', [None, 'restore', 'preflight'])

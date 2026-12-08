@@ -27,6 +27,8 @@ def main():
     parser.add_argument("--universal-api28", action="store_true",
                         help="Select the signed universal Android 9 and newer APK.")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--tv-dpad", action="store_true",
+                        help="Check the Leanback launch and owned service status with D-pad navigation.")
     parser.add_argument("--installation-receipt", type=Path)
     parser.add_argument("--installation-receipt-sha256")
     parser.add_argument("--dwell-seconds", type=int, default=30)
@@ -63,7 +65,7 @@ def main():
     print(probe_physical_device(device.command, payload, serial=args.serial,
         expected_cert_sha256=args.expected_cert_sha256,
         output_root=get_workspace_output_root(), report_dir=args.report_dir, execute=args.execute,
-        universal_api28=args.universal_api28,
+        universal_api28=args.universal_api28, tv_dpad=args.tv_dpad,
         installation_receipt=args.installation_receipt, installation_receipt_sha256=args.installation_receipt_sha256,
         dwell_seconds=args.dwell_seconds, render_webui=args.render_webui, configure_storage=args.configure_storage,
         reset_owned_profile=args.reset_owned_profile, verify_fresh_defaults=args.verify_fresh_defaults,

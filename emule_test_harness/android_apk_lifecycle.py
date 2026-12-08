@@ -17,6 +17,8 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 APPLICATION_ID = "org.emulebb.android"
+LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
+MAIN_ACTIVITIES = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
 PREFIX = ("-s", "emulator-5554")
 PRODUCTION_ABIS = ("arm64-v8a", "x86_64")
 TV_DEVELOPMENT_ABIS = (*PRODUCTION_ABIS, "armeabi-v7a")
@@ -575,6 +577,53 @@ def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, o
             enable_focused_window()
         wait_state("Stopped")
         recovery["appControlsReturned"] = True
+
+
+def wait_dpad_state(ui, expected, timeout=90):
+    # MainActivity keeps the status above the TV's focusable controls in a
+    # ScrollView. An owned lower viewport may omit it from the hierarchy.
+    deadline = time.monotonic() + timeout
+    up_moves = 0
+    while True:
+        nodes = ui.inspect()
+        status = nodes.get("service_status")
+        if ui.hierarchy_owner == "owned" and status is not None and status.get("package") == APPLICATION_ID:
+            state = status.get("text")
+            if state == expected or (expected is None and state in SETUP_SERVICE_PHASES):
+                return state
+            if state == "Failed":
+                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if (ui.hierarchy_owner == "owned" and status is None and up_moves < 12
+                and ui.navigation_snapshot.get("focusedControl") != "ambiguous"):
+            ui.shell("input", "dpad", "keyevent", "KEYCODE_DPAD_UP")
+            up_moves += 1
+        time.sleep(min(1, remaining))
+    if expected is None:
+        raise RuntimeError("APK did not display a recognized service state")
+    raise RuntimeError("APK did not reach expected service state: " + expected)
+
+
+def dpad_activate(ui, control):
+    """Send Center only after the enabled control is the observed app-owned focus."""
+    resource = f"{APPLICATION_ID}:id/{control}"
+    for attempt in range(21):
+        nodes = ui.elements()
+        focused = [node for node in nodes if node.get("focused") == "true"]
+        if ui.hierarchy_owner != "owned" or len(focused) > 1:
+            raise RuntimeError("TV D-pad smoke requires an unambiguous, app-owned window and focus")
+        if focused and focused[0].get("resource-id") == resource:
+            if focused[0].get("enabled") == "true" and focused[0].get("clickable") == "true":
+                ui.shell("input", "dpad", "keyevent", "KEYCODE_DPAD_CENTER")
+                return
+        elif attempt < 20:
+            direction = "KEYCODE_DPAD_UP" if attempt < 10 else "KEYCODE_DPAD_DOWN"
+            ui.shell("input", "dpad", "keyevent", direction)
+        if attempt < 20:
+            time.sleep(0.25)
+    raise RuntimeError("TV D-pad did not reach the enabled eMuleBB control: " + control)
 
 
 class ProductionUi:
