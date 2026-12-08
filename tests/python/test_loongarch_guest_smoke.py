@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from emule_test_harness.loongarch_guest_smoke import _console_values, _read_receipt
+from emule_test_harness.portable_guest_receipt import read_serial_evidence
 
 
 @pytest.mark.parametrize("prefix", [b"", b"[   24.581259] loong64-proof[319]: "])
@@ -21,9 +21,10 @@ def test_read_package_receipt_from_serial(prefix):
         b"EMULEBB_LOONG64_FIXTURE_EXIT=0",
     ]
     console = b"\r\n".join(prefix + frame for frame in frames)
-    assert _read_receipt(console) == receipt
-    assert _console_values(console, rb"EMULEBB_LOONG64_FIXTURE_EXIT=(\d+)") == [b"0"]
+    evidence = read_serial_evidence("loong64", console)
+    assert evidence["guestReport"] == receipt
+    assert evidence["guestExit"] == 0
     with pytest.raises(ValueError, match="receipt hash differs"):
-        _read_receipt(console.replace(digest, b"0" * 64))
+        read_serial_evidence("loong64", console.replace(digest, b"0" * 64))
     with pytest.raises(ValueError, match="frames are out of order"):
-        _read_receipt(console.replace(b"CHUNK 0 ", b"CHUNK 1 "))
+        read_serial_evidence("loong64", console.replace(b"CHUNK 0 ", b"CHUNK 1 "))

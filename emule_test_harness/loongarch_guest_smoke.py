@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import base64
 from contextlib import suppress
-import gzip
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -14,33 +11,11 @@ import shutil
 import subprocess
 
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
+from .portable_guest_receipt import MAX_CONSOLE_BYTES, read_serial_evidence
 from .rust_local_ed2k import file_sha256
 
 
 GUEST_TIMEOUT_SECONDS = 5500
-PROOF_PREFIX = rb"(?:\[\s*\d+\.\d+\] loong64-proof\[\d+\]: )?"
-
-
-def _console_values(console: bytes, pattern: bytes) -> list:
-    return re.findall(rb"^" + PROOF_PREFIX + pattern + rb"\r?$", console, re.M)
-
-
-def _read_receipt(console: bytes) -> dict | None:
-    starts = _console_values(console, rb"EMULEBB_LOONG64_RECEIPT_BEGIN (\d+) ([0-9a-f]{64})")
-    chunks = _console_values(console, rb"EMULEBB_LOONG64_RECEIPT_CHUNK (\d+) ([A-Za-z0-9+/=]+)")
-    ends = _console_values(console, rb"EMULEBB_LOONG64_RECEIPT_END")
-    if not (starts or chunks or ends):
-        return None
-    if len(starts) != 1 or len(ends) != 1 or not 0 < len(chunks) == int(starts[0][0]) <= 10_000:
-        raise ValueError("Incomplete LoongArch receipt frames")
-    if [int(index) for index, _ in chunks] != list(range(len(chunks))):
-        raise ValueError("LoongArch receipt frames are out of order")
-    raw = gzip.decompress(base64.b64decode(b"".join(body for _, body in chunks), validate=True))
-    if hashlib.sha256(raw).hexdigest().encode("ascii") != starts[0][1]:
-        raise ValueError("LoongArch receipt hash differs")
-    return json.loads(raw)
-
-
 def _write_receipt(path: Path, result: dict) -> None:
     with path.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2, sort_keys=True)
@@ -116,16 +91,16 @@ def _run(args: argparse.Namespace, pins: dict) -> None:
                 guest.kill()
                 guest.wait(timeout=15)
 
-    console = serial.read_bytes()
-    exit_codes = _console_values(console, rb"EMULEBB_LOONG64_FIXTURE_EXIT=(\d+)")
+    with serial.open("rb") as stream:
+        evidence = read_serial_evidence("loong64", stream.read(MAX_CONSOLE_BYTES + 1))
     cold = _disk_check(image, overlay)
     result = {
-        "qemuExit": guest.returncode, "guestExit": int(exit_codes[0]) if len(exit_codes) == 1 else None,
+        "qemuExit": guest.returncode, "guestExit": evidence["guestExit"],
         "coldCheck": cold, "baseUnchanged": file_sha256(args.base_disk) == base_sha,
-        "poweredDown": b"Power down" in console, "timeout": timed_out, "serialSha256": file_sha256(serial),
+        "poweredDown": evidence["shutdownMarker"], "timeout": timed_out, "serialSha256": evidence["serialSha256"],
     }
     _write_receipt(args.output_dir / "runtime-exit.json", result)
-    receipt = _read_receipt(console)
+    receipt = evidence["guestReport"]
     if receipt is not None:
         _write_receipt(args.output_dir / "package-smoke.json", receipt)
     if (timed_out or result["qemuExit"] != 0 or result["guestExit"] != 0 or not result["baseUnchanged"]
