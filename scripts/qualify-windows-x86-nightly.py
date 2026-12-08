@@ -70,14 +70,15 @@ def main() -> int:
     pinned_bundle(ROOT, args.harness_sha, kit / "harness.bundle")
     producer = report / "producer.json"
     producer.write_text(json.dumps(workflow) + "\n", encoding="utf-8")
-    iso = report / "replay.iso"
+    base = operator["BASE"]
+    replay_name = f"replay-{workflow['runId']}-{workflow['runAttempt']}"
+    iso = base.with_name(f"{replay_name}.iso")
     media_receipt = report / "media.json"
     run_script("prepare-windows-x86-replay-media.py", "--package", package, "--guest-inputs", kit,
                "--output", iso, "--receipt", media_receipt, "--source-sha", args.source_sha,
                "--harness-sha", args.harness_sha, "--contract-sha256", file_sha256(contract),
                "--producer-workflow", producer, "--manifest-sha256", file_sha256(manifest))
-    base = operator["BASE"]
-    overlay = base.with_name(f"replay-{workflow['runId']}-{workflow['runAttempt']}.qcow2")
+    overlay = base.with_name(f"{replay_name}.qcow2")
     guest = report / "guest"
     status = run_script("run-windows-x86-replay.py", "--qemu-dir", operator["QEMU_DIR"], "--iso", iso,
                         "--media-receipt", media_receipt, "--base", base, "--base-receipt",
