@@ -30,7 +30,7 @@ def test_archive_verification_proves_the_exact_clean_development_package(tmp_pat
               "sbomSha256": sbom.digest}
     manifest = _pin(package.path.with_name(package.path.name + ".manifest.json"), json.dumps(record).encode())
     assert media._archive("s390x", package, manifest.digest, source) == (record, manifest, sbom)
-    with pytest.raises(ValueError, match="exact clean local archive"):
+    with pytest.raises(ValueError, match="exact clean archive"):
         media._archive("s390x", package, manifest.digest, "b" * 40)
     with pytest.raises(ValueError, match="expected SHA-256"):
         media._archive("s390x", package, "0" * 64, source)
@@ -77,7 +77,7 @@ def test_media_round_trip_preserves_guest_contract_and_updates_exact_package(tar
                                                          "rust.tar.gz", "harness.tar.gz")
     ]
     source, witness = "3" * 40, "4" * 40
-    archive = {"version": "0.1.0", "source": {"emulebbTooling": {"commit": "5" * 40}}}
+    archive = {"version": "0.1.0", "channel": "development", "source": {"emulebbTooling": {"commit": "5" * 40}}}
     new_hashes = media._rebind(target, extracted, pins, package, manifest, sbom, rust, harness,
                                source=source, harness=witness, archive=archive, directory=scratch)
     media._assemble(new, target, extracted, new_hashes)
@@ -97,3 +97,74 @@ def test_media_round_trip_preserves_guest_contract_and_updates_exact_package(tar
     check.mkdir()
     with pytest.raises(ValueError, match="Template disc and retained inputs receipt differ"):
         media._extract_template(old, target, pins, b"changed receipt", check)
+
+
+def test_hosted_ibm_z_archive_requires_the_current_run_attempt_and_source(tmp_path, monkeypatch):
+    source = "abcdef01" * 5
+    for key, value in {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "emulebb/emulebb-build",
+                       "GITHUB_RUN_ID": "1234", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_WORKFLOW_SHA": "a" * 40}.items():
+        monkeypatch.setenv(key, value)
+    workflow = media._hosted_workflow()
+    version = f"0.1.0-beta.2.nightly.20261208.g{source[:8]}"
+    stem = f"emulebb-rust-v{version}-linux-s390x-gnu"
+    package = _pin(tmp_path / f"{stem}.tar.zst", b"exact package")
+    sbom = _pin(tmp_path / f"{stem}.sbom.spdx.json", b"exact SBOM")
+    manifest = package.path.with_name(package.path.name + ".manifest.json")
+    record = {"schema": "emulebb.rust.package/2", "version": version, "channel": "nightly",
+              "origin": "github-actions", "workflow": workflow, "sourceDirty": False, "platform": "linux-s390x-gnu",
+              "target": "s390x-unknown-linux-gnu", "source": {"emulebbRust": {"commit": source}},
+              "asset": package.path.name, "sha256": package.digest, "sbom": sbom.path.name,
+              "sbomSha256": sbom.digest}
+    pin = _pin(manifest, json.dumps(record).encode())
+    assert media._archive("s390x", package, pin.digest, source, workflow) == (record, pin, sbom)
+    with pytest.raises(ValueError, match="local development origin"):
+        media._archive("s390x", package, pin.digest, source)
+    for key, other in {"repository": "a/fork", "runId": "1235", "runAttempt": "1", "workflowSha": "b" * 40}.items():
+        with pytest.raises(ValueError, match="this workflow run and attempt"):
+            media._archive("s390x", package, pin.digest, source, {**workflow, key: other})
+    wrong_source = "b" * 40
+    record["source"]["emulebbRust"]["commit"] = wrong_source
+    pin = _pin(manifest, json.dumps(record).encode())
+    with pytest.raises(ValueError, match="this workflow run and attempt"):
+        media._archive("s390x", package, pin.digest, wrong_source, workflow)
+    monkeypatch.delenv("GITHUB_WORKFLOW_SHA")
+    with pytest.raises(ValueError, match="current GitHub Actions run context"):
+        media._hosted_workflow()
+
+
+def test_ibm_z_fixture_seals_native_dependencies_and_the_selected_channel(tmp_path, monkeypatch):
+    pytest.importorskip("pycdlib")
+    repo = tmp_path / "repo"
+    for name in ("manifests", "scripts"):
+        (repo / name).mkdir(parents=True)
+    debs = tmp_path / "native-debs"
+    debs.mkdir()
+    tool = _pin(debs / "tool_s390x.deb", b"official tool")
+    monkeypatch.setattr(media, "REPO_ROOT", repo)
+    _pin(repo / "manifests/portable-s390x-tools.json",
+         json.dumps({"debs": {tool.path.name: {"sha256": tool.digest}}}).encode())
+    launcher = _pin(repo / "scripts/portable-s390x-guest.py", b"guest launcher")
+    contract = _pin(tmp_path / "contract.yaml", b"contract")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    files = media._s390x_template(debs, contract, scratch)
+    assert files["run-package.py"] == launcher.path
+    assert files["debs/tool_s390x.deb"] == tool.path
+    assert "ssh_pwauth: false" in files["user-data"].read_text()
+    assert b"EMULEBB_S390X_TEST_EXIT=" in files["user-data"].read_bytes()
+    package, manifest, sbom, rust, harness = [
+        _pin(tmp_path / name, name.encode()) for name in ("selected.tar.zst", "selected.manifest.json", "selected.sbom.json",
+                                                         "rust.tar.gz", "harness.tar.gz")
+    ]
+    pins = media._rebind("s390x", files, {"runtimePlatform": "s390x"}, package, manifest, sbom, rust, harness,
+                         source="a" * 40, harness="b" * 40, archive={"version": "0.1.0", "channel": "nightly"},
+                         directory=scratch)
+    media._assemble(tmp_path / "fixture.iso", "s390x", files, pins)
+    sealed = json.loads(files["inputs.json"].read_bytes())
+    assert sealed["channel"] == "nightly"
+    assert sealed["files"]["contract.yaml"] == contract.digest
+    assert sealed["files"]["release/selected.tar.zst"] == package.digest
+    assert "instance-id: emulebb-s390x-aaaaaaaaaaaa-" in files["meta-data"].read_text()
+    tool.path.write_bytes(b"changed tool")
+    with pytest.raises(ValueError, match="expected SHA-256"):
+        media._s390x_template(debs, contract, scratch)

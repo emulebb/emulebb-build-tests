@@ -1,4 +1,4 @@
-"""Rebind a verified Phase 2 GNU replay disc to an exact local archive."""
+"""Assemble a source-bound GNU Linux replay disc from verified inputs."""
 
 from __future__ import annotations
 
@@ -25,6 +25,34 @@ GNU_TARGETS = {
 }
 CIDATA_TARGETS = ("ppc64le", "s390x", "i686")
 CLOUD_MEMBERS = {"meta-data", "network-config", "user-data"}
+REPO_ROOT = Path(__file__).resolve().parents[1]
+S390X_USER_DATA = """\
+#cloud-config
+users: []
+disable_root: true
+ssh_pwauth: false
+runcmd:
+  - |
+    systemctl stop serial-getty@hvc0.service serial-getty@ttysclp0.service || true
+    log=/var/log/emulebb-qualification.log
+    : > "$log"
+    (
+      set -eu
+      disk=$(blkid -L CIDATA || blkid -L cidata)
+      mkdir /run/emulebb-media
+      mount -o ro,nodev,nosuid,noexec "$disk" /run/emulebb-media
+      /usr/bin/python3 -B /run/emulebb-media/run-package.py
+    ) > "$log" 2>&1 &
+    runner=$!
+    tail -n +1 --pid="$runner" -F "$log" > /dev/console &
+    monitor=$!
+    rc=0
+    wait "$runner" || rc=$?
+    if ! wait "$monitor"; then cat "$log" > /dev/console; fi
+    printf '\\nEMULEBB_S390X_TEST_EXIT=%s\\n' "$rc" > /dev/console
+    sync
+    systemctl poweroff --no-block
+"""
 I686_IDS = {
     "rust-git.tar": "RUSTGIT.TAR", "harness-git.tar": "HARNGIT.TAR", "contract.yaml": "CONTRACT.YML",
     "package.zst": "PACKAGE.ZST", "package.json": "PACKAGE.JSN", "sbom.json": "SBOM.JSN",
@@ -65,7 +93,20 @@ def _members(target: str, pins: dict) -> dict[str, str]:
     return files
 
 
-def _archive(target: str, package: Input, manifest_sha: str, source: str) -> tuple[dict, Input, Input]:
+def _hosted_workflow() -> dict[str, str]:
+    keys = {"repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
+            "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}
+    context = {key: os.environ.get(name, "") for key, name in keys.items()}
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", context["repository"]) is None
+            or any(re.fullmatch(r"[1-9][0-9]*", context[key]) is None for key in ("runId", "runAttempt"))
+            or re.fullmatch(r"[0-9a-f]{40}", context["workflowSha"]) is None):
+        raise ValueError("Hosted IBM Z media requires the current GitHub Actions run context")
+    return context
+
+
+def _archive(target: str, package: Input, manifest_sha: str, source: str,
+             hosted_workflow: dict[str, str] | None = None) -> tuple[dict, Input, Input]:
     manifest = Input.read([str(package.path) + ".manifest.json", manifest_sha])
     data = json.loads(manifest.path.read_bytes())
     version = data["version"]
@@ -76,11 +117,35 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str) -> tup
         or (package.path.name, data["asset"], data["target"], data["platform"], data["source"]["emulebbRust"]["commit"],
             data["sha256"], data["sbom"])
         != (name, name, GNU_TARGETS[target], f"linux-{target}-gnu", source, package.digest, sbom_name)
-        or data.get("schema") != "emulebb.rust.package/2" or data.get("origin") != "local-development"
-        or data.get("channel") != "development" or data.get("sourceDirty") is not False
+        or data.get("schema") != "emulebb.rust.package/2" or data.get("sourceDirty") is not False
     ):
-        raise ValueError("Replay package differs from the exact clean local archive identity")
+        raise ValueError("Replay package differs from the exact clean archive identity")
+    if hosted_workflow is None:
+        if (data.get("origin"), data.get("channel")) != ("local-development", "development"):
+            raise ValueError("Replay package must have a local development origin and channel")
+    else:
+        tagged_source = re.search(r"\.nightly\.\d{8}\.g([0-9a-f]{7,40})$", version)
+        if (target != "s390x" or data.get("origin") != "github-actions" or data.get("channel") != "nightly"
+                or data.get("workflow") != hosted_workflow or tagged_source is None
+                or not source.startswith(tagged_source[1])):
+            raise ValueError("Hosted IBM Z replay requires the exact Nightly archive from this workflow run and attempt")
     return data, manifest, Input.read([str(package.path.with_name(sbom_name)), data["sbomSha256"]])
+
+
+def _s390x_template(debs: Path, contract: Input, directory: Path) -> dict[str, Path]:
+    """Generate IBM Z NoCloud metadata and verify the native Ubuntu tool closure."""
+    manifest = json.loads((REPO_ROOT / "manifests/portable-s390x-tools.json").read_bytes())
+    expected = {name: data["sha256"] for name, data in manifest["debs"].items()}
+    if {path.name for path in debs.glob("*.deb")} != expected.keys():
+        raise ValueError("IBM Z media requires the exact native Ubuntu tool closure")
+    files = {f"debs/{name}": Input.read([str(debs / name), digest]).path for name, digest in expected.items()}
+    files.update({"contract.yaml": contract.path, "run-package.py": REPO_ROOT / "scripts/portable-s390x-guest.py"})
+    for name, content in {"user-data": S390X_USER_DATA, "network-config": "version: 2\nethernets: {}\n",
+                          "meta-data": "instance-id: emulebb-s390x\nlocal-hostname: isolated-port-proof\n"}.items():
+        path = directory / name
+        path.write_text(content, encoding="utf-8", newline="\n")
+        files[name] = path
+    return files
 
 
 def _extract_template(
@@ -116,7 +181,7 @@ def _rebind(
     rust_git: Input, harness_git: Input, *, source: str, harness: str, archive: dict, directory: Path,
 ) -> dict[str, str]:
     updated = {**pins, "sourceSha": source, "harnessSha": harness, "version": archive["version"],
-               "packageSha256": package.digest}
+               "channel": archive["channel"], "packageSha256": package.digest}
     if target == "i686":
         files.update({"package.zst": package.path, "package.json": manifest.path, "sbom.json": sbom.path,
                       "rust-git.tar": rust_git.path, "harness-git.tar": harness_git.path})
@@ -188,8 +253,12 @@ def _assemble(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=CIDATA_TARGETS)
-    for flag in ("template", "template-inputs", "package", "rust-git", "harness-git"):
+    for flag in ("package", "rust-git", "harness-git"):
         parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"), required=True)
+    for flag in ("template", "template-inputs", "contract"):
+        parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"))
+    parser.add_argument("--native-debs", type=Path, help="Pinned Ubuntu tool closure for the checked-in IBM Z template")
+    parser.add_argument("--hosted-run", action="store_true", help="Require provenance from this exact GitHub Actions attempt")
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--harness-sha", required=True)
@@ -198,20 +267,35 @@ def main() -> None:
     args = parser.parse_args()
     if any(re.fullmatch(r"[a-f0-9]{40}", revision) is None for revision in (args.source_sha, args.harness_sha)):
         parser.error("Provide the exact Rust and Harness commits")
+    fresh_s390x = args.target == "s390x" and args.native_debs is not None and args.contract is not None
+    retained = args.template is not None and args.template_inputs is not None
+    if fresh_s390x:
+        if args.template or args.template_inputs:
+            parser.error("Use either the checked-in IBM Z fixture or a retained template")
+    elif not retained or args.native_debs or args.contract or args.hosted_run:
+        parser.error("Provide the pinned retained template and its inputs, or the IBM Z native DEBs and pinned contract")
     output, receipt = args.output.resolve(), args.receipt.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
     reports = get_workspace_output_root().resolve(strict=True)
     if (output.suffix != ".iso" or output.is_relative_to(workspace) or not receipt.is_relative_to(reports)
             or output == receipt or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))):
         parser.error("Use a fresh ISO outside sources and a fresh receipt under the workspace output root")
-    template, template_inputs = Input.read(args.template), Input.read(args.template_inputs)
     package, rust_git, harness_git = Input.read(args.package), Input.read(args.rust_git), Input.read(args.harness_git)
-    archive, manifest, sbom = _archive(args.target, package, args.manifest_sha256, args.source_sha)
-    inputs = template_inputs.path.read_bytes()
-    pins = json.loads(inputs)
+    workflow = _hosted_workflow() if args.hosted_run else None
+    archive, manifest, sbom = _archive(args.target, package, args.manifest_sha256, args.source_sha, workflow)
     with TemporaryDirectory(dir=output.parent, prefix="portable-replay-") as scratch:
         directory = Path(scratch)
-        files = _extract_template(template.path, args.target, pins, inputs, directory)
+        if fresh_s390x:
+            files = _s390x_template(args.native_debs, Input.read(args.contract), directory)
+            pins = {"runtimePlatform": "s390x"}
+            template_identity = {"template": "tracked-s390x", "packageOrigin": archive["origin"],
+                                 "packageWorkflow": archive.get("workflow")}
+        else:
+            template, template_inputs = Input.read(args.template), Input.read(args.template_inputs)
+            inputs = template_inputs.path.read_bytes()
+            pins = json.loads(inputs)
+            files = _extract_template(template.path, args.target, pins, inputs, directory)
+            template_identity = {"templateSha256": template.digest}
         hashes = _rebind(args.target, files, pins, package, manifest, sbom, rust_git, harness_git,
                          source=args.source_sha, harness=args.harness_sha, archive=archive, directory=directory)
         staged = directory / "fixture.iso"
@@ -221,7 +305,7 @@ def main() -> None:
     with receipt.open("x", encoding="utf-8", newline="\n") as stream:
         json.dump({"schema": "emulebb.rust.portable-replay-media/1", "target": args.target, "status": "verified",
                    "sourceSha": args.source_sha, "harnessSha": args.harness_sha, "packageSha256": package.digest,
-                   "manifestSha256": manifest.digest, "templateSha256": template.digest, "isoSha256": iso_sha,
+                   "manifestSha256": manifest.digest, **template_identity, "isoSha256": iso_sha,
                    "members": hashes, "runtimeExecuted": False, "publicationEligible": False},
                   stream, indent=2, sort_keys=True)
         stream.write("\n")
