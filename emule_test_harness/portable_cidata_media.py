@@ -16,11 +16,14 @@ from .portable_guest_replay import Input
 from .rust_local_ed2k import file_sha256
 
 
-TARGETS = {
+GNU_TARGETS = {
+    "armv7": "armv7-unknown-linux-gnueabihf",
+    "riscv64": "riscv64gc-unknown-linux-gnu",
     "ppc64le": "powerpc64le-unknown-linux-gnu",
     "s390x": "s390x-unknown-linux-gnu",
     "i686": "i686-unknown-linux-gnu",
 }
+CIDATA_TARGETS = ("ppc64le", "s390x", "i686")
 CLOUD_MEMBERS = {"meta-data", "network-config", "user-data"}
 I686_IDS = {
     "rust-git.tar": "RUSTGIT.TAR", "harness-git.tar": "HARNGIT.TAR", "contract.yaml": "CONTRACT.YML",
@@ -72,7 +75,7 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str) -> tup
         re.fullmatch(r"[0-9][a-zA-Z0-9.+-]*", version) is None
         or (package.path.name, data["asset"], data["target"], data["platform"], data["source"]["emulebbRust"]["commit"],
             data["sha256"], data["sbom"])
-        != (name, name, TARGETS[target], f"linux-{target}-gnu", source, package.digest, sbom_name)
+        != (name, name, GNU_TARGETS[target], f"linux-{target}-gnu", source, package.digest, sbom_name)
         or data.get("schema") != "emulebb.rust.package/2" or data.get("origin") != "local-development"
         or data.get("channel") != "development" or data.get("sourceDirty") is not False
     ):
@@ -181,7 +184,7 @@ def _assemble(path: Path, target: str, files: dict[str, Path], hashes: dict[str,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=TARGETS)
+    parser.add_argument("target", choices=CIDATA_TARGETS)
     for flag in ("template", "template-inputs", "package", "rust-git", "harness-git"):
         parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"), required=True)
     parser.add_argument("--manifest-sha256", required=True)
