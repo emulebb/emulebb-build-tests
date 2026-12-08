@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+finish() {
+    status=$?
+    printf '\nEMULEBB_LOONG64_FIXTURE_EXIT=%s\n' "$status"
+    sync
+    systemctl poweroff --no-block
+}
+trap finish EXIT
+printf '\nEMULEBB_LOONG64_INSTALLED_BEGIN\n'
+uname -m
+dpkg --print-architecture
+getconf GNU_LIBC_VERSION
+findmnt --noheadings --output SOURCE,FSTYPE /
+printf 'EMULEBB_LOONG64_INSTALLED_END\n'
+udevadm settle --timeout=45
+fixture=/dev/disk/by-label/EMULELOONGTEST
+if [ -b "$fixture" ]; then
+    mkdir -p /mnt/emulebb-fixture
+    mount -o ro,nosuid,nodev,noexec "$fixture" /mnt/emulebb-fixture
+    /bin/sh /mnt/emulebb-fixture/run-in-guest.sh
+fi

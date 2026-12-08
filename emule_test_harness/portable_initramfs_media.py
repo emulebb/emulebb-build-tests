@@ -78,11 +78,11 @@ def _transfer(
             member_digest.update(data)
 
 
-def _new_header(output: BinaryIO, inode: int, name: str, size: int, mode: int) -> None:
+def _new_header(output: BinaryIO, inode: int, name: str, size: int, mode: int, *, links: int = 1) -> None:
     raw_name = name.encode("utf-8") + b"\0"
     if inode >= 2**32 or output.tell() + HEADER_BYTES + len(raw_name) + size + 6 > MAX_ARCHIVE_BYTES:
         raise ValueError("Generated newc initramfs exceeds the supported size")
-    fields = (inode, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, len(raw_name), 0)
+    fields = (inode, mode, 0, 0, links, 0, size, 0, 0, 0, 0, len(raw_name), 0)
     header = MAGIC + b"".join(f"{field:08x}".encode("ascii") for field in fields)
     output.write(header + raw_name + b"\0" * _pad(len(header) + len(raw_name)))
 
