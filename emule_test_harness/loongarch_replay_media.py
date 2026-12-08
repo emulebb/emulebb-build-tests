@@ -14,6 +14,7 @@ from .rust_local_ed2k import file_sha256
 
 
 GUEST_FILES = {"run-package.py", "run-in-guest.sh", "contract.yaml", "rust-git.tar.gz", "harness-git.tar.gz"}
+FIXTURE_SCHEMA = "emulebb.rust.loongarch-runtime-fixture/1"
 
 
 def _write_disc(path: Path, files: dict[str, Path], hashes: dict[str, str]) -> None:
@@ -63,6 +64,13 @@ def _prepare_payload(package: Path, fixture: Path, pins: dict) -> tuple[dict[str
             target, pins["version"], pins["channel"], pins["sourceSha"], package.name,
             hashes[f"release/{package.name}"], sbom.name, hashes[f"release/{sbom.name}"]):
         raise ValueError("LoongArch archive or manifest differs from the selected run")
+    if pins.get("schema") is not None or archive["channel"] == "nightly":
+        identities = (pins.get("packageSha256"), pins.get("manifestSha256"), pins.get("sbomSha256"))
+        if (pins.get("schema") != FIXTURE_SCHEMA or pins.get("runtimeExecuted") is not False
+                or pins.get("publicationEligible") is not False
+                or identities != tuple(hashes[f"release/{path.name}"] for path in (package, manifest, sbom))
+                or pins.get("workflow") != archive.get("workflow")):
+            raise ValueError("LoongArch runtime inputs differ from the staged package and provenance receipt")
     return files, hashes
 
 
@@ -100,6 +108,7 @@ def main() -> None:
         "sourceSha": pins["sourceSha"], "harnessSha": pins["harnessSha"], "members": len(files),
         "isoSha256": file_sha256(args.output), "inputsSha256": hashes["inputs.json"],
         "toolMediaSha256": pins["toolMediaSha256"], "runtimeExecuted": False,
+        "publicationEligible": False,
     }
     with args.receipt.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, indent=2)

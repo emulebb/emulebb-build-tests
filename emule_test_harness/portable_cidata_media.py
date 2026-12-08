@@ -7,7 +7,7 @@ import hashlib
 from io import BytesIO
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from tempfile import TemporaryDirectory
 
@@ -22,6 +22,7 @@ GNU_TARGETS = {
     "ppc64le": "powerpc64le-unknown-linux-gnu",
     "s390x": "s390x-unknown-linux-gnu",
     "i686": "i686-unknown-linux-gnu",
+    "loong64": "loongarch64-unknown-linux-gnu",
 }
 CIDATA_TARGETS = ("ppc64le", "s390x", "i686")
 CLOUD_MEMBERS = {"meta-data", "network-config", "user-data"}
@@ -101,7 +102,7 @@ def _hosted_workflow() -> dict[str, str]:
             or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", context["repository"]) is None
             or any(re.fullmatch(r"[1-9][0-9]*", context[key]) is None for key in ("runId", "runAttempt"))
             or re.fullmatch(r"[0-9a-f]{40}", context["workflowSha"]) is None):
-        raise ValueError("Hosted IBM Z media requires the current GitHub Actions run context")
+        raise ValueError("Hosted portable media requires the current GitHub Actions run context")
     return context
 
 
@@ -125,10 +126,10 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str,
             raise ValueError("Replay package must have a local development origin and channel")
     else:
         tagged_source = re.search(r"\.nightly\.\d{8}\.g([0-9a-f]{7,40})$", version)
-        if (target != "s390x" or data.get("origin") != "github-actions" or data.get("channel") != "nightly"
+        if (target not in {"s390x", "loong64"} or data.get("origin") != "github-actions" or data.get("channel") != "nightly"
                 or data.get("workflow") != hosted_workflow or tagged_source is None
                 or not source.startswith(tagged_source[1])):
-            raise ValueError("Hosted IBM Z replay requires the exact Nightly archive from this workflow run and attempt")
+            raise ValueError("Hosted replay requires the exact Nightly archive from this workflow run and attempt")
     return data, manifest, Input.read([str(package.path.with_name(sbom_name)), data["sbomSha256"]])
 
 
@@ -226,15 +227,21 @@ def _assemble(
     label = volume or ("EMULEI686" if target == "i686" else "CIDATA")
     disc.new(rock_ridge="1.09", vol_ident=label, **joliet)
     try:
-        for directory in sorted({name.partition("/")[0] for name in files if "/" in name}):
-            options = {"joliet_path": "/" + directory} if use_joliet else {}
-            disc.add_directory(iso_path="/" + directory.upper(), rr_name=directory, **options)
+        root = PurePosixPath(".")
+        directories = {parent for name in files for parent in PurePosixPath(name).parents if parent != root}
+        iso_directories = {root: ""}
+        for index, directory in enumerate(sorted(directories)):
+            primary = directory.name.upper() if directory.parent == root else f"D{index:07d}"
+            iso_path = f"{iso_directories[directory.parent]}/{primary}"
+            options = {"joliet_path": "/" + directory.as_posix()} if use_joliet else {}
+            disc.add_directory(iso_path=iso_path, rr_name=directory.name, **options)
+            iso_directories[directory] = iso_path
         for index, (name, source) in enumerate(sorted(files.items())):
-            parent, _, leaf = name.rpartition("/")
+            relative = PurePosixPath(name)
             primary = I686_IDS.get(name) if target == "i686" else f"F{index:07d}.BIN"
-            iso_path = ("/" + parent.upper() if parent else "") + f"/{primary};1"
+            iso_path = f"{iso_directories[relative.parent]}/{primary};1"
             options = {"joliet_path": "/" + name} if use_joliet else {}
-            disc.add_file(str(source), iso_path=iso_path, rr_name=leaf, **options)
+            disc.add_file(str(source), iso_path=iso_path, rr_name=relative.name, **options)
         with path.open("xb") as stream:
             disc.write_fp(stream)
     finally:
