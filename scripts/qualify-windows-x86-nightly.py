@@ -81,7 +81,7 @@ def main() -> int:
     guest = report / "guest"
     status = run_script("run-windows-x86-replay.py", "--qemu-dir", operator["QEMU_DIR"], "--iso", iso,
                         "--media-receipt", media_receipt, "--base", base, "--base-receipt",
-                        operator["BASE_RECEIPT"], "--overlay", overlay, "--report-dir", guest, check=False)
+                        operator["BASE_RECEIPT"], "--overlay", overlay, "--report-dir", guest, "--unattended", check=False)
     serial = guest / "guest-serial.log"
     if not serial.is_file():
         return status or 1

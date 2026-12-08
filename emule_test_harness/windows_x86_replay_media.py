@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -17,6 +18,7 @@ from .rust_local_ed2k import file_sha256
 
 GUEST_TOOLS = ("python.zip", "git.zip", "deps.zip", "psutil.zip")
 GUEST_BOOTSTRAP = ("follow.py", "follow.cmd", "route.cmd")
+STARTUP_PROVISIONING = ("boot.cmd", "setup.cmd")
 PRIMARY_NAMES = {
     "input.json": "INPUT.JSN", "manifest.json": "MANIFEST.JSN", "sbom.json": "SBOM.JSN",
     "contract.yaml": "CONTRACT.YML", "harness.bundle": "HARNESS.BDL", "rust.bundle": "RUST.BDL",
@@ -103,6 +105,8 @@ def main() -> None:
     parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
     parser.add_argument("--retained-bootstrap", action="store_true",
                         help="Use retained guest scripts from the kit for a historical local replay.")
+    parser.add_argument("--provision-startup", action="store_true",
+                        help="Include the startup installer for a separate local provisioning overlay.")
     args = parser.parse_args()
     for digest, length in ((args.source_sha, 40), (args.harness_sha, 40), (args.contract_sha256, 64)):
         if re.fullmatch(rf"[0-9a-f]{{{length}}}", digest) is None:
@@ -113,6 +117,8 @@ def main() -> None:
         parser.error("Select the full lowercase manifest digest")
     if args.retained_bootstrap and args.producer_workflow is not None:
         parser.error("Hosted replay requires the maintained guest scripts")
+    if args.provision_startup and (args.retained_bootstrap or os.environ.get("GITHUB_ACTIONS") == "true"):
+        parser.error("Startup provisioning requires the maintained scripts and a local operator run")
     workflow = None
     if args.producer_workflow is not None:
         workflow = json.loads(args.producer_workflow.read_text(encoding="utf-8-sig"))
@@ -139,7 +145,8 @@ def main() -> None:
     for name in ("contract.yaml", "rust.bundle", "harness.bundle", *GUEST_TOOLS):
         files[name] = kit / name
     bootstrap = kit if args.retained_bootstrap else Path(__file__).resolve().parents[1] / "scripts" / "windows-x86-replay"
-    for name in GUEST_BOOTSTRAP:
+    bootstrap_names = GUEST_BOOTSTRAP + (STARTUP_PROVISIONING if args.provision_startup else ())
+    for name in bootstrap_names:
         files[name] = bootstrap / name
     hashes = {name: file_sha256(path) for name, path in files.items()}
     if args.manifest_sha256 is not None and hashes["manifest.json"] != args.manifest_sha256:
@@ -172,7 +179,8 @@ def main() -> None:
     result = dict(spec, isoSha256=file_sha256(output), status="verified-media-only",
                   packageOrigin=manifest["origin"], producerWorkflow=workflow,
                   tools={name: hashes[name] for name in GUEST_TOOLS},
-                  bootstrap={name: hashes[name] for name in GUEST_BOOTSTRAP})
+                  startupProvisioning=args.provision_startup,
+                  bootstrap={name: hashes[name] for name in bootstrap_names})
     with receipt.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")
     print(receipt)

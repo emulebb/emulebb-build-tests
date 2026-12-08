@@ -2,6 +2,7 @@
 setlocal
 rem Install this file as a startup task only inside the dedicated replay base.
 rem The launcher always boots the base through a writable disposable overlay.
+set "LOCALAPPDATA=%~dp0profile"
 for /l %%I in (1,1,90) do (
     for %%D in (D E F G H) do (
         if exist "%%D:\input.json" if exist "%%D:\follow.cmd" if exist "%%D:\route.cmd" (
