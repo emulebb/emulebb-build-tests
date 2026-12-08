@@ -15,6 +15,10 @@ from .portable_guest_replay import Input
 
 MAX_EXIT_BYTES = 64 * 1024
 UEFI_CONSOLE_CODES = re.compile(rb"\x1b(?:P[^\x1b\r\n]*\x1b\\|[78])")
+UEFI_DISK_BOOT = re.compile(
+    rb'^BdsDxe: starting Boot[0-9a-f]{4} "[^"\r\n]+" from HD\([0-9]+,GPT,[0-9a-f-]+,0x[0-9a-f]+,0x[0-9a-f]+\)'
+    rb'/\\EFI\\(?:debian\\grubloongarch64\.efi|boot\\bootloongarch64\.efi)\r?$', re.I | re.M,
+)
 INSTALLED_MARKERS = re.compile(rb"^EMULEBB_LOONG64_INSTALLED_(BEGIN|END)\r?$", re.M)
 INSTALLED_BLOCK = re.compile(
     rb"^EMULEBB_LOONG64_INSTALLED_BEGIN\r?\n"
@@ -52,12 +56,19 @@ def prove_installed_guest(install_serial: bytes, install_exit: bytes, boot_seria
     if (INSTALLED_MARKERS.findall(console) != [b"BEGIN", b"END"] or block is None
             or boot["guestExit"] != 0 or boot["guestReport"] is not None):
         raise ValueError("LoongArch first boot lacks one exact native LoongArch GNU/ext4 proof")
+    # WHY: The native markers can also be printed by a manually supplied
+    # kernel. Require firmware to select the installed disk before them.
+    disk_boot = UEFI_DISK_BOOT.search(console)
+    if (disk_boot is None or disk_boot.end() > block.start()
+            or b"QemuLoadKernelImage: command line:" in console or b"Finishing the installation" in console):
+        raise ValueError("LoongArch first boot lacks a UEFI boot from the installed GPT disk")
     return {
         "status": "installed-os-serial-proof",
         "machine": "loongarch64",
         "dpkgArchitecture": "loong64",
         "glibc": block[1].decode("ascii"),
         "rootFilesystem": block[2].decode("ascii"),
+        "bootSource": "uefi-gpt-disk",
         "serialSha256": boot["serialSha256"],
         "installerSerialSha256": install["serialSha256"],
         "installerExitSha256": hashlib.sha256(install_exit).hexdigest(),

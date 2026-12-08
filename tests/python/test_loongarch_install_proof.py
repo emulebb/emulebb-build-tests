@@ -7,6 +7,10 @@ from emule_test_harness.loongarch_install_proof import _pinned_bytes, prove_inst
 
 
 INSTALL = b"\x1b[10;3H Finishing the installation \x1b[0m\r\n[   80.0123] reboot: Power down\r\n"
+DISK_BOOT = (
+    rb'BdsDxe: starting Boot0042 "debian" from HD(1,GPT,86788FAD-E6B4-4937-AC08-3DADCC9C72B3,0x800,0x125000)'
+    rb'/\EFI\debian\grubloongarch64.efi' + b"\r\n"
+)
 BOOT_LINES = (
     b"EMULEBB_LOONG64_INSTALLED_BEGIN", b"loongarch64", b"loong64", b"glibc 2.43",
     b"/dev/vda2 ext4", b"EMULEBB_LOONG64_INSTALLED_END", b"EMULEBB_LOONG64_FIXTURE_EXIT=0",
@@ -21,7 +25,7 @@ def _exit(serial, **changes):
 
 
 def _boot(prefix=b""):
-    return b"".join(prefix + line + b"\r\n" for line in BOOT_LINES) + b"\x1b7\x1b8[   35.138] reboot: Power down\r\n"
+    return DISK_BOOT + b"".join(prefix + line + b"\r\n" for line in BOOT_LINES) + b"\x1b7\x1b8[   35.138] reboot: Power down\r\n"
 
 
 @pytest.mark.parametrize("prefix", [b"", b"[   24.581259] loong64-proof[319]: "])
@@ -33,6 +37,7 @@ def test_loongarch_install_proof_binds_raw_serial_and_native_first_boot(prefix):
     assert proof["status"] == "installed-os-serial-proof"
     assert proof["machine"] == "loongarch64" and proof["dpkgArchitecture"] == "loong64"
     assert proof["glibc"] == "glibc 2.43" and proof["rootFilesystem"] == "/dev/vda2 ext4"
+    assert proof["bootSource"] == "uefi-gpt-disk"
     assert proof["installerSerialSha256"] == hashlib.sha256(INSTALL).hexdigest()
     assert proof["serialSha256"] == hashlib.sha256(boot).hexdigest()
     assert proof["installerExitSha256"] == hashlib.sha256(install_exit).hexdigest()
@@ -73,6 +78,13 @@ def test_guest_poweroff_and_distinct_installer_completion_are_required():
     boot = boot.replace(b"Power down", b"Kernel panic")
     with pytest.raises(ValueError, match="guest power-off"):
         prove_installed_guest(INSTALL, _exit(INSTALL), boot, _exit(boot))
+
+
+def test_first_boot_rejects_raw_kernel_and_requires_uefi_disk_selection():
+    boot = _boot()
+    for malformed in (boot.removeprefix(DISK_BOOT), b"QemuLoadKernelImage: command line: initrd=initrd\n" + boot):
+        with pytest.raises(ValueError, match="UEFI boot from the installed GPT disk"):
+            prove_installed_guest(INSTALL, _exit(INSTALL), malformed, _exit(malformed))
 
 
 def test_loongarch_install_proof_checks_input_pins_and_size(tmp_path):
