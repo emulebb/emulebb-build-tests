@@ -209,6 +209,7 @@ def _write_json(path: Path, result: dict) -> None:
 
 def _require_package_identity(
     target: str, result: dict | None, source: str, harness: str, package: str, manifest: str,
+    *, platform: str | None = None,
 ) -> None:
     if (not result or result.get("sourceSha") != source or result.get("harnessSha") != harness
             or result.get("status") != "passed"):
@@ -223,7 +224,8 @@ def _require_package_identity(
         asset = assets[0]
         received = (asset.get("assetSha256"), asset.get("packageManifestSha256"), result.get("platform"))
     parallel = asset.get("parallelDownloads", {})
-    if (received != (package, manifest, GUESTS[target].platform)
+    expected_platform = GUESTS[target].platform if platform is None else platform
+    if (received != (package, manifest, expected_platform)
             or asset.get("appSourceRevision") != source or asset.get("restStatus") is not True
             or asset.get("gracefulShutdown") is not True or parallel.get("status") != "passed"
             or parallel.get("jobs") != 16 or len(parallel.get("deliveries", [])) != 16):

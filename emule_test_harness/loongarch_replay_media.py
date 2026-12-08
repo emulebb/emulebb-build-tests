@@ -95,6 +95,8 @@ def main() -> None:
     staging.rename(args.output)
     result = {
         "status": "verified-offline-media", "artifact": args.package.name, "packageSha256": package_hash,
+        "manifestSha256": hashes[f"release/{args.package.name}.manifest.json"],
+        "sbomSha256": hashes[f"release/{args.package.name.removesuffix('.tar.zst')}.sbom.spdx.json"],
         "sourceSha": pins["sourceSha"], "harnessSha": pins["harnessSha"], "members": len(files),
         "isoSha256": file_sha256(args.output), "inputsSha256": hashes["inputs.json"],
         "toolMediaSha256": pins["toolMediaSha256"], "runtimeExecuted": False,
