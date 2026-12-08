@@ -27,7 +27,7 @@ def _write_json(path: Path, data: dict) -> None:
 def _checked_media(iso: Path, receipt: Path) -> dict:
     proof = json.loads(receipt.read_bytes())
     if (proof["status"] != "verified-media-only" or re.fullmatch(r"[0-9a-f]{40}", proof["sourceSha"]) is None
-            or not proof["wow64Version"] or file_sha256(iso) != proof["isoSha256"]):
+            or not proof["version"] or file_sha256(iso) != proof["isoSha256"]):
         raise ValueError("Native replay ISO differs from its checksum and identity readback")
     return proof
 

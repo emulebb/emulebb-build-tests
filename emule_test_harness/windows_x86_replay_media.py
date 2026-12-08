@@ -7,7 +7,6 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 from zipfile import ZipFile
@@ -35,7 +34,8 @@ class _DigestWriter:
         return len(data)
 
 
-def _verify_executable(package: Path, manifest: dict, expected_version: str, scratch: Path) -> None:
+def _verify_executable(package: Path, manifest: dict) -> None:
+    """Check the candidate's PE32 format and digest before guest-only execution."""
     with ZipFile(package) as archive:
         daemons = [name for name in archive.namelist() if name.rsplit("/", 1)[-1] == "emulebb-rust.exe"]
         if len(daemons) != 1:
@@ -45,17 +45,13 @@ def _verify_executable(package: Path, manifest: dict, expected_version: str, scr
             if len(header) != 64 or header[:2] != b"MZ":
                 raise ValueError("Packaged daemon has no DOS executable header")
             executable.seek(int.from_bytes(header[60:64], "little"))
-            if executable.read(6) != b"PE\0\0\x4c\x01":
-                raise ValueError("Packaged daemon has no x86 PE header")
+            coff = executable.read(24)
+            if (len(coff) != 24 or coff[:6] != b"PE\0\0\x4c\x01"
+                    or executable.read(2) != b"\x0b\x01"):
+                raise ValueError("Packaged daemon has no x86 PE32 header")
             executable.seek(0)
-            binary = scratch / "emulebb-rust.exe"
-            with binary.open("xb") as destination:
-                shutil.copyfileobj(executable, destination)
-    if file_sha256(binary) != manifest["executableSha256"]:
-        raise ValueError("Packaged executable differs from its manifest")
-    version = subprocess.check_output([str(binary), "--version"], text=True, timeout=15).strip()
-    if version != expected_version:
-        raise ValueError(f"Packaged executable reports unexpected identity: {version}")
+            if hashlib.file_digest(executable, "sha256").hexdigest() != manifest["executableSha256"]:
+                raise ValueError("Packaged executable differs from its manifest")
 
 
 def _verify_package_origin(manifest: dict, workflow: dict | None) -> None:
@@ -165,10 +161,9 @@ def main() -> None:
         "contractSha256": hashes["contract.yaml"], "rustBundleSha256": hashes["rust.bundle"],
         "harnessBundleSha256": hashes["harness.bundle"],
     }
-    expected_version = f"emulebb-rust {version} (nightly; x86; {args.source_sha})"
+    _verify_executable(package, manifest)
     with tempfile.TemporaryDirectory(dir=kit, prefix="x86-replay-") as temporary:
         scratch = Path(temporary)
-        _verify_executable(package, manifest, expected_version, scratch)
         files["input.json"] = scratch / "input.json"
         files["input.json"].write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
         hashes["input.json"] = file_sha256(files["input.json"])
@@ -176,7 +171,7 @@ def main() -> None:
     staging.rename(output)
     result = dict(spec, isoSha256=file_sha256(output), status="verified-media-only",
                   packageOrigin=manifest["origin"], producerWorkflow=workflow,
-                  wow64Version=expected_version, tools={name: hashes[name] for name in GUEST_TOOLS},
+                  tools={name: hashes[name] for name in GUEST_TOOLS},
                   bootstrap={name: hashes[name] for name in GUEST_BOOTSTRAP})
     with receipt.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

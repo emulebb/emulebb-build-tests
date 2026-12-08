@@ -10,7 +10,7 @@ def test_replay_iso_matches_its_retained_readback(tmp_path):
     iso = tmp_path / "input.iso"
     iso.write_bytes(b"test fixture")
     record = {
-        "status": "verified-media-only", "sourceSha": "a" * 40, "wow64Version": "nightly x86",
+        "status": "verified-media-only", "sourceSha": "a" * 40, "version": "0.1.0-nightly",
         "isoSha256": hashlib.sha256(iso.read_bytes()).hexdigest(),
     }
     receipt = tmp_path / "readback.json"
