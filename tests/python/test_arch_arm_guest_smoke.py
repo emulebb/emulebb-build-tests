@@ -1,7 +1,9 @@
 """Check official rootfs custody and fail-closed ARM direct-boot assumptions."""
 
 import gzip
+import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -86,6 +88,7 @@ def test_arm_qemu_isolated_virt_with_original_kernel_and_separate_evidence(accel
     assert command[command.index("-kernel") + 1] == "Image"
     assert "-initrd" not in command
     assert f"systemd.run={arm.GUEST_ENTRY}" in command[command.index("-append") + 1]
+    assert "systemd.show_status=error" in command[command.index("-append") + 1]
     assert "if=none,id=handoff,format=raw,file=handoff.ext4" in command
     overlay = next(argument for argument in command if "file=overlay.qcow2" in argument)
     assert ("cache=unsafe" in overlay) is (accel == "tcg")
@@ -97,6 +100,35 @@ def test_arm_qemu_local_handoff_uses_qcow2():
     assert command[command.index("-nic") + 1] == "none"
 
 
+@pytest.mark.parametrize("host_cpus,guest_cpus", [(2, 2), (4, 4), (8, 4)])
+def test_hosted_tcg_guest_cpus_follow_host_affinity(monkeypatch, host_cpus, guest_cpus):
+    monkeypatch.setattr(arm.os, "sched_getaffinity", lambda _: set(range(host_cpus)), raising=False)
+    cpus = arm._guest_cpu_count(accel="tcg", local=False)
+    assert cpus == guest_cpus
+    command = arm._qemu_command("tcg", cpus=cpus)
+    assert command[command.index("-smp") + 1] == str(guest_cpus)
+    assert arm._guest_cpu_count(accel="tcg", local=True) == 2
+    assert arm._guest_cpu_count(accel="kvm", local=False) == 2
+
+
+def test_arm_timeout_evidence_records_only_bounded_stage_markers(tmp_path):
+    console = tmp_path / "arch-arm-console.log"
+    console.write_bytes(
+        b"arch-arm-stage: handoff\n"
+        + b"." * arm.CONSOLE_TAIL_BYTES
+        + b"\narch-arm-stage: lifecycle\r\n"
+        + b"packageLifecycle: 16/16 parallel sources ready\r\n"
+        + b"arch-arm-stage: raw guest text\r\n"
+    )
+    error = subprocess.TimeoutExpired("qemu-system-aarch64", 3600)
+    arm._record_guest_failure(tmp_path, console=console, error=error, timeout=3600, cpus=4, accel="tcg")
+    assert json.loads((tmp_path / "arch-arm-guest-failure.json").read_text()) == {
+        "status": "failed", "failureType": "TimeoutExpired", "timeoutSeconds": 3600,
+        "guestCpus": 4, "acceleration": "tcg",
+        "lastStage": "lifecycle", "lastLifecycleProgress": "16/16 parallel sources ready",
+    }
+
+
 def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
     package_smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
     assert package_smoke._musl_guest_id("arch", "x86_64") == "arch"
@@ -106,10 +138,15 @@ def test_arm_guest_uses_actual_distro_and_vendor_pacman_keyring():
     assert "--platform ARM64 --linux-install arch" in script
     assert "pacman-key --populate archlinuxarm" in script
     assert "SigLevel = Required DatabaseOptional" in script
-    assert "IgnorePkg = linux-aarch64" in script
+    assert "IgnorePkg = linux-aarch64 linux-firmware linux-firmware-*" in script
+    assert 'ln -s /dev/null "$hooks/90-mkinitcpio-install.hook"' in script
+    assert 'test "$(boot_packages)" = "$(cat /tmp/arch-smoke-boot-packages)"' in script
     assert "file://$data/dependencies" in script
     assert "-Syu --needed --noconfirm --noprogressbar python git binutils ca-certificates" in script
     assert "pacman -Q linux-aarch64" in script
+    assert "stage dependencies" in script and "stage lifecycle" in script
+    assert 'stage "exit=$status"' in script
+    assert "90-mkinitcpio-install.hook" not in arch._guest_userdata("0.1.0-beta.2", "a" * 40, "beta")
 
 
 def test_full_arm_guest_supplies_exact_rust_and_an_isolated_peer_route():

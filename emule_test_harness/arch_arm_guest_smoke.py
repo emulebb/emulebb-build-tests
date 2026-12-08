@@ -39,6 +39,15 @@ KERNEL_CONFIG = {
 GUEST_TIMEOUT_SECONDS = {"kvm": 720, "tcg": 2400}
 FULL_GUEST_TIMEOUT_SECONDS = {"kvm": 2100, "tcg": 3600}
 FULL_LOCAL_TIMEOUT_SECONDS = 5400
+CONSOLE_TAIL_BYTES = 256 * 1024
+STAGE_MARKER = re.compile(
+    rb"(?m)^arch-arm-stage: (handoff|keyring|dependencies|lifecycle|exit=[0-9]{1,3})\r?$"
+)
+LIFECYCLE_MARKER = re.compile(
+    rb"(?m)^packageLifecycle: (authenticated REST and WebUI verified, starting direct transfer"
+    rb"|retained direct transfer verified, starting parallel sources"
+    rb"|[0-9]{1,2}/16 parallel (?:sources ready|fixtures published and jobs created|jobs started))\r?$"
+)
 
 
 def _verify_rootfs(rootfs: Path, signature: Path, keyring: Path, output: Path) -> dict:
@@ -85,9 +94,11 @@ def _verify_stock_kernel(image: Path) -> None:
         raise RuntimeError("Stock ARM64 Image does not have the built-in drivers required for direct virt boot.")
 
 
-def _qemu_command(accel: str, *, handoff: str = "handoff.ext4", handoff_format: str = "raw") -> list[str]:
+def _qemu_command(accel: str, *, handoff: str = "handoff.ext4", handoff_format: str = "raw",
+                  cpus: int = 2) -> list[str]:
     gic, cpu = ("host", "host") if accel == "kvm" else ("3", "max")
-    append = (f"root=/dev/vda rootfstype=ext4 rw rootwait console=ttyAMA0,115200 systemd.run={GUEST_ENTRY} "
+    append = (f"root=/dev/vda rootfstype=ext4 rw rootwait console=ttyAMA0,115200 systemd.show_status=error "
+              f"systemd.run={GUEST_ENTRY} "
               "systemd.run_success_action=poweroff systemd.run_failure_action=poweroff")
     root_drive = "if=none,id=root,format=qcow2,file=overlay.qcow2"
     if accel == "tcg":
@@ -96,11 +107,48 @@ def _qemu_command(accel: str, *, handoff: str = "handoff.ext4", handoff_format: 
         root_drive += ",cache=unsafe"
     return [
         "qemu-system-aarch64", "-machine", f"virt,accel={accel},gic-version={gic}", "-cpu", cpu,
-        "-smp", "2", "-m", "2048", "-nic", "none", "-no-reboot", "-display", "none", "-monitor", "none",
+        "-smp", str(cpus), "-m", "2048", "-nic", "none", "-no-reboot", "-display", "none", "-monitor", "none",
         "-serial", "file:../arch-arm-console.log", "-kernel", "Image", "-append", append,
         "-drive", root_drive, "-device", "virtio-blk-pci,drive=root",
         "-drive", f"if=none,id=handoff,format={handoff_format},file={handoff}", "-device", "virtio-blk-pci,drive=handoff",
     ]
+
+
+def _guest_cpu_count(*, accel: str, local: bool) -> int:
+    # WHY: match the hosted runner's available cores for the 17-process
+    # transfer fixture without raising the local VM's resource allocation.
+    return min(4, len(os.sched_getaffinity(0))) if accel == "tcg" and not local else 2
+
+
+def _console_progress(console: Path) -> dict[str, str | None]:
+    """Summarize recognized markers without retaining arbitrary console text."""
+    try:
+        with console.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, end - CONSOLE_TAIL_BYTES))
+            tail = stream.read(CONSOLE_TAIL_BYTES)
+    except FileNotFoundError:
+        tail = b""
+    stages = STAGE_MARKER.findall(tail)
+    lifecycle = LIFECYCLE_MARKER.findall(tail)
+    return {
+        "lastStage": stages[-1].decode("ascii") if stages else None,
+        "lastLifecycleProgress": lifecycle[-1].decode("ascii") if lifecycle else None,
+    }
+
+
+def _record_guest_failure(output: Path, *, console: Path, error: Exception,
+                          timeout: int, cpus: int, accel: str) -> None:
+    try:
+        progress = _console_progress(console)
+        report = {
+            "status": "failed", "failureType": type(error).__name__,
+            "timeoutSeconds": timeout, "guestCpus": cpus, "acceleration": accel, **progress,
+        }
+        (output / "arch-arm-guest-failure.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        error.add_note(f"Arch ARM guest progress: {progress}")
+    except OSError as report_error:
+        error.add_note(f"Arch ARM guest progress unavailable: {type(report_error).__name__}")
 
 
 def _create_guest_filesystem(command: list[str], *, work: Path, staging: Path,
@@ -225,33 +273,40 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
             ["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", str(seed)],
             work=work, staging=staging_root, filename="handoff.ext4", size="2G", timeout=120,
         )
-        command = _qemu_command(args.accel, handoff=handoff.name, handoff_format=handoff_format)
+        cpus = _guest_cpu_count(accel=args.accel, local=args.local_tcg_work_dir is not None)
+        command = _qemu_command(args.accel, handoff=handoff.name, handoff_format=handoff_format, cpus=cpus)
         # Serial evidence stays below the workspace output root even when the
         # local VM disks use another filesystem.
-        command[command.index("-serial") + 1] = f"file:{output / 'arch-arm-console.log'}"
+        console = output / "arch-arm-console.log"
+        command[command.index("-serial") + 1] = f"file:{console}"
         timeout = GUEST_TIMEOUT_SECONDS[args.accel]
         if args.rust_repo is not None:
             timeout = (FULL_LOCAL_TIMEOUT_SECONDS if args.local_tcg_work_dir is not None
                        else FULL_GUEST_TIMEOUT_SECONDS[args.accel])
-        subprocess.run(command, cwd=work, check=True,
-                       timeout=timeout, stdin=subprocess.DEVNULL)
-        if handoff_format == "qcow2":
-            subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", str(handoff),
-                            str(staging_root / "handoff.ext4")], check=True, timeout=600)
-        if _read_guest_file(staging_root, "guest.exit").strip() != "0":
-            raise RuntimeError("Arch Linux ARM package smoke failed; see arch-arm-console.log.")
-        guest = json.loads(_read_guest_file(staging_root, "package-smoke.json"))
-        tool_versions = _read_guest_file(staging_root, "tool-versions").splitlines()
-        kernel_package = _read_guest_file(staging_root, "kernel-package").strip()
-        _verify_guest_smoke(guest, asset=package.name, digest=args.package_sha256, source=args.expected_source_sha,
-                            harness=harness.revision, version=args.release_version, channel=args.expected_channel,
-                            machine="aarch64", full_musl=args.rust_repo is not None)
+        try:
+            subprocess.run(command, cwd=work, check=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+            if handoff_format == "qcow2":
+                subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", str(handoff),
+                                str(staging_root / "handoff.ext4")], check=True, timeout=600)
+            if _read_guest_file(staging_root, "guest.exit").strip() != "0":
+                raise RuntimeError("Arch Linux ARM package smoke failed; see arch-arm-console.log.")
+            guest = json.loads(_read_guest_file(staging_root, "package-smoke.json"))
+            tool_versions = _read_guest_file(staging_root, "tool-versions").splitlines()
+            kernel_package = _read_guest_file(staging_root, "kernel-package").strip()
+            _verify_guest_smoke(guest, asset=package.name, digest=args.package_sha256, source=args.expected_source_sha,
+                                harness=harness.revision, version=args.release_version, channel=args.expected_channel,
+                                machine="aarch64", full_musl=args.rust_repo is not None)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+            _record_guest_failure(output, console=console, error=error, timeout=timeout, cpus=cpus, accel=args.accel)
+            raise
     if require_clean_git_source(REPO_ROOT, label="Arch Linux ARM smoke harness") != harness:
         raise RuntimeError("Arch Linux ARM smoke harness changed during qualification.")
     receipt = {
         "schema": "emulebb.rust.arch-arm-guest-smoke/1", "status": "passed", "environment": "full-system-guest",
         "rootfs": rootfs_receipt, "stockKernelSha256": kernel_sha256, "stockKernelPackage": kernel_package,
-        "guestCpu": "aarch64", "hostCpu": platform.machine(), "acceleration": args.accel, "network": "none",
+        "guestCpu": "aarch64", "guestCpus": cpus, "hostCpu": platform.machine(),
+        "acceleration": args.accel, "network": "none",
         "qemu": qemu, "guestToolVersions": tool_versions, "stagedDependencySha256": dependencies,
         "packageSmoke": guest,
     }
