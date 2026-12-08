@@ -29,13 +29,13 @@ if str(ROOT) not in sys.path:
 from emule_test_harness.rust_local_ed2k import wait_for
 from emule_test_harness.rust_client import container_profile_setup_script
 from emule_test_harness.gluetun_recovery_peer import KAD_ADDRESSES, NODES_PORT, SERVER_NAME
+from emule_test_harness.preloaded_compose_helpers import GLUETUN, read_preloaded_helpers, verify_preloaded_helpers
 from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
 from emule_test_harness.script_modules import load_script_module
 
 
 image_smoke = load_script_module("controlled_image_smoke", "smoke-rust-container.py")
 docker = image_smoke.docker
-GLUETUN = "qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027"
 TEMPLATE = "compose.gluetun.example.yaml"
 VPN_IP = "10.77.0.1"
 DNS_ENDPOINT = f"{VPN_IP}:53"
@@ -104,7 +104,7 @@ def materialize(bundle: Path, root: Path, image: str, report: dict) -> None:
         (root / name).write_bytes(data)
 
 
-def setup_pki(private: Path) -> None:
+def setup_pki(private: Path, helper_options: tuple[str, ...] = ()) -> None:
     """Create a unique CA and peers on the runner and save secrets with private permissions."""
     def openssl(*args: str) -> None:
         subprocess.run(("openssl", *args), cwd=private, capture_output=True, check=True, timeout=30)
@@ -127,7 +127,7 @@ def setup_pki(private: Path) -> None:
         path = private / name
         path.touch(mode=0o600, exist_ok=False)
         path.write_text(secrets.token_hex(24) + "\n", encoding="ascii")
-    docker("run", "--rm", "--network", "none", "--volume", f"{private}:/fixture",
+    docker("run", *helper_options, "--rm", "--network", "none", "--volume", f"{private}:/fixture",
            "--user", f"{os.getuid()}:{os.getgid()}", "--entrypoint", "/usr/sbin/openvpn2.6", GLUETUN,
            "--genkey", "secret", "/fixture/StaticKey.pem")
     (private / "StaticKey.pem").chmod(0o600)
@@ -205,13 +205,16 @@ def peer_observer(server: str, root: Path):
 
 
 @contextmanager
-def capture_off_tunnel(client: str, project: str, carrier: str, cycle: int):
+def capture_off_tunnel(
+    client: str, project: str, carrier: str, cycle: int, *,
+    capture_image: str = CAPTURE_IMAGE, helper_options: tuple[str, ...] = (),
+):
     """Observe outbound TCP/UDP with only the controlled OpenVPN carrier exempted."""
     name = f"{project}-capture-{cycle}"
     packet_filter = f"ip and (tcp or udp) and not (udp and dst host {carrier} and dst port 1194)"
-    docker("run", "--detach", "--name", name, "--label", f"com.docker.compose.project={project}",
+    docker("run", *helper_options, "--detach", "--name", name, "--label", f"com.docker.compose.project={project}",
            "--network", f"container:{client}", "--cap-drop", "ALL", "--cap-add", "NET_RAW",
-           CAPTURE_IMAGE, "tcpdump", "-p", "-nn", "-Q", "out", "-i", "eth0", "-c", "1", packet_filter)
+           capture_image, "tcpdump", "-p", "-nn", "-Q", "out", "-i", "eth0", "-c", "1", packet_filter)
     try:
         def capture_ready() -> bool:
             result = docker("logs", name)
@@ -276,6 +279,23 @@ def fixture_config(config: dict, image: str, test_image: str, private: Path) -> 
     return config
 
 
+def prepare_helpers(args: argparse.Namespace, report: dict) -> tuple[str, tuple[str, ...]]:
+    if not args.preloaded_helpers:
+        image_smoke._pull_nas_image(GLUETUN, args.platform)
+        docker("pull", "--platform", args.platform, CAPTURE_IMAGE, timeout=180)
+        return CAPTURE_IMAGE, ()
+    if args.platform != "linux/arm64":
+        raise ValueError("Preloaded Compose helpers require a Linux ARM64 guest")
+    path, digest = args.preloaded_helpers
+    helpers = read_preloaded_helpers(Path(path), digest)
+    verify_preloaded_helpers(helpers, lambda reference: docker(
+        "image", "inspect", "--platform", args.platform, reference, timeout=30,
+    ).stdout)
+    report["preloadedHelpers"] = helpers
+    report["preloadedHelpersSha256"] = digest
+    return helpers["capture"]["reference"], ("--pull", "never", "--platform", args.platform)
+
+
 def smoke(args: argparse.Namespace, report: dict) -> None:
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
     if (platform.system() != "Linux" or args.platform != f"linux/{arch}"
@@ -285,14 +305,13 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
         raise RuntimeError("Controlled Gluetun requires an existing /dev/net/tun character device")
     report.update(image_smoke._nas_image_identity(args.image, args.platform, mirror=args.test_image))
     image_smoke._pull_nas_image(args.test_image, args.platform)
-    image_smoke._pull_nas_image(GLUETUN, args.platform)
-    docker("pull", "--platform", args.platform, CAPTURE_IMAGE, timeout=180)
+    capture_image, helper_options = prepare_helpers(args, report)
     with tempfile.TemporaryDirectory(prefix="controlled-gluetun-", dir=args.scratch_root.resolve(strict=True)) as tmp:
         root = Path(tmp)
         materialize(args.bundle, root, args.image, report)
         private = root / "private"
         private.mkdir(mode=0o700)
-        setup_pki(private)
+        setup_pki(private, helper_options)
         project = "emulebb-gluetun-controlled-" + uuid4().hex
         prefix = ("compose", "--project-name", project, "--project-directory", str(root))
         env = dict(os.environ)
@@ -434,7 +453,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             report["tunnelResets"] = resets
             for suffix in (241, 242, 243):
                 expected_ip = set_fixture_tunnel_address(private, suffix)
-                with capture_off_tunnel(client, project, endpoint, suffix):
+                with capture_off_tunnel(client, project, endpoint, suffix, capture_image=capture_image,
+                                        helper_options=helper_options):
                     docker("pause", server)
                     try:
                         docker("exec", client, "killall", "-TERM", "openvpn2.6")
@@ -561,6 +581,8 @@ def main() -> int:
     parser.add_argument("--report-path", type=Path, required=True)
     parser.add_argument("--compat-prior-nightly", action="store_true", help="Local compatibility only, with an older packaged initializer.")
     parser.add_argument("--vpn-guard-mode", choices=("off", "block"), default="off")
+    parser.add_argument("--preloaded-helpers", nargs=2, metavar=("PATH", "SHA256"),
+                        help="Use separately pinned local ARM64 helper images for a guest replay.")
     args = parser.parse_args()
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha requires a full source revision")

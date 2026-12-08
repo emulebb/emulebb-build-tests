@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 from zipfile import ZipFile
@@ -17,6 +17,8 @@ from .rust_local_ed2k import file_sha256
 
 
 GUEST_TOOLS = ("python.zip", "git.zip", "deps.zip", "psutil.zip")
+GUEST_BOOTSTRAP = ("follow.py", "follow.cmd", "route.cmd")
+STARTUP_PROVISIONING = ("boot.cmd", "setup.cmd")
 PRIMARY_NAMES = {
     "input.json": "INPUT.JSN", "manifest.json": "MANIFEST.JSN", "sbom.json": "SBOM.JSN",
     "contract.yaml": "CONTRACT.YML", "harness.bundle": "HARNESS.BDL", "rust.bundle": "RUST.BDL",
@@ -34,7 +36,8 @@ class _DigestWriter:
         return len(data)
 
 
-def _verify_executable(package: Path, manifest: dict, expected_version: str, scratch: Path) -> None:
+def _verify_executable(package: Path, manifest: dict) -> None:
+    """Check the candidate's PE32 format and digest before guest-only execution."""
     with ZipFile(package) as archive:
         daemons = [name for name in archive.namelist() if name.rsplit("/", 1)[-1] == "emulebb-rust.exe"]
         if len(daemons) != 1:
@@ -44,17 +47,13 @@ def _verify_executable(package: Path, manifest: dict, expected_version: str, scr
             if len(header) != 64 or header[:2] != b"MZ":
                 raise ValueError("Packaged daemon has no DOS executable header")
             executable.seek(int.from_bytes(header[60:64], "little"))
-            if executable.read(6) != b"PE\0\0\x4c\x01":
-                raise ValueError("Packaged daemon has no x86 PE header")
+            coff = executable.read(24)
+            if (len(coff) != 24 or coff[:6] != b"PE\0\0\x4c\x01"
+                    or executable.read(2) != b"\x0b\x01"):
+                raise ValueError("Packaged daemon has no x86 PE32 header")
             executable.seek(0)
-            binary = scratch / "emulebb-rust.exe"
-            with binary.open("xb") as destination:
-                shutil.copyfileobj(executable, destination)
-    if file_sha256(binary) != manifest["executableSha256"]:
-        raise ValueError("Packaged executable differs from its manifest")
-    version = subprocess.check_output([str(binary), "--version"], text=True, timeout=15).strip()
-    if version != expected_version:
-        raise ValueError(f"Packaged executable reports unexpected identity: {version}")
+            if hashlib.file_digest(executable, "sha256").hexdigest() != manifest["executableSha256"]:
+                raise ValueError("Packaged executable differs from its manifest")
 
 
 def _verify_package_origin(manifest: dict, workflow: dict | None) -> None:
@@ -104,6 +103,10 @@ def main() -> None:
         parser.add_argument(f"--{flag}", required=True)
     parser.add_argument("--producer-workflow", type=Path, help="Independently selected Actions producer workflow JSON.")
     parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
+    parser.add_argument("--retained-bootstrap", action="store_true",
+                        help="Use retained guest scripts from the kit for a historical local replay.")
+    parser.add_argument("--provision-startup", action="store_true",
+                        help="Include the startup installer for a separate local provisioning overlay.")
     args = parser.parse_args()
     for digest, length in ((args.source_sha, 40), (args.harness_sha, 40), (args.contract_sha256, 64)):
         if re.fullmatch(rf"[0-9a-f]{{{length}}}", digest) is None:
@@ -112,6 +115,10 @@ def main() -> None:
         parser.error("Hosted replay requires both the producer workflow and the manifest digest")
     if args.manifest_sha256 is not None and re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256) is None:
         parser.error("Select the full lowercase manifest digest")
+    if args.retained_bootstrap and args.producer_workflow is not None:
+        parser.error("Hosted replay requires the maintained guest scripts")
+    if args.provision_startup and (args.retained_bootstrap or os.environ.get("GITHUB_ACTIONS") == "true"):
+        parser.error("Startup provisioning requires the maintained scripts and a local operator run")
     workflow = None
     if args.producer_workflow is not None:
         workflow = json.loads(args.producer_workflow.read_text(encoding="utf-8-sig"))
@@ -135,8 +142,12 @@ def main() -> None:
         "package.zip": package, "manifest.json": package.with_name(package.name + ".manifest.json"),
         "sbom.json": package.with_suffix(".sbom.spdx.json"),
     }
-    for name in ("contract.yaml", "rust.bundle", "harness.bundle", "follow.py", "follow.cmd", "route.cmd", *GUEST_TOOLS):
+    for name in ("contract.yaml", "rust.bundle", "harness.bundle", *GUEST_TOOLS):
         files[name] = kit / name
+    bootstrap = kit if args.retained_bootstrap else Path(__file__).resolve().parents[1] / "scripts" / "windows-x86-replay"
+    bootstrap_names = GUEST_BOOTSTRAP + (STARTUP_PROVISIONING if args.provision_startup else ())
+    for name in bootstrap_names:
+        files[name] = bootstrap / name
     hashes = {name: file_sha256(path) for name, path in files.items()}
     if args.manifest_sha256 is not None and hashes["manifest.json"] != args.manifest_sha256:
         raise ValueError("Windows x86 manifest differs from the independently selected digest")
@@ -157,10 +168,9 @@ def main() -> None:
         "contractSha256": hashes["contract.yaml"], "rustBundleSha256": hashes["rust.bundle"],
         "harnessBundleSha256": hashes["harness.bundle"],
     }
-    expected_version = f"emulebb-rust {version} (nightly; x86; {args.source_sha})"
+    _verify_executable(package, manifest)
     with tempfile.TemporaryDirectory(dir=kit, prefix="x86-replay-") as temporary:
         scratch = Path(temporary)
-        _verify_executable(package, manifest, expected_version, scratch)
         files["input.json"] = scratch / "input.json"
         files["input.json"].write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
         hashes["input.json"] = file_sha256(files["input.json"])
@@ -168,7 +178,9 @@ def main() -> None:
     staging.rename(output)
     result = dict(spec, isoSha256=file_sha256(output), status="verified-media-only",
                   packageOrigin=manifest["origin"], producerWorkflow=workflow,
-                  wow64Version=expected_version, tools={name: hashes[name] for name in GUEST_TOOLS})
+                  tools={name: hashes[name] for name in GUEST_TOOLS},
+                  startupProvisioning=args.provision_startup,
+                  bootstrap={name: hashes[name] for name in bootstrap_names})
     with receipt.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")
     print(receipt)

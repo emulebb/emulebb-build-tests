@@ -1419,7 +1419,7 @@ def test_parallel_source_failure_keeps_sanitized_tail_before_cleanup(tmp_path, m
     assert "late failure" not in receipt.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash"])
+@pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash", "failed"])
 def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(tmp_path, monkeypatch, outcome):
     from emule_test_harness import rust_shared_library_io
     monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 3)
@@ -1452,6 +1452,9 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
             return {"downloads": {"unfinished": 0, "completed": 1 if len(snapshot_calls) == 1 else 4}}
         if path == "/api/v1/app" and outcome == "timeout":
             return {}
+        if path == "/api/v1/downloads/3" and outcome == "failed":
+            assert smoke.HTTP_TIMEOUT_SECONDS.get() <= 5
+            return {"failure": {"code": "DELIVERY_FAILED", "message": f"reopen payload in {tmp_path / 'incoming'}"}}
         if path == "/api/v1/status":
             # The overlap ends before the final start. Sampling only the
             # completion loop must not manufacture evidence of this peak.
@@ -1463,6 +1466,8 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         raise AssertionError(path)
     def page(*args):
         page_calls.append(True)
+        if outcome == "failed":
+            return [{**job, "state": "failed" if job["id"] == "3" else "downloading"} for job in sequence]
         return [{**job, "state": "downloading" if len(page_calls) == 1 else "completed"} for job in sequence]
     starts = []
     def start(url, job_id, attempts, *, api_key):
@@ -1478,6 +1483,15 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         {"url": f"http://127.0.0.1:{port}", "port": port, "process": object()} for port in (24001, 24002, 24003)],
         leecher_base_url="http://127.0.0.1:24000", p2p_ip="127.0.0.1", incoming=tmp_path / "incoming",
         leecher_process=object())
+    if outcome == "failed":
+        with pytest.raises(RuntimeError, match=r"failed state \(jobs 3\)") as failure:
+            smoke._parallel_download_jobs(tmp_path, **arguments)
+        detail = failure.value.package_smoke_diagnostics["failedDownload"]
+        assert (detail["id"], detail["code"]) == ("3", "DELIVERY_FAILED")
+        assert detail["message"].startswith("reopen payload in ")
+        assert str(tmp_path) not in detail["message"]
+        assert any(note.startswith("Parallel failed download: ") for note in failure.value.__notes__)
+        return
     if outcome == "wrong-source-hash":
         with pytest.raises(RuntimeError, match="mismatched payload hash") as failure:
             smoke._parallel_download_jobs(tmp_path, **arguments)

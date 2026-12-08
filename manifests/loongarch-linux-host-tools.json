@@ -1,0 +1,30 @@
+{
+  "hostPlatform": "linux/amd64",
+  "qemuVersion": "11.1.3",
+  "tools": {
+    "qemu": {
+      "filename": "qemu-system-loongarch64",
+      "sha256": "340ff3cd5b5738a2e869e21f4ac38575491ab704f38cf575e9dca9acfe7b5bde",
+      "debianPackageUrl": "https://deb.debian.org/debian/pool/main/q/qemu/qemu-system-misc_11.1.3+ds-2~bpo13+1_amd64.deb",
+      "debianPackageSha256": "51e3c729556efb520472faacab6ed9a63b599a26f2afc09a96a015bf8730ede6"
+    },
+    "qemu_img": {
+      "filename": "qemu-img",
+      "sha256": "54680f608c88df8d00997ffd70ac135c4b1baccc47cfea7826ab27dd80626521",
+      "debianPackageUrl": "https://deb.debian.org/debian/pool/main/q/qemu/qemu-utils_11.1.3+ds-2~bpo13+1_amd64.deb",
+      "debianPackageSha256": "a1e8a2dddd782644d89cf02f41e1675d623f102da43c35e3fd67a18703291160"
+    },
+    "firmware": {
+      "filename": "edk2-loongarch64-code.fd",
+      "sha256": "edd5a67fe50f7597faecb2fe67c5733b9a31b0b345a2127c3c358a5737446ef7",
+      "compressedUrl": "https://raw.githubusercontent.com/qemu/qemu/005c61c0ef6f6ae615283440b4bb7be51b2c6ddd/pc-bios/edk2-loongarch64-code.fd.bz2",
+      "compressedSha256": "4fdedf8501cf970dffaca292f0eddec8f2a6b63c8b7d0c9372940b0eb8d46f4b"
+    },
+    "firmware_vars": {
+      "filename": "edk2-loongarch64-vars.fd",
+      "sha256": "adbfcb31d6470ef090220baeb53559e26323b6cfb5e7614f879e89608a3ed748",
+      "compressedUrl": "https://raw.githubusercontent.com/qemu/qemu/005c61c0ef6f6ae615283440b4bb7be51b2c6ddd/pc-bios/edk2-loongarch64-vars.fd.bz2",
+      "compressedSha256": "f1c537cdb136c5ee634f1c7797db06276e0ed92c0e09e001c8156fa04f55614e"
+    }
+  }
+}

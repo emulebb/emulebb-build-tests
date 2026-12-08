@@ -1,0 +1,63 @@
+{
+  "baseImage": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-s390x.img",
+  "baseSha256": "7c26ebd895d4bea3d49a3d8281803daab164a3228e680d4b761101fef6934013",
+  "debs": {
+    "binutils-common_2.42-4ubuntu2.11_s390x.deb": {
+      "path": "pool/main/b/binutils/binutils-common_2.42-4ubuntu2.11_s390x.deb",
+      "sha256": "9a8771683cd86e6624fe6e8f569f6795c2fac477f395c0e99fe85085408cab88"
+    },
+    "binutils-s390x-linux-gnu_2.42-4ubuntu2.11_s390x.deb": {
+      "path": "pool/main/b/binutils/binutils-s390x-linux-gnu_2.42-4ubuntu2.11_s390x.deb",
+      "sha256": "b6076ed99f7e5130d4c68d11d2a78a4664e1f1e8a41b423b71e7ba9db524c73c"
+    },
+    "binutils_2.42-4ubuntu2.11_s390x.deb": {
+      "path": "pool/main/b/binutils/binutils_2.42-4ubuntu2.11_s390x.deb",
+      "sha256": "7c30e12beda757de3b5e5f657e781fd74999b567e066223c3543f0bdb2886e52"
+    },
+    "gcc-14-base_14.2.0-4ubuntu2~24.04.1_s390x.deb": {
+      "path": "pool/main/g/gcc-14/gcc-14-base_14.2.0-4ubuntu2~24.04.1_s390x.deb",
+      "sha256": "96544365e4b70b604812df8c7e179e6364469921d148cf1c92278a17cb0588c2"
+    },
+    "libbinutils_2.42-4ubuntu2.11_s390x.deb": {
+      "path": "pool/main/b/binutils/libbinutils_2.42-4ubuntu2.11_s390x.deb",
+      "sha256": "65cf52ec6b47dbc4f7ff24da84a5961068c098d4d384fa5e278f21e5ed166cb8"
+    },
+    "libc6_2.39-0ubuntu8.12_s390x.deb": {
+      "path": "pool/main/g/glibc/libc6_2.39-0ubuntu8.12_s390x.deb",
+      "sha256": "040a6cfe172262a37dc7639ada3127491974498ce74896d5a13218084bf1dc55"
+    },
+    "libctf-nobfd0_2.42-4ubuntu2.11_s390x.deb": {
+      "path": "pool/main/b/binutils/libctf-nobfd0_2.42-4ubuntu2.11_s390x.deb",
+      "sha256": "cdb905a403eea0d22c486ff6014f596d7b840e91a76e183cd320ea4738cc7077"
+    },
+    "libctf0_2.42-4ubuntu2.11_s390x.deb": {
+      "path": "pool/main/b/binutils/libctf0_2.42-4ubuntu2.11_s390x.deb",
+      "sha256": "6a7492e3c721801ae6c07f249eca2ff5f5130f67952628c1dfa7888f62d9227e"
+    },
+    "libgcc-s1_14.2.0-4ubuntu2~24.04.1_s390x.deb": {
+      "path": "pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.1_s390x.deb",
+      "sha256": "c13a2dc1f28a7fa7e9515764353058032d68dd7461ed596f97434fc5ec4af4d0"
+    },
+    "libjansson4_2.14-2build2_s390x.deb": {
+      "path": "pool/main/j/jansson/libjansson4_2.14-2build2_s390x.deb",
+      "sha256": "fc58507a25539d9e51ee7e58d8f7278c74fdab61049ad578ded0a9d46aa2e44f"
+    },
+    "libsframe1_2.42-4ubuntu2.11_s390x.deb": {
+      "path": "pool/main/b/binutils/libsframe1_2.42-4ubuntu2.11_s390x.deb",
+      "sha256": "1b633d2bad074692d937891d0443333e26afe38f83cd0165bf1c0ef78566df8f"
+    },
+    "libzstd1_1.5.5+dfsg2-2build1.1_s390x.deb": {
+      "path": "pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1.1_s390x.deb",
+      "sha256": "7f608aea601c82a9382251441e59506ee4ee746036c7e88c0cbf9789bd200e85"
+    },
+    "python3-psutil_5.9.8-2build2_s390x.deb": {
+      "path": "pool/main/p/python-psutil/python3-psutil_5.9.8-2build2_s390x.deb",
+      "sha256": "f84930983c0cc068b8bd3cf986b3338613b7b40ab79dcef7b5d2a0cc9ebc3e63"
+    },
+    "zlib1g_1.3.dfsg-3.1ubuntu2.3_s390x.deb": {
+      "path": "pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_s390x.deb",
+      "sha256": "565bbccebe897dabd1a5f6fb2eaa3a35574406da2451565ce10860abb2f04060"
+    }
+  },
+  "snapshot": "https://snapshot.ubuntu.com/ubuntu/20261206T000000Z/"
+}

@@ -96,12 +96,26 @@ def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "
     console, arch, keyring = ("ttyAMA0", "ARM64", "archlinuxarm") if arm else ("ttyS0", "x64", "archlinux")
     handoff = f"LABEL={DISK_LABEL}" if arm else f"/dev/disk/by-label/{DISK_LABEL}"
     guest_prepare = ""
+    stage = ""
+    keyring_stage = ""
+    dependency_stage = ""
+    lifecycle_stage = ""
     config = """printf '%s\\n' '[options]' 'Architecture = auto' 'LocalFileSigLevel = Required' > /tmp/arch-smoke-pacman.conf
 pacman --config /tmp/arch-smoke-pacman.conf -U --needed --noconfirm "$data"/dependencies/*.pkg.tar.zst"""
     if arm:
+        stage = """stage() { printf 'arch-arm-stage: %s\\n' "$1"; }
+stage handoff
+"""
+        keyring_stage = "stage keyring\n"
+        dependency_stage = "stage dependencies\n"
+        lifecycle_stage = "stage lifecycle\n"
         guest_prepare = """test "$(uname -m)" = aarch64
 ip link set lo up
 pacman -Q linux-aarch64 > "$data/kernel-package"
+boot_packages() {
+    pacman -Q | awk '$1 == "linux-aarch64" || $1 ~ /^linux-firmware(-|$)/'
+}
+boot_packages > /tmp/arch-smoke-boot-packages
 """
         if full_musl:
             # The dummy route gives same-guest peers an IPv4 interface to bind.
@@ -113,13 +127,20 @@ test -z "$(ip route show default)"
 """
         # WHY: a partial install can introduce a new owner for libraries that
         # the stock rootfs still owns. Use one offline upgrade transaction from
-        # the resolved mirror snapshot and require package signatures.
+        # the resolved mirror snapshot and require package signatures. The
+        # direct-boot virt guest uses the pinned kernel's built-in drivers and
+        # no physical-device firmware or initramfs. Keep that boot stack
+        # frozen and skip building an initramfs that QEMU will never load.
         full_dependencies = " python-psutil python-yaml python-jsonschema" if full_musl else ""
         config = f"""test -s "$data/dependencies/emulebb-smoke.db"
+hooks=$(mktemp -d)
+ln -s /dev/null "$hooks/90-mkinitcpio-install.hook"
 printf '%s\\n' '[options]' 'Architecture = auto' 'SigLevel = Required DatabaseOptional' \\
-    'IgnorePkg = linux-aarch64' '[emulebb-smoke]' "Server = file://$data/dependencies" > /tmp/arch-smoke-pacman.conf
+    'IgnorePkg = linux-aarch64 linux-firmware linux-firmware-*' \\
+    'HookDir = /etc/pacman.d/hooks' "HookDir = $hooks" \\
+    '[emulebb-smoke]' "Server = file://$data/dependencies" > /tmp/arch-smoke-pacman.conf
 pacman --config /tmp/arch-smoke-pacman.conf -Syu --needed --noconfirm --noprogressbar python git binutils ca-certificates{full_dependencies}
-test "$(pacman -Q linux-aarch64)" = "$(cat "$data/kernel-package")"
+test "$(boot_packages)" = "$(cat /tmp/arch-smoke-boot-packages)"
 """
     command = shlex.join([
         "python", "-B", f"/mnt/{DISK_LABEL}/harness/scripts/smoke-rust-release-package.py",
@@ -137,14 +158,15 @@ test "$(pacman -Q linux-aarch64)" = "$(cat "$data/kernel-package")"
             f'printf \'%s  %s\\n\' {shlex.quote(openapi_sha256)} "$EMULEBB_REST_OPENAPI_CONTRACT_PATH"'
             ' | sha256sum --check --strict\n'
         )
+    shutdown_stage = '    stage "exit=$status"\n' if arm else ""
     return f"""#!/bin/bash
 set -euo pipefail
 exec >/dev/{console} 2>&1
 data=/mnt/{DISK_LABEL}
-finish() {{
+{stage}finish() {{
     status=$?
     trap - EXIT
-    if mountpoint -q "$data"; then
+{shutdown_stage}    if mountpoint -q "$data"; then
         printf '%s\\n' "$status" > "$data/guest.exit"
         sync
         umount "$data"
@@ -155,11 +177,11 @@ finish() {{
 trap finish EXIT
 mkdir -p "$data"
 mount -o rw {handoff} "$data"
-{guest_prepare}pacman-key --init
+{guest_prepare}{keyring_stage}pacman-key --init
 pacman-key --populate {keyring}
-{config}
+{dependency_stage}{config}
 pacman -Q python git binutils > "$data/tool-versions"
-{git_sources}{command}
+{git_sources}{lifecycle_stage}{command}
 """
 
 

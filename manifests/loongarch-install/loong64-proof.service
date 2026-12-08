@@ -1,0 +1,12 @@
+[Unit]
+Description=Record isolated LoongArch fixture boot and shut down
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/loong64-proof
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

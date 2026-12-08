@@ -19,7 +19,11 @@ import sys
 import time
 from dataclasses import dataclass
 
-from .android_apk_lifecycle import APPLICATION_ID, APK_NAVIGATION_CONTROLS, DeviceUiUnavailable, ProductionUi, _request, admit_production_certificate, required_apk_cases
+from .android_apk_lifecycle import (
+    APPLICATION_ID, APK_NAVIGATION_CONTROLS, LEANBACK_CATEGORY, MAIN_ACTIVITIES, PRODUCTION_ABIS,
+    TV_DEVELOPMENT_ABIS, DeviceUiUnavailable, ProductionUi, _request, admit_production_certificate,
+    required_apk_cases, wait_dpad_state,
+)
 from .android_apk_profile import OwnedUpdateApproval, admit_owned_update, admit_storage_configuration, read_hashed_receipt
 from .android_adb_failure import AdbOperationFailure, StartupSummaryCapture
 from .rust_rest_contract import iter_library_roots
@@ -794,7 +798,7 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
                           cleanup_transfer_report: Path | None = None, cleanup_transfer_report_sha256: str | None = None,
                           cleanup_transfer_fixture_sha256: str | None = None, reset_owned_profile: bool = False,
                           verify_fresh_defaults: bool = False, check_system_theme: bool = False,
-                          universal_api28: bool = False) -> Path:
+                          universal_api28: bool = False, tv_dpad: bool = False) -> Path:
     """Admit/install or run a bounded owned-phone smoke without resetting user state.
 
     Runtime is limited to a package installed here while previously absent, or a
@@ -802,12 +806,17 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
     read-only. Public first-run bootstrap is ordinary app behavior, not isolation.
     """
     admit_production_certificate(payload, expected_cert_sha256=expected_cert_sha256)
-    if universal_api28 and (payload.get("minSdk") != 28
-                           or set(payload.get("abis", ())) != {"arm64-v8a", "armeabi-v7a", "x86_64"}):
-        raise ValueError("Universal physical qualification requires the admitted API 28 APK and all three slices")
+    expected_abis = TV_DEVELOPMENT_ABIS if universal_api28 else PRODUCTION_ABIS
+    if payload.get("minSdk") != (28 if universal_api28 else 31) or payload.get("abis") != list(expected_abis):
+        raise ValueError("Physical qualification requires the selected signed APK SDK floor and exact ABI inventory")
     cleanup_inputs = (cleanup_transfer_report, cleanup_transfer_report_sha256, cleanup_transfer_fixture_sha256)
-    if any(type(flag) is not bool for flag in (reset_owned_profile, verify_fresh_defaults, check_system_theme)):
+    if any(type(flag) is not bool for flag in (reset_owned_profile, verify_fresh_defaults, check_system_theme, tv_dpad)):
         raise ValueError("Physical opt-ins must be booleans")
+    if tv_dpad and (not execute or not universal_api28 or render_webui or configure_storage
+            or reset_owned_profile or verify_fresh_defaults or check_system_theme or allow_owned_compatible_update
+            or probe_local_listeners or peer_payload is not None or any(x is not None for x in (
+                configuration_receipt, configuration_receipt_sha256, *cleanup_inputs))):
+        raise ValueError("TV D-pad launch requires the signed universal APK and exclusive owned execution")
     if (reset_owned_profile or verify_fresh_defaults or check_system_theme) and not execute:
         raise ValueError("Physical opt-ins require explicit runtime execution")
     if reset_owned_profile and (allow_owned_compatible_update or configure_storage or peer_payload is not None
@@ -856,7 +865,8 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
     report_dir.mkdir(parents=True, mode=0o700)
     report = report_dir / "physical-device.json"
     value = {"schema": "emulebb.android.physical-device/1", "status": "failed", "phase": "device-admission",
-             "scope": "physical-foreground-smoke" if execute else "physical-admission",
+             "scope": ("physical-tv-leanback-launch" if tv_dpad else
+                       "physical-foreground-smoke" if execute else "physical-admission"),
              "deviceSerialSha256": device_hash, "apkSha256": payload["apk"]["sha256"],
              "sourceRevision": payload["buildIdentity"]["sourceRevision"], "signerSha256": payload["signerSha256"],
              "versionCode": payload["versionCode"], "ownedInstallation": False, "runtimeExecution": "not-run",
@@ -937,12 +947,14 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
         api = int(shell("getprop", "ro.build.version.sdk"))
         required_apk_cases(api, universal_api28=universal_api28)
         page_size = int(shell("getconf", "PAGESIZE"))
-        abis = shell("getprop", "ro.product.cpu.abilist64").split(",")
+        advertised_abis = shell("getprop", "ro.product.cpu.abilist").split(",")
+        abis = [abi for abi in payload["abis"] if abi in advertised_abis]
         if shell("getprop", "ro.kernel.qemu") not in {"", "0"} or page_size not in {4096, 16384}:
             raise RuntimeError("Selected target is not a supported physical Android device")
-        if not {"arm64-v8a", "x86_64"}.intersection(abis):
+        if not abis:
             raise RuntimeError("Physical device has no supported APK ABI")
-        value.update(androidApiLevel=api, pageSizeBytes=page_size, abis64=abis)
+        value.update(androidApiLevel=api, pageSizeBytes=page_size,
+                     abis64=[abi for abi in PRODUCTION_ABIS if abi in advertised_abis], runnableApkAbis=abis)
         passed("physical-api-page-size-abi")
         package = shell("pm", "path", "--user", "0", APPLICATION_ID, check=False)
         if reset_approval is not None:
@@ -1071,19 +1083,20 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
                 or name[1] != payload["buildIdentity"]["version"]):
             raise RuntimeError("Physical installed APK version differs from its producer receipt")
         value["versionName"] = name[1]
+        installed_abis = re.findall(r"(?m)^\s*primaryCpuAbi=([a-z0-9_-]+)\s*$", details)
+        if len(installed_abis) != 1 or installed_abis[0] not in abis:
+            raise RuntimeError("Selected physical APK ABI differs from the device's runnable APK slices")
+        value["installedAbi"] = installed_abis[0]
         if universal_api28:
-            installed_abi = re.search(r"(?m)^\s*primaryCpuAbi=([a-z0-9_-]+)\s*$", details)
-            if installed_abi is None or installed_abi[1] not in set(abis) & set(payload["abis"]):
-                raise RuntimeError("Selected physical APK ABI differs from the admitted 64-bit ABI set")
-            value["installedAbi"] = installed_abi[1]
             firmware = shell("getprop", "ro.build.version.incremental").strip()
             if re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", firmware):
                 value["firmwareBuild"] = firmware
-            launch = shell("cmd", "package", "resolve-activity", "--brief", "--user", "0", "-a",
-                           "android.intent.action.MAIN", "-c", "android.intent.category.LEANBACK_LAUNCHER",
-                           "-p", APPLICATION_ID, check=False)
-            value["leanbackLauncherResolved"] = any(
-                entry.startswith(APPLICATION_ID + "/") for entry in launch.splitlines())
+            intent = ("-a", "android.intent.action.MAIN", "-c", LEANBACK_CATEGORY)
+            launch = shell("cmd", "package", "resolve-activity", "--brief", "--user", "0",
+                           *intent, "-p", APPLICATION_ID, check=False)
+            resolved = launch.split()
+            component = resolved[-1] if resolved and resolved[-1] in MAIN_ACTIVITIES else None
+            value["leanbackLauncherResolved"] = component is not None
         value["certificateAdmission"] = "exact-producer-admitted-apk-bytes"
         if reset_approval is not None:
             # WHY: a later smoke failure must not strand the newly verified
@@ -1121,6 +1134,22 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
             return report
         if not value["ownedInstallation"]:
             raise RuntimeError("Unknown installed phone profile is read-only; provide this harness's installation receipt")
+        if tv_dpad:
+            value["phase"] = "tv-leanback-launch"
+            if component is None:
+                raise RuntimeError("Leanback launcher intent did not resolve to eMuleBB MainActivity")
+            shell("input", "keyevent", "KEYCODE_WAKEUP")
+            launched = shell("am", "start", "-W", "--user", "0", *intent, "-n", component).splitlines()
+            activities = [line.removeprefix("Activity: ") for line in launched if line.startswith("Activity: ")]
+            if "Status: ok" not in launched or len(activities) != 1 or activities[0] not in MAIN_ACTIVITIES:
+                raise RuntimeError("Android did not start the resolved Leanback activity")
+            ui = ProductionUi(command, prefix=prefix)
+            value["phase"] = "tv-owned-service-status-visible"
+            value["tvLauncher"] = {"category": LEANBACK_CATEGORY, "navigation": "dpad",
+                                   "observedServicePhase": wait_dpad_state(ui, None)}
+            passed("physical-tv-leanback-launch-and-owned-status")
+            value.update(status="passed", phase="complete")
+            return report
         if render_webui:
             from .rust_webui_live_proof import require_file_link_browser
             require_file_link_browser()

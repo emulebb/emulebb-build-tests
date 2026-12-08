@@ -994,8 +994,9 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         if not progress_history or latest_progress["seconds"] - progress_history[-1]["seconds"] >= 15:
             progress_history.append(latest_progress)
             print("parallelTransfer: " + json.dumps(latest_progress, sort_keys=True), file=sys.stderr, flush=True)
-        if any(rows.get(job_id, {}).get("state") == "failed" for job_id in jobs):
-            raise RuntimeError("A parallel download entered failed state")
+        failed = [job_id for job_id in jobs if rows.get(job_id, {}).get("state") == "failed"]
+        if failed:
+            raise RuntimeError(f"A parallel download entered failed state (jobs {', '.join(failed)})")
         return True if all(rows.get(job_id, {}).get("state") == "completed" for job_id in jobs) else None
 
     # WHY: admission can reduce overlap. Budget the fixture's paced payloads
@@ -1007,6 +1008,26 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     except Exception as error:
         app_probe = None
         source_inventory = []
+        failed_job = next((row["id"] for row in latest_progress.get("jobs", []) if row["state"] == "failed"), None)
+        failed_download = None
+        if failed_job is not None:
+            failed_download = {"id": failed_job}
+            previous_timeout = HTTP_TIMEOUT_SECONDS.set(min(HTTP_TIMEOUT_SECONDS.get(), 5))
+            try:
+                detail = request_json(leecher_base_url, "GET", f"/api/v1/downloads/{failed_job}", API_KEY)
+                fault = detail.get("failure")
+                if isinstance(fault, dict):
+                    for key in ("code", "message"):
+                        value = fault.get(key)
+                        if isinstance(value, str):
+                            failed_download[key] = sanitize_report_text(
+                                value, (API_KEY, leecher_base_url, p2p_ip, str(incoming)),
+                            )[:1024]
+            except Exception as probe_error:
+                failed_download["readErrorType"] = type(probe_error).__name__
+            finally:
+                HTTP_TIMEOUT_SECONDS.reset(previous_timeout)
+            error.add_note("Parallel failed download: " + json.dumps(failed_download, sort_keys=True))
         if isinstance(error, (WaitDeadlineExceeded, TimeoutError)):
             # WHY: this endpoint has no persistence reads. Distinguish a slow
             # status request from a listener that cannot answer a basic read.
@@ -1029,6 +1050,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "latestResources": latest_progress.get("resources"),
             "appProbe": app_probe,
             "parallelSourceEntries": source_inventory,
+            "failedDownload": failed_download,
             "lastRead": {key: read_attempts[-1][key] for key in ("path", "attempt", "errorType", "httpStatus")
                          if key in read_attempts[-1]} if read_attempts else None,
         }

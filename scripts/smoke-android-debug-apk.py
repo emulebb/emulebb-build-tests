@@ -17,16 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from emule_test_harness.android_adb_failure import AdbOperationFailure
 from emule_test_harness.android_apk_device import existing_adb_server_version
 from emule_test_harness.android_apk_lifecycle import (
-    APPLICATION_ID, SETUP_SERVICE_PHASES, ProductionUi, _initial_visibility_facts,
-    _request, _require_storage_defaults, admit_debug_payload,
+    APPLICATION_ID, LEANBACK_CATEGORY, MAIN_ACTIVITIES, SETUP_SERVICE_PHASES, ProductionUi, _initial_visibility_facts,
+    _request, _require_storage_defaults, admit_debug_payload, dpad_activate, wait_dpad_state as _wait_tv_state,
 )
 from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
 
 
-LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
 PROFILE_SETTINGS = "files/profile/emulebb-rust-settings.toml"
-MAIN_ACTIVITIES = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
 
 
 def launch_main(adb, evidence):
@@ -100,51 +98,6 @@ def launch_leanback(adb, evidence):
     if result.returncode or not evidence["activityStatusOk"] or not evidence["activityMatches"]:
         raise RuntimeError("Android did not start the resolved Leanback activity")
     return component
-
-
-def _wait_tv_state(ui, expected, timeout=90):
-    # MainActivity keeps the status above the TV's focusable controls in a
-    # ScrollView. An owned lower viewport may omit it from the hierarchy.
-    deadline = time.monotonic() + timeout
-    up_moves = 0
-    while True:
-        nodes = ui.inspect()
-        status = nodes.get("service_status")
-        if ui.hierarchy_owner == "owned" and status is not None and status.get("package") == APPLICATION_ID:
-            state = status.get("text")
-            if state == expected:
-                return
-            if state == "Failed":
-                break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if (ui.hierarchy_owner == "owned" and status is None and up_moves < 12
-                and ui.navigation_snapshot.get("focusedControl") != "ambiguous"):
-            ui.shell("input", "dpad", "keyevent", "KEYCODE_DPAD_UP")
-            up_moves += 1
-        time.sleep(min(1, remaining))
-    raise RuntimeError("APK did not reach expected service state: " + expected)
-
-
-def dpad_activate(ui, control):
-    """Send Center only after the enabled control is the observed app-owned focus."""
-    resource = f"{APPLICATION_ID}:id/{control}"
-    for attempt in range(21):
-        nodes = ui.elements()
-        focused = [node for node in nodes if node.get("focused") == "true"]
-        if ui.hierarchy_owner != "owned" or len(focused) > 1:
-            raise RuntimeError("TV D-pad smoke requires an unambiguous, app-owned window and focus")
-        if focused and focused[0].get("resource-id") == resource:
-            if focused[0].get("enabled") == "true" and focused[0].get("clickable") == "true":
-                ui.shell("input", "dpad", "keyevent", "KEYCODE_DPAD_CENTER")
-                return
-        elif attempt < 20:
-            direction = "KEYCODE_DPAD_UP" if attempt < 10 else "KEYCODE_DPAD_DOWN"
-            ui.shell("input", "dpad", "keyevent", direction)
-        if attempt < 20:
-            time.sleep(0.25)
-    raise RuntimeError("TV D-pad did not reach the enabled eMuleBB control: " + control)
 
 
 def _debug_tv_api_key(adb):
