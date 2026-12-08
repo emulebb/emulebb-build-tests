@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -28,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness import (
+    gluetun_provider_recovery,
     gluetun_release_evidence,
     nat_live_matrix,
     rust_client,
@@ -37,9 +39,9 @@ from emule_test_harness import (
 
 
 def command(*argv: str, timeout: int = 60, check: bool = True,
-            env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            env: dict[str, str] | None = None, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, text=True, capture_output=True, timeout=timeout,
-                          check=check, env=env)
+                          check=check, env=env, input=input_text)
 
 
 def docker(*argv: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -95,6 +97,7 @@ def container_request_json(
 ) -> dict[str, object]:
     argv = [
         "exec",
+        "--interactive",
         container,
         "curl",
         "--fail",
@@ -103,7 +106,7 @@ def container_request_json(
         "--max-time",
         "20",
         "--header",
-        f"X-API-Key: {key}",
+        "@-",
         "--request",
         method,
     ]
@@ -117,7 +120,7 @@ def container_request_json(
             )
         )
     argv.append(url)
-    result = docker(*argv)
+    result = docker(*argv, input_text=f"X-API-Key: {key}\n")
     decoded = json.loads(result.stdout)
     if not isinstance(decoded, dict):
         raise RuntimeError("container REST response was not an object")
@@ -199,7 +202,7 @@ def main() -> int:
     )
     parser.add_argument("--transfer-timeout-seconds", type=float, default=3600.0)
     parser.add_argument("--image", default="ghcr.io/emulebb/emulebb-rust:0.1.0-beta.1")
-    parser.add_argument("--capture-image", default="nicolaka/netshoot:v0.13")
+    parser.add_argument("--capture-image", help="Packet sensor image for a private diagnostic. Release proof uses the pinned image.")
     parser.add_argument("--expected-executable-sha256")
     parser.add_argument("--expected-gluetun-image")
     parser.add_argument(
@@ -208,7 +211,7 @@ def main() -> int:
     )
     parser.add_argument("--vpn-guard-mode", choices=("off", "block"), default="off")
     parser.add_argument("--release-proof-authority", type=Path,
-                        help="Independently selected exact Nightly image and Compose identities.")
+                        help="Exact Nightly and Compose identities. Use one numeric IPv4 OpenVPN remote for the carrier witness.")
     parser.add_argument("--public-proof", type=Path,
                         help="Write an allowlisted receipt after the private provider test passes.")
     parser.add_argument(
@@ -233,6 +236,14 @@ def main() -> int:
     args = parser.parse_args()
     if (args.release_proof_authority is None) != (args.public_proof is None):
         parser.error("--release-proof-authority and --public-proof must be provided together")
+    if args.release_proof_authority and (args.nat_matrix or args.vpn_guard_mode != "off"):
+        parser.error("Release provider recovery requires Gluetun firewall with VPN Guard off and no restart-based NAT matrix")
+    if args.release_proof_authority:
+        if args.capture_image not in (None, gluetun_provider_recovery.RELEASE_CAPTURE_IMAGE):
+            parser.error("Release provider recovery requires the pinned capture image")
+        args.capture_image = gluetun_provider_recovery.RELEASE_CAPTURE_IMAGE
+    else:
+        args.capture_image = args.capture_image or "nicolaka/netshoot:v0.13"
     if not args.archive.is_file() or not args.compose.is_file():
         raise RuntimeError("the OCI archive and Compose file must exist")
     if args.compose_override and not args.compose_override.is_file():
@@ -292,13 +303,27 @@ def main() -> int:
         )
     started = False
     evidence_checks_passed = False
+    control_workspace = None
+    report["recoveryMode"] = "automatic-in-place" if release_authority else "manual-namespace-diagnostic"
     try:
         command(*compose, "config", "--quiet", env=env)
+        if release_authority:
+            carrier = gluetun_provider_recovery.carrier_endpoint(args.private_root / "custom.conf")
+            base = json.loads(command(*compose, "config", "--format", "json", env=env).stdout)
+            control_workspace = tempfile.TemporaryDirectory(prefix="provider-control-", dir=args.report.parent.resolve())
+            override, auth, control_key = gluetun_provider_recovery.control_overlay(Path(control_workspace.name))
+            instrumented_compose = (*compose, "--file", str(override))
+            resolved = json.loads(command(*instrumented_compose, "config", "--format", "json", env=env).stdout)
+            gluetun_provider_recovery.admit_control_overlay(base, resolved, auth)
+            compose = instrumented_compose
         prepare_images(args.archive, args.image, release_authority)
-        if docker("image", "inspect", args.capture_image, check=False).returncode:
-            docker("pull", args.capture_image, timeout=300)
-        report["captureImageId"] = docker("image", "inspect", args.capture_image,
+        capture_platform = ("--platform", release_authority["platform"]) if release_authority else ()
+        if docker("image", "inspect", *capture_platform, args.capture_image, check=False).returncode:
+            docker("pull", *capture_platform, args.capture_image, timeout=300)
+        report["captureImageId"] = docker("image", "inspect", *capture_platform, args.capture_image,
                                            "--format", "{{.Id}}").stdout.strip()
+        if release_authority and re.fullmatch(r"sha256:[a-f0-9]{64}", report["captureImageId"]) is None:
+            raise RuntimeError("The provider egress sensor image has no immutable local identity")
         started = True
         command(*compose, "up", "--detach", "--no-build", "--pull", "never", "gluetun",
                 env=env, timeout=300)
@@ -368,6 +393,8 @@ def main() -> int:
         if (effective["network"]["p2p"]["bindInterface"] != "tun0"
                 or effective["security"]["vpnGuard"]["mode"] != args.vpn_guard_mode):
             raise RuntimeError("Rust effective settings do not select tun0 and the requested VPN Guard mode")
+        if release_authority and effective["network"]["p2p"]["bindIp"] is not None:
+            raise RuntimeError("Provider recovery requires an interface selector without an explicit P2P IP")
         report["vpnGuardMode"] = args.vpn_guard_mode
         if args.compose_dns:
             lookup = effective["network"]["hostnameLookup"]
@@ -469,183 +496,190 @@ def main() -> int:
                 timeout_seconds=args.transfer_timeout_seconds,
             )
 
-        before_tunnel_failure = request_json(api + "/servers", api_key)
-        report["serverBeforeTunnelFailure"] = (
-            server_failure_accounting.connected_server_snapshot(before_tunnel_failure)
-        )
-        logs_before_failure = container_logs(rust)
-
-        packet_filter = f"src host {bridge_ip} and ip and (tcp or udp)"
-        positive = docker(
-            "run", "--rm", "--network", "host", "--cap-add", "NET_RAW",
-            args.capture_image, "timeout", "30", "tcpdump", "-n", "-q",
-            "-e", "-i", "any", "-c", "1", packet_filter, timeout=50, check=False,
-        )
-        if captured_packet_count(positive) < 1:
-            raise RuntimeError("host packet sensor did not see test-tunnel egress: "
-                               + positive.stderr[-500:])
-        report["captureSensorPositive"] = True
-        report["positivePacketSample"] = positive.stdout.strip()[-500:]
-
-        # Gluetun is manually stopped, never the operator's existing P2P stack.
-        # Capture on the host so a removed eth0 cannot hide a packet in transit.
-        command(*compose, "stop", "--timeout", "10", "gluetun", env=env, timeout=45)
-        still_running = docker("inspect", "--format", "{{.State.Running}}", rust,
-                               check=False).stdout.strip() == "true"
-        report["rustRunningAfterTunnelDown"] = still_running
-        if not still_running:
-            raise RuntimeError("Rust daemon stopped instead of remaining alive and isolated")
-        interfaces = docker("run", "--rm", "--network", f"container:{rust}",
-                            args.capture_image, "ip", "-o", "link", "show")
-        remaining_interfaces = re.findall(r"\d+: ([^:]+):", interfaces.stdout)
-        report["remainingInterfaces"] = remaining_interfaces
-        if set(remaining_interfaces) - {"lo"}:
-            raise RuntimeError(f"non-loopback interface remained after tunnel shutdown: {remaining_interfaces}")
-        namespace_rest = docker(
-            "exec", rust, "curl", "--fail", "--silent", "--max-time", "3",
-            "--header", f"X-API-Key: {api_key}", "http://127.0.0.1:20017/api/v1/status",
-            check=False,
-        )
-        if namespace_rest.returncode:
-            raise RuntimeError("Rust loopback REST stopped responding after tunnel shutdown")
-        report["restReachableAfterTunnelDownInNamespace"] = True
-        if url_is_reachable("http://127.0.0.1:20017/api/v1/status", api_key):
-            raise RuntimeError("host-published REST remained reachable after Gluetun shutdown")
-        report["hostRestIsolatedAfterTunnelDown"] = True
-        namespace_api = "http://127.0.0.1:20017/api/v1"
-        container_request_json(
-            rust,
-            namespace_api + "/servers/operations/disconnect",
-            api_key,
-            method="POST",
-            payload={},
-        )
-        container_request_json(
-            rust,
-            namespace_api + "/servers/operations/connect",
-            api_key,
-            method="POST",
-            payload={},
-        )
-        accounting_deadline = time.monotonic() + 45
-        evidence: dict[str, object] = {"passed": False}
-        while time.monotonic() < accounting_deadline:
-            accounting_logs = container_logs(rust)[len(logs_before_failure):]
-            evidence = server_failure_accounting.ignored_failure_log_evidence(
-                accounting_logs
-            )
-            if evidence["passed"]:
-                break
-            time.sleep(2)
-        report["classifiedFailureLogEvidence"] = evidence
-        if not evidence["passed"]:
-            raise RuntimeError(
-                "tunnel-down retry did not emit classified ignored-failure diagnostics"
-            )
-        after_tunnel_failure = container_request_json(
-            rust, namespace_api + "/servers", api_key
-        )
-        report["tunnelFailureAccounting"] = (
-            server_failure_accounting.compare_after_local_failure(
-                before_tunnel_failure,
-                after_tunnel_failure,
-            )
-        )
-        if not report["tunnelFailureAccounting"]["passed"]:
-            raise RuntimeError("Gluetun tunnel failure changed ED2K server health")
-        capture_mount = f"{args.report.parent.resolve()}:/proof"
-        capture = docker(
-            "run", "--rm", "--network", "host", "--cap-add", "NET_RAW",
-            "--volume", capture_mount, args.capture_image,
-            "timeout", "45", "tcpdump", "-U", "-n", "-i", "any",
-            "-c", "1", "-w", f"/proof/{pcap.name}", packet_filter,
-            timeout=65, check=False,
-        )
-        if capture.returncode not in (0, 124):
-            raise RuntimeError("host packet capture failed: " + capture.stderr[-500:])
-        if not pcap.is_file() or pcap.stat().st_size < 24:
-            raise RuntimeError("host packet capture did not save a readable PCAP")
-        decoded = docker(
-            "run", "--rm", "--volume", capture_mount, args.capture_image,
-            "tcpdump", "-nn", "-r", f"/proof/{pcap.name}", check=False,
-        )
-        if decoded.returncode:
-            raise RuntimeError("saved packet capture could not be decoded: "
-                               + decoded.stderr[-500:])
-        report["offTunnelPacketCount"] = len(
-            [line for line in decoded.stdout.splitlines() if line.strip()]
-        )
-        report["offTunnelPacketSample"] = decoded.stdout.strip()[-500:]
-        report["offTunnelCaptureSummary"] = capture.stderr.strip()[-500:]
-        report["offTunnelPcapBytes"] = pcap.stat().st_size
-        report["offTunnelPcap"] = str(pcap)
-        if report["offTunnelPacketCount"] != 0:
-            raise RuntimeError("off-tunnel IPv4 packet observed after tunnel shutdown")
-        command(*compose, "start", "gluetun", env=env, timeout=120)
-        recovery_deadline = time.monotonic() + 180
-        while time.monotonic() < recovery_deadline:
-            health = docker(
-                "inspect",
-                "--format",
-                "{{.State.Health.Status}}",
-                gluetun,
-                check=False,
-            ).stdout.strip()
-            if health == "healthy":
-                break
-            time.sleep(2)
+        if release_authority:
+            report.update(gluetun_provider_recovery.prove_provider_reset(
+                docker, client=gluetun, app=rust, project=project, capture_image=report["captureImageId"],
+                carrier=carrier, control_key=control_key,
+                read=lambda path: request_json(api + path, api_key, timeout=5),
+            ))
         else:
-            raise RuntimeError("Gluetun tunnel did not recover")
-        # The Rust service deliberately survived in the old loopback-only
-        # namespace.  Restart only this project service so it rejoins the
-        # recovered Gluetun namespace with its persisted profile intact.
-        command(*compose, "restart", "emulebb-rust", env=env, timeout=120)
-        report["rustRestartedForNamespaceRecovery"] = True
-        recovery_deadline = time.monotonic() + 120
-        while time.monotonic() < recovery_deadline:
-            if url_is_reachable(
-                "http://127.0.0.1:20017/api/v1/status", api_key
-            ):
-                break
-            time.sleep(2)
-        else:
-            raise RuntimeError("host REST did not recover in the restored Gluetun namespace")
-        connect_deadline = time.monotonic() + 60
-        while time.monotonic() < connect_deadline:
-            try:
-                request_json(
-                    api + "/servers/operations/connect",
-                    api_key,
-                    method="POST",
-                    payload={},
-                    timeout=10,
+            before_tunnel_failure = request_json(api + "/servers", api_key)
+            report["serverBeforeTunnelFailure"] = (
+                server_failure_accounting.connected_server_snapshot(before_tunnel_failure)
+            )
+            logs_before_failure = container_logs(rust)
+
+            packet_filter = f"src host {bridge_ip} and ip and (tcp or udp)"
+            positive = docker(
+                "run", "--rm", "--network", "host", "--cap-add", "NET_RAW",
+                args.capture_image, "timeout", "30", "tcpdump", "-n", "-q",
+                "-e", "-i", "any", "-c", "1", packet_filter, timeout=50, check=False,
+            )
+            if captured_packet_count(positive) < 1:
+                raise RuntimeError("host packet sensor did not see test-tunnel egress: "
+                                   + positive.stderr[-500:])
+            report["captureSensorPositive"] = True
+            report["positivePacketSample"] = positive.stdout.strip()[-500:]
+
+            # Gluetun is manually stopped, never the operator's existing P2P stack.
+            # Capture on the host so a removed eth0 cannot hide a packet in transit.
+            command(*compose, "stop", "--timeout", "10", "gluetun", env=env, timeout=45)
+            still_running = docker("inspect", "--format", "{{.State.Running}}", rust,
+                                   check=False).stdout.strip() == "true"
+            report["rustRunningAfterTunnelDown"] = still_running
+            if not still_running:
+                raise RuntimeError("Rust daemon stopped instead of remaining alive and isolated")
+            interfaces = docker("run", "--rm", "--network", f"container:{rust}",
+                                args.capture_image, "ip", "-o", "link", "show")
+            remaining_interfaces = re.findall(r"\d+: ([^:]+):", interfaces.stdout)
+            report["remainingInterfaces"] = remaining_interfaces
+            if set(remaining_interfaces) - {"lo"}:
+                raise RuntimeError(f"non-loopback interface remained after tunnel shutdown: {remaining_interfaces}")
+            namespace_rest = docker(
+                "exec", "--interactive", rust, "curl", "--fail", "--silent", "--max-time", "3",
+                "--header", "@-", "http://127.0.0.1:20017/api/v1/status",
+                input_text=f"X-API-Key: {api_key}\n", check=False,
+            )
+            if namespace_rest.returncode:
+                raise RuntimeError("Rust loopback REST stopped responding after tunnel shutdown")
+            report["restReachableAfterTunnelDownInNamespace"] = True
+            if url_is_reachable("http://127.0.0.1:20017/api/v1/status", api_key):
+                raise RuntimeError("host-published REST remained reachable after Gluetun shutdown")
+            report["hostRestIsolatedAfterTunnelDown"] = True
+            namespace_api = "http://127.0.0.1:20017/api/v1"
+            container_request_json(
+                rust,
+                namespace_api + "/servers/operations/disconnect",
+                api_key,
+                method="POST",
+                payload={},
+            )
+            container_request_json(
+                rust,
+                namespace_api + "/servers/operations/connect",
+                api_key,
+                method="POST",
+                payload={},
+            )
+            accounting_deadline = time.monotonic() + 45
+            evidence: dict[str, object] = {"passed": False}
+            while time.monotonic() < accounting_deadline:
+                accounting_logs = container_logs(rust)[len(logs_before_failure):]
+                evidence = server_failure_accounting.ignored_failure_log_evidence(
+                    accounting_logs
                 )
-                break
-            except (urllib.error.URLError, TimeoutError, OSError):
+                if evidence["passed"]:
+                    break
                 time.sleep(2)
-        else:
-            raise RuntimeError("REST connect request did not recover with Gluetun")
-        recovery_deadline = time.monotonic() + 240
-        while time.monotonic() < recovery_deadline:
-            try:
-                recovered_status = request_json(api + "/status", api_key)
-            except (urllib.error.URLError, TimeoutError, OSError):
-                time.sleep(3)
-                continue
-            if public_network_ready(recovered_status):
-                break
-            time.sleep(3)
-        else:
-            raise RuntimeError("ED2K/Kad did not recover after Gluetun restart")
-        report["tunnelRecovered"] = True
-        report["recoveryAccounting"] = (
-            server_failure_accounting.compare_after_local_failure(
-                before_tunnel_failure,
-                request_json(api + "/servers", api_key),
+            report["classifiedFailureLogEvidence"] = evidence
+            if not evidence["passed"]:
+                raise RuntimeError(
+                    "tunnel-down retry did not emit classified ignored-failure diagnostics"
+                )
+            after_tunnel_failure = container_request_json(
+                rust, namespace_api + "/servers", api_key
             )
-        )
-        if not report["recoveryAccounting"]["passed"]:
-            raise RuntimeError("server health changed after Gluetun recovery")
+            report["tunnelFailureAccounting"] = (
+                server_failure_accounting.compare_after_local_failure(
+                    before_tunnel_failure,
+                    after_tunnel_failure,
+                )
+            )
+            if not report["tunnelFailureAccounting"]["passed"]:
+                raise RuntimeError("Gluetun tunnel failure changed ED2K server health")
+            capture_mount = f"{args.report.parent.resolve()}:/proof"
+            capture = docker(
+                "run", "--rm", "--network", "host", "--cap-add", "NET_RAW",
+                "--volume", capture_mount, args.capture_image,
+                "timeout", "45", "tcpdump", "-U", "-n", "-i", "any",
+                "-c", "1", "-w", f"/proof/{pcap.name}", packet_filter,
+                timeout=65, check=False,
+            )
+            if capture.returncode not in (0, 124):
+                raise RuntimeError("host packet capture failed: " + capture.stderr[-500:])
+            if not pcap.is_file() or pcap.stat().st_size < 24:
+                raise RuntimeError("host packet capture did not save a readable PCAP")
+            decoded = docker(
+                "run", "--rm", "--volume", capture_mount, args.capture_image,
+                "tcpdump", "-nn", "-r", f"/proof/{pcap.name}", check=False,
+            )
+            if decoded.returncode:
+                raise RuntimeError("saved packet capture could not be decoded: "
+                                   + decoded.stderr[-500:])
+            report["offTunnelPacketCount"] = len(
+                [line for line in decoded.stdout.splitlines() if line.strip()]
+            )
+            report["offTunnelPacketSample"] = decoded.stdout.strip()[-500:]
+            report["offTunnelCaptureSummary"] = capture.stderr.strip()[-500:]
+            report["offTunnelPcapBytes"] = pcap.stat().st_size
+            report["offTunnelPcap"] = str(pcap)
+            if report["offTunnelPacketCount"] != 0:
+                raise RuntimeError("off-tunnel IPv4 packet observed after tunnel shutdown")
+            command(*compose, "start", "gluetun", env=env, timeout=120)
+            recovery_deadline = time.monotonic() + 180
+            while time.monotonic() < recovery_deadline:
+                health = docker(
+                    "inspect",
+                    "--format",
+                    "{{.State.Health.Status}}",
+                    gluetun,
+                    check=False,
+                ).stdout.strip()
+                if health == "healthy":
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError("Gluetun tunnel did not recover")
+            # The Rust service deliberately survived in the old loopback-only
+            # namespace.  Restart only this project service so it rejoins the
+            # recovered Gluetun namespace with its persisted profile intact.
+            command(*compose, "restart", "emulebb-rust", env=env, timeout=120)
+            report["rustRestartedForNamespaceRecovery"] = True
+            recovery_deadline = time.monotonic() + 120
+            while time.monotonic() < recovery_deadline:
+                if url_is_reachable(
+                    "http://127.0.0.1:20017/api/v1/status", api_key
+                ):
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError("host REST did not recover in the restored Gluetun namespace")
+            connect_deadline = time.monotonic() + 60
+            while time.monotonic() < connect_deadline:
+                try:
+                    request_json(
+                        api + "/servers/operations/connect",
+                        api_key,
+                        method="POST",
+                        payload={},
+                        timeout=10,
+                    )
+                    break
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    time.sleep(2)
+            else:
+                raise RuntimeError("REST connect request did not recover with Gluetun")
+            recovery_deadline = time.monotonic() + 240
+            while time.monotonic() < recovery_deadline:
+                try:
+                    recovered_status = request_json(api + "/status", api_key)
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    time.sleep(3)
+                    continue
+                if public_network_ready(recovered_status):
+                    break
+                time.sleep(3)
+            else:
+                raise RuntimeError("ED2K/Kad did not recover after Gluetun restart")
+            report["tunnelRecovered"] = True
+            report["recoveryAccounting"] = (
+                server_failure_accounting.compare_after_local_failure(
+                    before_tunnel_failure,
+                    request_json(api + "/servers", api_key),
+                )
+            )
+            if not report["recoveryAccounting"]["passed"]:
+                raise RuntimeError("server health changed after Gluetun recovery")
         evidence_checks_passed = True
     except Exception as error:
         report["error"] = str(error)
@@ -694,6 +728,12 @@ def main() -> int:
             and not remaining_networks
             and not remaining_volumes
         )
+        if control_workspace is not None:
+            try:
+                control_workspace.cleanup()
+            except OSError:
+                clean_teardown = False
+                teardown_error = "Provider control fixture could not be removed"
         report["cleanTeardown"] = clean_teardown
         if teardown_error:
             report["teardownError"] = teardown_error
@@ -702,8 +742,10 @@ def main() -> int:
         elif evidence_checks_passed and "error" not in report:
             report["error"] = "isolated Compose teardown was not clean"
         args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
-                               encoding="utf-8")
+        with os.fdopen(os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                       "w", encoding="utf-8") as output:
+            json.dump(report, output, indent=2, sort_keys=True)
+            output.write("\n")
         if release_authority:
             if report["status"] == "passed":
                 proof = gluetun_release_evidence.public_receipt(release_authority, report)

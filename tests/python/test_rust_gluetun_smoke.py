@@ -236,11 +236,15 @@ def test_provider_release_depends_on_running_app_identity(provider_authority, fi
 
 @pytest.mark.parametrize("fault", [None, {"offTunnelPacketCount": 1}, {"offTunnelPacketCount": False},
                                     {"releaseIdentityVerified": False}, {"cleanTeardown": False},
-                                    {"captureSensorPositive": False}, {"recoveryAccounting": {"passed": False}}])
+                                    {"captureSensorPositive": False}, {"recoveryAccounting": {"passed": False}},
+                                    {"recoveryMode": "manual-namespace-diagnostic"},
+                                    {"rustRestartedForNamespaceRecovery": True}, {"sameDaemon": False},
+                                    {"authenticatedRestContinuous": False}, {"udpNatPmp": False}])
 def test_public_provider_receipt_checks_live_results_and_allowlists_output(provider_authority, fault):
     module, authority = provider_authority
     private = {
         **dict.fromkeys(module.PRIVATE_CHECKS, True), "status": "passed", "offTunnelPacketCount": 0,
+        "recoveryMode": "automatic-in-place",
         "gluetunImage": authority["gluetunImage"], "freshComposeProfileDns": authority["dnsEndpoint"],
         "releaseIdentityVerified": True, "tunnelFailureAccounting": {"passed": True},
         "recoveryAccounting": {"passed": True, "endpoint": "private-must-not-leak"},
@@ -255,6 +259,7 @@ def test_public_provider_receipt_checks_live_results_and_allowlists_output(provi
         assert "private-must-not-leak" not in json.dumps(proof)
         assert set(proof) == set(authority) | {"status", "checks", "offTunnelPacketCount"}
         assert proof["schema"] == module.PROOF_SCHEMA
+        assert proof["checks"] == dict.fromkeys(module.PUBLIC_CHECKS, True)
         assert proof["offTunnelPacketCount"] == 0
 
 
@@ -282,6 +287,7 @@ def test_gluetun_smoke_rejoins_recovered_network_namespace() -> None:
     assert '"start", "gluetun"' in script
     assert '"restart", "emulebb-rust"' in script
     assert "rustRestartedForNamespaceRecovery" in script
+    assert "gluetun_provider_recovery.prove_provider_reset" in script
 
 
 def test_reachability_treats_connection_reset_as_not_ready(monkeypatch) -> None:

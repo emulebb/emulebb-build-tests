@@ -4,7 +4,7 @@ import re
 
 
 AUTHORITY_SCHEMA = "emulebb.rust.gluetun-provider-authority/1"
-PROOF_SCHEMA = "emulebb.rust.gluetun-provider-smoke/1"
+PROOF_SCHEMA = "emulebb.rust.gluetun-provider-smoke/2"
 PUBLIC_IMAGE = "ghcr.io/emulebb/emulebb-rust@"
 SHA256 = re.compile(r"[a-f0-9]{64}")
 GIT_SHA = re.compile(r"[a-f0-9]{40}")
@@ -12,9 +12,14 @@ PLATFORMS = {"linux/amd64": "x64", "linux/arm64": "arm64"}
 AUTHORITY_DIGESTS = ("baseCandidateManifestSha256", "bundleSha256", "archiveSha256", "composeSha256")
 PRIVATE_CHECKS = (
     "tunnelHealthy", "p2pInterfacePinned", "webuiAndRest", "p2pConnectedThroughTunnel",
-    "captureSensorPositive", "rustRunningAfterTunnelDown", "restReachableAfterTunnelDownInNamespace",
-    "hostRestIsolatedAfterTunnelDown", "tunnelRecovered", "preExistingProjectsPreserved",
-    "testProjectRemoved", "cleanTeardown",
+    "captureSensorPositive", "tunnelRecovered", "preExistingProjectsPreserved", "testProjectRemoved", "cleanTeardown",
+    "sameDaemon", "tunnelInterfaceRecreated", "authenticatedRestContinuous",
+    "ed2kHighId", "kadOpen", "tcpNatPmp", "udpNatPmp",
+)
+PUBLIC_CHECKS = (
+    "authenticatedRestAndWebui", "freshProfileDns", "routedTraffic", "tunnelIsolation", "tunnelRecovery",
+    "cleanTeardown", "sameDaemon", "tunnelInterfaceRecreated", "authenticatedRestContinuous",
+    "ed2kHighId", "kadOpen", "tcpNatPmp", "udpNatPmp",
 )
 
 
@@ -68,7 +73,9 @@ def verify_app(authority: dict, *, image_id: str, platform: str, app: dict) -> N
 
 def public_receipt(authority: dict, private: dict) -> dict:
     authority = check_authority(authority)
-    if (private.get("status") != "passed" or any(private.get(key) is not True for key in PRIVATE_CHECKS)
+    if (private.get("status") != "passed" or private.get("recoveryMode") != "automatic-in-place"
+            or private.get("rustRestartedForNamespaceRecovery") is not None
+            or any(private.get(key) is not True for key in PRIVATE_CHECKS)
             or type(private.get("offTunnelPacketCount")) is not int or private["offTunnelPacketCount"] != 0
             or private.get("gluetunImage") != authority["gluetunImage"]
             or private.get("freshComposeProfileDns") != authority["dnsEndpoint"]
@@ -80,9 +87,6 @@ def public_receipt(authority: dict, private: dict) -> dict:
     # packet samples, container IDs, connection logs, and provider-specific output.
     return {
         **{key: authority[key] for key in authority if key != "schema"},
-        "schema": PROOF_SCHEMA, "status": "passed", "checks": {
-            "authenticatedRestAndWebui": True, "freshProfileDns": True, "routedTraffic": True,
-            "tunnelIsolation": True, "tunnelRecovery": True, "cleanTeardown": True,
-        },
+        "schema": PROOF_SCHEMA, "status": "passed", "checks": dict.fromkeys(PUBLIC_CHECKS, True),
         "offTunnelPacketCount": 0,
     }
