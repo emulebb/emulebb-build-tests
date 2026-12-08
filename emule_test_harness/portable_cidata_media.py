@@ -151,18 +151,18 @@ def _assemble(path: Path, target: str, files: dict[str, Path], hashes: dict[str,
     from pycdlib import PyCdlib
 
     disc = PyCdlib()
-    if target == "i686":
-        disc.new(rock_ridge="1.09", joliet=3, vol_ident="EMULEI686")
-    else:
-        disc.new(rock_ridge="1.09", vol_ident="CIDATA")
+    use_joliet = target in {"i686", "freebsd-arm64"}
+    joliet = {"joliet": 3} if use_joliet else {}
+    disc.new(rock_ridge="1.09", vol_ident="EMULEI686" if target == "i686" else "CIDATA", **joliet)
     try:
         for directory in sorted({name.partition("/")[0] for name in files if "/" in name}):
-            disc.add_directory(iso_path="/" + directory.upper(), rr_name=directory)
+            options = {"joliet_path": "/" + directory} if use_joliet else {}
+            disc.add_directory(iso_path="/" + directory.upper(), rr_name=directory, **options)
         for index, (name, source) in enumerate(sorted(files.items())):
             parent, _, leaf = name.rpartition("/")
             primary = I686_IDS.get(name) if target == "i686" else f"F{index:07d}.BIN"
             iso_path = ("/" + parent.upper() if parent else "") + f"/{primary};1"
-            options = {"joliet_path": "/" + name} if target == "i686" else {}
+            options = {"joliet_path": "/" + name} if use_joliet else {}
             disc.add_file(str(source), iso_path=iso_path, rr_name=leaf, **options)
         with path.open("xb") as stream:
             disc.write_fp(stream)
