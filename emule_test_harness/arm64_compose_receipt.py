@@ -19,6 +19,7 @@ from .portable_guest_receipt import (
 )
 
 PLATFORM = "linux/arm64"
+MAC = "52:54:00:86:42:01"
 INDEX = "local-compose-index.json"
 TEMPLATES = {"plain": "compose.example.yaml", "gluetun": "compose.gluetun.example.yaml"}
 REPORTS = {lane: f"{lane}-smoke.json" for lane in TEMPLATES}
@@ -150,6 +151,8 @@ def _validate_reports(files: dict[str, bytes], authority: dict) -> dict[str, str
                 _fields(report.get(state), app, f"{lane} {state}")
         elif lane == "gluetun" and schema == "emulebb.rust.gluetun-controlled-smoke/1":
             _fields(report, app, lane)
+        elif lane == "gluetun" and schema == "emulebb.rust.gluetun-controlled-smoke/2":
+            _fields(report, {**app, "vpnGuardMode": "off"}, lane)
         elif lane == "gluetun" and schema == "emulebb.rust.gluetun-controlled-matrix/1":
             modes = report.get("guardModes")
             if not isinstance(modes, dict) or modes.keys() != {"off", "block"}:

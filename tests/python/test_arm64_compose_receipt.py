@@ -122,3 +122,15 @@ def test_gluetun_matrix_needs_a_successful_block_run(evidence):
     files[receipt.INDEX] = json.dumps(index).encode()
     with pytest.raises(ValueError, match="gluetun block status"):
         receipt.verify_arm64_compose_serial(console_with(files), authority)
+
+
+def test_local_default_guard_run_keeps_its_single_smoke_schema(evidence):
+    authority, files = evidence
+    gluetun = json.loads(files["gluetun-smoke.json"])["guardModes"]["off"]
+    files["gluetun-smoke.json"] = json.dumps(gluetun).encode()
+    index = json.loads(files[receipt.INDEX])
+    index["stages"]["gluetun"]["reportSha256"] = digest(files["gluetun-smoke.json"])
+    files[receipt.INDEX] = json.dumps(index).encode()
+    proof = receipt.verify_arm64_compose_serial(console_with(files), authority)
+    assert proof["smokeSchemas"]["gluetun"] == "emulebb.rust.gluetun-controlled-smoke/2"
+    assert proof["publicationEligible"] is False

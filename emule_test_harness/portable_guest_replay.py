@@ -1,9 +1,10 @@
-"""Replay a pinned portable-package fixture in a disposable offline QEMU guest."""
+"""Replay a pinned package or ARM64 Compose fixture in a disposable offline QEMU guest."""
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,9 @@ import re
 import shutil
 import subprocess
 
+from .arm64_compose_receipt import MAC, PLATFORM, _pins, verify_arm64_compose_serial
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
-from .portable_guest_receipt import MAX_CONSOLE_BYTES, read_serial_evidence
+from .portable_guest_receipt import MAX_CONSOLE_BYTES, MAX_RECEIPT_BYTES, _object, read_serial_evidence
 from .rust_local_ed2k import file_sha256
 
 
@@ -35,7 +37,9 @@ GUESTS = {
     "s390x": Guest("s390x", "s390-ccw-virtio", "max", "ccw", "iso", 1024, 4200, "linux-s390x-gnu"),
     "i686": Guest("i386", "q35", "max", "pci", "iso", 1536, 3200, "linux-i686-gnu"),
     "freebsd-arm64": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 3072, 1800, "arm64"),
+    "arm64-compose": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 2048, 5400, PLATFORM),
 }
+COMPOSE_DISK_BYTES = 10 * 1024**3
 
 
 @dataclass(frozen=True)
@@ -66,9 +70,38 @@ def _confirmed_tools(qemu: Input, image: Input, guest: Guest) -> None:
         raise ValueError(f"Replay requires a pinned qemu-system-{guest.qemu_arch} and qemu-img")
 
 
-def _checked_chain(image: Path, bases: list[Input], roots: list[Path]) -> None:
+def _pinned_document(pin: Input) -> dict:
+    with pin.path.open("rb") as stream:
+        data = stream.read(MAX_RECEIPT_BYTES + 1)
+    if len(data) > MAX_RECEIPT_BYTES or hashlib.sha256(data).hexdigest() != pin.digest:
+        raise ValueError("Compose replay metadata differs from its pin or exceeds the size limit")
+    return _object(data)
+
+
+def _compose_authority(pins: dict[str, Input]) -> dict:
+    media = _pinned_document(pins["media_receipt"])
+    authority = _pinned_document(pins["authority"])
+    _pins(authority)
+    if (media.get("schema") != "emulebb.rust.arm64-compose-replay-media/1"
+            or media.get("status") != "verified" or media.get("platform") != PLATFORM
+            or media.get("runtimeExecuted") is not False or media.get("publicationEligible") is not False
+            or authority.get("origin") != "local-development" or authority.get("platform") != PLATFORM
+            or authority.get("publicationEligible") is not False):
+        raise ValueError("Expected verified local ARM64 Compose preparation evidence")
+    try:
+        seed, runtime = (media["discs"][name] for name in ("cidata.iso", "runtime.iso"))
+        roles = seed["sha256"], runtime["sha256"], runtime["members"]["arm64-compose-authority.json"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Compose preparation receipt lacks both disc roles and the Builder authority") from error
+    if roles != (pins["iso"].digest, pins["runtime_iso"].digest, pins["authority"].digest) or roles[0] == roles[1]:
+        raise ValueError("Compose optical disc roles or Builder authority differ from the preparation receipt")
+    return authority
+
+
+def _checked_chain(image: Path, bases: list[Input], roots: list[Path]) -> dict[Path, int]:
     expected = {pin.path for pin in bases}
     observed = set()
+    capacities = {}
     for root in roots:
         path = root
         chain = set()
@@ -82,6 +115,9 @@ def _checked_chain(image: Path, bases: list[Input], roots: list[Path]) -> None:
             item = json.loads(raw)
             if item.get("format") != "qcow2":
                 raise ValueError("Replay disk has a non-qcow2 backing image")
+            size = item.get("virtual-size")
+            if type(size) is int and size > 0:
+                capacities[path] = size
             backing = item.get("full-backing-filename")
             if not backing:
                 if item.get("backing-filename"):
@@ -95,6 +131,7 @@ def _checked_chain(image: Path, bases: list[Input], roots: list[Path]) -> None:
         observed.update(chain)
     if observed != expected:
         raise ValueError("A pinned backing image is absent from the selected replay disk chains")
+    return capacities
 
 
 def _qemu_path(path: Path) -> str:
@@ -136,15 +173,24 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: P
             "-device", f"virtio-scsi-{guest.bus},id=fixture-scsi",
             "-device", "scsi-cd,drive=fixture,bus=fixture-scsi.0",
         ])
+        if target == "arm64-compose":
+            command.extend([
+                "-drive", f"if=none,id=runtime,format=raw,media=cdrom,readonly=on,file={_qemu_path(pins['runtime_iso'].path)}",
+                "-device", "scsi-cd,drive=runtime,bus=fixture-scsi.0,scsi-id=1",
+            ])
         if guest.boot == "uefi":
-            assert profile_overlay is not None
             command.extend([
                 "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={_qemu_path(pins['firmware'].path)}",
                 "-drive", f"if=pflash,format=raw,unit=1,file={_qemu_path(overlay.with_name('vars.fd'))}",
             ])
-            command.extend(_disk(profile_overlay, "profile", guest.bus, boot=False))
-            # The retained BSD fixture exercises a guest default route using QEMU's isolated NIC.
-            command.extend(["-nic", "user,restrict=on,model=virtio-net-pci"])
+            if target == "freebsd-arm64":
+                assert profile_overlay is not None
+                command.extend(_disk(profile_overlay, "profile", guest.bus, boot=False))
+            # The retained guests can use a guest default route without external access or host forwarding.
+            nic = "user,restrict=on,model=virtio-net-pci"
+            if target == "arm64-compose":
+                nic += f",mac={MAC},ipv6=off"
+            command.extend(["-nic", nic])
         else:
             command.extend(["-nic", "none"])
     return command
@@ -187,11 +233,15 @@ def _cold_check(image: Path, overlay: Path) -> dict:
     return {"commandExit": check.returncode, **json.loads(check.stdout or b"{}")}
 
 
-def _run(args: argparse.Namespace, pins: dict[str, Input], backing: list[Input]) -> None:
+def _run(
+    args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
+) -> None:
     guest = GUESTS[args.target]
     image = pins["qemu_img"].path
     bases = [pins["base"]]
-    _checked_chain(image, [*bases, *backing], [pin.path for pin in bases])
+    capacities = _checked_chain(image, [*bases, *backing], [pin.path for pin in bases])
+    if authority is not None and pins["base"].path not in capacities:
+        raise ValueError("Compose replay guest base has no verified virtual capacity")
     if args.preflight:
         print(f"{args.target} replay inputs verified")
         return
@@ -206,17 +256,28 @@ def _run(args: argparse.Namespace, pins: dict[str, Input], backing: list[Input])
     subprocess.run([*create, "-F", "qcow2", "-b", str(pins["base"].path), str(overlays[0])],
                    check=True, timeout=90)
     if guest.boot == "uefi":
+        shutil.copyfile(pins["firmware_vars"].path, args.work_dir / "vars.fd")
+    if args.target == "freebsd-arm64":
         overlays.append(args.work_dir / "profile.qcow2")
         subprocess.run([*create, str(overlays[1]), "12G"], check=True, timeout=90)
-        shutil.copyfile(pins["firmware_vars"].path, args.work_dir / "vars.fd")
     if args.target == "s390x":
         subprocess.run([str(image), "resize", "-q", "-f", "qcow2", str(overlays[0]), "5G"],
                        check=True, timeout=90)
+    if authority is not None and capacities[pins["base"].path] < COMPOSE_DISK_BYTES:
+        # WHY: the retained Docker parent is 6 GiB. Grow only the fresh sparse replay overlay.
+        subprocess.run([str(image), "resize", "-q", "-f", "qcow2", str(overlays[0]), str(COMPOSE_DISK_BYTES)],
+                       check=True, timeout=90)
     console = args.output_dir / "guest-console.log"
     command = _qemu_command(args.target, pins, overlays[0], console, overlays[1] if len(overlays) == 2 else None)
+    if authority is None:
+        identity = {"sourceSha": args.source, "harnessSha": args.harness,
+                    "packageSha256": args.package, "manifestSha256": args.manifest}
+    else:
+        identity = {key: authority[key] for key in (
+            "sourceSha", "harnessSha", "archiveSha256", "ociManifestDigest", "platform", "version",
+        )}
     _write_json(args.output_dir / "runtime-inputs.json", {
-        "target": args.target, "sourceSha": args.source, "harnessSha": args.harness,
-        "packageSha256": args.package, "manifestSha256": args.manifest,
+        "target": args.target, **identity,
         "mediaSha256": {key: pin.digest for key, pin in pins.items()},
         "backingSha256": [pin.digest for pin in backing],
     })
@@ -239,43 +300,70 @@ def _run(args: argparse.Namespace, pins: dict[str, Input], backing: list[Input])
     if console.is_file():
         try:
             with console.open("rb") as stream:
-                evidence = read_serial_evidence(args.target, stream.read(MAX_CONSOLE_BYTES + 1))
+                raw = stream.read(MAX_CONSOLE_BYTES + 1)
+            if authority is None:
+                evidence = read_serial_evidence(args.target, raw)
+            else:
+                proof = verify_arm64_compose_serial(raw, authority)
+                evidence = {"guestExit": 0, "shutdownMarker": True, "serialSha256": proof["serialSha256"],
+                            "guestReport": proof}
         except ValueError as error:
             evidence_error = str(error)
     report = evidence.pop("guestReport")
-    if report is not None:
+    if report is not None and authority is None:
         _write_json(args.output_dir / "package-smoke.json", report)
     cold = [_cold_check(image, overlay) for overlay in overlays]
     base_unchanged = all(file_sha256(pin.path) == pin.digest for pin in [*bases, *backing])
+    completed = (not timed_out and process.returncode == 0 and evidence["guestExit"] == 0
+                 and evidence["shutdownMarker"] and base_unchanged
+                 and all(row["commandExit"] == 0 and row.get("check-errors") == 0 for row in cold))
+    if report is not None and authority is not None:
+        report["hostLifecycleVerified"] = completed
+        _write_json(args.output_dir / "compose-smoke.json", report)
     _write_json(args.output_dir / "runtime-exit.json", {
         **evidence, "qemuExit": process.returncode, "timeout": timed_out, "coldChecks": cold,
         "baseUnchanged": base_unchanged, "evidenceError": evidence_error, "publicationEligible": False,
     })
-    if (timed_out or process.returncode != 0 or evidence["guestExit"] != 0 or not evidence["shutdownMarker"]
-            or not base_unchanged or any(row["commandExit"] != 0 or row.get("check-errors") != 0 for row in cold)):
+    if not completed:
         raise RuntimeError("Replay did not complete guest shutdown and cold overlay checks")
-    _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest)
+    if authority is None:
+        _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=GUESTS)
-    for key in ("qemu", "qemu-img", "base", "kernel", "initrd", "iso", "firmware", "firmware-vars"):
-        parser.add_argument(f"--{key}", nargs=2, metavar=("PATH", "SHA256"), required=key in {"qemu", "qemu-img", "base"})
+    compose_help = {
+        "iso": "Pinned fixture ISO. For ARM64 Compose this is the CIDATA disc.",
+        "runtime-iso": "Pinned second ARM64 Compose disc containing the runtime inputs.",
+        "media-receipt": "Pinned ARM64 Compose preparation receipt binding both disc roles.",
+        "authority": "Pinned ARM64 Compose Builder authority identifying the archive and source.",
+    }
+    for key in ("qemu", "qemu-img", "base", "kernel", "initrd", "iso", "firmware", "firmware-vars",
+                "runtime-iso", "media-receipt", "authority"):
+        parser.add_argument(f"--{key}", nargs=2, metavar=("PATH", "SHA256"),
+                            required=key in {"qemu", "qemu-img", "base"}, help=compose_help.get(key))
     parser.add_argument("--backing-file", nargs=2, action="append", default=[], metavar=("PATH", "SHA256"))
     for key in ("source", "harness", "package", "manifest"):
-        parser.add_argument(f"--{key}", required=True)
+        parser.add_argument(f"--{key}")
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--preflight", action="store_true", help="Verify pinned inputs only")
     args = parser.parse_args()
     git_sha, sha256 = r"[a-f0-9]{40}", r"[a-f0-9]{64}"
-    if (not re.fullmatch(git_sha, args.source) or not re.fullmatch(git_sha, args.harness)
-            or not re.fullmatch(sha256, args.package) or not re.fullmatch(sha256, args.manifest)):
+    compose = args.target == "arm64-compose"
+    identity = (args.source, args.harness, args.package, args.manifest)
+    if compose and any(value is not None for value in identity):
+        parser.error("Use the pinned Compose authority to identify the selected archive, source and Harness")
+    if not compose and not all(
+        value and re.fullmatch(pattern, value) for value, pattern in zip(identity, (git_sha, git_sha, sha256, sha256))
+    ):
         parser.error("Provide exact source and Harness commits and package and manifest SHA-256 digests")
     good = {"armv7": {"kernel", "initrd"}, "riscv64": {"kernel", "initrd", "firmware"},
-            "freebsd-arm64": {"iso", "firmware", "firmware_vars"}}
-    boot_keys = {key for key in ("kernel", "initrd", "iso", "firmware", "firmware_vars") if getattr(args, key)}
+            "freebsd-arm64": {"iso", "firmware", "firmware_vars"},
+            "arm64-compose": {"iso", "runtime_iso", "firmware", "firmware_vars", "media_receipt", "authority"}}
+    boot_keys = {key for key in ("kernel", "initrd", "iso", "firmware", "firmware_vars",
+                                "runtime_iso", "media_receipt", "authority") if getattr(args, key)}
     if boot_keys != good.get(args.target, {"iso"}):
         parser.error(f"Select these boot inputs for {args.target}: {', '.join(sorted(good.get(args.target, {'iso'})))}")
     args.work_dir = args.work_dir.resolve()
@@ -286,10 +374,15 @@ def main() -> None:
             or any(path.exists() or not path.parent.is_dir() for path in (args.work_dir, args.output_dir))
             or args.work_dir.is_relative_to(args.output_dir) or args.output_dir.is_relative_to(args.work_dir)):
         parser.error("Use distinct fresh directories outside sources, with reports under the workspace output root")
-    pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys))}
+    documents = {"media_receipt", "authority"} if compose else set()
+    pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys - documents))}
+    for key in documents:
+        path, digest = getattr(args, key)
+        pins[key] = Input(Path(path).resolve(strict=True), digest)
+    authority = _compose_authority(pins) if compose else None
     backing = [Input.read(pair) for pair in args.backing_file]
     _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
-    _run(args, pins, backing)
+    _run(args, pins, backing, authority)
 
 
 if __name__ == "__main__":

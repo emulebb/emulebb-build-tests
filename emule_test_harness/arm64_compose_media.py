@@ -11,7 +11,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from .arm64_compose_receipt import PLATFORM, _pins
+from .arm64_compose_receipt import MAC, PLATFORM, _pins
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
 from .portable_guest_replay import Input
@@ -19,7 +19,6 @@ from .rust_local_ed2k import file_sha256
 
 GUEST_MEDIA = "reports/distribution-phase-2/arm64-compose"
 RUNTIME_LABEL = "EMULEBB_ARM64_RUNTIME"
-MAC = "52:54:00:86:42:01"
 SHA256 = r"[0-9a-f]{64}"
 MAX_METADATA_BYTES = 1024**2
 GUEST_SCRIPT = Path(__file__).resolve().parents[1] / "scripts/arm64-compose-replay-guest.sh"
