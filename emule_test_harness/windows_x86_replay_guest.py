@@ -77,7 +77,7 @@ def control_main() -> int:
     """Inspect or operate the exact disposable replay selected by its receipt."""
     parser = argparse.ArgumentParser(description=control_main.__doc__)
     parser.add_argument("state", type=lambda value: Path(value).resolve(strict=True))
-    parser.add_argument("operation", choices=("status", "screen", "launch", "approve-elevation", "powerdown"))
+    parser.add_argument("operation", choices=("status", "screen", "launch", "approve-elevation", "powerdown", "shutdown"))
     parser.add_argument("--drive", choices=("d", "e", "f"), default="d")
     args = parser.parse_args()
     output = get_workspace_output_root().resolve(strict=True)
@@ -95,6 +95,19 @@ def control_main() -> int:
             call("send-key", keys=[{"type": "qcode", "data": key} for key in keys], **{"hold-time": 80})
             time.sleep(0.2)
 
+        def run_command(command: str, *, elevated: bool = False) -> None:
+            press("meta_l", "r")
+            time.sleep(3)
+            press("ctrl", "a")
+            punctuation = {" ": ("spc",), "/": ("slash",), ":": ("shift", "semicolon"),
+                           "\\": ("backslash",), ".": ("dot",), "&": ("shift", "7")}
+            for character in command:
+                press(*punctuation.get(character, (character,)))
+            if elevated:
+                press("ctrl", "shift", "ret")
+            else:
+                press("ret")
+
         if args.operation == "status":
             print(json.dumps(call("query-status")))
         elif args.operation == "screen":
@@ -102,18 +115,12 @@ def control_main() -> int:
             call("screendump", filename=str(image), format="png")
             print(image)
         elif args.operation == "launch":
-            press("meta_l", "r")
-            time.sleep(3)
-            press("ctrl", "a")
-            # The optical disc carries the only commands accepted by this controller.
-            command = f"cmd /c {args.drive}:\\route.cmd && {args.drive}:\\follow.cmd"
-            punctuation = {" ": ("spc",), "/": ("slash",), ":": ("shift", "semicolon"),
-                           "\\": ("backslash",), ".": ("dot",), "&": ("shift", "7")}
-            for character in command:
-                press(*punctuation.get(character, (character,)))
-            press("ctrl", "shift", "ret")
+            run_command(f"cmd /c {args.drive}:\\route.cmd && {args.drive}:\\follow.cmd", elevated=True)
         elif args.operation == "approve-elevation":
             press("alt", "y")
+        elif args.operation == "shutdown":
+            press("esc")
+            run_command("shutdown /s /t 0")
         else:
             call("system_powerdown")
     return 0
