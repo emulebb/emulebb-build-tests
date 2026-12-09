@@ -56,6 +56,11 @@ def summarize_rust_delivery_io(logs_dir: Path, offsets: dict[Path, int]) -> dict
             raise RuntimeError("delivery I/O log has an invalid phase")
         if outcome not in (("copied", "failed") if copy else ("verified", "mismatch", "failed")):
             raise RuntimeError("delivery I/O log has an invalid outcome")
+        # tracing's JSON formatter records Rust's u128 Duration::as_micros()
+        # as decimal text. A Duration's microsecond count has at most 26 digits.
+        elapsed = fields.get("elapsed_us")
+        if isinstance(elapsed, str) and elapsed.isascii() and elapsed.isdecimal() and len(elapsed) <= 26:
+            fields["elapsed_us"] = int(elapsed)
         counters = {"elapsed_us": "elapsedMicroseconds"}
         if copy and outcome == "copied":
             counters["logical_read_bytes"] = "logicalCopyReadBytes"

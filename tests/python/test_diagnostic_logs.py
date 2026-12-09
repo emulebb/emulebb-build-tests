@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from emule_test_harness import diagnostic_logs
 
 
@@ -14,7 +16,7 @@ def test_rust_delivery_io_uses_only_complete_records_in_the_observation_window(t
         }).encode()
 
     copy = event(diagnostic_logs.DELIVERY_COPY_MESSAGE, phase="source-to-staging",
-                 outcome="copied", elapsed_us=40, logical_read_bytes=100)
+                 outcome="copied", elapsed_us="40", logical_read_bytes=100)
     verify = event(diagnostic_logs.DELIVERY_VERIFY_MESSAGE, phase="published-target",
                    outcome="verified", elapsed_us=55, priming_read_bytes=1,
                    completed_md4_passes=2, completed_md4_bytes=200)
@@ -39,6 +41,23 @@ def test_rust_delivery_io_uses_only_complete_records_in_the_observation_window(t
                                  "completedMd4Passes": 2, "completedMd4ReadBytes": 200},
         },
     }
+
+
+@pytest.mark.parametrize(("duration", "read_bytes"), [(True, 100), (" 40", 100), ("4" * 27, 100), ("40", "100")])
+def test_rust_delivery_io_rejects_malformed_counters(tmp_path: Path, duration, read_bytes) -> None:
+    event = {
+        "target": diagnostic_logs.DELIVERY_IO_TARGET,
+        "fields": {
+            "message": diagnostic_logs.DELIVERY_COPY_MESSAGE,
+            "phase": "source-to-staging",
+            "outcome": "copied",
+            "elapsed_us": duration,
+            "logical_read_bytes": read_bytes,
+        },
+    }
+    (tmp_path / "emulebb-rust-test.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="invalid counters"):
+        diagnostic_logs.summarize_rust_delivery_io(tmp_path, {})
 
 
 def test_analyze_diagnostic_logs_summarizes_bad_peers_and_slot_summaries(tmp_path: Path) -> None:
