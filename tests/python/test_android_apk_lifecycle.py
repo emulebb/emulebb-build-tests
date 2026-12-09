@@ -24,18 +24,26 @@ def app_control(name, text=""):
             f'text="{text}" enabled="true" bounds="[400,500][500,600]"/>')
 
 
-@pytest.mark.parametrize("fault", ["secondary-display", "two-displays", "no-focus", "duplicate-focus",
-                                  "foreign-node", "foreign-window-type", "duplicate-control", "missing-status"])
-def test_focused_app_selection_rejects_unsafe_windows(fault):
+@pytest.mark.parametrize("fault, reason", [
+    ("secondary-display", "display-missing"), ("two-displays", "display-ambiguous"),
+    ("invalid-focus", "focus-invalid"), ("no-focus", "focus-missing"), ("duplicate-focus", "focus-ambiguous"),
+    ("foreign-node", "hierarchy-not-owned"), ("foreign-window-type", "focus-not-application"),
+    ("missing-hierarchy", "hierarchy-invalid"), ("missing-controls", "controls-missing"),
+    ("duplicate-control", "controls-ambiguous"), ("missing-status", "service-status-missing"),
+])
+def test_focused_app_selection_rejects_unsafe_windows(fault, reason):
     status = app_control("service_status", "Stopped")
     options = {
         "secondary-display": {"display": "1"},
+        "invalid-focus": {"focused": "synthetic-private"},
         "no-focus": {"focused": "false"},
         "duplicate-focus": {"extra_windows": '<window focused="true" type="TYPE_SYSTEM"/>'},
         "foreign-window-type": {"window_type": "TYPE_SYSTEM"},
     }
     if fault == "foreign-node":
         status += '<node package="synthetic.private"/>'
+    elif fault == "missing-controls":
+        status = ""
     elif fault == "duplicate-control":
         status += status
     elif fault == "missing-status":
@@ -43,7 +51,9 @@ def test_focused_app_selection_rejects_unsafe_windows(fault):
     xml = focused_windows(status, **options.get(fault, {}))
     if fault == "two-displays":
         xml = xml.replace("</displays>", '<display id="0"/></displays>')
-    assert subject._focused_app_hierarchy(xml, require_service_status=True) is None
+    elif fault == "missing-hierarchy":
+        xml = xml.replace("<hierarchy", "<foreign-root").replace("</hierarchy>", "</foreign-root>")
+    assert subject._focused_app_hierarchy(xml, require_service_status=True) == (None, reason)
 
 
 @pytest.mark.parametrize("xml, error", [("<displays>", "malformed"), ("<hierarchy/>", "unexpected root"),
@@ -267,16 +277,17 @@ def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tm
     assert 'private' not in json.dumps(result)
 
 
-@pytest.mark.parametrize("api, origin, channel, universal_api28, eligible", [
-    (36, "github-actions", "nightly", True, True),
-    (35, "github-actions", "nightly", True, False),
-    (37, "github-actions", "nightly", True, False),
-    (36, "github-actions", "development", True, False),
-    (36, "local-development", "nightly", True, False),
-    (36, "github-actions", "nightly", False, False),
+@pytest.mark.parametrize("api, origin, channel, universal_api28, selection", [
+    (36, "github-actions", "nightly", True, "accepted"),
+    (36, "github-actions", "nightly", True, "focus-not-application"),
+    (35, "github-actions", "nightly", True, None),
+    (37, "github-actions", "nightly", True, None),
+    (36, "github-actions", "development", True, None),
+    (36, "local-development", "nightly", True, None),
+    (36, "github-actions", "nightly", False, None),
 ])
 def test_focused_window_recovery_only_admits_the_hosted_api36_nightly(
-        tmp_path, monkeypatch, api, origin, channel, universal_api28, eligible):
+        tmp_path, monkeypatch, api, origin, channel, universal_api28, selection):
     peer, admitted = guest(tmp_path, monkeypatch, universal_api28=universal_api28)
     peer.api = api
     admitted["origin"] = origin
@@ -285,7 +296,8 @@ def test_focused_window_recovery_only_admits_the_hosted_api36_nightly(
     marker = RuntimeError("sentinel after successful setup")
     activity = subject.APPLICATION_ID + "/" + subject.APPLICATION_ID + ".MainActivity"
     foreign = '<hierarchy><node package="synthetic.private"/></hierarchy>'
-    selected = focused_windows(app_control("service_status", "Stopped") + app_control("api_key", peer.key))
+    selected = focused_windows(app_control("service_status", "Stopped") + app_control("api_key", peer.key),
+                               window_type="TYPE_SYSTEM" if selection == "focus-not-application" else "TYPE_APPLICATION")
 
     def command(*arguments, **kwargs):
         nonlocal use_windows
@@ -295,6 +307,9 @@ def test_focused_window_recovery_only_admits_the_hosted_api36_nightly(
             return f"topResumedActivity=ActivityRecord{{a u0 {activity} t1}}"
         if args == ("shell", "dumpsys", "window", "windows"):
             return f"Window #0 Window{{a u0 {activity}}}:"
+        if args == ("shell", "dumpsys", "window", "displays"):
+            return ("Display: mDisplayId=0\n  mCurrentFocus=Window{a u0 synthetic.private/.Overlay}\n"
+                    f"Display: mDisplayId=1\n  mCurrentFocus=Window{{b u0 {activity}}}")
         if args == ("shell", "dumpsys", "window", "policy"):
             return "mKeyguardShowing=false"
         if args == ("shell", "pidof", subject.APPLICATION_ID):
@@ -307,21 +322,30 @@ def test_focused_window_recovery_only_admits_the_hosted_api36_nightly(
             raise marker
         return result
 
-    with pytest.raises(RuntimeError if eligible else subject.DeviceUiUnavailable) as error:
+    with pytest.raises(RuntimeError if selection == "accepted" else subject.DeviceUiUnavailable) as error:
         subject.exercise(command, admitted, report_dir=tmp_path, universal_api28=universal_api28,
                          peer_payload={}, qualify_file_links=True)
     result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
-    assert any("--windows" in call for call in peer.calls) is eligible
+    assert any("--windows" in call for call in peer.calls) is (selection is not None)
     assert peer.key not in json.dumps(result)
+    assert "synthetic.private" not in json.dumps(result)
     recovery = result["initialVisibilityRecovery"]
-    if eligible:
+    if selection is not None:
+        assert recovery["focusedWindowFallback"] == {"defaultDisplayFocus": "other", "selection": selection}
+    else:
+        assert "focusedWindowFallback" not in recovery
+    if selection == "accepted":
         assert error.value is marker
         assert recovery["focusedWindowFallbackUsed"] is True
         assert recovery["appControlsReturned"] is True
         assert result["failure"]["stage"] == "rest-forward"
     else:
-        assert "focusedWindowFallbackUsed" not in recovery
         assert result["failure"]["code"] == "app-not-visible"
+        if selection is None:
+            assert "focusedWindowFallbackUsed" not in recovery
+        else:
+            assert recovery["focusedWindowFallbackUsed"] is False
+            assert result["failure"]["visibilityRecovery"]["focusedWindowFallback"] == recovery["focusedWindowFallback"]
 
 
 def test_startup_routes_distinguish_framework_state_kernel_state_and_unavailable():
