@@ -640,7 +640,10 @@ def test_completion_log_calendar_values_do_not_order_the_pass(tmp_path, started,
     assert (result["startedAt"], result["updatedAt"]) == (started, updated)
 
 
-def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settles(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reconciled_count", [100000, 0])
+def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settles(
+    monkeypatch, tmp_path, reconciled_count,
+):
     logs = tmp_path / "logs"
     logs.mkdir()
     path = logs / "emulebb-rust.test.jsonl"
@@ -648,16 +651,18 @@ def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settle
     offsets = subject.reload_log_offsets(tmp_path)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(completion_event()) + "\n")
-        handle.write(json.dumps(completion_event(hashedCount=0, reusedCount=100000)) + "\n")
+        handle.write(json.dumps(completion_event(
+            scannedCount=reconciled_count, hashedCount=0, reusedCount=reconciled_count,
+        )) + "\n")
     def response(*, phase, running, pending, hashed, reused):
         return {"hashingCount": 0, "reloadProgress": {
             "phase": phase, "running": running, "pending": pending,
-            "scannedCount": 100000, "activeHashCount": 0,
+            "scannedCount": reconciled_count, "activeHashCount": 0,
             "hashedCount": hashed, "reusedCount": reused, "disks": [],
         }}
     responses = [
-        response(phase="hashing", running=True, pending=False, hashed=0, reused=100000),
-        response(phase="idle", running=False, pending=False, hashed=0, reused=100000),
+        response(phase="hashing", running=True, pending=False, hashed=0, reused=reconciled_count),
+        response(phase="idle", running=False, pending=False, hashed=0, reused=reconciled_count),
     ]
     def request(method, path, **kwargs):
         assert method == "GET"
@@ -682,7 +687,7 @@ def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settle
     assert result["progress"]["hashedCount"] == 100000
     assert result["progress"]["reusedCount"] == 0
     assert result["settledProgress"]["hashedCount"] == 0
-    assert result["settledProgress"]["reusedCount"] == 100000
+    assert result["settledProgress"]["reusedCount"] == reconciled_count
     assert result["settledProgress"]["running"] is False
     assert result["completionSource"] == "structuredLog"
     assert [row["running"] for row in observed] == [True, False]

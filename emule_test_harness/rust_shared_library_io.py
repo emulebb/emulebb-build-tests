@@ -944,13 +944,17 @@ def wait_for_reload(
             progress.get("running") is False
             and progress.get("pending") is False
             and int(data.get("hashingCount") or 0) == 0
-            and int(progress.get("scannedCount") or 0) == expected_scanned
         ):
+            # A queued reconciliation can replace the live counters with a
+            # zero-file pass before polling observes the completed main scan.
             if completion_logs is not None:
                 completed_reload = completed_reload_from_logs(*completion_logs, expected_scanned)
                 if completed_reload is None:
                     time.sleep(poll_seconds)
                     continue
+            elif int(progress.get("scannedCount") or 0) != expected_scanned:
+                time.sleep(poll_seconds)
+                continue
             final = progress
             break
         time.sleep(poll_seconds)
