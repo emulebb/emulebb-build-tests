@@ -114,6 +114,8 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
         ascending = traversal["order"] == "asc"
         assert traversal["firstPage"]["firstHash"] == f"{1 if ascending else 3:032x}"
         assert traversal["lastPage"]["lastHash"] == f"{3 if ascending else 1:032x}"
+        assert 0 <= traversal["firstPage"]["latencySeconds"] <= traversal["maxPageLatencySeconds"]
+        assert 0 <= traversal["lastPage"]["latencySeconds"] <= traversal["maxPageLatencySeconds"]
     assert [item["rows"] for item in report["traversals"][20:]] == [3, 0, 0, 0, 0]
     assert len(samples) == len(calls)
     assert all(query["limit"] == ["200"] and query["view"] == ["shared"] for query in calls)
@@ -690,6 +692,7 @@ def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settle
     assert result["settledProgress"]["reusedCount"] == reconciled_count
     assert result["settledProgress"]["running"] is False
     assert result["completionSource"] == "structuredLog"
+    assert result["sharedFilesRequestSeconds"] >= 0
     assert [row["running"] for row in observed] == [True, False]
 
 

@@ -962,15 +962,18 @@ def wait_for_reload(
         raise TimeoutError(f"{label} did not settle within {timeout_seconds:.0f}s")
     sampler.maybe_sample(force=True)
     disk_after = disk_io_snapshot(disk_counter_key)
+    shared_started = time.monotonic()
     shared = client.request(
         "GET",
         LIBRARY_FILES_PROBE_PATH,
         timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS,
     )
+    shared_elapsed = time.monotonic() - shared_started
     return {
         "label": label,
         "elapsedSeconds": round(time.monotonic() - started, 3),
         "sharedFilesTotal": shared["meta"]["total"],
+        "sharedFilesRequestSeconds": round(shared_elapsed, 6),
         "progress": completed_reload if completed_reload is not None else final,
         "settledProgress": final,
         "completionSource": "structuredLog" if completion_logs is not None else "liveProgress",
@@ -1212,15 +1215,20 @@ def prove_library_reads(
     ] + [("displayName", "asc", query) for query in LIBRARY_SUBSTRING_PROBES]:
         started = time.monotonic()
         page_count = 0
+        max_page_latency = 0.0
         first_page = last_page = None
         previous = None
         row_count = 0
 
         def fetch(path: str) -> dict:
-            nonlocal page_count, first_page, last_page
+            nonlocal page_count, first_page, last_page, max_page_latency
+            page_started = time.monotonic()
             document = fetch_page(path)
+            latency = time.monotonic() - page_started
+            max_page_latency = max(max_page_latency, latency)
             rows = document.get("data", [])
             summary = {
+                "latencySeconds": round(latency, 6),
                 "rows": len(rows),
                 "firstHash": rows[0].get("hash") if rows else None,
                 "lastHash": rows[-1].get("hash") if rows else None,
@@ -1265,6 +1273,7 @@ def prove_library_reads(
         traversals.append({
             "sort": sort, "order": order, "search": search, "rows": row_count,
             "pages": page_count, "firstPage": first_page, "lastPage": last_page,
+            "maxPageLatencySeconds": round(max_page_latency, 6),
             "elapsedSeconds": round(time.monotonic() - started, 3),
         })
     return {"ok": True, "traversals": traversals}
