@@ -1702,7 +1702,7 @@ def run_coupled_preflight(
     transfer_key = "transfer" if poll_upload_lists else "negativeControl"
     evidence.update(status="running", **{transfer_key: {}})
     kad_publications = CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT)) if prove_kad else None
-    kad_options = {"coupled_kad": True} if prove_kad else {}
+    kad_options = {"coupled_kad": True, "trace_source_preparation": True} if prove_kad else {}
     try:
         process, client, sampler = start_daemon(
             paths, profile, run_root / "receiver.log", choose_loopback_port(),
@@ -1734,6 +1734,13 @@ def run_coupled_preflight(
         evidence["receiverShutdown"] = stop_daemon(process, client)
         if sampler is not None:
             evidence["receiverProcess"] = sampler.summary()
+        if prove_kad:
+            try:
+                evidence["sourcePreparation"] = diagnostic_logs.summarize_download_preparation(
+                    profile / "logs", evidence[transfer_key].get("jobId"),
+                )
+            except (OSError, ValueError) as error:
+                evidence["sourcePreparation"] = {"errorType": type(error).__name__}
     if evidence["receiverShutdown"].get("exitCode") != 0:
         evidence["status"] = "failed"
         raise RuntimeError("coupled preflight receiver did not stop gracefully")
@@ -1764,7 +1771,7 @@ def start_daemon(
     paths: HarnessPaths, profile_dir: Path, log_path: Path, port: int,
     *, retained_downloads: int = 0, trace_metadata: bool = False, heap_profile_dir: Path | None = None,
     p2p_bind_ip: str | None = None, coupled_kad: bool = False,
-    persistence_policy: str | None = None,
+    persistence_policy: str | None = None, trace_source_preparation: bool = False,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
     if coupled_kad and p2p_bind_ip != COUPLED_P2P_IP:
         raise ValueError("coupled Kad requires an IPv4 loopback receiver")
@@ -1798,11 +1805,17 @@ def start_daemon(
         rust_metadata.seed_retained_download_scale(
             profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE, count=retained_downloads,
         )
-    process_env = os.environ.copy() if trace_metadata or coupled_kad or p2p_bind_ip is not None else None
+    process_env = (
+        os.environ.copy()
+        if trace_metadata or coupled_kad or trace_source_preparation or p2p_bind_ip is not None
+        else None
+    )
     if trace_metadata:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_metadata=debug,emulebb_core::shared_file_api=debug"
     if coupled_kad:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_core::persistence_owner::kad=debug"
+    if trace_source_preparation:
+        process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{diagnostic_logs.DOWNLOAD_PREPARATION_TARGET}=debug"
     if p2p_bind_ip is not None:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{diagnostic_logs.DELIVERY_IO_TARGET}=debug"
     return start_configured_daemon(
