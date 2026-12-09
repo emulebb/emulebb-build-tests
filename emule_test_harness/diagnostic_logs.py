@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,6 +16,11 @@ DOWNLOAD_SLOT_LOG_NAME = "emulebb-diagnostics-download-slot.log"
 DELIVERY_IO_TARGET = "emulebb_ed2k::ed2k_transfer::deliver"
 DELIVERY_COPY_MESSAGE = "delivery copy I/O finished"
 DELIVERY_VERIFY_MESSAGE = "delivery verification I/O finished"
+DOWNLOAD_PREPARATION_TARGET = "emulebb_core::download_source_preparation"
+DOWNLOAD_PREPARATION_MESSAGES = (
+    "download preparation admitted", "Kad source supplement started",
+    "Kad source supplement finished", "remembered direct source probe started",
+)
 
 
 def rust_log_fields(
@@ -56,6 +61,11 @@ def summarize_rust_delivery_io(logs_dir: Path, offsets: dict[Path, int]) -> dict
             raise RuntimeError("delivery I/O log has an invalid phase")
         if outcome not in (("copied", "failed") if copy else ("verified", "mismatch", "failed")):
             raise RuntimeError("delivery I/O log has an invalid outcome")
+        # tracing's JSON formatter records Rust's u128 Duration::as_micros()
+        # as decimal text. A Duration's microsecond count has at most 26 digits.
+        elapsed = fields.get("elapsed_us")
+        if isinstance(elapsed, str) and elapsed.isascii() and elapsed.isdecimal() and len(elapsed) <= 26:
+            fields["elapsed_us"] = int(elapsed)
         counters = {"elapsed_us": "elapsedMicroseconds"}
         if copy and outcome == "copied":
             counters["logical_read_bytes"] = "logicalCopyReadBytes"
@@ -73,6 +83,37 @@ def summarize_rust_delivery_io(logs_dir: Path, offsets: dict[Path, int]) -> dict
         for field, label in counters.items():
             summary[label] = summary.get(label, 0) + fields[field]
     return {"observed": bool(phases), "scope": "receiver-log-window", "phases": phases}
+
+
+def summarize_download_preparation(logs_dir: Path, probe_id: object) -> dict[str, Any]:
+    """Keep scheduler order and the probe's own events without peer identities."""
+    first: list[dict[str, Any]] = []
+    last: deque[dict[str, Any]] = deque(maxlen=64)
+    probe: deque[dict[str, Any]] = deque(maxlen=64)
+    counts: Counter[str] = Counter()
+    probe_key = str(probe_id)
+    for fields in rust_log_fields(logs_dir, {}, target=DOWNLOAD_PREPARATION_TARGET,
+                                 messages=DOWNLOAD_PREPARATION_MESSAGES):
+        job = fields.get("job_id")
+        generation = fields.get("generation")
+        if type(job) is not int or job <= 0 or type(generation) is not int or generation < 0:
+            continue
+        event = {"message": fields["message"], "jobId": job, "generation": generation}
+        if type(fields.get("remembered")) is bool:
+            event["remembered"] = fields["remembered"]
+        for key in ("timeout_seconds", "elapsed_seconds", "source_count"):
+            value = fields.get(key)
+            if type(value) in (int, float) and 0 <= value < float("inf"):
+                event[key] = value
+        counts[fields["message"]] += 1
+        if len(first) < 64:
+            first.append(event)
+        else:
+            last.append(event)
+        if str(job) == probe_key:
+            probe.append(event)
+    return {"eventCounts": dict(counts), "firstEvents": first, "lastEvents": list(last),
+            "probeEvents": list(probe)}
 
 
 def analyze_diagnostic_logs(logs_dir: Path, *, window_minutes: float = 15.0, top_count: int = 12) -> dict[str, Any]:

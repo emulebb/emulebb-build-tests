@@ -944,13 +944,17 @@ def wait_for_reload(
             progress.get("running") is False
             and progress.get("pending") is False
             and int(data.get("hashingCount") or 0) == 0
-            and int(progress.get("scannedCount") or 0) == expected_scanned
         ):
+            # A queued reconciliation can replace the live counters with a
+            # zero-file pass before polling observes the completed main scan.
             if completion_logs is not None:
                 completed_reload = completed_reload_from_logs(*completion_logs, expected_scanned)
                 if completed_reload is None:
                     time.sleep(poll_seconds)
                     continue
+            elif int(progress.get("scannedCount") or 0) != expected_scanned:
+                time.sleep(poll_seconds)
+                continue
             final = progress
             break
         time.sleep(poll_seconds)
@@ -958,15 +962,18 @@ def wait_for_reload(
         raise TimeoutError(f"{label} did not settle within {timeout_seconds:.0f}s")
     sampler.maybe_sample(force=True)
     disk_after = disk_io_snapshot(disk_counter_key)
+    shared_started = time.monotonic()
     shared = client.request(
         "GET",
         LIBRARY_FILES_PROBE_PATH,
         timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS,
     )
+    shared_elapsed = time.monotonic() - shared_started
     return {
         "label": label,
         "elapsedSeconds": round(time.monotonic() - started, 3),
         "sharedFilesTotal": shared["meta"]["total"],
+        "sharedFilesRequestSeconds": round(shared_elapsed, 6),
         "progress": completed_reload if completed_reload is not None else final,
         "settledProgress": final,
         "completionSource": "structuredLog" if completion_logs is not None else "liveProgress",
@@ -1208,15 +1215,20 @@ def prove_library_reads(
     ] + [("displayName", "asc", query) for query in LIBRARY_SUBSTRING_PROBES]:
         started = time.monotonic()
         page_count = 0
+        max_page_latency = 0.0
         first_page = last_page = None
         previous = None
         row_count = 0
 
         def fetch(path: str) -> dict:
-            nonlocal page_count, first_page, last_page
+            nonlocal page_count, first_page, last_page, max_page_latency
+            page_started = time.monotonic()
             document = fetch_page(path)
+            latency = time.monotonic() - page_started
+            max_page_latency = max(max_page_latency, latency)
             rows = document.get("data", [])
             summary = {
+                "latencySeconds": round(latency, 6),
                 "rows": len(rows),
                 "firstHash": rows[0].get("hash") if rows else None,
                 "lastHash": rows[-1].get("hash") if rows else None,
@@ -1261,6 +1273,7 @@ def prove_library_reads(
         traversals.append({
             "sort": sort, "order": order, "search": search, "rows": row_count,
             "pages": page_count, "firstPage": first_page, "lastPage": last_page,
+            "maxPageLatencySeconds": round(max_page_latency, 6),
             "elapsedSeconds": round(time.monotonic() - started, 3),
         })
     return {"ok": True, "traversals": traversals}
@@ -1424,9 +1437,10 @@ def run_coupled_reload(
             raise TimeoutError("coupled scan/transfer exceeded the campaign deadline")
         return value
 
-    def read(path: str) -> dict:
+    def read(path: str, *, collection: bool = False) -> dict:
+        request = native.request_document if collection else native.request_json
         return native._parallel_read(
-            lambda: native.request_json(base_url, "GET", "/api/v1" + path, API_KEY),
+            lambda: request(base_url, "GET", "/api/v1" + path, API_KEY),
             read_attempts, path=path,
         )
 
@@ -1547,7 +1561,9 @@ def run_coupled_reload(
                 if watch_root is not None and time.monotonic() - last_library_probe >= 2.0:
                     started = time.monotonic()
                     # Require an actual continuation page through the canonical cursor helper.
-                    rows = rust_rest_contract.iter_library_files(read, view="shared", limit=50)
+                    rows = rust_rest_contract.iter_library_files(
+                        lambda path: read(path, collection=True), view="shared", limit=50,
+                    )
                     if len(list(islice(rows, 51))) != 51:
                         raise RuntimeError("coupled library traversal did not reach page two")
                     paging = evidence["libraryPaging"]
@@ -1689,7 +1705,7 @@ def run_coupled_preflight(
     transfer_key = "transfer" if poll_upload_lists else "negativeControl"
     evidence.update(status="running", **{transfer_key: {}})
     kad_publications = CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT)) if prove_kad else None
-    kad_options = {"coupled_kad": True} if prove_kad else {}
+    kad_options = {"coupled_kad": True, "trace_source_preparation": True} if prove_kad else {}
     try:
         process, client, sampler = start_daemon(
             paths, profile, run_root / "receiver.log", choose_loopback_port(),
@@ -1721,6 +1737,13 @@ def run_coupled_preflight(
         evidence["receiverShutdown"] = stop_daemon(process, client)
         if sampler is not None:
             evidence["receiverProcess"] = sampler.summary()
+        if prove_kad:
+            try:
+                evidence["sourcePreparation"] = diagnostic_logs.summarize_download_preparation(
+                    profile / "logs", evidence[transfer_key].get("jobId"),
+                )
+            except (OSError, ValueError) as error:
+                evidence["sourcePreparation"] = {"errorType": type(error).__name__}
     if evidence["receiverShutdown"].get("exitCode") != 0:
         evidence["status"] = "failed"
         raise RuntimeError("coupled preflight receiver did not stop gracefully")
@@ -1751,7 +1774,7 @@ def start_daemon(
     paths: HarnessPaths, profile_dir: Path, log_path: Path, port: int,
     *, retained_downloads: int = 0, trace_metadata: bool = False, heap_profile_dir: Path | None = None,
     p2p_bind_ip: str | None = None, coupled_kad: bool = False,
-    persistence_policy: str | None = None,
+    persistence_policy: str | None = None, trace_source_preparation: bool = False,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
     if coupled_kad and p2p_bind_ip != COUPLED_P2P_IP:
         raise ValueError("coupled Kad requires an IPv4 loopback receiver")
@@ -1785,11 +1808,17 @@ def start_daemon(
         rust_metadata.seed_retained_download_scale(
             profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE, count=retained_downloads,
         )
-    process_env = os.environ.copy() if trace_metadata or coupled_kad or p2p_bind_ip is not None else None
+    process_env = (
+        os.environ.copy()
+        if trace_metadata or coupled_kad or trace_source_preparation or p2p_bind_ip is not None
+        else None
+    )
     if trace_metadata:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_metadata=debug,emulebb_core::shared_file_api=debug"
     if coupled_kad:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_core::persistence_owner::kad=debug"
+    if trace_source_preparation:
+        process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{diagnostic_logs.DOWNLOAD_PREPARATION_TARGET}=debug"
     if p2p_bind_ip is not None:
         process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{diagnostic_logs.DELIVERY_IO_TARGET}=debug"
     return start_configured_daemon(

@@ -16,8 +16,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_coupled_publications_correlate_and_verify_both_tiers(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(subject, "_HIGH_OCCUPANCY_PER_FAMILY", 3)
-    monkeypatch.setattr(subject, "_PUBLICATIONS_PER_FAMILY", 2)
+    monkeypatch.setattr(subject, "_HIGH_OCCUPANCY_PER_FAMILY", 2)
     monkeypatch.setattr(subject, "_MAX_SAMPLES", 2)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server, ThreadPoolExecutor() as pool:
         server.bind(("127.0.0.1", 0))
@@ -25,7 +24,7 @@ def test_coupled_publications_correlate_and_verify_both_tiers(monkeypatch, tmp_p
 
         def echo_publications() -> dict[KadPublishFamily, set[bytes]]:
             observed = {family: set() for family in KadPublishFamily}
-            for index in range(15):
+            for index in range(9):
                 packet, sender = server.recvfrom(256)
                 family = KadPublishFamily(packet[1])
                 encoded_target = packet[2:18]
@@ -33,7 +32,7 @@ def test_coupled_publications_correlate_and_verify_both_tiers(monkeypatch, tmp_p
                 ack = PUBLISH_RESPONSE + encoded_target + b"\x01"
                 # Each group has a separate client socket. Duplicate an early
                 # reply while that group still has outstanding traffic.
-                if index in (0, 3, 9):
+                if index in (0, 3, 6):
                     server.sendto(ack, sender)
                 server.sendto(ack, sender)
             return observed
@@ -48,13 +47,13 @@ def test_coupled_publications_correlate_and_verify_both_tiers(monkeypatch, tmp_p
         assert publications.sample() == {}
         observed = future.result(timeout=2.0)
 
-    assert len(set.union(*observed.values())) == 15
+    assert len(set.union(*observed.values())) == 9
     evidence = publications.evidence()
     assert evidence["low"]["minimumFamilyAckedTargetsBeforeFirstAndLastSample"] == (1, 1)
-    assert evidence["high"]["minimumFamilyAckedTargetsBeforeFirstAndLastSample"] == (3, 3)
-    for tier, count in {"ready": 1, "low": 2, "high": 2}.items():
+    assert evidence["high"]["minimumFamilyAckedTargetsBeforeFirstAndLastSample"] == (2, 2)
+    for tier in ("ready", "low", "high"):
         for row in publications.evidence()[tier]["families"].values():
-            assert row["planned"] == row["attempted"] == row["acked"] == count
+            assert row["planned"] == row["attempted"] == row["acked"] == 1
             assert 0 <= row["ackLatencyMs"]["p95"] <= row["ackLatencyMs"]["max"]
 
     database = tmp_path / "metadata.sqlite"
@@ -66,7 +65,7 @@ def test_coupled_publications_correlate_and_verify_both_tiers(monkeypatch, tmp_p
         conn.commit()
     assert publications.verify_persisted(database) == {
         "ok": True, "families": {
-            family.name.lower(): {"acked": 5, "persisted": 5} for family in KadPublishFamily
+            family.name.lower(): {"acked": 3, "persisted": 3} for family in KadPublishFamily
         },
     }
 

@@ -232,33 +232,38 @@ def ui_elements(xml: str) -> list[dict[str, str]]:
     return [dict(node.attrib) for node in _ui_tree(xml).iter("node")]
 
 
-def _focused_app_hierarchy(xml: str, *, require_service_status: bool) -> str | None:
+def _focused_app_hierarchy(xml: str, *, require_service_status: bool) -> tuple[str | None, str]:
+    """Return only an admitted hierarchy and a fixed selection outcome."""
     tree = _ui_tree(xml)
     if tree.tag != "displays":
         raise RuntimeError("APK UI all-windows dump has an unexpected root")
     displays = tree.findall("./display[@id='0']")
     if len(displays) != 1:
-        return None
+        return None, "display-missing" if not displays else "display-ambiguous"
     windows = list(displays[0].iter("window"))
     if any(window.get("focused") not in {"true", "false"} for window in windows):
-        return None
+        return None, "focus-invalid"
     focused = [window for window in windows if window.get("focused") == "true"]
-    if len(focused) != 1 or focused[0].get("type") != "TYPE_APPLICATION":
-        return None
+    if len(focused) != 1:
+        return None, "focus-missing" if not focused else "focus-ambiguous"
+    if focused[0].get("type") != "TYPE_APPLICATION":
+        return None, "focus-not-application"
     hierarchies = focused[0].findall("hierarchy")
     if len(hierarchies) != 1 or len(hierarchies[0].findall("node")) != 1:
-        return None
+        return None, "hierarchy-invalid"
     hierarchy = hierarchies[0]
     nodes = list(hierarchy.iter("node"))
     if any(node.get("package") != APPLICATION_ID for node in nodes):
-        return None
+        return None, "hierarchy-not-owned"
     control_ids = [node.get("resource-id", "") for node in nodes
                    if node.get("resource-id", "").startswith(APPLICATION_ID + ":id/")]
-    if not control_ids or len(control_ids) != len(set(control_ids)):
-        return None
+    if not control_ids:
+        return None, "controls-missing"
+    if len(control_ids) != len(set(control_ids)):
+        return None, "controls-ambiguous"
     if require_service_status and APPLICATION_ID + ":id/service_status" not in control_ids:
-        return None
-    return ET.tostring(hierarchy, encoding="unicode")
+        return None, "service-status-missing"
+    return ET.tostring(hierarchy, encoding="unicode"), "accepted"
 
 
 def ui_nodes(xml: str) -> dict[str, dict[str, str]]:
@@ -524,6 +529,27 @@ def _startup_routes(shell) -> dict:
     return facts
 
 
+def _window_focus(windows: str) -> str:
+    """Classify focus without retaining the activity or window identifier."""
+    focus = re.findall(r"(?m)^[ \t]*mCurrentFocus[ \t]*=[ \t]*([^\n]+)", windows)
+    if len(focus) == 1:
+        focused_window = focus[0].strip()
+        if focused_window == "null":
+            return "absent"
+        if match := re.fullmatch(r"Window\{[^\n]*?\bu0[ \t]+([^\s}]+)[ \t]*\}", focused_window):
+            owned_activity = {APPLICATION_ID + "/.MainActivity", APPLICATION_ID + "/" + APPLICATION_ID + ".MainActivity"}
+            return "owned" if match[1] in owned_activity else "other"
+    return "unavailable"
+
+
+def _default_display_focus(shell) -> str:
+    """Sample display zero after the visibility attempt without storing dumpsys output."""
+    displays = _diagnostic_read(shell, "dumpsys", "window", "displays") or ""
+    sections = re.split(r"(?m)^[ \t]*Display:[ \t]+mDisplayId=(\d+)\b[^\n]*$", displays)
+    default_displays = [section for display, section in zip(sections[1::2], sections[2::2]) if display == "0"]
+    return _window_focus(default_displays[0]) if len(default_displays) == 1 else "unavailable"
+
+
 def _initial_visibility_facts(shell) -> dict:
     """Read only closed owned-window, process and keyguard facts; never launch."""
     facts = {key: "unavailable" for key in ("resumed", "window", "process", "keyguard")}
@@ -536,13 +562,9 @@ def _initial_visibility_facts(shell) -> dict:
     if re.search(r"(?m)^\s*Window #\d+ ", windows):
         owned = re.findall(r"(?m)^\s*Window #\d+ [^\n]*\bu0 " + re.escape(APPLICATION_ID) + r"/" + re.escape(APPLICATION_ID) + r"\.MainActivity(?=[\s}:])", windows)
         facts["window"] = "present" if len(owned) == 1 else "absent" if not owned else "unavailable"
-    focus = re.findall(r"(?m)^[ \t]*mCurrentFocus[ \t]*=[ \t]*([^\n]+)", windows)
-    if len(focus) == 1:
-        focused_window = focus[0].strip()
-        if focused_window == "null":
-            facts["windowFocus"] = "absent"
-        elif match := re.fullmatch(r"Window\{[^\n]*?\bu0[ \t]+([^\s}]+)[ \t]*\}", focused_window):
-            facts["windowFocus"] = "owned" if match[1] in owned_activity else "other"
+    focus = _window_focus(windows)
+    if focus != "unavailable":
+        facts["windowFocus"] = focus
     pid = (_diagnostic_read(shell, "pidof", APPLICATION_ID) or "").strip()
     if re.fullmatch(r"\d+(?:\s+\d+)*", pid):
         facts["process"] = "present"
@@ -642,6 +664,7 @@ class ProductionUi:
         self.hierarchy_owner = None
         self.focused_window_fallback = False
         self.focused_window_used = False
+        self.focused_window_selection = "not-observed"
         self.exercise_apk36_recovery = exercise_apk36_recovery
 
     def shell(self, *args):
@@ -689,8 +712,13 @@ class ProductionUi:
         elif packages:
             self.hierarchy_owner = "other"
         if allow_focused_window and self.focused_window_fallback and self.hierarchy_owner == "other":
-            selected = _focused_app_hierarchy(self._hierarchy(all_windows=True),
-                                              require_service_status=not self.focused_window_used)
+            # Preserve a safe outcome even when the dump or parser raises.
+            self.focused_window_selection = "dump-unavailable"
+            windows = self._hierarchy(all_windows=True)
+            self.focused_window_selection = "dump-invalid"
+            selected, self.focused_window_selection = _focused_app_hierarchy(
+                windows, require_service_status=not self.focused_window_used,
+            )
             if selected is not None:
                 self.hierarchy_owner = "owned"
                 self.focused_window_used = True
@@ -1245,6 +1273,10 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             if recovery.get("attempted"):
                 if ui.focused_window_fallback:
                     recovery["focusedWindowFallbackUsed"] = ui.focused_window_used
+                    recovery["focusedWindowFallback"] = {
+                        "selection": ui.focused_window_selection,
+                        "defaultDisplayFocus": _default_display_focus(diagnostic_shell),
+                    }
                 result["initialVisibilityRecovery"] = recovery
         setup_stage = "read-api-key"
         key = find("api_key", enabled=True).get("text", "")
@@ -1483,6 +1515,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
                                       result="controls-wait-failed" if relaunch_completed else "relaunch-failed")
                 if relaunch_completed and ui.hierarchy_owner is not None:
                     visibility["postRelaunchHierarchyOwner"] = ui.hierarchy_owner
+                if "focusedWindowFallback" in recovery:
+                    visibility["focusedWindowFallback"] = recovery["focusedWindowFallback"]
                 result["failure"]["visibilityRecovery"] = visibility
                 if result["failure"]["code"] == "app-not-visible":
                     result["failure"]["initialLaunch"] = {"result": initial_launch_result, **{

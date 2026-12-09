@@ -19,7 +19,6 @@ _SAMPLE_INTERVAL_SECONDS = 1.0
 _SAMPLE_TIMEOUT_SECONDS = 0.75
 _MAX_SAMPLES = 180
 _HIGH_OCCUPANCY_PER_FAMILY = 64
-_PUBLICATIONS_PER_FAMILY = 8
 _IDENTITY = b"kad-mix-sender-1"
 _TABLES = {
     wire.KadPublishFamily.KEYWORD: "kad_keyword_publishes",
@@ -81,7 +80,7 @@ class CoupledKadPublications:
     def prove_ready(self) -> dict[str, object]:
         """Require a correlated ACK for one publication in each family before load."""
         if not self._samples["ready"]:
-            self._publish("ready", 1)
+            self._publish("ready")
         ready = self._tiers["ready"]
         missing = [family.name.lower() for family, row in ready.items() if not row.latencies_ms]
         if missing:
@@ -89,7 +88,7 @@ class CoupledKadPublications:
         return self._tier_evidence("ready")
 
     def sample(self) -> dict[str, object]:
-        """Send a paced burst and wait at most one sample deadline for its ACKs."""
+        """Send a paced sample and wait at most one sample deadline for its ACKs."""
         now = time.monotonic()
         count = self._samples["low"] + self._samples["high"]
         if count >= _MAX_SAMPLES or now - self._last_sample_at < _SAMPLE_INTERVAL_SECONDS:
@@ -99,33 +98,33 @@ class CoupledKadPublications:
         tier = "low" if occupancy < _HIGH_OCCUPANCY_PER_FAMILY else "high"
         first, _ = self._minimum_family_occupancy.get(tier, (occupancy, occupancy))
         self._minimum_family_occupancy[tier] = (first, occupancy)
-        return self._publish(tier, _PUBLICATIONS_PER_FAMILY)
+        return self._publish(tier)
 
-    def _publish(self, tier: str, per_family: int) -> dict[str, object]:
-        rows = {family: _PublicationStats(planned=per_family) for family in _TABLES}
+    def _publish(self, tier: str) -> dict[str, object]:
+        rows = {family: _PublicationStats(planned=1) for family in _TABLES}
         pending: dict[bytes, tuple[wire.KadPublishFamily, bytes, float]] = {}
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.1", 0))
             deadline = time.monotonic() + _SAMPLE_TIMEOUT_SECONDS
-            # Interleave the families and put the burst on the wire before
-            # waiting. A per-packet wait would serialize away the higher load.
-            for _ in range(per_family):
-                for family, row in rows.items():
-                    self._sequence += 1
-                    target = b"kad-mix-" + self._sequence.to_bytes(8, "big")
-                    publication = wire.KadPublication(family, target, _IDENTITY)
-                    encoded_target = _kad_uint128_wire_bytes(target, "target")
-                    packet = wire._encode_publication(publication, encoded_target)
-                    sent_at = time.monotonic()
-                    if sent_at >= deadline:
-                        break
-                    udp.settimeout(deadline - sent_at)
-                    try:
-                        udp.sendto(packet, self._endpoint)
-                    except TimeoutError:
-                        break
-                    row.attempted += 1
-                    pending[encoded_target] = (family, target, sent_at)
+            # Three replies per sample fit the daemon's four-per-second
+            # interactive budget. Queueing eight triplets per second delayed
+            # replies past the sample deadline and obscured cache behavior.
+            for family, row in rows.items():
+                self._sequence += 1
+                target = b"kad-mix-" + self._sequence.to_bytes(8, "big")
+                publication = wire.KadPublication(family, target, _IDENTITY)
+                encoded_target = _kad_uint128_wire_bytes(target, "target")
+                packet = wire._encode_publication(publication, encoded_target)
+                sent_at = time.monotonic()
+                if sent_at >= deadline:
+                    break
+                udp.settimeout(deadline - sent_at)
+                try:
+                    udp.sendto(packet, self._endpoint)
+                except TimeoutError:
+                    break
+                row.attempted += 1
+                pending[encoded_target] = (family, target, sent_at)
             while pending and (remaining := deadline - time.monotonic()) > 0:
                 udp.settimeout(remaining)
                 try:

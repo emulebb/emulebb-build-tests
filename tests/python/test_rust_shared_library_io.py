@@ -114,6 +114,8 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
         ascending = traversal["order"] == "asc"
         assert traversal["firstPage"]["firstHash"] == f"{1 if ascending else 3:032x}"
         assert traversal["lastPage"]["lastHash"] == f"{3 if ascending else 1:032x}"
+        assert 0 <= traversal["firstPage"]["latencySeconds"] <= traversal["maxPageLatencySeconds"]
+        assert 0 <= traversal["lastPage"]["latencySeconds"] <= traversal["maxPageLatencySeconds"]
     assert [item["rows"] for item in report["traversals"][20:]] == [3, 0, 0, 0, 0]
     assert len(samples) == len(calls)
     assert all(query["limit"] == ["200"] and query["view"] == ["shared"] for query in calls)
@@ -128,6 +130,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     profile = tmp_path / "receiver"
     incoming = profile / "incoming" / "Foundation.Coupled.Payload.bin"
     started, stopped, scans, source_settings, mutations = [], [], [], [], []
+    paging_cursors = []
     source_process = object()
     sample = SimpleNamespace(maybe_sample=lambda **kwargs: None, summary=lambda: {"sampleCount": 4})
     source_client = SimpleNamespace(base_url="http://source/api/v1")
@@ -174,7 +177,20 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert path == f"/api/v1/library/files/{file_hash}"
         return {"present": None if fault == "library-shape" else fault == "library-presence"}
 
-    def remove(url, method, path, key, body=None, **kwargs):
+    def request_document(url, method, path, key, body=None, **kwargs):
+        if method == "GET":
+            assert url == "http://receiver" and key == subject.API_KEY
+            parsed = urlsplit(path)
+            assert parsed.path == "/api/v1/library/files"
+            query = parse_qs(parsed.query)
+            assert query["view"] == ["shared"] and query["limit"] == ["50"]
+            cursor = query.get("cursor", [None])[0]
+            paging_cursors.append(cursor)
+            assert cursor in (None, "next")
+            values = range(50) if cursor is None else range(50, 51)
+            return {"data": [{"hash": f"{i:032x}", "displayName": str(i)} for i in values],
+                    "meta": {"apiVersion": "v1", "hasMore": cursor is None,
+                             "nextCursor": "next" if cursor is None else None}}
         assert method == "POST" and path == "/api/v1/downloads/remove"
         assert key == subject.API_KEY and body == {"ids": [job_id], "deleteData": True}
         state["removed"] = True
@@ -192,7 +208,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         _available_unique_port=lambda *args, **kwargs: next(ports),
         _parallel_read=native_owner._parallel_read, _start_parallel_job=start,
         _attach_failure_diagnostics=lambda error, name, url, log, **kwargs: error.add_note(name),
-        request_json=request, request_document=remove,
+        request_json=request, request_document=request_document,
     )
     monkeypatch.setattr(subject, "_native_transfer_harness", lambda: native)
     def publish(url, *args, **kwargs):
@@ -223,6 +239,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             kwargs["observe"]({"activeHashCount": 0 if fault == "no-hashing" else 1})
         return {"label": "onePercentMutation", "maxActiveHashCount": 1}
     monkeypatch.setattr(subject, "wait_for_reload", reload)
+    monkeypatch.setattr(subject, "verify_coupled_watcher", lambda **kwargs: {"ok": True})
 
     def deliver(*args, **kwargs):
         if fault == "delivery":
@@ -244,6 +261,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             client=receiver, process=object(), sampler=sample, evidence=evidence,
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
+            watch_root=tmp_path if fault is None else None,
             reload_args={"label": "onePercentMutation", "timeout_seconds": 60.0},
         )
     if fault:
@@ -262,6 +280,8 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert run()["label"] == "onePercentMutation"
         assert evidence["status"] == "passed" and evidence["ok"]
         assert evidence["overlapObservations"] == 1
+        assert evidence["libraryPaging"]["completedTraversals"] >= 1
+        assert paging_cursors[:2] == [None, "next"]
         assert evidence["delivery"]["verifiedSha256"] == "a" * 64
         assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": False, "outputExists": False}
         assert state["removed"] and not incoming.exists()
@@ -640,7 +660,10 @@ def test_completion_log_calendar_values_do_not_order_the_pass(tmp_path, started,
     assert (result["startedAt"], result["updatedAt"]) == (started, updated)
 
 
-def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settles(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reconciled_count", [100000, 0])
+def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settles(
+    monkeypatch, tmp_path, reconciled_count,
+):
     logs = tmp_path / "logs"
     logs.mkdir()
     path = logs / "emulebb-rust.test.jsonl"
@@ -648,16 +671,18 @@ def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settle
     offsets = subject.reload_log_offsets(tmp_path)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(completion_event()) + "\n")
-        handle.write(json.dumps(completion_event(hashedCount=0, reusedCount=100000)) + "\n")
+        handle.write(json.dumps(completion_event(
+            scannedCount=reconciled_count, hashedCount=0, reusedCount=reconciled_count,
+        )) + "\n")
     def response(*, phase, running, pending, hashed, reused):
         return {"hashingCount": 0, "reloadProgress": {
             "phase": phase, "running": running, "pending": pending,
-            "scannedCount": 100000, "activeHashCount": 0,
+            "scannedCount": reconciled_count, "activeHashCount": 0,
             "hashedCount": hashed, "reusedCount": reused, "disks": [],
         }}
     responses = [
-        response(phase="hashing", running=True, pending=False, hashed=0, reused=100000),
-        response(phase="idle", running=False, pending=False, hashed=0, reused=100000),
+        response(phase="hashing", running=True, pending=False, hashed=0, reused=reconciled_count),
+        response(phase="idle", running=False, pending=False, hashed=0, reused=reconciled_count),
     ]
     def request(method, path, **kwargs):
         assert method == "GET"
@@ -682,9 +707,10 @@ def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settle
     assert result["progress"]["hashedCount"] == 100000
     assert result["progress"]["reusedCount"] == 0
     assert result["settledProgress"]["hashedCount"] == 0
-    assert result["settledProgress"]["reusedCount"] == 100000
+    assert result["settledProgress"]["reusedCount"] == reconciled_count
     assert result["settledProgress"]["running"] is False
     assert result["completionSource"] == "structuredLog"
+    assert result["sharedFilesRequestSeconds"] >= 0
     assert [row["running"] for row in observed] == [True, False]
 
 
