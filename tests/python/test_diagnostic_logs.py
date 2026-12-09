@@ -65,7 +65,7 @@ def test_download_preparation_keeps_the_probe_outside_bounded_log_windows(tmp_pa
     kad = "Kad source supplement finished"
     records = [
         {"target": diagnostic_logs.DOWNLOAD_PREPARATION_TARGET,
-         "fields": {"message": admitted, "job_id": job, "generation": 1,
+         "fields": {"message": admitted, "job_id": job, "generation": 1, "remembered": job == 80,
                     "peer": "private-fixture-value"}}
         for job in range(1, 161)
     ]
@@ -84,7 +84,7 @@ def test_download_preparation_keeps_the_probe_outside_bounded_log_windows(tmp_pa
     assert [event["jobId"] for event in report["firstEvents"]] == list(range(1, 65))
     assert [event["jobId"] for event in report["lastEvents"]] == list(range(97, 161))
     assert report["probeEvents"] == [
-        {"message": admitted, "jobId": 80, "generation": 1},
+        {"message": admitted, "jobId": 80, "generation": 1, "remembered": True},
         {"message": kad, "jobId": 80, "generation": 1, "elapsed_seconds": 45.25, "source_count": 0},
     ]
     assert "private-fixture-value" not in json.dumps(report)

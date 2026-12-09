@@ -99,6 +99,8 @@ def summarize_download_preparation(logs_dir: Path, probe_id: object) -> dict[str
         if type(job) is not int or job <= 0 or type(generation) is not int or generation < 0:
             continue
         event = {"message": fields["message"], "jobId": job, "generation": generation}
+        if type(fields.get("remembered")) is bool:
+            event["remembered"] = fields["remembered"]
         for key in ("timeout_seconds", "elapsed_seconds", "source_count"):
             value = fields.get(key)
             if type(value) in (int, float) and 0 <= value < float("inf"):
