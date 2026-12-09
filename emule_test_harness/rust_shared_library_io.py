@@ -1437,9 +1437,10 @@ def run_coupled_reload(
             raise TimeoutError("coupled scan/transfer exceeded the campaign deadline")
         return value
 
-    def read(path: str) -> dict:
+    def read(path: str, *, collection: bool = False) -> dict:
+        request = native.request_document if collection else native.request_json
         return native._parallel_read(
-            lambda: native.request_json(base_url, "GET", "/api/v1" + path, API_KEY),
+            lambda: request(base_url, "GET", "/api/v1" + path, API_KEY),
             read_attempts, path=path,
         )
 
@@ -1560,7 +1561,9 @@ def run_coupled_reload(
                 if watch_root is not None and time.monotonic() - last_library_probe >= 2.0:
                     started = time.monotonic()
                     # Require an actual continuation page through the canonical cursor helper.
-                    rows = rust_rest_contract.iter_library_files(read, view="shared", limit=50)
+                    rows = rust_rest_contract.iter_library_files(
+                        lambda path: read(path, collection=True), view="shared", limit=50,
+                    )
                     if len(list(islice(rows, 51))) != 51:
                         raise RuntimeError("coupled library traversal did not reach page two")
                     paging = evidence["libraryPaging"]
