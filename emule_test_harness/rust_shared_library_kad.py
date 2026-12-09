@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import selectors
 import socket
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,7 +21,7 @@ _SAMPLE_TIMEOUT_SECONDS = 0.75
 _MAX_SAMPLES = 180
 _HIGH_OCCUPANCY_PER_FAMILY = 64
 _PUBLICATIONS_PER_FAMILY = 8
-_IDENTITY = b"kad-mix-sender-1"
+_FIRST_PUBLISHER_ADDRESS = int(ipaddress.IPv4Address("127.1.0.1"))
 _TABLES = {
     wire.KadPublishFamily.KEYWORD: "kad_keyword_publishes",
     wire.KadPublishFamily.SOURCE: "kad_source_publishes",
@@ -68,6 +69,7 @@ class CoupledKadPublications:
         if not isinstance(address, str) or not ipaddress.IPv4Address(address).is_loopback:
             raise ValueError("Kad publication endpoint must be a literal IPv4 loopback address")
         self._endpoint = (address, _port(port, "endpoint port"))
+        self._publisher_count = 0
         self._sequence = 0
         self._last_sample_at = float("-inf")
         self._acknowledged = {family: set() for family in _TABLES}
@@ -103,17 +105,24 @@ class CoupledKadPublications:
 
     def _publish(self, tier: str, per_family: int) -> dict[str, object]:
         rows = {family: _PublicationStats(planned=per_family) for family in _TABLES}
-        pending: dict[bytes, tuple[wire.KadPublishFamily, bytes, float]] = {}
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            udp.bind(("127.0.0.1", 0))
+        with ExitStack() as stack:
+            selector = stack.enter_context(selectors.DefaultSelector())
             deadline = time.monotonic() + _SAMPLE_TIMEOUT_SECONDS
-            # Interleave the families and put the burst on the wire before
-            # waiting. A per-packet wait would serialize away the higher load.
+            # Model independent publishers. Each sends one request per family,
+            # within the daemon's ordinary per-address admission limits.
             for _ in range(per_family):
+                if time.monotonic() >= deadline:
+                    break
+                address = str(ipaddress.IPv4Address(_FIRST_PUBLISHER_ADDRESS + self._publisher_count))
+                self._publisher_count += 1
+                identity = b"kad-peer" + self._publisher_count.to_bytes(8, "big")
+                udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                udp.bind((address, 0))
+                pending: dict[bytes, tuple[wire.KadPublishFamily, bytes, float]] = {}
                 for family, row in rows.items():
                     self._sequence += 1
                     target = b"kad-mix-" + self._sequence.to_bytes(8, "big")
-                    publication = wire.KadPublication(family, target, _IDENTITY)
+                    publication = wire.KadPublication(family, target, identity)
                     encoded_target = _kad_uint128_wire_bytes(target, "target")
                     packet = wire._encode_publication(publication, encoded_target)
                     sent_at = time.monotonic()
@@ -126,27 +135,29 @@ class CoupledKadPublications:
                         break
                     row.attempted += 1
                     pending[encoded_target] = (family, target, sent_at)
-            while pending and (remaining := deadline - time.monotonic()) > 0:
-                udp.settimeout(remaining)
-                try:
-                    packet, sender = udp.recvfrom(wire.MAX_UDP_DATAGRAM_BYTES)
-                except TimeoutError:
-                    break
-                except ConnectionResetError:
-                    # Windows can surface an earlier unanswered datagram as ICMP.
-                    continue
-                received_at = time.monotonic()
-                if received_at > deadline:
-                    break
-                if sender != self._endpoint or len(packet) not in (19, 20):
-                    continue
-                if not packet.startswith(wire.PUBLISH_RESPONSE):
-                    continue
-                reply = pending.pop(packet[2:18], None)
-                if reply is not None:
-                    family, target, sent_at = reply
-                    rows[family].latencies_ms.append((received_at - sent_at) * 1000)
-                    self._acknowledged[family].add(target)
+                if pending:
+                    udp.setblocking(False)
+                    selector.register(udp, selectors.EVENT_READ, pending)
+            while selector.get_map() and (remaining := deadline - time.monotonic()) > 0:
+                for key, _ in selector.select(remaining):
+                    try:
+                        packet, sender = key.fileobj.recvfrom(wire.MAX_UDP_DATAGRAM_BYTES)
+                    except (BlockingIOError, ConnectionResetError):
+                        continue
+                    received_at = time.monotonic()
+                    if received_at > deadline:
+                        break
+                    if sender != self._endpoint or len(packet) not in (19, 20):
+                        continue
+                    if not packet.startswith(wire.PUBLISH_RESPONSE):
+                        continue
+                    reply = key.data.pop(packet[2:18], None)
+                    if reply is not None:
+                        family, target, sent_at = reply
+                        rows[family].latencies_ms.append((received_at - sent_at) * 1000)
+                        self._acknowledged[family].add(target)
+                    if not key.data:
+                        selector.unregister(key.fileobj)
         for family, row in rows.items():
             self._tiers[tier][family].add(row)
         self._samples[tier] += 1

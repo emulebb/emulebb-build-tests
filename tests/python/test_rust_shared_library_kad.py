@@ -25,17 +25,22 @@ def test_coupled_publications_correlate_and_verify_both_tiers(monkeypatch, tmp_p
 
         def echo_publications() -> dict[KadPublishFamily, set[bytes]]:
             observed = {family: set() for family in KadPublishFamily}
-            for index in range(15):
+            publishers: dict[str, set[KadPublishFamily]] = {}
+            for _ in range(15):
                 packet, sender = server.recvfrom(256)
                 family = KadPublishFamily(packet[1])
+                publisher_families = publishers.setdefault(sender[0], set())
+                assert family not in publisher_families
+                publisher_families.add(family)
                 encoded_target = packet[2:18]
                 observed[family].add(_kad_uint128_wire_bytes(encoded_target, "target"))
                 ack = PUBLISH_RESPONSE + encoded_target + b"\x01"
-                # Each group has a separate client socket. Duplicate an early
-                # reply while that group still has outstanding traffic.
-                if index in (0, 3, 9):
+                # Duplicate the first reply while the publisher has other requests open.
+                if len(publisher_families) == 1:
                     server.sendto(ack, sender)
                 server.sendto(ack, sender)
+            assert len(publishers) == 5
+            assert all(families == set(KadPublishFamily) for families in publishers.values())
             return observed
 
         future = pool.submit(echo_publications)
