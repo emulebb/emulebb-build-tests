@@ -31,14 +31,18 @@ def test_ibm_z_systemd_poweroff_and_checksummed_result():
 
 
 def test_loongarch_kernel_poweroff_follows_terminal_metadata():
-    evidence = portable.read_serial_evidence(
-        "loong64",
+    console = (
         b"[ 20.000] loong64-proof[55]: EMULEBB_LOONG64_FIXTURE_EXIT=0\n"
-        b"\x1b]3008;end=test\x1b\\[ 21.000] reboot: Power down\r\n",
+        b"\x1b[!p\x1b7\x1b[32766;32766H\x1b[6n\x1b8"
+        b"\x1b]3008;end=test\x1b\\[ 21.000] reboot: Power down\r\n"
     )
+    evidence = portable.read_serial_evidence("loong64", console)
     assert evidence["guestExit"] == 0
     assert evidence["shutdownMarker"]
     assert evidence["guestReport"] is None
+    assert evidence["serialSha256"] == hashlib.sha256(console).hexdigest()
+    restarted = portable.read_serial_evidence("loong64", console.replace(b"Power down", b"Restarting system"))
+    assert not restarted["shutdownMarker"]
 
 
 def test_i686_failure_stays_visible_even_with_guest_poweroff():
