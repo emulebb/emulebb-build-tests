@@ -81,6 +81,21 @@ def check_snapshot(path: Path, *, clear: bool = False) -> None:
             connection.execute("UPDATE kad_routing_revision SET revision = revision + 1 WHERE id = 1")
 
 
+def copy_stopped_snapshot(container: str, database: str, snapshot: Path) -> None:
+    """Copy committed WAL pages too, then make the fixture snapshot a standalone file."""
+    with tempfile.TemporaryDirectory(dir=snapshot.parent) as directory:
+        source = Path(directory) / snapshot.name
+        docker("cp", f"{container}:{database}", str(source))
+        wal = docker("cp", f"{container}:{database}-wal", str(source.with_name(source.name + "-wal")),
+                     check=False)
+        if wal.returncode and "Could not find the file" not in wal.stderr:
+            wal.check_returncode()
+        snapshot.unlink(missing_ok=True)
+        with closing(sqlite3.connect(source)) as connection, closing(sqlite3.connect(snapshot)) as backup:
+            connection.backup(backup)
+            backup.execute("PRAGMA journal_mode=DELETE")
+
+
 def wait_until(probe, seconds: int, description: str) -> None:
     wait_for(lambda: probe() or None, timeout_seconds=seconds, interval_seconds=0.5,
              description=description, retry_exceptions=())
@@ -516,7 +531,7 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             db = f"/config/emulebb-rust/{RUST_PROFILE_METADATA_FILE}"
             snapshot = root / RUST_PROFILE_METADATA_FILE
             compose("stop", "--timeout", "25", RUST)
-            docker("cp", f"{app}:{db}", str(snapshot))
+            copy_stopped_snapshot(app, db, snapshot)
             check_snapshot(snapshot)
             compose("start", RUST)
             wait_until(webui_ready, 75, "REST after the initialized cold restart")
@@ -533,11 +548,11 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             (root / "stop-kad").touch()
             wait_until(lambda: any(event["kind"] == "kadStopped" for event in events()), 15,
                        "the Kad witnesses to close")
-            docker("cp", f"{app}:{db}", str(snapshot))
+            copy_stopped_snapshot(app, db, snapshot)
             check_snapshot(snapshot, clear=True)
             docker("cp", str(snapshot), f"{app}:{db}")
             compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", RUST, "-ec",
-                    f"chown 1000:1000 {db}; chmod 600 {db}")
+                    f"rm -f {db}-wal {db}-shm; chown 1000:1000 {db}; chmod 600 {db}")
             compose("start", RUST)
             wait_until(webui_ready, 75, "REST after the cleared Kad cold restart")
             deadline = time.monotonic() + 25
