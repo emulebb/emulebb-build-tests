@@ -18,8 +18,11 @@ import zlib
 MAX_RECEIPT_BYTES = 4 * 1024**2
 MAX_CONSOLE_BYTES = 64 * 1024**2
 MAX_CHUNKS = 10_000
-# Firmware can restore the cursor immediately before the kernel's poweroff line.
-TERMINAL_CODES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)|[78])")
+# A new OSC can interrupt the previous one on the guest console. Stop at its
+# opener so the next match removes it without consuming the kernel line.
+TERMINAL_CODES = re.compile(
+    rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\|(?=\x1b\]))|[78])",
+)
 SYSTEMD_PREFIX = rb"(?:\[\s*\d+\.\d+\] loong64-proof\[\d+\]: )?"
 I686_PREFIX = rb"(?:\[\s*\d+\.\d+\] emulebb-guest-probe\[\d+\]: )?"
 LINUX_POWEROFF = re.compile(

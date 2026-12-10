@@ -25,7 +25,11 @@ def _exit(serial, **changes):
 
 
 def _boot(prefix=b""):
-    return DISK_BOOT + b"".join(prefix + line + b"\r\n" for line in BOOT_LINES) + b"\x1b7\x1b8[   35.138] reboot: Power down\r\n"
+    return (
+        DISK_BOOT + b"".join(prefix + line + b"\r\n" for line in BOOT_LINES)
+        + b"\x1b7\x1b8\x1b]3008;end=partial\x1b]3008;end=complete\x1b\\"
+        + b"[   35.138] reboot: Power down\r\n"
+    )
 
 
 @pytest.mark.parametrize("prefix", [b"", b"[   24.581259] loong64-proof[319]: "])
