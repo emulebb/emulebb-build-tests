@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -98,6 +99,32 @@ def test_clearing_the_controlled_snapshot_preserves_initialization(tmp_path: Pat
         assert connection.execute("SELECT revision FROM kad_routing_revision").fetchone() == (8,)
         assert not connection.execute("SELECT * FROM kad_routing_contacts").fetchall()
         assert not connection.execute("SELECT * FROM kad_bootstrap_endpoints").fetchall()
+
+
+def test_controlled_snapshot_includes_uncheckpointed_kad_commit(tmp_path: Path, monkeypatch) -> None:
+    module = load_module("smoke-rust-gluetun-controlled")
+    database = tmp_path / "fixture.db"
+    snapshot = tmp_path / "snapshot.db"
+
+    def copy(command, source, destination, **kwargs):
+        assert command == "cp"
+        shutil.copyfile(tmp_path / source.rsplit("/", 1)[1], destination)
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(module, "docker", copy)
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE discovery_initialization (domain, status)")
+        connection.execute("INSERT INTO discovery_initialization VALUES ('kad', 'pending')")
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.execute("UPDATE discovery_initialization SET status = 'initialized'")
+        connection.commit()
+        module.copy_stopped_snapshot("fixture", "/config/fixture.db", snapshot)
+    with sqlite3.connect(snapshot) as backup:
+        assert backup.execute("SELECT status FROM discovery_initialization").fetchone() == ("initialized",)
+        assert backup.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    assert not snapshot.with_name(snapshot.name + "-wal").exists()
 
 
 def test_zero_packets_are_not_inferred_from_timeout_exit_code() -> None:
