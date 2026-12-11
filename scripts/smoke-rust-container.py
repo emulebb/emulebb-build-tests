@@ -112,7 +112,8 @@ def _configured_api_key(container: str) -> str:
 
 
 def authenticated_app(container: str, architecture: str, *, host_port: int | None = None,
-                      expected_source: str | None = None) -> dict[str, object]:
+                      expected_source: str | None = None, expected_channel: str | None = None,
+                      expected_version: str | None = None) -> dict[str, object]:
     """Prove the configured key works without placing it in argv or evidence."""
     key = _configured_api_key(container)
     try:
@@ -136,14 +137,21 @@ def authenticated_app(container: str, architecture: str, *, host_port: int | Non
                 or not isinstance(app.get("version"), str) or not app["version"].strip()
                 or app.get("build") != "release" or app.get("platform") != expected_cpu
                 or not isinstance(app.get("lifecycle"), dict) or app["lifecycle"].get("state") != "running"
-                or expected_source is not None and app.get("sourceRevision") != expected_source):
+                or expected_source is not None and app.get("sourceRevision") != expected_source
+                or expected_channel is not None and app.get("channel") != expected_channel
+                or expected_version is not None and app["version"] != expected_version):
             raise ValueError("invalid app identity")
     except (OSError, subprocess.SubprocessError, ValueError, http.client.HTTPException):
-        raise RuntimeError("Authenticated image REST must return HTTP 200 and the running release app for the selected CPU") from None
+        raise RuntimeError(
+            "Authenticated image REST must return HTTP 200 and the running release app for the selected CPU "
+            "and expected version, channel and source revision"
+        ) from None
     result = {"authenticatedStatus": 200, "appVersion": app["version"],
               "appBuild": app["build"], "appPlatform": app["platform"]}
     if expected_source is not None:
         result["appSourceRevision"] = app["sourceRevision"]
+    if expected_channel is not None:
+        result["appChannel"] = app["channel"]
     return result
 
 
@@ -246,7 +254,9 @@ def debian_runtime(container: str, architecture: str) -> dict:
             "caCertificates": int(count[1]), "caCertificatesSha256": digest[0]}
 
 
-def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None) -> dict[str, object]:
+def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None,
+                   expected_source: str | None = None, expected_channel: str | None = None,
+                   expected_version: str | None = None) -> dict[str, object]:
     architecture = platform.removeprefix("linux/")
     run_id = run_id or uuid4().hex
     container = f"emulebb-rust-image-smoke-{architecture}-{run_id}"
@@ -332,7 +342,8 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             if not isinstance(exposed, dict) or set(exposed) != {"20017/tcp", "20019/tcp", "20020/udp"}:
                 raise RuntimeError("Debian image exposed ports differ from the WebUI and peer contract")
             runtime = {"debianRuntime": debian_runtime(container, architecture), "exposedPorts": sorted(exposed)}
-        app = authenticated_app(container, architecture)
+        app = authenticated_app(container, architecture, expected_source=expected_source,
+                                expected_channel=expected_channel, expected_version=expected_version)
         docker("stop", "--time", "30", container)
         exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
         if exit_code != "0":
@@ -897,7 +908,10 @@ def main() -> int:
     parser.add_argument("--plain-test-image", help="Same Debian OCI index at a disposable loopback registry.")
     parser.add_argument("--plain-expected-source-sha")
     parser.add_argument("--scratch-root", type=Path)
-    parser.add_argument("--release-version")
+    parser.add_argument("--release-version", help="Release version reported by the running daemon.")
+    parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly", "stable"),
+                        help="Expected live daemon channel when smoking an OCI archive.")
+    parser.add_argument("--expected-source-sha", help="Full expected live daemon source SHA for an OCI archive.")
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
     parser.add_argument("--report-path", type=Path)
@@ -908,6 +922,8 @@ def main() -> int:
     if not args.plain_compose and (args.plain_test_image or args.plain_expected_source_sha):
         parser.error("Direct Compose qualification options require --plain-compose")
     if args.nas_compose or args.plain_compose:
+        if args.expected_channel is not None or args.expected_source_sha is not None:
+            parser.error("--expected-channel and --expected-source-sha require --archive")
         if not args.platform or len(args.platform) != 1 or not args.scratch_root or not args.release_version:
             parser.error("Compose requires one --platform, --scratch-root, and --release-version")
         plain = args.plain_compose is not None
@@ -932,8 +948,14 @@ def main() -> int:
                 args.report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, sort_keys=True))
         return 0
-    if args.scratch_root or args.release_version:
-        parser.error("Compose qualification options require --nas-compose or --plain-compose")
+    if args.scratch_root:
+        parser.error("--scratch-root requires --nas-compose or --plain-compose")
+    archive_identity = (args.release_version, args.expected_channel, args.expected_source_sha)
+    if any(value is not None for value in archive_identity):
+        if not all(archive_identity) or not args.release_version.strip():
+            parser.error("OCI runtime identity requires --release-version, --expected-channel and --expected-source-sha")
+        if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
+            parser.error("--expected-source-sha must be a full lowercase commit SHA")
     if re.fullmatch(r"[0-9a-f]{32}", args.run_id) is None:
         parser.error("--run-id must be a lowercase UUID hex owner token")
     if not args.archive.is_file():
@@ -953,7 +975,10 @@ def main() -> int:
             raise RuntimeError("Docker could not load the OCI candidate: "
                                + loaded.stderr[-2000:] + loaded.stdout[-2000:])
         for platform in selected:
-            report["platforms"].append(smoke_platform(args.image, platform, identities[platform], run_id=args.run_id))
+            report["platforms"].append(smoke_platform(
+                args.image, platform, identities[platform], run_id=args.run_id, expected_version=args.release_version,
+                expected_channel=args.expected_channel, expected_source=args.expected_source_sha,
+            ))
         report["status"] = "passed"
     except Exception as error:
         report["error"] = str(error)
