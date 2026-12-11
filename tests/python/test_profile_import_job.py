@@ -4,10 +4,12 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 
@@ -47,6 +49,97 @@ target={json.dumps(target)}
 @pytest.fixture
 def quiet_roots(monkeypatch):
     monkeypatch.setattr(module.export, "discover_shared_roots", lambda *args: [])
+
+
+@pytest.mark.native
+@pytest.mark.skipif(os.name != "nt", reason="packaged Windows profile import")
+@pytest.mark.parametrize("flavor", ["stock", "mfc"])
+def test_operator_import_upgrades_existing_profile_and_reuses_shareddir_hashes(tmp_path, flavor):
+    if package := os.environ.get("EMULEBB_IMPORT_TEST_WINDOWS_ZIP"):
+        binary = tmp_path / "emulebb-rust.exe"
+        with ZipFile(package) as archive, archive.open("emulebb-rust/emulebb-rust.exe") as member:
+            with binary.open("xb") as destination:
+                shutil.copyfileobj(member, destination)
+    elif executable := os.environ.get("EMULEBB_IMPORT_TEST_BINARY"):
+        binary = Path(executable).resolve(strict=True)
+    else:
+        pytest.skip("Set EMULEBB_IMPORT_TEST_WINDOWS_ZIP or EMULEBB_IMPORT_TEST_BINARY to a stable-channel build")
+    importer = Path(__file__).resolve().parents[2] / "scripts/import-emule-profile.py"
+    fixture = tmp_path / "fixture"
+    generated = module.audit.create_import_fixture(fixture)
+    source = fixture / "stock/config"
+    (source / "preferences.ini").unlink()
+    media = tmp_path / "relocated-media"
+    library = r"D:\Shared"
+    source_root = library
+    if flavor == "mfc":
+        source_root += r"\movies"
+        media.mkdir()
+        (source / "shareddir.monitored.dat").write_text(library + "\r\n", encoding="utf-16")
+        (source / "shareddir.monitor-owned.dat").write_text(source_root + "\r\n", encoding="utf-16")
+    (source / "shareddir.dat").write_text(source_root + "\r\n", encoding="utf-16")
+    Path(generated["shared"]).rename(media / "movies" if flavor == "mfc" else media)
+
+    destination = tmp_path / "destination"
+    prefix = [str(binary), "--profile", str(destination)]
+    module.audit.run_json(prefix + ["import", "prepare-profile"], 60)
+    subprocess.run(prefix + ["settings", "set", "network.nickname", "Before import"],
+                   capture_output=True, text=True, timeout=60, check=True)
+    database = destination / module.RUST_PROFILE_METADATA_FILE
+    settings = "emulebb-rust-settings.toml"
+    original_settings = (destination / settings).read_bytes()
+    with closing(sqlite3.connect(database)) as db:
+        profile_id = db.execute("SELECT uuid FROM profile").fetchone()[0]
+        schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
+        assert schema >= 150
+        db.executescript("DROP TABLE profile_compatibility; UPDATE metadata_schema SET schema_version = 149;")
+
+    config = tmp_path / "import.toml"
+    config.write_text(f"""schema_version = 1
+[source]
+profile = 'fixture/stock'
+[target]
+backend = 'windows'
+profile = 'destination'
+binary = {json.dumps(str(binary))}
+[output]
+directory = 'reports'
+[[path_mappings]]
+source = '{library}'
+host = 'relocated-media'
+target = {json.dumps(str(media))}
+""", encoding="utf-8")
+    result = subprocess.run([sys.executable, "-B", str(importer), "--config", str(config)],
+                            capture_output=True, text=True, timeout=60)
+    report_path, = (tmp_path / "reports").glob("*/summary.json")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert result.returncode == 0, (result.stdout, result.stderr, report.get("error"))
+    assert report["status"] == "complete"
+    assert not report["networkStarted"]
+    assert report["auditBaseline"]["contentRecords"] == 0
+    assert report["import"]["exactPaths"] == generated["files"]
+    assert report["bindingValidation"]["verifiedPathBindings"] == generated["files"]
+    assert report["hashValidation"]["verifiedRecoverySets"] == 3
+    assert report["counts"]["download_jobs"] == 0
+    assert (destination / settings).read_bytes() == original_settings
+    with closing(module.audit.open_profile_snapshot(destination)) as db:
+        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (schema,)
+        assert db.execute("SELECT stable_schema, nightly_backup_id FROM profile_compatibility").fetchone() == (
+            schema, None,
+        )
+        assert db.execute("SELECT uuid FROM profile").fetchone() == (profile_id,)
+        assert db.execute("SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings").fetchone() == (
+            "Before import",
+        )
+        assert db.execute("SELECT count(*) FROM known_files").fetchone() == (3,)
+        root, = db.execute("""SELECT p.display_path FROM shared_directory_roots s
+                            JOIN local_paths p ON s.path_id=p.id WHERE s.enabled=1""").fetchone()
+        assert Path(root).samefile(media)
+    backup, = destination.glob(".emulebb-upgrade-*/backup")
+    assert (backup / settings).read_bytes() == original_settings
+    with closing(module.audit.open_profile_snapshot(backup)) as db:
+        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (149,)
+        assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
 
 
 def test_job_resolves_relative_paths_without_workspace(job, quiet_roots, monkeypatch):
