@@ -1,8 +1,10 @@
 """Operator import jobs stay offline and independent of development workspaces."""
+from contextlib import closing
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -98,8 +100,84 @@ def test_operator_status_keeps_valid_import_without_hashing(job, quiet_roots, mo
     code, report = module.run_job(parsed)
     assert code == expected
     assert report["destinationModified"]
-    assert calls == [["sample-client", "import", "profile", str(Path(report["report"]).parent / "hashes.sqlite")]]
+    archive = str(Path(report["report"]).parent / "hashes.sqlite") if parsed.backend == "windows" else "/import/hashes.sqlite"
+    assert calls == [["sample-client", "import", "profile", archive]]
+    assert report["auditBaseline"] == {"contentRecords": 0, "pathBindings": 0, "recoverySets": 0}
     assert Path(report["report"]).is_file()
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    (None, None),
+    ("prepare", "sample preparation failure"),
+    ("receipt", "did not report a valid metadata schema version"),
+    ("mismatch", "does not have the prepared metadata schema"),
+    ("audit", "no such table: verified_local_content"),
+])
+def test_existing_profile_import_waits_for_preparation_and_current_schema_baseline(
+        job, quiet_roots, monkeypatch, failure, message):
+    parsed = module.load_job(job)
+    parsed.profile.mkdir()
+    database = parsed.profile / "emulebb-rust-metadata.db"
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            CREATE TABLE metadata_schema(schema_id,schema_version);
+            INSERT INTO metadata_schema VALUES ('emulebb.metadata',10000);
+            CREATE TABLE known_files(id,ed2k_hash,size_bytes,aich_root);
+            INSERT INTO known_files VALUES(1,X'aa',5,NULL);
+        """)
+
+    def export_archive(exchange, **kwargs):
+        with closing(sqlite3.connect(exchange.output_manifest)) as db:
+            db.execute("CREATE TABLE recovery_sets(root,size_bytes)")
+        return {"summary": {"recoveryMissingSets": 0, "skippedKnown": 0}}
+
+    calls = []
+
+    def run(command, timeout):
+        calls.append(command[1:3])
+        if calls[-1] == ["import", "prepare-profile"]:
+            if failure == "prepare":
+                raise RuntimeError(message)
+            if failure == "receipt":
+                return {"metadataSchemaVersion": True}
+            if failure == "mismatch":
+                return {"metadataSchemaVersion": 10001}
+            with closing(sqlite3.connect(database)) as db:
+                db.executescript("UPDATE metadata_schema SET schema_version=10001")
+                if failure is None:
+                    db.executescript("""
+                        CREATE TABLE verified_local_content(known_file_id,aich_root_verified);
+                        INSERT INTO verified_local_content VALUES(1,0);
+                        CREATE TABLE verified_local_md4_hashes(known_file_id,part_index,md4_hash);
+                        CREATE TABLE verified_local_aich_hashes(known_file_id,part_index,aich_hash);
+                        CREATE TABLE local_file_instances(path_id,size_bytes,verified_fingerprint,known_file_id);
+                        CREATE TABLE local_paths(id,platform,native_path);
+                        CREATE TABLE aich_recovery_sets(root,size_bytes);
+                    """)
+            return {"metadataSchemaVersion": 10001}
+        baseline = next(parsed.output.glob("*/audit-baseline.sqlite"))
+        with closing(sqlite3.connect(baseline)) as db:
+            assert db.execute("SELECT file_hash FROM content").fetchall() == [(b"\xaa",)]
+        return {"rejectedRecoverySets": 0}
+
+    monkeypatch.setattr(module, "write_exchange", export_archive)
+    monkeypatch.setattr(module, "command_prefix", lambda *a: ["sample-client"])
+    monkeypatch.setattr(module.audit, "run_json", run)
+    for name in ("validate_imported_hashes", "validate_stock_records", "validate_native_bindings", "profile_counts"):
+        monkeypatch.setattr(module.audit, name, lambda *a, **k: {})
+    code, report = module.run_job(parsed)
+
+    assert report["destinationModified"] and not report["networkStarted"]
+    assert calls[0] == ["import", "prepare-profile"]
+    if failure is None:
+        assert code == 0
+        assert calls[1:] == [["import", "profile"]]
+        assert report["auditBaseline"] == {"contentRecords": 1, "pathBindings": 0, "recoverySets": 0}
+    else:
+        assert code == 1
+        assert len(calls) == 1
+        assert message in report["error"]
+        assert "import" not in report and "auditBaseline" not in report
 
 
 @pytest.fixture

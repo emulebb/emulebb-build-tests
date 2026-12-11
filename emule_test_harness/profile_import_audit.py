@@ -22,6 +22,7 @@ from . import emule_profile_export
 from .live_dependencies import sha256_file
 from .paths import get_workspace_output_root
 from . import mfc_known_met, rust_native_fingerprint
+from .rust_metadata import RUST_PROFILE_METADATA_FILE
 
 
 def run_json(command: list[str], timeout: int) -> dict:
@@ -87,7 +88,7 @@ def measure_import_test(binary: Path, case: str, scratch: Path, timeout: int, he
 
 def open_profile_snapshot(profile: Path) -> sqlite3.Connection:
     """Open a closed profile without creating cross-platform WAL/shm files."""
-    database = profile / "emulebb-rust-metadata.db"
+    database = profile / RUST_PROFILE_METADATA_FILE
     if not database.is_file():
         raise FileNotFoundError(database)
     wal = database.with_name(database.name + "-wal")
@@ -141,7 +142,8 @@ def _recovery_digest(connection, root: bytes, size: int) -> bytes:
     return _rows_digest(connection.execute("SELECT part_index,leaves,part_root FROM aich_recovery_parts WHERE root=? AND size_bytes=? ORDER BY part_index", (root, size)))
 
 
-def capture_import_baseline(profile: Path, exchange: Path, destination: Path) -> dict[str, int]:
+def capture_import_baseline(profile: Path, exchange: Path, destination: Path, *,
+                            expected_schema_version: int | None = None) -> dict[str, int]:
     """Retain bounded-memory preservation evidence outside the live profile DB.
 
     Only digests are retained for content/tree metadata; no payload is opened.
@@ -150,9 +152,13 @@ def capture_import_baseline(profile: Path, exchange: Path, destination: Path) ->
     result = {"contentRecords": 0, "pathBindings": 0, "recoverySets": 0}
     with closing(sqlite3.connect(destination)) as baseline:
         baseline.executescript("CREATE TABLE content(file_hash BLOB PRIMARY KEY,signature BLOB); CREATE TABLE bindings(platform TEXT,native_path BLOB,signature BLOB,PRIMARY KEY(platform,native_path)); CREATE TABLE recovery(root BLOB,size_bytes INTEGER,signature BLOB,PRIMARY KEY(root,size_bytes));")
-        if not (profile / "emulebb-rust-metadata.db").exists():
+        if expected_schema_version is None and not (profile / RUST_PROFILE_METADATA_FILE).exists():
             return result
         with closing(open_profile_snapshot(profile)) as target:
+            if expected_schema_version is not None:
+                markers = target.execute("SELECT schema_id,schema_version FROM metadata_schema LIMIT 2").fetchall()
+                if markers != [("emulebb.metadata", expected_schema_version)]:
+                    raise RuntimeError("profile does not have the prepared metadata schema")
             target.execute("ATTACH DATABASE ? AS exchange", (exchange.as_uri() + "?mode=ro&immutable=1",))
             for content_id, file_hash in target.execute("SELECT known_file_id,ed2k_hash FROM verified_local_content JOIN known_files ON known_files.id=known_file_id"):
                 baseline.execute("INSERT INTO content VALUES (?,?)", (file_hash, _content_digest(target, content_id)))
