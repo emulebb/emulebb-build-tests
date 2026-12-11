@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,9 +26,12 @@ from emule_test_harness.android_apk_lifecycle import (
 )
 from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
+from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
 
 
-PROFILE_SETTINGS = "files/profile/emulebb-rust-settings.toml"
+PROFILE = "files/profile"
+PROFILE_SETTINGS = f"{PROFILE}/emulebb-rust-settings.toml"
+PROFILE_DATABASE = f"{PROFILE}/{RUST_PROFILE_METADATA_FILE}"
 
 
 def launch_main(adb, evidence):
@@ -200,6 +207,79 @@ def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, api=None, startup_evi
         ui.shell("rm", "-f", ui.path)
 
 
+def _profile_bytes(adb, path):
+    return adb("exec-out", "run-as", APPLICATION_ID, "cat", path, binary=True).stdout
+
+
+def _replace_profile_fixture(adb, path, contents):
+    # Windows ADB may interpret stdin as text. Decode ASCII on the guest so
+    # database bytes and bootstrap contents survive the transfer unchanged.
+    command = f"umask 077; base64 -d > {path}.fixture && mv -f {path}.fixture {path}"
+    adb("shell", "-T", "run-as", APPLICATION_ID, "sh", "-c", shlex.quote(command),
+        binary=True, input=base64.encodebytes(contents))
+    written = _profile_bytes(adb, path)
+    if written != contents:
+        raise RuntimeError(f"The debug profile fixture did not match its source "
+                           f"({len(written)} bytes written, {len(contents)} expected)")
+
+
+def _snapshot_profile_database(adb, source, target):
+    target.write_bytes(_profile_bytes(adb, source))
+    wal = f"{source}-wal"
+    probe = _run_as_shell(adb, f"test -f {wal}")
+    if probe.stdout.strip() or probe.stderr.strip() or probe.returncode not in (0, 1):
+        raise RuntimeError("Could not inspect the stopped debug profile WAL")
+    if probe.returncode == 0:
+        target.with_name(f"{target.name}-wal").write_bytes(_profile_bytes(adb, wal))
+
+
+def smoke_schema_149_upgrade(adb, identity, output):
+    """Recreate the preceding schema in the stopped, disposable debug app."""
+    bootstrap = _profile_bytes(adb, PROFILE_SETTINGS)
+    if bootstrap.count(b"0.0.0.0:20017") != 1:
+        raise RuntimeError("The debug app did not save the expected listener")
+    # Leave the app's fields at port 20017. A prior on-disk address distinguishes
+    # a backup taken before the Start tap's settings save from one taken after it.
+    old_bootstrap = bootstrap.replace(b"0.0.0.0:20017", b"0.0.0.0:20018")
+    with tempfile.TemporaryDirectory(prefix="android-upgrade-fixture-", dir=output) as directory:
+        candidate = Path(directory) / RUST_PROFILE_METADATA_FILE
+        _snapshot_profile_database(adb, PROFILE_DATABASE, candidate)
+        with closing(sqlite3.connect(candidate)) as database:
+            if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (150,):
+                raise RuntimeError("Refresh the Android schema fixture for the selected build")
+            database.execute("PRAGMA journal_mode=DELETE")
+            database.executescript(
+                "DROP TABLE profile_compatibility;"
+                "UPDATE metadata_schema SET schema_version=149;"
+            )
+        adb("shell", "run-as", APPLICATION_ID, "rm", "-f",
+            f"{PROFILE_DATABASE}-wal", f"{PROFILE_DATABASE}-shm")
+        _replace_profile_fixture(adb, PROFILE_DATABASE, candidate.read_bytes())
+    _replace_profile_fixture(adb, PROFILE_SETTINGS, old_bootstrap)
+
+    smoke_expanded_daemon(adb, identity, api=28)
+
+    backups = _run_as_shell(adb, f"printf '%s\\n' {PROFILE}/.emulebb-upgrade-*/backup").stdout.splitlines()
+    backup_pattern = rf"{PROFILE}/\.emulebb-upgrade-[0-9a-f-]{{36}}/backup"
+    if len(backups) != 1 or not re.fullmatch(backup_pattern, backups[0]):
+        raise RuntimeError("Android Start did not retain one schema upgrade backup")
+    if _profile_bytes(adb, f"{backups[0]}/emulebb-rust-settings.toml") != old_bootstrap:
+        raise RuntimeError("Android Start overwrote the bootstrap before its upgrade backup")
+    current = tomllib.loads(_profile_bytes(adb, PROFILE_SETTINGS).decode("utf-8"))
+    if current["rest"]["bind_addr"] != "0.0.0.0:20017":
+        raise RuntimeError("Android Start did not apply the requested listener after upgrading")
+    with tempfile.TemporaryDirectory(prefix="android-upgrade-proof-", dir=output) as directory:
+        for filename, expected in ((f"{backups[0]}/{RUST_PROFILE_METADATA_FILE}", 149),
+                                   (PROFILE_DATABASE, 150)):
+            snapshot = Path(directory) / f"schema-{expected}.sqlite"
+            _snapshot_profile_database(adb, filename, snapshot)
+            with closing(sqlite3.connect(snapshot)) as database:
+                if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (expected,):
+                    raise RuntimeError("Android source backup or destination had the wrong schema")
+    return {"sourceSchema": 149, "targetSchema": 150,
+            "sourceBootstrapPreserved": True, "newBootstrapApplied": True}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", type=Path, required=True)
@@ -214,6 +294,7 @@ def main() -> int:
     parser.add_argument("--expected-api", type=int, choices=(28, 29, 30, 36), default=28)
     parser.add_argument("--universal-tv", action="store_true")
     parser.add_argument("--tv-dpad", action="store_true")
+    parser.add_argument("--schema-149-upgrade", action="store_true")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if args.abi == "x86" and (args.min_sdk != 28 or args.expected_api != 28 or args.universal_tv):
@@ -222,6 +303,10 @@ def main() -> int:
         args.tv_dpad and (not args.universal_tv or args.min_sdk != 28 or args.abi != "x86_64")
     ):
         parser.error("TV D-pad smoke requires the universal API 28 debug APK on the x86_64 API 36 TV guest")
+    if args.schema_149_upgrade and (args.min_sdk, args.expected_api, args.abi, args.universal_tv) != (
+        28, 28, "x86_64", False
+    ):
+        parser.error("The schema upgrade fixture requires the single-ABI x86_64 Android 9 debug smoke")
     output = get_workspace_output_root().resolve()
     if not (args.manifest.resolve().is_relative_to(output) and args.report.resolve().is_relative_to(output)):
         parser.error("Package and report must be within the inherited output root")
@@ -237,11 +322,11 @@ def main() -> int:
     if not match or int(match[1]) != server_version:
         raise RuntimeError("ADB tool differs from the existing emulator server")
 
-    def adb(*command: str, check=True, timeout=15):
+    def adb(*command: str, check=True, timeout=15, binary=False, input=None):
         if existing_adb_server_version(args.server_port) != server_version:
             raise RuntimeError("ADB server changed during debug smoke")
         return subprocess.run([str(args.adb), "-P", str(args.server_port), "-s", args.serial, *command],
-                              check=check, timeout=timeout, capture_output=True, text=True)
+                              check=check, timeout=timeout, capture_output=True, text=not binary, input=input)
 
     if (adb("shell", "getprop", "ro.kernel.qemu").stdout.strip() != "1"
             or adb("shell", "getprop", "sys.boot_completed").stdout.strip() != "1"
@@ -305,6 +390,9 @@ def main() -> int:
             stage = "daemon-lifecycle"
             smoke_expanded_daemon(adb, package["buildIdentity"], tv_dpad=args.tv_dpad, api=api,
                                   startup_evidence=startup)
+        if args.schema_149_upgrade:
+            stage = "profile-upgrade"
+            report["profileUpgrade"] = smoke_schema_149_upgrade(adb, package["buildIdentity"], output)
         if args.tv_dpad:
             tv_evidence.update(launcherCategory=LEANBACK_CATEGORY, startControl="start_service",
                                stopControl="stop_service", activation="dpad-center", appManagedStorage=True,
