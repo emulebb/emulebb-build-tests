@@ -58,6 +58,14 @@ jobs:
           tests/python/test_stock_protocol_oracle_proof.py
           tests/python/test_log_artifact_names.py::test_harness_log_readers_use_current_app_log_names
 
+      - name: Smoke the independent LoongArch verifier
+        working-directory: repos/emulebb-build-tests
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}
+        run: >-
+          python -B -m pytest -q -p no:cacheprovider
+          tests/python/test_loongarch_guest_verification.py::test_hosted_loongarch_cli_reads_back_raw_guest_evidence
+
   shared-library-portability:
     name: shared-library-portability (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
