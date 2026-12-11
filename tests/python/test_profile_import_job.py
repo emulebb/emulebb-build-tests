@@ -54,7 +54,8 @@ def quiet_roots(monkeypatch):
 @pytest.mark.native
 @pytest.mark.skipif(os.name != "nt", reason="packaged Windows profile import")
 @pytest.mark.parametrize("flavor", ["stock", "mfc"])
-def test_operator_import_upgrades_existing_profile_and_reuses_shareddir_hashes(tmp_path, flavor):
+@pytest.mark.parametrize("source_schema", [None, 149], ids=["current", "schema-149"])
+def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path, flavor, source_schema):
     if package := os.environ.get("EMULEBB_IMPORT_TEST_WINDOWS_ZIP"):
         binary = tmp_path / "emulebb-rust.exe"
         with ZipFile(package) as archive, archive.open("emulebb-rust/emulebb-rust.exe") as member:
@@ -91,8 +92,11 @@ def test_operator_import_upgrades_existing_profile_and_reuses_shareddir_hashes(t
     with closing(sqlite3.connect(database)) as db:
         profile_id = db.execute("SELECT uuid FROM profile").fetchone()[0]
         schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
-        assert schema >= 150
-        db.executescript("DROP TABLE profile_compatibility; UPDATE metadata_schema SET schema_version = 149;")
+        if source_schema == 149:
+            # Schema 150 only added profile_compatibility. Reconstruct the exact
+            # previous table layout before testing this migration.
+            assert schema == 150, "update the upgrade fixture for the new schema"
+            db.executescript("DROP TABLE profile_compatibility; UPDATE metadata_schema SET schema_version = 149;")
 
     config = tmp_path / "import.toml"
     config.write_text(f"""schema_version = 1
@@ -135,11 +139,15 @@ target = {json.dumps(str(media))}
         root, = db.execute("""SELECT p.display_path FROM shared_directory_roots s
                             JOIN local_paths p ON s.path_id=p.id WHERE s.enabled=1""").fetchone()
         assert Path(root).samefile(media)
-    backup, = destination.glob(".emulebb-upgrade-*/backup")
-    assert (backup / settings).read_bytes() == original_settings
-    with closing(module.audit.open_profile_snapshot(backup)) as db:
-        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (149,)
-        assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
+    backups = list(destination.glob(".emulebb-upgrade-*/backup"))
+    if source_schema is None:
+        assert backups == []
+    else:
+        backup, = backups
+        assert (backup / settings).read_bytes() == original_settings
+        with closing(module.audit.open_profile_snapshot(backup)) as db:
+            assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source_schema,)
+            assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
 
 
 def test_job_resolves_relative_paths_without_workspace(job, quiet_roots, monkeypatch):
