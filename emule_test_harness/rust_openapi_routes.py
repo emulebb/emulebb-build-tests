@@ -27,11 +27,13 @@ METHOD_NOT_ALLOWED_RESPONSE_REF = "#/components/responses/MethodNotAllowedRespon
 CONTRACT_VERSION_HEADER_REF = "#/components/headers/ContractVersionHeader"
 EVENT_STREAM_RESPONSE_COMPONENT = "EventStreamResponse"
 QUERY_NUMERIC_PARAMETER_SCHEMAS = {
+    "CategoryLimit": ("limit", 1, 100),
     "Limit": ("limit", 1, 1000),
     "LogsLimit": ("limit", 1, 1000),
     "Offset": ("offset", 0, 2_147_483_647),
 }
 QUERY_DEFAULT_PARAMETER_SCHEMAS = {
+    "CategoryLimit": ("limit", 100),
     "LogsLimit": ("limit", 200),
 }
 PATH_LOWERCASE_MD4_PARAMETER_SCHEMAS = {

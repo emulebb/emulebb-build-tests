@@ -99,6 +99,17 @@ def iter_servers(fetch_page: Callable[[str], dict[str, Any]]) -> Iterator[dict[s
     return _iter_id_resources(fetch_page, "/servers", {"limit": 200}, descending=False)
 
 
+def iter_categories(fetch_page: Callable[[str], dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Stream native category rows in creation order without exposing SQL IDs."""
+    for rows in _iter_resource_pages(fetch_page, "/categories", {"limit": 100}):
+        for row in rows:
+            name = row.get("name") if isinstance(row, dict) else None
+            if (not isinstance(name, str) or not 1 <= len(name) <= 64 or not name.isascii()
+                    or not name[0].isalnum() or not name.replace("-", "").isalnum()):
+                raise RuntimeError("/categories requires a canonical name")
+            yield row
+
+
 def iter_library_roots(fetch_page: Callable[[str], dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Stream ID-ordered root pages using an existing authenticated request owner."""
     return _iter_id_resources(fetch_page, "/library/roots", {"limit": 100}, descending=False)

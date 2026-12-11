@@ -328,8 +328,10 @@ def test_emulebb_rust_local_search_download_flow(tmp_path: Path, local_kad_peer:
             "expectedRevision": updated_settings["meta"]["settingsRevision"], "set": {},
         })
         assert empty_settings_status == 400
-        categories = request_json(base_url, "GET", "/api/v1/categories")["data"]["items"]
-        assert categories == []
+        categories = request_json(base_url, "GET", "/api/v1/categories")
+        assert categories["data"] == []
+        assert categories["meta"]["hasMore"] is False
+        assert categories["meta"]["nextCursor"] is None
         created_category = request_json(base_url, "POST", "/api/v1/categories", {
             "name": "Harness-Media", "destinationDir": str(tmp_path / "category-output"), "comment": "daemon category",
         })["data"]

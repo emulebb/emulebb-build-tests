@@ -43,7 +43,7 @@ from emule_test_harness.script_modules import load_script_module  # noqa: E402
 from emule_test_harness.rust_openapi_responses import (  # noqa: E402
     load_openapi_document, openapi_operation_response, response_json_schema, validate_openapi_schema,
 )
-from emule_test_harness.rust_rest_contract import settings_patch  # noqa: E402
+from emule_test_harness.rust_rest_contract import iter_categories, settings_patch  # noqa: E402
 
 API_KEY = "rust-rest-openapi-ci-secret-0001"
 REST_ADDR = "127.0.0.1"
@@ -492,7 +492,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         return request("GET", "/api/v1/status")
 
     def categories() -> list[dict[str, Any]]:
-        return request("GET", "/api/v1/categories")["items"]
+        return list(iter_categories(lambda path: validated_read("/api/v1" + path, "/categories")))
 
     def library_files() -> list[dict[str, Any]]:
         from emule_test_harness.rust_rest_contract import iter_library_files

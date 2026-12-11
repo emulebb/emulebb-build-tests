@@ -2,7 +2,28 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from emule_test_harness.rust_rest_contract import iter_library_files, iter_library_locations, iter_library_roots
+from emule_test_harness.rust_rest_contract import (
+    iter_categories, iter_library_files, iter_library_locations, iter_library_roots,
+)
+
+
+def test_category_iterator_follows_short_pages_and_preserves_creation_order():
+    calls = []
+
+    def fetch(path):
+        calls.append(path)
+        if len(calls) == 1:
+            return {
+                "data": [{"name": "Zeta", "comment": "first"}],
+                "meta": {"hasMore": True, "nextCursor": "previous-id"},
+            }
+        return {
+            "data": [{"name": "Alpha", "comment": "second"}],
+            "meta": {"hasMore": False, "nextCursor": None},
+        }
+
+    assert [row["name"] for row in iter_categories(fetch)] == ["Zeta", "Alpha"]
+    assert calls == ["/categories?limit=100", "/categories?limit=100&cursor=previous-id"]
 
 
 @pytest.mark.parametrize("limit", [0, 201, True, "1"])
