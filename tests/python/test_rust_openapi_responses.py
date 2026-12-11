@@ -10,6 +10,7 @@ from emule_test_harness.rust_openapi_responses import (
     get_openapi_operation_response_schema,
     get_openapi_response_schema,
     load_openapi_document,
+    validate_openapi_schema,
     validate_openapi_schema_component_payload,
     validate_openapi_operation_response_payload,
     validate_openapi_response_payload,
@@ -20,6 +21,56 @@ from emule_test_harness.rust_openapi_routes import openapi_tag_taxonomy_drift
 def write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize("nickname", ("é" * 64, "🙂" * 32), ids=("two-byte", "four-byte"))
+def test_settings_contract_counts_utf8_bytes_through_nested_schema(nickname):
+    def validate(value):
+        validate_openapi_schema_component_payload(
+            "SettingsPartial", {"network": {"nickname": value}},
+        )
+
+    validate(nickname)
+    with pytest.raises(jsonschema.ValidationError, match="exceeds 128 UTF-8 bytes"):
+        validate(nickname + "a")
+    with pytest.raises(jsonschema.ValidationError, match="invalid Unicode scalar"):
+        validate("\ud800")
+
+
+def test_utf8_minimum_is_checked_independently_of_character_count():
+    schema = {"type": "string", "minLength": 1, "x-minUtf8Bytes": 2}
+    validate_openapi_schema({}, schema, "é")
+    with pytest.raises(jsonschema.ValidationError, match="UTF-8 byte length is below 2"):
+        validate_openapi_schema({}, schema, "a")
+
+
+def test_decimal_bound_is_exact_through_component_refs():
+    maximum = 2**63 - 1
+    document = load_openapi_document()
+    schema = {"$ref": "#/components/schemas/SettingsRevision"}
+    validate_openapi_schema(document, schema, str(maximum))
+    with pytest.raises(jsonschema.ValidationError, match="Decimal string exceeds"):
+        validate_openapi_schema(document, schema, str(maximum + 1))
+
+
+def test_serialized_limit_counts_compact_utf8_json():
+    schema = {"type": "string", "x-maxSerializedBytes": 8}
+    validate_openapi_schema({}, schema, "é" * 3)
+    with pytest.raises(jsonschema.ValidationError, match="exceeds 8 serialized bytes"):
+        validate_openapi_schema({}, schema, "é" * 4)
+
+
+def test_settings_apply_failures_require_unique_setting_keys():
+    failure = {"code": "applyFailed", "message": "first", "truncated": False}
+    status = {"pendingRestart": [], "failed": [
+        {**failure, "key": "network.nickname"},
+        {**failure, "key": "network.p2p.bindIp", "message": "second"},
+    ]}
+    validate_openapi_schema_component_payload("SettingsApplicationStatus", status)
+    status["failed"][1]["key"] = "network.nickname"
+    with pytest.raises(jsonschema.ValidationError, match="Duplicate 'key' property") as raised:
+        validate_openapi_schema_component_payload("SettingsApplicationStatus", status)
+    assert list(raised.value.path) == ["failed", 1, "key"]
 
 
 def test_openapi_yaml_reuses_parsing_without_hiding_edits_or_sharing_mutations(tmp_path, monkeypatch):
@@ -75,7 +126,6 @@ def test_server_connect_acknowledges_acceptance_without_claiming_connectivity(pa
 ])
 @pytest.mark.parametrize("value", [None, 0, 1_800_000_000, -1, 1.5, True])
 def test_native_calendar_fields_use_nullable_or_required_integer_seconds(component, field, nullable, value):
-    from emule_test_harness.rust_openapi_responses import validate_openapi_schema
     document = load_openapi_document()
     schema = document["components"]["schemas"][component]["properties"][field]
     valid = value is None and nullable or type(value) is int and value >= 0
@@ -148,7 +198,6 @@ def test_download_delivery_requires_distinct_exact_and_display_path_fields(field
 
 @pytest.mark.parametrize("component", ["DownloadSummary", "Download"])
 def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
-    from emule_test_harness.rust_openapi_responses import validate_openapi_schema
     document = load_openapi_document()
     schema = document["components"]["schemas"][component]
     payload = {"id": "1", "hash": "11" * 16, "name": "Sample.bin", "category": None,
@@ -360,7 +409,6 @@ components:
 @pytest.mark.parametrize("drift", [None, "constraint", "missing", "extra"])
 def test_settings_surface_requires_exact_declaration_generated_components(drift) -> None:
     from copy import deepcopy
-    from emule_test_harness.rust_openapi_responses import validate_openapi_schema
 
     generated = {"SettingsValues": {"type": "integer", "minimum": 1}}
     document = {"components": {"schemas": {
