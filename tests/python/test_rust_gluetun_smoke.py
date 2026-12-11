@@ -36,6 +36,29 @@ def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:
     assert module.tunnel_identity("owned") is None
 
 
+@pytest.mark.parametrize("guard", ["off", "block"])
+@pytest.mark.parametrize("expected_channel", [None, "stable"])
+def test_controlled_cli_selects_channel_with_source_for_both_guard_modes(tmp_path, monkeypatch, guard, expected_channel):
+    module = load_module("smoke-rust-gluetun-controlled")
+    report = tmp_path / "controlled.json"
+    args = ["smoke-rust-gluetun-controlled.py", "--bundle", "bundle.zip", "--image", "public", "--test-image", "mirror",
+            "--platform", "linux/amd64", "--release-version", "1.0.0", "--expected-source-sha", "c" * 40,
+            "--scratch-root", str(tmp_path), "--report-path", str(report), "--vpn-guard-mode", guard]
+    if expected_channel is not None:
+        args.extend(["--expected-channel", expected_channel])
+    monkeypatch.setattr(sys, "argv", args)
+
+    def smoke(args, evidence):
+        assert (args.expected_channel, args.expected_source_sha, args.vpn_guard_mode) == (
+            expected_channel, "c" * 40, guard,
+        )
+
+    monkeypatch.setattr(module, "smoke", smoke)
+    assert module.main() == 0
+    evidence = json.loads(report.read_text(encoding="utf-8"))
+    assert (evidence["status"], evidence["vpnGuardMode"]) == ("passed", guard)
+
+
 @pytest.mark.parametrize("mode", ["default", "preloaded", "wrong-cpu", "wrong-config", "mutable-tag"])
 def test_controlled_helper_acquisition_distinguishes_validated_local_and_default_pulls(tmp_path, monkeypatch, mode):
     module = load_module("smoke-rust-gluetun-controlled")

@@ -88,6 +88,26 @@ class OpenWrtSmokeTests(unittest.TestCase):
             self.assertTrue(smoke._require_service(14471, "synthetic")["authenticatedRest"])
         sleep.assert_called_once_with(0.5)
 
+    def test_rest_reports_only_exact_runtime_release_identity(self):
+        expected = {"appVersion": "1.0.0", "appChannel": "stable", "appSourceRevision": "c" * 40,
+                    "appBuild": "release", "appPlatform": "arm64"}
+        app = {"name": "eMuleBB", "version": "1.0.0", "channel": "stable", "sourceRevision": "c" * 40,
+               "build": "release", "platform": "arm64", "lifecycle": {"state": "running", "acceptingRest": True}}
+        wrong_values = {"version": "0.9.0", "channel": "nightly", "sourceRevision": "d" * 40,
+                        "build": "debug", "platform": "x64", "lifecycle": {"state": "starting"}}
+        for field in (None, *wrong_values):
+            data = app if field is None else {**app, field: wrong_values[field]}
+            responses = [json.dumps({"meta": {"apiVersion": "v1"}, "data": data}).encode(),
+                         smoke.urllib.error.HTTPError(None, 401, "unauthorized", None, None),
+                         b'eMuleBB WebUI <script src="assets/index.js"></script>', b"js"]
+            with self.subTest(field=field), mock.patch.object(smoke, "_request", side_effect=responses):
+                if field is None:
+                    result = smoke._require_service(14471, "synthetic", expected_identity=expected)
+                    self.assertEqual({key: result[key] for key in expected}, expected)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "selected release identity"):
+                        smoke._require_service(14471, "synthetic", expected_identity=expected)
+
     def test_guest_requires_explicit_p2p_startup_with_nat_disabled(self):
         guest = mock.Mock()
         smoke._configure_daemon(guest)
@@ -286,7 +306,7 @@ class OpenWrtSmokeTests(unittest.TestCase):
             args = SimpleNamespace(
                 target=target.cpu, accel="tcg", firmware=firmware, sdk=sdk, apk=package, payload=package,
                 version="0.1.0", uefi=None, builder_sha="a" * 40, harness_sha="b" * 40,
-                work_directory=root / "work", receipt=root / "receipt.json",
+                work_directory=root / "work", receipt=root / "receipt.json", expected_channel=None,
             )
             ports = (14471, 14662, 14672)
             with (

@@ -34,6 +34,7 @@ from emule_test_harness.rust_local_ed2k import (
     request_json, require_download_batch, require_download_id, wait_for,
 )
 
+RELEASE_CHANNELS = ("development", "candidate", "beta", "nightly", "stable")
 NAS_SERVICE = "emulebb-rust"
 NAS_SEEDER = "fixture-seeder"
 NAS_FILE = "eMuleBB.NAS.Transfer.bin"
@@ -515,7 +516,8 @@ def _nas_lan_probe(tcp_port: int, udp_port: int) -> dict:
 
 def _nas_runtime(container: str, platform: str, version: str, project: str,
                  mounts: dict[str, Path], image_identity: dict[str, str], fixture_server_id: str | None,
-                 *, expected_source: str | None = None, named_volumes: dict[str, str] | None = None) -> dict:
+                 *, expected_source: str | None = None, expected_channel: str | None = None,
+                 named_volumes: dict[str, str] | None = None) -> dict:
     state, = json.loads(docker("container", "inspect", container).stdout)
     bridge = project + "_default"
     networks = state["NetworkSettings"]["Networks"]
@@ -566,9 +568,7 @@ def _nas_runtime(container: str, platform: str, version: str, project: str,
     if _host_http(published[20017], "/api/v1/app")[0] != 401:
         raise RuntimeError("NAS REST accepted an unauthenticated request")
     app = authenticated_app(container, platform.removeprefix("linux/"), host_port=published[20017],
-                            expected_source=expected_source)
-    if app["appVersion"] != version:
-        raise RuntimeError("NAS runtime version differs from the selected release")
+                            expected_source=expected_source, expected_channel=expected_channel, expected_version=version)
     pid = docker("exec", container, "pgrep", "-f", "/usr/lib/emulebb-rust/emulebb-rust").stdout.strip()
     if (not re.fullmatch(r"[1-9][0-9]{0,9}", pid)
             or docker("exec", container, "ps", "-o", "uid=,gid=", "-p", pid).stdout.split() != ["1234", "1235"]
@@ -682,7 +682,8 @@ def _nas_finish_transfer(runtime: dict, download_id: str, ed2k_hash: str, digest
 
 def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
                   version: str, scratch_root: Path, report: dict, *, plain: bool = False,
-                  test_image: str | None = None, expected_source: str | None = None) -> None:
+                  test_image: str | None = None, expected_source: str | None = None,
+                  expected_channel: str | None = None) -> None:
     """Run the direct or NAS bundle through the same native Compose lifecycle fixture."""
     architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(host_platform.machine())
     if (host_platform.system() != "Linux" or platform != f"linux/{architecture}"
@@ -806,7 +807,8 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
 
         def capture(fixture_server_id: str | None = None) -> dict:
             return _nas_runtime(container_id(), platform, version, project, mounts, report, fixture_server_id,
-                                expected_source=expected_source, named_volumes=named_volumes)
+                                expected_source=expected_source, expected_channel=expected_channel,
+                                named_volumes=named_volumes)
 
         report["networkFixture"] = "ipv4-disposable-bridge-without-service-default-route; ephemeral-loopback-publications"
         marker_paths = ("/config/nas-smoke-proof", "/data/incoming/nas-smoke-proof", "/data/temp/nas-smoke-proof")
@@ -819,7 +821,8 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
                 {**settings, "transfers.downloadLimitBytesPerSecond": str(512 * 1024)}, uid=1234, gid=1235))
             compose("up", "--detach", "--pull", "never", NAS_SERVICE, NAS_SEEDER)
             seeder = _nas_runtime(container_id(NAS_SEEDER), platform, version, project, seed_mounts, report, None,
-                                  expected_source=expected_source, named_volumes=seed_named_volumes)
+                                  expected_source=expected_source, expected_channel=expected_channel,
+                                  named_volumes=seed_named_volumes)
             first = capture()
             report["seeder"] = seeder
             identity = docker("exec", first["containerId"], "sha256sum",
@@ -909,8 +912,8 @@ def main() -> int:
     parser.add_argument("--plain-expected-source-sha")
     parser.add_argument("--scratch-root", type=Path)
     parser.add_argument("--release-version", help="Release version reported by the running daemon.")
-    parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly", "stable"),
-                        help="Expected live daemon channel when smoking an OCI archive.")
+    parser.add_argument("--expected-channel", choices=RELEASE_CHANNELS,
+                        help="Expected channel reported by the running daemon.")
     parser.add_argument("--expected-source-sha", help="Full expected live daemon source SHA for an OCI archive.")
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
@@ -922,8 +925,8 @@ def main() -> int:
     if not args.plain_compose and (args.plain_test_image or args.plain_expected_source_sha):
         parser.error("Direct Compose qualification options require --plain-compose")
     if args.nas_compose or args.plain_compose:
-        if args.expected_channel is not None or args.expected_source_sha is not None:
-            parser.error("--expected-channel and --expected-source-sha require --archive")
+        if args.expected_source_sha is not None:
+            parser.error("--expected-source-sha requires --archive")
         if not args.platform or len(args.platform) != 1 or not args.scratch_root or not args.release_version:
             parser.error("Compose requires one --platform, --scratch-root, and --release-version")
         plain = args.plain_compose is not None
@@ -931,13 +934,15 @@ def main() -> int:
         expected_source = args.plain_expected_source_sha if plain else args.nas_expected_source_sha
         if bool(test_image) != bool(expected_source):
             parser.error("Compose local mirror and trusted source inputs are required together")
+        if args.expected_channel is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_source or ""):
+            parser.error("Compose channel verification requires the local mirror and its full trusted source SHA")
         variant = "plain" if plain else "nas"
         report = {"schema": f"emulebb.rust.{variant}-compose-smoke/1", "status": "failed", "image": args.image,
                   "platform": args.platform[0], "releaseVersion": args.release_version}
         try:
             smoke_compose(args.plain_compose or args.nas_compose, args.nas_share, args.image, args.platform[0],
                           args.release_version, args.scratch_root, report, plain=plain, test_image=test_image,
-                          expected_source=expected_source)
+                          expected_source=expected_source, expected_channel=args.expected_channel)
             report["status"] = "passed"
         except Exception as error:
             report["error"] = str(error)

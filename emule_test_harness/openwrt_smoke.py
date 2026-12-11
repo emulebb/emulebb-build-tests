@@ -331,7 +331,7 @@ def _request(port: int, path: str, key: str = "", body: dict | None = None) -> b
     return _request_status(port, path, key, body)[1]
 
 
-def _require_service(port: int, api_key: str) -> dict:
+def _require_service(port: int, api_key: str, *, expected_identity: dict[str, str] | None = None) -> dict:
     deadline = time.monotonic() + 60
     while True:
         try:
@@ -344,6 +344,18 @@ def _require_service(port: int, api_key: str) -> dict:
             time.sleep(0.5)
     if status.get("meta", {}).get("apiVersion") != "v1" or not isinstance(status.get("data"), dict):
         raise RuntimeError("Unexpected REST application response")
+    runtime = {}
+    if expected_identity is not None:
+        app = status["data"]
+        runtime = {
+            "appVersion": app.get("version"), "appChannel": app.get("channel"),
+            "appSourceRevision": app.get("sourceRevision"), "appBuild": app.get("build"),
+            "appPlatform": app.get("platform"),
+        }
+        lifecycle = app.get("lifecycle")
+        if (app.get("name") != "eMuleBB" or not isinstance(lifecycle, dict) or lifecycle.get("state") != "running"
+                or runtime != expected_identity):
+            raise RuntimeError("OpenWrt guest runtime does not match the selected release identity")
     try:
         _request(port, "/api/v1/app")
     except urllib.error.HTTPError as error:
@@ -356,7 +368,7 @@ def _require_service(port: int, api_key: str) -> dict:
     if "eMuleBB WebUI" not in index or not assets:
         raise RuntimeError("Packaged WebUI entrypoint or assets are missing")
     webui = {asset: hashlib.sha256(_request(port, "/" + asset, api_key)).hexdigest() for asset in assets}
-    return {"authenticatedRest": True, "unauthenticatedRestRejected": True, "webuiAssets": webui}
+    return {"authenticatedRest": True, "unauthenticatedRestRejected": True, "webuiAssets": webui, **runtime}
 
 
 def _startup_diagnostics(guest: Guest) -> dict:
@@ -465,6 +477,12 @@ def _require_lan_peer(tcp_port: int, udp_port: int) -> dict:
 
 def _smoke(args, receipt: dict) -> None:
     target = TARGETS[args.target]
+    expected_identity = None
+    if args.expected_channel is not None:
+        expected_identity = {
+            "appVersion": args.version, "appChannel": args.expected_channel, "appSourceRevision": args.expected_source_sha,
+            "appBuild": "release", "appPlatform": {"x86_64": "x64", "aarch64": "arm64"}[target.cpu],
+        }
     if platform.system() != "Linux" or platform.machine() != target.cpu:
         raise RuntimeError(f"OpenWrt smoke requires a native Linux {target.cpu} host")
     # Restricted SLIRP drops the guest's forwarded UDP reply. The isolated host namespace
@@ -536,7 +554,7 @@ def _smoke(args, receipt: dict) -> None:
             stage = {"startup": "awaiting-rest"}
             receipt[f"boot{boot}"] = stage
             try:
-                stage.update(_require_service(ports[0], api_key))
+                stage.update(_require_service(ports[0], api_key, expected_identity=expected_identity))
             except (OSError, RuntimeError, ValueError) as error:
                 stage.update({"startup": "failed", "startupErrorType": type(error).__name__})
                 try:
@@ -570,10 +588,17 @@ def main() -> None:
         parser.add_argument("--" + arg, type=Path, required=True)
     for arg in ("version", "builder-sha", "harness-sha"):
         parser.add_argument("--" + arg, required=True)
+    parser.add_argument("--expected-channel", choices=("stable", "nightly"),
+                        help="Expected release channel in the running daemon on both boots.")
+    parser.add_argument("--expected-source-sha", help="Exact source revision in the running daemon on both boots.")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     parser.add_argument("--target", choices=TARGETS, default=DEFAULT_TARGET.cpu)
     parser.add_argument("--uefi", type=Path, help="AArch64 UEFI ROM from the recorded host package")
     args = parser.parse_args()
+    if (args.expected_channel is not None or args.expected_source_sha is not None) and (
+        args.expected_channel is None or not re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha or "")
+    ):
+        parser.error("OpenWrt release identity requires --expected-channel and a full lowercase --expected-source-sha")
     receipt = {"schemaVersion": 1, "version": args.version,
                "firmwareImage": TARGETS[args.target].firmware, "verdict": "failed"}
     try:

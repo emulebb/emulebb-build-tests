@@ -282,6 +282,32 @@ def test_archive_cli_rejects_incomplete_release_identity(monkeypatch, capsys, fl
     assert message in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("lane", ["nas", "plain"])
+def test_compose_cli_uses_channel_and_existing_mirror_authority(lane, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", f"--{lane}-compose", "bundle",
+                                     "--image", "public", "--platform", "linux/amd64", "--release-version", "1.0.0",
+                                     "--scratch-root", str(tmp_path), f"--{lane}-test-image", "mirror",
+                                     f"--{lane}-expected-source-sha", "c" * 40, "--expected-channel", "stable"])
+
+    def smoke_compose(compose, share, image, platform, version, scratch_root, report, **identity):
+        assert (image, platform, version) == ("public", "linux/amd64", "1.0.0")
+        assert identity == {"plain": lane == "plain", "test_image": "mirror",
+                            "expected_source": "c" * 40, "expected_channel": "stable"}
+
+    monkeypatch.setattr(smoke, "smoke_compose", smoke_compose)
+    assert smoke.main() == 0
+
+
+def test_compose_cli_rejects_channel_without_mirror_source(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--plain-compose", "bundle",
+                                     "--image", "public", "--platform", "linux/amd64", "--release-version", "1.0.0",
+                                     "--scratch-root", str(tmp_path), "--expected-channel", "stable"])
+    with pytest.raises(SystemExit) as error:
+        smoke.main()
+    assert error.value.code == 2
+    assert "Compose channel verification requires the local mirror and its full trusted source SHA" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("ordinal,fault", [(1, "missing"), (2, "malformed"), (3, "stale")])
 def test_image_health_proof_refuses_false_positive_and_cleans_up(image_runtime, ordinal, fault):
     image_runtime.ignore_health_proof = ordinal
@@ -628,7 +654,12 @@ def test_nas_runtime_accepts_docker_index_id_and_binds_native_manifest(monkeypat
 
     monkeypatch.setattr(smoke, "docker", docker)
     monkeypatch.setattr(smoke, "_host_http", lambda port, path: (200, "eMuleBB WebUI") if path == "/" else (401, ""))
-    monkeypatch.setattr(smoke, "authenticated_app", lambda *args, **kwargs: {"appVersion": "1.2.3"})
+    def authenticated_app(container, architecture, *, host_port, expected_version, expected_source, expected_channel):
+        assert (container, architecture, host_port) == ("container", "amd64", 20017)
+        assert expected_version == "1.2.3"
+        return {"appVersion": expected_version, "appSourceRevision": expected_source, "appChannel": expected_channel}
+
+    monkeypatch.setattr(smoke, "authenticated_app", authenticated_app)
     monkeypatch.setattr(smoke, "_configured_api_key", lambda container: "fixture-key")
     monkeypatch.setattr(smoke, "_start_isolated_lan_peer", lambda *args: "1")
     monkeypatch.setattr(smoke, "_nas_lan_probe", lambda *args: {})
@@ -636,8 +667,10 @@ def test_nas_runtime_accepts_docker_index_id_and_binds_native_manifest(monkeypat
         with pytest.raises(RuntimeError, match="does not match the pinned platform and owned Compose project"):
             smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
     else:
-        result = smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
+        result = smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None,
+                                    expected_source="c" * 40, expected_channel="stable")
         assert result["bridgeIPv4"] == "172.17.0.2" and result["fixtureServerId"] == "1"
+        assert (result["appVersion"], result["appSourceRevision"], result["appChannel"]) == ("1.2.3", "c" * 40, "stable")
 
 
 def test_nas_lan_probe_reports_startup_timeout(monkeypatch):
