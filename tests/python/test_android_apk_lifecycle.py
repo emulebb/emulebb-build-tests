@@ -280,18 +280,19 @@ def test_initial_app_not_visible_records_original_launch_and_precleanup_facts(tm
 @pytest.mark.parametrize("api, origin, channel, universal_api28, selection", [
     (36, "github-actions", "nightly", True, "accepted"),
     (36, "github-actions", "nightly", True, "focus-not-application"),
+    (36, "github-actions", "stable", True, "accepted"),
     (35, "github-actions", "nightly", True, None),
     (37, "github-actions", "nightly", True, None),
     (36, "github-actions", "development", True, None),
     (36, "local-development", "nightly", True, None),
+    (36, "local-development", "stable", True, None),
     (36, "github-actions", "nightly", False, None),
 ])
-def test_focused_window_recovery_only_admits_the_hosted_api36_nightly(
+def test_focused_window_recovery_only_admits_hosted_api36_release_builds(
         tmp_path, monkeypatch, api, origin, channel, universal_api28, selection):
-    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=universal_api28)
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=universal_api28, channel=channel)
     peer.api = api
     admitted["origin"] = origin
-    admitted["buildIdentity"]["channel"] = channel
     use_windows = False
     marker = RuntimeError("sentinel after successful setup")
     activity = subject.APPLICATION_ID + "/" + subject.APPLICATION_ID + ".MainActivity"
@@ -740,12 +741,15 @@ class Guest:
                                    "data": [{"managed": False, "path": self.storage_root + "/Shared"}]}).encode()
         return 200, json.dumps({"meta": {"apiVersion": "v1"},
                                 "data": {"name": "eMuleBB", "apiVersion": "v1",
-                                         "sourceRevision": SOURCE, "version": "0.1.0-test",
-                                         "channel": "development", "lifecycle": {"state": "running"}}}).encode()
+                                         **self.payload["buildIdentity"],
+                                         "lifecycle": {"state": "running"}}}).encode()
 
 
-def guest(tmp_path, monkeypatch, *, universal_api28=False):
-    digest = universal_payload(tmp_path) if universal_api28 else payload(tmp_path)
+def guest(tmp_path, monkeypatch, *, universal_api28=False, channel="development"):
+    identity = {"sourceRevision": SOURCE, "version": "0.1.0" if channel == "stable" else "0.1.0-test",
+                "channel": channel}
+    digest = (universal_payload(tmp_path, buildIdentity=identity) if universal_api28
+              else payload(tmp_path, lambda value: value.update(buildIdentity=identity)))
     admitted = subject.admit_payload(tmp_path, "manifest.json", source_sha=SOURCE, manifest_sha256=digest,
                                      expected_cert_sha256="b" * 64, universal_api28=universal_api28)
     peer = Guest(admitted)
@@ -976,9 +980,11 @@ def test_initial_owned_guest_wakes_and_dismisses_only_insecure_keyguard_before_u
     assert not any(call[2:5] == ("shell", "input", "text") for call in peer.calls)
 
 
-@pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
-def test_lifecycle_uses_production_controls_and_persists_no_credentials(tmp_path, monkeypatch, api):
-    peer, admitted = guest(tmp_path, monkeypatch)
+@pytest.mark.parametrize(("channel", "api"), [
+    *[("development", api) for api in range(31, 38)], ("stable", 37),
+])
+def test_lifecycle_uses_production_controls_and_persists_no_credentials(tmp_path, monkeypatch, channel, api):
+    peer, admitted = guest(tmp_path, monkeypatch, channel=channel)
     peer.api = api
     result = subject.exercise(peer.command, admitted, report_dir=tmp_path)
     assert result["status"] == "passed"
@@ -1914,14 +1920,16 @@ def test_initial_network_wait_captures_route_facts_before_cleanup(tmp_path, monk
     assert "sensitive" not in report and "private-gateway" not in report and peer.key not in report
 
 
-def test_noncanonical_channel_field_cannot_satisfy_source_identity(tmp_path, monkeypatch):
-    peer, admitted = guest(tmp_path, monkeypatch)
+@pytest.mark.parametrize("channel_field", ["releaseChannel", "channel"])
+def test_missing_or_mismatched_channel_cannot_satisfy_source_identity(tmp_path, monkeypatch, channel_field):
+    peer, admitted = guest(tmp_path, monkeypatch, channel="stable")
 
     def wrong_shape(port, path, key=None):
         status, raw = peer.request(port, path, key)
         if key is not None and path == "/api/v1/app":
             value = json.loads(raw)
-            value["data"]["releaseChannel"] = value["data"].pop("channel")
+            value["data"].pop("channel")
+            value["data"][channel_field] = "nightly"
             raw = json.dumps(value).encode()
         return status, raw
 

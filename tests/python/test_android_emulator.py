@@ -347,10 +347,12 @@ def tls_manifest(root):
     return value
 
 
-@pytest.mark.parametrize("bad", [None, "manifest-hash", "file-hash", "source", "dirty", "abi", "extra", "size", "missing", "old-schema"])
+@pytest.mark.parametrize("bad", [None, "manifest-hash", "file-hash", "source", "dirty", "abi", "extra", "size",
+                                 "missing", "old-schema", "bad-channel"])
 def test_tls_payload_binds_regular_fixed_files_and_source(tmp_path, bad):
     root = tmp_path / "payload"
     value = tls_manifest(root)
+    value["buildIdentity"]["channel"] = "unknown" if bad == "bad-channel" else "stable"
     if bad == "source": value["source"]["emulebbRust"]["commit"] = "2" * 40
     if bad == "dirty": value["sourceDirty"] = True
     if bad == "abi": value["abi"] = "arm64-v8a"

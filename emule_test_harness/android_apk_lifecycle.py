@@ -202,7 +202,7 @@ def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_
             or value.get("source", {}).get("emulebbRust", {}).get("commit") != source_sha
             or identity.get("sourceRevision") != source_sha
             or not isinstance(identity.get("version"), str) or not identity["version"]
-            or identity.get("channel") not in {"development", "nightly"}
+            or identity.get("channel") not in {"development", "nightly", "stable"}
             or re.fullmatch(r"[0-9a-f]{64}", value.get("signerSha256", "")) is None
             or not isinstance(apk.get("path"), str) or Path(apk["path"]).name != apk["path"]
             or "\\" in apk["path"] or not apk["path"].endswith(".apk")
@@ -1253,10 +1253,11 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         setup_stage = "wait-stopped"
         # These are the verified producer and boot inputs carried into the
         # isolated emulator container by Builder.
+        channel = payload["buildIdentity"]["channel"]
         use_focused_window = (api == 36 and universal_api28 and expected_runtime_abi == "x86_64"
                               and payload.get("origin") == "github-actions"
-                              and payload["buildIdentity"]["channel"] == "nightly")
-        if exercise_apk36_recovery and not use_focused_window:
+                              and channel in {"nightly", "stable"})
+        if exercise_apk36_recovery and (not use_focused_window or channel != "nightly"):
             raise RuntimeError("Recovery replay requires the hosted API 36 Nightly proof inputs")
 
         def wait_initial_state(expected):

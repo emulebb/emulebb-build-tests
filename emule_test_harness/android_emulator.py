@@ -58,7 +58,7 @@ def _tls_payload(root: Path, *, source_sha: str, manifest_sha256: str) -> dict:
             or value["buildIdentity"].get("build") != "release"
             or not isinstance(value["buildIdentity"].get("version"), str)
             or not value["buildIdentity"]["version"]
-            or value["buildIdentity"].get("channel") not in {"development", "nightly"}):
+            or value["buildIdentity"].get("channel") not in {"development", "nightly", "stable"}):
         raise RuntimeError("Android TLS payload has inconsistent source, ABI or fixed files")
     for name, identity in value["files"].items():
         path = root / name

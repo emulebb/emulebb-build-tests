@@ -330,7 +330,7 @@ def main() -> int:
     smoke.add_argument("--release-dir", type=Path, required=True)
     smoke.add_argument("--release-version", required=True)
     smoke.add_argument("--expected-source-sha", required=True)
-    smoke.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly"), required=True)
+    smoke.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly", "stable"), required=True)
     smoke.add_argument("--package-sha256", required=True)
     smoke.add_argument("--dependency-cache", type=Path, required=True)
     smoke.add_argument("--rust-repo", type=Path, help="Supply the exact clean Rust checkout to exercise full transfers.")

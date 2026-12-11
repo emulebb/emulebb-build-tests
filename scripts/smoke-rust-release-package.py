@@ -2062,7 +2062,7 @@ def main() -> int:
                         help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
     parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
                         help="Leave the peer connection deadline at the package default on native Windows 10 x86.")
-    parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly"),
+    parser.add_argument("--expected-channel", choices=("development", "candidate", "beta", "nightly", "stable"),
                         help="Require matching REST, CLI and rendered About build identity.")
     parser.add_argument("--capture-public-webui", action="store_true",
                         help="Opt in to a neutral public screenshot from this fresh synthetic package proof.")

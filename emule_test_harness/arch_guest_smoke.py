@@ -243,7 +243,7 @@ def main() -> int:
     parser.add_argument("--release-dir", type=Path, required=True, help="Directory with the Arch candidate and sidecars.")
     parser.add_argument("--release-version", required=True)
     parser.add_argument("--expected-source-sha", required=True)
-    parser.add_argument("--expected-channel", choices=("candidate", "beta", "nightly"), required=True)
+    parser.add_argument("--expected-channel", choices=("candidate", "beta", "nightly", "stable"), required=True)
     parser.add_argument("--package-sha256", required=True, help="Independent digest of the built Arch candidate.")
     parser.add_argument("--dependency-cache", type=Path, required=True, help="Offline Arch package and detached signature pairs.")
     parser.add_argument("--output-directory", type=Path, required=True, help="Fresh directory below the workspace output root.")

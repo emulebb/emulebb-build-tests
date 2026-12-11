@@ -1635,12 +1635,16 @@ def test_parallel_resources_preserve_budget_and_fixed_burst_contract(fault):
         assert peaks["chargedActive"] == 20
 
 
-@pytest.mark.parametrize("fault", [None, "wrong-source", "corrupt-sbom", "stem-manifest", "wrong-cpu", "changed-during-smoke",
-                                  "dirty-harness-before", "dirty-harness-during", "harness-head-change",
-                                  "wrong-runtime-source", "wrong-runtime-channel", "capture-ok",
-                                  "capture-tampered", "capture-not-created"])
-def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(monkeypatch, tmp_path, capsys, fault):
-    version = "0.1.0-beta.2"
+@pytest.mark.parametrize(("channel", "fault"), [
+    *[("nightly", fault) for fault in (
+        None, "wrong-source", "corrupt-sbom", "stem-manifest", "wrong-cpu", "changed-during-smoke",
+        "dirty-harness-before", "dirty-harness-during", "harness-head-change", "wrong-runtime-source",
+        "wrong-runtime-channel", "capture-ok", "capture-tampered", "capture-not-created")],
+    ("stable", None), ("stable", "wrong-runtime-channel"),
+])
+def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(
+        monkeypatch, tmp_path, capsys, channel, fault):
+    version = "0.1.0" if channel == "stable" else "0.1.0-beta.2"
     asset = tmp_path / f"emulebb-rust-v{version}-windows-x64.zip"
     asset.write_bytes(b"synthetic Windows package")
     sbom = tmp_path / "package.spdx.json"
@@ -1660,7 +1664,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     capture = fault is not None and fault.startswith("capture-")
     def probe(*args, **kwargs):
         assert kwargs["expected_identity"] == {"version": version, "build": "release", "platform": "x64",
-                                               "channel": "nightly", "sourceRevision": "a" * 40}
+                                               "channel": channel, "sourceRevision": "a" * 40}
         launches.append(args)
         if fault == "changed-during-smoke":
             asset.write_bytes(b"new package from another operation")
@@ -1668,7 +1672,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
             manifest_path.write_text(json.dumps(manifest))
         result = {"status": "passed", "appVersion": version, "appBuild": "release",
                 "appPlatform": "arm64" if fault == "wrong-cpu" else "x64",
-                "appChannel": "candidate" if fault == "wrong-runtime-channel" else "nightly",
+                "appChannel": "beta" if fault == "wrong-runtime-channel" else channel,
                 "appSourceRevision": ("b" if fault == "wrong-runtime-source" else "a") * 40}
         if capture:
             image = kwargs["public_capture_path"]
@@ -1703,7 +1707,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     monkeypatch.setattr(smoke.sys, "argv", ["smoke-rust-release-package.py", "--release-dir", str(tmp_path),
                                            "--release-version", version, "--rust-repo", str(tmp_path),
                                            "--target-os", "windows", "--platform", "x64",
-                                           "--expected-source-sha", "a" * 40, "--expected-channel", "nightly",
+                                           "--expected-source-sha", "a" * 40, "--expected-channel", channel,
                                            "--report-path", str(report),
                                            *(["--capture-public-webui", "--render-webui"] if capture else [])])
     if fault not in {None, "capture-ok"}:
@@ -1722,6 +1726,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
         assert result["harnessSha"] == "c" * 40 and len(harness_checks) == 2
         assert result["results"][0]["assetSha256"] == smoke.file_sha256(asset)
         assert result["results"][0]["packageManifestSha256"] == smoke.file_sha256(manifest_path)
+        assert result["results"][0]["appChannel"] == channel
         assert ("publicWebuiCapture" in result["results"][0]) == capture
     progress = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
     assert all(item["asset"] == asset.name and item["phase"] == "packaged-lifecycle" for item in progress)
