@@ -110,12 +110,31 @@ PKG_PATH="$media/packages" /usr/sbin/pkg_add -D unsigned "$work/$pkgname.tgz"
 /usr/sbin/pkg_info -e "$pkgname" >/dev/null
 test "$(sha /usr/local/libexec/emulebb-rust/emulebb-rust)" = "$pkg_digest"
 test "$(su -m nobody -c '/usr/local/bin/emulebb-rust --version')" = "$("$work/result/payload/emulebb-rust" --version)"
-stage=runtime
+stage=loopback
+# The isolated single-user boot skips the loopback setup in /etc/netstart.
+/sbin/ifconfig lo0 inet 127.0.0.1/8
+stage=runtimesetup
 mkdir "$work/harness" "$work/runtime"
 tar -xf "$media/runtime-harness.tar" -C "$work/harness"
 chown nobody "$work/runtime"
-su -m nobody -c "'/usr/local/bin/python3.14' -B '$work/harness/scripts/bsd-native-package-guest.py' \
-    '/usr/local/libexec/emulebb-rust' '$work/runtime' '$work/result/native-build.json'" > "$work/runtime.log" 2>&1
+stage=runtime
+if ! su -m nobody -c "'/usr/local/bin/python3.14' -B '$work/harness/scripts/bsd-native-package-guest.py' \
+    '/usr/local/libexec/emulebb-rust' '$work/runtime' '$work/result/native-build.json'" > "$work/runtime.log" 2>&1; then
+    if grep -Eq '^OSError: \[Errno 49\]' "$work/runtime.log"; then
+        stage=loopbackbind
+    elif grep -Eq '^(ModuleNotFoundError|ImportError):' "$work/runtime.log"; then
+        stage=runtimeimports
+    elif grep -Eq '^PermissionError:' "$work/runtime.log"; then
+        stage=runtimepermissions
+    elif grep -Eq '^subprocess\.CalledProcessError:' "$work/runtime.log"; then
+        stage=runtimecli
+    elif grep -Eq '^RuntimeError: packaged daemon exited ' "$work/runtime.log"; then
+        stage=runtimedaemonexit
+    elif grep -Eq '^TimeoutError:' "$work/runtime.log"; then
+        stage=runtimetimeout
+    fi
+    exit 1
+fi
 cp "$work/runtime/report.json" "$work/package/native-runtime.json"
 runtime_profile="$work/runtime/profile/emulebb-rust-metadata.db"
 runtime_digest=$(sha "$runtime_profile")
