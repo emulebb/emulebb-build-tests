@@ -158,6 +158,10 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
             b"upgrade", b"remove", b"return", b"complete",
         }:
             details["guestStage"] = stage[0].decode("ascii")
+            if stage[0] == b"upgrade":
+                steps = re.findall(rb"^" + marker + rb"UPGRADE_STEP ([a-z-]{1,24})\r?$", clean, re.M)
+                if steps:
+                    details["guestUpgradeStep"] = steps[-1].decode("ascii")
     else:
         profile = PROFILES[target]
         report = read_framed_receipt(console, profile)

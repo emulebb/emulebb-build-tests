@@ -22,6 +22,9 @@ while read -r digest name; do
     PKG_PATH="$media/packages" /usr/sbin/pkg_add -I "$media/packages/$name"
 done < "$media/install-order.txt"
 
+# The offline single-user boot has not populated the normal local-library cache.
+stage=linkercache
+/sbin/ldconfig /usr/local/lib
 stage=rustversion
 compiler=/usr/local/bin/rustc
 rust_release=$("$compiler" --version --verbose)

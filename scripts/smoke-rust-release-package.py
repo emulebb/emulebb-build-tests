@@ -1589,6 +1589,7 @@ def _smoke_portable_upgrade(
     asset: Path, temp_root: Path, *, rust_repo: Path, expected_identity: dict[str, str],
     old_package: Path, old_sha256: str, old_source: Path, old_revision: str,
     replace_program: Callable[[Path, Path], Path],
+    record_stage: Callable[[str], None] = lambda _: None,
 ) -> dict:
     """Upgrade and roll back one portable installation with a real partial download."""
     reserved: set[int] = set()
@@ -1596,7 +1597,9 @@ def _smoke_portable_upgrade(
     endpoint = _reserve_runtime_server_endpoint(reserved, p2p_ip)
     roots = [temp_root / "seeder", temp_root / "receiver"]
     seeder, receiver = roots
+    record_stage("candidate-seeder")
     sender = replace_program(asset, seeder)
+    record_stage("baseline-package")
     binary = replace_program(old_package, receiver)
     _verify_cli_identity(sender, expected_identity)
     # The baseline executable initializes its own SQLite schema before the
@@ -1640,6 +1643,7 @@ def _smoke_portable_upgrade(
                                                expected_size=int(payload["sizeBytes"]),
                                                expected_sha256=str(payload["sha256"]))
 
+        record_stage("baseline-start")
         source_process, source_app = launch(sender, seeder, src)
         app = _app_metadata(source_app, expected_identity)
         old_process, raw_baseline = launch(binary, receiver, dst)
@@ -1649,6 +1653,7 @@ def _smoke_portable_upgrade(
         _verify_cli_identity(binary, baseline)
         for url in urls:
             request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+        record_stage("baseline-history")
         history_job, history_hash = begin(history)
         history_delivery = deliver(history_job, history_hash, history)
 
@@ -1656,12 +1661,14 @@ def _smoke_portable_upgrade(
         request_document(dst, "PATCH", "/api/v1/settings", API_KEY, settings_patch(
             settings, set_values={"transfers": {"downloadLimitBytesPerSecond": PARTIAL_DOWNLOAD_LIMIT_BYTES_PER_SECOND}},
         ))
+        record_stage("baseline-partial")
         job, ed2k_hash = begin(partial)
         size = int(partial["sizeBytes"])
         _wait_for_verified_partial(dst, job, ed2k_hash, size)
         if _download_action(dst, "stop", job) != "accepted":
             raise RuntimeError("Baseline download did not accept stop")
         before = _wait_for_verified_partial(dst, job, ed2k_hash, size, stopped=True)
+        record_stage("baseline-profile")
         _graceful_shutdown(dst, old_process)
         source_schema, profile_id, source_overrides = _upgrade_database_state(receiver)
         if source_schema != 147 or source_overrides["network"]["nickname"] != nickname:
@@ -1672,6 +1679,7 @@ def _smoke_portable_upgrade(
         if list(receiver.glob(".emulebb-upgrade-*/backup")):
             raise RuntimeError("The old fixture already has a migration backup")
 
+        record_stage("candidate-package")
         replace_program(asset, receiver)
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
@@ -1718,6 +1726,7 @@ def _smoke_portable_upgrade(
                 path.replace(moved / name)
         for name in (db_name, bootstrap.name):
             shutil.copyfile(backup / name, receiver / name)
+        record_stage("rollback-package")
         replace_program(old_package, receiver)
         restored_process, restored_app = launch(binary, receiver, dst)
         _app_metadata(restored_app, baseline)
@@ -1727,6 +1736,7 @@ def _smoke_portable_upgrade(
         deliver(history_job, history_hash, history)
         _graceful_shutdown(dst, restored_process)
 
+        record_stage("candidate-resume")
         replace_program(asset, receiver)
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
@@ -1740,6 +1750,7 @@ def _smoke_portable_upgrade(
         delivery = deliver(job, ed2k_hash, partial)
         _graceful_shutdown(dst, new_process)
         _graceful_shutdown(src, source_process)
+    record_stage("complete")
     return {**app, "status": "passed", "upgrade": {
         "baseline": {**baseline, "assetSha256": old_sha256, "schema": source_schema},
         "targetSchema": target_schema, "sameProfile": True, "backupBeforeMigration": True,

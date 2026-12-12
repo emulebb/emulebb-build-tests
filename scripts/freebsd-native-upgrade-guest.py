@@ -18,6 +18,11 @@ import sys
 _INSTALLED = Path("/usr/local/libexec/emulebb-rust")
 _PROGRAM = "emulebb-rust"
 _UID, _GID = 1234, 1235
+_MARKER = "EMULEBB_FREEBSD_X64_RUNTIME_UPGRADE_STEP"
+
+
+def _stage(name: str) -> None:
+    print(f"{_MARKER} {name}", file=sys.stderr, flush=True)
 
 
 def _sha256(path: Path) -> str:
@@ -53,7 +58,7 @@ def _worker(channel: socket.socket, media: Path, work: Path, installed_inputs: d
                 "version": installed_inputs["version"], "build": "release", "platform": "x64",
                 "channel": installed_inputs["channel"], "sourceRevision": installed_inputs["sourceSha"],
             }, old_package=previous, old_sha256=baseline["packageSha256"], old_source=work / "upgrade-source",
-            old_revision=baseline["sourceSha"], replace_program=replace_program,
+            old_revision=baseline["sourceSha"], replace_program=replace_program, record_stage=_stage,
         )
     with (fixture / "upgrade.json").open("x", encoding="utf-8") as stream:
         json.dump(result, stream, separators=(",", ":"))
@@ -61,6 +66,7 @@ def _worker(channel: socket.socket, media: Path, work: Path, installed_inputs: d
 
 def prove_upgrade(media: Path, work: Path, candidate: Path) -> dict:
     """Allow the unprivileged fixture to request only the four expected package replacements."""
+    _stage("package-authority")
     installed_inputs = json.loads((media / "inputs.json").read_bytes())
     baseline = json.loads((media / "upgrade-baseline.json").read_bytes())
     previous = media / "upgrade-baseline.pkg"
