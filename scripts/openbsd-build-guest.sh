@@ -43,12 +43,15 @@ if ! su -m nobody -c "$builder admit-toolchain $tools --slug $slug --rust-versio
 fi
 
 stage=compile
+echo EMULEBB_OPENBSD_BUILD_STARTED
+jobs=1
+if [ "$slug" = openbsd-arm64 ]; then jobs=2; fi
 # Use OpenBSD's build login class for rustc under the same unprivileged uid.
 build_command='printf "EMULEBB_OPENBSD_DATA_LIMIT_KIB %s\n" "$(ulimit -d)" && '"$builder"
 if ! su -m -c pbuild nobody -c "$build_command build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \
     --expected-archive-sha256 '$(sha "$media/source-bundle.tar.gz")' --manifest '$media/source-bundle.json' \
     --expected-manifest-sha256 '$(sha "$media/source-bundle.json")' --toolchain-receipt '$work/toolchain.json' \
-    --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 1 \
+    --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs $jobs \
     --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics" > "$work/build.log" 2>&1; then
     grep -E '^EMULEBB_OPENBSD_DATA_LIMIT_KIB ([1-9][0-9]{0,10}|unlimited)$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :

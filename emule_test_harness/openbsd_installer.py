@@ -381,7 +381,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 stream.truncate(_RETURN_BYTES)
         deadline = monotonic() + deadline_seconds
         build = None
-        resources = {"memory_mib": 8192, "cpu_count": 2} if source_digest else {}
+        resources = {"memory_mib": 8192, "cpu_count": 3 if architecture == "arm64" else 2} if source_digest else {}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk, **resources) as console:
             console.wait_for_serial(_LOADER, deadline)
@@ -480,6 +480,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         known["toolchain"] = "passed" if state == b"OK" else "failed"
         if state == b"FAILED":
             known["toolchainFailureStage"] = detail.decode("ascii")
+    known["buildStarted"] = re.search(rb"^\r?EMULEBB_OPENBSD_BUILD_STARTED\r?$", trace, re.M) is not None
     build = _BUILD_RESULT.search(trace)
     if build is not None:
         known["build"] = "passed" if build[5] is None else build[5].decode("ascii")
