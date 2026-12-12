@@ -9,6 +9,7 @@ from emule_test_harness import bsd_install_media as media, openbsd_installer
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import (
     _BASE_CAPACITY, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _pkgsrc_files, _scratch_device, _stage_rust_archive,
+    _wait_for_guest_stage,
 )
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
 
@@ -71,10 +72,17 @@ def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path,
     toolchain = (image, {"sourceInputsSha256": "b" * 64})
     with pytest.raises(OSError, match="overlay creation reached"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
-                                             architecture="arm64", deadline_seconds=10_800, toolchain=toolchain)
+                                             architecture="arm64", deadline_seconds=18_000, toolchain=toolchain)
     with pytest.raises(ValueError, match="bounded OpenBSD first boot"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
-                                             architecture="x64", deadline_seconds=10_800, toolchain=toolchain)
+                                             architecture="x64", deadline_seconds=18_000, toolchain=toolchain)
+
+
+def test_netbsd_serial_deadline_retains_the_guest_stage():
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    with pytest.raises(RuntimeError, match="NetBSD guest did not reach the root-ready stage") as failure:
+        _wait_for_guest_stage(console, _SHELL_READY, 0, "root-ready")
+    assert isinstance(failure.value.__cause__, TimeoutError)
 
 
 @pytest.mark.parametrize(("family", "mode", "extension", "prefix"), [

@@ -179,7 +179,7 @@ def _scratch_device(trace: bytes, capacity: int = _SCRATCH_BYTES) -> str:
 def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, after: int = 0) -> bytes:
     try:
         return console.wait_for_serial(pattern, deadline, after=after)
-    except RuntimeError as error:
+    except (RuntimeError, TimeoutError) as error:
         raise RuntimeError(f"NetBSD guest did not reach the {stage} stage") from error
 
 
