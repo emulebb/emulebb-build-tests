@@ -41,15 +41,19 @@ def test_compose_attaches_two_read_only_discs_with_restricted_uefi_boot(tmp_path
     assert not any("hostfwd" in option or "drive=profile" in option for option in command)
 
 
-@pytest.mark.parametrize(("accelerator", "expected_accelerator", "cpu"), [("kvm", "kvm", "host"),
-                                                                        ("tcg", "tcg,thread=single", "cortex-a72")])
-def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_disks(tmp_path, accelerator,
-                                                                                     expected_accelerator, cpu):
+@pytest.mark.parametrize(("target", "accelerator", "expected_accelerator", "cpu", "machine"), [
+    (replay.FREEBSD_NATIVE_TARGET, "kvm", "kvm", "host", "virt,gic-version=host"),
+    (replay.FREEBSD_NATIVE_TARGET, "tcg", "tcg,thread=single", "cortex-a72", "virt,gic-version=3"),
+    ("freebsd-x64-native", "tcg", "tcg,thread=multi", "max", "q35"),
+])
+def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_disks(tmp_path, target, accelerator,
+                                                                                     expected_accelerator, cpu, machine):
     pins = {key: replay.Input(tmp_path / key, "0" * 64) for key in ("iso", "qemu", "firmware")}
-    command = replay._qemu_command(replay.FREEBSD_NATIVE_TARGET, pins, tmp_path / "overlay", tmp_path / "log",
+    command = replay._qemu_command(target, pins, tmp_path / "overlay", tmp_path / "log",
                                    tmp_path / "profile", tmp_path / "package,return.raw", freebsd_accelerator=accelerator)
     assert command[command.index("-accel") + 1] == expected_accelerator
     assert command[command.index("-cpu") + 1] == cpu
+    assert command[command.index("-machine") + 1] == machine
     assert "virtio-blk-pci,drive=profile,serial=emulebb-profile" in command
     assert "virtio-blk-pci,drive=package-return,serial=emulebb-pkg-return" in command
     assert "user,id=guest-net,restrict=on" in command
@@ -71,36 +75,42 @@ def _native_identity():
     }
 
 
-def test_freebsd_native_replay_binds_exact_disc_and_boot_image(tmp_path):
+@pytest.mark.parametrize("architecture", ["arm64", "x64"])
+def test_freebsd_native_replay_binds_exact_disc_boot_image_and_architecture(tmp_path, architecture):
     pins = {name: _pin(tmp_path / name, name.encode()) for name in ("iso", "base")}
-    receipt = {**_native_identity(), "schema": "emulebb.rust.freebsd-arm64-native-replay-media/1",
-               "target": replay.FREEBSD_NATIVE_TARGET, "status": "verified", "publicationEligible": False,
+    target = f"freebsd-{architecture}-native"
+    receipt = {**_native_identity(), "schema": f"emulebb.rust.freebsd-{architecture}-native-replay-media/1",
+               "target": target, "status": "verified", "publicationEligible": False,
                "runtimeExecuted": False, "isoSha256": pins["iso"].digest, "bootImageSha256": pins["base"].digest}
     pins["native_media_receipt"] = _pin(tmp_path / "media.json", json.dumps(receipt).encode())
-    assert replay._freebsd_native_media(pins) == receipt
+    assert replay._freebsd_native_media(pins, target) == receipt
     with pytest.raises(ValueError, match="exact sealed disc and boot image"):
-        replay._freebsd_native_media({**pins, "base": _pin(tmp_path / "different", b"different image")})
+        replay._freebsd_native_media({**pins, "base": _pin(tmp_path / "different", b"different image")}, target)
+    other = "freebsd-x64-native" if architecture == "arm64" else replay.FREEBSD_NATIVE_TARGET
+    with pytest.raises(ValueError, match="exact sealed disc and boot image"):
+        replay._freebsd_native_media(pins, other)
 
 
 @pytest.mark.parametrize("failure", [None, "poweroff", "guest-exit", "qemu-exit", "cold-check", "base-changed", "receipt", "timeout"])
-def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(monkeypatch, tmp_path, failure):
-    args = argparse.Namespace(target=replay.FREEBSD_NATIVE_TARGET, preflight=False, work_dir=tmp_path / "work",
+@pytest.mark.parametrize(("architecture", "cpu"), [("arm64", "aarch64"), ("x64", "amd64")])
+def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(monkeypatch, tmp_path, failure, architecture, cpu):
+    args = argparse.Namespace(target=f"freebsd-{architecture}-native", preflight=False, work_dir=tmp_path / "work",
                               output_dir=tmp_path / "reports")
     media = _native_identity()
     payload = b"native package"
     package = {
         **{name: media[name] for name in ("stageSha256", "pkgManifestSha256", "pkgToolSha256")},
         "schema": "emulebb.rust.freebsd-native-guest-package/1", "file": media["nativeFilename"],
-        "os": "FreeBSD", "osVersion": "15.1-RELEASE", "cpu": "aarch64", "byteCount": len(payload),
+        "os": "FreeBSD", "osVersion": "15.1-RELEASE", "cpu": cpu, "byteCount": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
     if failure == "receipt":
         package["stageSha256"] = "5" * 64
     report = {
         **{name: media[name] for name in ("sourceSha", "harnessSha", "daemonSha256")}, "packageReceipt": package,
-        "schema": "emulebb.rust.freebsd-arm64-native-lifecycle/1", "status": "passed", "packageInstalled": True,
+        "schema": f"emulebb.rust.freebsd-{architecture}-native-lifecycle/1", "status": "passed", "packageInstalled": True,
         "packageVerified": True, "packageRemoved": True, "profileRetained": True,
-        "lifecycle": {"appSourceRevision": media["sourceSha"], "appPlatform": "arm64", "restStatus": True,
+        "lifecycle": {"appSourceRevision": media["sourceSha"], "appPlatform": architecture, "restStatus": True,
                       "appBuild": "release", "appVersion": media["version"], "appChannel": media["channel"], "status": "passed",
                       "gracefulShutdown": True, "parallelDownloads": {"status": "passed", "jobs": 16, "deliveries": [0] * 16}},
     }
@@ -125,8 +135,9 @@ def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(monkeyp
             record = json.dumps(report).encode()
             exit_code = b"1" if failure == "guest-exit" else b"0"
             poweroff = b"" if failure == "poweroff" else b"All buffers synced.\n"
+            marker = f"EMULEBB_FREEBSD_{architecture.upper()}_RUNTIME_".encode()
             (args.output_dir / "guest-console.log").write_bytes(
-                b"EMULEBB_FREEBSD_ARM64_RUNTIME_RECEIPT " + record + b"\nEMULEBB_FREEBSD_ARM64_RUNTIME_EXIT_" + exit_code + b"\n" + poweroff,
+                marker + b"RECEIPT " + record + b"\n" + marker + b"EXIT_" + exit_code + b"\n" + poweroff,
             )
             with (args.work_dir / "package-return.raw").open("r+b") as stream:
                 stream.write(payload + b"unrelated return disk bytes")

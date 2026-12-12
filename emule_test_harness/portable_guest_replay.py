@@ -15,7 +15,9 @@ import sys
 
 from .arm64_compose_receipt import MAC, PLATFORM, _pins, verify_arm64_compose_serial
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
-from .portable_guest_receipt import FREEBSD_NATIVE_TARGET, MAX_CONSOLE_BYTES, MAX_RECEIPT_BYTES, _object, read_serial_evidence
+from .portable_guest_receipt import (
+    FREEBSD_NATIVE_TARGET, FREEBSD_NATIVE_TARGETS, MAX_CONSOLE_BYTES, MAX_RECEIPT_BYTES, _object, read_serial_evidence,
+)
 from .rust_local_ed2k import file_sha256
 
 
@@ -39,6 +41,7 @@ GUESTS = {
     "i686": Guest("i386", "q35", "max", "pci", "iso", 1536, 3200, "linux-i686-gnu"),
     "freebsd-arm64": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 3072, 1800, "arm64"),
     FREEBSD_NATIVE_TARGET: Guest("aarch64", "virt,gic-version=host", "host", "pci", "uefi", 4096, 1800, "arm64"),
+    "freebsd-x64-native": Guest("x86_64", "q35", "host", "pci", "uefi", 4096, 1800, "x64"),
     "arm64-compose": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 2048, 5400, PLATFORM),
 }
 COMPOSE_DISK_BYTES = 10 * 1024**3
@@ -83,10 +86,11 @@ def _pinned_document(pin: Input) -> dict:
     return _object(data)
 
 
-def _freebsd_native_media(pins: dict[str, Input]) -> dict:
+def _freebsd_native_media(pins: dict[str, Input], target: str = FREEBSD_NATIVE_TARGET) -> dict:
     media = _pinned_document(pins["native_media_receipt"])
-    if (media.get("schema") != "emulebb.rust.freebsd-arm64-native-replay-media/1"
-            or media.get("target") != FREEBSD_NATIVE_TARGET or media.get("status") != "verified"
+    architecture, _ = FREEBSD_NATIVE_TARGETS[target]
+    if (media.get("schema") != f"emulebb.rust.freebsd-{architecture}-native-replay-media/1"
+            or media.get("target") != target or media.get("status") != "verified"
             or media.get("isoSha256") != pins["iso"].digest or media.get("bootImageSha256") != pins["base"].digest
             or media.get("channel") not in ("development", "nightly", "stable")
             or media.get("publicationEligible") is not False or media.get("runtimeExecuted") is not False):
@@ -183,7 +187,12 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: P
                   *, freebsd_accelerator: str = "kvm") -> list[str]:
     guest = GUESTS[target]
     machine, cpu, cpus = guest.machine, guest.cpu, "2"
-    accelerator = {"armv7": "tcg", FREEBSD_NATIVE_TARGET: "kvm"}.get(target, "tcg,thread=multi")
+    accelerator = {"armv7": "tcg"}.get(target, "tcg,thread=multi")
+    if target in FREEBSD_NATIVE_TARGETS:
+        if freebsd_accelerator == "kvm":
+            accelerator = "kvm"
+        else:
+            cpu = "max"
     if target == "freebsd-arm64" or (target == FREEBSD_NATIVE_TARGET and freebsd_accelerator == "tcg"):
         # Replay the existing FreeBSD TCG machine configuration when hosted KVM is unavailable.
         software_guest = GUESTS["freebsd-arm64"]
@@ -221,16 +230,16 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: P
                 "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={_qemu_path(pins['firmware'].path)}",
                 "-drive", f"if=pflash,format=raw,unit=1,file={_qemu_path(overlay.with_name('vars.fd'))}",
             ])
-            if target in {"freebsd-arm64", FREEBSD_NATIVE_TARGET}:
+            if target == "freebsd-arm64" or target in FREEBSD_NATIVE_TARGETS:
                 assert profile_overlay is not None
-                serial = FREEBSD_PROFILE_SERIAL if target == FREEBSD_NATIVE_TARGET else ""
+                serial = FREEBSD_PROFILE_SERIAL if target in FREEBSD_NATIVE_TARGETS else ""
                 command.extend(_disk(profile_overlay, "profile", guest.bus, boot=False, serial=serial))
-            if target == FREEBSD_NATIVE_TARGET:
+            if target in FREEBSD_NATIVE_TARGETS:
                 assert return_disk is not None
                 command.extend(_disk(return_disk, "package-return", guest.bus, boot=False,
                                      format_name="raw", serial=FREEBSD_RETURN_SERIAL))
             # The retained guests can use a guest default route without external access or host forwarding.
-            if target == FREEBSD_NATIVE_TARGET:
+            if target in FREEBSD_NATIVE_TARGETS:
                 # The guest boots from its pinned disk. Disable the optional PXE ROM,
                 # which minimal QEMU installations may omit.
                 command.extend(["-netdev", "user,id=guest-net,restrict=on",
@@ -284,8 +293,9 @@ def _cold_check(image: Path, overlay: Path) -> dict:
     return {"commandExit": check.returncode, **json.loads(check.stdout or b"{}")}
 
 
-def _require_freebsd_native_report(report: dict | None, media: dict) -> dict:
-    if (not report or report.get("schema") != "emulebb.rust.freebsd-arm64-native-lifecycle/1"
+def _require_freebsd_native_report(report: dict | None, media: dict, target: str = FREEBSD_NATIVE_TARGET) -> dict:
+    architecture, cpu = FREEBSD_NATIVE_TARGETS[target]
+    if (not report or report.get("schema") != f"emulebb.rust.freebsd-{architecture}-native-lifecycle/1"
             or any(report.get(key) != media[key] for key in ("sourceSha", "harnessSha", "daemonSha256"))
             or report.get("status") != "passed"
             or any(report.get(key) is not True for key in ("packageInstalled", "packageVerified", "packageRemoved",
@@ -294,7 +304,7 @@ def _require_freebsd_native_report(report: dict | None, media: dict) -> dict:
     asset = report.get("lifecycle")
     parallel = asset.get("parallelDownloads") if isinstance(asset, dict) else None
     if (not isinstance(asset, dict) or asset.get("appSourceRevision") != media["sourceSha"]
-            or asset.get("appPlatform") != "arm64" or asset.get("restStatus") is not True
+            or asset.get("appPlatform") != architecture or asset.get("restStatus") is not True
             or asset.get("appVersion") != media["version"] or asset.get("appChannel") != media["channel"]
             or asset.get("appBuild") != "release" or asset.get("status") != "passed"
             or asset.get("gracefulShutdown") is not True or not isinstance(parallel, dict) or parallel.get("status") != "passed"
@@ -304,7 +314,7 @@ def _require_freebsd_native_report(report: dict | None, media: dict) -> dict:
     expected = {
         "schema": "emulebb.rust.freebsd-native-guest-package/1", "stageSha256": media["stageSha256"],
         "pkgToolSha256": media["pkgToolSha256"], "pkgManifestSha256": media["pkgManifestSha256"],
-        "file": media["nativeFilename"], "os": "FreeBSD", "cpu": "aarch64",
+        "file": media["nativeFilename"], "os": "FreeBSD", "cpu": cpu,
     }
     if (not isinstance(package, dict) or any(package.get(key) != value for key, value in expected.items())
             or not re.fullmatch(r"15\.1-RELEASE(?:-p[0-9]+)?", str(package.get("osVersion", "")))
@@ -366,7 +376,7 @@ def _run(
                    check=True, timeout=90)
     if guest.boot == "uefi":
         shutil.copyfile(pins["firmware_vars"].path, args.work_dir / "vars.fd")
-    if args.target in {"freebsd-arm64", FREEBSD_NATIVE_TARGET}:
+    if args.target == "freebsd-arm64" or args.target in FREEBSD_NATIVE_TARGETS:
         overlays.append(args.work_dir / "profile.qcow2")
         subprocess.run([*create, str(overlays[1]), "12G"], check=True, timeout=90)
     if args.target == "s390x":
@@ -448,7 +458,7 @@ def _run(
     if not completed:
         raise RuntimeError("Replay did not complete guest shutdown and cold overlay checks")
     if native_media is not None:
-        package = _require_freebsd_native_report(report, native_media)
+        package = _require_freebsd_native_report(report, native_media, args.target)
         assert return_disk is not None
         _read_freebsd_return(return_disk, package, args.output_dir)
         _write_json(args.output_dir / "guest-packaging.json", package)
@@ -484,21 +494,21 @@ def main() -> None:
     args = parser.parse_args()
     git_sha, sha256 = r"[a-f0-9]{40}", r"[a-f0-9]{64}"
     compose = args.target == "arm64-compose"
-    native = args.target == FREEBSD_NATIVE_TARGET
+    native = args.target in FREEBSD_NATIVE_TARGETS
     identity = (args.source, args.harness, args.package, args.manifest)
     if (compose or native) and any(value is not None for value in identity):
         parser.error("Use the pinned replay authority to identify the selected artifacts, source and Harness")
     if args.freebsd_accelerator is not None and not native:
         parser.error("The accelerator selection applies to FreeBSD native package replay")
-    if native and (not sys.platform.startswith("linux") or os.uname().machine != "aarch64"):
-        parser.error("FreeBSD ARM64 native package replay requires a Linux ARM64 host")
+    if native and (not sys.platform.startswith("linux") or os.uname().machine != GUESTS[args.target].qemu_arch):
+        parser.error("FreeBSD native package replay requires a Linux host of the selected architecture")
     if not (compose or native) and not all(
         value and re.fullmatch(pattern, value) for value, pattern in zip(identity, (git_sha, git_sha, sha256, sha256))
     ):
         parser.error("Provide exact source and Harness commits and package and manifest SHA-256 digests")
     good = {"armv7": {"kernel", "initrd"}, "riscv64": {"kernel", "initrd", "firmware"},
             "freebsd-arm64": {"iso", "firmware", "firmware_vars"},
-            FREEBSD_NATIVE_TARGET: {"iso", "firmware", "firmware_vars", "native_media_receipt"},
+            **{target: {"iso", "firmware", "firmware_vars", "native_media_receipt"} for target in FREEBSD_NATIVE_TARGETS},
             "arm64-compose": {"iso", "runtime_iso", "firmware", "firmware_vars", "media_receipt", "authority"}}
     boot_keys = {key for key in ("kernel", "initrd", "iso", "firmware", "firmware_vars",
                                 "runtime_iso", "media_receipt", "authority", "native_media_receipt") if getattr(args, key)}
@@ -518,7 +528,7 @@ def main() -> None:
         path, digest = getattr(args, key)
         pins[key] = Input(Path(path).resolve(strict=True), digest)
     authority = _compose_authority(pins) if compose else None
-    native_media = _freebsd_native_media(pins) if native else None
+    native_media = _freebsd_native_media(pins, args.target) if native else None
     backing = [Input.read(pair) for pair in args.backing_file]
     _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
     _run(args, pins, backing, authority, native_media=native_media, freebsd_accelerator=args.freebsd_accelerator or "kvm")

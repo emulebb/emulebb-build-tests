@@ -13,6 +13,7 @@ import sys
 def main() -> None:
     media, work = (Path(argument) for argument in sys.argv[1:])
     inputs = json.loads((media / "inputs.json").read_bytes())
+    platform = {"aarch64": "arm64", "arm64": "arm64", "amd64": "x64"}[os.uname().machine]
     installed = Path("/usr/local/libexec/emulebb-rust")
     os.environ["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] = str(media / "contract.yaml")
     os.setgroups([])
@@ -22,7 +23,7 @@ def main() -> None:
         harness = run_path(str(work / "harness/scripts/smoke-rust-release-package.py"))
         result = harness["_smoke_binary"](
             installed / "emulebb-rust", installed / "webui", work / "profiles", rust_repo=work / "rust",
-            render_webui=False, expected_identity={"version": inputs["version"], "build": "release", "platform": "arm64",
+            render_webui=False, expected_identity={"version": inputs["version"], "build": "release", "platform": platform,
                                                      "channel": inputs["channel"], "sourceRevision": inputs["sourceSha"]},
         )
     print(json.dumps(result, separators=(",", ":")))

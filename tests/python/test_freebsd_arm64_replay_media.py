@@ -152,10 +152,10 @@ def staged_native(tmp_path):
     return directory, data, selected, tmp_path / "checksums"
 
 
-def _native_inputs(staged):
+def _native_inputs(staged, architecture="arm64"):
     directory, data, selected, authority = staged
     data["inputs.json"] = json.dumps({
-        "schema": "emulebb.freebsd-arm64-native-runtime-inputs/1", **selected,
+        "schema": f"emulebb.freebsd-{architecture}-native-runtime-inputs/1", **selected,
         **{field: digest(data[name]) for name, field in media.NATIVE_DIGESTS.items()},
     }).encode()
     for name, raw in data.items():
@@ -181,17 +181,31 @@ def test_native_media_rejects_changed_tool_and_stage_even_with_resealed_inventor
         media._validate_native_inputs(*_native_inputs(staged_native))
 
 
-def test_native_media_disc_contains_generated_guest_entrypoints(staged_native, tmp_path):
+@pytest.mark.parametrize("architecture", ["arm64", "x64"])
+def test_native_media_disc_contains_generated_guest_entrypoints(staged_native, tmp_path, architecture):
     cdlib = pytest.importorskip("pycdlib")
+    if architecture == "x64":
+        _, data, _, _ = staged_native
+        stage = json.loads(data["stage.json"])
+        stage.update(cpu="amd64", platform="freebsd-x64", target="x86_64-unknown-freebsd")
+        data["stage.json"] = json.dumps(stage).encode()
+        closure = json.loads(data["closure.json"])
+        closure.update(schema="emulebb.freebsd-x64-pkg-closure/1", abi="FreeBSD:15:amd64",
+                       source="https://pkg.FreeBSD.org/FreeBSD:15:amd64/quarterly/")
+        data["closure.json"] = json.dumps(closure).encode()
     iso_path = tmp_path / "native.iso"
-    receipt = media.seal_replay_media(*_native_inputs(staged_native), iso_path, native=True)
-    assert receipt["target"] == "freebsd-arm64-native" and receipt["isoSha256"] == media.file_sha256(iso_path)
+    receipt = media.seal_replay_media(*_native_inputs(staged_native, architecture), iso_path,
+                                     native=True, architecture=architecture)
+    assert receipt["target"] == f"freebsd-{architecture}-native" and receipt["isoSha256"] == media.file_sha256(iso_path)
     disc = cdlib.PyCdlib()
     disc.open(str(iso_path))
     try:
         bootstrap = io.BytesIO()
         disc.get_file_from_iso_fp(bootstrap, rr_path="/bootstrap.sh")
         assert b'check_disk "$return_disk" emulebb-pkg-return 134217728\ndd ' in bootstrap.getvalue()
+        arguments = io.BytesIO()
+        disc.get_file_from_iso_fp(arguments, rr_path="/native-args.txt")
+        assert arguments.getvalue().splitlines()[-1] == architecture.encode()
     finally:
         disc.close()
 

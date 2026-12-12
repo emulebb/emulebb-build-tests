@@ -6,6 +6,12 @@ media=/mnt/emulebb-fixture
 work=/tmp/emulebb-freebsd-native
 profile_disk=/dev/vtbd1
 return_disk=/dev/vtbd2
+cpu=$(uname -p)
+case "$cpu" in
+    aarch64) architecture=arm64; marker=EMULEBB_FREEBSD_ARM64_RUNTIME ;;
+    amd64) architecture=x64; marker=EMULEBB_FREEBSD_X64_RUNTIME ;;
+    *) exit 1 ;;
+esac
 
 finish() {
     result=$?
@@ -16,7 +22,7 @@ finish() {
         umount "$work" || result=1
     fi
     umount "$media" || result=1
-    echo "EMULEBB_FREEBSD_ARM64_RUNTIME_EXIT_$result"
+    echo "${marker}_EXIT_$result"
     /sbin/shutdown -p now
 }
 
@@ -34,7 +40,6 @@ check_disk() {
 
 trap finish EXIT
 test "$(uname -s)" = FreeBSD
-test "$(uname -p)" = aarch64
 os_version=$(uname -r)
 printf '%s\n' "$os_version" | grep -Eq '^15\.1-RELEASE(-p[0-9]+)?$'
 while read -r digest path; do
@@ -49,7 +54,9 @@ done < "$media/sha256.txt"
     IFS= read -r source_sha
     IFS= read -r harness_sha
     IFS= read -r daemon_digest
+    IFS= read -r selected_architecture
 } < "$media/native-args.txt"
+test "$selected_architecture" = "$architecture"
 printf '%s\n' "$package_name" | grep -Eq '^emulebb-rust-[0-9][A-Za-z0-9.]*\.pkg$'
 for digest in "$stage_digest" "$manifest_digest" "$tool_digest" "$daemon_digest"; do
     printf '%s\n' "$digest" | grep -Eq '^[a-f0-9]{64}$'
@@ -122,12 +129,12 @@ digest=$(/sbin/sha256 -q "$asset")
 check_disk "$return_disk" emulebb-pkg-return 134217728
 dd if="$asset" of="$return_disk" bs=64k conv=sync 2>/dev/null
 sync
-printf 'EMULEBB_FREEBSD_ARM64_RUNTIME_RECEIPT '
-printf '{"schema":"emulebb.rust.freebsd-arm64-native-lifecycle/1","status":"passed","sourceSha":"%s","harnessSha":"%s","daemonSha256":"%s",' \
-    "$source_sha" "$harness_sha" "$daemon_digest"
+printf '%s_RECEIPT ' "$marker"
+printf '{"schema":"emulebb.rust.freebsd-%s-native-lifecycle/1","status":"passed","sourceSha":"%s","harnessSha":"%s","daemonSha256":"%s",' \
+    "$architecture" "$source_sha" "$harness_sha" "$daemon_digest"
 printf '"packageInstalled":true,"packageVerified":true,"packageRemoved":true,"profileRetained":true,"packageReceipt":'
 printf '{"schema":"emulebb.rust.freebsd-native-guest-package/1","stageSha256":"%s","pkgManifestSha256":"%s","pkgToolSha256":"%s",' \
     "$stage_digest" "$manifest_digest" "$tool_digest"
-printf '"file":"%s","sha256":"%s","byteCount":%s,"os":"FreeBSD","osVersion":"%s","cpu":"aarch64"},"lifecycle":' \
-    "$package_name" "$digest" "$size" "$os_version"
+printf '"file":"%s","sha256":"%s","byteCount":%s,"os":"FreeBSD","osVersion":"%s","cpu":"%s"},"lifecycle":' \
+    "$package_name" "$digest" "$size" "$os_version" "$cpu"
 printf '%s}\n' "$(cat "$work/smoke.json")"
