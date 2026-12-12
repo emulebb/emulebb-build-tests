@@ -52,6 +52,8 @@ def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_d
     assert command[command.index("-cpu") + 1] == cpu
     assert "virtio-blk-pci,drive=profile,serial=emulebb-profile" in command
     assert "virtio-blk-pci,drive=package-return,serial=emulebb-pkg-return" in command
+    assert "user,id=guest-net,restrict=on" in command
+    assert "virtio-net-pci,netdev=guest-net,romfile=" in command
     assert any("id=package-return,format=raw," in arg and "package,,return.raw" in arg for arg in command)
 
 

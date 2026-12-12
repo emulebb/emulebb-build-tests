@@ -230,10 +230,16 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: P
                 command.extend(_disk(return_disk, "package-return", guest.bus, boot=False,
                                      format_name="raw", serial=FREEBSD_RETURN_SERIAL))
             # The retained guests can use a guest default route without external access or host forwarding.
-            nic = "user,restrict=on,model=virtio-net-pci"
-            if target == "arm64-compose":
-                nic += f",mac={MAC},ipv6=off"
-            command.extend(["-nic", nic])
+            if target == FREEBSD_NATIVE_TARGET:
+                # The guest boots from its pinned disk. Disable the optional PXE ROM,
+                # which minimal QEMU installations may omit.
+                command.extend(["-netdev", "user,id=guest-net,restrict=on",
+                                "-device", "virtio-net-pci,netdev=guest-net,romfile="])
+            else:
+                nic = "user,restrict=on,model=virtio-net-pci"
+                if target == "arm64-compose":
+                    nic += f",mac={MAC},ipv6=off"
+                command.extend(["-nic", nic])
         else:
             command.extend(["-nic", "none"])
     return command
