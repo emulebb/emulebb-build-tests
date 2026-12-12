@@ -1,0 +1,45 @@
+"""Share one physical guest disk between local host launchers."""
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+from typing import Iterator
+
+
+VOLUME_ROOT_ENV = "EMULEBB_MECHANICAL_VOLUME_ROOT"
+LEASE_NAME = ".emulebb-guest-volume.lease"
+
+
+def configured_volume(*, required: bool = False) -> Path | None:
+    """Resolve the operator-selected local directory shared by disk users."""
+    value = os.environ.get(VOLUME_ROOT_ENV)
+    if not value and not required:
+        return None
+    if not value or not Path(value).is_absolute():
+        raise ValueError(f"Configure {VOLUME_ROOT_ENV} as an existing absolute directory")
+    try:
+        volume = Path(value).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ValueError(f"Configure {VOLUME_ROOT_ENV} as an existing absolute directory") from None
+    if not volume.is_dir():
+        raise ValueError(f"Configure {VOLUME_ROOT_ENV} as an existing absolute directory")
+    return volume
+
+
+@contextmanager
+def mechanical_volume_lease(volume: Path) -> Iterator[Path]:
+    """Hold the disk until the scope exits normally.
+
+    The owner must raise if any guest may still be active or scratch cleanup failed.
+    """
+    lease = volume / LEASE_NAME
+    try:
+        # WHY: One atomic directory creation is observed through both host and
+        # guest mounts of the same filesystem and survives loss of the runner.
+        lease.mkdir()
+    except FileExistsError:
+        raise RuntimeError("The mechanical guest volume is already leased or awaiting recovery") from None
+    yield lease
+    # An exception or interrupted holder leaves the lease in place. An operator
+    # must confirm every disk user is idle before removing an abandoned lease.
+    lease.rmdir()

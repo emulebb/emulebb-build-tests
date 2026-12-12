@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from zipfile import ZipFile
 
+from .mechanical_guest_volume import LEASE_NAME, configured_volume
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .rust_local_ed2k import file_sha256
 
@@ -106,6 +107,8 @@ def main() -> None:
     parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
     parser.add_argument("--retained-bootstrap", action="store_true",
                         help="Use retained guest scripts from the kit for a historical local replay.")
+    parser.add_argument("--leased-guest-kit", action="store_true",
+                        help="Use the qualification kit inside the held mechanical guest volume lease.")
     parser.add_argument("--provision-startup", action="store_true",
                         help="Include the startup installer for a separate local provisioning overlay.")
     args = parser.parse_args()
@@ -128,9 +131,20 @@ def main() -> None:
 
     root = get_workspace_output_root().resolve(strict=True)
     package, kit, receipt = (path.resolve() for path in (args.package, args.guest_inputs, args.receipt))
-    if not all(path.is_relative_to(root) for path in (package, kit, receipt)):
-        parser.error("Package, guest inputs, and receipt must be below the workspace output root")
     output = args.output.resolve()
+    if not all(path.is_relative_to(root) for path in (package, receipt)):
+        parser.error("Package and receipt must be below the workspace output root")
+    if args.leased_guest_kit:
+        try:
+            volume = configured_volume(required=True)
+        except ValueError as error:
+            parser.error(str(error))
+        lease = volume / LEASE_NAME
+        if (not lease.is_dir() or lease.is_symlink() or kit != lease / "guest-inputs"
+                or not output.is_relative_to(volume)):
+            parser.error("Use the active mechanical volume lease for guest inputs and media")
+    elif not kit.is_relative_to(root):
+        parser.error("Guest inputs must be below the workspace output root")
     if output.is_relative_to(get_required_emule_workspace_root().resolve(strict=True)):
         parser.error("Replay media must be outside the source workspace")
     staging = output.with_suffix(".partial.iso")

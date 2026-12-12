@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
@@ -6,7 +7,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from emule_test_harness.windows_x86_replay_media import _verify_executable, _verify_package_origin
+from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
+from emule_test_harness.windows_x86_replay_media import GUEST_TOOLS, _verify_executable, _verify_package_origin
 
 
 def test_replay_media_verifies_pe32_without_executing_the_package(tmp_path):
@@ -72,3 +74,71 @@ def test_stable_qualification_requires_the_exact_release_caller(ref, event, work
         with pytest.raises(ValueError, match="exact release tag or a rehearsal on main"):
             verify(*args)
         assert calls == []
+
+
+@pytest.mark.parametrize("shutdown_confirmed", [True, False])
+def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, shutdown_confirmed):
+    script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
+    qualify = runpy.run_path(str(script))["qualify"]
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    report = tmp_path / "report"
+    report.mkdir()
+    kit_source = tmp_path / "kit"
+    kit_source.mkdir()
+    tools = {name: hashlib.sha256(name.encode()).hexdigest() for name in GUEST_TOOLS}
+    for name in tools:
+        (kit_source / name).write_text(name, encoding="utf-8")
+    tools_receipt = tmp_path / "tools.json"
+    tools_receipt.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+    contract = tmp_path / "contract.yaml"
+    contract.write_bytes(b"openapi: 3.1.0\n")
+    (tmp_path / "package.zip.manifest.json").write_text("{}", encoding="utf-8")
+    operator = {"TOOLS": kit_source, "TOOLS_RECEIPT": tools_receipt, "QEMU_DIR": tmp_path,
+                "BASE": volume / "base.qcow2", "BASE_RECEIPT": tmp_path / "base.json"}
+    workflow = {"runId": "42", "runAttempt": "1"}
+    lock_path = volume / LEASE_NAME
+    iso = volume / "replay-42-1.iso"
+    overlay = volume / "replay-42-1.qcow2"
+    scripts = []
+
+    def fake_script(name, *arguments, **_kwargs):
+        scripts.append(name)
+        assert lock_path.is_dir()
+        if name == "prepare-windows-x86-replay-media.py":
+            assert "--leased-guest-kit" in arguments
+            assert (lock_path / "guest-inputs" / "rust.bundle").is_file()
+            iso.touch()
+        elif name == "run-windows-x86-replay.py":
+            guest = report / "guest"
+            guest.mkdir()
+            overlay.touch()
+            (guest / "guest-serial.log").touch()
+            if shutdown_confirmed:
+                (guest / "runtime-exit.json").write_text(
+                    '{"qemuExit":0,"coldDiskCheckExit":0}', encoding="utf-8",
+                )
+        else:
+            assert name == "read-windows-x86-replay.py"
+            assert iso.is_file() and overlay.is_file()
+        return 0
+
+    monkeypatch.setitem(qualify.__globals__, "run_script", fake_script)
+    monkeypatch.setitem(qualify.__globals__, "pinned_bundle", lambda *_args, **_kwargs: _args[2].touch())
+    args = SimpleNamespace(contract=contract, source_sha="b" * 40, harness_sha="a" * 40, channel="stable")
+
+    def perform_replay():
+        with mechanical_volume_lease(volume) as lease:
+            return qualify(args, tmp_path / "package.zip", tmp_path, report, operator, workflow, lease=lease)
+
+    if shutdown_confirmed:
+        assert perform_replay() == 0
+        assert scripts[-1] == "read-windows-x86-replay.py"
+        assert not lock_path.exists()
+        assert not iso.exists() and not overlay.exists()
+    else:
+        with pytest.raises(FileNotFoundError):
+            perform_replay()
+        assert scripts[-1] == "run-windows-x86-replay.py"
+        assert lock_path.is_dir()
+        assert iso.is_file() and overlay.is_file()
