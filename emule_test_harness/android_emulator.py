@@ -550,7 +550,7 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                 apk_manifest_name: str | None = None, apk_soak_seconds: int = 0,
                 apk_peer_manifest_sha256: str | None = None, apk_rust_source: Path | None = None,
                 expected_cert_sha256: str | None = None, universal_api28: bool = False,
-                exercise_apk36_recovery: bool = False) -> Path:
+                exercise_apk36_recovery: bool = False, apk34_rollback_preflight: bool = False) -> Path:
     """Boot one fresh guest in an isolated container and stop only owned resources."""
     if (platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0
             or not Path("/.dockerenv").is_file() or {name for _, name in socket.if_nameindex()} != {"lo"}):
@@ -570,6 +570,8 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         raise ValueError("APK observation must be bounded to at most seven days")
     if exercise_apk36_recovery and (api != 36 or not universal_api28 or apk_source_sha is None):
         raise ValueError("Recovery replay requires the API 36 guest and signed APK")
+    if apk34_rollback_preflight and (api != 34 or page_size != 4096 or not universal_api28 or apk_source_sha is None):
+        raise ValueError("Rollback snapshot preflight requires the API 34 guest and signed APK")
     if apk_soak_seconds and apk_source_sha is None:
         raise ValueError("APK observation requires an admitted APK")
     apk_payload, peer_payload = None, None
@@ -660,8 +662,9 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         adb_started = True
         command("start-server")
         value["phase"] = "emulator-start"
+        snapshots = ["-no-snapshot-load", "-no-snapshot-save"] if apk34_rollback_preflight else ["-no-snapshot"]
         process = subprocess.Popen([emulator, "-avd", name, "-port", "5554", "-no-window", "-no-audio",
-                                    "-no-snapshot", "-no-boot-anim", "-gpu", "swiftshader", "-accel", "on"],
+                                    *snapshots, "-no-boot-anim", "-gpu", "swiftshader", "-accel", "on"],
                                    env=child, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         capture = AsyncBinaryCapture(report_dir / "emulator.log", max_segment_bytes=1024**2, retained_segments=4)
@@ -708,6 +711,10 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             value["tls"] = _run_tls_payload(command, payload, adb=adb, child=child, report_dir=report_dir, progress=value["tlsProgress"])
         if apk_payload is not None:
             from .android_apk_lifecycle import exercise
+            if apk34_rollback_preflight:
+                from .android_apk_rollback import probe_rollback_snapshot
+                value["phase"] = "apk-rollback-preflight"
+                value["rollbackPreflight"] = probe_rollback_snapshot(command, apk_payload)
             scope = "apk-basic" if older_apk else "apk-lifecycle"
             value.update(phase=scope, scope=scope)
             value["apk"] = exercise(command, apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,

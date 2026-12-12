@@ -13,10 +13,50 @@ from unittest.mock import Mock
 import pytest
 
 from emule_test_harness import android_emulator as subject
+from emule_test_harness import android_apk_rollback
 
 
 PROPERTIES = {"sdk": "37", "codename": "REL", "machine": "x86_64", "pageSize": "16384",
               "abis64": "x86_64,arm64-v8a", "qemu": "1"}
+
+
+@pytest.mark.parametrize("lost_private_data", [False, True])
+def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_data):
+    app = android_apk_rollback.APPLICATION_ID
+    data = f"/data/user/0/{app}"
+    marker = f"{data}/emulebb-rollback-preflight"
+    apk = "/data/app/owned/base.apk"
+    digest = "a" * 64
+    calls = []
+    values = {
+        ("getprop", "ro.kernel.qemu"): "1", ("getprop", "ro.build.version.sdk"): "34",
+        ("getprop", "ro.debuggable"): "1", ("id", "-u"): ["2000", "0", "0", "2000"],
+        ("pm", "path", app): [f"package:{apk}", "", f"package:{apk}"],
+        ("sha256sum", apk): f"{digest}  {apk}", ("stat", "-c", "%u:%g", data): "10123:10123",
+        ("stat", "-c", "%u:%g:%a", marker): "10123:10123:600",
+        ("cat", marker): "" if lost_private_data else "emulebb-rollback-check",
+    }
+
+    def command(*arguments, **kwargs):
+        assert arguments[:2] == android_apk_rollback.PREFIX
+        action = arguments[2:]
+        calls.append(action)
+        if action[0] == "emu":
+            return "OK"
+        if action[0] in {"install", "uninstall"}:
+            return "Success"
+        value = values.get(action[1:], "") if action[0] == "shell" else ""
+        return value.pop(0) if isinstance(value, list) else value
+
+    payload = {"apk": {"sha256": digest}, "payloadPath": "/apk-payload/baseline.apk"}
+    if lost_private_data:
+        with pytest.raises(RuntimeError, match="recover app-private data"):
+            android_apk_rollback.probe_rollback_snapshot(command, payload)
+        return
+    receipt = android_apk_rollback.probe_rollback_snapshot(command, payload)
+    assert receipt["apkSha256"] == digest and receipt["snapshotRestoredAppData"] is True
+    assert [call[3] for call in calls if call[0] == "emu"] == ["save", "load", "delete"]
+    assert calls.count(("shell", "sha256sum", apk)) == 2
 
 
 @pytest.mark.parametrize("page", [4096, 16384])

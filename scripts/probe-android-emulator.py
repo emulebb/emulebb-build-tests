@@ -30,6 +30,7 @@ def main() -> None:
     parser.add_argument("--universal-api28", action="store_true",
                         help="Select the signed API 28 APK with ARM64, x86_64, and ARMv7 slices.")
     parser.add_argument("--exercise-apk36-recovery", action="store_true")
+    parser.add_argument("--apk34-rollback-preflight", action="store_true")
     arguments = parser.parse_args()
     print(probe_guest(**vars(arguments)))
 
