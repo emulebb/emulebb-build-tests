@@ -6,6 +6,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -240,8 +241,9 @@ def main() -> None:
                         help="Install and verify the pinned native Rust archives in this output directory.")
     args = parser.parse_args()
     try:
-        if not 30 <= args.deadline_seconds <= 240:
-            raise ValueError("Choose a serial probe deadline between 30 and 240 seconds")
+        upper_deadline = 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
+        if not 30 <= args.deadline_seconds <= upper_deadline:
+            raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")
         if (bool(args.firmware_code), bool(args.firmware_vars)) != (args.architecture == "arm64",) * 2:
             raise ValueError("ARM64 requires pinned UEFI code and variable templates. x64 uses BIOS.")
         for name in ("qemu", "qemu_img", *(("firmware_code", "firmware_vars") if args.firmware_code else ())):
