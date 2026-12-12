@@ -56,7 +56,8 @@ def test_windows_zip_upgrade_requires_the_kept_partial_job(monkeypatch):
 
 
 @pytest.mark.parametrize("wrong_baseline", [False, True])
-def test_windows_zip_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, monkeypatch, wrong_baseline):
+@pytest.mark.parametrize("os_name", ["windows", "linux"])
+def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, monkeypatch, wrong_baseline, os_name):
     from emule_test_harness import paths
 
     source, old_source = tmp_path / "source", tmp_path / "old-source"
@@ -65,39 +66,46 @@ def test_windows_zip_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, 
     old_zip = tmp_path / "old.zip"
     old_zip.write_bytes(b"baseline package")
     old_digest = smoke.file_sha256(old_zip)
-    target = tmp_path / "emulebb-rust-v0.1.0-windows-x64.zip"
+    windows = os_name == "windows"
+    target = tmp_path / ("emulebb-rust-v0.1.0-windows-x64.zip" if windows else
+                         "emulebb-rust-v0.1.0-linux-amd64-musl.tar.zst")
     target.write_bytes(b"target package")
     target_manifest = target.with_name(target.name + ".manifest.json")
     target_manifest.write_text("manifest", encoding="utf-8")
     current_revision, old_revision, harness = "a" * 40, "b" * 40, "c" * 40
     revisions = {source: current_revision, old_source: old_revision, smoke.REPO_ROOT: harness}
     monkeypatch.setattr(paths, "get_workspace_output_root", lambda: tmp_path)
-    monkeypatch.setattr(smoke.sys, "platform", "win32")
-    monkeypatch.setattr(smoke.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(smoke.sys, "platform", "win32" if windows else "linux")
+    monkeypatch.setattr(smoke.platform, "system", lambda: os_name.capitalize())
     monkeypatch.setattr(smoke.platform, "machine", lambda: "AMD64")
     monkeypatch.setattr(smoke, "_windows_host_identity", lambda: {"nativeMachine": 0x8664})
     monkeypatch.setattr(smoke, "require_clean_git_source",
                         lambda path, **kwargs: SimpleNamespace(revision=revisions[path]))
 
     def verify(asset, source_sha, version, target_triple):
-        assert (asset, source_sha, version, target_triple) == (target, current_revision, "0.1.0", "x86_64-pc-windows-msvc")
+        triple = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-musl"
+        assert (asset, source_sha, version, target_triple) == (target, current_revision, "0.1.0", triple)
         return {"sha256": smoke.file_sha256(asset), "sbomSha256": "d" * 64}
 
     def run(asset, scratch, **inputs):
         assert asset == target and scratch.is_relative_to(tmp_path)
-        assert (inputs["old_zip"], inputs["old_sha256"], inputs["old_revision"]) == (old_zip, old_digest, old_revision)
+        assert (inputs["old_package"], inputs["old_sha256"], inputs["old_revision"]) == (old_zip, old_digest, old_revision)
+        assert inputs["replace_program"] is (smoke._replace_windows_program if windows else smoke._replace_linux_program)
         return {"status": "passed", "appVersion": "0.1.0", "appBuild": "release", "appPlatform": "x64",
                 "appChannel": "stable", "appSourceRevision": current_revision}
 
     monkeypatch.setattr(smoke, "_verify_package_manifest", verify)
-    monkeypatch.setattr(smoke, "_smoke_windows_upgrade", run)
+    monkeypatch.setattr(smoke, "_smoke_portable_upgrade", run)
     report = tmp_path / "upgrade.json"
     monkeypatch.setattr(smoke.sys, "argv", [
         "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", "0.1.0",
-        "--target-os", "windows", "--platform", "x64", "--expected-channel", "stable",
+        "--target-os", os_name, "--platform", "x64", "--expected-channel", "stable",
         "--expected-source-sha", current_revision, "--rust-repo", str(source), "--report-path", str(report),
-        "--upgrade-from-windows-zip", str(old_zip), "--upgrade-from-rust-repo", str(old_source),
+        "--expected-harness-sha", harness,
+        "--upgrade-from-windows-zip" if windows else "--upgrade-from-linux-archive", str(old_zip),
+        "--upgrade-from-rust-repo", str(old_source),
         "--upgrade-from-sha256", "e" * 64 if wrong_baseline else old_digest,
+        *([] if windows else ["--linux-libc", "musl"]),
     ])
     if wrong_baseline:
         with pytest.raises(SystemExit) as failure:
@@ -107,7 +115,8 @@ def test_windows_zip_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, 
         return
     assert smoke.main() == 0
     evidence = json.loads(report.read_text(encoding="utf-8"))
-    assert evidence["schema"] == "emulebb.rust.windows-profile-upgrade/1"
+    assert evidence["schema"] == f"emulebb.rust.{os_name}-profile-upgrade/1"
+    assert evidence["guestClass"] == f"{os_name}-x64"
     assert evidence["harnessSha"] == harness and evidence["runtimeExecution"] == "native"
     assert evidence["results"][0]["assetSha256"] == smoke.file_sha256(target)
 

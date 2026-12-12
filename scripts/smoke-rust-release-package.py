@@ -1542,11 +1542,30 @@ def _smoke_windows(
     )
 
 
+def _replace_program_files(stage: Path, root: Path, names: tuple[str, ...], previous: Path) -> None:
+    """Swap application files and restore the previous set if a replace fails."""
+    previous.mkdir()
+    saved, installed = [], []
+    try:
+        for name in names:
+            destination = root / name
+            if destination.exists():
+                destination.replace(previous / name)
+                saved.append(name)
+            (stage / name).replace(destination)
+            installed.append(name)
+    except OSError:
+        for name in reversed(installed):
+            (root / name).replace(stage / name)
+        for name in reversed(saved):
+            (previous / name).replace(root / name)
+        raise
+
+
 def _replace_windows_program(archive_path: Path, root: Path) -> Path:
     """Replace only the Windows ZIP's daemon and WebUI in the owned fixture."""
     root.mkdir(parents=True, exist_ok=True)
     binary = root / "emulebb-rust.exe"
-    installed_webui = root / "webui"
     with _temporary_root(directory=root) as stage, zipfile.ZipFile(archive_path) as archive:
         program = "emulebb-rust/emulebb-rust.exe"
         webui = "emulebb-rust/webui/"
@@ -1563,19 +1582,21 @@ def _replace_windows_program(archive_path: Path, root: Path) -> Path:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with destination.open("wb") as target:
                     shutil.copyfileobj(source, target)
-        old_webui = stage / "previous-webui"
-        if installed_webui.exists():
-            installed_webui.replace(old_webui)
-        try:
-            (stage / "webui").replace(installed_webui)
-            (stage / binary.name).replace(binary)
-        except OSError:
-            if installed_webui.exists():
-                installed_webui.replace(stage / "webui")
-            if old_webui.exists():
-                old_webui.replace(installed_webui)
-            raise
+        _replace_program_files(stage, root, ("webui", binary.name), stage / "previous-program")
     return binary
+
+
+def _replace_linux_program(archive_path: Path, root: Path) -> Path:
+    """Replace the executable, profile initializer and WebUI from a verified Linux archive."""
+    root.mkdir(parents=True, exist_ok=True)
+    names = ("webui", "emulebb-profile-init", "emulebb-rust")
+    with _temporary_root(directory=root) as staging:
+        _unpack_portable_archive(archive_path, staging)
+        stage = staging / "emulebb-rust"
+        if not (stage / "webui/index.html").is_file() or not all((stage / name).is_file() for name in names[1:]):
+            raise RuntimeError("Linux upgrade archive has an incomplete program inventory")
+        _replace_program_files(stage, root, names, staging / "previous-program")
+    return root / "emulebb-rust"
 
 
 def _upgrade_database_state(root: Path) -> tuple[int, str, dict]:
@@ -1591,22 +1612,23 @@ def _upgrade_database_state(root: Path) -> tuple[int, str, dict]:
 def _verify_upgrade_partial(base_url: str, job: str, ed2k_hash: str, payload: dict, before: dict) -> dict:
     after = _read_partial_snapshot(base_url, job, ed2k_hash, int(payload["sizeBytes"]))
     if after != before:
-        raise RuntimeError("Windows upgrade did not retain the stopped, verified partial download")
+        raise RuntimeError("The upgrade did not retain the stopped, verified partial download")
     return after
 
 
-def _smoke_windows_upgrade(
+def _smoke_portable_upgrade(
     asset: Path, temp_root: Path, *, rust_repo: Path, expected_identity: dict[str, str],
-    old_zip: Path, old_sha256: str, old_source: Path, old_revision: str,
+    old_package: Path, old_sha256: str, old_source: Path, old_revision: str,
+    replace_program: Callable[[Path, Path], Path],
 ) -> dict:
-    """Upgrade and roll back one Windows ZIP profile with a real partial download."""
+    """Upgrade and roll back one portable installation with a real partial download."""
     reserved: set[int] = set()
     p2p_ip = _local_p2p_ip()
     endpoint = _reserve_runtime_server_endpoint(reserved, p2p_ip)
     roots = [temp_root / "seeder", temp_root / "receiver"]
     seeder, receiver = roots
-    sender = _replace_windows_program(asset, seeder)
-    binary = _replace_windows_program(old_zip, receiver)
+    sender = replace_program(asset, seeder)
+    binary = replace_program(old_package, receiver)
     _verify_cli_identity(sender, expected_identity)
     # The baseline executable initializes its own SQLite schema before the
     # isolated fixture writer configures settings and local-only discovery.
@@ -1674,31 +1696,31 @@ def _smoke_windows_upgrade(
         _graceful_shutdown(dst, old_process)
         source_schema, profile_id, source_overrides = _upgrade_database_state(receiver)
         if source_schema != 147 or source_overrides["network"]["nickname"] != nickname:
-            raise RuntimeError("The old Windows ZIP did not leave the required schema-147 user profile")
+            raise RuntimeError("The baseline package did not leave the required schema-147 user profile")
         pieces = {path: file_sha256(path) for path in transfer_temp.rglob("*") if path.is_file()}
         if not any(path.stat().st_size >= before["verifiedBytes"] for path in pieces):
             raise RuntimeError("The baseline fixture did not retain a real partial payload on disk")
         if list(receiver.glob(".emulebb-upgrade-*/backup")):
             raise RuntimeError("The old fixture already has a migration backup")
 
-        _replace_windows_program(asset, receiver)
+        replace_program(asset, receiver)
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
         upgrades = list(receiver.glob(".emulebb-upgrade-*/backup"))
         if len(upgrades) != 1:
-            raise RuntimeError("The Windows profile upgrade did not leave exactly one backup")
+            raise RuntimeError("The profile upgrade did not leave exactly one backup")
         backup, = upgrades
         if (_upgrade_database_state(backup) != (source_schema, profile_id, source_overrides)
                 or (backup / bootstrap.name).read_bytes() != bootstrap_bytes
                 or bootstrap.read_bytes() != bootstrap_bytes):
-            raise RuntimeError("The Windows migration backup or active bootstrap differs from the old profile")
+            raise RuntimeError("The migration backup or active bootstrap differs from the old profile")
         target_schema, target_profile, target_overrides = _upgrade_database_state(receiver)
         if (target_schema <= source_schema or target_profile != profile_id
                 or target_overrides != source_overrides):
-            raise RuntimeError("Windows migration did not preserve profile identity and settings overrides")
+            raise RuntimeError("Migration did not preserve profile identity and settings overrides")
         after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
         if any(not path.is_file() or file_sha256(path) != digest for path, digest in pieces.items()):
-            raise RuntimeError("Windows migration changed the retained partial payload files")
+            raise RuntimeError("Migration changed the retained partial payload files")
         deliver(history_job, history_hash, history)
         settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)["data"]
         defaults = request_document(src, "GET", "/api/v1/settings", API_KEY)["data"]
@@ -1707,11 +1729,11 @@ def _smoke_windows_upgrade(
             saved = settings["saved"]["transfers"][name]
             if (saved["mode"] != "default" or saved != defaults["saved"]["transfers"][name]
                     or settings["effective"]["transfers"][name] != defaults["effective"]["transfers"][name]):
-                raise RuntimeError(f"Windows migration did not use the target default for transfers.{name}")
+                raise RuntimeError(f"Migration did not use the target default for transfers.{name}")
         automatic = request_json(dst, "GET", "/api/v1/status", API_KEY)["stats"]["downloadResources"]["concurrency"]
         if (automatic["mode"] != "automatic" or automatic["configuredLimit"] is not None
                 or type(automatic["target"]) is not int or automatic["target"] < 1):
-            raise RuntimeError("Windows migration did not retain computed download concurrency")
+            raise RuntimeError("Migration did not retain computed download concurrency")
         ownership = _reject_offline_profile_writers(binary, receiver, dst, temp_root)
         _graceful_shutdown(dst, new_process)
 
@@ -1727,16 +1749,16 @@ def _smoke_windows_upgrade(
                 path.replace(moved / name)
         for name in (db_name, bootstrap.name):
             shutil.copyfile(backup / name, receiver / name)
-        _replace_windows_program(old_zip, receiver)
+        replace_program(old_package, receiver)
         restored_process, restored_app = launch(binary, receiver, dst)
         _app_metadata(restored_app, baseline)
         if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
-            raise RuntimeError("Old Windows ZIP did not open the restored database and settings")
+            raise RuntimeError("The old package did not open the restored database and settings")
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
         deliver(history_job, history_hash, history)
         _graceful_shutdown(dst, restored_process)
 
-        _replace_windows_program(asset, receiver)
+        replace_program(asset, receiver)
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
@@ -1864,11 +1886,7 @@ def _verify_sparse_large_offset(directory: Path) -> dict[str, int]:
     return {"offsetBytes": offset, "logicalSizeBytes": storage.st_size, "allocatedBytes": allocated}
 
 
-def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
-                            render_webui: bool, verify_profile_ownership: bool = False,
-                            expected_identity: dict[str, str] | None = None,
-                            public_capture_path: Path | None = None,
-                            portable_port: tuple[PortablePort, dict] | None = None) -> dict[str, object]:
+def _unpack_portable_archive(asset: Path, temp_root: Path) -> None:
     with subprocess.Popen(["zstd", "--decompress", "--stdout", "--", str(asset)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
@@ -1880,6 +1898,14 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
         _, errors = process.communicate()
         if process.returncode:
             raise RuntimeError(f"portable archive decompression failed: {errors.decode(errors='replace')[-2000:]}")
+
+
+def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
+                            render_webui: bool, verify_profile_ownership: bool = False,
+                            expected_identity: dict[str, str] | None = None,
+                            public_capture_path: Path | None = None,
+                            portable_port: tuple[PortablePort, dict] | None = None) -> dict[str, object]:
+    _unpack_portable_archive(asset, temp_root)
     root = temp_root / "emulebb-rust"
     evidence = None
     if portable_port is not None:
@@ -2275,8 +2301,10 @@ def main() -> int:
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the selected package.")
     parser.add_argument("--upgrade-from-windows-zip", type=Path,
                         help="Run the Windows x64 profile upgrade witness with the published schema-147 ZIP.")
-    parser.add_argument("--upgrade-from-sha256", help="Independently pinned SHA-256 of the baseline ZIP.")
-    parser.add_argument("--upgrade-from-rust-repo", type=Path, help="Clean Rust checkout from the baseline ZIP.")
+    parser.add_argument("--upgrade-from-linux-archive", type=Path,
+                        help="Run the Linux x64 musl upgrade witness with the published schema-147 archive.")
+    parser.add_argument("--upgrade-from-sha256", help="Independently pinned SHA-256 of the baseline package.")
+    parser.add_argument("--upgrade-from-rust-repo", type=Path, help="Clean Rust checkout from the baseline package.")
     parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
@@ -2299,21 +2327,26 @@ def main() -> int:
     )
     args = parser.parse_args()
     arch = args.platform.lower()
-    old_zip = args.upgrade_from_windows_zip
+    windows_upgrade = args.upgrade_from_windows_zip is not None
+    linux_upgrade = args.upgrade_from_linux_archive is not None
+    old_package = args.upgrade_from_windows_zip or args.upgrade_from_linux_archive
     old_source = args.upgrade_from_rust_repo
     old_sha256 = args.upgrade_from_sha256
-    upgrade = any(value is not None for value in (old_zip, old_source, old_sha256))
+    upgrade = any(value is not None for value in (old_package, old_source, old_sha256))
     if upgrade:
-        if (sys.platform != "win32" or platform.machine().lower() not in {"x86_64", "amd64"}
-                or args.target_os != "windows" or arch != "x64" or args.render_webui or args.capture_public_webui):
-            parser.error("The Windows ZIP upgrade witness requires native Windows x64 and its own report")
-        if (old_zip is None or old_source is None or not re.fullmatch(r"[0-9a-f]{64}", old_sha256 or "")
+        expected_target_os = "windows" if windows_upgrade else "linux"
+        if (windows_upgrade == linux_upgrade or platform.machine().lower() not in {"x86_64", "amd64"}
+                or platform.system().lower() != expected_target_os or args.target_os != expected_target_os
+                or arch != "x64" or args.render_webui or args.capture_public_webui
+                or (linux_upgrade and (args.linux_libc != "musl" or args.linux_install))):
+            parser.error("Select one native x64 upgrade route, Windows ZIP or Linux musl archive, with its own report")
+        if (old_source is None or not re.fullmatch(r"[0-9a-f]{64}", old_sha256 or "")
                 or not args.expected_channel or not args.report_path
                 or args.report_path.exists() or args.report_path.is_symlink()):
-            parser.error("The Windows ZIP upgrade requires its baseline ZIP, SHA-256, clean source, target channel and fresh report")
-        if not old_zip.is_file() or file_sha256(old_zip) != old_sha256:
-            parser.error("The baseline Windows ZIP differs from its pinned SHA-256")
-        old_revision = require_clean_git_source(old_source, label="Windows upgrade baseline source").revision
+            parser.error("The upgrade requires its baseline package, SHA-256, clean source, target channel and fresh report")
+        if not old_package.is_file() or file_sha256(old_package) != old_sha256:
+            parser.error("The baseline package differs from its pinned SHA-256")
+        old_revision = require_clean_git_source(old_source, label="Upgrade baseline source").revision
     portable_port = PORTABLE_PORTS.get((args.target_os, arch))
     if portable_port is None and (args.target_os == "freebsd" or arch in linux_ports):
         parser.error("Select a supported portable OS and CPU combination")
@@ -2384,7 +2417,10 @@ def main() -> int:
             raise RuntimeError("Package smoke Rust checkout does not match --expected-source-sha")
     stem = f"emulebb-rust-v{args.release_version}"
     portable_asset = f"{stem}-{portable_port.asset_platform}.tar.zst" if portable_port is not None else None
-    if args.expected_harness_sha is not None or args.retained_package_sha256 is not None:
+    if upgrade:
+        if args.expected_harness_sha != harness_before.revision or args.retained_package_sha256 is not None:
+            parser.error("The upgrade witness requires the exact Harness revision and its own baseline package pin")
+    elif args.expected_harness_sha is not None or args.retained_package_sha256 is not None:
         arm64 = (args.target_os, arch, platform.machine().lower()) in {
             ("windows", "arm64", "arm64"), ("windows", "arm64", "aarch64"),
         }
@@ -2397,8 +2433,8 @@ def main() -> int:
         retained = args.release_dir / (portable_asset or f"{stem}-windows-{arch}.zip")
         if not retained.is_file() or file_sha256(retained) != args.retained_package_sha256:
             parser.error("Retained package differs from its expected SHA-256")
-    windows_host = _windows_host_identity() if windows_x86 or upgrade else None
-    if upgrade and windows_host["nativeMachine"] != 0x8664:
+    windows_host = _windows_host_identity() if windows_x86 or windows_upgrade else None
+    if windows_upgrade and windows_host["nativeMachine"] != 0x8664:
         parser.error("The Windows ZIP upgrade witness requires a native x64 host")
     if windows_host is not None and windows_host["nativeMachine"] == 0x014C and not _native_windows_10_x86(windows_host):
         parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
@@ -2412,7 +2448,7 @@ def main() -> int:
         "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
     }
     expected_target = portable_port.target if portable_port is not None else None
-    if windows_x86 or upgrade:
+    if windows_x86 or windows_upgrade:
         expected_target = "i686-pc-windows-msvc" if windows_x86 else "x86_64-pc-windows-msvc"
     if args.verify_profile_ownership or args.capture_public_webui or upgrade:
         from emule_test_harness.paths import get_workspace_output_root
@@ -2477,9 +2513,10 @@ def main() -> int:
             print(json.dumps({**progress, "status": "running"}), file=sys.stderr, flush=True)
             try:
                 if upgrade:
-                    result = _smoke_windows_upgrade(
+                    result = _smoke_portable_upgrade(
                         asset, child, rust_repo=args.rust_repo.resolve(), expected_identity=expected_identity,
-                        old_zip=old_zip, old_sha256=old_sha256, old_source=old_source, old_revision=old_revision,
+                        old_package=old_package, old_sha256=old_sha256, old_source=old_source, old_revision=old_revision,
+                        replace_program=_replace_windows_program if windows_upgrade else _replace_linux_program,
                     )
                 elif universal2:
                     result = smoke(asset, child, expected_identity=expected_identity)
@@ -2539,9 +2576,9 @@ def main() -> int:
         rust_after = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_after.revision != args.expected_source_sha:
             raise RuntimeError("Package smoke Rust checkout changed during validation")
-    if upgrade and (file_sha256(old_zip) != old_sha256 or require_clean_git_source(
-            old_source, label="Windows upgrade baseline source").revision != old_revision):
-        raise RuntimeError("The Windows ZIP upgrade baseline changed during validation")
+    if upgrade and (file_sha256(old_package) != old_sha256 or require_clean_git_source(
+            old_source, label="Upgrade baseline source").revision != old_revision):
+        raise RuntimeError("The upgrade baseline changed during validation")
     machine = platform.machine().lower()
     native_arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     native_os = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}.get(platform.system())
@@ -2550,7 +2587,7 @@ def main() -> int:
                   else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     report = {
-        "schema": "emulebb.rust.windows-profile-upgrade/1" if upgrade else "emulebb.rust.package-smoke/3",
+        "schema": f"emulebb.rust.{args.target_os}-profile-upgrade/1" if upgrade else "emulebb.rust.package-smoke/3",
         "status": "passed", "sourceSha": args.expected_source_sha,
         "harnessSha": harness_before.revision,
         "origin": "github-actions" if hosted else "local-development",
@@ -2558,7 +2595,7 @@ def main() -> int:
                      {"repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
                       "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}.items()} if hosted else None,
         "runtimeExecution": "native" if native else "emulated",
-        **({"guestClass": "windows-x64",
+        **({"guestClass": f"{args.target_os}-x64",
             "job": os.environ.get("GITHUB_JOB") if hosted else None} if upgrade else {}),
         **({"windowsHost": windows_host} if windows_host is not None else {}),
         **({"httpSocketTimeoutSeconds": http_timeout} if http_timeout is not None else {}),
