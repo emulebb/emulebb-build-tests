@@ -172,6 +172,13 @@ def _scratch_device(trace: bytes, capacity: int = _SCRATCH_BYTES) -> str:
     return devices[0].decode("ascii")
 
 
+def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, after: int = 0) -> bytes:
+    try:
+        return console.wait_for_serial(pattern, deadline, after=after)
+    except RuntimeError as error:
+        raise RuntimeError(f"NetBSD guest did not reach the {stage} stage") from error
+
+
 def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int) -> dict:
     after = len(console.raw)
     # gpt create refuses a disk carrying an existing partition table without -f.
@@ -180,7 +187,7 @@ def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int)
         "|| echo EMULEBB_NETBSD_SCRATCH_FAILED gpt\r".encode("ascii")
     )
     partitioned = re.compile(rb"^\r?(?:BSD_GPT_OK|EMULEBB_NETBSD_SCRATCH_FAILED gpt)\r?\n", re.M)
-    trace = console.wait_for_serial(partitioned, deadline, after=after)
+    trace = _wait_for_guest_stage(console, partitioned, deadline, "scratch-partition", after=after)
     if _SCRATCH_OK.search(trace):
         raise RuntimeError("NetBSD could not partition its fresh scratch disk")
     after = len(console.raw)
@@ -190,7 +197,7 @@ def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int)
          "*) echo EMULEBB_NETBSD_SCRATCH_FAILED wedge;; esac\r").encode("ascii")
     )
     wedge = re.compile(rb"^\r?(?:BSD_WEDGE_OK (dk[0-9]{1,2})|EMULEBB_NETBSD_SCRATCH_FAILED wedge)\r?\n", re.M)
-    match = wedge.search(console.wait_for_serial(wedge, deadline, after=after))
+    match = wedge.search(_wait_for_guest_stage(console, wedge, deadline, "scratch-wedge", after=after))
     if match[1] is None:
         raise RuntimeError("NetBSD scratch partition did not register its owned disk wedge")
     partition = match[1].decode("ascii")
@@ -201,7 +208,7 @@ def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int)
          "df -Pk /mnt | awk 'NR==2 {print \"EMULEBB_NETBSD_SCRATCH_OK\",$4}' "
          "|| echo EMULEBB_NETBSD_SCRATCH_FAILED format\r").encode("ascii")
     )
-    result = _SCRATCH_OK.search(console.wait_for_serial(_SCRATCH_OK, deadline, after=after))
+    result = _SCRATCH_OK.search(_wait_for_guest_stage(console, _SCRATCH_OK, deadline, "scratch-mount", after=after))
     if result[1] is None or int(result[1]) < 8 * 1024**2:
         raise RuntimeError("NetBSD scratch filesystem lacks the required writable capacity")
     return {"capacityBytes": capacity, "availableKiB": int(result[1]), "filesystem": "ffs"}
@@ -256,7 +263,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
             console.loader_keyboard("consdev com0\n")
             console.wait_for_serial(_BIOS_PROMPT, deadline)
             console.serial.sendall(b"boot\r")
-        trace = console.wait_for_serial(_LOGIN, deadline)
+        trace = _wait_for_guest_stage(console, _LOGIN, deadline, "serial-login")
         kernel_pattern = _CONSOLE_PREFIX + rb"NetBSD 11\.1 \(" + kernel.encode("ascii") + rb"\)"
         if re.search(kernel_pattern, trace, re.M) is None or _ROOT.search(trace) is None:
             raise RuntimeError("NetBSD serial login lacked the expected native kernel and disk root")
@@ -266,7 +273,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         if args.probe_native_base or data is not None:
             after = len(console.raw)
             console.serial.sendall(b"root\r")
-            shell = console.wait_for_serial(_ROOT_LOGIN, deadline, after=after)
+            shell = _wait_for_guest_stage(console, _ROOT_LOGIN, deadline, "root-shell", after=after)
             if shell.rstrip().endswith(b"Password:"):
                 raise RuntimeError("NetBSD stock image requested a password for root login")
             after = len(console.raw)
@@ -275,7 +282,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                 b"echo EMULEBB_NETBSD_BASE_OK \"$(uname -p)\" \"$(df -Pk / | awk 'NR==2 {print $4}')\" "
                 b"|| echo EMULEBB_NETBSD_BASE_MISSING\r"
             )
-            tools = _BASE_TOOLS.search(console.wait_for_serial(_BASE_TOOLS, deadline, after=after))
+            tools = _BASE_TOOLS.search(_wait_for_guest_stage(console, _BASE_TOOLS, deadline, "base-tools", after=after))
             if tools[1] is None:
                 raise RuntimeError("NetBSD stock image lacks a compiler, archiver or package tool")
             if tools[1].decode("ascii") != machine:
@@ -290,7 +297,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                     "mkdir /mnt/input && mount -rt cd9660 /dev/cd0a /mnt/input && "
                     f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg} || echo EMULEBB_NETBSD_RUST_FAILED media\r"
                 ).encode("ascii"))
-                trace = console.wait_for_serial(_RUST_RESULT, deadline, after=after)
+                trace = _wait_for_guest_stage(console, _RUST_RESULT, deadline, "native-result", after=after)
                 result = _RUST_RESULT.search(trace)
                 if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):
                     raise RuntimeError(f"NetBSD Rust toolchain did not pass: {(result[2] or b'identity').decode('ascii')}")
@@ -357,6 +364,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     scratch = _SCRATCH_OK.search(trace)
     build = _BUILD_DIAGNOSTIC.search(trace)
     build_stages = _BUILD_STAGE.findall(trace)
+    failed_stage = re.fullmatch(r"NetBSD guest did not reach the ([a-z-]+) stage", str(failure))
     receipt = {
         "schema": "emulebb.netbsd.bootable-image-failure/1",
         "status": "failed",
@@ -371,6 +379,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "rustResult": (result[2] or b"passed").decode("ascii") if result is not None else None,
         "buildDiagnostic": build[1].decode("ascii") if build is not None else None,
         "nativeBuildStage": build_stages[-1].decode("ascii") if build_stages else None,
+        "failedGuestStage": failed_stage[1] if failed_stage is not None else None,
     }
     (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
