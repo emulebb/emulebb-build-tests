@@ -14,9 +14,14 @@ echo 'EMULEBB_NETBSD_RUST_STAGE install'
 stage=install
 while read -r digest name; do
     test "$(sha256 -q "$media/$name")" = "$digest"
-    (cd /mnt/dist && tar -xJf "$media/$name")
+    case "$name" in
+        *.tar.xz) (cd /mnt/dist && tar -xJf "$media/$name") ;;
+        *.tar) (cd /mnt/dist && tar -xf "$media/$name") ;;
+        *) exit 1 ;;
+    esac
     (
-        cd "/mnt/dist/${name%.tar.xz}"
+        archive=${name%.xz}
+        cd "/mnt/dist/${archive%.tar}"
         case "$name" in
             rust-std-*) components="rust-std-$target" ;;
             rust-1.98.1-aarch64-*) components=rustc,cargo ;;

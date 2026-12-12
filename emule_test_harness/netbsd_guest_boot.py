@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
@@ -64,15 +66,42 @@ def _rust_disc(source: Path, scratch: Path, architecture: str) -> tuple[Input, s
             if hashlib.file_digest(stream, algorithm).hexdigest() != expected:
                 raise ValueError(f"NetBSD Rust input does not match its published digest: {name}")
         files[name] = path
-    hashes = {name: file_sha256(path) for name, path in files.items()}
     checksums = scratch / "checksums.txt"
-    checksums.write_text("".join(f"{digest} {name}\n" for name, digest in hashes.items()), encoding="ascii", newline="\n")
     script = Path(__file__).resolve().parents[1] / "scripts/netbsd-toolchain-guest.sh"
-    files.update({"checksums.txt": checksums, "guest.sh": script})
-    hashes.update({"checksums.txt": file_sha256(checksums), "guest.sh": file_sha256(script)})
     iso = scratch / "netbsd-rust.iso"
-    _assemble(iso, f"netbsd-{architecture}", files, hashes, volume="EMULENETBSD")
-    return Input(iso, file_sha256(iso)), hashes["checksums.txt"]
+    with TemporaryDirectory(prefix=".netbsd-rust-", dir=scratch) as temporary:
+        if architecture == "arm64":
+            staged = {}
+            for name, path in files.items():
+                output = Path(temporary) / name.removesuffix(".xz")
+                _stage_arm64_rust_archive(path, output)
+                staged[output.name] = output
+            files = staged
+        hashes = {name: file_sha256(path) for name, path in files.items()}
+        checksums.write_text("".join(f"{digest} {name}\n" for name, digest in hashes.items()), encoding="ascii", newline="\n")
+        files.update({"checksums.txt": checksums, "guest.sh": script})
+        hashes.update({"checksums.txt": file_sha256(checksums), "guest.sh": file_sha256(script)})
+        _assemble(iso, f"netbsd-{architecture}", files, hashes, volume="EMULENETBSD")
+        return Input(iso, file_sha256(iso)), hashes["checksums.txt"]
+
+
+def _stage_arm64_rust_archive(source: Path, output: Path) -> None:
+    """Keep the installer metadata and required components of a verified upstream tar."""
+    root = source.name.removesuffix(".tar.xz")
+    components = {"rust-std-aarch64-unknown-netbsd"} if root.startswith("rust-std-") else {"rustc", "cargo"}
+    with tarfile.open(source, "r|xz") as original, tarfile.open(output, "x:") as selected:
+        for member in original:
+            top, _, rest = member.name.partition("/")
+            if top != root:
+                raise ValueError("NetBSD toolchain archive has an unexpected installer root")
+            part, _, file = rest.partition("/")
+            if rest and part not in components and (file or member.isdir()):
+                continue
+            if member.isfile():
+                with original.extractfile(member) as stream:
+                    selected.addfile(member, stream)
+            else:
+                selected.addfile(member)
 
 
 def _scratch_device(trace: bytes) -> str:

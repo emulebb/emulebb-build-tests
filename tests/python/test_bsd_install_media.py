@@ -7,8 +7,24 @@ import pytest
 
 from emule_test_harness import bsd_install_media as media
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
-from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _scratch_device
+from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _scratch_device, _stage_arm64_rust_archive
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
+
+
+def test_netbsd_arm64_stages_installer_and_only_required_compiler_components(tmp_path):
+    root = "rust-1.98.1-aarch64-unknown-netbsd"
+    original = tmp_path / (root + ".tar.xz")
+    output = tmp_path / (root + ".tar")
+    with tarfile.open(original, "x:xz") as archive:
+        for path in ("install.sh", "rustc/bin/rustc", "cargo/bin/cargo", "llvm-tools/bin/llvm-ar"):
+            data = path.encode()
+            member = tarfile.TarInfo(f"{root}/{path}")
+            member.size = len(data)
+            archive.addfile(member, BytesIO(data))
+    _stage_arm64_rust_archive(original, output)
+    with tarfile.open(output) as archive:
+        assert archive.getnames() == [f"{root}/{path}" for path in ("install.sh", "rustc/bin/rustc", "cargo/bin/cargo")]
+        assert archive.extractfile(f"{root}/rustc/bin/rustc").read() == b"rustc/bin/rustc"
 
 
 def test_openbsd_sealed_media_uses_a_git_commit_and_separate_sha256_digests(tmp_path):
