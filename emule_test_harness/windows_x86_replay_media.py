@@ -72,10 +72,16 @@ def _verify_package_origin(manifest: dict, workflow: dict | None) -> None:
         raise ValueError("Windows x86 manifest producer differs from the selected origin and workflow")
 
 
-def _write_iso(files: dict[str, Path], hashes: dict[str, str], staging: Path) -> None:
+def load_iso_writer():
+    """Check the pinned host ISO dependency without staging guest media."""
     from pycdlib import PyCdlib
 
-    image = PyCdlib()
+    return PyCdlib
+
+
+def _write_iso(files: dict[str, Path], hashes: dict[str, str], staging: Path) -> None:
+    iso_writer = load_iso_writer()
+    image = iso_writer()
     image.new(joliet=3, vol_ident="EMULEBB_X86_QA")
     try:
         for name, path in files.items():

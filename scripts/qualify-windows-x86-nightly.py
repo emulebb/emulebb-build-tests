@@ -23,7 +23,7 @@ from emule_test_harness.mechanical_guest_volume import (  # noqa: E402
 )
 from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root  # noqa: E402
 from emule_test_harness.rust_local_ed2k import file_sha256  # noqa: E402
-from emule_test_harness.windows_x86_replay_media import GUEST_TOOLS  # noqa: E402
+from emule_test_harness.windows_x86_replay_media import GUEST_TOOLS, load_iso_writer  # noqa: E402
 
 
 def pinned_bundle(repo: Path, revision: str, destination: Path, *, ref: str = "HEAD", log=None) -> None:
@@ -97,6 +97,10 @@ def main() -> int:
     parser.add_argument("--operator-inputs", type=Path, help="Operator-local JSON map for a published ZIP replay.")
     parser.add_argument("--preflight", action="store_true", help="Verify published replay inputs without staging a guest.")
     args = parser.parse_args()
+    try:
+        load_iso_writer()
+    except ImportError:
+        parser.error("Install scripts/windows-x86-replay/host-requirements.txt in the replay host interpreter")
     output = get_workspace_output_root().resolve(strict=True)
     report = args.report_dir.resolve()
     if report == output or not report.is_relative_to(output):
