@@ -14,6 +14,7 @@ from zipfile import ZipFile
 import pytest
 
 from emule_test_harness import profile_import_job as module
+from emule_test_harness import rust_client, rust_shared_library_io
 
 
 @pytest.fixture
@@ -54,7 +55,7 @@ def quiet_roots(monkeypatch):
 @pytest.mark.native
 @pytest.mark.skipif(os.name != "nt", reason="packaged Windows profile import")
 @pytest.mark.parametrize("flavor", ["stock", "mfc"])
-@pytest.mark.parametrize("source_schema", [None, 149], ids=["current", "schema-149"])
+@pytest.mark.parametrize("source_schema", [None, 149, 147], ids=["current", "schema-149", "published-nightly"])
 def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path, flavor, source_schema):
     if package := os.environ.get("EMULEBB_IMPORT_TEST_WINDOWS_ZIP"):
         binary = tmp_path / "emulebb-rust.exe"
@@ -65,6 +66,9 @@ def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path,
         binary = Path(executable).resolve(strict=True)
     else:
         pytest.skip("Set EMULEBB_IMPORT_TEST_WINDOWS_ZIP or EMULEBB_IMPORT_TEST_BINARY to a stable-channel build")
+    previous = os.environ.get("EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP") if source_schema == 147 else None
+    if source_schema == 147 and not previous:
+        pytest.skip("Set EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP to the published schema-147 build")
     importer = Path(__file__).resolve().parents[2] / "scripts/import-emule-profile.py"
     fixture = tmp_path / "fixture"
     generated = module.audit.create_import_fixture(fixture)
@@ -83,19 +87,35 @@ def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path,
 
     destination = tmp_path / "destination"
     prefix = [str(binary), "--profile", str(destination)]
-    module.audit.run_json(prefix + ["import", "prepare-profile"], 60)
-    subprocess.run(prefix + ["settings", "set", "network.nickname", "Before import"],
+    settings = "emulebb-rust-settings.toml"
+    if previous:
+        old_binary = tmp_path / "previous-nightly.exe"
+        destination.mkdir()
+        with ZipFile(previous) as archive:
+            with archive.open("emulebb-rust/emulebb-rust.exe") as member, old_binary.open("xb") as target:
+                shutil.copyfileobj(member, target)
+            (destination / settings).write_bytes(archive.read(f"emulebb-rust/{settings}"))
+        setup = [str(old_binary), "--profile", str(destination)]
+    else:
+        module.audit.run_json(prefix + ["import", "prepare-profile"], 60)
+        setup = prefix
+    subprocess.run(setup + ["settings", "set", "network.nickname", "Before import"],
                    capture_output=True, text=True, timeout=60, check=True)
     database = destination / module.RUST_PROFILE_METADATA_FILE
-    settings = "emulebb-rust-settings.toml"
     original_settings = (destination / settings).read_bytes()
     with closing(sqlite3.connect(database)) as db:
         profile_id = db.execute("SELECT uuid FROM profile").fetchone()[0]
-        schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
+        initial_schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
+        if previous:
+            assert initial_schema == 147
+            with db:
+                db.execute("""INSERT INTO download_job_outcomes
+                              (job_id, ed2k_hash, expected_size_bytes, outcome, outcome_at_s)
+                              VALUES (1, zeroblob(16), 1024, 'cancelled', 1)""")
         if source_schema == 149:
             # Schema 150 only added profile_compatibility. Reconstruct the exact
             # previous table layout before testing this migration.
-            assert schema == 150, "update the upgrade fixture for the new schema"
+            assert initial_schema == 150, "update the upgrade fixture for the new schema"
             db.executescript("DROP TABLE profile_compatibility; UPDATE metadata_schema SET schema_version = 149;")
 
     config = tmp_path / "import.toml"
@@ -127,7 +147,11 @@ target = {json.dumps(str(media))}
     assert report["counts"]["download_jobs"] == 0
     assert (destination / settings).read_bytes() == original_settings
     with closing(module.audit.open_profile_snapshot(destination)) as db:
-        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (schema,)
+        schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
+        if previous:
+            assert schema >= 150
+        else:
+            assert schema == initial_schema
         assert db.execute("SELECT stable_schema, nightly_backup_id FROM profile_compatibility").fetchone() == (
             schema, None,
         )
@@ -139,6 +163,12 @@ target = {json.dumps(str(media))}
         root, = db.execute("""SELECT p.display_path FROM shared_directory_roots s
                             JOIN local_paths p ON s.path_id=p.id WHERE s.enabled=1""").fetchone()
         assert Path(root).samefile(media)
+        if previous:
+            assert db.execute(
+                "SELECT outcome, cancelled_aich_root FROM download_job_outcomes WHERE job_id=1"
+            ).fetchone() == ("cancelled", None)
+            indexes = {row[1] for row in db.execute("PRAGMA index_list(download_jobs)")}
+            assert {"download_jobs_live_storage_identity_idx", "download_jobs_live_storage_marker_idx"} <= indexes
     backups = list(destination.glob(".emulebb-upgrade-*/backup"))
     if source_schema is None:
         assert backups == []
@@ -148,6 +178,57 @@ target = {json.dumps(str(media))}
         with closing(module.audit.open_profile_snapshot(backup)) as db:
             assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source_schema,)
             assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
+        if previous:
+            restored = tmp_path / "restored"
+            restored.mkdir()
+            for name in (module.RUST_PROFILE_METADATA_FILE, settings):
+                shutil.copyfile(backup / name, restored / name)
+            old = [str(old_binary), "--profile", str(restored)]
+            result = subprocess.run(old + ["settings", "get", "network.nickname"],
+                                    capture_output=True, text=True, timeout=60, check=True)
+            assert result.stdout.strip() == "Before import"
+            if flavor == "stock":
+                check_startup_after_repair(binary, restored, old, original_settings, schema)
+
+
+def check_startup_after_repair(binary, profile, old, original_settings, schema):
+    interface_key = "network.p2p.bindInterface"
+    subprocess.run(old + ["settings", "set", interface_key, "   "],
+                   capture_output=True, text=True, timeout=60, check=True)
+    report = subprocess.run([str(binary), "--profile", str(profile), "import", "prepare-profile"],
+                            capture_output=True, text=True, timeout=60)
+    assert report.returncode != 0
+    assert "repair the reported setting with the previous build" in report.stderr
+    assert interface_key in report.stderr
+    bootstrap = profile / "emulebb-rust-settings.toml"
+    assert bootstrap.read_bytes() == original_settings
+    with closing(module.audit.open_profile_snapshot(profile)) as db:
+        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (147,)
+        assert db.execute(
+            "SELECT json_extract(overrides_json, '$.network.p2p.bindInterface') FROM app_settings"
+        ).fetchone() == ("   ",)
+
+    subprocess.run(old + ["settings", "reset", interface_key],
+                   capture_output=True, text=True, timeout=60, check=True)
+    for key in ("network.ed2kEnabled", "network.kadEnabled"):
+        subprocess.run(old + ["settings", "set", key, "false"],
+                       capture_output=True, text=True, timeout=60, check=True)
+    port = rust_shared_library_io.choose_loopback_port()
+    api_key = rust_shared_library_io.API_KEY
+    bootstrap.write_text(f'[rest]\nbind_addr = "127.0.0.1:{port}"\napi_key = "{api_key}"\n', encoding="utf-8")
+    client = rust_shared_library_io.RestClient(f"http://127.0.0.1:{port}/api/v1", api_key)
+    with (profile.parent / "upgrade-startup.log").open("w", encoding="utf-8") as log:
+        process = rust_client.spawn_rust_daemon(binary, profile, output_handle=log)
+        try:
+            rust_shared_library_io.wait_for_rest(client, process, 60.0)
+        finally:
+            shutdown = rust_shared_library_io.stop_daemon(process, client)
+    assert shutdown == {"method": "rest", "exitCode": 0}
+    with closing(module.audit.open_profile_snapshot(profile)) as db:
+        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (schema,)
+        assert db.execute("SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings").fetchone() == (
+            "Before import",
+        )
 
 
 def test_job_resolves_relative_paths_without_workspace(job, quiet_roots, monkeypatch):
