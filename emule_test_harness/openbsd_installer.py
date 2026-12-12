@@ -33,7 +33,7 @@ _SINGLE_USER = re.compile(rb"Enter pathname of shell or RETURN for sh")
 _NATIVE_ROOT = re.compile(rb"^\r?/dev/sd0a(?: \([0-9a-f]+\.a\))? on / type ffs\b", re.M)
 _NATIVE_SYSTEM = re.compile(rb"^\r?OpenBSD 8\.0 amd64\r?$", re.M)
 _TOOLCHAIN_RESULT = re.compile(
-    rb"^\r?EMULEBB_OPENBSD_TOOLCHAIN_(OK 1\.98\.1 (?:x86_64|aarch64)-unknown-openbsd 3\.14\.7|FAILED [a-z]+)\r?$",
+    rb"^\r?EMULEBB_OPENBSD_TOOLCHAIN_(OK 1\.98\.1 (?:x86_64|aarch64)-unknown-openbsd 3\.14\.7|FAILED [a-z]{1,24})\r?$",
     re.M,
 )
 _INSTALL_RESULT = re.compile(
@@ -118,7 +118,7 @@ class InstallerConsole:
             self.qmp("human-monitor-command", **{"command-line": f"sendkey {name} 30"})
             sleep(0.06)
 
-    def wait_for_loader(self, deadline: float) -> None:
+    def wait_for_loader(self, deadline: float, pattern: re.Pattern = _LOADER) -> None:
         # SeaBIOS and the amd64 loader share the standard 80x25 VGA text area.
         # Poll the actual prompt before switching the loader to COM0.
         while monotonic() < deadline:
@@ -128,7 +128,7 @@ class InstallerConsole:
                 raise RuntimeError("OpenBSD installer returned a partial VGA text buffer")
             characters = data[::2]
             text = b"\n".join(characters[index:index + 80].rstrip(b" \0") for index in range(0, 2000, 80))
-            if _LOADER.search(text):
+            if pattern.search(text):
                 return
             sleep(0.25)
         raise RuntimeError("OpenBSD installer did not show its VGA boot prompt")
@@ -154,7 +154,8 @@ class InstallerConsole:
 
 @contextmanager
 def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str,
-                 input_cd: Input | None = None, firmware: tuple[Input, Path] | None = None):
+                 input_cd: Input | None = None, firmware: tuple[Input, Path] | None = None,
+                 virtio_block: bool = False, memory_mib: int = 768):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
           (directory / "qemu.log").open("xb") as log, (directory / "serial.log").open("xb", buffering=0) as serial_log):
@@ -163,7 +164,7 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
         listener.settimeout(10)
         port = listener.getsockname()[1]
         machine = "q35" if firmware is None else "virt,gic-version=3"
-        command = [str(qemu.path), "-machine", machine, "-accel", accelerator, "-m", "768", "-smp", "1",
+        command = [str(qemu.path), "-machine", machine, "-accel", accelerator, "-m", str(memory_mib), "-smp", "1",
                    "-display", "none", "-monitor", "none", "-qmp", "stdio", "-nic", "none",
                    "-chardev", f"socket,id=installer,host=127.0.0.1,port={port}", "-serial", "chardev:installer",
                    "-no-reboot"]
@@ -176,12 +177,15 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
                             "-drive", f"if=pflash,unit=1,format=raw,file={_qemu_path(variables)}"])
         if iso is not None and firmware is None:
             command.extend(["-cdrom", str(iso.path)])
-        if disk is not None or firmware is not None:
+        if (disk is not None and not virtio_block) or (firmware is not None and iso is not None) or input_cd is not None:
             command.extend(["-device", "virtio-scsi-pci,id=bsd-scsi"])
         if disk is not None:
             first = ",bootindex=1" if iso is None and firmware is not None else ""
+            disk_device = "virtio-blk-device,drive=bsd" if virtio_block else "scsi-hd,drive=bsd,bus=bsd-scsi.0"
             command.extend(["-drive", f"if=none,id=bsd,format=qcow2,file={_qemu_path(disk)}",
-                            "-device", f"scsi-hd,drive=bsd,bus=bsd-scsi.0{first}"])
+                            "-device", f"{disk_device}{first}"])
+            if virtio_block:
+                command.extend(["-device", "virtio-rng-pci"])
         if iso is not None and firmware is not None:
             command.extend(["-drive", f"if=none,id=installer-cd,format=raw,media=cdrom,readonly=on,file={_qemu_path(iso.path)}",
                             "-device", "scsi-cd,drive=installer-cd,bus=bsd-scsi.0,bootindex=1"])
@@ -284,8 +288,9 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     "|| echo EMULEBB_OPENBSD_TOOLCHAIN_FAILED mount\r"
                 ).encode("ascii"))
                 receipt = console.wait_for_serial(_TOOLCHAIN_RESULT, deadline, after=after)
-                if _TOOLCHAIN_RESULT.search(receipt)[1] != f"OK 1.98.1 {rust_host} 3.14.7".encode("ascii"):
-                    raise RuntimeError("OpenBSD native toolchain did not install and execute")
+                observed = _TOOLCHAIN_RESULT.search(receipt)[1].decode("ascii")
+                if observed != f"OK 1.98.1 {rust_host} 3.14.7":
+                    raise RuntimeError(f"OpenBSD native toolchain returned {observed}")
             console.serial.sendall(b"halt -p\r")
             console.wait_for_serial(re.compile(rb"syncing disks.*done|The operating system has halted", re.I), deadline)
             if console.process.wait(timeout=20) != 0:
@@ -328,10 +333,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     if toolchain is not None:
         state, detail = toolchain[1].split(b" ", 1)
         known["toolchain"] = "passed" if state == b"OK" else "failed"
-        if state == b"FAILED" and detail in {
-            b"setup", b"mount", b"identity", b"packages", b"compiler",
-            b"rustversion", b"rusthost", b"cargoversion", b"python", b"workdir", b"link", b"execute",
-        }:
+        if state == b"FAILED":
             known["toolchainFailureStage"] = detail.decode("ascii")
     record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
               "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}
