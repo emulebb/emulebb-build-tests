@@ -95,7 +95,7 @@ def test_hosted_mode_requires_the_exact_clean_nightly_run_and_attempt(inputs, mo
     payload.update(origin="github-actions", channel="nightly", workflow={**context, "runAttempt": "1"})
     manifest.write_text(json.dumps(payload), encoding="utf-8")
     args.manifest_sha256 = file_sha256(manifest)
-    with pytest.raises(ValueError, match="exact Nightly archive from this workflow run and attempt"):
+    with pytest.raises(ValueError, match="exact release archive from this workflow run and attempt"):
         stage_fixture(args)
     assert not args.output.exists()
     payload["workflow"] = context
@@ -116,7 +116,7 @@ def test_retained_hosted_package_keeps_producer_identity_and_local_scope(inputs)
     payload.update(origin="github-actions", channel="nightly", workflow={**context, "runId": "101"})
     manifest.write_text(json.dumps(payload), encoding="utf-8")
     args.manifest_sha256 = file_sha256(manifest)
-    with pytest.raises(ValueError, match="exact Nightly archive from this workflow run and attempt"):
+    with pytest.raises(ValueError, match="exact release archive from this workflow run and attempt"):
         stage_fixture(args)
     payload["workflow"] = context
     manifest.write_text(json.dumps(payload), encoding="utf-8")
