@@ -15,6 +15,7 @@ stage=install
 while read -r digest name; do
     test "$(sha256 -q "$media/$name")" = "$digest"
     case "$name" in
+        packages/*.tgz|pkgsrc-inputs.json) continue ;;
         *.tar.xz) (cd /mnt/dist && tar -xJf "$media/$name") ;;
         *.tar) (cd /mnt/dist && tar -xf "$media/$name") ;;
         *) exit 1 ;;
@@ -53,4 +54,32 @@ printf 'fn main() { println!("netbsd-native-probe"); }\n' > /mnt/proof/src/main.
 (cd /mnt/proof && CARGO_HOME=/mnt/cargo cargo build --offline)
 stage=execute
 test "$(/mnt/proof/target/debug/native-probe)" = netbsd-native-probe
+
+if test -f "$media/pkgsrc-inputs.json"; then
+    stage=pkgsrc
+    echo 'EMULEBB_NETBSD_RUST_STAGE pkgsrc'
+    mkdir -p /usr/pkg /mnt/pkg /mnt/pkgdb
+    mount -t null /mnt/pkg /usr/pkg
+    while read -r digest name; do
+        case "$name" in
+            packages/*.tgz) PKG_PATH="$media/packages" pkg_add -K /mnt/pkgdb "$media/$name" ;;
+        esac
+    done < "$media/checksums.txt"
+    LD_LIBRARY_PATH=/usr/pkg/lib /usr/pkg/bin/python3.14 -B - <<'PY'
+import jsonschema
+import psutil
+from pydantic import create_model
+import sqlite3
+import sys
+import yaml
+
+assert sys.version_info[:3] == (3, 14, 7)
+fixture = yaml.safe_load("ok: true")
+assert create_model("Probe", ok=(bool, ...)).model_validate(fixture).ok
+jsonschema.validate(fixture, {"type": "object"})
+assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)
+assert psutil.Process().is_running()
+PY
+    umount /usr/pkg
+fi
 printf 'EMULEBB_NETBSD_RUST_OK %s\n' "$target"

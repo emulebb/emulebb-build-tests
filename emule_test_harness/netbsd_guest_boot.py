@@ -57,7 +57,38 @@ _RUST_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_RUST_(?:OK ((?:x86_64|aarch64)-unknown-netbsd)|FAILED ([a-z]+))\r?\n", re.M)
 
 
-def _rust_disc(source: Path, scratch: Path, architecture: str) -> tuple[Input, str]:
+def _pkgsrc_files(authority: Input, architecture: str) -> dict[str, Path]:
+    receipt = _pinned_document(authority)
+    if (receipt.get("schema"), receipt.get("status"), receipt.get("packageArchitecture"),
+            receipt.get("guestOsVersion"), receipt.get("packageSeries"), receipt.get("pythonVersion")) != (
+                "emulebb.netbsd.pkgsrc-build-inputs/1", "verified", _IMAGES[architecture][2], "11.1",
+                "11.0_2026Q3", "3.14.7",
+            ):
+        raise ValueError("Select the reviewed NetBSD 11.1 pkgsrc closure for this CPU")
+    packages = receipt.get("packagesInInstallOrder")
+    if not isinstance(packages, list) or not 1 <= len(packages) <= 48:
+        raise ValueError("NetBSD pkgsrc inventory exceeds its allowed size")
+    files = {}
+    for package in packages:
+        name = package.get("file") if isinstance(package, dict) else None
+        if not isinstance(name, str) or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,100}\.tgz", name) is None:
+            raise ValueError("NetBSD pkgsrc package name is invalid")
+        path = authority.path.parent / "All" / name
+        member = f"packages/{name}"
+        if (member in files or path.resolve(strict=True) != path or not path.is_file()
+                or type(package.get("sizeBytes")) is not int
+                or not 0 < path.stat().st_size == package["sizeBytes"] <= 128 * 1024**2):
+            raise ValueError("NetBSD pkgsrc package differs from the reviewed inventory")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha512").hexdigest() != package.get("sha512"):
+                raise ValueError("NetBSD pkgsrc package differs from its published SHA-512")
+        files[member] = path
+    if "packages/python314-3.14.7.tgz" not in files:
+        raise ValueError("NetBSD pkgsrc media must include the pinned Python interpreter")
+    return files
+
+
+def _rust_disc(source: Path, scratch: Path, architecture: str, pkgsrc: Input | None = None) -> tuple[Input, str]:
     files = {}
     for name, algorithm, expected in _RUST_INPUTS[architecture]:
         path = source / name
@@ -78,7 +109,12 @@ def _rust_disc(source: Path, scratch: Path, architecture: str) -> tuple[Input, s
                 _stage_arm64_rust_archive(path, output)
                 staged[output.name] = output
             files = staged
+        if pkgsrc is not None:
+            files.update(_pkgsrc_files(pkgsrc, architecture))
+            files["pkgsrc-inputs.json"] = pkgsrc.path
         hashes = {name: file_sha256(path) for name, path in files.items()}
+        if pkgsrc is not None and hashes["pkgsrc-inputs.json"] != pkgsrc.digest:
+            raise ValueError("NetBSD pkgsrc receipt changed during media staging")
         checksums.write_text("".join(f"{digest} {name}\n" for name, digest in hashes.items()), encoding="ascii", newline="\n")
         files.update({"checksums.txt": checksums, "guest.sh": script})
         hashes.update({"checksums.txt": file_sha256(checksums), "guest.sh": file_sha256(script)})
@@ -174,7 +210,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         data = scratch / "netbsd-data.qcow2"
         subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", str(data), str(_SCRATCH_BYTES)],
                        check=True, capture_output=True, timeout=20)
-    media_input, checksums = _rust_disc(args.rust_input_dir, scratch, args.architecture) if args.rust_input_dir else (None, None)
+    media_input, checksums = _rust_disc(args.rust_input_dir, scratch, args.architecture, args.pkgsrc) if args.rust_input_dir else (None, None)
     firmware = None
     if args.architecture == "arm64":
         shutil.copyfile(args.firmware_vars.path, variables)
@@ -227,6 +263,9 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                     raise RuntimeError(f"NetBSD Rust toolchain did not pass: {(result[2] or b'identity').decode('ascii')}")
                 rust = {"version": "1.98.1", "host": result[1].decode("ascii"), "nativeLinkAndExecution": True,
                         "isoSha256": media_input.digest, "checksumsSha256": checksums}
+                if args.pkgsrc is not None:
+                    rust["pkgsrc"] = {"inputsSha256": args.pkgsrc.digest, "pythonVersion": "3.14.7",
+                                      "dependencyImportsVerified": True}
             after = len(console.raw)
             unmount = b"umount /mnt/input && " if media_input is not None else b""
             console.serial.sendall(unmount + b"umount /mnt && echo BSD_SCRATCH_UNMOUNTED\r")
@@ -263,7 +302,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     with path.open("rb") as stream:
         raw = stream.read(1024**2)
     trace = _clean_console(raw)
-    stages = re.findall(rb"^\r?EMULEBB_NETBSD_RUST_STAGE (install|tools|link)\r?\n", trace, re.M)
+    stages = re.findall(rb"^\r?EMULEBB_NETBSD_RUST_STAGE (install|tools|link|pkgsrc)\r?\n", trace, re.M)
     result = _RUST_RESULT.search(trace)
     scratch = _SCRATCH_OK.search(trace)
     receipt = {
@@ -294,6 +333,8 @@ def main() -> None:
     parser.add_argument("--probe-scratch", action="store_true", help="Verify a fresh writable guest build disk.")
     parser.add_argument("--rust-input-dir", type=lambda path: Path(path).resolve(strict=True),
                         help="Install and verify the pinned native Rust archives in this output directory.")
+    parser.add_argument("--pkgsrc", nargs=2, metavar=("PATH", "SHA256"),
+                        help="Install and verify the pinned native Python build prerequisites.")
     args = parser.parse_args()
     try:
         upper_deadline = 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
@@ -318,6 +359,10 @@ def main() -> None:
                 raise ValueError("Select retained Rust inputs below workspace output")
             if find_spec("pycdlib") is None:
                 raise ValueError("NetBSD Rust media requires the pinned pycdlib dependency")
+        if args.pkgsrc is not None:
+            args.pkgsrc = Input.read(args.pkgsrc)
+            if args.rust_input_dir is None or not args.pkgsrc.path.is_relative_to(output):
+                raise ValueError("Select NetBSD Rust inputs and the pkgsrc manifest below workspace output")
         volume = configured_volume(required=True)
         directory = args.report_dir.resolve()
         if (directory == output or not directory.is_relative_to(output)

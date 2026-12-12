@@ -7,7 +7,7 @@ import pytest
 
 from emule_test_harness import bsd_install_media as media
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
-from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _scratch_device, _stage_arm64_rust_archive
+from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _pkgsrc_files, _scratch_device, _stage_arm64_rust_archive
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
 
 
@@ -25,6 +25,27 @@ def test_netbsd_arm64_stages_installer_and_only_required_compiler_components(tmp
     with tarfile.open(output) as archive:
         assert archive.getnames() == [f"{root}/{path}" for path in ("install.sh", "rustc/bin/rustc", "cargo/bin/cargo")]
         assert archive.extractfile(f"{root}/rustc/bin/rustc").read() == b"rustc/bin/rustc"
+
+
+def test_netbsd_pkgsrc_readback_uses_selected_cpu_and_sha512(tmp_path):
+    filename = "python314-3.14.7.tgz"
+    package = tmp_path / "All" / filename
+    package.parent.mkdir()
+    package.write_bytes(b"first")
+    receipt = {"schema": "emulebb.netbsd.pkgsrc-build-inputs/1", "status": "verified",
+               "packageArchitecture": "aarch64", "guestOsVersion": "11.1", "packageSeries": "11.0_2026Q3",
+               "pythonVersion": "3.14.7", "packagesInInstallOrder": [
+                   {"file": filename, "sizeBytes": 5, "sha512": hashlib.sha512(b"first").hexdigest()},
+               ]}
+    manifest = tmp_path / "receipt.json"
+    manifest.write_bytes(json.dumps(receipt).encode())
+    authority = Input(manifest, hashlib.sha256(manifest.read_bytes()).hexdigest())
+    assert _pkgsrc_files(authority, "arm64") == {f"packages/{filename}": package}
+    with pytest.raises(ValueError, match="for this CPU"):
+        _pkgsrc_files(authority, "x64")
+    package.write_bytes(b"other")
+    with pytest.raises(ValueError, match="published SHA-512"):
+        _pkgsrc_files(authority, "arm64")
 
 
 def test_openbsd_sealed_media_uses_a_git_commit_and_separate_sha256_digests(tmp_path):
