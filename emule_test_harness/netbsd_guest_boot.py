@@ -184,6 +184,7 @@ def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, afte
 
 
 def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int) -> dict:
+    partition_deadline = min(deadline, monotonic() + 120)
     after = len(console.raw)
     # gpt create refuses a disk carrying an existing partition table without -f.
     console.serial.sendall(
@@ -191,17 +192,22 @@ def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int)
         "|| echo EMULEBB_NETBSD_SCRATCH_FAILED gpt\r".encode("ascii")
     )
     partitioned = re.compile(rb"^\r?(?:BSD_GPT_OK|EMULEBB_NETBSD_SCRATCH_FAILED gpt)\r?\n", re.M)
-    trace = _wait_for_guest_stage(console, partitioned, deadline, "scratch-partition", after=after)
+    trace = _wait_for_guest_stage(console, partitioned, partition_deadline, "scratch-partition", after=after)
     if _SCRATCH_OK.search(trace):
         raise RuntimeError("NetBSD could not partition its fresh scratch disk")
     after = len(console.raw)
+    console.serial.sendall(b"echo EMULEBB_NETBSD_SHELL_READY\r")
+    _wait_for_guest_stage(console, _SHELL_READY, partition_deadline, "scratch-prompt", after=after)
+    after = len(console.raw)
     console.serial.sendall(
-        (f"w=$(dkctl {device} listwedges | awk '$2==\"emulebb-scratch,\" {{sub(/:$/,\"\",$1); print $1}}'); "
-         "case \"$w\" in dk[0-9]|dk[0-9][0-9]) echo BSD_WEDGE_OK \"$w\";; "
-         "*) echo EMULEBB_NETBSD_SCRATCH_FAILED wedge;; esac\r").encode("ascii")
+        (f"(i=0; while [ \"$i\" -lt 30 ]; do w=$(dkctl {device} listwedges | "
+         "awk '$2==\"emulebb-scratch,\" {sub(/:$/,\"\",$1); print $1}'); "
+         "case \"$w\" in dk[0-9]|dk[0-9][0-9]) echo BSD_WEDGE_OK \"$w\"; exit 0;; esac; "
+         "i=$((i+1)); sleep 1; done; echo EMULEBB_NETBSD_SCRATCH_FAILED wedge)\r").encode("ascii")
     )
     wedge = re.compile(rb"^\r?(?:BSD_WEDGE_OK (dk[0-9]{1,2})|EMULEBB_NETBSD_SCRATCH_FAILED wedge)\r?\n", re.M)
-    match = wedge.search(_wait_for_guest_stage(console, wedge, deadline, "scratch-wedge", after=after))
+    wedge_deadline = min(deadline, monotonic() + 90)
+    match = wedge.search(_wait_for_guest_stage(console, wedge, wedge_deadline, "scratch-wedge", after=after))
     if match[1] is None:
         raise RuntimeError("NetBSD scratch partition did not register its owned disk wedge")
     partition = match[1].decode("ascii")
@@ -261,11 +267,12 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                       firmware=firmware, virtio_block=firmware is not None, memory_mib=4096, data_disk=data,
                       input_cd=media_input, cpu_count=2 if args.source_inputs else 1, return_disk=return_disk) as console:
         if firmware is None:
-            console.wait_for_loader(deadline, _BIOS_MENU)
+            bios_deadline = min(deadline, monotonic() + 180)
+            console.wait_for_loader(bios_deadline, _BIOS_MENU)
             console.loader_keyboard(" 3")
-            console.wait_for_loader(deadline, _BIOS_PROMPT)
+            console.wait_for_loader(bios_deadline, _BIOS_PROMPT)
             console.loader_keyboard("consdev com0\n")
-            console.wait_for_serial(_BIOS_PROMPT, deadline)
+            _wait_for_guest_stage(console, _BIOS_PROMPT, bios_deadline, "bios-serial")
             console.serial.sendall(b"boot\r")
         trace = _wait_for_guest_stage(console, _LOGIN, deadline, "serial-login")
         kernel_pattern = _CONSOLE_PREFIX + rb"NetBSD 11\.1 \(" + kernel.encode("ascii") + rb"\)"

@@ -80,8 +80,10 @@ def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path,
 
 def test_netbsd_serial_deadline_retains_the_guest_stage():
     console = object.__new__(openbsd_installer.InstallerConsole)
+    console.raw = bytearray(b"EMULEBB_NETBSD_SHELL_READY\r\n")
+    assert _wait_for_guest_stage(console, _SHELL_READY, 0, "root-ready") == bytes(console.raw)
     with pytest.raises(RuntimeError, match="NetBSD guest did not reach the root-ready stage") as failure:
-        _wait_for_guest_stage(console, _SHELL_READY, 0, "root-ready")
+        _wait_for_guest_stage(console, _SHELL_READY, 0, "root-ready", after=len(console.raw))
     assert isinstance(failure.value.__cause__, TimeoutError)
 
 

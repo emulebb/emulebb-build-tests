@@ -177,6 +177,8 @@ class InstallerConsole:
         raise RuntimeError("OpenBSD installer did not show its VGA boot prompt")
 
     def wait_for_serial(self, pattern: re.Pattern, deadline: float, *, after: int = 0) -> bytes:
+        if pattern.search(_clean_console(bytes(self.raw[after:]))):
+            return _clean_console(bytes(self.raw))
         while monotonic() < deadline:
             self.serial.settimeout(min(0.5, max(0.01, deadline - monotonic())))
             try:
