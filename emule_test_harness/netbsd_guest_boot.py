@@ -18,7 +18,10 @@ from time import monotonic
 
 from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_upgrade, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
-from .openbsd_installer import InstallerCleanupError, _RETURN_BYTES, _clean_console, _read_native_return, _start_guest
+from .openbsd_installer import (
+    InstallerCleanupError, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _clean_console, _read_native_return,
+    _start_guest,
+)
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
 from .portable_guest_replay import Input, _pinned_document
@@ -352,6 +355,8 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     packages = re.findall(rb"^\r?EMULEBB_NETBSD_PKG ([a-zA-Z0-9_.+-]{1,110}\.tgz)\r?\n", trace, re.M)
     result = _RUST_RESULT.search(trace)
     scratch = _SCRATCH_OK.search(trace)
+    build = _BUILD_DIAGNOSTIC.search(trace)
+    build_stages = _BUILD_STAGE.findall(trace)
     receipt = {
         "schema": "emulebb.netbsd.bootable-image-failure/1",
         "status": "failed",
@@ -364,6 +369,8 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "rustStage": stages[-1].decode("ascii") if stages else None,
         "pkgsrcPackage": packages[-1].decode("ascii") if packages else None,
         "rustResult": (result[2] or b"passed").decode("ascii") if result is not None else None,
+        "buildDiagnostic": build[1].decode("ascii") if build is not None else None,
+        "nativeBuildStage": build_stages[-1].decode("ascii") if build_stages else None,
     }
     (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
