@@ -18,10 +18,11 @@ from .rust_local_ed2k import file_sha256
 _KEY_SHA = "804471d1d0888a9a5e5240db3816517943fafb6c926a6bd9397521e629c77d82"
 _PACKAGE = re.compile(r"[A-Za-z0-9_.+,-]+\.tgz")
 _GUEST = Path(__file__).resolve().parents[1] / "scripts" / "openbsd-toolchain-guest.sh"
+_BUILD_GUEST = _GUEST.with_name("openbsd-build-guest.sh")
 _PACKAGE_ARCHES = {"openbsd-x64": "amd64", "openbsd-arm64": "aarch64"}
 
 
-def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
+def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dict[str, Input] | None = None) -> dict:
     """Bind the catalogue, package bytes and guest installer to the generated CD."""
     manifest = _pinned_document(authority)
     platform = manifest.get("platform")
@@ -53,10 +54,23 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
     if (not isinstance(build_packages, list) or len(build_packages) > 8
             or any(not isinstance(name, str) or name not in names for name in build_packages)):
         raise ValueError("OpenBSD build dependencies must be in the signed install closure")
+    if source is not None:
+        if not build_packages or set(source) != {"builder.tar", "source-bundle.tar.gz", "source-bundle.json"}:
+            raise ValueError("OpenBSD source builds require the signed dependency closure and all three source inputs")
+        for name, pin in source.items():
+            if not 0 < pin.path.stat().st_size <= 2 * 1024**3:
+                raise ValueError("OpenBSD build input is outside the supported size bound")
+            pins[name] = pin
+        pins["build.sh"] = Input(_BUILD_GUEST, file_sha256(_BUILD_GUEST))
     with TemporaryDirectory(prefix=".openbsd-toolchain-iso-", dir=output.parent) as temporary:
         order = Path(temporary) / "install-order.txt"
         order.write_text("".join(f"{pins['packages/' + name].digest} {name}\n" for name in names), encoding="ascii", newline="\n")
         pins[order.name] = Input(order, file_sha256(order))
+        if source is not None:
+            inputs = Path(temporary) / "build-inputs.sha256"
+            inputs.write_text("".join(f"{pin.digest}  {name}\n" for name, pin in source.items()),
+                              encoding="ascii", newline="\n")
+            pins[inputs.name] = Input(inputs, file_sha256(inputs))
         pending = Path(temporary) / "toolchain.iso"
         _assemble(pending, platform, {name: pin.path for name, pin in pins.items()},
                   {name: pin.digest for name, pin in pins.items()}, volume="EMULEBSD")
@@ -65,6 +79,9 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
                     "guestScriptSha256": pins["guest.sh"].digest, "packageCount": len(names)}
         if build_packages:
             identity["buildPackages"] = build_packages
+        if source is not None:
+            identity["sourceInputsSha256"] = pins["build-inputs.sha256"].digest
+            identity["sourceBundleSha256"] = source["source-bundle.tar.gz"].digest
         if output.exists() or receipt.exists():
             raise ValueError("OpenBSD toolchain media destination appeared during staging")
         pending.rename(output)
@@ -78,6 +95,8 @@ def main() -> None:
     parser.add_argument("--inputs", nargs=2, metavar=("PATH", "SHA256"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
+    for name in ("builder", "source-bundle", "source-manifest"):
+        parser.add_argument(f"--{name}", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -87,11 +106,16 @@ def main() -> None:
                 or output.exists() or receipt.exists() or output == receipt):
             raise ValueError("Select a fresh OpenBSD ISO on the guest volume and a new receipt in workspace output")
         authority = Input.read(args.inputs)
+        fields = (args.builder, args.source_bundle, args.source_manifest)
+        if any(fields) and not all(fields):
+            raise ValueError("Select the Builder, source bundle and source manifest together")
+        source = (dict(zip(("builder.tar", "source-bundle.tar.gz", "source-bundle.json"), map(Input.read, fields)))
+                  if all(fields) else None)
         error = None
         with mechanical_volume_lease(volume):
             output.parent.mkdir(parents=True, exist_ok=True)
             try:
-                print(seal_toolchain(authority, output, receipt))
+                print(seal_toolchain(authority, output, receipt, source=source))
             except (OSError, ValueError, RuntimeError) as failure:
                 # The ISO operation owns no live guest and has already retired its staging directory.
                 error = failure
