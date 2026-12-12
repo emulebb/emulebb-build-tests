@@ -4,7 +4,20 @@ import copy
 
 import pytest
 
+from emule_test_harness.android_adb_failure import AdbOperationFailure
+from emule_test_harness.android_apk_lifecycle import _lifecycle_failure
+
 from emule_test_harness.android_apk_upgrade import APPLICATION_ID, BOOTSTRAP, PRIVATE, _bootstrap, require_upgrade_pair
+
+
+def test_upgrade_install_failure_keeps_only_the_fixed_package_manager_reason():
+    error = AdbOperationFailure(("install", "-r"), exit_code=1,
+                                stderr="adb: failed to install private.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: private detail]",
+                                message="Owned Android ADB command failed")
+    assert _lifecycle_failure(error, "signed-upgrade", {}) == {
+        "stage": "signed-upgrade", "code": "adb-command-failed",
+        "adb": {"operation": "install", "reason": "apk-update-incompatible", "exitCategory": "nonzero"},
+    }
 
 
 def packages():

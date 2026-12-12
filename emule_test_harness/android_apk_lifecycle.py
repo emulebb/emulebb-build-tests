@@ -16,6 +16,8 @@ import time
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
+from .android_adb_failure import APK_INSTALL_REASONS
+
 APPLICATION_ID = "org.emulebb.android"
 LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
 MAIN_ACTIVITIES = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
@@ -49,7 +51,12 @@ TRANSFER_FAILURE_PHASES = frozenset({
     "directed-connect", "connect-acknowledgement", "ready", "owned-server-disable-precondition", "owned-server-disable",
     "owned-disabled-row-verification", "preexisting-server-configuration-preservation")})
 ADB_OPERATIONS = frozenset({"shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys", "binary-read", "push", "forward", "install", "device-command"})
-ADB_REASONS = frozenset({"unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied", "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset", "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed"})
+ADB_REASONS = frozenset({
+    "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
+    "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
+    "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed",
+    *APK_INSTALL_REASONS.values(),
+})
 REST_CODES = frozenset({"BAD_REQUEST", "INVALID_ARGUMENT", "NOT_FOUND", "EMULE_ERROR", "INTERNAL_SERVER_ERROR", "UNAUTHORIZED", "FORBIDDEN", "DOWNLOAD_CONFLICT", "unrecognized"})
 REST_CONTEXTS = frozenset({"ed2k-not-configured", "ed2k-disabled", "ed2k-no-server", "vpn-guard-blocked", "client-udp-version", "kad-listener-initialization", "ed2k-listener-bind", "nat-initial-reconcile", "nat-initial-timeout", "local-bind-interface-missing", "server-not-found", "unrecognized"})
 FIXTURE_CODES = frozenset({"inventory-invalid", "inventory-limit", "nonce-invalid", "payload-authority-invalid", "protected-root", "unsafe-directory-type", "directory-redirected", "unknown-contents", "unsafe-entry-type", "entry-changed-before-delete", "entry-delete-failed", "directory-remove-failed"})
@@ -66,7 +73,7 @@ APK_LIFECYCLE_STAGES = frozenset({
     "file-link-webui-confirmation", "screen-off-doze", "case-coverage",
     "all-files-access", "notification-permission", "android-api", "local-network-permission",
     "battery-exemption", "wake-display", "dismiss-keyguard", "launch-main", "wait-stopped",
-    "read-api-key", "validate-api-key",
+    "read-api-key", "validate-api-key", "signed-upgrade",
 })
 APK_LIFECYCLE_FAILURE_CODES = frozenset({
     "adb-command-failed", "command-timeout", "device-locked", "app-not-visible",

@@ -293,8 +293,11 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     guest.snapshot("save")
     set_stage("install")
     guest.install(candidate, replace=True)
+    set_stage("candidate-start")
     start_service()
+    set_stage("candidate-identity")
     identify(candidate)
+    set_stage("candidate-profile")
     retained()
     target_settings = settings()["data"]
     if any(target_settings["saved"]["transfers"][name]["mode"] != "default" for name in DEFAULTS):
@@ -303,6 +306,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     if (automatic["mode"] != "automatic" or automatic["configuredLimit"] is not None
             or type(automatic["target"]) is not int or automatic["target"] <= 0):
         raise RuntimeError("Android migration did not preserve computed download concurrency")
+    set_stage("candidate-ownership")
     with connected_peer("ownership-peer") as (peer_url, _, home):
         peer_settings = http_json(peer_url, "/api/v1/settings", api_key=PEER_KEY)["data"]
         if any(target_settings["effective"]["transfers"][name] != peer_settings["effective"]["transfers"][name]
@@ -335,8 +339,11 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         raise RuntimeError("Android rollback lost its owned app-data inspection access")
     command(*PREFIX, "forward", "tcp:" + str(port), "tcp:20017")
     guest.verify_apk(baseline)
+    set_stage("restore-profile")
     _restore_profile(guest, backup_files)
+    set_stage("restore-start")
     start_service()
+    set_stage("restore-readback")
     identify(baseline)
     retained()
     stop_service()
@@ -344,9 +351,11 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     if _capture_profile(guest, PROFILE, restored) != old_state or _bootstrap(restored, baseline["versionCode"]) != old_bootstrap:
         raise RuntimeError("The old Android APK could not reopen the restored profile")
 
-    set_stage("resume")
+    set_stage("resume-install")
     guest.install(candidate, replace=True)
+    set_stage("resume-start")
     start_service()
+    set_stage("resume")
     identify(candidate)
     retained()
     patch(reset=("transfers.downloadLimitBytesPerSecond",))

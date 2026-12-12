@@ -48,7 +48,12 @@ class OwnedAndroidSnapshot:
         options = ("-r",) if replace else ()
         result = self.command(*PREFIX, "install", *options, "--no-streaming", payload["payloadPath"], timeout=120)
         if result.splitlines()[-1:] != ["Success"]:
-            raise RuntimeError("Owned Android baseline APK could not be installed for snapshot restore")
+            from .android_adb_failure import AdbOperationFailure
+
+            if "Failure [" in result:
+                raise AdbOperationFailure(("install",), stderr=result, message="Owned Android ADB command failed")
+            raise RuntimeError("Owned Android APK replacement did not report success" if replace else
+                               "Owned Android baseline APK could not be installed for snapshot restore")
         self.verify_apk(payload)
 
 

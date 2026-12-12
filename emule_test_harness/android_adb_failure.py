@@ -1,8 +1,21 @@
 """Closed diagnostic projection for Android subprocess failures."""
 import errno
+import re
 import subprocess
 import threading
 from .bounded_process_output import AsyncBinaryCapture
+
+
+APK_INSTALL_REASONS = {
+    "INSTALL_FAILED_UPDATE_INCOMPATIBLE": "apk-update-incompatible",
+    "INSTALL_FAILED_VERSION_DOWNGRADE": "apk-version-downgrade",
+    "INSTALL_FAILED_INSUFFICIENT_STORAGE": "apk-insufficient-storage",
+    "INSTALL_FAILED_INVALID_APK": "apk-invalid",
+    "INSTALL_FAILED_NO_MATCHING_ABIS": "apk-no-matching-abis",
+    "INSTALL_FAILED_USER_RESTRICTED": "apk-user-restricted",
+    "INSTALL_FAILED_UID_CHANGED": "apk-uid-changed",
+    "INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES": "apk-inconsistent-certificates",
+}
 
 
 class AdbOperationFailure(RuntimeError):
@@ -24,15 +37,19 @@ class AdbOperationFailure(RuntimeError):
                       errno.ECONNRESET: "connection-reset", errno.ETIMEDOUT: "command-timeout"}.get(error.errno, "unclassified-os-error")
         elif stderr:
             text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
-            text = text.lower()
-            for phrase, category in (("permission denied", "permission-denied"), ("file exists", "already-exists"),
-                    ("no such file or directory", "missing-file"), ("no space left", "no-space"),
-                    ("unknown option", "unsupported-option"), ("invalid option", "unsupported-option"),
-                    ("device offline", "device-offline"), ("device not found", "device-not-found"),
-                    ("error: closed", "transport-closed")):
-                if phrase in text:
-                    reason = category
-                    break
+            install_code = re.search(r"\bFailure \[(INSTALL_[A-Z_]+)(?=[:\]])", text) if operation == "install" else None
+            if install_code and install_code[1] in APK_INSTALL_REASONS:
+                reason = APK_INSTALL_REASONS[install_code[1]]
+            else:
+                text = text.lower()
+                for phrase, category in (("permission denied", "permission-denied"), ("file exists", "already-exists"),
+                        ("no such file or directory", "missing-file"), ("no space left", "no-space"),
+                        ("unknown option", "unsupported-option"), ("invalid option", "unsupported-option"),
+                        ("device offline", "device-offline"), ("device not found", "device-not-found"),
+                        ("error: closed", "transport-closed")):
+                    if phrase in text:
+                        reason = category
+                        break
         self.safe_failure = {"operation": operation, "reason": reason,
                              "exitCode": exit_code if type(exit_code) is int else None}
         super().__init__(message or "Selected physical-device ADB operation failed: " + operation + "/" + reason)
