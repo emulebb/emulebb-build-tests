@@ -17,7 +17,7 @@ from .paths import get_required_emule_workspace_root, get_workspace_output_root
 
 _FREEBSD = "https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE"
 _OPENBSD = "https://cdn.openbsd.org/pub/OpenBSD/8.0"
-_NETBSD = "https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1"
+_NETBSD = "https://ftp.netbsd.org/pub/NetBSD/NetBSD-11.1"
 _DRAGONFLY = "https://mirror-master.dragonflybsd.org/iso-images"
 _MEDIA = {
     "freebsd-x64": (_FREEBSD + "/amd64/Latest", "FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2.xz",
