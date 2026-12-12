@@ -247,6 +247,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         if firmware is None:
             console.wait_for_loader(deadline, _BIOS_MENU)
             console.loader_keyboard(" 3")
+            console.wait_for_loader(deadline, _BIOS_PROMPT)
             console.loader_keyboard("consdev com0\n")
             console.wait_for_serial(_BIOS_PROMPT, deadline)
             console.serial.sendall(b"boot\r")
