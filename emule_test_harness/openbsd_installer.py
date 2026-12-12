@@ -381,7 +381,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 stream.truncate(_RETURN_BYTES)
         deadline = monotonic() + deadline_seconds
         build = None
-        resources = {"memory_mib": 4096, "cpu_count": 2} if source_digest else {}
+        resources = {"memory_mib": 8192, "cpu_count": 2} if source_digest else {}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk, **resources) as console:
             console.wait_for_serial(_LOADER, deadline)
@@ -490,6 +490,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     diagnostic = _BUILD_DIAGNOSTIC.search(trace)
     if diagnostic is not None:
         known["buildDiagnostic"] = diagnostic[1].decode("ascii")
+    data_limit = re.search(rb"^\r?EMULEBB_OPENBSD_DATA_LIMIT_KIB ([1-9][0-9]{0,10}|unlimited)\r?$", trace, re.M)
+    if data_limit is not None:
+        known["compilerDataLimitKiB"] = data_limit[1].decode("ascii")
     stages = _BUILD_STAGE.findall(trace)
     if stages:
         known["nativeBuildStage"] = stages[-1].decode("ascii")

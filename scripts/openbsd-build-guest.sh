@@ -43,11 +43,14 @@ if ! su -m nobody -c "$builder admit-toolchain $tools --slug $slug --rust-versio
 fi
 
 stage=compile
-if ! su -m nobody -c "$builder build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \
+# Use OpenBSD's build login class for rustc under the same unprivileged uid.
+build_command='printf "EMULEBB_OPENBSD_DATA_LIMIT_KIB %s\n" "$(ulimit -d)" && '"$builder"
+if ! su -m -c pbuild nobody -c "$build_command build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \
     --expected-archive-sha256 '$(sha "$media/source-bundle.tar.gz")' --manifest '$media/source-bundle.json' \
     --expected-manifest-sha256 '$(sha "$media/source-bundle.json")' --toolchain-receipt '$work/toolchain.json' \
-    --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 2 \
+    --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 1 \
     --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics" > "$work/build.log" 2>&1; then
+    grep -E '^EMULEBB_OPENBSD_DATA_LIMIT_KIB ([1-9][0-9]{0,10}|unlimited)$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo( (diskfull|permissions|manifest|source|dependency|offline|execute|rustprobe|killed|execformat|linker( (missing-library|undefined-symbol|unsupported-option|relocation|wrong-format|memory|signal|unknown) [a-zA-Z0-9_-]{1,72}( [a-zA-Z0-9_.$+-]{1,72})?)?|timeout|signal( (sigsegv|sigbus|sigabrt)( [a-zA-Z0-9_-]{1,72})?)?|crate [a-zA-Z0-9_-]{1,72}))?|buildscript [a-zA-Z0-9_-]{1,72}|native [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.[ch] [0-9]{1,6}|rust (E[0-9]{4}|none) [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6})$' "$work/build.log" || :
     if grep -q 'BSD native build requires its provisioned scratch capacity' "$work/build.log"; then
