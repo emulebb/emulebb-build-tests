@@ -83,7 +83,19 @@ built="$work/result/payload/emulebb-rust"
 built_digest=$(sha "$built")
 test "$(sha "$daemon")" = "$built_digest"
 test "$(su -m nobody -c '/usr/pkg/bin/emulebb-rust --version')" = "$("$built" --version)"
+stage=runtime
+mkdir "$work/harness" "$work/runtime"
+tar -xf "$media/runtime-harness.tar" -C "$work/harness"
+chown nobody "$work/runtime"
+su -m nobody -c "'$python' -B '$work/harness/scripts/bsd-native-package-guest.py' \
+    '/usr/pkg/libexec/emulebb-rust' '$work/runtime' '$work/result/native-build.json'" > "$work/runtime.log" 2>&1
+cp "$work/runtime/report.json" "$work/package/native-runtime.json"
+runtime_profile="$work/runtime/profile/emulebb-rust-metadata.db"
+runtime_digest=$(sha "$runtime_profile")
+
+stage=remove
 pkg_delete -K /mnt/pkgdb "$pkgname"
+test "$(sha "$runtime_profile")" = "$runtime_digest"
 test ! -e "$daemon"
 test "$(sha "$work/profile/sentinel")" = "$profile_digest"
 
@@ -101,7 +113,7 @@ return_device="/dev/r$2$partition"
 test -c "$return_device"
 cp "$work/result/native-build.json" "$work/package/native-build.json"
 name=${asset##*/}
-tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json
+tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json native-runtime.json
 bytes=$(stat -f %z "$work/package-return.tar")
 test "$bytes" -gt 0 && test "$bytes" -le 134217728 && test "$((bytes % 512))" -eq 0
 dd if="$work/package-return.tar" of="$return_device" bs=1m

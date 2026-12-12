@@ -86,12 +86,18 @@ def test_bsd_native_package_return_binds_compiler_payload(tmp_path, family, mode
     daemon = "libexec/emulebb-rust/emulebb-rust"
     binary = b"native daemon"
     package = pack({prefix + daemon: binary}, mode)
-    identity = {"platform": platform, "version": version, "source": {"emulebbRust": {"commit": source_sha}}}
+    identity = {"platform": platform, "version": version, "channel": "stable",
+                "source": {"emulebbRust": {"commit": source_sha}}}
     native = json.dumps(dict(identity, schema=f"emulebb.rust.{family}-native-build/1", status="passed",
                              sourceBundleSha256=bundle_digest)).encode()
     manifest = json.dumps(dict(identity, schema=f"emulebb.rust.{family}-native-package/1", asset=name,
                                sha256=sha(package), buildReceiptSha256=sha(native), files={daemon: sha(binary)})).encode()
-    payload = pack({name: package, name + ".manifest.json": manifest, "native-build.json": native}, "w:")
+    runtime = {"status": "passed", "appBuild": "release", "appVersion": version, "appChannel": "stable",
+               "appPlatform": "x64", "appSourceRevision": source_sha, "profile": "fresh-local-only",
+               "restStatus": True, "unauthenticatedStatus": 401, "gracefulShutdown": True, "webuiAssets": 2}
+    members = {name: package, name + ".manifest.json": manifest, "native-build.json": native,
+               "native-runtime.json": json.dumps(runtime).encode()}
+    payload = pack(members, "w:")
     disk = tmp_path / "return.raw"
     with disk.open("wb") as stream:
         stream.write(payload)
@@ -102,9 +108,18 @@ def test_bsd_native_package_return_binds_compiler_payload(tmp_path, family, mode
     build = {"nativeBuildReceiptSha256": sha(native), "daemonSha256": sha(binary)}
     with pytest.raises(ValueError, match="daemon differs"):
         _read_native_return(disk, output, media, dict(build, daemonSha256="c" * 64), len(payload), sha(payload), family=family)
+    mismatched = pack({**members, "native-runtime.json": json.dumps(dict(runtime, appSourceRevision="c" * 40)).encode()},
+                      "w:")
+    with disk.open("r+b") as stream:
+        stream.write(mismatched)
+    with pytest.raises(ValueError, match="authenticated runtime"):
+        _read_native_return(disk, output, media, build, len(mismatched), sha(mismatched), family=family)
+    with disk.open("r+b") as stream:
+        stream.write(payload)
     assert list(output.iterdir()) == []
     returned = _read_native_return(disk, output, media, build, len(payload), sha(payload), family=family)
     assert returned["sha256"] == sha(package)
+    assert returned["nativeRuntimeSha256"] == sha(members["native-runtime.json"])
     assert (output / name).read_bytes() == package
 
 

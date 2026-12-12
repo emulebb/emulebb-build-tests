@@ -2,12 +2,26 @@
 
 import hashlib
 import json
+from pathlib import Path
 import re
+import subprocess
 
 from .portable_guest_replay import Input
 
 
 SOURCE_MEDIA_NAMES = ("builder.tar", "source-bundle.tar.gz", "source-bundle.json")
+
+
+def archive_bsd_runtime_harness(output: Path) -> Input:
+    """Freeze the exact selected Harness without its Git metadata or local reports."""
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(
+        ["git", "-C", str(root), "archive", "--format=tar", f"--output={output}", "HEAD",
+         "emule_test_harness", "scripts/bsd-native-package-guest.py", "scripts/smoke-rust-release-package.py"],
+        check=True, timeout=60,
+    )
+    with output.open("rb") as stream:
+        return Input(output, hashlib.file_digest(stream, "sha256").hexdigest())
 
 
 def admit_bsd_source(pins: dict[str, Input]) -> dict:

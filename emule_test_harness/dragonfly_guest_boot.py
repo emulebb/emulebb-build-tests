@@ -13,7 +13,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source
+from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import (
     InstallerCleanupError, InstallerConsole, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _read_native_return,
@@ -90,6 +90,8 @@ def _toolchain_disc(authority: Input, scratch: Path, source_inputs: dict[str, In
             build = script.with_name("dragonfly-build-guest.sh")
             pins.update(source_inputs)
             pins["build.sh"] = Input(build, file_sha256(build))
+            runtime = archive_bsd_runtime_harness(stage / "runtime-harness.tar")
+            pins[runtime.path.name] = runtime
         manifest = stage / "checksums.txt"
         manifest.write_text("".join(f"{pin.digest} {name}\n" for name, pin in pins.items()),
                             encoding="ascii", newline="\n")
@@ -319,7 +321,7 @@ def main() -> None:
                 raw = trace.read_bytes()
                 clean = _clean_console(raw)
                 stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE (mount|integrity|packages|rustversion|"
-                                    rb"cargoversion|python|link|source|package|lifecycle|return)\r?\n", clean, re.M)
+                                    rb"cargoversion|python|link|source|package|lifecycle|runtime|remove|return)\r?\n", clean, re.M)
                 packages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_PKG ([a-zA-Z0-9_.+,-]{1,120}\.pkg)\r?\n", clean, re.M)
                 outcome = _TOOLCHAIN_RESULT.search(clean)
                 stage = _BUILD_STAGE.findall(clean)

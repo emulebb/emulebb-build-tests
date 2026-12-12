@@ -104,7 +104,19 @@ PKG_PATH="$media/packages" /usr/sbin/pkg_add -D unsigned "$work/$pkgname.tgz"
 /usr/sbin/pkg_info -e "$pkgname" >/dev/null
 test "$(sha /usr/local/libexec/emulebb-rust/emulebb-rust)" = "$pkg_digest"
 test "$(su -m nobody -c '/usr/local/bin/emulebb-rust --version')" = "$("$work/result/payload/emulebb-rust" --version)"
+stage=runtime
+mkdir "$work/harness" "$work/runtime"
+tar -xf "$media/runtime-harness.tar" -C "$work/harness"
+chown nobody "$work/runtime"
+su -m nobody -c "'/usr/local/bin/python3.14' -B '$work/harness/scripts/bsd-native-package-guest.py' \
+    '/usr/local/libexec/emulebb-rust' '$work/runtime' '$work/result/native-build.json'" > "$work/runtime.log" 2>&1
+cp "$work/runtime/report.json" "$work/package/native-runtime.json"
+runtime_profile="$work/runtime/profile/emulebb-rust-metadata.db"
+runtime_digest=$(sha "$runtime_profile")
+
+stage=remove
 /usr/sbin/pkg_delete "$pkgname"
+test "$(sha "$runtime_profile")" = "$runtime_digest"
 test ! -e /usr/local/libexec/emulebb-rust/emulebb-rust
 test "$(sha "$work/profile/sentinel")" = "$profile_digest"
 
@@ -113,7 +125,7 @@ stage=return
 disklabel -d sd1 | grep -Eq '^total sectors:[[:space:]]*262144[[:space:]]*$'
 cp "$work/result/native-build.json" "$work/package/native-build.json"
 name=${asset##*/}
-tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json
+tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json native-runtime.json
 bytes=$(stat -f %z "$work/package-return.tar")
 test "$bytes" -gt 0 && test "$bytes" -le 134217728 && test "$((bytes % 512))" -eq 0
 archive_digest=$(sha "$work/package-return.tar")

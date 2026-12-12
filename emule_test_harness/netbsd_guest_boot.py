@@ -16,7 +16,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source
+from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import InstallerCleanupError, _RETURN_BYTES, _clean_console, _read_native_return, _start_guest
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
@@ -127,6 +127,8 @@ def _rust_disc(source: Path, scratch: Path, architecture: str, pkgsrc: Input | N
         if source_inputs is not None:
             files.update({name: pin.path for name, pin in source_inputs.items()})
             files["build.sh"] = script.with_name("netbsd-build-guest.sh")
+            runtime = archive_bsd_runtime_harness(Path(temporary) / "runtime-harness.tar")
+            files[runtime.path.name] = runtime.path
         hashes = {name: file_sha256(path) for name, path in files.items()}
         if source_inputs is not None and any(hashes[name] != pin.digest for name, pin in source_inputs.items()):
             raise ValueError("NetBSD source bundle inputs changed during media staging")

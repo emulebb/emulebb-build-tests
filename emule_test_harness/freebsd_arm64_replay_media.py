@@ -227,8 +227,21 @@ def _stage_upgrade_baseline(package: Input, manifest: Input, source: Input, stag
     source.verify()
     receipt = _pinned_document(manifest)
     origin = receipt.get("workflow", {})
+    attempt = origin.get("runAttempt", "")
+    caller_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    same_release_run = (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and origin.get("repository") == os.environ.get("GITHUB_REPOSITORY") == "emulebb/emulebb-rust"
+        and origin.get("runId") == os.environ.get("GITHUB_RUN_ID")
+        and re.fullmatch(r"[1-9][0-9]{0,8}", attempt) is not None
+        and re.fullmatch(r"[1-9][0-9]{0,8}", caller_attempt) is not None
+        and int(attempt) <= int(caller_attempt)
+        and origin.get("workflowSha") == os.environ.get("GITHUB_WORKFLOW_SHA")
+        and re.fullmatch(r"[0-9a-f]{40}", origin.get("workflowSha", "")) is not None
+    )
     if (receipt.get("schema") != "emulebb.rust.freebsd-native-package/1" or receipt.get("sourceDirty") is not False
-            or receipt.get("origin") != "github-actions" or origin.get("repository") != "emulebb/emulebb-build"
+            or receipt.get("origin") != "github-actions"
+            or (origin.get("repository") != "emulebb/emulebb-build" and not same_release_run)
             or re.fullmatch(r"[1-9][0-9]*", origin.get("runId", "")) is None
             or (receipt.get("platform"), receipt.get("target"), receipt.get("version"), receipt.get("channel")) != (
                 "freebsd-x64", "x86_64-unknown-freebsd", FREEBSD_UPGRADE_BASELINE_VERSION, "nightly")

@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_workspace_output_root
+from .bsd_source_media import archive_bsd_runtime_harness
 from .portable_cidata_media import _assemble
 from .portable_guest_receipt import _object
 from .portable_guest_replay import Input, _pinned_document
@@ -88,8 +89,10 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dic
         order.write_text("".join(f"{pins['packages/' + name].digest} {name}\n" for name in names), encoding="ascii", newline="\n")
         pins[order.name] = Input(order, file_sha256(order))
         if source is not None:
+            runtime = archive_bsd_runtime_harness(Path(temporary) / "runtime-harness.tar")
+            pins[runtime.path.name] = runtime
             inputs = Path(temporary) / "build-inputs.sha256"
-            inputs.write_text("".join(f"{pin.digest}  {name}\n" for name, pin in source.items()),
+            inputs.write_text("".join(f"{pin.digest}  {name}\n" for name, pin in {**source, runtime.path.name: runtime}.items()),
                               encoding="ascii", newline="\n")
             pins[inputs.name] = Input(inputs, file_sha256(inputs))
         pending = Path(temporary) / "toolchain.iso"

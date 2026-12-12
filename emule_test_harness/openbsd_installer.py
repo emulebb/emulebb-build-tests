@@ -292,8 +292,10 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
     name = f"emulebb-rust-v{media['version']}-{media['platform']}{extension}"
     with tarfile.open(fileobj=BytesIO(payload), mode="r:") as archive:
         records = archive.getmembers()
-        if (len(records) != 3 or any(not record.isfile() or not 0 < record.size <= byte_count for record in records)
-                or {record.name for record in records} != {name, name + ".manifest.json", "native-build.json"}):
+        expected_files = {name, name + ".manifest.json", "native-build.json", "native-runtime.json"}
+        if (len(records) != len(expected_files)
+                or any(not record.isfile() or not 0 < record.size <= byte_count for record in records)
+                or {record.name for record in records} != expected_files):
             raise ValueError("BSD package return contains unexpected members")
         files = {record.name: archive.extractfile(record).read() for record in records}
     pkg = files[name]
@@ -312,6 +314,17 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
     for receipt in (built, manifest):
         if (receipt["source"]["emulebbRust"]["commit"], receipt.get("version"), receipt.get("platform")) != expected:
             raise ValueError("BSD package source differs from the sealed selection")
+    runtime = _object(files["native-runtime.json"])
+    runtime_expected = {
+        "status": "passed", "appBuild": "release", "appVersion": media["version"],
+        "appChannel": built["channel"], "appPlatform": media["platform"].rsplit("-", 1)[1],
+        "appSourceRevision": media["sourceSha"], "profile": "fresh-local-only",
+        "restStatus": True, "unauthenticatedStatus": 401, "gracefulShutdown": True,
+    }
+    if (any(type(runtime.get(key)) is not type(value) or runtime.get(key) != value
+            for key, value in runtime_expected.items())
+            or type(runtime.get("webuiAssets")) is not int or runtime["webuiAssets"] <= 0):
+        raise ValueError("BSD installed daemon did not prove authenticated runtime and graceful shutdown")
     with tarfile.open(fileobj=BytesIO(pkg), mode=compression) as package:
         binary = package.getmember(prefix + daemon)
         if not binary.isfile():
@@ -325,7 +338,8 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
             output.write(data)
     return {"asset": name, "sha256": pkg_digest, "returnArchiveSha256": digest,
             "packageInstalled": True, "installedVersionVerified": True, "packageRemoved": True,
-            "profileSentinelRetained": True}
+            "profileSentinelRetained": True, "runtimeProfileRetained": True,
+            "nativeRuntimeSha256": hashlib.sha256(files["native-runtime.json"]).hexdigest()}
 
 
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
