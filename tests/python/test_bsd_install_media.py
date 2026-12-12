@@ -60,8 +60,12 @@ def test_openbsd_sealed_media_uses_a_git_commit_and_separate_sha256_digests(tmp_
         _admit_toolchain_media(disc, dict(build, sourceSha="e" * 64), "x64")
 
 
-@pytest.mark.parametrize(("family", "mode"), [("openbsd", "w:gz"), ("netbsd", "w:xz")])
-def test_bsd_native_package_return_binds_compiler_payload(tmp_path, family, mode):
+@pytest.mark.parametrize(("family", "mode", "extension", "prefix"), [
+    ("openbsd", "w:gz", ".tgz", ""),
+    ("netbsd", "w:xz", ".tgz", ""),
+    ("dragonfly", "w:xz", ".pkg", "/usr/local/"),
+])
+def test_bsd_native_package_return_binds_compiler_payload(tmp_path, family, mode, extension, prefix):
     def pack(items, mode):
         result = BytesIO()
         with tarfile.open(fileobj=result, mode=mode) as archive:
@@ -78,10 +82,10 @@ def test_bsd_native_package_return_binds_compiler_payload(tmp_path, family, mode
     version = "0.1.0"
     source_sha = "a" * 40
     bundle_digest = "b" * 64
-    name = f"emulebb-rust-v{version}-{platform}.tgz"
+    name = f"emulebb-rust-v{version}-{platform}{extension}"
     daemon = "libexec/emulebb-rust/emulebb-rust"
     binary = b"native daemon"
-    package = pack({daemon: binary}, mode)
+    package = pack({prefix + daemon: binary}, mode)
     identity = {"platform": platform, "version": version, "source": {"emulebbRust": {"commit": source_sha}}}
     native = json.dumps(dict(identity, schema=f"emulebb.rust.{family}-native-build/1", status="passed",
                              sourceBundleSha256=bundle_digest)).encode()

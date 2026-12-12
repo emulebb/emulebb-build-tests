@@ -16,6 +16,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import InstallerCleanupError, _RETURN_BYTES, _clean_console, _read_native_return, _start_guest
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
@@ -42,7 +43,6 @@ _BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(?:OK (aarch64|x86_64) ([0-9
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
 _BUILD_BYTES = 32 * 1024**3
-_SOURCE_MEDIA = ("builder.tar", "source-bundle.tar.gz", "source-bundle.json")
 _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_BUILD_OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([0-9]{1,9}) ([a-f0-9]{64})\r?\n", re.M,
 )
@@ -91,29 +91,6 @@ def _pkgsrc_files(authority: Input, architecture: str) -> dict[str, Path]:
     if "packages/python314-3.14.7.tgz" not in files:
         raise ValueError("NetBSD pkgsrc media must include the pinned Python interpreter")
     return files
-
-
-def _admit_source(pins: dict[str, Input]) -> dict:
-    manifest = pins["source-bundle.json"]
-    limit = 32 * 1024**2
-    with manifest.path.open("rb") as stream:
-        raw = stream.read(limit + 1)
-    if len(raw) > limit or hashlib.sha256(raw).hexdigest() != manifest.digest:
-        raise ValueError("NetBSD source manifest differs from its pin or exceeds its size limit")
-    selection = json.loads(raw)
-    try:
-        digest = selection["bundle"]["sha256"]
-        revision = selection["source"]["emulebbRust"]["commit"]
-        version = selection["version"]
-    except (KeyError, TypeError) as error:
-        raise ValueError("NetBSD source manifest is missing its exact source identity") from error
-    if (selection.get("schema") != "emulebb.rust.bsd-source-bundle/1" or selection.get("status") != "passed"
-            or selection.get("sourceDirty") is not False or digest != pins["source-bundle.tar.gz"].digest
-            or not isinstance(revision, str) or re.fullmatch(r"[a-f0-9]{40}", revision) is None
-            or not isinstance(version, str) or re.fullmatch(r"[0-9][a-zA-Z0-9.-]{1,95}", version) is None):
-        raise ValueError("NetBSD source bundle differs from the admitted exact-source manifest")
-    return {"sourceRevision": revision, "version": version, "sourceBundleSha256": digest,
-            "builderArchiveSha256": pins["builder.tar"].digest}
 
 
 def _rust_disc(source: Path, scratch: Path, architecture: str, pkgsrc: Input | None = None,
@@ -413,8 +390,8 @@ def main() -> None:
         if any(selected_source):
             if not all(selected_source) or args.pkgsrc is None:
                 raise ValueError("Select all three exact NetBSD source inputs and the Python prerequisites")
-            args.source_inputs = {name: Input.read(pin) for name, pin in zip(_SOURCE_MEDIA, selected_source, strict=True)}
-            args.source_identity = _admit_source(args.source_inputs)
+            args.source_inputs = {name: Input.read(pin) for name, pin in zip(SOURCE_MEDIA_NAMES, selected_source, strict=True)}
+            args.source_identity = admit_bsd_source(args.source_inputs)
         upper_deadline = 7200 if args.source_inputs else 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
         if not 30 <= args.deadline_seconds <= upper_deadline:
             raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")

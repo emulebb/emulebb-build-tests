@@ -284,7 +284,12 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
         payload = stream.read(byte_count)
     if len(payload) != byte_count or hashlib.sha256(payload).hexdigest() != digest:
         raise ValueError("BSD package return differs from its guest digest")
-    name = f"emulebb-rust-v{media['version']}-{media['platform']}.tgz"
+    extension, compression, prefix = {
+        "openbsd": (".tgz", "r:gz", ""),
+        "netbsd": (".tgz", "r:xz", ""),
+        "dragonfly": (".pkg", "r:xz", "/usr/local/"),
+    }[family]
+    name = f"emulebb-rust-v{media['version']}-{media['platform']}{extension}"
     with tarfile.open(fileobj=BytesIO(payload), mode="r:") as archive:
         records = archive.getmembers()
         if (len(records) != 3 or any(not record.isfile() or not 0 < record.size <= byte_count for record in records)
@@ -307,8 +312,8 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
     for receipt in (built, manifest):
         if (receipt["source"]["emulebbRust"]["commit"], receipt.get("version"), receipt.get("platform")) != expected:
             raise ValueError("BSD package source differs from the sealed selection")
-    with tarfile.open(fileobj=BytesIO(pkg), mode={"openbsd": "r:gz", "netbsd": "r:xz"}[family]) as package:
-        binary = package.getmember(daemon)
+    with tarfile.open(fileobj=BytesIO(pkg), mode=compression) as package:
+        binary = package.getmember(prefix + daemon)
         if not binary.isfile():
             raise ValueError("BSD package lacks a regular native daemon")
         with package.extractfile(binary) as stream:

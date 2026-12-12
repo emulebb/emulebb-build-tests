@@ -60,6 +60,11 @@ printf 'fn main() { println!("dragonfly-native-probe"); }\n' > /mnt/probe-projec
 (cd /mnt/probe-project && CARGO_HOME=/mnt/cargo cargo build --offline)
 test "$(/mnt/probe-project/target/debug/native-probe)" = dragonfly-native-probe
 
+if test -f "$media/build.sh"; then
+    stage=source
+    echo "EMULEBB_DFLY_RUST_STAGE $stage"
+    /bin/sh "$media/build.sh" "$1"
+fi
 stage=cleanup
 umount /usr/local
 umount "$media"
