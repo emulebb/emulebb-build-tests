@@ -180,6 +180,8 @@ def test_native_upgrade_failure_keeps_only_the_latest_completed_known_marker():
         b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP candidate-resume"
     )
     assert openbsd_installer._last_upgrade_stage(trace) == "rollback-sqlite"
+    package_trace = b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP package-manager-check\r\n"
+    assert openbsd_installer._last_upgrade_stage(package_trace) == "package-manager-check"
 
 
 @pytest.mark.parametrize("matching", [True, False])

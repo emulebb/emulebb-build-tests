@@ -1644,10 +1644,12 @@ def _smoke_portable_upgrade(
     sender = replace_program(asset, seeder)
     record_stage("baseline-package")
     binary = replace_program(old_package, receiver)
+    record_stage("candidate-seeder-identity")
     _verify_cli_identity(sender, expected_identity)
     # The baseline executable initializes its own SQLite schema before the
     # isolated fixture writer configures settings and local-only discovery.
     nickname = "Sample Upgrade Client"
+    record_stage("baseline-profile-init")
     subprocess.run([str(binary), "--profile", str(receiver), "settings", "set", "network.nickname", nickname],
                    capture_output=True, text=True, timeout=60, check=True)
     urls, tcp_ports = [], []

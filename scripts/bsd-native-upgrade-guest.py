@@ -80,15 +80,23 @@ def prove_upgrade(media: Path, work: Path, candidate: Path, family: str) -> dict
         next_package = names[asset.name]
         if family == "dragonfly":
             manager = ["/mnt/pkg-static", "-C", "/mnt/offline-pkg.conf"]
+            _stage("package-manager-add")
             _invoke(["env", "ASSUME_ALWAYS_YES=yes", *manager, "add", "-fq", str(asset)])
+            _stage("package-manager-check")
             _invoke([*manager, "check", "-s", "emulebb-rust"])
         elif family == "openbsd":
+            _stage("package-manager-delete")
             _invoke(["/usr/sbin/pkg_delete", current])
+            _stage("package-manager-add")
             _invoke(["/usr/sbin/pkg_add", "-D", "unsigned", str(asset)])
+            _stage("package-manager-check")
             _invoke(["/usr/sbin/pkg_info", "-e", next_package])
         else:
+            _stage("package-manager-delete")
             _invoke(["/usr/sbin/pkg_delete", "-K", "/mnt/pkgdb", current])
+            _stage("package-manager-add")
             _invoke(["/usr/sbin/pkg_add", "-K", "/mnt/pkgdb", str(asset)])
+            _stage("package-manager-check")
             _invoke(["/usr/sbin/pkg_info", "-K", "/mnt/pkgdb", "-e", next_package])
         current = next_package
 

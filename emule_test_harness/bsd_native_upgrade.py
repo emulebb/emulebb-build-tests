@@ -129,6 +129,8 @@ def prove_native_upgrade(inputs: NativeUpgrade, install: Callable[[Path], None],
                     install(package)
                     if number == 2:
                         stage("rollback-pkg-check")
+                    else:
+                        stage("installed-daemon-identity")
                     if _sha256(daemon) != daemon_hash:
                         raise RuntimeError("The package manager did not install the exact requested daemon")
                     parent.sendall(b"K")
