@@ -1855,6 +1855,38 @@ def test_windows_x86_payload_checks_i386_and_pe32(machine, magic, valid):
                 smoke._verify_windows_x86_payload(archive)
 
 
+@pytest.mark.parametrize(("platform", "machine", "magic", "error"), [
+    ("x64", 0x8664, 0x20B, None),
+    ("x86", 0x8664, 0x20B, "source provenance"),
+    ("x64", 0xAA64, 0x20B, "AMD64 PE32"),
+    ("x64", 0x8664, 0x10B, "AMD64 PE32"),
+])
+def test_windows_x64_upgrade_admits_standard_release_zip(tmp_path, platform, machine, magic, error):
+    version = "0.1.0"
+    asset = tmp_path / f"emulebb-rust-v{version}-windows-x64.zip"
+    program = "emulebb-rust/emulebb-rust.exe"
+    executable = bytearray(0x58 + 224)
+    executable[:2] = b"MZ"
+    struct.pack_into("<I", executable, 0x3C, 0x40)
+    struct.pack_into("<4sH", executable, 0x40, b"PE\0\0", machine)
+    struct.pack_into("<H", executable, 0x54, 224)
+    struct.pack_into("<H", executable, 0x58, magic)
+    with zipfile.ZipFile(asset, "w") as archive:
+        archive.writestr(program, executable)
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}")
+    data = {"schema": smoke.RELEASE_PACKAGE_SCHEMA, "version": version, "package": "emulebb-rust",
+            "platform": platform, "configuration": "Release", "executable": program, "sourceDirty": False,
+            "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
+            "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": "a" * 40}}}
+    asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(data))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            smoke._verify_package_manifest(asset, "a" * 40, version, "x86_64-pc-windows-msvc")
+    else:
+        assert smoke._verify_package_manifest(asset, "a" * 40, version, "x86_64-pc-windows-msvc") == data
+
+
 @pytest.mark.parametrize(("machine", "validator", "execution"), [
     (0x014C, 0, "native"), (0x8664, 0x014C, "emulated"), (0x8664, 0, "emulated"),
 ])

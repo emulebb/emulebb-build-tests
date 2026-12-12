@@ -1464,8 +1464,7 @@ def _native_windows_10_x86(host: dict[str, int]) -> bool:
             and 10240 <= host["build"] < 22000)
 
 
-def _verify_windows_x86_payload(archive: zipfile.ZipFile) -> None:
-    error = "Windows x86 package requires an i386 PE32 executable"
+def _verify_windows_payload(archive: zipfile.ZipFile, *, machine: int, magic: int, minimum: int, error: str) -> None:
     with archive.open("emulebb-rust/emulebb-rust.exe") as executable:
         dos = executable.read(0x40)
         if len(dos) != 0x40 or not dos.startswith(b"MZ"):
@@ -1475,12 +1474,17 @@ def _verify_windows_x86_payload(archive: zipfile.ZipFile) -> None:
             raise RuntimeError(error)
         executable.seek(pe_offset)
         header = executable.read(24)
-        if len(header) != 24 or not header.startswith(b"PE\0\0\x4c\x01"):
+        if len(header) != 24 or not header.startswith(struct.pack("<4sH", b"PE\0\0", machine)):
             raise RuntimeError(error)
         size = struct.unpack_from("<H", header, 20)[0]
         optional = executable.read(size)
-        if len(optional) != size or size < 96 or not optional.startswith(b"\x0b\x01"):
+        if len(optional) != size or size < minimum or not optional.startswith(struct.pack("<H", magic)):
             raise RuntimeError(error)
+
+
+def _verify_windows_x86_payload(archive: zipfile.ZipFile) -> None:
+    _verify_windows_payload(archive, machine=0x014C, magic=0x010B, minimum=96,
+                            error="Windows x86 package requires an i386 PE32 executable")
 
 
 def _smoke_windows(
@@ -1774,12 +1778,23 @@ def _verify_package_manifest(asset: Path, expected_source_sha: str, expected_ver
     if re.fullmatch(r"[0-9a-f]{40}", expected_source_sha) is None:
         raise RuntimeError("Package smoke requires a full lowercase source SHA")
     manifest = json.loads(asset.with_name(asset.name + ".manifest.json").read_text(encoding="utf-8"))
+    # The standard Windows ZIP producer identifies x64 through its platform
+    # field. Confirm that legacy manifest shape against the actual PE header.
+    windows_x64_zip = (expected_schema == RELEASE_PACKAGE_SCHEMA and expected_target == "x86_64-pc-windows-msvc"
+                       and "target" not in manifest and manifest.get("platform") == "x64"
+                       and manifest.get("package") == "emulebb-rust" and manifest.get("configuration") == "Release"
+                       and manifest.get("executable") == "emulebb-rust/emulebb-rust.exe"
+                       and asset.name == f"emulebb-rust-v{expected_version}-windows-x64.zip")
     if (manifest.get("schema") != expected_schema or manifest.get("version") != expected_version
             or manifest.get("asset") != asset.name or manifest.get("sha256") != file_sha256(asset)
             or manifest.get("sourceDirty") is not False
-            or (expected_target is not None and manifest.get("target") != expected_target)
+            or (expected_target is not None and manifest.get("target") != expected_target and not windows_x64_zip)
             or manifest.get("source", {}).get("emulebbRust", {}).get("commit") != expected_source_sha):
         raise RuntimeError("Package checksum or source provenance mismatch")
+    if expected_target == "x86_64-pc-windows-msvc":
+        with zipfile.ZipFile(asset) as archive:
+            _verify_windows_payload(archive, machine=0x8664, magic=0x020B, minimum=112,
+                                    error="Windows x64 package requires an AMD64 PE32+ executable")
     sbom_name = manifest.get("sbom")
     if (not isinstance(sbom_name, str) or not sbom_name or Path(sbom_name).name != sbom_name
             or "/" in sbom_name or "\\" in sbom_name
