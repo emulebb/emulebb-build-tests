@@ -33,6 +33,7 @@ _NATIVE_BASE = re.compile(rb"^\r?EMULEBB_DFLY_BASE_OK x86_64((?: [01]){5})\r?\n"
 _BASE_TOOLS = ("cc", "ar", "pkg", "diskinfo", "newfs")
 _SCRATCH_BYTES = 16 * 1024**3
 _SCRATCH_RESULT = re.compile(rb"^\r?EMULEBB_DFLY_DISK_(?:OK ([0-9]{1,12})|FAILED)\r?\n", re.M)
+_MEDIA_RESULT = re.compile(rb"^\r?EMULEBB_DFLY_CD_(OK|FAILED)\r?\n", re.M)
 _TOOLCHAIN_RESULT = re.compile(rb"^\r?EMULEBB_DFLY_RUST_(?:OK (x86_64-unknown-dragonfly)|FAILED ([a-z]+))\r?\n", re.M)
 _PKG_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+,-]{0,90}")
 _PKG_STATIC_SHA = "7eba10755745cf90878e189c6df6e3c0e89fa3ffca804cf643b7a282da56001e"
@@ -111,16 +112,13 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
           disk: Path | None = None, toolchain: tuple[Input, str] | None = None) -> dict:
     deadline = monotonic() + seconds
     input_cd, checksums = toolchain or (None, None)
-    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator="tcg", memory_mib=2048, input_cd=input_cd) as console:
+    # The stock kernel boots cd0. Keep both discs on one bus in attachment order.
+    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator="tcg", memory_mib=2048,
+                      input_cd=input_cd, scsi_boot_cd=input_cd is not None) as console:
         console.wait_for_loader(deadline, _MENU)
         console.loader_keyboard("9")
         console.loader_keyboard("set console=comconsole\n")
         console.wait_for_serial(_PROMPT, deadline)
-        if toolchain is not None:
-            after = len(console.raw)
-            # The SCSI tools CD enumerates first. The stock AHCI release CD is cd1.
-            console.serial.sendall(b"set vfs.root.mountfrom=cd9660:cd1\r")
-            console.wait_for_serial(_PROMPT, deadline, after=after)
         after = len(console.raw)
         console.serial.sendall(b"menu\r")
         console.wait_for_serial(_MENU, deadline, after=after)
@@ -152,14 +150,19 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
         if toolchain is not None:
             after = len(console.raw)
             console.serial.sendall(
-                ("sh -c 'mkdir /mnt/input || exit 1; for dev in /dev/cd[01] /dev/acd[01]; do "
-                 "test -c \"$dev\" && mount -rt cd9660 \"$dev\" /mnt/input || continue; "
-                 f"if test \"$(sha256 -q /mnt/input/checksums.txt 2>/dev/null)\" = {checksums}; then "
-                 "expected=$(grep \" guest.sh$\" /mnt/input/checksums.txt | cut -d \" \" -f 1); "
-                 "test \"$(sha256 -q /mnt/input/guest.sh)\" = \"$expected\" && "
-                 "cp /mnt/input/guest.sh /tmp/emulebb-dragonfly-guest.sh && "
-                 f"/bin/sh /tmp/emulebb-dragonfly-guest.sh {checksums}; exit $?; fi; umount /mnt/input || exit 1; "
-                 "done; echo EMULEBB_DFLY_RUST_FAILED media'\r").encode("ascii")
+                ("sh -c 'mkdir /mnt/input && mount -rt cd9660 /dev/cd1 /mnt/input && "
+                 f"test \"$(sha256 -q /mnt/input/checksums.txt)\" = {checksums} && "
+                 "echo EMULEBB_DFLY_CD_OK || echo EMULEBB_DFLY_CD_FAILED'\r").encode("ascii")
+            )
+            mounted = _MEDIA_RESULT.search(console.wait_for_serial(_MEDIA_RESULT, deadline, after=after))
+            if mounted[1] != b"OK":
+                raise RuntimeError("DragonFly did not mount its admitted tools CD on cd1")
+            after = len(console.raw)
+            console.serial.sendall(
+                ("sh -c 'cd /mnt/input && test \"$(sha256 -q guest.sh)\" = "
+                 "\"$(grep \" guest.sh$\" checksums.txt | cut -d \" \" -f 1)\" && "
+                 "cp guest.sh /tmp/dftools.sh && cd / && "
+                 f"exec /bin/sh /tmp/dftools.sh {checksums}; echo EMULEBB_DFLY_RUST_FAILED media'\r").encode("ascii")
             )
             outcome = _TOOLCHAIN_RESULT.search(console.wait_for_serial(_TOOLCHAIN_RESULT, deadline, after=after))
             if outcome[1] is None:

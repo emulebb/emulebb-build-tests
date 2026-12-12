@@ -169,7 +169,7 @@ class InstallerConsole:
 def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str,
                  input_cd: Input | None = None, firmware: tuple[Input, Path] | None = None,
                  virtio_block: bool = False, memory_mib: int = 768, data_disk: Path | None = None,
-                 cpu_count: int = 1, return_disk: Path | None = None):
+                 cpu_count: int = 1, return_disk: Path | None = None, scsi_boot_cd: bool = False):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
           (directory / "qemu.log").open("xb") as log, (directory / "serial.log").open("xb", buffering=0) as serial_log):
@@ -189,9 +189,10 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
             command.extend(["-cpu", "cortex-a72",
                             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={_qemu_path(code.path)}",
                             "-drive", f"if=pflash,unit=1,format=raw,file={_qemu_path(variables)}"])
-        if iso is not None and firmware is None:
+        scsi_installer = iso is not None and (firmware is not None or scsi_boot_cd)
+        if iso is not None and not scsi_installer:
             command.extend(["-cdrom", str(iso.path)])
-        if (disk is not None and not virtio_block) or (firmware is not None and iso is not None) or input_cd is not None:
+        if (disk is not None and not virtio_block) or scsi_installer or input_cd is not None:
             command.extend(["-device", "virtio-scsi-pci,id=bsd-scsi"])
         if disk is not None:
             first = ",bootindex=1" if iso is None and firmware is not None else ""
@@ -204,7 +205,7 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
             device = "virtio-blk-device,drive=bsd-data" if virtio_block else "scsi-hd,drive=bsd-data,bus=bsd-scsi.0"
             command.extend(["-drive", f"if=none,id=bsd-data,format=qcow2,file={_qemu_path(data_disk)}",
                             "-device", f"{device},serial=emulebb-bsd-scratch"])
-        if iso is not None and firmware is not None:
+        if scsi_installer:
             command.extend(["-drive", f"if=none,id=installer-cd,format=raw,media=cdrom,readonly=on,file={_qemu_path(iso.path)}",
                             "-device", "scsi-cd,drive=installer-cd,bus=bsd-scsi.0,bootindex=1"])
         if input_cd is not None:
