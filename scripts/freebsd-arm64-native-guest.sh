@@ -118,6 +118,12 @@ stage=transfer
 /usr/local/bin/python3.12 -B "$media/runner.py" "$media" "$work" > "$work/smoke.json"
 test -d "$work/profiles/leecher-profile"
 test -d "$work/profiles/seeder-profile"
+if test -f "$media/upgrade-baseline.json"; then
+    stage=upgrade
+    mkdir "$work/upgrade-source"
+    tar -xf "$media/upgrade-source.tar" -C "$work/upgrade-source"
+    /usr/local/bin/python3.12 -B "$media/upgrade-runner.py" "$media" "$work" "$asset" > "$work/upgrade.json"
+fi
 profile_digest() {
     find "$work/profiles" -type f -exec /sbin/sha256 {} + | LC_ALL=C sort | /sbin/sha256 -q
 }
@@ -142,7 +148,11 @@ sync
 printf '%s_RECEIPT ' "$marker"
 printf '{"schema":"emulebb.rust.freebsd-%s-native-lifecycle/1","status":"passed","sourceSha":"%s","harnessSha":"%s","daemonSha256":"%s",' \
     "$architecture" "$source_sha" "$harness_sha" "$daemon_digest"
-printf '"packageInstalled":true,"packageVerified":true,"packageRemoved":true,"profileRetained":true,"packageReceipt":'
+printf '"packageInstalled":true,"packageVerified":true,"packageRemoved":true,"profileRetained":true,'
+if test -f "$work/upgrade.json"; then
+    printf '"nativeUpgrade":%s,' "$(cat "$work/upgrade.json")"
+fi
+printf '"packageReceipt":'
 printf '{"schema":"emulebb.rust.freebsd-native-guest-package/1","stageSha256":"%s","pkgManifestSha256":"%s","pkgToolSha256":"%s",' \
     "$stage_digest" "$manifest_digest" "$tool_digest"
 printf '"file":"%s","sha256":"%s","byteCount":%s,"os":"FreeBSD","osVersion":"%s","cpu":"%s"},"lifecycle":' \

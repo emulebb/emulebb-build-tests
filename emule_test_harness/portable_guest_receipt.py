@@ -20,6 +20,8 @@ MAX_CONSOLE_BYTES = 64 * 1024**2
 MAX_CHUNKS = 10_000
 FREEBSD_NATIVE_TARGET = "freebsd-arm64-native"
 FREEBSD_NATIVE_TARGETS = {FREEBSD_NATIVE_TARGET: ("arm64", "aarch64"), "freebsd-x64-native": ("x64", "amd64")}
+FREEBSD_UPGRADE_BASELINE_SOURCE = "808e0c0191e73ca32bcb9abedbdd37c747152968"
+FREEBSD_UPGRADE_BASELINE_VERSION = "0.1.0-beta.2.nightly.20261210.g808e0c01"
 # A new OSC can interrupt the previous one on the guest console. Stop at its
 # opener so the next match removes it without consuming the kernel line.
 TERMINAL_CODES = re.compile(
@@ -153,7 +155,7 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
         stage = re.findall(rb"^" + marker + rb"STAGE ([a-z]+)\r?$", clean, re.M)
         if len(stage) == 1 and stage[0] in {
             b"integrity", b"disks", b"materialize", b"toolchain", b"package", b"network", b"transfer",
-            b"remove", b"return", b"complete",
+            b"upgrade", b"remove", b"return", b"complete",
         }:
             details["guestStage"] = stage[0].decode("ascii")
     else:

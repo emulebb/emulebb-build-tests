@@ -3,6 +3,8 @@
 set -eu
 
 media=/mnt/emulebb-input
+stage=identity
+trap 'status=$?; if [ "$status" -ne 0 ]; then echo "EMULEBB_OPENBSD_TOOLCHAIN_FAILED $stage"; fi' EXIT
 case "$(uname -srm)" in
     'OpenBSD 8.0 amd64') rust_host=x86_64-unknown-openbsd ;;
     'OpenBSD 8.0 arm64') rust_host=aarch64-unknown-openbsd ;;
@@ -11,7 +13,6 @@ esac
 test "$rust_host" = "$2"
 test "$(/bin/sha256 -q "$media/toolchain-inputs.json")" = "$1"
 stage=packages
-trap 'status=$?; if [ "$status" -ne 0 ]; then echo "EMULEBB_OPENBSD_TOOLCHAIN_FAILED $stage"; fi' EXIT
 while read -r digest name; do
     test "$(/bin/sha256 -q "$media/packages/$name")" = "$digest"
     (

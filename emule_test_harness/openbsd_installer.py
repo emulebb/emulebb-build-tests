@@ -277,9 +277,11 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 rust_host = _QEMU_ARCHES[architecture] + "-unknown-openbsd"
                 after = len(console.raw)
                 console.serial.sendall((
-                    "mkdir -p /mnt/emulebb-input && mount -rt cd9660 /dev/cd0a /mnt/emulebb-input "
+                    "mkdir -p /mnt/emulebb-input && "
+                    "(mount -r -t cd9660 /dev/cd0a /mnt/emulebb-input "
+                    "|| mount -r -t cd9660 /dev/cd0c /mnt/emulebb-input) "
                     f"&& /bin/sh /mnt/emulebb-input/guest.sh {digest} {rust_host} "
-                    "|| echo EMULEBB_OPENBSD_TOOLCHAIN_FAILED setup\r"
+                    "|| echo EMULEBB_OPENBSD_TOOLCHAIN_FAILED mount\r"
                 ).encode("ascii"))
                 receipt = console.wait_for_serial(_TOOLCHAIN_RESULT, deadline, after=after)
                 if _TOOLCHAIN_RESULT.search(receipt)[1] != f"OK 1.98.1 {rust_host} 3.14.7".encode("ascii"):
@@ -324,7 +326,10 @@ def _record_failure(directory: Path, failure: Exception) -> None:
              "singleUser": _SINGLE_USER.search(trace) is not None, "nativeRoot": _NATIVE_ROOT.search(trace) is not None}
     toolchain = _TOOLCHAIN_RESULT.search(trace)
     if toolchain is not None:
-        known["toolchain"] = {"OK": "passed", "FAILED": "failed"}[toolchain[1].split(b" ", 1)[0].decode("ascii")]
+        state, detail = toolchain[1].split(b" ", 1)
+        known["toolchain"] = "passed" if state == b"OK" else "failed"
+        if state == b"FAILED" and detail in {b"setup", b"mount", b"identity", b"packages", b"compiler"}:
+            known["toolchainFailureStage"] = detail.decode("ascii")
     record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
               "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}
     with (directory / "failure.json").open("x", encoding="utf-8") as stream:

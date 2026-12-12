@@ -16,7 +16,8 @@ import sys
 from .arm64_compose_receipt import MAC, PLATFORM, _pins, verify_arm64_compose_serial
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import (
-    FREEBSD_NATIVE_TARGET, FREEBSD_NATIVE_TARGETS, MAX_CONSOLE_BYTES, MAX_RECEIPT_BYTES, _object, read_serial_evidence,
+    FREEBSD_NATIVE_TARGET, FREEBSD_NATIVE_TARGETS, FREEBSD_UPGRADE_BASELINE_SOURCE, FREEBSD_UPGRADE_BASELINE_VERSION,
+    MAX_CONSOLE_BYTES, MAX_RECEIPT_BYTES, _object, read_serial_evidence,
 )
 from .rust_local_ed2k import file_sha256
 
@@ -103,6 +104,16 @@ def _freebsd_native_media(pins: dict[str, Input], target: str = FREEBSD_NATIVE_T
     ):
         if any(not isinstance(media.get(key), str) or not re.fullmatch(pattern, media[key]) for key in fields):
             raise ValueError("Native FreeBSD replay media has invalid authorities")
+    if "upgradeBaseline" in media:
+        baseline, members = media["upgradeBaseline"], media.get("members")
+        if (architecture != "x64" or not isinstance(baseline, dict) or not isinstance(members, dict)
+                or baseline.get("sourceSha") != FREEBSD_UPGRADE_BASELINE_SOURCE
+                or baseline.get("version") != FREEBSD_UPGRADE_BASELINE_VERSION
+                or any(not isinstance(baseline.get(key), str) or re.fullmatch(r"[a-f0-9]{64}", baseline[key]) is None
+                       for key in ("packageSha256", "manifestSha256", "sourceArchiveSha256", "daemonSha256"))
+                or members.get("upgrade-baseline.pkg") != baseline["packageSha256"]
+                or members.get("upgrade-source.tar") != baseline["sourceArchiveSha256"]):
+            raise ValueError("Native FreeBSD replay media has an invalid upgrade baseline")
     return media
 
 
@@ -321,7 +332,56 @@ def _require_freebsd_native_report(report: dict | None, media: dict, target: str
             or type(package.get("byteCount")) is not int or not 0 < package["byteCount"] <= FREEBSD_RETURN_BYTES
             or not isinstance(package.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", package["sha256"])):
         raise ValueError("Native FreeBSD guest package receipt differs from the sealed stage")
+    _require_freebsd_upgrade(report.get("nativeUpgrade"), media, package)
     return package
+
+
+def _require_freebsd_upgrade(report: dict | None, media: dict, package: dict) -> None:
+    """Check the package-manager and exact persistent-profile witness together."""
+    selected = media.get("upgradeBaseline")
+    if selected is None:
+        if report is not None:
+            raise ValueError("FreeBSD guest reported an unselected native upgrade")
+        return
+    if (not isinstance(report, dict) or report.get("schema") != "emulebb.freebsd.native-profile-upgrade/1"
+            or report.get("status") != "passed" or report.get("packageManager") != "pkg"
+            or report.get("packageReplaceCount") != 4 or report.get("candidatePackageSha256") != package["sha256"]
+            or report.get("appVersion") != media["version"] or report.get("appSourceRevision") != media["sourceSha"]
+            or report.get("appChannel") != media["channel"] or report.get("appPlatform") != "x64"):
+        raise ValueError("FreeBSD native upgrade receipt differs from the selected package pair or source")
+    proof = report.get("upgrade", {})
+    baseline = proof.get("baseline", {})
+    if (baseline.get("sourceRevision") != selected["sourceSha"] or baseline.get("assetSha256") != selected["packageSha256"]
+            or baseline.get("version") != selected["version"] or baseline.get("schema") != 147
+            or type(proof.get("targetSchema")) is not int or proof["targetSchema"] <= 147
+            or any(proof.get(key) is not True for key in ("sameProfile", "backupBeforeMigration", "bootstrapBytesPreserved",
+                                                        "savedOverridesPreserved", "manualRestore", "gracefulShutdown"))):
+        raise ValueError("FreeBSD native upgrade did not bind the baseline schema, backup and restore")
+    ownership = proof.get("profileOwnership", [])
+    concurrency = proof.get("automaticConcurrency", {})
+    if (not isinstance(ownership, list) or not ownership or any(row.get("profileBusy") is not True for row in ownership)
+            or concurrency.get("mode") != "automatic" or concurrency.get("configuredLimit") is not None
+            or type(concurrency.get("target")) is not int or concurrency["target"] < 1
+            or proof.get("targetDefaults") != ["transfers.maxConcurrentDownloads", "transfers.maxSourcesPerFile"]):
+        raise ValueError("FreeBSD native upgrade did not prove exclusive profile ownership and migrated defaults")
+    partial = proof.get("partialDownload", {})
+    before = partial.get("before", {})
+    final = partial.get("delivery", {})
+    history = proof.get("completedHistory", {})
+    if (before != partial.get("after") or before.get("state") != "stopped" or before.get("intent") != "stopped"
+            or before.get("partsTotal") != 2 or type(before.get("verifiedBytes")) is not int
+            or before.get("verifiedPartIndices") not in ([0], [1])
+            or not 0 < before["verifiedBytes"] < 12 * 1024**2 or partial.get("payloadBytesPreserved") is not True
+            or history.get("id") == final.get("id")):
+        raise ValueError("FreeBSD native upgrade did not preserve the verified stopped transfer")
+    for delivery, size in ((history, 128 * 1024), (final, 12 * 1024**2)):
+        digest = hashlib.shake_256(b"emulebb-rust native package transfer smoke").digest(size)
+        if (delivery.get("state") != "completed" or delivery.get("completedBytes") != size
+                or not isinstance(delivery.get("id"), str) or not delivery["id"]
+                or delivery.get("deliveredPathWithinIncoming") is not True
+                or delivery.get("sharedFileRegistered") is not True
+                or delivery.get("deliveredSha256") != hashlib.sha256(digest).hexdigest()):
+            raise ValueError("FreeBSD native upgrade lacked verified historical or resumed delivery")
 
 
 def _read_freebsd_return(disk: Path, package: dict, output: Path) -> Path:
@@ -418,7 +478,7 @@ def _run(
     ) as process:
         print(f"{args.target} replay guest PID {process.pid}", flush=True)
         try:
-            process.wait(timeout=guest.deadline)
+            process.wait(timeout=guest.deadline + (900 if native_media is not None and "upgradeBaseline" in native_media else 0))
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:

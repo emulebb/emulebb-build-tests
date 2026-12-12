@@ -13,8 +13,8 @@ from tempfile import TemporaryDirectory
 
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
-from .portable_guest_receipt import FREEBSD_NATIVE_TARGETS
-from .portable_guest_replay import Input
+from .portable_guest_receipt import FREEBSD_NATIVE_TARGETS, FREEBSD_UPGRADE_BASELINE_SOURCE, FREEBSD_UPGRADE_BASELINE_VERSION
+from .portable_guest_replay import Input, _pinned_document
 from .rust_local_ed2k import file_sha256
 
 TARGET = "freebsd-arm64"
@@ -221,18 +221,63 @@ def _stage_native_guest_files(staged: Path, inputs: dict, architecture: str) -> 
             "runner.py": _GUEST_SCRIPTS / "freebsd-arm64-native-guest.py"}
 
 
+def _stage_upgrade_baseline(package: Input, manifest: Input, source: Input, staged: Path) -> tuple[dict[str, Path], dict]:
+    """Bind the earlier official source and exact native package to the upgrade fixture."""
+    package.verify()
+    source.verify()
+    receipt = _pinned_document(manifest)
+    origin = receipt.get("workflow", {})
+    if (receipt.get("schema") != "emulebb.rust.freebsd-native-package/1" or receipt.get("sourceDirty") is not False
+            or receipt.get("origin") != "github-actions" or origin.get("repository") != "emulebb/emulebb-build"
+            or re.fullmatch(r"[1-9][0-9]*", origin.get("runId", "")) is None
+            or (receipt.get("platform"), receipt.get("target"), receipt.get("version"), receipt.get("channel")) != (
+                "freebsd-x64", "x86_64-unknown-freebsd", FREEBSD_UPGRADE_BASELINE_VERSION, "nightly")
+            or receipt["source"]["emulebbRust"]["commit"] != FREEBSD_UPGRADE_BASELINE_SOURCE
+            or receipt.get("sha256") != package.digest or receipt.get("asset") != package.path.name
+            or re.fullmatch(SHA256, receipt.get("daemonSha256", "")) is None):
+        raise ValueError("FreeBSD upgrade requires the exact earlier native x64 package and manifest")
+    if not 0 < source.path.stat().st_size <= 512 * 1024**2 or not 0 < package.path.stat().st_size <= 128 * 1024**2:
+        raise ValueError("FreeBSD upgrade input size exceeds its bound")
+    with tarfile.open(source.path, "r:") as archive:
+        if archive.pax_headers.get("comment") != FREEBSD_UPGRADE_BASELINE_SOURCE:
+            raise ValueError("FreeBSD upgrade source archive has a different Git revision")
+        names = set()
+        for item in archive:
+            path = PurePosixPath(item.name)
+            if (item.name in names or len(names) >= 100_000 or path.is_absolute() or ".." in path.parts
+                    or not (item.isfile() or item.isdir())):
+                raise ValueError("FreeBSD upgrade source archive has a duplicate, unsafe or unsupported source member")
+            names.add(item.name)
+        if not {"Cargo.toml", "Cargo.lock"} <= names:
+            raise ValueError("FreeBSD upgrade Git archive is missing its root workspace")
+    data = {"sourceSha": FREEBSD_UPGRADE_BASELINE_SOURCE, "version": FREEBSD_UPGRADE_BASELINE_VERSION,
+            "packageSha256": package.digest, "manifestSha256": manifest.digest, "sourceArchiveSha256": source.digest,
+            "daemonSha256": receipt["daemonSha256"], "producerWorkflow": origin}
+    identity = staged / "upgrade-baseline.json"
+    identity.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="ascii")
+    return {"upgrade-baseline.pkg": package.path, "upgrade-baseline.json": identity,
+            "upgrade-source.tar": source.path, "upgrade-runner.py": _GUEST_SCRIPTS / "freebsd-native-upgrade-guest.py"}, data
+
+
 def seal_replay_media(directory: Path, checksum_pin: Input, runtime_inputs_sha256: str, output: Path, *,
-                      native: bool = False, architecture: str = "arm64") -> dict:
+                      native: bool = False, architecture: str = "arm64",
+                      upgrade: tuple[Input, Input, Input] | None = None) -> dict:
     """Verify, assemble and read back one local installation fixture."""
     directory = directory.resolve(strict=True)
+    if upgrade is not None and (not native or architecture != "x64"):
+        raise ValueError("The selected schema baseline applies to native FreeBSD x64 only")
     if native:
         files, hashes, inputs = _validate_native_inputs(directory, checksum_pin, runtime_inputs_sha256, architecture)
     else:
         files, hashes, inputs = _validate_inputs(directory, checksum_pin, runtime_inputs_sha256)
     with TemporaryDirectory(dir=output.parent, prefix="freebsd-cidata-") as scratch:
         staged = Path(scratch)
+        upgrade_baseline = None
         if native:
             guest_files = _stage_native_guest_files(staged, inputs, architecture)
+            if upgrade is not None:
+                upgrade_files, upgrade_baseline = _stage_upgrade_baseline(*upgrade, staged)
+                guest_files.update(upgrade_files)
             files.update(guest_files)
             hashes.update({name: file_sha256(path) for name, path in guest_files.items()})
         guest_checksums = staged / "sha256.txt"
@@ -253,6 +298,7 @@ def seal_replay_media(directory: Path, checksum_pin: Input, runtime_inputs_sha25
             "status": "verified", "runtimeExecuted": False, "publicationEligible": False,
             "isoSha256": iso_sha, "runtimeInputsSha256": runtime_inputs_sha256,
             "sourceChecksumsSha256": checksum_pin.digest, "members": hashes,
+            **({"upgradeBaseline": upgrade_baseline} if upgrade_baseline is not None else {}),
             **{key: inputs[key] for key in (
                 "sourceSha", "harnessSha", "builderSha", "toolingSha", "bootImageSha256", "stageSha256",
                 "pkgManifestSha256", "pkgToolSha256", "daemonSha256", "nativeFilename", "version", "channel",
@@ -278,6 +324,8 @@ def main() -> None:
     parser.add_argument("--receipt", required=True, type=Path)
     parser.add_argument("--native", action="store_true", help="Seal the Builder native stage and signed package inputs")
     parser.add_argument("--architecture", choices=NATIVE_CPUS, default="arm64")
+    for name in ("package", "manifest", "source"):
+        parser.add_argument(f"--upgrade-baseline-{name}", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     output, receipt = args.output.resolve(), args.receipt.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
@@ -289,8 +337,12 @@ def main() -> None:
         checksums = Input(Path(args.checksums[0]).resolve(strict=True), args.checksums[1])
         if not args.native and args.architecture != "arm64":
             parser.error("The FreeBSD portable fixture supports ARM64 only")
+        upgrade_inputs = (args.upgrade_baseline_package, args.upgrade_baseline_manifest, args.upgrade_baseline_source)
+        if any(upgrade_inputs) and not all(upgrade_inputs):
+            parser.error("Select the exact FreeBSD baseline package, manifest and source together")
+        upgrade = tuple(Input(Path(path).resolve(strict=True), digest) for path, digest in upgrade_inputs) if all(upgrade_inputs) else None
         result = seal_replay_media(args.directory, checksums, args.runtime_inputs_sha256, output,
-                                   native=args.native, architecture=args.architecture)
+                                   native=args.native, architecture=args.architecture, upgrade=upgrade)
         with receipt.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(result, stream, indent=2, sort_keys=True)
             stream.write("\n")

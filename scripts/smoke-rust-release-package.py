@@ -601,7 +601,7 @@ def _reject_offline_profile_writers(binary: Path, profile: Path, base_url: str,
     hashes.mkdir()
     for name in ("known.met", "known2_64.met"):
         shutil.copyfile(fixture / "stock" / "config" / name, hashes / name)
-    target_platform = {"Windows": "windows", "Linux": "unix", "Darwin": "macos"}[platform.system()]
+    target_platform = {"Windows": "windows", "Linux": "unix", "FreeBSD": "unix", "Darwin": "macos"}[platform.system()]
     archive = fixture / "hashes.sqlite"
     write_exchange(ExportJob(fixture / "windows.toml", hashes, "stock", target_platform, archive, ()),
                    hashes_only=True)
@@ -1736,7 +1736,7 @@ def _smoke_portable_upgrade(
         request_document(dst, "PATCH", "/api/v1/settings", API_KEY,
                          settings_patch(settings, reset=("transfers.downloadLimitBytesPerSecond",)))
         if _download_action(dst, "start", job) != "accepted":
-            raise RuntimeError("Upgraded Windows download did not accept resume")
+            raise RuntimeError("Upgraded download did not accept resume")
         delivery = deliver(job, ed2k_hash, partial)
         _graceful_shutdown(dst, new_process)
         _graceful_shutdown(src, source_process)
