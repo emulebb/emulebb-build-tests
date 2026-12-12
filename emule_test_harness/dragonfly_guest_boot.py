@@ -131,7 +131,7 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
     input_cd, checksums = toolchain or (None, None)
     # The stock kernel boots cd0. Keep both discs on one bus in attachment order.
     with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator=accelerator,
-                      memory_mib=4096 if source_identity else 2048, cpu_count=2 if source_identity else 1,
+                      memory_mib=8192 if source_identity else 2048, cpu_count=2 if source_identity else 1,
                       input_cd=input_cd, scsi_boot_cd=input_cd is not None, return_disk=return_disk) as console:
         console.wait_for_loader(deadline, _MENU)
         console.loader_keyboard("9")
@@ -342,6 +342,7 @@ def main() -> None:
                     "failureStage": outcome[2].decode("ascii") if outcome is not None and outcome[2] else None,
                     "buildStage": stage[-1].decode("ascii") if stage else None,
                     "buildDiagnostic": diagnostic[1].decode("ascii") if diagnostic else None,
+                    "kernelReportedOutOfSwap": re.search(rb"^\r?EMULEBB_DFLY_OUT_OF_SWAP\r?$", clean, re.M) is not None,
                 }, indent=2) + "\n", encoding="utf-8")
             raise failure
         (directory / "validation.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
