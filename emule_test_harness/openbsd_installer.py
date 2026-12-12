@@ -55,7 +55,8 @@ _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pin
 _UPGRADE_STAGE = re.compile(
     rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|openapi-contract|p2p-loopback|"
     rb"package-authority|package-manager-(?:delete|add|check)|installed-daemon-identity|"
-    rb"candidate-seeder(?:-identity)?|baseline-(?:package|start|history|partial|profile(?:-init|-config)?|stored-payload)|"
+    rb"candidate-seeder(?:-identity|-start|-readiness)?|baseline-(?:package|start|readiness|identity|connect|"
+    rb"history|partial|profile(?:-init|-config)?|stored-payload)|"
     rb"candidate-(?:package|start|backup|partial|history|defaults|ownership|resume)|prepare-rollback|"
     rb"rollback-(?:package|pkg-add|pkg-check|start|bind|lock|sqlite|exit|readiness|identity|state|payload|history|shutdown)|"
     rb"complete)\r?\n", re.M,
@@ -180,7 +181,7 @@ class InstallerConsole:
             cleaned = _clean_console(bytes(self.raw))
             if pattern.search(_clean_console(bytes(self.raw[after:])) if after else cleaned):
                 return cleaned
-        raise RuntimeError("OpenBSD installer did not present the expected serial prompt")
+        raise TimeoutError("OpenBSD installer did not present the expected serial prompt")
 
 
 @contextmanager
@@ -385,7 +386,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
     if source_digest:
-        maximum_seconds = 10_800 if architecture == "arm64" else 7_200
+        maximum_seconds = 18_000 if architecture == "arm64" else 7_200
     else:
         maximum_seconds = 1_200 if toolchain is not None else 240
     if not 10 <= deadline_seconds <= maximum_seconds:

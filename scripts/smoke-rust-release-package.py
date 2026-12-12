@@ -1670,11 +1670,13 @@ def _smoke_portable_upgrade(
     transfer_temp = receiver / "temp"
 
     with ExitStack() as stack:
-        def launch(executable: Path, root: Path, url: str):
+        def launch(executable: Path, root: Path, url: str, *, readiness_stage: str | None = None):
             log = temp_root / f"{root.name}.log"
             process, stream = _start_daemon(executable, root, log)
             stack.enter_context(stream)
             stack.callback(_shutdown_or_stop, url, process)
+            if readiness_stage is not None:
+                record_stage(readiness_stage)
             return process, _wait_for_rest(url, process, log)
 
         def begin(payload: dict) -> tuple[str, str]:
@@ -1689,14 +1691,17 @@ def _smoke_portable_upgrade(
                                                expected_size=int(payload["sizeBytes"]),
                                                expected_sha256=str(payload["sha256"]))
 
-        record_stage("baseline-start")
-        source_process, source_app = launch(sender, seeder, src)
+        record_stage("candidate-seeder-start")
+        source_process, source_app = launch(sender, seeder, src, readiness_stage="candidate-seeder-readiness")
         app = _app_metadata(source_app, expected_identity)
-        old_process, raw_baseline = launch(binary, receiver, dst)
+        record_stage("baseline-start")
+        old_process, raw_baseline = launch(binary, receiver, dst, readiness_stage="baseline-readiness")
+        record_stage("baseline-identity")
         baseline = {"version": raw_baseline.get("version"), "build": "release", "platform": "x64",
                     "channel": "nightly", "sourceRevision": old_revision}
         _app_metadata(raw_baseline, baseline)
         _verify_cli_identity(binary, baseline)
+        record_stage("baseline-connect")
         for url in urls:
             request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
         record_stage("baseline-history")
