@@ -1,9 +1,14 @@
 #!/bin/sh
-# Executed in the isolated installed OpenBSD amd64 guest.
+# Executed in the isolated installed OpenBSD guest.
 set -eu
 
 media=/mnt/emulebb-input
-test "$(uname -srm)" = 'OpenBSD 8.0 amd64'
+case "$(uname -srm)" in
+    'OpenBSD 8.0 amd64') rust_host=x86_64-unknown-openbsd ;;
+    'OpenBSD 8.0 arm64') rust_host=aarch64-unknown-openbsd ;;
+    *) exit 1 ;;
+esac
+test "$rust_host" = "$2"
 test "$(/bin/sha256 -q "$media/toolchain-inputs.json")" = "$1"
 stage=packages
 trap 'status=$?; if [ "$status" -ne 0 ]; then echo "EMULEBB_OPENBSD_TOOLCHAIN_FAILED $stage"; fi' EXIT
@@ -19,7 +24,7 @@ done < "$media/install-order.txt"
 stage=compiler
 compiler=/usr/local/bin/rustc
 test "$("$compiler" --version --verbose | sed -n 's/^release: //p')" = '1.98.1'
-test "$("$compiler" --version --verbose | sed -n 's/^host: //p')" = 'x86_64-unknown-openbsd'
+test "$("$compiler" --version --verbose | sed -n 's/^host: //p')" = "$rust_host"
 /usr/local/bin/cargo --version | grep -Eq '^cargo 1\.98\.1 '
 /usr/local/bin/python3.14 -B -c 'import sqlite3, sys; assert sys.version_info[:3] == (3, 14, 7); assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
 work=$(mktemp -d /var/tmp/emulebb-openbsd-toolchain.XXXXXXXXXX)
@@ -28,4 +33,4 @@ chmod 755 "$work"
 chown nobody "$work"
 su -m nobody -c "$compiler --edition 2024 -o $work/probe $work/probe.rs"
 test "$(su -m nobody -c "$work/probe")" = emulebb-native-toolchain
-echo 'EMULEBB_OPENBSD_TOOLCHAIN_OK 1.98.1 x86_64-unknown-openbsd 3.14.7'
+echo "EMULEBB_OPENBSD_TOOLCHAIN_OK 1.98.1 $rust_host 3.14.7"

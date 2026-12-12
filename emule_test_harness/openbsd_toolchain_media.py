@@ -18,15 +18,17 @@ from .rust_local_ed2k import file_sha256
 _KEY_SHA = "804471d1d0888a9a5e5240db3816517943fafb6c926a6bd9397521e629c77d82"
 _PACKAGE = re.compile(r"[A-Za-z0-9_.+,-]+\.tgz")
 _GUEST = Path(__file__).resolve().parents[1] / "scripts" / "openbsd-toolchain-guest.sh"
+_PACKAGE_ARCHES = {"openbsd-x64": "amd64", "openbsd-arm64": "aarch64"}
 
 
 def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
     """Bind the catalogue, package bytes and guest installer to the generated CD."""
     manifest = _pinned_document(authority)
-    if (manifest.get("schema"), manifest.get("status"), manifest.get("platform"), manifest.get("osVersion"),
+    platform = manifest.get("platform")
+    if platform not in _PACKAGE_ARCHES or (manifest.get("schema"), manifest.get("status"), manifest.get("osVersion"),
             manifest.get("packageArchitecture"), manifest.get("rustVersion"), manifest.get("pythonVersion"),
             manifest.get("signingKeySha256")) != (
-            "emulebb.openbsd.native-toolchain-inputs/1", "verified", "openbsd-x64", "8.0", "amd64",
+            "emulebb.openbsd.native-toolchain-inputs/1", "verified", "8.0", _PACKAGE_ARCHES[platform],
             "1.98.1", "3.14.7", _KEY_SHA):
         raise ValueError("Expected a verified OpenBSD 8.0 amd64 toolchain closure")
     packages = manifest.get("packagesInInstallOrder")
@@ -52,9 +54,9 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
         order.write_text("".join(f"{pins['packages/' + name].digest} {name}\n" for name in names), encoding="ascii", newline="\n")
         pins[order.name] = Input(order, file_sha256(order))
         pending = Path(temporary) / "toolchain.iso"
-        _assemble(pending, "openbsd-x64", {name: pin.path for name, pin in pins.items()},
+        _assemble(pending, platform, {name: pin.path for name, pin in pins.items()},
                   {name: pin.digest for name, pin in pins.items()}, volume="EMULEBSD")
-        identity = {"schema": "emulebb.openbsd.toolchain-media/1", "status": "sealed", "platform": "openbsd-x64",
+        identity = {"schema": "emulebb.openbsd.toolchain-media/1", "status": "sealed", "platform": platform,
                     "isoSha256": file_sha256(pending), "inputsSha256": authority.digest,
                     "guestScriptSha256": pins["guest.sh"].digest, "packageCount": len(names)}
         if output.exists() or receipt.exists():
