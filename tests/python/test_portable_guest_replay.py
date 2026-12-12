@@ -41,12 +41,15 @@ def test_compose_attaches_two_read_only_discs_with_restricted_uefi_boot(tmp_path
     assert not any("hostfwd" in option or "drive=profile" in option for option in command)
 
 
-def test_freebsd_native_uses_kvm_and_separately_identifies_both_writable_guest_disks(tmp_path):
+@pytest.mark.parametrize(("accelerator", "expected_accelerator", "cpu"), [("kvm", "kvm", "host"),
+                                                                        ("tcg", "tcg,thread=single", "cortex-a72")])
+def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_disks(tmp_path, accelerator,
+                                                                                     expected_accelerator, cpu):
     pins = {key: replay.Input(tmp_path / key, "0" * 64) for key in ("iso", "qemu", "firmware")}
     command = replay._qemu_command(replay.FREEBSD_NATIVE_TARGET, pins, tmp_path / "overlay", tmp_path / "log",
-                                   tmp_path / "profile", tmp_path / "package,return.raw")
-    assert command[command.index("-accel") + 1] == "kvm"
-    assert command[command.index("-cpu") + 1] == "host"
+                                   tmp_path / "profile", tmp_path / "package,return.raw", freebsd_accelerator=accelerator)
+    assert command[command.index("-accel") + 1] == expected_accelerator
+    assert command[command.index("-cpu") + 1] == cpu
     assert "virtio-blk-pci,drive=profile,serial=emulebb-profile" in command
     assert "virtio-blk-pci,drive=package-return,serial=emulebb-pkg-return" in command
     assert any("id=package-return,format=raw," in arg and "package,,return.raw" in arg for arg in command)

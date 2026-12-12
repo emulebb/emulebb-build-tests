@@ -179,18 +179,23 @@ def _disk(path: Path, key: str, bus: str, *, boot: bool, format_name: str = "qco
 
 
 def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: Path,
-                  profile_overlay: Path | None = None, return_disk: Path | None = None) -> list[str]:
+                  profile_overlay: Path | None = None, return_disk: Path | None = None,
+                  *, freebsd_accelerator: str = "kvm") -> list[str]:
     guest = GUESTS[target]
-    accelerator = {"armv7": "tcg", "freebsd-arm64": "tcg,thread=single", FREEBSD_NATIVE_TARGET: "kvm"}.get(
-        target, "tcg,thread=multi",
-    )
+    machine, cpu, cpus = guest.machine, guest.cpu, "2"
+    accelerator = {"armv7": "tcg", FREEBSD_NATIVE_TARGET: "kvm"}.get(target, "tcg,thread=multi")
+    if target == "freebsd-arm64" or (target == FREEBSD_NATIVE_TARGET and freebsd_accelerator == "tcg"):
+        # Replay the existing FreeBSD TCG machine configuration when hosted KVM is unavailable.
+        software_guest = GUESTS["freebsd-arm64"]
+        machine, cpu, cpus = software_guest.machine, software_guest.cpu, "1"
+        accelerator = "tcg,thread=single"
     command = [
-        str(pins["qemu"].path), "-machine", guest.machine, "-accel", accelerator,
-        "-smp", "1" if target == "freebsd-arm64" else "2", "-m", str(guest.memory),
+        str(pins["qemu"].path), "-machine", machine, "-accel", accelerator,
+        "-smp", cpus, "-m", str(guest.memory),
         "-display", "none", "-monitor", "none", "-serial", f"file:{console}", "-no-reboot",
     ]
-    if guest.cpu:
-        command.extend(["-cpu", guest.cpu])
+    if cpu:
+        command.extend(["-cpu", cpu])
     command.extend(_disk(overlay, "guest", guest.bus, boot=guest.boot != "kernel"))
     if guest.boot == "kernel":
         console_device = "ttyAMA0" if target == "armv7" else "ttyS0"
@@ -332,7 +337,7 @@ def _read_freebsd_return(disk: Path, package: dict, output: Path) -> Path:
 
 def _run(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
-    *, native_media: dict | None = None,
+    *, native_media: dict | None = None, freebsd_accelerator: str = "kvm",
 ) -> None:
     guest = GUESTS[args.target]
     image = pins["qemu_img"].path
@@ -372,7 +377,7 @@ def _run(
             stream.truncate(FREEBSD_RETURN_BYTES)
     console = args.output_dir / "guest-console.log"
     command = _qemu_command(args.target, pins, overlays[0], console, overlays[1] if len(overlays) == 2 else None,
-                            return_disk)
+                            return_disk, freebsd_accelerator=freebsd_accelerator)
     if native_media is not None:
         identity = {key: native_media[key] for key in (
             "sourceSha", "harnessSha", "builderSha", "toolingSha", "stageSha256", "daemonSha256", "pkgToolSha256",
@@ -432,6 +437,7 @@ def _run(
     _write_json(args.output_dir / "runtime-exit.json", {
         **evidence, "qemuExit": process.returncode, "timeout": timed_out, "coldChecks": cold,
         "baseUnchanged": base_unchanged, "evidenceError": evidence_error, "publicationEligible": False,
+        **({"qemuAccelerator": freebsd_accelerator} if native_media is not None else {}),
     })
     if not completed:
         raise RuntimeError("Replay did not complete guest shutdown and cold overlay checks")
@@ -441,7 +447,8 @@ def _run(
         _read_freebsd_return(return_disk, package, args.output_dir)
         _write_json(args.output_dir / "guest-packaging.json", package)
         _write_json(args.output_dir / "package-smoke.json", {**report, "hostLifecycleVerified": True,
-                                                            "publicationEligible": False})
+                                                            "publicationEligible": False,
+                                                            "qemuAccelerator": freebsd_accelerator})
     elif authority is None:
         _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest)
 
@@ -466,6 +473,8 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--preflight", action="store_true", help="Verify pinned inputs only")
+    parser.add_argument("--freebsd-accelerator", choices=("kvm", "tcg"),
+                        help="FreeBSD ARM64 native package replay accelerator (default: kvm).")
     args = parser.parse_args()
     git_sha, sha256 = r"[a-f0-9]{40}", r"[a-f0-9]{64}"
     compose = args.target == "arm64-compose"
@@ -473,8 +482,10 @@ def main() -> None:
     identity = (args.source, args.harness, args.package, args.manifest)
     if (compose or native) and any(value is not None for value in identity):
         parser.error("Use the pinned replay authority to identify the selected artifacts, source and Harness")
+    if args.freebsd_accelerator is not None and not native:
+        parser.error("The accelerator selection applies to FreeBSD native package replay")
     if native and (not sys.platform.startswith("linux") or os.uname().machine != "aarch64"):
-        parser.error("Native FreeBSD ARM64 replay requires a Linux ARM64 host with KVM")
+        parser.error("FreeBSD ARM64 native package replay requires a Linux ARM64 host")
     if not (compose or native) and not all(
         value and re.fullmatch(pattern, value) for value, pattern in zip(identity, (git_sha, git_sha, sha256, sha256))
     ):
@@ -504,7 +515,7 @@ def main() -> None:
     native_media = _freebsd_native_media(pins) if native else None
     backing = [Input.read(pair) for pair in args.backing_file]
     _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
-    _run(args, pins, backing, authority, native_media=native_media)
+    _run(args, pins, backing, authority, native_media=native_media, freebsd_accelerator=args.freebsd_accelerator or "kvm")
 
 
 if __name__ == "__main__":
