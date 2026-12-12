@@ -113,7 +113,7 @@ class InstallerConsole:
 
     def loader_keyboard(self, text: str) -> None:
         for key in text:
-            name = {" ": "spc", "\n": "ret"}.get(key, key)
+            name = {" ": "spc", "\n": "ret", "=": "equal"}.get(key, key)
             if re.fullmatch(r"[a-z0-9]+", name) is None:
                 raise ValueError("Unexpected installer boot-loader key")
             self.qmp("human-monitor-command", **{"command-line": f"sendkey {name} 30"})

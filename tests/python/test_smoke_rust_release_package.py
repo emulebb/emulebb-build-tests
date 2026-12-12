@@ -27,15 +27,19 @@ def test_upgrade_checks_the_seeded_verified_part_after_sidecar_refresh(tmp_path,
     seed.write_bytes(b"abcde123")
     root = tmp_path / "transfers"
     root.mkdir()
-    pieces = root / "pieces.bin"
+    pieces = root / "2-marker" / "pieces.bin"
+    pieces.parent.mkdir()
+    other = root / "1-history" / "pieces.bin"
+    other.parent.mkdir()
+    other.write_bytes(b"earlier completed transfer")
     pieces.write_bytes(b"\0\0\0\0\0" + b"123")
     (root / "resume.json").write_text("rewritten bookkeeping", encoding="utf-8")
     payload = {"path": str(seed), "sizeBytes": 8}
     checkpoint = {"verifiedPartIndices": [1], "verifiedBytes": 3}
-    assert smoke._verify_stored_partial(root, payload, checkpoint) == pieces
+    assert smoke._verify_stored_partial(root, "2", payload, checkpoint) == pieces
     pieces.write_bytes(b"\0\0\0\0\0" + b"124")
     with pytest.raises(RuntimeError, match="verified range"):
-        smoke._verify_stored_partial(root, payload, checkpoint)
+        smoke._verify_stored_partial(root, "2", payload, checkpoint)
 
 
 def test_windows_zip_upgrade_replaces_only_program_files(tmp_path):

@@ -14,7 +14,7 @@ import subprocess
 from time import monotonic
 
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
-from .openbsd_installer import InstallerCleanupError, _start_guest
+from .openbsd_installer import InstallerCleanupError, _clean_console, _start_guest
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
 from .portable_guest_replay import Input, _pinned_document
@@ -226,6 +226,31 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
     }
 
 
+def _record_failure(directory: Path, failure: Exception) -> None:
+    path = directory / "serial.log"
+    if not path.is_file():
+        return
+    with path.open("rb") as stream:
+        raw = stream.read(1024**2)
+    trace = _clean_console(raw)
+    stages = re.findall(rb"^\r?EMULEBB_NETBSD_RUST_STAGE (install|tools|link)\r?\n", trace, re.M)
+    result = _RUST_RESULT.search(trace)
+    scratch = _SCRATCH_OK.search(trace)
+    receipt = {
+        "schema": "emulebb.netbsd.bootable-image-failure/1",
+        "status": "failed",
+        "errorType": type(failure).__name__,
+        "serialSha256": hashlib.sha256(raw).hexdigest(),
+        "nativeRoot": _ROOT.search(trace) is not None,
+        "serialLogin": _LOGIN.search(trace) is not None,
+        "scratchFormatted": scratch is not None and scratch[1] is not None,
+        "scratchUnmounted": b"\nBSD_SCRATCH_UNMOUNTED\r\n" in raw,
+        "rustStage": stages[-1].decode("ascii") if stages else None,
+        "rustResult": (result[2] or b"passed").decode("ascii") if result is not None else None,
+    }
+    (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--architecture", choices=_IMAGES, default="arm64")
@@ -282,6 +307,7 @@ def main() -> None:
                                  "netbsd-rust.iso", "checksums.txt"):
                         (scratch / name).unlink(missing_ok=True)
         if failure is not None:
+            _record_failure(directory, failure)
             raise failure
         (directory / "validation.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

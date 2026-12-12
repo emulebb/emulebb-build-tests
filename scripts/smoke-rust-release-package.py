@@ -1588,9 +1588,11 @@ def _verify_upgrade_partial(base_url: str, job: str, ed2k_hash: str, payload: di
     return after
 
 
-def _verify_stored_partial(root: Path, payload: dict, checkpoint: dict) -> Path:
+def _verify_stored_partial(root: Path, job: str, payload: dict, checkpoint: dict) -> Path:
     """Match the stopped job's verified byte ranges to the original seeded file."""
-    stored = [path for path in root.rglob("pieces.bin") if path.is_file() and not path.is_symlink()]
+    if re.fullmatch(r"[1-9][0-9]*", job) is None:
+        raise RuntimeError("The upgrade fixture returned an invalid persisted job identifier")
+    stored = [path for path in root.glob(f"{job}-*/pieces.bin") if path.is_file() and not path.is_symlink()]
     if len(stored) != 1 or not stored[0].resolve().is_relative_to(root.resolve()):
         raise RuntimeError("The isolated upgrade fixture must have one owned partial payload")
     verified = 0
@@ -1699,7 +1701,8 @@ def _smoke_portable_upgrade(
         source_schema, profile_id, source_overrides = _upgrade_database_state(receiver)
         if source_schema != 147 or source_overrides["network"]["nickname"] != nickname:
             raise RuntimeError("The baseline package did not leave the required schema-147 user profile")
-        partial_storage = _verify_stored_partial(transfer_temp, partial, before)
+        record_stage("baseline-stored-payload")
+        partial_storage = _verify_stored_partial(transfer_temp, job, partial, before)
         if list(receiver.glob(".emulebb-upgrade-*/backup")):
             raise RuntimeError("The old fixture already has a migration backup")
 
@@ -1723,7 +1726,7 @@ def _smoke_portable_upgrade(
             raise RuntimeError("Migration did not preserve profile identity and settings overrides")
         record_stage("candidate-partial")
         after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if _verify_stored_partial(transfer_temp, partial, after) != partial_storage:
+        if _verify_stored_partial(transfer_temp, job, partial, after) != partial_storage:
             raise RuntimeError("Migration changed the selected partial payload path")
         record_stage("candidate-history")
         deliver(history_job, history_hash, history)
@@ -1764,7 +1767,7 @@ def _smoke_portable_upgrade(
         if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
             raise RuntimeError("The old package did not open the restored database and settings")
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if _verify_stored_partial(transfer_temp, partial, before) != partial_storage:
+        if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
             raise RuntimeError("Rollback changed the selected partial payload path")
         deliver(history_job, history_hash, history)
         _graceful_shutdown(dst, restored_process)
@@ -1774,7 +1777,7 @@ def _smoke_portable_upgrade(
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if _verify_stored_partial(transfer_temp, partial, before) != partial_storage:
+        if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
             raise RuntimeError("Candidate reinstall changed the selected partial payload path")
         request_json(dst, "POST", "/api/v1/servers/operations/connect", API_KEY)
         settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)

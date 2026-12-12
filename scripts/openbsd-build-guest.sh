@@ -27,9 +27,20 @@ chown nobody "$work" "$work/scratch"
 stage=toolchain
 tools='--tool rustc=/usr/local/bin/rustc --tool cargo=/usr/local/bin/cargo --tool cc=/usr/bin/cc --tool ar=/usr/bin/ar'
 builder="cd '$work/builder' && exec /usr/local/bin/python3.14 -B -m emule_workspace.bsd_native_source"
-su -m nobody -c "$builder admit-toolchain $tools --slug $slug --rust-version 1.98.1 \
+if ! su -m nobody -c "$builder admit-toolchain $tools --slug $slug --rust-version 1.98.1 \
     --material '$media/toolchain-inputs.json' sha256 '$(sha "$media/toolchain-inputs.json")' \
-    --output-root '$work' --destination '$work/toolchain.json'"
+    --output-root '$work' --destination '$work/toolchain.json'" > "$work/toolchain.log" 2>&1; then
+    if grep -q 'Cargo differs from the exact native compiler release' "$work/toolchain.log"; then
+        stage=cargoidentity
+    elif grep -q 'Rust compiler differs from the exact native platform toolchain' "$work/toolchain.log"; then
+        stage=rustidentity
+    elif grep -q 'ModuleNotFoundError' "$work/toolchain.log"; then
+        stage=pythonmodule
+    elif grep -q 'Permission denied' "$work/toolchain.log"; then
+        stage=toolpermissions
+    fi
+    exit 1
+fi
 
 stage=compile
 su -m nobody -c "$builder build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \

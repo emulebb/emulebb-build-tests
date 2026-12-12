@@ -9,6 +9,7 @@ target="$(uname -p)-unknown-netbsd"
 media=/mnt/input
 test "$(sha256 -q "$media/checksums.txt")" = "$1"
 mkdir /mnt/dist /mnt/rust /mnt/proof
+echo 'EMULEBB_NETBSD_RUST_STAGE install'
 
 stage=install
 while read -r digest name; do
@@ -26,6 +27,7 @@ while read -r digest name; do
 done < "$media/checksums.txt"
 
 stage=tools
+echo 'EMULEBB_NETBSD_RUST_STAGE tools'
 PATH="/mnt/rust/bin:$PATH"
 export PATH
 rust_version=$(rustc --version --verbose)
@@ -34,6 +36,7 @@ test "$(printf '%s\n' "$rust_version" | sed -n 's/^host: //p')" = "$target"
 cargo --version | grep -Eq '^cargo 1\.98\.1( |$)'
 
 stage=link
+echo 'EMULEBB_NETBSD_RUST_STAGE link'
 mkdir /mnt/proof/src
 printf '[package]\nname = "native-probe"\nversion = "0.1.0"\nedition = "2024"\n' > /mnt/proof/Cargo.toml
 printf 'fn main() { println!("netbsd-native-probe"); }\n' > /mnt/proof/src/main.rs
