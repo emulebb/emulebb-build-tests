@@ -1,0 +1,345 @@
+"""Boot the admitted OpenBSD amd64 installer and provision an offline guest disk."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+from queue import Empty, Queue
+import re
+import socket
+import subprocess
+from threading import Thread
+from time import monotonic, sleep
+
+from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .paths import get_workspace_output_root
+from .portable_guest_replay import Input, _pinned_document, _qemu_path
+from .portable_guest_receipt import _clean_console
+from .rust_local_ed2k import file_sha256
+
+
+_MAX_SERIAL = 1024**2
+_LOADER = re.compile(rb"boot>\s*$", re.M)
+_MENU = re.compile(rb"\(I\)nstall.*\(S\)hell.*\?", re.I)
+_KERNEL = re.compile(rb"^\r?OpenBSD 8\.0 \(RAMDISK_CD\) #\d+: ", re.M)
+_SHELL = re.compile(rb"^\r?# ?$", re.M)
+_SINGLE_USER = re.compile(rb"Enter pathname of shell or RETURN for sh")
+_NATIVE_ROOT = re.compile(rb"^\r?/dev/sd0a(?: \([0-9a-f]+\.a\))? on / type ffs\b", re.M)
+_NATIVE_SYSTEM = re.compile(rb"^\r?OpenBSD 8\.0 amd64\r?$", re.M)
+_INSTALL_RESULT = re.compile(
+    rb"^\r?(?:(CONGRATULATIONS! Your OpenBSD install has been successfully completed!)|failed; check /tmp/ai/ai.log)",
+    re.M,
+)
+_SIGNED_AMD64_ISO_SHA256 = "bc85d747c6ee4354d14fbfeee38087500386a2e9d86fa7b5ab13d840d902aa33"
+_OFFLINE_ANSWERS = (
+    "System hostname = bsd-package-test",
+    "Password for root account = *************",
+    "Start sshd(8) by default = no",
+    "Change the default console to com0 = yes",
+    "Setup a user = no",
+    "What timezone are you in = UTC",
+    "Which disk is the root disk = sd0",
+    "Use (W)hole disk MBR, whole disk (G)PT or (E)dit = W",
+    "Use (A)uto layout, (E)dit auto layout, or create (C)ustom layout = A",
+    "Location of sets = cd0",
+    "Set name = -x*",
+    "Set name = -game*",
+    # OpenBSD's CD omits the per-set signature file. The verified release
+    # signature covers the exact ISO, including all installation sets.
+    "Continue without verification = yes",
+)
+
+
+class InstallerCleanupError(RuntimeError):
+    """The owner could not confirm QEMU stopped."""
+
+
+class InstallerConsole:
+    """Own a single offline QEMU process and its keyboard, VGA and serial channels."""
+
+    def __init__(self, process, serial: socket.socket, screen: Path, transcript):
+        self.process, self.serial, self.screen, self.transcript = process, serial, screen, transcript
+        self.raw = bytearray()
+        self.responses = Queue()
+        self.reader = Thread(target=self._responses, daemon=True)
+        self.reader.start()
+        if "QMP" not in self._response(monotonic() + 5):
+            raise RuntimeError("OpenBSD installer QEMU did not provide its QMP greeting")
+        self.qmp("qmp_capabilities")
+
+    def _responses(self):
+        try:
+            for line in self.process.stdout:
+                self.responses.put(json.loads(line))
+        except (OSError, ValueError) as error:
+            self.responses.put(error)
+        finally:
+            self.responses.put(EOFError("OpenBSD installer QMP closed"))
+
+    def _response(self, deadline: float):
+        try:
+            value = self.responses.get(timeout=max(0, deadline - monotonic()))
+        except Empty as error:
+            raise RuntimeError("OpenBSD installer QMP did not respond") from error
+        if isinstance(value, BaseException):
+            raise RuntimeError("OpenBSD installer lost its QMP connection") from value
+        return value
+
+    def qmp(self, command: str, **arguments):
+        self.process.stdin.write(json.dumps({"execute": command, "arguments": arguments}).encode("ascii") + b"\n")
+        self.process.stdin.flush()
+        deadline = monotonic() + 5
+        while "event" in (response := self._response(deadline)):
+            pass
+        if "return" not in response:
+            raise RuntimeError(f"OpenBSD installer QMP command did not succeed: {command}")
+        return response["return"]
+
+    def loader_keyboard(self, text: str) -> None:
+        for key in text:
+            name = {" ": "spc", "\n": "ret"}.get(key, key)
+            if re.fullmatch(r"[a-z0-9]+", name) is None:
+                raise ValueError("Unexpected installer boot-loader key")
+            self.qmp("human-monitor-command", **{"command-line": f"sendkey {name} 30"})
+            sleep(0.06)
+
+    def wait_for_loader(self, deadline: float) -> None:
+        # SeaBIOS and the amd64 loader share the standard 80x25 VGA text area.
+        # Poll the actual prompt before switching the loader to COM0.
+        while monotonic() < deadline:
+            self.qmp("pmemsave", val=0xB8000, size=4000, filename=str(self.screen))
+            data = self.screen.read_bytes()
+            if len(data) != 4000:
+                raise RuntimeError("OpenBSD installer returned a partial VGA text buffer")
+            characters = data[::2]
+            text = b"\n".join(characters[index:index + 80].rstrip(b" \0") for index in range(0, 2000, 80))
+            if _LOADER.search(text):
+                return
+            sleep(0.25)
+        raise RuntimeError("OpenBSD installer did not show its VGA boot prompt")
+
+    def wait_for_serial(self, pattern: re.Pattern, deadline: float, *, after: int = 0) -> bytes:
+        while monotonic() < deadline:
+            self.serial.settimeout(min(0.5, max(0.01, deadline - monotonic())))
+            try:
+                chunk = self.serial.recv(4096)
+            except TimeoutError:
+                continue
+            if not chunk:
+                raise RuntimeError("OpenBSD installer serial connection closed before its expected prompt")
+            if len(self.raw) + len(chunk) > _MAX_SERIAL:
+                raise RuntimeError("OpenBSD installer serial output exceeded its bound")
+            self.raw.extend(chunk)
+            self.transcript.write(chunk)
+            cleaned = _clean_console(bytes(self.raw))
+            if pattern.search(_clean_console(bytes(self.raw[after:])) if after else cleaned):
+                return cleaned
+        raise RuntimeError("OpenBSD installer did not present the expected serial prompt")
+
+
+@contextmanager
+def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str):
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
+    with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+          (directory / "qemu.log").open("xb") as log, (directory / "serial.log").open("xb", buffering=0) as serial_log):
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(10)
+        port = listener.getsockname()[1]
+        command = [str(qemu.path), "-machine", "q35", "-accel", accelerator, "-m", "768", "-smp", "1",
+                   "-display", "none", "-monitor", "none", "-qmp", "stdio", "-nic", "none",
+                   "-chardev", f"socket,id=installer,host=127.0.0.1,port={port}", "-serial", "chardev:installer",
+                   "-boot", "order=d" if iso is not None else "order=c", "-no-reboot"]
+        if iso is not None:
+            command.extend(["-cdrom", str(iso.path)])
+        if disk is not None:
+            command.extend(["-drive", f"if=none,id=bsd,format=qcow2,file={_qemu_path(disk)}",
+                            "-device", "virtio-scsi-pci,id=bsd-scsi", "-device", "scsi-hd,drive=bsd,bus=bsd-scsi.0"])
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                              creationflags=flags) as process:
+            try:
+                serial, _ = listener.accept()
+                with serial:
+                    yield InstallerConsole(process, serial, directory / "vga.bin", serial_log)
+            finally:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=15)
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise InstallerCleanupError("OpenBSD installer QEMU did not stop") from error
+
+
+def boot_openbsd_amd64(qemu: Input, iso: Input, directory: Path, *, deadline_seconds: int,
+                       disk: Path | None = None, accelerator: str = "tcg") -> dict:
+    """Require the real 8.0 ramdisk and optionally install to a fresh offline disk."""
+    if not 10 <= deadline_seconds <= (1200 if disk else 240):
+        raise ValueError("Select a bounded OpenBSD installer boot")
+    deadline = monotonic() + deadline_seconds
+    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator=accelerator) as console:
+        console.wait_for_loader(deadline)
+        console.loader_keyboard("set tty com0\n")
+        console.wait_for_serial(_LOADER, deadline)
+        console.serial.sendall(b"boot\r")
+        transcript = console.wait_for_serial(_MENU, deadline)
+        if _KERNEL.search(transcript) is None or b"real mem" not in transcript:
+            raise RuntimeError("OpenBSD installer menu lacks the native 8.0 boot evidence")
+        if disk is None:
+            console.qmp("quit")
+        else:
+            after = len(console.raw)
+            console.serial.sendall(b"S\r")
+            console.wait_for_serial(_SHELL, deadline, after=after)
+            # The ramdisk shell supplies cat but omits printf.
+            command = "\r".join(("cat >/auto_install.conf <<'EMULEBB_INSTALL'",
+                                *_OFFLINE_ANSWERS, "EMULEBB_INSTALL", "/autoinstall", ""))
+            after = len(console.raw)
+            console.serial.sendall(command.encode("ascii"))
+            trace = console.wait_for_serial(_INSTALL_RESULT, deadline, after=after)
+            if _INSTALL_RESULT.search(trace)[1] is None:
+                raise RuntimeError("OpenBSD autoinstall reported failure")
+        if console.process.wait(timeout=max(1, min(45, deadline - monotonic()))) != 0:
+            raise RuntimeError("OpenBSD installer did not exit cleanly")
+    schema = "emulebb.openbsd.installer-boot/1" if disk is None else "emulebb.openbsd.installed-disk/1"
+    return {"schema": schema, "status": "passed", "osVersion": "8.0",
+            "architecture": "amd64", "installerSha256": iso.digest, "qemuSha256": qemu.digest,
+            "serialSha256": hashlib.sha256(console.raw).hexdigest(), "accelerator": accelerator, "publicationEligible": False}
+
+
+def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
+                        deadline_seconds: int, accelerator: str = "tcg") -> dict:
+    """Boot an isolated overlay without installation media and attest the native FFS root."""
+    if not 10 <= deadline_seconds <= 240:
+        raise ValueError("Select a bounded OpenBSD first boot")
+    overlay = scratch / "openbsd-first-boot.qcow2"
+    cleanup_failed = False
+    try:
+        subprocess.run([str(image.path), "create", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
+                       check=True, timeout=20, capture_output=True)
+        deadline = monotonic() + deadline_seconds
+        with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator) as console:
+            console.wait_for_serial(_LOADER, deadline)
+            console.serial.sendall(b"boot -s\r")
+            console.wait_for_serial(_SINGLE_USER, deadline)
+            after = len(console.raw)
+            console.serial.sendall(b"\r")
+            console.wait_for_serial(_SHELL, deadline, after=after)
+            console.serial.sendall(b"mount -uw / && mount -a && uname -srm && mount && echo EMULEBB_OPENBSD_BOOT_OK\r")
+            trace = console.wait_for_serial(re.compile(rb"^\r?EMULEBB_OPENBSD_BOOT_OK\r?$", re.M), deadline, after=after)
+            if _NATIVE_SYSTEM.search(trace) is None or _NATIVE_ROOT.search(trace) is None:
+                raise RuntimeError("OpenBSD first boot did not prove an installed native FFS root")
+            console.serial.sendall(b"halt -p\r")
+            console.wait_for_serial(re.compile(rb"syncing disks.*done|The operating system has halted", re.I), deadline)
+            if console.process.wait(timeout=20) != 0:
+                raise RuntimeError("OpenBSD installed guest did not power off")
+        with base.path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != base.digest:
+                raise RuntimeError("OpenBSD base image changed during first boot")
+        return {"schema": "emulebb.openbsd.installed-first-boot/1", "status": "passed", "osVersion": "8.0",
+                "architecture": "amd64", "baseDiskSha256": base.digest, "qemuSha256": qemu.digest,
+                "qemuImgSha256": image.digest, "serialSha256": hashlib.sha256(console.raw).hexdigest(),
+                "rootFilesystem": "ffs", "guestPowerDown": True, "accelerator": accelerator, "publicationEligible": False}
+    except InstallerCleanupError:
+        cleanup_failed = True
+        raise
+    finally:
+        if not cleanup_failed:
+            try:
+                overlay.unlink(missing_ok=True)
+            except OSError as error:
+                raise InstallerCleanupError("OpenBSD first boot overlay could not be retired") from error
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qemu", nargs=2, metavar=("PATH", "SHA256"), required=True)
+    selected = parser.add_mutually_exclusive_group(required=True)
+    selected.add_argument("--media", nargs=2, metavar=("RECEIPT", "SHA256"))
+    selected.add_argument("--installed", nargs=2, metavar=("RECEIPT", "SHA256"))
+    parser.add_argument("--report-dir", type=Path, required=True)
+    parser.add_argument("--deadline-seconds", type=int, default=180)
+    parser.add_argument("--accelerator", choices=("tcg", "kvm"), default="tcg")
+    parser.add_argument("--install-disk", help="Create one fresh qcow2 basename on the leased guest volume")
+    parser.add_argument("--qemu-img", nargs=2, metavar=("PATH", "SHA256"))
+    args = parser.parse_args()
+    try:
+        root = get_workspace_output_root().resolve(strict=True)
+        directory = args.report_dir.resolve()
+        if directory == root or not directory.is_relative_to(root) or directory.exists():
+            raise ValueError("Select a fresh OpenBSD report directory below the workspace output root")
+        volume = configured_volume(required=True)
+        qemu = Input.read(args.qemu)
+        if qemu.path.stem.lower() != "qemu-system-x86_64":
+            raise ValueError("Select the pinned x86-64 QEMU")
+        if args.accelerator == "kvm" and (platform.system() != "Linux" or platform.machine() != "x86_64"
+                                           or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
+            raise ValueError("KVM requires an accessible native Linux x86-64 runner")
+        image = Input.read(args.qemu_img) if args.qemu_img is not None else None
+        if bool(image) != bool(args.install_disk or args.installed) or (image and image.path.stem.lower() != "qemu-img"):
+            raise ValueError("Select the pinned qemu-img together with the OpenBSD disk")
+        if args.installed and args.install_disk:
+            raise ValueError("Select one OpenBSD disk operation")
+        receipt = _pinned_document(Input.read(args.installed or args.media))
+        if args.installed:
+            if (receipt.get("schema"), receipt.get("status"), receipt.get("architecture"), receipt.get("osVersion"),
+                    receipt.get("installerSha256"), receipt.get("qemuImgSha256")) != (
+                    "emulebb.openbsd.installed-disk/1", "passed", "amd64", "8.0", _SIGNED_AMD64_ISO_SHA256, image.digest):
+                raise ValueError("Select the installed OpenBSD amd64 image with its pinned disk tool")
+        elif (receipt.get("target"), receipt.get("asset"), receipt.get("status"), receipt.get("sha256")) != (
+                "openbsd-x64", "install80.iso", "verified", _SIGNED_AMD64_ISO_SHA256):
+            raise ValueError("Select the OpenBSD amd64 media matching the vendor-signed release ISO")
+        disk_name = receipt.get("diskName", "") if args.installed else (args.install_disk or "")
+        if image and (not isinstance(disk_name, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,60}\.qcow2", disk_name) is None):
+            raise ValueError("Select an OpenBSD disk by its managed basename")
+        failure = None
+        with mechanical_volume_lease(volume) as lease:
+            try:
+                directory.mkdir(parents=True)
+                disk = volume / "bsd-installed" / disk_name if image else None
+                if disk is not None and disk.resolve() != disk:
+                    raise ValueError("OpenBSD disk escaped its managed volume path")
+                if args.installed:
+                    base = Input.read([str(disk), receipt["diskSha256"]])
+                    result = boot_installed_disk(qemu, image, base, directory, lease, deadline_seconds=args.deadline_seconds,
+                                                 accelerator=args.accelerator)
+                else:
+                    path = volume / "bsd-release-media/openbsd-x64/install80.iso"
+                    if path.resolve() != path:
+                        raise ValueError("OpenBSD installer escaped its admitted media path")
+                    iso = Input.read([str(path), receipt["sha256"]])
+                    if disk is not None:
+                        if disk.exists():
+                            raise ValueError("OpenBSD requires a fresh disk on the selected volume")
+                        disk.parent.mkdir(exist_ok=True)
+                        subprocess.run([str(image.path), "create", "-f", "qcow2", str(disk), "32G"],
+                                       check=True, timeout=20, capture_output=True)
+                    result = boot_openbsd_amd64(qemu, iso, directory, deadline_seconds=args.deadline_seconds, disk=disk,
+                                               accelerator=args.accelerator)
+                    if disk is not None:
+                        checked = subprocess.check_output([str(image.path), "check", "-f", "qcow2", "--output=json", str(disk)],
+                                                          timeout=90)
+                        if json.loads(checked).get("check-errors") != 0:
+                            raise RuntimeError("Installed OpenBSD disk did not pass the cold qcow2 check")
+                        result.update(diskName=disk.name, diskSha256=file_sha256(disk), qemuImgSha256=image.digest)
+                    iso.verify()
+                if image is not None:
+                    image.verify()
+                qemu.verify()
+                (directory / "validation.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            except InstallerCleanupError:
+                raise
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                failure = error
+        if failure is not None:
+            raise failure
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
