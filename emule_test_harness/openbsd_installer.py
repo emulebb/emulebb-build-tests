@@ -445,6 +445,23 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         stream.write(json.dumps(record, indent=2) + "\n")
 
 
+def _admit_toolchain_media(input_cd: Input, receipt: dict, architecture: str) -> None:
+    if (receipt.get("schema"), receipt.get("status"), receipt.get("platform"), receipt.get("isoSha256")) != (
+            "emulebb.openbsd.toolchain-media/1", "sealed", f"openbsd-{architecture}", input_cd.digest):
+        raise ValueError("OpenBSD toolchain media differs from its sealed inventory")
+    digest = receipt.get("inputsSha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
+        raise ValueError("OpenBSD toolchain media requires its independent input identity")
+    build_fields = {"sourceInputsSha256": r"[a-f0-9]{64}", "sourceBundleSha256": r"[a-f0-9]{64}",
+                    "sourceSha": r"[a-f0-9]{40}", "version": r"[0-9][a-zA-Z0-9.-]{1,95}"}
+    if build_fields.keys() & receipt.keys() and (
+            not receipt.get("buildPackages") or any(
+                not isinstance(value := receipt.get(key), str) or re.fullmatch(pattern, value) is None
+                for key, pattern in build_fields.items()
+            )):
+        raise ValueError("OpenBSD build media requires exact source and bundle identities and build dependencies")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", nargs=2, metavar=("PATH", "SHA256"), required=True)
@@ -493,18 +510,7 @@ def main() -> None:
                 raise ValueError("Native OpenBSD toolchain validation needs an admitted installed disk")
             input_cd = Input.read(args.with_toolchain[:2])
             input_receipt = _pinned_document(Input.read(args.with_toolchain[2:]))
-            if (input_receipt.get("schema"), input_receipt.get("status"), input_receipt.get("platform"),
-                    input_receipt.get("isoSha256")) != ("emulebb.openbsd.toolchain-media/1", "sealed",
-                                                        f"openbsd-{architecture}", input_cd.digest):
-                raise ValueError("OpenBSD toolchain media differs from its sealed inventory")
-            if re.fullmatch(r"[a-f0-9]{64}", input_receipt.get("inputsSha256", "")) is None:
-                raise ValueError("OpenBSD toolchain media requires its independent input identity")
-            build_keys = {"sourceInputsSha256", "sourceBundleSha256"}
-            if build_keys.intersection(input_receipt) and (not input_receipt.get("buildPackages") or
-                    any(re.fullmatch(r"[a-f0-9]{64}", input_receipt.get(key, "")) is None
-                        for key in build_keys | {"sourceSha"}) or
-                    re.fullmatch(r"[0-9][a-zA-Z0-9.-]{1,95}", input_receipt.get("version", "")) is None):
-                raise ValueError("OpenBSD native build media requires both source digests and the build dependencies")
+            _admit_toolchain_media(input_cd, input_receipt, architecture)
             toolchain = (input_cd, input_receipt)
         receipt = _pinned_document(Input.read(args.installed or args.media))
         if args.installed:

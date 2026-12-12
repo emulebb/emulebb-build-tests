@@ -8,7 +8,19 @@ import pytest
 from emule_test_harness import bsd_install_media as media
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _scratch_device
-from emule_test_harness.openbsd_installer import _RETURN_BYTES, _read_native_return
+from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
+
+
+def test_openbsd_sealed_media_uses_a_git_commit_and_separate_sha256_digests(tmp_path):
+    disc = Input(tmp_path / "toolchain.iso", "a" * 64)
+    receipt = {"schema": "emulebb.openbsd.toolchain-media/1", "status": "sealed",
+               "platform": "openbsd-x64", "isoSha256": disc.digest, "inputsSha256": "b" * 64}
+    _admit_toolchain_media(disc, receipt, "x64")
+    build = dict(receipt, buildPackages=["py3-jsonschema.tgz"], sourceInputsSha256="c" * 64,
+                 sourceBundleSha256="d" * 64, sourceSha="e" * 40, version="0.1.0")
+    _admit_toolchain_media(disc, build, "x64")
+    with pytest.raises(ValueError, match="source and bundle identities"):
+        _admit_toolchain_media(disc, dict(build, sourceSha="e" * 64), "x64")
 
 
 def test_openbsd_native_package_return_binds_compiler_payload(tmp_path):
