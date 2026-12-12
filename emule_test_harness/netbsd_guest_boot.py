@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -312,8 +313,11 @@ def main() -> None:
             raise ValueError("Select the verified official NetBSD boot image for the requested architecture")
         output = get_workspace_output_root().resolve(strict=True)
         workspace = get_required_emule_workspace_root().resolve(strict=True)
-        if args.rust_input_dir is not None and not args.rust_input_dir.is_relative_to(output):
-            raise ValueError("Select retained Rust inputs below workspace output")
+        if args.rust_input_dir is not None:
+            if not args.rust_input_dir.is_relative_to(output):
+                raise ValueError("Select retained Rust inputs below workspace output")
+            if find_spec("pycdlib") is None:
+                raise ValueError("NetBSD Rust media requires the pinned pycdlib dependency")
         volume = configured_volume(required=True)
         directory = args.report_dir.resolve()
         if (directory == output or not directory.is_relative_to(output)
