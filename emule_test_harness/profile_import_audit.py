@@ -506,7 +506,9 @@ def prepare_windows_mounts(wsl: list[str], job: emule_profile_export.ExportJob,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--create-fixture", type=Path, help="Create a fresh output-root stock profile from standard MD4 test vectors and exit")
+    parser.add_argument("--create-fixture", type=Path, help="Create a fresh synthetic profile from standard MD4 test vectors and exit")
+    parser.add_argument("--fixture-flavor", choices=("stock", "mfc"), default="stock",
+                        help="Select stock shares or eMuleBB MFC monitored shares for --create-fixture")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--profile", help="Windows path, or WSL path with --image")
     parser.add_argument("--image", help="Use isolated network-none Docker containers in WSL")
@@ -528,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
                                             args.timeout, args.heaptrace), indent=2))
         return 0
     if args.create_fixture:
-        print(json.dumps(create_import_fixture(args.create_fixture),indent=2))
+        print(json.dumps(create_import_fixture(args.create_fixture, flavor=args.fixture_flavor), indent=2))
         return 0
     if args.config is None or args.profile is None:
         parser.error("--config and --profile are required for an import audit")
@@ -647,8 +649,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def create_import_fixture(root: Path, *, output_root: Path | None = None) -> dict:
-    """Create an isolated stock profile using RFC 1320 MD4 vectors, never operator data."""
+def create_import_fixture(root: Path, *, output_root: Path | None = None, flavor: str = "stock") -> dict:
+    """Create an isolated stock or MFC profile from RFC 1320 MD4 vectors."""
+    if flavor not in {"stock", "mfc"}:
+        raise ValueError("Select the stock or MFC fixture flavor")
     import base64
     import hashlib
     import struct
@@ -660,17 +664,23 @@ def create_import_fixture(root: Path, *, output_root: Path | None = None) -> dic
         raise ValueError("synthetic import fixtures must remain under the workspace output root")
     if root.exists() and any(root.iterdir()):
         raise ValueError("synthetic fixture target must be new or empty")
-    config=root/"stock"/"config"
+    config = root / flavor / "config"
     config.mkdir(parents=True)
-    shared=root/"shared"
+    shared = root / "shared"
     shared.mkdir()
+    incoming = shared
+    monitored = root / "monitored" if flavor == "mfc" else None
+    if monitored is not None:
+        monitored.mkdir()
+        incoming = root / "incoming"
+        incoming.mkdir()
     vectors=[(b"a","bde52cb31de33e46245e05fbdbd6fb24"),(b"abc","a448017aaf21d8525fc10ae87aa6729d"),(b"message digest","d9130a8164549fe818874806e1c7014b"),(b"a","bde52cb31de33e46245e05fbdbd6fb24")]
     records=[]
     recovery=bytearray(b"\x02")
     timestamp=1_700_000_000
     for index,(payload,md4) in enumerate(vectors):
         name=f"Sample-{index}-caf\u00e9-\u6f22.bin" if index==3 else f"Sample-{index}.bin"
-        path=shared/name
+        path = (monitored if monitored is not None and index == 3 else shared) / name
         path.write_bytes(payload)
         os.utime(path,(timestamp,timestamp))
         master=hashlib.sha1(payload).digest()
@@ -684,14 +694,25 @@ def create_import_fixture(root: Path, *, output_root: Path | None = None) -> dic
         recovery+=master+struct.pack("<I",1)+master
     (config/"known.met").write_bytes(bytes([known.MET_HEADER_I64TAGS])+struct.pack("<I",len(records))+b"".join(records))
     (config/"known2_64.met").write_bytes(recovery)
-    write_utf16_ini_text(config/"preferences.ini",f"IncomingDir={shared}\r\n")
-    write_utf16_ini_text(config/"shareddir.dat",f"{shared}\r\n")
+    write_utf16_ini_text(config / "preferences.ini", f"IncomingDir={incoming}\r\n")
+    shares = f"{shared}\r\n"
+    if monitored is not None:
+        shares += f"{monitored}\r\n"
+        for sidecar in ("shareddir.monitored.dat", "shareddir.monitor-owned.dat"):
+            write_utf16_ini_text(config / sidecar, f"{monitored}\r\n")
+    write_utf16_ini_text(config / "shareddir.dat", shares)
     result={"fixture":str(root),"shared":str(shared),"files":len(vectors)}
     for platform in ("windows","linux"):
         job=root/f"{platform}.toml"
-        text=f"schema_version=1\n[source]\nprofile='{(root/'stock').as_posix()}'\nflavor='stock'\n[target]\nplatform='{platform}'\n[output]\nmanifest='{(root/(platform+'.sqlite')).as_posix()}'\n"
-        if platform=="linux":
-            text+=f"[[path_mappings]]\nsource='{shared.as_posix()}'\ntarget='/data/sample'\n"
+        text = (f"schema_version=1\n[source]\nprofile='{(root / flavor).as_posix()}'\n"
+                f"flavor='{flavor}'\n[target]\nplatform='{platform}'\n[output]\n"
+                f"manifest='{(root / (platform + '.sqlite')).as_posix()}'\n")
+        if platform == "linux":
+            mappings = [(shared, "/data/sample")]
+            if monitored is not None:
+                mappings.extend(((incoming, "/data/incoming"), (monitored, "/data/monitored")))
+            for path, target in mappings:
+                text += f"[[path_mappings]]\nsource='{path.as_posix()}'\ntarget='{target}'\n"
         job.write_text(text,encoding="utf-8",newline="\n")
         result[platform+"Config"]=str(job)
     return result
