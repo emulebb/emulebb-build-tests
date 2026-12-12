@@ -49,7 +49,7 @@ if ! su -m nobody -c "$builder build $tools --slug $slug --archive '$media/sourc
     --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 2 \
     --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics" > "$work/build.log" 2>&1; then
     grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :
-    grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo|rust E[0-9]{4} [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6})$' "$work/build.log" || :
+    grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo( (diskfull|permissions|manifest|source|dependency|offline|execute|rustprobe|killed|execformat|linker))?|buildscript [a-zA-Z0-9_-]{1,72}|native [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.[ch] [0-9]{1,6}|rust E[0-9]{4} [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6})$' "$work/build.log" || :
     if grep -q 'BSD native build requires its provisioned scratch capacity' "$work/build.log"; then
         stage=buildspace
     elif grep -Eq 'BSD (Git source bundle|source bundle|material differs|Builder producer)|Vendored Cargo crate' "$work/build.log"; then
