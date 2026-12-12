@@ -99,11 +99,15 @@ def prove_upgrade(media: Path, work: Path, candidate: Path) -> dict:
             (b"O", previous, baseline["daemonSha256"]), (b"N", candidate, installed_inputs["daemonSha256"]),
         )
         try:
-            for phase, asset, daemon_hash in replacements:
+            for number, (phase, asset, daemon_hash) in enumerate(replacements):
                 if parent.recv(1) != phase:
                     raise RuntimeError("FreeBSD upgrade package transition arrived out of order")
+                if number == 2:
+                    _stage("rollback-pkg-add")
                 subprocess.run([*pkg, "add", "-fq", str(asset)], env=env, check=True, timeout=120,
                                stdout=sys.stderr)
+                if number == 2:
+                    _stage("rollback-pkg-check")
                 subprocess.run([*pkg, "check", "-s", _PROGRAM], env=env, check=True, timeout=60, stdout=sys.stderr)
                 if _sha256(_INSTALLED / _PROGRAM) != daemon_hash:
                     raise RuntimeError("FreeBSD pkg did not install the exact requested executable")

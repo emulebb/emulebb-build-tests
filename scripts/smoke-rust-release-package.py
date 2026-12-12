@@ -1761,19 +1761,24 @@ def _smoke_portable_upgrade(
         for name in (db_name, bootstrap.name):
             shutil.copyfile(backup / name, receiver / name)
         record_stage("rollback-package")
-        replace_program(old_package, receiver)
+        binary = replace_program(old_package, receiver)
+        record_stage("rollback-start")
         restored_process, restored_app = launch(binary, receiver, dst)
         _app_metadata(restored_app, baseline)
+        record_stage("rollback-state")
         if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
             raise RuntimeError("The old package did not open the restored database and settings")
+        record_stage("rollback-payload")
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
         if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
             raise RuntimeError("Rollback changed the selected partial payload path")
+        record_stage("rollback-history")
         deliver(history_job, history_hash, history)
+        record_stage("rollback-shutdown")
         _graceful_shutdown(dst, restored_process)
 
         record_stage("candidate-resume")
-        replace_program(asset, receiver)
+        binary = replace_program(asset, receiver)
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
