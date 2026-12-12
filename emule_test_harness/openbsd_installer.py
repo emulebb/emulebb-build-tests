@@ -48,7 +48,8 @@ _BUILD_DIAGNOSTIC = re.compile(
     rb"^\r?EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo(?: (?:diskfull|permissions|manifest|source|dependency|offline|"
     rb"execute|rustprobe|killed|execformat|linker(?: (?:missing-library|undefined-symbol|unsupported-option|relocation|wrong-format|memory|signal|unknown) [a-zA-Z0-9_-]{1,72}(?: [a-zA-Z0-9_.$+-]{1,72})?)?|timeout|signal(?: (?:sigsegv|sigbus|sigabrt)(?: [a-zA-Z0-9_-]{1,72})?)?|crate [a-zA-Z0-9_-]{1,72}))?|buildscript [a-zA-Z0-9_-]{1,72}|"
     rb"native [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.[ch] [0-9]{1,6}|rust (?:E[0-9]{4}|none) [a-zA-Z0-9_-]{1,72} "
-    rb"[a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6})\r?\n", re.M,
+    rb"[a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6}|abi (?:architecture|reader|loader|search-path|libc|soname|"
+    rb"library lib[a-zA-Z0-9_+.-]{1,93}))\r?\n", re.M,
 )
 _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)\r?\n", re.M)
 _INSTALL_RESULT = re.compile(
