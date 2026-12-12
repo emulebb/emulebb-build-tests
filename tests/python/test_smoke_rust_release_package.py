@@ -21,6 +21,30 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_upgrade_rollback_restores_exact_private_bootstrap(tmp_path):
+    profile, backup, retired = (tmp_path / name for name in ("profile", "backup", "retired"))
+    profile.mkdir()
+    backup.mkdir()
+    metadata = smoke.rust_metadata.RUST_PROFILE_METADATA_FILE
+    settings = smoke.rust_client.RUST_PROFILE_SETTINGS_FILE
+    old_settings = b'[rest]\r\napi_key = "fixture key"\r\n'
+    (profile / settings).write_bytes(b"new bootstrap")
+    (profile / metadata).write_bytes(b"new database")
+    (profile / (metadata + "-wal")).write_bytes(b"new sidecar")
+    (backup / settings).write_bytes(old_settings)
+    (backup / metadata).write_bytes(b"old database")
+
+    smoke._restore_upgrade_profile(profile, backup, retired)
+
+    assert (profile / settings).read_bytes() == old_settings
+    assert (profile / metadata).read_bytes() == b"old database"
+    if os.name == "posix":
+        assert stat.S_IMODE((profile / settings).stat().st_mode) == 0o600
+    assert (retired / settings).read_bytes() == b"new bootstrap"
+    assert (retired / (metadata + "-wal")).read_bytes() == b"new sidecar"
+    assert not (profile / (metadata + "-wal")).exists()
+
+
 def test_upgrade_checks_the_seeded_verified_part_after_sidecar_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(smoke.rust_metadata, "ED2K_PART_SIZE", 5)
     seed = tmp_path / "seed.bin"

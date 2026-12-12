@@ -1613,6 +1613,20 @@ def _verify_stored_partial(root: Path, job: str, payload: dict, checkpoint: dict
     return stored[0]
 
 
+def _restore_upgrade_profile(profile: Path, backup: Path, retired: Path) -> None:
+    retired.mkdir()
+    metadata = rust_metadata.RUST_PROFILE_METADATA_FILE
+    settings = rust_client.RUST_PROFILE_SETTINGS_FILE
+    for name in (metadata, metadata + "-wal", metadata + "-shm", metadata + "-journal",
+                 settings, ".emulebb-profile-upgrade.json"):
+        path = profile / name
+        if path.exists():
+            path.replace(retired / name)
+    shutil.copyfile(backup / metadata, profile / metadata)
+    # The older daemon checks permissions before it opens the restored TOML.
+    rust_client.write_private_text(profile / settings, (backup / settings).read_bytes().decode("utf-8"))
+
+
 def _smoke_portable_upgrade(
     asset: Path, temp_root: Path, *, rust_repo: Path, expected_identity: dict[str, str],
     old_package: Path, old_sha256: str, old_source: Path, old_revision: str,
@@ -1750,16 +1764,7 @@ def _smoke_portable_upgrade(
         # Restore before resuming so the old database still refers to the
         # original, intact piece directory and its recorded physical identity.
         record_stage("prepare-rollback")
-        moved = temp_root / "upgraded-profile-files"
-        moved.mkdir()
-        db_name = rust_metadata.RUST_PROFILE_METADATA_FILE
-        for name in (db_name, db_name + "-wal", db_name + "-shm", db_name + "-journal",
-                     bootstrap.name, ".emulebb-profile-upgrade.json"):
-            path = receiver / name
-            if path.exists():
-                path.replace(moved / name)
-        for name in (db_name, bootstrap.name):
-            shutil.copyfile(backup / name, receiver / name)
+        _restore_upgrade_profile(receiver, backup, temp_root / "upgraded-profile-files")
         record_stage("rollback-package")
         binary = replace_program(old_package, receiver)
         record_stage("rollback-start")

@@ -15,7 +15,10 @@ from time import monotonic
 
 from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
-from .openbsd_installer import InstallerCleanupError, InstallerConsole, _RETURN_BYTES, _read_native_return, _start_guest
+from .openbsd_installer import (
+    InstallerCleanupError, InstallerConsole, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _read_native_return,
+    _start_guest,
+)
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
 from .portable_guest_replay import Input, _pinned_document
@@ -318,11 +321,17 @@ def main() -> None:
                 stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE (mount|integrity|packages|rustversion|"
                                     rb"cargoversion|python|link|source|package|lifecycle|return)\r?\n", clean, re.M)
                 packages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_PKG ([a-zA-Z0-9_.+,-]{1,120}\.pkg)\r?\n", clean, re.M)
+                outcome = _TOOLCHAIN_RESULT.search(clean)
+                stage = _BUILD_STAGE.findall(clean)
+                diagnostic = _BUILD_DIAGNOSTIC.search(clean)
                 (directory / "failure.json").write_text(json.dumps({
                     "schema": "emulebb.dragonfly.toolchain-failure/1", "status": "failed",
                     "serialSha256": hashlib.sha256(raw).hexdigest(),
                     "toolchainStage": stages[-1].decode("ascii") if stages else None,
                     "installingPackage": packages[-1].decode("ascii") if packages else None,
+                    "failureStage": outcome[2].decode("ascii") if outcome is not None and outcome[2] else None,
+                    "buildStage": stage[-1].decode("ascii") if stage else None,
+                    "buildDiagnostic": diagnostic[1].decode("ascii") if diagnostic else None,
                 }, indent=2) + "\n", encoding="utf-8")
             raise failure
         (directory / "validation.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

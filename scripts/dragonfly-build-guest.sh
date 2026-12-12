@@ -16,10 +16,25 @@ python=/usr/local/bin/python3.14
 builder="cd '$work/builder' && exec '$python' -B -m emule_workspace.bsd_native_source"
 
 stage=toolchain
-su -m nobody -c "$builder admit-toolchain $tools --slug dragonfly-x64 --rust-version 1.98.1 \
+if ! su -m nobody -c "$builder admit-toolchain $tools --slug dragonfly-x64 --rust-version 1.98.1 \
     --material '$media/checksums.txt' sha256 '$1' \
     --material '$media/toolchain.json' sha256 '$(sha "$media/toolchain.json")' \
-    --output-root '$work' --destination '$work/toolchain.json'" > "$work/toolchain.log" 2>&1
+    --output-root '$work' --destination '$work/toolchain.json'" > "$work/toolchain.log" 2>&1; then
+    if grep -Eq 'matching guest|pinned DragonFly release|selected BSD CPU' "$work/toolchain.log"; then
+        stage=hostidentity
+    elif grep -q 'Rust compiler differs from the exact native platform toolchain' "$work/toolchain.log"; then
+        stage=rustidentity
+    elif grep -q 'Cargo differs from the exact native compiler release' "$work/toolchain.log"; then
+        stage=cargoidentity
+    elif grep -q 'ModuleNotFoundError' "$work/toolchain.log"; then
+        stage=pythonmodule
+    elif grep -Eq '[Pp]ermission denied|restricted shell|authentication failure' "$work/toolchain.log"; then
+        stage=toolpermissions
+    elif grep -Eq 'No such file|regular executables' "$work/toolchain.log"; then
+        stage=toolpath
+    fi
+    exit 1
+fi
 
 stage=build
 if ! su -m nobody -c "$builder build $tools --slug dragonfly-x64 --archive '$media/source-bundle.tar.gz' \
