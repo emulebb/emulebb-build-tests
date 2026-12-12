@@ -12,6 +12,7 @@ case "$cpu" in
     amd64) architecture=x64; marker=EMULEBB_FREEBSD_X64_RUNTIME ;;
     *) exit 1 ;;
 esac
+stage=integrity
 
 finish() {
     result=$?
@@ -22,6 +23,7 @@ finish() {
         umount "$work" || result=1
     fi
     umount "$media" || result=1
+    printf '%s_STAGE %s\n' "$marker" "$stage"
     echo "${marker}_EXIT_$result"
     /sbin/shutdown -p now
 }
@@ -68,6 +70,7 @@ test "$(/sbin/sha256 -q "$media/stage.json")" = "$stage_digest"
 
 # WHY: the raw return disk is writable and has no filesystem. Confirm its
 # serial, sector size and capacity independently of device enumeration.
+stage=disks
 check_disk "$profile_disk" emulebb-profile 12884901888
 check_disk "$return_disk" emulebb-pkg-return 134217728
 mkdir "$work"
@@ -76,6 +79,7 @@ mkdir "$work"
 mkdir "$work/harness" "$work/rust" "$work/profiles" "$work/empty-repos" "$work/stage" "$work/output"
 chmod 0755 "$work"
 chown 1234:1235 "$work/profiles"
+stage=materialize
 tar -xf "$media/harness.tar" -C "$work/harness"
 tar -xf "$media/rust.tar" -C "$work/rust"
 tar -xf "$media/native-stage.tar" -C "$work/stage"
@@ -88,11 +92,13 @@ printf 'REPOS_DIR: [ "%s" ]\nREPO_AUTOUPDATE: false\nPKG_ENABLE_PLUGINS: false\n
 pkg() {
     env ASSUME_ALWAYS_YES=yes "$work/pkg-static" -C "$pkg_config" "$@"
 }
+stage=toolchain
 while IFS= read -r package; do
     pkg add -fq "$media/packages/$package"
 done < "$media/install-order.txt"
 /usr/local/bin/python3.12 -B -c 'import jsonschema, psutil, sqlite3, yaml; assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
 
+stage=package
 pkg create -n -f tzst -M "$work/stage/+MANIFEST" -r "$work/stage/stage" -o "$work/output"
 asset="$work/output/$package_name"
 test -f "$asset"
@@ -102,17 +108,20 @@ pkg check -s emulebb-rust
 test "$(/sbin/sha256 -q /usr/local/libexec/emulebb-rust/emulebb-rust)" = "$daemon_digest"
 /usr/local/bin/emulebb-rust --version >/dev/null
 
+stage=network
 /sbin/ifconfig vtnet0 inet 10.0.2.15/24 up
 if ! /sbin/route -n get -inet default >/dev/null 2>&1; then
     /sbin/route -n add -inet default 10.0.2.2 >/dev/null
 fi
 ulimit -c 0
+stage=transfer
 /usr/local/bin/python3.12 -B "$media/runner.py" "$media" "$work" > "$work/smoke.json"
 test -d "$work/profiles/leecher-profile"
 test -d "$work/profiles/seeder-profile"
 profile_digest() {
     find "$work/profiles" -type f -exec /sbin/sha256 {} + | LC_ALL=C sort | /sbin/sha256 -q
 }
+stage=remove
 before=$(profile_digest)
 pkg delete -qy emulebb-rust
 if pkg info -e emulebb-rust; then
@@ -122,6 +131,7 @@ test ! -e /usr/local/bin/emulebb-rust
 test ! -e /usr/local/libexec/emulebb-rust/emulebb-rust
 test "$before" = "$(profile_digest)"
 
+stage=return
 size=$(stat -f %z "$asset")
 test "$size" -gt 0
 test "$size" -le 134217728
@@ -138,3 +148,4 @@ printf '{"schema":"emulebb.rust.freebsd-native-guest-package/1","stageSha256":"%
 printf '"file":"%s","sha256":"%s","byteCount":%s,"os":"FreeBSD","osVersion":"%s","cpu":"%s"},"lifecycle":' \
     "$package_name" "$digest" "$size" "$os_version" "$cpu"
 printf '%s}\n' "$(cat "$work/smoke.json")"
+stage=complete

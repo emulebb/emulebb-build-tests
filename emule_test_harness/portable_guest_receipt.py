@@ -138,6 +138,7 @@ def _terminal_marker(console: bytes, marker: bytes, prefix: bytes = b"") -> int 
 def read_serial_evidence(target: str, console: bytes) -> dict:
     """Report serial facts independently of the host's exit and cold disk checks."""
     clean = _clean_console(console)
+    details = {}
     if target == "i686":
         report = _read_i686_receipt(clean)
         guest_exit = _terminal_marker(clean, b"EMULEBB_I686_ARTIFACT_PROBE_EXIT=", I686_PREFIX)
@@ -149,6 +150,12 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
             raise ValueError("Invalid FreeBSD guest receipt")
         report = _object(receipts[0]) if receipts else None
         guest_exit = _terminal_marker(clean, marker + b"EXIT_")
+        stage = re.findall(rb"^" + marker + rb"STAGE ([a-z]+)\r?$", clean, re.M)
+        if len(stage) == 1 and stage[0] in {
+            b"integrity", b"disks", b"materialize", b"toolchain", b"package", b"network", b"transfer",
+            b"remove", b"return", b"complete",
+        }:
+            details["guestStage"] = stage[0].decode("ascii")
     else:
         profile = PROFILES[target]
         report = read_framed_receipt(console, profile)
@@ -157,7 +164,7 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
     if target == "freebsd-arm64" or target in FREEBSD_NATIVE_TARGETS:
         powered_down = bool(re.search(rb"^All buffers synced\.\r?$", clean, re.M))
     return {"target": target, "serialSha256": hashlib.sha256(console).hexdigest(),
-            "guestExit": guest_exit, "shutdownMarker": powered_down, "guestReport": report}
+            "guestExit": guest_exit, "shutdownMarker": powered_down, "guestReport": report, **details}
 
 
 def main() -> None:
