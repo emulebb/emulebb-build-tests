@@ -328,7 +328,10 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     if toolchain is not None:
         state, detail = toolchain[1].split(b" ", 1)
         known["toolchain"] = "passed" if state == b"OK" else "failed"
-        if state == b"FAILED" and detail in {b"setup", b"mount", b"identity", b"packages", b"compiler"}:
+        if state == b"FAILED" and detail in {
+            b"setup", b"mount", b"identity", b"packages", b"compiler",
+            b"rustversion", b"rusthost", b"cargoversion", b"python", b"workdir", b"link", b"execute",
+        }:
             known["toolchainFailureStage"] = detail.decode("ascii")
     record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
               "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}

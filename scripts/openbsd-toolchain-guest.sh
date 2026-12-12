@@ -22,16 +22,23 @@ while read -r digest name; do
     PKG_PATH="$media/packages" /usr/sbin/pkg_add -I "$media/packages/$name"
 done < "$media/install-order.txt"
 
-stage=compiler
+stage=rustversion
 compiler=/usr/local/bin/rustc
-test "$("$compiler" --version --verbose | sed -n 's/^release: //p')" = '1.98.1'
-test "$("$compiler" --version --verbose | sed -n 's/^host: //p')" = "$rust_host"
-/usr/local/bin/cargo --version | grep -Eq '^cargo 1\.98\.1 '
+rust_release=$("$compiler" --version --verbose)
+test "$(printf '%s\n' "$rust_release" | sed -n 's/^release: //p')" = '1.98.1'
+stage=rusthost
+test "$(printf '%s\n' "$rust_release" | sed -n 's/^host: //p')" = "$rust_host"
+stage=cargoversion
+/usr/local/bin/cargo --version | grep -Eq '^cargo 1\.98\.1( |$)'
+stage=python
 /usr/local/bin/python3.14 -B -c 'import sqlite3, sys; assert sys.version_info[:3] == (3, 14, 7); assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
+stage=workdir
 work=$(mktemp -d /var/tmp/emulebb-openbsd-toolchain.XXXXXXXXXX)
 echo 'fn main() { println!("emulebb-native-toolchain"); }' > "$work/probe.rs"
 chmod 755 "$work"
 chown nobody "$work"
-su -m nobody -c "$compiler --edition 2024 -o $work/probe $work/probe.rs"
-test "$(su -m nobody -c "$work/probe")" = emulebb-native-toolchain
+stage=link
+su -m nobody -c "cd '$work' && exec '$compiler' --edition 2024 -o probe probe.rs"
+stage=execute
+test "$(su -m nobody -c "cd '$work' && exec ./probe")" = emulebb-native-toolchain
 echo "EMULEBB_OPENBSD_TOOLCHAIN_OK 1.98.1 $rust_host 3.14.7"
