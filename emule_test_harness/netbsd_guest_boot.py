@@ -46,7 +46,7 @@ _ROOT_LOGIN = re.compile(rb"^\r?(?:(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,62})?# |Passwor
 _SHELL_READY = re.compile(rb"^\r?EMULEBB_NETBSD_SHELL_READY\r?\n", re.M)
 _BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(OK|MISSING)\r?\n", re.M)
 _BASE_MACHINE = re.compile(rb"^\r?EMULEBB_NETBSD_MACHINE (aarch64|x86_64)\r?\n", re.M)
-_BASE_CAPACITY = re.compile(rb"^\r?EMULEBB_NETBSD_ROOT_KIB ([0-9]{1,12})\r?\n", re.M)
+_BASE_CAPACITY = re.compile(rb"^\r?EMULEBB_NETBSD_ROOT_KIB (-?[0-9]{1,12}|unavailable)\r?\n", re.M)
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
 _BUILD_BYTES = 32 * 1024**3
@@ -301,10 +301,15 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
             if host[1].decode("ascii") != machine:
                 raise RuntimeError("NetBSD reported the wrong native toolchain architecture")
             after = len(console.raw)
-            console.serial.sendall(b"echo EMULEBB_NETBSD_ROOT_KIB \"$(df -Pk / | awk 'NR==2 {print $4}')\"\r")
+            # The stock FFS image can use its reserved blocks. Build capacity is checked on the separate scratch disk.
+            console.serial.sendall(
+                b"echo EMULEBB_NETBSD_ROOT_KIB \"$(df -Pk / | "
+                b"awk 'END {print $4 ~ /^-?[0-9]+$/ ? $4 : \"unavailable\"}')\"\r"
+            )
             free = _BASE_CAPACITY.search(_wait_for_guest_stage(console, _BASE_CAPACITY, base_deadline,
                                                              "base-capacity", after=after))
-            base = {"compilerAndArchiverOnPath": True, "packageToolsOnPath": True, "rootAvailableKiB": int(free[1])}
+            base = {"compilerAndArchiverOnPath": True, "packageToolsOnPath": True,
+                    "rootAvailableKiB": None if free[1] == b"unavailable" else int(free[1])}
         if data is not None:
             capacity = _prepare_guest_scratch(console, _scratch_device(trace, scratch_bytes), deadline, scratch_bytes)
             if media_input is not None:

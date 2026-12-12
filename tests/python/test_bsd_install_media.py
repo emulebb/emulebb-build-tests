@@ -227,6 +227,8 @@ def test_netbsd_waits_for_root_prompt_after_partial_banner():
     assert _SHELL_READY.search(b"\r\nEMULEBB_NETBSD_SHELL_READY\r\n")
     assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB 752") is None
     assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB 752\r\n")[1] == b"752"
+    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB -32\r\n")[1] == b"-32"
+    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB unavailable\r\n")[1] == b"unavailable"
 
 
 def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():
