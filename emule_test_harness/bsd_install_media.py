@@ -17,7 +17,7 @@ from .paths import get_required_emule_workspace_root, get_workspace_output_root
 
 _FREEBSD = "https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE"
 _OPENBSD = "https://cdn.openbsd.org/pub/OpenBSD/8.0"
-_NETBSD = "https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/images"
+_NETBSD = "https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1"
 _DRAGONFLY = "https://mirror-master.dragonflybsd.org/iso-images"
 _MEDIA = {
     "freebsd-x64": (_FREEBSD + "/amd64/Latest", "FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2.xz",
@@ -26,8 +26,10 @@ _MEDIA = {
                       "CHECKSUM.SHA256", "sha256"),
     "openbsd-x64": (_OPENBSD + "/amd64", "install80.iso", "SHA256", "sha256"),
     "openbsd-arm64": (_OPENBSD + "/arm64", "install80.iso", "SHA256", "sha256"),
-    "netbsd-x64": (_NETBSD, "NetBSD-11.1-amd64.iso", "SHA512", "sha512"),
-    "netbsd-arm64": (_NETBSD, "NetBSD-11.1-evbarm-aarch64.iso", "SHA512", "sha512"),
+    "netbsd-x64": (_NETBSD + "/images", "NetBSD-11.1-amd64.iso", "SHA512", "sha512"),
+    "netbsd-arm64": (_NETBSD + "/images", "NetBSD-11.1-evbarm-aarch64.iso", "SHA512", "sha512"),
+    "netbsd-x64-boot": (_NETBSD + "/images", "NetBSD-11.1-amd64-live.img.gz", "SHA512", "sha512"),
+    "netbsd-arm64-boot": (_NETBSD + "/evbarm-aarch64/binary/gzimg", "arm64.img.gz", "SHA512", "sha512"),
     "dragonfly-x64": (_DRAGONFLY, "dfly-x86_64-6.4.2_REL.iso", "md5.txt", "md5"),
 }
 _DIGEST_LENGTH = {"md5": 32, "sha256": 64, "sha512": 128}
