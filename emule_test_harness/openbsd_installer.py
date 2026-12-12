@@ -52,6 +52,15 @@ _BUILD_DIAGNOSTIC = re.compile(
     rb"library lib[a-zA-Z0-9_+.-]{1,93}))\r?\n", re.M,
 )
 _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)\r?\n", re.M)
+_UPGRADE_STAGE = re.compile(
+    rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|p2p-loopback|"
+    rb"package-authority|candidate-seeder|baseline-(?:package|start|history|partial|profile|stored-payload)|"
+    rb"candidate-(?:package|start|backup|partial|history|defaults|ownership|resume)|prepare-rollback|"
+    rb"rollback-(?:package|pkg-add|pkg-check|start|bind|lock|sqlite|exit|readiness|identity|state|payload|history|shutdown)|"
+    rb"complete)\r?\n", re.M,
+)
+
+
 _INSTALL_RESULT = re.compile(
     rb"^\r?(?:(CONGRATULATIONS! Your OpenBSD install has been successfully completed!)|failed; check /tmp/ai/ai.log)",
     re.M,
@@ -79,6 +88,11 @@ _OFFLINE_ANSWERS = (
     # signature covers the exact ISO, including all installation sets.
     "Continue without verification = yes",
 )
+
+
+def _last_upgrade_stage(trace: bytes) -> str | None:
+    stages = _UPGRADE_STAGE.findall(trace)
+    return stages[-1].decode("ascii") if stages else None
 
 
 class InstallerCleanupError(RuntimeError):
@@ -502,6 +516,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     stages = _BUILD_STAGE.findall(trace)
     if stages:
         known["nativeBuildStage"] = stages[-1].decode("ascii")
+    upgrade_stage = _last_upgrade_stage(trace)
+    if upgrade_stage is not None:
+        known["nativeUpgradeStage"] = upgrade_stage
     record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
               "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}
     with (directory / "failure.json").open("x", encoding="utf-8") as stream:

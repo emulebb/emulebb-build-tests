@@ -20,7 +20,7 @@ from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_up
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import (
     InstallerCleanupError, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _clean_console, _read_native_return,
-    _start_guest,
+    _last_upgrade_stage, _start_guest,
 )
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
@@ -379,6 +379,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "rustResult": (result[2] or b"passed").decode("ascii") if result is not None else None,
         "buildDiagnostic": build[1].decode("ascii") if build is not None else None,
         "nativeBuildStage": build_stages[-1].decode("ascii") if build_stages else None,
+        "nativeUpgradeStage": _last_upgrade_stage(trace),
         "failedGuestStage": failed_stage[1] if failed_stage is not None else None,
     }
     (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")

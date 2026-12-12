@@ -17,7 +17,7 @@ from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_up
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import (
     InstallerCleanupError, InstallerConsole, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _read_native_return,
-    _start_guest,
+    _last_upgrade_stage, _start_guest,
 )
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
@@ -342,6 +342,7 @@ def main() -> None:
                     "failureStage": outcome[2].decode("ascii") if outcome is not None and outcome[2] else None,
                     "buildStage": stage[-1].decode("ascii") if stage else None,
                     "buildDiagnostic": diagnostic[1].decode("ascii") if diagnostic else None,
+                    "nativeUpgradeStage": _last_upgrade_stage(clean),
                     "kernelReportedOutOfSwap": re.search(rb"^\r?EMULEBB_DFLY_OUT_OF_SWAP\r?$", clean, re.M) is not None,
                 }, indent=2) + "\n", encoding="utf-8")
             raise failure

@@ -141,8 +141,11 @@ runtime_digest=$(sha "$runtime_profile")
 
 if [ -f "$media/upgrade-baseline.json" ]; then
     stage=upgrade
-    "/usr/local/bin/python3.14" -B "$work/harness/scripts/bsd-native-upgrade-guest.py" \
-        "$media" "$work" "$asset" "openbsd" > "$work/upgrade.log" 2>&1
+    if ! "/usr/local/bin/python3.14" -B "$work/harness/scripts/bsd-native-upgrade-guest.py" \
+        "$media" "$work" "$asset" "openbsd" > "$work/upgrade.log" 2>&1; then
+        grep -E '^EMULEBB_BSD_RUNTIME_UPGRADE_STEP [a-z-]{1,32}$' "$work/upgrade.log" | tail -n 1
+        exit 1
+    fi
 fi
 
 stage=remove

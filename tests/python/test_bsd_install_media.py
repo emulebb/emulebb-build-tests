@@ -172,6 +172,16 @@ def test_official_checksum_uses_exact_filename():
         media._expected_digest(checksum * 2, iso, "md5")
 
 
+def test_native_upgrade_failure_keeps_only_the_latest_completed_known_marker():
+    trace = (
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP candidate-source\r\n"
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP rollback-sqlite\r\n"
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP private-path\r\n"
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP candidate-resume"
+    )
+    assert openbsd_installer._last_upgrade_stage(trace) == "rollback-sqlite"
+
+
 @pytest.mark.parametrize("matching", [True, False])
 def test_media_only_becomes_reusable_after_checksum_and_under_lease(tmp_path, monkeypatch, matching):
     data = b"synthetic ISO"

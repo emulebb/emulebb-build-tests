@@ -28,6 +28,7 @@ def _stage(name: str) -> None:
 
 
 def prove_upgrade(media: Path, work: Path, candidate: Path, family: str) -> dict:
+    _stage("upgrade-inputs")
     sys.path.insert(0, str(work / "harness"))
     from emule_test_harness.bsd_native_upgrade import NativeUpgrade, prove_native_upgrade
 
@@ -45,13 +46,16 @@ def prove_upgrade(media: Path, work: Path, candidate: Path, family: str) -> dict
     previous_source = work / "upgrade-source"
     if _digest(source) != baseline["sourceArchiveSha256"] or _digest(candidate) != package["sha256"]:
         raise RuntimeError("Native BSD upgrade input differs from its sealed digest")
+    _stage("baseline-source")
     with tarfile.open(source, "r:") as archive:
         if archive.pax_headers.get("comment") != baseline["sourceSha"]:
             raise RuntimeError("Native BSD baseline source archive identifies a different commit")
         archive.extractall(previous_source, filter="data")
+    _stage("candidate-source")
     with tarfile.open(media / "source-bundle.tar.gz", "r:gz") as bundle:
         with tarfile.open(fileobj=bundle.extractfile("sources/emulebbRust.tar"), mode="r|") as archive:
             archive.extractall(candidate_source, filter="data")
+    _stage("p2p-loopback")
     _invoke(["/sbin/ifconfig", "lo0", "inet", "192.0.2.2", "netmask", "255.255.255.255", "alias"])
     owner = pwd.getpwnam("nobody")
     package_name = f"emulebb-rust-{package['pkgVersion']}"
