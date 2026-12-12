@@ -16,8 +16,6 @@ import time
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
-from .android_adb_failure import APK_INSTALL_REASONS
-
 APPLICATION_ID = "org.emulebb.android"
 LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
 MAIN_ACTIVITIES = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
@@ -55,7 +53,6 @@ ADB_REASONS = frozenset({
     "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
     "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
     "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed",
-    *APK_INSTALL_REASONS.values(),
 })
 REST_CODES = frozenset({"BAD_REQUEST", "INVALID_ARGUMENT", "NOT_FOUND", "EMULE_ERROR", "INTERNAL_SERVER_ERROR", "UNAUTHORIZED", "FORBIDDEN", "DOWNLOAD_CONFLICT", "unrecognized"})
 REST_CONTEXTS = frozenset({"ed2k-not-configured", "ed2k-disabled", "ed2k-no-server", "vpn-guard-blocked", "client-udp-version", "kad-listener-initialization", "ed2k-listener-bind", "nat-initial-reconcile", "nat-initial-timeout", "local-bind-interface-missing", "server-not-found", "unrecognized"})
@@ -373,8 +370,12 @@ def _lifecycle_failure(error: Exception, stage: str, observation: dict) -> dict:
 
 def _safe_adb_failure(value: dict) -> dict:
     """Project only fixed ADB operation, reason and bounded exit category."""
+    # Release admission loads this module directly from the pinned Harness checkout.
+    from .android_adb_failure import APK_INSTALL_REASONS
+
     result = {}
-    for name, allowed in (("operation", ADB_OPERATIONS), ("reason", ADB_REASONS)):
+    reasons = ADB_REASONS.union(APK_INSTALL_REASONS.values())
+    for name, allowed in (("operation", ADB_OPERATIONS), ("reason", reasons)):
         if isinstance(value.get(name), str) and value[name] in allowed:
             result[name] = value[name]
     exit_code = value.get("exitCode")

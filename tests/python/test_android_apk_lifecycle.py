@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+from runpy import run_path
 
 import pytest
 
@@ -436,8 +437,9 @@ def payload(tmp_path, mutate=lambda value: None, *, apk_basename="application.ap
 
 def test_source_and_actual_apk_bytes_are_bound(tmp_path):
     digest = payload(tmp_path)
-    admitted = subject.admit_payload(tmp_path, "manifest.json", source_sha=SOURCE, manifest_sha256=digest,
-                                     expected_cert_sha256="b" * 64)
+    admit = run_path(subject.__file__)["admit_payload"]
+    admitted = admit(tmp_path, "manifest.json", source_sha=SOURCE, manifest_sha256=digest,
+                     expected_cert_sha256="b" * 64)
     assert admitted["payloadPath"] == str(tmp_path / "application.apk")
     (tmp_path / "application.apk").write_bytes(b"substituted APK bytes")
     with pytest.raises(RuntimeError, match="changed|hash differs"):
