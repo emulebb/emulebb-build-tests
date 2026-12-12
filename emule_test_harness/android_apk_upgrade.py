@@ -217,7 +217,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
                 command(*PREFIX, "push", str(fixtures / filename), f"{root}/{filename}", timeout=60)
             peer_url = f"http://127.0.0.1:{peer_port}"
             with local_listener(peer_url, PEER_KEY, role="peer"), local_listener(base, api_key):
-                yield peer_url, shares
+                yield peer_url, shares, home
 
     set_stage("profile")
     leaf = "emulebb-apk-upgrade-" + uuid4().hex
@@ -252,7 +252,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         (fixtures / name).write_bytes(content)
         digests[name] = hashlib.sha256(content).hexdigest()
     set_stage("baseline-peer")
-    with connected_peer("baseline-peer") as (peer_url, shares):
+    with connected_peer("baseline-peer") as (peer_url, shares, _):
         set_stage("history-admission")
         history_job, history_hash = enqueue(peer_url, shares[history_name], history_name, history_size)
         set_stage("history-delivery")
@@ -306,12 +306,14 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     if (automatic["mode"] != "automatic" or automatic["configuredLimit"] is not None
             or type(automatic["target"]) is not int or automatic["target"] <= 0):
         raise RuntimeError("Android migration did not preserve computed download concurrency")
-    set_stage("candidate-ownership")
+    set_stage("candidate-owner-peer")
     with connected_peer("ownership-peer") as (peer_url, _, home):
+        set_stage("candidate-defaults")
         peer_settings = http_json(peer_url, "/api/v1/settings", api_key=PEER_KEY)["data"]
         if any(target_settings["effective"]["transfers"][name] != peer_settings["effective"]["transfers"][name]
                for name in DEFAULTS):
             raise RuntimeError("Android migrated profile does not use the target defaults")
+        set_stage("candidate-ownership")
         contender = shlex.join(("env", f"LD_LIBRARY_PATH={home}", home + "/emulebb-rust", "--profile", PROFILE,
                                "settings", "set", "network.nickname", "Second Test Owner"))
         script = f"output=$({contender} 2>&1); code=$?; " + (
@@ -359,7 +361,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     identify(candidate)
     retained()
     patch(reset=("transfers.downloadLimitBytesPerSecond",))
-    with connected_peer("resume-peer") as (peer_url, shares):
+    with connected_peer("resume-peer") as (peer_url, shares, _):
         item = publish_shared_tree(peer_url, PEER_KEY, root=shares[partial_name], file_name=partial_name)["sharedFiles"]["matched"]
         if item["hash"].lower() != file_hash:
             raise RuntimeError("The resumed Android peer does not own the same payload")
