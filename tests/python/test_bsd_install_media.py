@@ -5,7 +5,7 @@ import tarfile
 
 import pytest
 
-from emule_test_harness import bsd_install_media as media
+from emule_test_harness import bsd_install_media as media, openbsd_installer
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _pkgsrc_files, _scratch_device, _stage_rust_archive
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
@@ -58,6 +58,21 @@ def test_openbsd_sealed_media_uses_a_git_commit_and_separate_sha256_digests(tmp_
     _admit_toolchain_media(disc, build, "x64")
     with pytest.raises(ValueError, match="source and bundle identities"):
         _admit_toolchain_media(disc, dict(build, sourceSha="e" * 64), "x64")
+
+
+def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path, monkeypatch):
+    def stop_at_overlay(*args, **kwargs):
+        raise OSError("overlay creation reached")
+
+    monkeypatch.setattr(openbsd_installer.subprocess, "run", stop_at_overlay)
+    image = Input(tmp_path / "disk", "a" * 64)
+    toolchain = (image, {"sourceInputsSha256": "b" * 64})
+    with pytest.raises(OSError, match="overlay creation reached"):
+        openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
+                                             architecture="arm64", deadline_seconds=10_800, toolchain=toolchain)
+    with pytest.raises(ValueError, match="bounded OpenBSD first boot"):
+        openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
+                                             architecture="x64", deadline_seconds=10_800, toolchain=toolchain)
 
 
 @pytest.mark.parametrize(("family", "mode", "extension", "prefix"), [

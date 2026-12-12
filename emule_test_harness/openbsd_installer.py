@@ -369,7 +369,11 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
-    if not 10 <= deadline_seconds <= (7200 if source_digest else 1200 if toolchain is not None else 240):
+    if source_digest:
+        maximum_seconds = 10_800 if architecture == "arm64" else 7_200
+    else:
+        maximum_seconds = 1_200 if toolchain is not None else 240
+    if not 10 <= deadline_seconds <= maximum_seconds:
         raise ValueError("Select a bounded OpenBSD first boot")
     overlay = scratch / "openbsd-first-boot.qcow2"
     return_disk = scratch / "openbsd-package-return.raw" if source_digest else None
