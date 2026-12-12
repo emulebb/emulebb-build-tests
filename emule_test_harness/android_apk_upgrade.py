@@ -219,13 +219,24 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
                 yield peer_url, shared, home
 
     set_stage("profile")
-    patch({"network": {"nickname": NICKNAME, "autoConnect": False, "kadEnabled": False, "ed2kEnabled": True,
+    leaf = "emulebb-apk-upgrade-" + uuid4().hex
+    external = "/sdcard/Download/" + leaf
+    guest.shell("mkdir", "-m", "700", external)
+    incoming = guest.shell("readlink", "-f", external)
+    if incoming != "/storage/emulated/0/Download/" + leaf:
+        raise RuntimeError("Android upgrade destination did not resolve to its owned directory")
+    patch({"storage": {"incomingDirectory": incoming},
+           "network": {"nickname": NICKNAME, "autoConnect": False, "kadEnabled": False, "ed2kEnabled": True,
                        "servers": {"acceptServerListUpdates": False}, "nat": {"enabled": False}}})
     stop_service()
     start_service()
     identify(baseline)
-    effective = settings()["data"]["effective"]
-    incoming, temporary = (effective["storage"][key] for key in ("incomingDirectory", "tempDirectory"))
+    configured = settings()["data"]
+    effective = configured["effective"]
+    if (effective["storage"]["incomingDirectory"] != incoming or configured["application"]["pendingRestart"]
+            or configured["application"]["failed"]):
+        raise RuntimeError("Android upgrade destination did not survive service restart")
+    temporary = effective["storage"]["tempDirectory"]
     network = request("GET", "/network")["binding"]
     bind_ip, interface = network["activeConfiguredAddress"], network.get("activeInterfaceId") or None
     address = ipaddress.ip_address(bind_ip)
@@ -239,14 +250,19 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         content = deterministic_payload(0, count, generation=name)
         (fixtures / name).write_bytes(content)
         digests[name] = hashlib.sha256(content).hexdigest()
-    set_stage("partial")
+    set_stage("baseline-peer")
     with connected_peer("baseline-peer") as (peer_url, shared, _):
+        set_stage("history-admission")
         history_job, history_hash = enqueue(peer_url, shared, history_name, history_size)
+        set_stage("history-delivery")
         history = deliver(history_job, history_hash, history_size, digests[history_name])
+        set_stage("partial-admission")
         patch({"transfers": {"downloadLimitBytesPerSecond": PARTIAL_LIMIT}})
         job, file_hash = enqueue(peer_url, shared, partial_name, TRANSFER_BYTES)
+        set_stage("partial-verification")
         wait_for(lambda: download_status(job, file_hash, TRANSFER_BYTES), timeout_seconds=90, interval_seconds=0.1,
                  description="Android partial verification")
+        set_stage("partial-stop")
         action(job, "stop")
 
         def stopped():
@@ -254,6 +270,8 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
             return row if row and row["state"] == row["intent"] == "stopped" else None
 
         before = wait_for(stopped, timeout_seconds=90, interval_seconds=0.1, description="Android stopped partial transfer")
+        set_stage("baseline-peer-shutdown")
+    set_stage("baseline-profile-capture")
     stop_service()
     old_files = fixtures / "baseline"
     old_state = _capture_profile(guest, PROFILE, old_files)
