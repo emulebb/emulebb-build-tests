@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 from typing import Iterator
 
+from .paths import exclusive_file_lock
+
 
 VOLUME_ROOT_ENV = "EMULEBB_MECHANICAL_VOLUME_ROOT"
 LEASE_NAME = ".emulebb-guest-volume.lease"
@@ -43,3 +45,17 @@ def mechanical_volume_lease(volume: Path) -> Iterator[Path]:
     # An exception or interrupted holder leaves the lease in place. An operator
     # must confirm every disk user is idle before removing an abandoned lease.
     lease.rmdir()
+
+
+@contextmanager
+def local_or_hosted_disk_lease(output: Path, workspace: Path, work_dir: Path) -> Iterator[bool]:
+    """Serialize a local guest on the physical volume or a hosted guest on its runner."""
+    volume = configured_volume()
+    if volume is None:
+        with exclusive_file_lock(output / ".qemu-guest-disk.lock", busy_message="Wait for the active QEMU disk replay"):
+            yield False
+        return
+    if volume.is_relative_to(workspace) or workspace.is_relative_to(volume) or not work_dir.is_relative_to(volume):
+        raise ValueError("Place local guest disks on the selected mechanical volume outside sources")
+    with mechanical_volume_lease(volume):
+        yield True
