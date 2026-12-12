@@ -7,7 +7,7 @@ import pytest
 
 from emule_test_harness import bsd_install_media as media, openbsd_installer
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
-from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _pkgsrc_files, _scratch_device, _stage_rust_archive
+from emule_test_harness.netbsd_guest_boot import _ROOT_LOGIN, _SCRATCH_OK, _pkgsrc_files, _scratch_device, _stage_rust_archive
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
 
 
@@ -212,6 +212,15 @@ def test_media_only_becomes_reusable_after_checksum_and_under_lease(tmp_path, mo
             media.admit_media(target, tmp_path)
         assert not stored.exists()
     assert not (tmp_path / LEASE_NAME).exists()
+
+
+def test_netbsd_waits_for_root_prompt_after_partial_banner():
+    banner = b"Welcome to NetBSD!\r\nNetBSD 11.1 (GENERIC64) #"
+    assert _ROOT_LOGIN.search(banner) is None
+    assert _ROOT_LOGIN.search(banner + b"0: build date\r\narm64#") is None
+    assert _ROOT_LOGIN.search(banner + b"0: build date\r\narm64# ")
+    assert _ROOT_LOGIN.search(b"\r\nnetbsd# ")
+    assert _ROOT_LOGIN.search(b"\r\nPassword: ")
 
 
 def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():

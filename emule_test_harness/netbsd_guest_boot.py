@@ -41,7 +41,8 @@ _CONSOLE_PREFIX = rb"^\r?(?:\[ *\d+\.\d+\] )?"
 _ROOT = re.compile(_CONSOLE_PREFIX + rb"root on (?:dk\d+|(?:ld|sd|wd)\d+[a-z])\b", re.M)
 _BIOS_MENU = re.compile(rb"(?:Boot normally|Press return to boot now|seconds remaining)", re.I)
 _BIOS_PROMPT = re.compile(rb"^\r?>\s*$", re.M)
-_ROOT_LOGIN = re.compile(rb"(?:^\r?[^\r\n]{0,48}# ?$|^\r?Password:\s*$)", re.M)
+# Serial chunks can end at the kernel banner's "#". Wait for the shell's actual prompt.
+_ROOT_LOGIN = re.compile(rb"^\r?(?:(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,62})?# |Password: ?)\r?$", re.M)
 _BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(?:OK (aarch64|x86_64) ([0-9]{1,12})|MISSING)\r?\n", re.M)
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
