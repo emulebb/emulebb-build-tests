@@ -35,6 +35,11 @@ stage=tools
 echo 'EMULEBB_NETBSD_RUST_STAGE tools'
 PATH="/mnt/rust/bin:$PATH"
 export PATH
+if [ "$target" = aarch64-unknown-netbsd ]; then
+    # The pkgsrc bootstrap compiler needs the libraries at its staged prefix.
+    LD_LIBRARY_PATH="/mnt/rust/lib:/mnt/rust/lib/rustlib/$target/lib"
+    export LD_LIBRARY_PATH
+fi
 rust_version=$(rustc --version --verbose)
 test "$(printf '%s\n' "$rust_version" | sed -n 's/^release: //p')" = 1.98.1
 test "$(printf '%s\n' "$rust_version" | sed -n 's/^host: //p')" = "$target"
