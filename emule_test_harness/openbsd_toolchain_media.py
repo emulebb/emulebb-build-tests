@@ -1,0 +1,97 @@
+"""Seal a verified OpenBSD package closure into an offline guest CD."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+
+from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .paths import get_workspace_output_root
+from .portable_cidata_media import _assemble
+from .portable_guest_replay import Input, _pinned_document
+from .rust_local_ed2k import file_sha256
+
+
+_KEY_SHA = "804471d1d0888a9a5e5240db3816517943fafb6c926a6bd9397521e629c77d82"
+_PACKAGE = re.compile(r"[A-Za-z0-9_.+,-]+\.tgz")
+_GUEST = Path(__file__).resolve().parents[1] / "scripts" / "openbsd-toolchain-guest.sh"
+
+
+def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
+    """Bind the catalogue, package bytes and guest installer to the generated CD."""
+    manifest = _pinned_document(authority)
+    if (manifest.get("schema"), manifest.get("status"), manifest.get("platform"), manifest.get("osVersion"),
+            manifest.get("packageArchitecture"), manifest.get("rustVersion"), manifest.get("pythonVersion"),
+            manifest.get("signingKeySha256")) != (
+            "emulebb.openbsd.native-toolchain-inputs/1", "verified", "openbsd-x64", "8.0", "amd64",
+            "1.98.1", "3.14.7", _KEY_SHA):
+        raise ValueError("Expected a verified OpenBSD 8.0 amd64 toolchain closure")
+    packages = manifest.get("packagesInInstallOrder")
+    if not isinstance(packages, list) or not 2 <= len(packages) <= 64:
+        raise ValueError("OpenBSD toolchain package inventory exceeds its bounds")
+    pins = {"toolchain-inputs.json": authority,
+            "SHA256.sig": Input.read([str(authority.path.with_name("SHA256.sig")), manifest["catalogueSha256"]]),
+            "guest.sh": Input(_GUEST, file_sha256(_GUEST))}
+    names = []
+    for row in packages:
+        if not isinstance(row, dict) or not isinstance(name := row.get("file"), str) or _PACKAGE.fullmatch(name) is None or name in names:
+            raise ValueError("Invalid package name or duplicate OpenBSD prerequisite")
+        path = authority.path.with_name(name)
+        if (path.is_symlink() or type(row.get("sizeBytes")) is not int
+                or not 0 < path.stat().st_size == row["sizeBytes"] <= 512 * 1024**2):
+            raise ValueError("OpenBSD package size differs from its verified inventory")
+        pins["packages/" + name] = Input.read([str(path), row["sha256"]])
+        names.append(name)
+    if not {"rust-1.98.1.tgz", "python-3.14.7p0.tgz"} <= set(names):
+        raise ValueError("OpenBSD toolchain requires the pinned Rust and Python packages")
+    with TemporaryDirectory(prefix=".openbsd-toolchain-iso-", dir=output.parent) as temporary:
+        order = Path(temporary) / "install-order.txt"
+        order.write_text("".join(f"{pins['packages/' + name].digest} {name}\n" for name in names), encoding="ascii", newline="\n")
+        pins[order.name] = Input(order, file_sha256(order))
+        pending = Path(temporary) / "toolchain.iso"
+        _assemble(pending, "openbsd-x64", {name: pin.path for name, pin in pins.items()},
+                  {name: pin.digest for name, pin in pins.items()}, volume="EMULEBSD")
+        identity = {"schema": "emulebb.openbsd.toolchain-media/1", "status": "sealed", "platform": "openbsd-x64",
+                    "isoSha256": file_sha256(pending), "inputsSha256": authority.digest,
+                    "guestScriptSha256": pins["guest.sh"].digest, "packageCount": len(names)}
+        if output.exists() or receipt.exists():
+            raise ValueError("OpenBSD toolchain media destination appeared during staging")
+        pending.rename(output)
+        with receipt.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(identity, indent=2) + "\n")
+    return identity
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inputs", nargs=2, metavar=("PATH", "SHA256"), required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--receipt", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        root = get_workspace_output_root().resolve(strict=True)
+        volume = configured_volume(required=True)
+        output, receipt = args.output.resolve(), args.receipt.resolve()
+        if (not output.is_relative_to(volume) or not receipt.is_relative_to(root)
+                or output.exists() or receipt.exists() or output == receipt):
+            raise ValueError("Select a fresh OpenBSD ISO on the guest volume and a new receipt in workspace output")
+        authority = Input.read(args.inputs)
+        error = None
+        with mechanical_volume_lease(volume):
+            output.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                print(seal_toolchain(authority, output, receipt))
+            except (OSError, ValueError, RuntimeError) as failure:
+                # The ISO operation owns no live guest and has already retired its staging directory.
+                error = failure
+        if error is not None:
+            raise error
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

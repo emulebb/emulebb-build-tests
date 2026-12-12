@@ -31,6 +31,7 @@ _SHELL = re.compile(rb"^\r?# ?$", re.M)
 _SINGLE_USER = re.compile(rb"Enter pathname of shell or RETURN for sh")
 _NATIVE_ROOT = re.compile(rb"^\r?/dev/sd0a(?: \([0-9a-f]+\.a\))? on / type ffs\b", re.M)
 _NATIVE_SYSTEM = re.compile(rb"^\r?OpenBSD 8\.0 amd64\r?$", re.M)
+_TOOLCHAIN_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_TOOLCHAIN_(OK 1\.98\.1 x86_64-unknown-openbsd 3\.14\.7|FAILED [a-z]+)\r?$", re.M)
 _INSTALL_RESULT = re.compile(
     rb"^\r?(?:(CONGRATULATIONS! Your OpenBSD install has been successfully completed!)|failed; check /tmp/ai/ai.log)",
     re.M,
@@ -143,7 +144,8 @@ class InstallerConsole:
 
 
 @contextmanager
-def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str):
+def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str,
+                 input_cd: Input | None = None):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
           (directory / "qemu.log").open("xb") as log, (directory / "serial.log").open("xb", buffering=0) as serial_log):
@@ -160,6 +162,9 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
         if disk is not None:
             command.extend(["-drive", f"if=none,id=bsd,format=qcow2,file={_qemu_path(disk)}",
                             "-device", "virtio-scsi-pci,id=bsd-scsi", "-device", "scsi-hd,drive=bsd,bus=bsd-scsi.0"])
+        if input_cd is not None:
+            command.extend(["-drive", f"if=none,id=input-cd,format=raw,media=cdrom,readonly=on,file={_qemu_path(input_cd.path)}",
+                            "-device", "scsi-cd,drive=input-cd,bus=bsd-scsi.0"])
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                               creationflags=flags) as process:
             try:
@@ -212,9 +217,9 @@ def boot_openbsd_amd64(qemu: Input, iso: Input, directory: Path, *, deadline_sec
 
 
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
-                        deadline_seconds: int, accelerator: str = "tcg") -> dict:
-    """Boot an isolated overlay without installation media and attest the native FFS root."""
-    if not 10 <= deadline_seconds <= 240:
+                        deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None) -> dict:
+    """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
+    if not 10 <= deadline_seconds <= (1200 if toolchain is not None else 240):
         raise ValueError("Select a bounded OpenBSD first boot")
     overlay = scratch / "openbsd-first-boot.qcow2"
     cleanup_failed = False
@@ -222,7 +227,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         subprocess.run([str(image.path), "create", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
                        check=True, timeout=20, capture_output=True)
         deadline = monotonic() + deadline_seconds
-        with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator) as console:
+        input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
+        with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd) as console:
             console.wait_for_serial(_LOADER, deadline)
             console.serial.sendall(b"boot -s\r")
             console.wait_for_serial(_SINGLE_USER, deadline)
@@ -233,6 +239,16 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
             trace = console.wait_for_serial(re.compile(rb"^\r?EMULEBB_OPENBSD_BOOT_OK\r?$", re.M), deadline, after=after)
             if _NATIVE_SYSTEM.search(trace) is None or _NATIVE_ROOT.search(trace) is None:
                 raise RuntimeError("OpenBSD first boot did not prove an installed native FFS root")
+            if input_receipt is not None:
+                digest = input_receipt["inputsSha256"]
+                after = len(console.raw)
+                console.serial.sendall((
+                    "mkdir -p /mnt/emulebb-input && mount -rt cd9660 /dev/cd0a /mnt/emulebb-input "
+                    f"&& /bin/sh /mnt/emulebb-input/guest.sh {digest} || echo EMULEBB_OPENBSD_TOOLCHAIN_FAILED setup\r"
+                ).encode("ascii"))
+                receipt = console.wait_for_serial(_TOOLCHAIN_RESULT, deadline, after=after)
+                if not _TOOLCHAIN_RESULT.search(receipt)[1].startswith(b"OK "):
+                    raise RuntimeError("OpenBSD native toolchain did not install and execute")
             console.serial.sendall(b"halt -p\r")
             console.wait_for_serial(re.compile(rb"syncing disks.*done|The operating system has halted", re.I), deadline)
             if console.process.wait(timeout=20) != 0:
@@ -240,10 +256,17 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         with base.path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != base.digest:
                 raise RuntimeError("OpenBSD base image changed during first boot")
-        return {"schema": "emulebb.openbsd.installed-first-boot/1", "status": "passed", "osVersion": "8.0",
+        if input_cd is not None:
+            input_cd.verify()
+        result = {"schema": "emulebb.openbsd.installed-first-boot/1", "status": "passed", "osVersion": "8.0",
                 "architecture": "amd64", "baseDiskSha256": base.digest, "qemuSha256": qemu.digest,
                 "qemuImgSha256": image.digest, "serialSha256": hashlib.sha256(console.raw).hexdigest(),
                 "rootFilesystem": "ffs", "guestPowerDown": True, "accelerator": accelerator, "publicationEligible": False}
+        if input_receipt is not None:
+            result["nativeToolchain"] = {"status": "passed", "rustVersion": "1.98.1", "rustHost": "x86_64-unknown-openbsd",
+                                         "pythonVersion": "3.14.7", "nativeLinkAndExecution": True,
+                                         "inputsSha256": digest, "mediaSha256": input_cd.digest}
+        return result
     except InstallerCleanupError:
         cleanup_failed = True
         raise
@@ -253,6 +276,24 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 overlay.unlink(missing_ok=True)
             except OSError as error:
                 raise InstallerCleanupError("OpenBSD first boot overlay could not be retired") from error
+
+
+def _record_failure(directory: Path, failure: Exception) -> None:
+    path = directory / "serial.log"
+    with path.open("rb") as stream:
+        raw = stream.read(_MAX_SERIAL)
+    trace = _clean_console(raw)
+    known = {"loader": _LOADER.search(trace) is not None, "ramdiskMenu": _MENU.search(trace) is not None,
+             "installerRan": b"Performing non-interactive install" in trace,
+             "installed": any(match[1] is not None for match in _INSTALL_RESULT.finditer(trace)),
+             "singleUser": _SINGLE_USER.search(trace) is not None, "nativeRoot": _NATIVE_ROOT.search(trace) is not None}
+    toolchain = _TOOLCHAIN_RESULT.search(trace)
+    if toolchain is not None:
+        known["toolchain"] = {"OK": "passed", "FAILED": "failed"}[toolchain[1].split(b" ", 1)[0].decode("ascii")]
+    record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
+              "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}
+    with (directory / "failure.json").open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, indent=2) + "\n")
 
 
 def main() -> None:
@@ -266,6 +307,7 @@ def main() -> None:
     parser.add_argument("--accelerator", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--install-disk", help="Create one fresh qcow2 basename on the leased guest volume")
     parser.add_argument("--qemu-img", nargs=2, metavar=("PATH", "SHA256"))
+    parser.add_argument("--with-toolchain", nargs=4, metavar=("ISO", "SHA256", "RECEIPT", "SHA256"))
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -284,6 +326,18 @@ def main() -> None:
             raise ValueError("Select the pinned qemu-img together with the OpenBSD disk")
         if args.installed and args.install_disk:
             raise ValueError("Select one OpenBSD disk operation")
+        toolchain = None
+        if args.with_toolchain:
+            if args.installed is None:
+                raise ValueError("Native OpenBSD toolchain validation needs an admitted installed disk")
+            input_cd = Input.read(args.with_toolchain[:2])
+            input_receipt = _pinned_document(Input.read(args.with_toolchain[2:]))
+            if (input_receipt.get("schema"), input_receipt.get("status"), input_receipt.get("platform"),
+                    input_receipt.get("isoSha256")) != ("emulebb.openbsd.toolchain-media/1", "sealed", "openbsd-x64", input_cd.digest):
+                raise ValueError("OpenBSD toolchain media differs from its sealed inventory")
+            if re.fullmatch(r"[a-f0-9]{64}", input_receipt.get("inputsSha256", "")) is None:
+                raise ValueError("OpenBSD toolchain media requires its independent input identity")
+            toolchain = (input_cd, input_receipt)
         receipt = _pinned_document(Input.read(args.installed or args.media))
         if args.installed:
             if (receipt.get("schema"), receipt.get("status"), receipt.get("architecture"), receipt.get("osVersion"),
@@ -306,7 +360,7 @@ def main() -> None:
                 if args.installed:
                     base = Input.read([str(disk), receipt["diskSha256"]])
                     result = boot_installed_disk(qemu, image, base, directory, lease, deadline_seconds=args.deadline_seconds,
-                                                 accelerator=args.accelerator)
+                                                 accelerator=args.accelerator, toolchain=toolchain)
                 else:
                     path = volume / "bsd-release-media/openbsd-x64/install80.iso"
                     if path.resolve() != path:
@@ -336,6 +390,8 @@ def main() -> None:
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 failure = error
         if failure is not None:
+            if (directory / "serial.log").is_file():
+                _record_failure(directory, failure)
             raise failure
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))

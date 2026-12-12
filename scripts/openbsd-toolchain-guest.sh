@@ -1,0 +1,31 @@
+#!/bin/sh
+# Executed in the isolated installed OpenBSD amd64 guest.
+set -eu
+
+media=/mnt/emulebb-input
+test "$(uname -srm)" = 'OpenBSD 8.0 amd64'
+test "$(/bin/sha256 -q "$media/toolchain-inputs.json")" = "$1"
+stage=packages
+trap 'status=$?; if [ "$status" -ne 0 ]; then echo "EMULEBB_OPENBSD_TOOLCHAIN_FAILED $stage"; fi' EXIT
+while read -r digest name; do
+    test "$(/bin/sha256 -q "$media/packages/$name")" = "$digest"
+    (
+        cd "$media/packages"
+        /usr/bin/signify -C -p /etc/signify/openbsd-80-pkg.pub -x "$media/SHA256.sig" "$name"
+    )
+    PKG_PATH="$media/packages" /usr/sbin/pkg_add -I "$media/packages/$name"
+done < "$media/install-order.txt"
+
+stage=compiler
+compiler=/usr/local/bin/rustc
+test "$("$compiler" --version --verbose | sed -n 's/^release: //p')" = '1.98.1'
+test "$("$compiler" --version --verbose | sed -n 's/^host: //p')" = 'x86_64-unknown-openbsd'
+/usr/local/bin/cargo --version | grep -Eq '^cargo 1\.98\.1 '
+/usr/local/bin/python3.14 -B -c 'import sqlite3, sys; assert sys.version_info[:3] == (3, 14, 7); assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
+work=$(mktemp -d /var/tmp/emulebb-openbsd-toolchain.XXXXXXXXXX)
+echo 'fn main() { println!("emulebb-native-toolchain"); }' > "$work/probe.rs"
+chmod 755 "$work"
+chown nobody "$work"
+su -m nobody -c "$compiler --edition 2024 -o $work/probe $work/probe.rs"
+test "$(su -m nobody -c "$work/probe")" = emulebb-native-toolchain
+echo 'EMULEBB_OPENBSD_TOOLCHAIN_OK 1.98.1 x86_64-unknown-openbsd 3.14.7'
