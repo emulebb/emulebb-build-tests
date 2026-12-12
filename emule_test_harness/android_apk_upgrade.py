@@ -210,13 +210,14 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         peer_report.mkdir()
         with production_peer(command, peer, adb=adb, child=child, report_dir=peer_report, rust_source=rust_source,
                              bind_ip=bind_ip, bind_interface=interface, automatic_route=automatic_route) as (home, peer_port):
-            shared = home + "/shared"
-            guest.shell("mkdir", "-m", "700", shared)
-            for filename in (history_name, partial_name):
-                command(*PREFIX, "push", str(fixtures / filename), f"{shared}/{filename}", timeout=60)
+            # Library roots must be non-overlapping, and each enqueue registers its root.
+            shares = {history_name: home + "/history", partial_name: home + "/partial"}
+            for filename, root in shares.items():
+                guest.shell("mkdir", "-m", "700", root)
+                command(*PREFIX, "push", str(fixtures / filename), f"{root}/{filename}", timeout=60)
             peer_url = f"http://127.0.0.1:{peer_port}"
             with local_listener(peer_url, PEER_KEY, role="peer"), local_listener(base, api_key):
-                yield peer_url, shared, home
+                yield peer_url, shares
 
     set_stage("profile")
     leaf = "emulebb-apk-upgrade-" + uuid4().hex
@@ -251,14 +252,14 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         (fixtures / name).write_bytes(content)
         digests[name] = hashlib.sha256(content).hexdigest()
     set_stage("baseline-peer")
-    with connected_peer("baseline-peer") as (peer_url, shared, _):
+    with connected_peer("baseline-peer") as (peer_url, shares):
         set_stage("history-admission")
-        history_job, history_hash = enqueue(peer_url, shared, history_name, history_size)
+        history_job, history_hash = enqueue(peer_url, shares[history_name], history_name, history_size)
         set_stage("history-delivery")
         history = deliver(history_job, history_hash, history_size, digests[history_name])
         set_stage("partial-admission")
         patch({"transfers": {"downloadLimitBytesPerSecond": PARTIAL_LIMIT}})
-        job, file_hash = enqueue(peer_url, shared, partial_name, TRANSFER_BYTES)
+        job, file_hash = enqueue(peer_url, shares[partial_name], partial_name, TRANSFER_BYTES)
         set_stage("partial-verification")
         wait_for(lambda: download_status(job, file_hash, TRANSFER_BYTES), timeout_seconds=90, interval_seconds=0.1,
                  description="Android partial verification")
@@ -349,8 +350,8 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     identify(candidate)
     retained()
     patch(reset=("transfers.downloadLimitBytesPerSecond",))
-    with connected_peer("resume-peer") as (peer_url, shared, _):
-        item = publish_shared_tree(peer_url, PEER_KEY, root=shared, file_name=partial_name)["sharedFiles"]["matched"]
+    with connected_peer("resume-peer") as (peer_url, shares):
+        item = publish_shared_tree(peer_url, PEER_KEY, root=shares[partial_name], file_name=partial_name)["sharedFiles"]["matched"]
         if item["hash"].lower() != file_hash:
             raise RuntimeError("The resumed Android peer does not own the same payload")
         action(job, "start")
