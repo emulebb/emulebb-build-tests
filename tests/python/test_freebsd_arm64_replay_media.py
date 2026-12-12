@@ -1,6 +1,10 @@
 import hashlib
 import io
 import json
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
 
 import pytest
 
@@ -100,3 +104,119 @@ def test_freebsd_media_rejects_unknown_or_conflicting_member_paths(name, staged,
     with pytest.raises(ValueError, match="Unexpected|Duplicate"):
         media.seal_replay_media(directory, checksums(authority, data), digest(data["inputs.json"]),
                                 tmp_path / "cidata.iso")
+
+
+def _tar(files, *, mode="w"):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode=mode) as archive:
+        for name, raw in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(raw)
+            archive.addfile(entry, io.BytesIO(raw))
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def staged_native(tmp_path):
+    daemon_path = "/usr/local/libexec/emulebb-rust/emulebb-rust"
+    data = {name: name.encode("ascii") for name in media.NATIVE_MEMBERS}
+    inventory = {"+MANIFEST": b"approved package manifest", f"stage{daemon_path}": b"approved native daemon"}
+    data["native-stage.tar"] = _tar(inventory)
+    selected = {"sourceSha": "1" * 40, "harnessSha": "2" * 40, "toolingSha": "3" * 40, "builderSha": "4" * 40,
+                "bootImageSha256": "5" * 64, "nativeFilename": "emulebb-rust-0.1.0.pkg",
+                "daemonSha256": digest(inventory[f"stage{daemon_path}"]), "version": "0.1.0", "channel": "stable"}
+    data["stage.json"] = json.dumps({
+        "schema": "emulebb.rust.freebsd-native-stage/1", "sourceDirty": False, "cpu": "aarch64",
+        "platform": "freebsd-arm64", "target": "aarch64-unknown-freebsd",
+        "source": {repo: {"commit": selected[key]} for repo, key in (
+            ("emulebbRust", "sourceSha"), ("emulebbBuild", "builderSha"), ("emulebbTooling", "toolingSha"),
+        )},
+        **{key: selected[key] for key in ("daemonSha256", "channel", "version", "nativeFilename")},
+        "pkgManifestSha256": digest(inventory["+MANIFEST"]),
+        "files": {daemon_path: {"sha256": selected["daemonSha256"]}},
+    }).encode()
+    order = []
+    for name in ("pkg", *sorted(media.NATIVE_ROOTS - {"pkg"})):
+        leaf = f"{name}-1.0.pkg"
+        raw = _tar({"/usr/local/sbin/pkg-static": data["pkg-static"]}, mode="w:xz") if name == "pkg" else b"package"
+        data["packages/" + leaf] = raw
+        order.append({"name": name, "file": leaf, "sizeBytes": len(raw), "sha256": digest(raw)})
+    data["closure.json"] = json.dumps({
+        "schema": "emulebb.freebsd-arm64-pkg-closure/1", "status": "passed", "abi": "FreeBSD:15:aarch64",
+        "source": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/", "trustedSignerFingerprint": media.TRUSTED_SIGNER,
+        "rootPackages": sorted(media.NATIVE_ROOTS), "catalogArchiveSha256": "6" * 64, "catalogPayloadSha256": "7" * 64,
+        "installationOrder": order,
+    }).encode()
+    data["install-order.txt"] = "".join(f"{item['file']}\n" for item in order).encode()
+    directory = tmp_path / "input"
+    return directory, data, selected, tmp_path / "checksums"
+
+
+def _native_inputs(staged):
+    directory, data, selected, authority = staged
+    data["inputs.json"] = json.dumps({
+        "schema": "emulebb.freebsd-arm64-native-runtime-inputs/1", **selected,
+        **{field: digest(data[name]) for name, field in media.NATIVE_DIGESTS.items()},
+    }).encode()
+    for name, raw in data.items():
+        member = directory / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(raw)
+    return directory, checksums(authority, data), digest(data["inputs.json"])
+
+
+def test_native_media_binds_the_builder_tree_and_exact_pkg_static(staged_native):
+    _, _, inputs = media._validate_native_inputs(*_native_inputs(staged_native))
+    assert inputs["daemonSha256"] == staged_native[2]["daemonSha256"]
+    assert inputs["pkgToolSha256"] == digest(staged_native[1]["pkg-static"])
+
+
+@pytest.mark.parametrize(("field", "raw", "message"), [
+    ("pkg-static", b"different tool", "pkg-static differs"),
+    ("native-stage.tar", _tar({"+MANIFEST": b"modified manifest"}), "differs from the approved Builder stage"),
+], ids=("swapped-tool", "swapped-stage"))
+def test_native_media_rejects_changed_tool_and_stage_even_with_resealed_inventory(staged_native, field, raw, message):
+    staged_native[1][field] = raw
+    with pytest.raises(ValueError, match=message):
+        media._validate_native_inputs(*_native_inputs(staged_native))
+
+
+def test_native_media_disc_contains_generated_guest_entrypoints(staged_native, tmp_path):
+    cdlib = pytest.importorskip("pycdlib")
+    iso_path = tmp_path / "native.iso"
+    receipt = media.seal_replay_media(*_native_inputs(staged_native), iso_path, native=True)
+    assert receipt["target"] == "freebsd-arm64-native" and receipt["isoSha256"] == media.file_sha256(iso_path)
+    disc = cdlib.PyCdlib()
+    disc.open(str(iso_path))
+    try:
+        bootstrap = io.BytesIO()
+        disc.get_file_from_iso_fp(bootstrap, rr_path="/bootstrap.sh")
+        assert b'check_disk "$return_disk" emulebb-pkg-return 134217728\ndd ' in bootstrap.getvalue()
+    finally:
+        disc.close()
+
+
+@pytest.mark.parametrize(("serial", "sector", "size", "approved"), [
+    ("emulebb-pkg-return", 512, 134217728, True), ("emulebb-profile", 512, 134217728, False),
+    ("emulebb-pkg-return", 4096, 134217728, False), ("emulebb-pkg-return", 512, 12884901888, False),
+])
+def test_native_guest_checks_serial_sector_and_capacity_before_allowing_write(serial, sector, size, approved):
+    shell = shutil.which("sh")
+    git = shutil.which("git")
+    if not shell and git:
+        bundled = Path(git).parent.parent / "usr/bin/sh.exe"
+        shell = str(bundled) if bundled.is_file() else None
+    if not shell:
+        pytest.skip("POSIX shell is unavailable")
+    script = (media._GUEST_SCRIPTS / "freebsd-arm64-native-guest.sh").read_text()
+    function = script[script.index("check_disk() {"):script.index("\ntrap finish EXIT")]
+    function = function.replace("/usr/sbin/diskinfo", "mock_diskinfo")
+    mock = (
+        "set -eu\nmock_diskinfo() {\n"
+        f'    if test "$1" = -s; then printf "%s\\n" {serial};\n'
+        f'    else printf "/dev/null\\t%s\\t%s\\n" {sector} {size}; fi\n'
+        "}\n"
+    )
+    result = subprocess.run([shell, "-c", mock + function + "\ncheck_disk /dev/null emulebb-pkg-return 134217728"],
+                            capture_output=True, timeout=20, check=False)
+    assert (result.returncode == 0) is approved
