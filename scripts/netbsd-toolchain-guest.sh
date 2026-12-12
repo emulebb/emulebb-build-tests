@@ -62,7 +62,10 @@ if test -f "$media/pkgsrc-inputs.json"; then
     mount -t null /mnt/pkg /usr/pkg
     while read -r digest name; do
         case "$name" in
-            packages/*.tgz) PKG_PATH="$media/packages" pkg_add -K /mnt/pkgdb "$media/$name" ;;
+            packages/*.tgz)
+                echo "EMULEBB_NETBSD_PKG ${name##*/}"
+                PKG_PATH="$media/packages" pkg_add -K /mnt/pkgdb "$media/$name"
+                ;;
         esac
     done < "$media/checksums.txt"
     LD_LIBRARY_PATH=/usr/pkg/lib /usr/pkg/bin/python3.14 -B - <<'PY'

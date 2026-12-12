@@ -102,13 +102,19 @@ def _rust_disc(source: Path, scratch: Path, architecture: str, pkgsrc: Input | N
     script = Path(__file__).resolve().parents[1] / "scripts/netbsd-toolchain-guest.sh"
     iso = scratch / "netbsd-rust.iso"
     with TemporaryDirectory(prefix=".netbsd-rust-", dir=scratch) as temporary:
-        if architecture == "arm64":
-            staged = {}
-            for name, path in files.items():
-                output = Path(temporary) / name.removesuffix(".xz")
-                _stage_arm64_rust_archive(path, output)
-                staged[output.name] = output
-            files = staged
+        staged = {}
+        for name, path in files.items():
+            output = Path(temporary) / name.removesuffix(".xz")
+            standard_library = f"rust-std-{_IMAGES[architecture][2]}-unknown-netbsd"
+            if name.startswith("rust-std-"):
+                components = {standard_library}
+            else:
+                components = {"rustc", "cargo"}
+                if architecture == "x64":
+                    components.add(standard_library)
+            _stage_rust_archive(path, output, components)
+            staged[output.name] = output
+        files = staged
         if pkgsrc is not None:
             files.update(_pkgsrc_files(pkgsrc, architecture))
             files["pkgsrc-inputs.json"] = pkgsrc.path
@@ -122,10 +128,9 @@ def _rust_disc(source: Path, scratch: Path, architecture: str, pkgsrc: Input | N
         return Input(iso, file_sha256(iso)), hashes["checksums.txt"]
 
 
-def _stage_arm64_rust_archive(source: Path, output: Path) -> None:
+def _stage_rust_archive(source: Path, output: Path, components: set[str]) -> None:
     """Keep the installer metadata and required components of a verified upstream tar."""
     root = source.name.removesuffix(".tar.xz")
-    components = {"rust-std-aarch64-unknown-netbsd"} if root.startswith("rust-std-") else {"rustc", "cargo"}
     with tarfile.open(source, "r|xz") as original, tarfile.open(output, "x:") as selected:
         for member in original:
             top, _, rest = member.name.partition("/")
@@ -303,6 +308,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         raw = stream.read(1024**2)
     trace = _clean_console(raw)
     stages = re.findall(rb"^\r?EMULEBB_NETBSD_RUST_STAGE (install|tools|link|pkgsrc)\r?\n", trace, re.M)
+    packages = re.findall(rb"^\r?EMULEBB_NETBSD_PKG ([a-zA-Z0-9_.+-]{1,110}\.tgz)\r?\n", trace, re.M)
     result = _RUST_RESULT.search(trace)
     scratch = _SCRATCH_OK.search(trace)
     receipt = {
@@ -315,6 +321,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "scratchFormatted": scratch is not None and scratch[1] is not None,
         "scratchUnmounted": b"\nBSD_SCRATCH_UNMOUNTED\r\n" in raw,
         "rustStage": stages[-1].decode("ascii") if stages else None,
+        "pkgsrcPackage": packages[-1].decode("ascii") if packages else None,
         "rustResult": (result[2] or b"passed").decode("ascii") if result is not None else None,
     }
     (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
