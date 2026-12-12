@@ -21,6 +21,97 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_windows_zip_upgrade_replaces_only_program_files(tmp_path):
+    root = tmp_path / "active"
+    root.mkdir()
+    (root / "webui").mkdir()
+    obsolete = root / "webui" / "obsolete.js"
+    obsolete.write_bytes(b"old WebUI")
+    protected = ("emulebb-rust-settings.toml", "emulebb-rust-metadata.db", "incoming/fixture.bin", "temp/partial")
+    for name in protected:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"current user bytes")
+    package = tmp_path / "update.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        for name in protected:
+            archive.writestr(f"emulebb-rust/{name}", "archive content")
+        archive.writestr("emulebb-rust/emulebb-rust.exe", "new executable")
+        archive.writestr("emulebb-rust/webui/index.html", "new WebUI")
+    assert smoke._replace_windows_program(package, root).read_bytes() == b"new executable"
+    assert (root / "webui" / "index.html").read_bytes() == b"new WebUI"
+    assert not obsolete.exists()
+    for name in protected:
+        assert (root / name).read_bytes() == b"current user bytes"
+
+
+def test_windows_zip_upgrade_requires_the_kept_partial_job(monkeypatch):
+    before = {"partsTotal": 2, "verifiedPartIndices": [0], "verifiedBytes": 42,
+              "state": "stopped", "intent": "stopped"}
+    monkeypatch.setattr(smoke, "_read_partial_snapshot", lambda *args: before)
+    assert smoke._verify_upgrade_partial("http://127.0.0.1:20017", "1", "a" * 32, {"sizeBytes": 84}, before) == before
+    monkeypatch.setattr(smoke, "_read_partial_snapshot", lambda *args: None)
+    with pytest.raises(RuntimeError, match="did not retain"):
+        smoke._verify_upgrade_partial("http://127.0.0.1:20017", "1", "a" * 32, {"sizeBytes": 84}, before)
+
+
+@pytest.mark.parametrize("wrong_baseline", [False, True])
+def test_windows_zip_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, monkeypatch, wrong_baseline):
+    from emule_test_harness import paths
+
+    source, old_source = tmp_path / "source", tmp_path / "old-source"
+    source.mkdir()
+    old_source.mkdir()
+    old_zip = tmp_path / "old.zip"
+    old_zip.write_bytes(b"baseline package")
+    old_digest = smoke.file_sha256(old_zip)
+    target = tmp_path / "emulebb-rust-v0.1.0-windows-x64.zip"
+    target.write_bytes(b"target package")
+    target_manifest = target.with_name(target.name + ".manifest.json")
+    target_manifest.write_text("manifest", encoding="utf-8")
+    current_revision, old_revision, harness = "a" * 40, "b" * 40, "c" * 40
+    revisions = {source: current_revision, old_source: old_revision, smoke.REPO_ROOT: harness}
+    monkeypatch.setattr(paths, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(smoke.sys, "platform", "win32")
+    monkeypatch.setattr(smoke.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(smoke.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(smoke, "_windows_host_identity", lambda: {"nativeMachine": 0x8664})
+    monkeypatch.setattr(smoke, "require_clean_git_source",
+                        lambda path, **kwargs: SimpleNamespace(revision=revisions[path]))
+
+    def verify(asset, source_sha, version, target_triple):
+        assert (asset, source_sha, version, target_triple) == (target, current_revision, "0.1.0", "x86_64-pc-windows-msvc")
+        return {"sha256": smoke.file_sha256(asset), "sbomSha256": "d" * 64}
+
+    def run(asset, scratch, **inputs):
+        assert asset == target and scratch.is_relative_to(tmp_path)
+        assert (inputs["old_zip"], inputs["old_sha256"], inputs["old_revision"]) == (old_zip, old_digest, old_revision)
+        return {"status": "passed", "appVersion": "0.1.0", "appBuild": "release", "appPlatform": "x64",
+                "appChannel": "stable", "appSourceRevision": current_revision}
+
+    monkeypatch.setattr(smoke, "_verify_package_manifest", verify)
+    monkeypatch.setattr(smoke, "_smoke_windows_upgrade", run)
+    report = tmp_path / "upgrade.json"
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", "0.1.0",
+        "--target-os", "windows", "--platform", "x64", "--expected-channel", "stable",
+        "--expected-source-sha", current_revision, "--rust-repo", str(source), "--report-path", str(report),
+        "--upgrade-from-windows-zip", str(old_zip), "--upgrade-from-rust-repo", str(old_source),
+        "--upgrade-from-sha256", "e" * 64 if wrong_baseline else old_digest,
+    ])
+    if wrong_baseline:
+        with pytest.raises(SystemExit) as failure:
+            smoke.main()
+        assert failure.value.code == 2
+        assert not report.exists()
+        return
+    assert smoke.main() == 0
+    evidence = json.loads(report.read_text(encoding="utf-8"))
+    assert evidence["schema"] == "emulebb.rust.windows-profile-upgrade/1"
+    assert evidence["harnessSha"] == harness and evidence["runtimeExecution"] == "native"
+    assert evidence["results"][0]["assetSha256"] == smoke.file_sha256(target)
+
+
 def test_stalled_source_diagnostics_capture_only_bounded_fixture_state(monkeypatch):
     calls = []
 

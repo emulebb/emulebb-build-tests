@@ -18,6 +18,7 @@ import platform
 import re
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -28,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from collections import deque
 from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
@@ -38,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from emule_test_harness import rust_client  # noqa: E402
+from emule_test_harness import rust_client, rust_metadata  # noqa: E402
 from emule_test_harness.rust_rest_contract import iter_library_locations, iter_library_roots, settings_patch
 from emule_test_harness.build_provenance import require_clean_git_source  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
@@ -610,6 +611,15 @@ def _download_action(base_url: str, operation: str, download_id: str) -> str:
             or (rows[0]["status"] == "unchanged" and rows[0]["httpStatus"] != 200)):
         raise RuntimeError(f"Packaged download {operation} failed for job {download_id}: {document}")
     return rows[0]["status"]
+
+
+def _admit_direct_download(base_url: str, link: str, ed2k_hash: str) -> str:
+    created = request_json(
+        base_url, "POST", "/api/v1/downloads", API_KEY,
+        {"source": {"type": "ed2k-link", "link": link}, "intent": "started"},
+        expected_statuses=(201,),
+    )
+    return require_download_id(created, expected_hash=ed2k_hash)
 
 
 def _reject_offline_profile_writers(binary: Path, profile: Path, base_url: str,
@@ -1242,18 +1252,7 @@ def _smoke_binary(
         request_document(leecher_base_url, "PATCH", "/api/v1/settings", API_KEY,
                          settings_patch(settings, set_values={"transfers": {
                              "downloadLimitBytesPerSecond": PARTIAL_DOWNLOAD_LIMIT_BYTES_PER_SECOND}}))
-        created = request_json(
-            leecher_base_url,
-            "POST",
-            "/api/v1/downloads",
-            API_KEY,
-            {"source": {"type": "ed2k-link", "link": direct_link}, "intent": "started"},
-            expected_statuses=(201,),
-        )
-        download_id = created.get("id")
-        if (not isinstance(download_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", download_id)
-                or int(download_id) > 9223372036854775807 or created.get("hash") != transfer_hash):
-            raise RuntimeError(f"Packaged download admission returned invalid job identity: {created}")
+        download_id = _admit_direct_download(leecher_base_url, direct_link, transfer_hash)
         _wait_for_verified_partial(leecher_base_url, download_id, transfer_hash, int(payload["sizeBytes"]))
         if _download_action(leecher_base_url, "stop", download_id) != "accepted":
             raise RuntimeError("Packaged download did not accept stop")
@@ -1541,6 +1540,224 @@ def _smoke_windows(
         expected_identity=expected_identity,
         public_capture_path=public_capture_path,
     )
+
+
+def _replace_windows_program(archive_path: Path, root: Path) -> Path:
+    """Replace only the Windows ZIP's daemon and WebUI in the owned fixture."""
+    root.mkdir(parents=True, exist_ok=True)
+    binary = root / "emulebb-rust.exe"
+    installed_webui = root / "webui"
+    with _temporary_root(directory=root) as stage, zipfile.ZipFile(archive_path) as archive:
+        program = "emulebb-rust/emulebb-rust.exe"
+        webui = "emulebb-rust/webui/"
+        members = [name for name in archive.namelist()
+                   if name == program or (name.startswith(webui) and not name.endswith("/"))]
+        if (program not in members or webui + "index.html" not in members
+                or len({name.casefold() for name in members}) != len(members)
+                or any(any(part in {"", ".", ".."} or ":" in part or "\\" in part
+                           for part in name.split("/")) for name in members)):
+            raise RuntimeError("Windows upgrade ZIP has an incomplete or ambiguous program inventory")
+        for name in members:
+            with archive.open(name) as source:
+                destination = stage.joinpath(*name.split("/")[1:])
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with destination.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+        old_webui = stage / "previous-webui"
+        if installed_webui.exists():
+            installed_webui.replace(old_webui)
+        try:
+            (stage / "webui").replace(installed_webui)
+            (stage / binary.name).replace(binary)
+        except OSError:
+            if installed_webui.exists():
+                installed_webui.replace(stage / "webui")
+            if old_webui.exists():
+                old_webui.replace(installed_webui)
+            raise
+    return binary
+
+
+def _upgrade_database_state(root: Path) -> tuple[int, str, dict]:
+    """Read the schema, profile identity and saved overrides without changing SQLite."""
+    path = root / rust_metadata.RUST_PROFILE_METADATA_FILE
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
+        identity, = db.execute("SELECT uuid FROM profile").fetchone()
+        overrides, = db.execute("SELECT overrides_json FROM app_settings").fetchone()
+    return schema, identity, json.loads(overrides)
+
+
+def _verify_upgrade_partial(base_url: str, job: str, ed2k_hash: str, payload: dict, before: dict) -> dict:
+    after = _read_partial_snapshot(base_url, job, ed2k_hash, int(payload["sizeBytes"]))
+    if after != before:
+        raise RuntimeError("Windows upgrade did not retain the stopped, verified partial download")
+    return after
+
+
+def _smoke_windows_upgrade(
+    asset: Path, temp_root: Path, *, rust_repo: Path, expected_identity: dict[str, str],
+    old_zip: Path, old_sha256: str, old_source: Path, old_revision: str,
+) -> dict:
+    """Upgrade and roll back one Windows ZIP profile with a real partial download."""
+    reserved: set[int] = set()
+    p2p_ip = _local_p2p_ip()
+    endpoint = _reserve_runtime_server_endpoint(reserved, p2p_ip)
+    roots = [temp_root / "seeder", temp_root / "receiver"]
+    seeder, receiver = roots
+    sender = _replace_windows_program(asset, seeder)
+    binary = _replace_windows_program(old_zip, receiver)
+    _verify_cli_identity(sender, expected_identity)
+    # The baseline executable initializes its own SQLite schema before the
+    # isolated fixture writer configures settings and local-only discovery.
+    nickname = "Sample Upgrade Client"
+    subprocess.run([str(binary), "--profile", str(receiver), "settings", "set", "network.nickname", nickname],
+                   capture_output=True, text=True, timeout=60, check=True)
+    urls, tcp_ports = [], []
+    for root, source in zip(roots, (rust_repo, old_source), strict=True):
+        port = _available_unique_port(reserved)
+        tcp = _available_unique_port(reserved, host=p2p_ip)
+        udp = _available_unique_port(reserved, host=p2p_ip, socket_type=socket.SOCK_DGRAM)
+        _write_profile(root, rust_repo=source, incoming=root / "incoming", rest_port=port, ed2k_port=tcp,
+                       kad_port=udp, runtime_server_endpoint=endpoint, p2p_ip=p2p_ip)
+        urls.append(f"http://127.0.0.1:{port}")
+        tcp_ports.append(tcp)
+    bootstrap = receiver / rust_client.RUST_PROFILE_SETTINGS_FILE
+    bootstrap_bytes = bootstrap.read_bytes()
+    src, dst = urls
+    history = _write_transfer_payload(temp_root / "history" / "eMuleBB.Native.Upgrade.History.bin", 128 * 1024)
+    partial = _write_transfer_payload(temp_root / "shared" / TRANSFER_FILE_NAME)
+    transfer_temp = receiver / "temp"
+
+    with ExitStack() as stack:
+        def launch(executable: Path, root: Path, url: str):
+            log = temp_root / f"{root.name}.log"
+            process, stream = _start_daemon(executable, root, log)
+            stack.enter_context(stream)
+            stack.callback(_shutdown_or_stop, url, process)
+            return process, _wait_for_rest(url, process, log)
+
+        def begin(payload: dict) -> tuple[str, str]:
+            match = publish_shared_tree(src, API_KEY, root=Path(str(payload["path"])).parent, file_name=str(payload["name"]),
+                                        timeout_seconds=60.0)["sharedFiles"]["matched"]
+            ed2k_hash = str(match["hash"]).lower()
+            link = ed2k_link_with_source(match["ed2kLink"], p2p_ip, tcp_ports[0])
+            return _admit_direct_download(dst, link, ed2k_hash), ed2k_hash
+
+        def deliver(job: str, ed2k_hash: str, payload: dict) -> dict:
+            return _wait_for_download_delivery(dst, job, ed2k_hash, incoming=receiver / "incoming",
+                                               expected_size=int(payload["sizeBytes"]),
+                                               expected_sha256=str(payload["sha256"]))
+
+        source_process, source_app = launch(sender, seeder, src)
+        app = _app_metadata(source_app, expected_identity)
+        old_process, raw_baseline = launch(binary, receiver, dst)
+        baseline = {"version": raw_baseline.get("version"), "build": "release", "platform": "x64",
+                    "channel": "nightly", "sourceRevision": old_revision}
+        _app_metadata(raw_baseline, baseline)
+        _verify_cli_identity(binary, baseline)
+        for url in urls:
+            request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+        history_job, history_hash = begin(history)
+        history_delivery = deliver(history_job, history_hash, history)
+
+        settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)
+        request_document(dst, "PATCH", "/api/v1/settings", API_KEY, settings_patch(
+            settings, set_values={"transfers": {"downloadLimitBytesPerSecond": PARTIAL_DOWNLOAD_LIMIT_BYTES_PER_SECOND}},
+        ))
+        job, ed2k_hash = begin(partial)
+        size = int(partial["sizeBytes"])
+        _wait_for_verified_partial(dst, job, ed2k_hash, size)
+        if _download_action(dst, "stop", job) != "accepted":
+            raise RuntimeError("Baseline download did not accept stop")
+        before = _wait_for_verified_partial(dst, job, ed2k_hash, size, stopped=True)
+        _graceful_shutdown(dst, old_process)
+        source_schema, profile_id, source_overrides = _upgrade_database_state(receiver)
+        if source_schema != 147 or source_overrides["network"]["nickname"] != nickname:
+            raise RuntimeError("The old Windows ZIP did not leave the required schema-147 user profile")
+        pieces = {path: file_sha256(path) for path in transfer_temp.rglob("*") if path.is_file()}
+        if not any(path.stat().st_size >= before["verifiedBytes"] for path in pieces):
+            raise RuntimeError("The baseline fixture did not retain a real partial payload on disk")
+        if list(receiver.glob(".emulebb-upgrade-*/backup")):
+            raise RuntimeError("The old fixture already has a migration backup")
+
+        _replace_windows_program(asset, receiver)
+        new_process, new_app = launch(binary, receiver, dst)
+        _app_metadata(new_app, expected_identity)
+        upgrades = list(receiver.glob(".emulebb-upgrade-*/backup"))
+        if len(upgrades) != 1:
+            raise RuntimeError("The Windows profile upgrade did not leave exactly one backup")
+        backup, = upgrades
+        if (_upgrade_database_state(backup) != (source_schema, profile_id, source_overrides)
+                or (backup / bootstrap.name).read_bytes() != bootstrap_bytes
+                or bootstrap.read_bytes() != bootstrap_bytes):
+            raise RuntimeError("The Windows migration backup or active bootstrap differs from the old profile")
+        target_schema, target_profile, target_overrides = _upgrade_database_state(receiver)
+        if (target_schema <= source_schema or target_profile != profile_id
+                or target_overrides != source_overrides):
+            raise RuntimeError("Windows migration did not preserve profile identity and settings overrides")
+        after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+        if any(not path.is_file() or file_sha256(path) != digest for path, digest in pieces.items()):
+            raise RuntimeError("Windows migration changed the retained partial payload files")
+        deliver(history_job, history_hash, history)
+        settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)["data"]
+        defaults = request_document(src, "GET", "/api/v1/settings", API_KEY)["data"]
+        default_names = ("maxConcurrentDownloads", "maxSourcesPerFile")
+        for name in default_names:
+            saved = settings["saved"]["transfers"][name]
+            if (saved["mode"] != "default" or saved != defaults["saved"]["transfers"][name]
+                    or settings["effective"]["transfers"][name] != defaults["effective"]["transfers"][name]):
+                raise RuntimeError(f"Windows migration did not use the target default for transfers.{name}")
+        automatic = request_json(dst, "GET", "/api/v1/status", API_KEY)["stats"]["downloadResources"]["concurrency"]
+        if (automatic["mode"] != "automatic" or automatic["configuredLimit"] is not None
+                or type(automatic["target"]) is not int or automatic["target"] < 1):
+            raise RuntimeError("Windows migration did not retain computed download concurrency")
+        ownership = _reject_offline_profile_writers(binary, receiver, dst, temp_root)
+        _graceful_shutdown(dst, new_process)
+
+        # Restore before resuming so the old database still refers to the
+        # original, intact piece directory and its recorded physical identity.
+        moved = temp_root / "upgraded-profile-files"
+        moved.mkdir()
+        db_name = rust_metadata.RUST_PROFILE_METADATA_FILE
+        for name in (db_name, db_name + "-wal", db_name + "-shm", db_name + "-journal",
+                     bootstrap.name, ".emulebb-profile-upgrade.json"):
+            path = receiver / name
+            if path.exists():
+                path.replace(moved / name)
+        for name in (db_name, bootstrap.name):
+            shutil.copyfile(backup / name, receiver / name)
+        _replace_windows_program(old_zip, receiver)
+        restored_process, restored_app = launch(binary, receiver, dst)
+        _app_metadata(restored_app, baseline)
+        if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
+            raise RuntimeError("Old Windows ZIP did not open the restored database and settings")
+        _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+        deliver(history_job, history_hash, history)
+        _graceful_shutdown(dst, restored_process)
+
+        _replace_windows_program(asset, receiver)
+        new_process, new_app = launch(binary, receiver, dst)
+        _app_metadata(new_app, expected_identity)
+        _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+        request_json(dst, "POST", "/api/v1/servers/operations/connect", API_KEY)
+        settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)
+        request_document(dst, "PATCH", "/api/v1/settings", API_KEY,
+                         settings_patch(settings, reset=("transfers.downloadLimitBytesPerSecond",)))
+        if _download_action(dst, "start", job) != "accepted":
+            raise RuntimeError("Upgraded Windows download did not accept resume")
+        delivery = deliver(job, ed2k_hash, partial)
+        _graceful_shutdown(dst, new_process)
+        _graceful_shutdown(src, source_process)
+    return {**app, "status": "passed", "upgrade": {
+        "baseline": {**baseline, "assetSha256": old_sha256, "schema": source_schema},
+        "targetSchema": target_schema, "sameProfile": True, "backupBeforeMigration": True,
+        "bootstrapBytesPreserved": True, "savedOverridesPreserved": True, "profileOwnership": ownership,
+        "targetDefaults": [f"transfers.{name}" for name in default_names],
+        "automaticConcurrency": automatic,
+        "manualRestore": True, "gracefulShutdown": True, "completedHistory": history_delivery,
+        "partialDownload": {"before": before, "after": after, "payloadBytesPreserved": True, "delivery": delivery},
+    }}
 
 
 def _extract_portable_stream(stream, destination: Path) -> None:
@@ -2056,6 +2273,10 @@ def main() -> int:
     parser.add_argument("--expected-source-sha", required=True, help="Full clean source revision required for every tested package.")
     parser.add_argument("--expected-harness-sha", help="Full harness revision for a retained or newly ported package.")
     parser.add_argument("--retained-package-sha256", help="Independently supplied digest of the selected package.")
+    parser.add_argument("--upgrade-from-windows-zip", type=Path,
+                        help="Run the Windows x64 profile upgrade witness with the published schema-147 ZIP.")
+    parser.add_argument("--upgrade-from-sha256", help="Independently pinned SHA-256 of the baseline ZIP.")
+    parser.add_argument("--upgrade-from-rust-repo", type=Path, help="Clean Rust checkout from the baseline ZIP.")
     parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
@@ -2078,6 +2299,21 @@ def main() -> int:
     )
     args = parser.parse_args()
     arch = args.platform.lower()
+    old_zip = args.upgrade_from_windows_zip
+    old_source = args.upgrade_from_rust_repo
+    old_sha256 = args.upgrade_from_sha256
+    upgrade = any(value is not None for value in (old_zip, old_source, old_sha256))
+    if upgrade:
+        if (sys.platform != "win32" or platform.machine().lower() not in {"x86_64", "amd64"}
+                or args.target_os != "windows" or arch != "x64" or args.render_webui or args.capture_public_webui):
+            parser.error("The Windows ZIP upgrade witness requires native Windows x64 and its own report")
+        if (old_zip is None or old_source is None or not re.fullmatch(r"[0-9a-f]{64}", old_sha256 or "")
+                or not args.expected_channel or not args.report_path
+                or args.report_path.exists() or args.report_path.is_symlink()):
+            parser.error("The Windows ZIP upgrade requires its baseline ZIP, SHA-256, clean source, target channel and fresh report")
+        if not old_zip.is_file() or file_sha256(old_zip) != old_sha256:
+            parser.error("The baseline Windows ZIP differs from its pinned SHA-256")
+        old_revision = require_clean_git_source(old_source, label="Windows upgrade baseline source").revision
     portable_port = PORTABLE_PORTS.get((args.target_os, arch))
     if portable_port is None and (args.target_os == "freebsd" or arch in linux_ports):
         parser.error("Select a supported portable OS and CPU combination")
@@ -2141,7 +2377,7 @@ def main() -> int:
                 or (args.report_path is not None and args.failure_report_path.resolve() == args.report_path.resolve())):
             parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
-    verify_rust = windows_x86 or portable_port is not None or args.full_installed_musl
+    verify_rust = windows_x86 or portable_port is not None or args.full_installed_musl or upgrade
     if verify_rust:
         rust_before = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_before.revision != args.expected_source_sha:
@@ -2161,7 +2397,9 @@ def main() -> int:
         retained = args.release_dir / (portable_asset or f"{stem}-windows-{arch}.zip")
         if not retained.is_file() or file_sha256(retained) != args.retained_package_sha256:
             parser.error("Retained package differs from its expected SHA-256")
-    windows_host = _windows_host_identity() if windows_x86 else None
+    windows_host = _windows_host_identity() if windows_x86 or upgrade else None
+    if upgrade and windows_host["nativeMachine"] != 0x8664:
+        parser.error("The Windows ZIP upgrade witness requires a native x64 host")
     if windows_host is not None and windows_host["nativeMachine"] == 0x014C and not _native_windows_10_x86(windows_host):
         parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
     if guest_timeout is not None and not _native_windows_10_x86(windows_host):
@@ -2173,8 +2411,10 @@ def main() -> int:
         "version": args.release_version, "build": "release", "platform": application_arch,
         "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
     }
-    expected_target = portable_port.target if portable_port is not None else ("i686-pc-windows-msvc" if windows_x86 else None)
-    if args.verify_profile_ownership or args.capture_public_webui:
+    expected_target = portable_port.target if portable_port is not None else None
+    if windows_x86 or upgrade:
+        expected_target = "i686-pc-windows-msvc" if windows_x86 else "x86_64-pc-windows-msvc"
+    if args.verify_profile_ownership or args.capture_public_webui or upgrade:
         from emule_test_harness.paths import get_workspace_output_root
 
         output = get_workspace_output_root()
@@ -2236,7 +2476,12 @@ def main() -> int:
             started = time.monotonic()
             print(json.dumps({**progress, "status": "running"}), file=sys.stderr, flush=True)
             try:
-                if universal2:
+                if upgrade:
+                    result = _smoke_windows_upgrade(
+                        asset, child, rust_repo=args.rust_repo.resolve(), expected_identity=expected_identity,
+                        old_zip=old_zip, old_sha256=old_sha256, old_source=old_source, old_revision=old_revision,
+                    )
+                elif universal2:
                     result = smoke(asset, child, expected_identity=expected_identity)
                 else:
                     result = smoke(
@@ -2294,21 +2539,27 @@ def main() -> int:
         rust_after = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_after.revision != args.expected_source_sha:
             raise RuntimeError("Package smoke Rust checkout changed during validation")
+    if upgrade and (file_sha256(old_zip) != old_sha256 or require_clean_git_source(
+            old_source, label="Windows upgrade baseline source").revision != old_revision):
+        raise RuntimeError("The Windows ZIP upgrade baseline changed during validation")
     machine = platform.machine().lower()
     native_arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     native_os = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}.get(platform.system())
     native = (portable_port is not None
-              or (_native_windows_10_x86(windows_host) if windows_host is not None
+              or (_native_windows_10_x86(windows_host) if windows_x86
                   else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     report = {
-        "schema": "emulebb.rust.package-smoke/3", "status": "passed", "sourceSha": args.expected_source_sha,
+        "schema": "emulebb.rust.windows-profile-upgrade/1" if upgrade else "emulebb.rust.package-smoke/3",
+        "status": "passed", "sourceSha": args.expected_source_sha,
         "harnessSha": harness_before.revision,
         "origin": "github-actions" if hosted else "local-development",
         "workflow": {key: os.environ.get(name) for key, name in
                      {"repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
                       "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}.items()} if hosted else None,
         "runtimeExecution": "native" if native else "emulated",
+        **({"guestClass": "windows-x64",
+            "job": os.environ.get("GITHUB_JOB") if hosted else None} if upgrade else {}),
         **({"windowsHost": windows_host} if windows_host is not None else {}),
         **({"httpSocketTimeoutSeconds": http_timeout} if http_timeout is not None else {}),
         **({"peerConnectionTimeout": "package-default"} if package_peer_timeout else {}),
@@ -2318,7 +2569,7 @@ def main() -> int:
     report_json = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        with args.report_path.open("x" if windows_x86 or portable_port is not None else "w", encoding="utf-8") as stream:
+        with args.report_path.open("x" if windows_x86 or portable_port is not None or upgrade else "w", encoding="utf-8") as stream:
             stream.write(report_json)
     print(report_json, end="")
     return 0
