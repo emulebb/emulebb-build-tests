@@ -4,9 +4,11 @@ import argparse
 import hashlib
 from importlib.util import find_spec
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -109,11 +111,11 @@ def _probe_scratch(console: InstallerConsole, deadline: float, *, keep_mounted: 
 
 
 def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_native_base: bool = False,
-          disk: Path | None = None, toolchain: tuple[Input, str] | None = None) -> dict:
+          disk: Path | None = None, toolchain: tuple[Input, str] | None = None, accelerator: str = "tcg") -> dict:
     deadline = monotonic() + seconds
     input_cd, checksums = toolchain or (None, None)
     # The stock kernel boots cd0. Keep both discs on one bus in attachment order.
-    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator="tcg", memory_mib=2048,
+    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator=accelerator, memory_mib=2048,
                       input_cd=input_cd, scsi_boot_cd=input_cd is not None) as console:
         console.wait_for_loader(deadline, _MENU)
         console.loader_keyboard("9")
@@ -178,7 +180,7 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
     result = {"schema": "emulebb.dragonfly.installer-boot/1", "status": "passed", "osVersion": "6.4.2",
               "architecture": "x86_64", "installerSha256": iso.digest, "qemuSha256": qemu.digest,
               "serialSha256": hashlib.sha256(console.raw).hexdigest(), "serialLogin": True,
-              "publicationEligible": False}
+              "accelerator": accelerator, "publicationEligible": False}
     if base is not None:
         result["nativeBase"] = {"rootShell": True, "toolsOnPath": base}
     if capacity is not None:
@@ -194,13 +196,17 @@ def main() -> None:
     parser.add_argument("--media", required=True, nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--report-dir", required=True, type=Path)
     parser.add_argument("--deadline-seconds", type=int, default=180)
+    parser.add_argument("--accelerator", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--probe-native-base", action="store_true")
     parser.add_argument("--scratch-qemu-img", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--toolchain", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     try:
-        if not 30 <= args.deadline_seconds <= 240:
-            raise ValueError("Choose a serial probe deadline between 30 and 240 seconds")
+        upper_deadline = 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
+        if not 30 <= args.deadline_seconds <= upper_deadline:
+            raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")
+        if args.accelerator == "kvm" and (sys.platform != "linux" or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
+            raise ValueError("KVM requires an accessible Linux x86-64 runner")
         qemu = Input.read(args.qemu)
         if qemu.path.stem != "qemu-system-x86_64":
             raise ValueError("Select the pinned x86-64 QEMU")
@@ -242,7 +248,8 @@ def main() -> None:
                                    check=True, timeout=20, capture_output=True)
                 toolchain = _toolchain_disc(authority, scratch) if authority is not None else None
                 result = _boot(qemu, Input.read([str(path), _SHA256]), directory, args.deadline_seconds,
-                               probe_native_base=args.probe_native_base, disk=disk, toolchain=toolchain)
+                               probe_native_base=args.probe_native_base, disk=disk, toolchain=toolchain,
+                               accelerator=args.accelerator)
                 if image_tool is not None:
                     cold = subprocess.check_output([str(image_tool.path), "check", "-f", "qcow2", "--output=json", str(disk)],
                                                    timeout=40)
@@ -264,11 +271,13 @@ def main() -> None:
             if trace.is_file():
                 raw = trace.read_bytes()
                 clean = _clean_console(raw)
-                stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE ([a-z]+)\r?\n", clean, re.M)
+                stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE (mount|integrity|packages|tools|link)\r?\n", clean, re.M)
+                packages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_PKG ([a-zA-Z0-9_.+,-]{1,120}\.pkg)\r?\n", clean, re.M)
                 (directory / "failure.json").write_text(json.dumps({
                     "schema": "emulebb.dragonfly.toolchain-failure/1", "status": "failed",
                     "serialSha256": hashlib.sha256(raw).hexdigest(),
                     "toolchainStage": stages[-1].decode("ascii") if stages else None,
+                    "installingPackage": packages[-1].decode("ascii") if packages else None,
                 }, indent=2) + "\n", encoding="utf-8")
             raise failure
         (directory / "validation.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -21,14 +21,19 @@ pkg() {
     env ASSUME_ALWAYS_YES=yes /mnt/pkg-static -C /mnt/offline-pkg.conf "$@"
 }
 
-stage=packages
+stage=integrity
 echo "EMULEBB_DFLY_RUST_STAGE $stage"
 while read -r digest path; do
     test "$(sha256 -q "$media/$path")" = "$digest"
 done < "$media/checksums.txt"
+stage=packages
+echo "EMULEBB_DFLY_RUST_STAGE $stage"
 while read -r digest path; do
     case "$path" in
-        packages/*.pkg) pkg add -fq "$media/$path" ;;
+        packages/*.pkg)
+            echo "EMULEBB_DFLY_RUST_PKG ${path##*/}"
+            pkg add -fq "$media/$path"
+            ;;
     esac
 done < "$media/checksums.txt"
 
