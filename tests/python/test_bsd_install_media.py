@@ -7,7 +7,9 @@ import pytest
 
 from emule_test_harness import bsd_install_media as media, openbsd_installer
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
-from emule_test_harness.netbsd_guest_boot import _ROOT_LOGIN, _SCRATCH_OK, _pkgsrc_files, _scratch_device, _stage_rust_archive
+from emule_test_harness.netbsd_guest_boot import (
+    _BASE_CAPACITY, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _pkgsrc_files, _scratch_device, _stage_rust_archive,
+)
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
 
 
@@ -221,6 +223,10 @@ def test_netbsd_waits_for_root_prompt_after_partial_banner():
     assert _ROOT_LOGIN.search(banner + b"0: build date\r\narm64# ")
     assert _ROOT_LOGIN.search(b"\r\nnetbsd# ")
     assert _ROOT_LOGIN.search(b"\r\nPassword: ")
+    assert _SHELL_READY.search(b"arm64# echo EMULEBB_NETBSD_SHELL_READY\r\n") is None
+    assert _SHELL_READY.search(b"\r\nEMULEBB_NETBSD_SHELL_READY\r\n")
+    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB 752") is None
+    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB 752\r\n")[1] == b"752"
 
 
 def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():
