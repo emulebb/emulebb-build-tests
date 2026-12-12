@@ -15,10 +15,9 @@ stage=install
 while read -r digest name; do
     test "$(sha256 -q "$media/$name")" = "$digest"
     case "$name" in
-        packages/*.tgz|pkgsrc-inputs.json|builder.tar|source-bundle.tar.gz|source-bundle.json|build.sh) continue ;;
-        *.tar.xz) (cd /mnt/dist && tar -xJf "$media/$name") ;;
-        *.tar) (cd /mnt/dist && tar -xf "$media/$name") ;;
-        *) exit 1 ;;
+        rust-1.98.1-*.tar.xz|rust-std-1.98.1-*.tar.xz) (cd /mnt/dist && tar -xJf "$media/$name") ;;
+        rust-1.98.1-*.tar|rust-std-1.98.1-*.tar) (cd /mnt/dist && tar -xf "$media/$name") ;;
+        *) continue ;;
     esac
     (
         archive=${name%.xz}
