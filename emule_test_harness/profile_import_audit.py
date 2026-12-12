@@ -647,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def create_import_fixture(root: Path) -> dict:
+def create_import_fixture(root: Path, *, output_root: Path | None = None) -> dict:
     """Create an isolated stock profile using RFC 1320 MD4 vectors, never operator data."""
     import base64
     import hashlib
@@ -655,7 +655,8 @@ def create_import_fixture(root: Path) -> dict:
     from .ini import write_utf16_ini_text
     from . import mfc_known_met as known
     root=root.resolve()
-    if not root.is_relative_to(get_workspace_output_root().resolve()):
+    boundary = (output_root if output_root is not None else get_workspace_output_root()).resolve()
+    if not root.is_relative_to(boundary):
         raise ValueError("synthetic import fixtures must remain under the workspace output root")
     if root.exists() and any(root.iterdir()):
         raise ValueError("synthetic fixture target must be new or empty")

@@ -798,8 +798,9 @@ def ownership_contenders(monkeypatch):
         temporary.cleanup()
 
 
-def test_busy_profile_contenders_require_specific_failure_and_preserve_fixture(ownership_contenders):
+def test_busy_profile_contenders_require_specific_failure_and_preserve_fixture(ownership_contenders, monkeypatch):
     profile, bootstrap, state, tmp_path = ownership_contenders
+    monkeypatch.delenv("EMULEBB_WORKSPACE_OUTPUT_ROOT", raising=False)
     before = bootstrap.read_bytes()
     result = smoke._reject_offline_profile_writers(tmp_path / "daemon", profile, "http://127.0.0.1:4711", tmp_path)
     assert len(result) == 4 and all(item["profileBusy"] for item in result)

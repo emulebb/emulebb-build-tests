@@ -595,7 +595,7 @@ def _reject_offline_profile_writers(binary: Path, profile: Path, base_url: str,
     from emule_test_harness.profile_import_audit import create_import_fixture
 
     fixture = temp_root / "ownership-import"
-    create_import_fixture(fixture)
+    create_import_fixture(fixture, output_root=temp_root)
     # Export only hashes so this ownership probe needs no source-path mapping.
     hashes = fixture / "hashes"
     hashes.mkdir()
