@@ -219,7 +219,7 @@ def _available_unique_port(
 def _reserve_runtime_server_endpoint(reserved_ports: set[int], p2p_ip: str) -> str:
     # This unused local endpoint starts the peer runtime. Match its interface to
     # the P2P source bind so Windows can make the attempt without WSAEADDRNOTAVAIL.
-    host = "127.0.0.1" if sys.platform.startswith("freebsd") else p2p_ip
+    host = "127.0.0.1" if sys.platform.startswith(("dragonfly", "freebsd", "netbsd", "openbsd")) else p2p_ip
     return f"{host}:{_available_unique_port(reserved_ports, host=host)}"
 
 
@@ -246,9 +246,9 @@ def _write_profile(
     }
     if not USE_PACKAGE_PEER_TIMEOUT.get():
         settings['network.connections.connectTimeoutSeconds'] = 10
-    # FreeBSD supports normal OS routing. An explicit bind requires interface
-    # pinning, which the product fails closed on FreeBSD.
-    use_system_route = sys.platform.startswith('freebsd')
+    # An explicit bind requires interface pinning. Use normal OS routing on BSD
+    # targets where explicit pinning is unavailable.
+    use_system_route = sys.platform.startswith(('dragonfly', 'freebsd', 'netbsd', 'openbsd'))
     if not use_system_route:
         settings['network.p2p.bindIp'] = p2p_ip
     rust_client.write_rust_profile(
@@ -601,7 +601,10 @@ def _reject_offline_profile_writers(binary: Path, profile: Path, base_url: str,
     hashes.mkdir()
     for name in ("known.met", "known2_64.met"):
         shutil.copyfile(fixture / "stock" / "config" / name, hashes / name)
-    target_platform = {"Windows": "windows", "Linux": "unix", "FreeBSD": "unix", "Darwin": "macos"}[platform.system()]
+    target_platform = {
+        "Windows": "windows", "Linux": "unix", "DragonFly": "unix", "FreeBSD": "unix",
+        "NetBSD": "unix", "OpenBSD": "unix", "Darwin": "macos",
+    }[platform.system()]
     archive = fixture / "hashes.sqlite"
     write_exchange(ExportJob(fixture / "windows.toml", hashes, "stock", target_platform, archive, ()),
                    hashes_only=True)
