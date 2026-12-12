@@ -1,4 +1,7 @@
 import hashlib
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -31,3 +34,41 @@ def test_package_media_requires_the_exact_hosted_producer():
         _verify_package_origin(hosted, {**workflow, "runAttempt": "1"})
     with pytest.raises(ValueError, match="Select the exact repository"):
         _verify_package_origin(hosted, {**workflow, "runAttempt": "0"})
+
+
+@pytest.mark.parametrize(("ref", "event", "workflow", "accepted"), [
+    ("refs/tags/rust-v0.1.0", "push", "release.yml", True),
+    ("refs/heads/main", "workflow_dispatch", "release.yml", True),
+    ("refs/heads/main", "push", "release.yml", False),
+    ("refs/heads/feature", "workflow_dispatch", "release.yml", False),
+    ("refs/tags/rust-v0.1.1", "push", "release.yml", False),
+    ("refs/tags/rust-v0.1.0", "push", "nightly.yml", False),
+])
+def test_stable_qualification_requires_the_exact_release_caller(ref, event, workflow, accepted, monkeypatch, tmp_path):
+    script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
+    verify = runpy.run_path(str(script))["verify_release_ref"]
+    source = "a" * 40
+    env = {
+        "GITHUB_ACTIONS": "true", "GITHUB_REF": ref, "GITHUB_EVENT_NAME": event,
+        "GITHUB_REPOSITORY": "emulebb/emulebb-rust",
+        "GITHUB_WORKFLOW_REF": f"emulebb/emulebb-rust/.github/workflows/{workflow}@{ref}",
+        "GITHUB_SHA": source, "GITHUB_WORKFLOW_SHA": source,
+    }
+    calls = []
+    monkeypatch.setitem(verify.__globals__, "os", SimpleNamespace(name="nt", environ=env))
+    monkeypatch.setitem(verify.__globals__, "subprocess",
+                        SimpleNamespace(run=lambda cmd, **kwargs: calls.append(cmd[3:])))
+    args = ("stable", tmp_path / "emulebb-rust-v0.1.0-windows-x86.zip", source, tmp_path)
+    if accepted:
+        verify(*args)
+        if ref.startswith("refs/tags/"):
+            assert calls == [
+                ["fetch", "--no-tags", "origin", "refs/heads/main"],
+                ["merge-base", "--is-ancestor", source, "FETCH_HEAD"],
+            ]
+        else:
+            assert calls == []
+    else:
+        with pytest.raises(ValueError, match="exact release tag or a rehearsal on main"):
+            verify(*args)
+        assert calls == []

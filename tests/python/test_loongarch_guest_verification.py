@@ -25,16 +25,20 @@ def encode(value):
 
 
 @pytest.fixture
-def evidence():
-    version = "0.1.0-beta.2.nightly.20261208.gaaaaaaa"
+def evidence(request):
+    channel = getattr(request, "param", "nightly")
+    version = "0.1.0" if channel == "stable" else "0.1.0-beta.2.nightly.20261208.gaaaaaaa"
     asset = f"emulebb-rust-v{version}-linux-loong64-gnu.tar.zst"
     source, harness, base = "a" * 40, "b" * 40, "c" * 64
     package, manifest, sbom = "d" * 64, "e" * 64, "f" * 64
     workflow = {"repository": "emulebb/emulebb-rust", "runId": "1234", "runAttempt": "2", "workflowSha": "6" * 40}
+    if channel == "stable":
+        workflow["workflowSha"] = source
     pins = {"sourceSha": source, "harnessSha": harness, "packageSha256": package,
             "manifestSha256": manifest, "sbomSha256": sbom}
     arguments = {"asset": asset, "source_sha": source, "harness_sha": harness, "package_sha256": package,
-                 "manifest_sha256": manifest, "sbom_sha256": sbom, "base_sha256": base, "workflow": workflow}
+                 "manifest_sha256": manifest, "sbom_sha256": sbom, "base_sha256": base, "workflow": workflow,
+                 "channel": channel}
     cold = {"format": "qcow2", "check-errors": 0}
     boot_device = (
         rb'BdsDxe: starting Boot0042 "debian" from HD(1,GPT,86788FAD-E6B4-4937-AC08-3DADCC9C72B3,0x800,0x125000)'
@@ -68,7 +72,7 @@ def evidence():
         "sourceSha": source, "harnessSha": harness, "results": [{
             "asset": asset, "assetSha256": package, "packageManifestSha256": manifest, "sbomSha256": sbom,
             "appBuild": "release", "appPlatform": "loongarch64", "appVersion": version,
-            "appSourceRevision": source, "appChannel": "nightly", "restStatus": True,
+            "appSourceRevision": source, "appChannel": channel, "restStatus": True,
             "gracefulShutdown": True, "unauthenticatedStatus": 401,
             "portableAbi": {"guestMachine": "loongarch64", "guestOS": "Linux", "target": "loongarch64-unknown-linux-gnu"},
             "parallelDownloads": {"status": "passed", "jobs": 16, "deliveries": [{}] * 16, "payloadBytesEach": 4194304},
@@ -86,7 +90,7 @@ def evidence():
         "install/installed-proof.json": encode(proof),
         "runtime-fixture.json": encode({
             **shared, "workflow": workflow, "schema": "emulebb.rust.loongarch-runtime-fixture/1",
-            "status": "verified-guest-inputs", "version": version, "channel": "nightly", "runtimePlatform": "loong64",
+            "status": "verified-guest-inputs", "version": version, "channel": channel, "runtimePlatform": "loong64",
         }),
         "runtime-media.json": encode({**shared, "status": "verified-offline-media", "artifact": asset, "isoSha256": "5" * 64}),
         "replay/process.json": encode({"network": "none", "baseSha256": base, "baseColdCheck": cold,
@@ -109,6 +113,7 @@ def archive_pin(tmp_path, members):
     return archive, sha(archive.read_bytes())
 
 
+@pytest.mark.parametrize("evidence", ["nightly", "stable"], indirect=True)
 def test_hosted_loongarch_cli_reads_back_raw_guest_evidence(evidence):
     members, arguments = evidence
     checkout = Path(__file__).resolve().parents[2]

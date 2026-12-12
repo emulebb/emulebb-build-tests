@@ -101,6 +101,7 @@ def main() -> None:
         parser.add_argument(f"--{flag}", type=Path, required=True)
     for flag in ("source-sha", "harness-sha", "contract-sha256"):
         parser.add_argument(f"--{flag}", required=True)
+    parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly")
     parser.add_argument("--producer-workflow", type=Path, help="Independently selected Actions producer workflow JSON.")
     parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
     parser.add_argument("--retained-bootstrap", action="store_true",
@@ -138,6 +139,8 @@ def main() -> None:
             or any(path.exists() for path in (output, staging, receipt))):
         parser.error("Select a Windows x86 package and fresh ISO and receipt paths")
     version = match[1]
+    if args.channel == "stable" and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) is None:
+        parser.error("Stable replay requires a numbered package version")
     files = {
         "package.zip": package, "manifest.json": package.with_name(package.name + ".manifest.json"),
         "sbom.json": package.with_suffix(".sbom.spdx.json"),
@@ -163,7 +166,7 @@ def main() -> None:
         if not any(line.startswith(revision + " ") for line in heads.splitlines()):
             raise ValueError(f"{name} does not advertise {revision}")
     spec = {
-        "version": version, "channel": "nightly", "sourceSha": args.source_sha, "harnessSha": args.harness_sha,
+        "version": version, "channel": args.channel, "sourceSha": args.source_sha, "harnessSha": args.harness_sha,
         "packageSha256": hashes["package.zip"], "manifestSha256": hashes["manifest.json"], "sbomSha256": hashes["sbom.json"],
         "contractSha256": hashes["contract.yaml"], "rustBundleSha256": hashes["rust.bundle"],
         "harnessBundleSha256": hashes["harness.bundle"],

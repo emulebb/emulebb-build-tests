@@ -99,34 +99,37 @@ def test_media_round_trip_preserves_guest_contract_and_updates_exact_package(tar
         media._extract_template(old, target, pins, b"changed receipt", check)
 
 
-def test_hosted_ibm_z_archive_requires_the_current_run_attempt_and_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("channel", ["nightly", "stable"])
+def test_hosted_ibm_z_archive_requires_the_current_run_attempt_and_source(tmp_path, monkeypatch, channel):
     source = "abcdef01" * 5
-    for key, value in {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "emulebb/emulebb-build",
-                       "GITHUB_RUN_ID": "1234", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_WORKFLOW_SHA": "a" * 40}.items():
+    repository = "emulebb/emulebb-rust" if channel == "stable" else "emulebb/emulebb-build"
+    workflow_sha = source if channel == "stable" else "a" * 40
+    for key, value in {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": repository,
+                       "GITHUB_RUN_ID": "1234", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_WORKFLOW_SHA": workflow_sha}.items():
         monkeypatch.setenv(key, value)
     workflow = media._hosted_workflow()
-    version = f"0.1.0-beta.2.nightly.20261208.g{source[:8]}"
+    version = "0.1.0" if channel == "stable" else f"0.1.0-beta.2.nightly.20261208.g{source[:8]}"
     stem = f"emulebb-rust-v{version}-linux-s390x-gnu"
     package = _pin(tmp_path / f"{stem}.tar.zst", b"exact package")
     sbom = _pin(tmp_path / f"{stem}.sbom.spdx.json", b"exact SBOM")
     manifest = package.path.with_name(package.path.name + ".manifest.json")
-    record = {"schema": "emulebb.rust.package/2", "version": version, "channel": "nightly",
+    record = {"schema": "emulebb.rust.package/2", "version": version, "channel": channel,
               "origin": "github-actions", "workflow": workflow, "sourceDirty": False, "platform": "linux-s390x-gnu",
               "target": "s390x-unknown-linux-gnu", "source": {"emulebbRust": {"commit": source}},
               "asset": package.path.name, "sha256": package.digest, "sbom": sbom.path.name,
               "sbomSha256": sbom.digest}
     pin = _pin(manifest, json.dumps(record).encode())
-    assert media._archive("s390x", package, pin.digest, source, workflow) == (record, pin, sbom)
+    assert media._archive("s390x", package, pin.digest, source, workflow, channel) == (record, pin, sbom)
     with pytest.raises(ValueError, match="local development origin"):
         media._archive("s390x", package, pin.digest, source)
     for key, other in {"repository": "a/fork", "runId": "1235", "runAttempt": "1", "workflowSha": "b" * 40}.items():
         with pytest.raises(ValueError, match="this workflow run and attempt"):
-            media._archive("s390x", package, pin.digest, source, {**workflow, key: other})
+            media._archive("s390x", package, pin.digest, source, {**workflow, key: other}, channel)
     wrong_source = "b" * 40
     record["source"]["emulebbRust"]["commit"] = wrong_source
     pin = _pin(manifest, json.dumps(record).encode())
     with pytest.raises(ValueError, match="this workflow run and attempt"):
-        media._archive("s390x", package, pin.digest, wrong_source, workflow)
+        media._archive("s390x", package, pin.digest, wrong_source, workflow, channel)
     monkeypatch.delenv("GITHUB_WORKFLOW_SHA")
     with pytest.raises(ValueError, match="current GitHub Actions run context"):
         media._hosted_workflow()
