@@ -15,7 +15,7 @@ stage=install
 while read -r digest name; do
     test "$(sha256 -q "$media/$name")" = "$digest"
     case "$name" in
-        packages/*.tgz|pkgsrc-inputs.json) continue ;;
+        packages/*.tgz|pkgsrc-inputs.json|builder.tar|source-bundle.tar.gz|source-bundle.json|build.sh) continue ;;
         *.tar.xz) (cd /mnt/dist && tar -xJf "$media/$name") ;;
         *.tar) (cd /mnt/dist && tar -xf "$media/$name") ;;
         *) exit 1 ;;
@@ -83,6 +83,11 @@ jsonschema.validate(fixture, {"type": "object"})
 assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)
 assert psutil.Process().is_running()
 PY
+    if test -f "$media/build.sh"; then
+        stage=source
+        echo 'EMULEBB_NETBSD_RUST_STAGE source'
+        /bin/sh "$media/build.sh" "$1" "$2"
+    fi
     umount /usr/pkg
 fi
 printf 'EMULEBB_NETBSD_RUST_OK %s\n' "$target"

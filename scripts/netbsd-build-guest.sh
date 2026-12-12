@@ -1,0 +1,110 @@
+#!/bin/sh
+# Build the exact application and exercise its native package on the sealed guest.
+set -eu
+stage=inputs
+trap 'status=$?; if [ "$status" -ne 0 ]; then echo "EMULEBB_NETBSD_RUST_FAILED $stage"; fi' EXIT
+
+case "$(uname -p)" in
+    x86_64) architecture=x64 ;;
+    aarch64) architecture=arm64 ;;
+    *) exit 1 ;;
+esac
+test "$(uname -sr)" = 'NetBSD 11.1'
+media=/mnt/input
+work=/mnt/native
+sha() { sha256 -q "$1"; }
+test "$(sha "$media/checksums.txt")" = "$1"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/pkg/lib"
+mkdir "$work" "$work/builder" "$work/scratch"
+tar -xf "$media/builder.tar" -C "$work/builder"
+chown nobody "$work" "$work/scratch"
+tools='--tool rustc=/mnt/rust/bin/rustc --tool cargo=/mnt/rust/bin/cargo --tool cc=/usr/bin/cc --tool ar=/usr/bin/ar'
+python=/usr/pkg/bin/python3.14
+builder="cd '$work/builder' && exec '$python' -B -m emule_workspace.bsd_native_source"
+
+stage=toolchain
+su -m nobody -c "$builder admit-toolchain $tools --slug netbsd-$architecture --rust-version 1.98.1 \
+    --material '$media/checksums.txt' sha256 '$1' \
+    --material '$media/pkgsrc-inputs.json' sha256 '$(sha "$media/pkgsrc-inputs.json")' \
+    --output-root '$work' --destination '$work/toolchain.json'" > "$work/toolchain.log" 2>&1
+
+stage=build
+if ! su -m nobody -c "$builder build $tools --slug netbsd-$architecture --archive '$media/source-bundle.tar.gz' \
+    --expected-archive-sha256 '$(sha "$media/source-bundle.tar.gz")' --manifest '$media/source-bundle.json' \
+    --expected-manifest-sha256 '$(sha "$media/source-bundle.json")' --toolchain-receipt '$work/toolchain.json' \
+    --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 2 \
+    --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics" > "$work/build.log" 2>&1; then
+    grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :
+    exit 1
+fi
+
+stage=package
+echo 'EMULEBB_NETBSD_RUST_STAGE package'
+(
+    cd "$work/builder"
+    "$python" -B - "$work" "$architecture" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from emule_workspace.netbsd_native import build_netbsd_native
+
+work = Path(sys.argv[1])
+receipt = work / "result/native-build.json"
+record = json.loads(receipt.read_bytes())
+pkg_create = Path("/usr/sbin/pkg_create")
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+asset = build_netbsd_native(
+    payload=work / "result/payload", build_receipt=receipt, expected_receipt_sha256=sha(receipt),
+    expected_source_sha=record["source"]["emulebbRust"]["commit"], version=record["version"],
+    channel=record["channel"], architecture=sys.argv[2],
+    pkg_create=pkg_create, pkg_create_sha256=sha(pkg_create), output_root=work, destination=work / "package",
+)
+(work / "asset-path").write_text(str(asset), encoding="ascii")
+PY
+) > "$work/package.log" 2>&1
+asset=$(cat "$work/asset-path")
+pkgname=$("$python" -B -c 'import json,sys; print("emulebb-rust-" + json.load(open(sys.argv[1]))["pkgVersion"])' "$asset.manifest.json")
+ln "$asset" "$work/$pkgname.tgz"
+
+stage=lifecycle
+mkdir "$work/profile"
+printf 'owned profile data\n' > "$work/profile/sentinel"
+profile_digest=$(sha "$work/profile/sentinel")
+pkg_add -K /mnt/pkgdb "$work/$pkgname.tgz"
+pkg_info -K /mnt/pkgdb -e "$pkgname" >/dev/null
+daemon=/usr/pkg/libexec/emulebb-rust/emulebb-rust
+built="$work/result/payload/emulebb-rust"
+built_digest=$(sha "$built")
+test "$(sha "$daemon")" = "$built_digest"
+test "$(su -m nobody -c '/usr/pkg/bin/emulebb-rust --version')" = "$("$built" --version)"
+pkg_delete -K /mnt/pkgdb "$pkgname"
+test ! -e "$daemon"
+test "$(sha "$work/profile/sentinel")" = "$profile_digest"
+
+stage=return
+case "$2" in
+    sd[0-9]|sd[0-9][0-9]|ld[0-9]|ld[0-9][0-9]) ;;
+    *) exit 1 ;;
+esac
+case "$(sysctl -n kern.rawpartition)" in
+    2) partition=c ;;
+    3) partition=d ;;
+    *) exit 1 ;;
+esac
+return_device="/dev/r$2$partition"
+test -c "$return_device"
+cp "$work/result/native-build.json" "$work/package/native-build.json"
+name=${asset##*/}
+tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json
+bytes=$(stat -f %z "$work/package-return.tar")
+test "$bytes" -gt 0 && test "$bytes" -le 134217728 && test "$((bytes % 512))" -eq 0
+dd if="$work/package-return.tar" of="$return_device" bs=1m
+sync
+printf 'EMULEBB_NETBSD_BUILD_OK %s %s %s %s\n' "$(sha "$work/result/native-build.json")" "$built_digest" \
+    "$bytes" "$(sha "$work/package-return.tar")"

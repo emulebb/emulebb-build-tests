@@ -1763,7 +1763,24 @@ def _smoke_portable_upgrade(
         record_stage("rollback-package")
         binary = replace_program(old_package, receiver)
         record_stage("rollback-start")
-        restored_process, restored_app = launch(binary, receiver, dst)
+        try:
+            restored_process, restored_app = launch(binary, receiver, dst)
+        except (OSError, RuntimeError, TimeoutError) as error:
+            message = str(error).lower().rsplit(DAEMON_START_MARKER, 1)[-1]
+            for phrase, stage in (
+                ("address already in use", "rollback-bind"),
+                ("profile is already in use", "rollback-lock"),
+                ("database is locked", "rollback-sqlite"),
+                ("failed to open metadata", "rollback-sqlite"),
+                ("unable to open database file", "rollback-sqlite"),
+                ("packaged daemon exited", "rollback-exit"),
+                ("rest readiness", "rollback-readiness"),
+            ):
+                if phrase in message:
+                    record_stage(stage)
+                    break
+            raise
+        record_stage("rollback-identity")
         _app_metadata(restored_app, baseline)
         record_stage("rollback-state")
         if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):

@@ -274,21 +274,22 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
             "serialSha256": hashlib.sha256(console.raw).hexdigest(), "accelerator": accelerator, "publicationEligible": False}
 
 
-def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, byte_count: int, digest: str) -> dict:
+def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, byte_count: int, digest: str,
+                        *, family: str = "openbsd") -> dict:
     """Read a cold, exact-length package return and check its source and binary identity."""
     if (not 0 < byte_count <= _RETURN_BYTES or byte_count % 512 or disk.is_symlink()
             or not disk.is_file() or disk.stat().st_size != _RETURN_BYTES):
-        raise ValueError("OpenBSD package return disk has the wrong capacity or byte count")
+        raise ValueError("BSD package return disk has the wrong capacity or byte count")
     with disk.open("rb") as stream:
         payload = stream.read(byte_count)
     if len(payload) != byte_count or hashlib.sha256(payload).hexdigest() != digest:
-        raise ValueError("OpenBSD package return differs from its guest digest")
+        raise ValueError("BSD package return differs from its guest digest")
     name = f"emulebb-rust-v{media['version']}-{media['platform']}.tgz"
     with tarfile.open(fileobj=BytesIO(payload), mode="r:") as archive:
         records = archive.getmembers()
         if (len(records) != 3 or any(not record.isfile() or not 0 < record.size <= byte_count for record in records)
                 or {record.name for record in records} != {name, name + ".manifest.json", "native-build.json"}):
-            raise ValueError("OpenBSD package return contains unexpected members")
+            raise ValueError("BSD package return contains unexpected members")
         files = {record.name: archive.extractfile(record).read() for record in records}
     pkg = files[name]
     pkg_digest = hashlib.sha256(pkg).hexdigest()
@@ -297,23 +298,23 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
     expected = (media["sourceSha"], media["version"], media["platform"])
     daemon = "libexec/emulebb-rust/emulebb-rust"
     if (hashlib.sha256(files["native-build.json"]).hexdigest() != build["nativeBuildReceiptSha256"]
-            or built.get("schema") != "emulebb.rust.openbsd-native-build/1" or built.get("status") != "passed"
+            or built.get("schema") != f"emulebb.rust.{family}-native-build/1" or built.get("status") != "passed"
             or built.get("sourceBundleSha256") != media["sourceBundleSha256"]
-            or manifest.get("schema") != "emulebb.rust.openbsd-native-package/1"
+            or manifest.get("schema") != f"emulebb.rust.{family}-native-package/1"
             or (manifest.get("asset"), manifest.get("sha256"), manifest.get("buildReceiptSha256"))
             != (name, pkg_digest, build["nativeBuildReceiptSha256"])):
-        raise ValueError("OpenBSD package manifest does not bind the returned package to its build")
+        raise ValueError("BSD package manifest does not bind the returned package to its build")
     for receipt in (built, manifest):
         if (receipt["source"]["emulebbRust"]["commit"], receipt.get("version"), receipt.get("platform")) != expected:
-            raise ValueError("OpenBSD package source differs from the sealed selection")
-    with tarfile.open(fileobj=BytesIO(pkg), mode="r:gz") as package:
+            raise ValueError("BSD package source differs from the sealed selection")
+    with tarfile.open(fileobj=BytesIO(pkg), mode={"openbsd": "r:gz", "netbsd": "r:xz"}[family]) as package:
         binary = package.getmember(daemon)
         if not binary.isfile():
-            raise ValueError("OpenBSD package lacks a regular native daemon")
+            raise ValueError("BSD package lacks a regular native daemon")
         with package.extractfile(binary) as stream:
             binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if binary_digest != build["daemonSha256"] or manifest["files"].get(daemon) != binary_digest:
-        raise ValueError("OpenBSD package daemon differs from its authenticated build")
+        raise ValueError("BSD package daemon differs from its authenticated build")
     for filename, data in files.items():
         with (directory / filename).open("xb") as output:
             output.write(data)

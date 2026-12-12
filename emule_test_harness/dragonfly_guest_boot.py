@@ -47,7 +47,7 @@ def _toolchain_disc(authority: Input, scratch: Path) -> tuple[Input, str]:
     if (receipt.get("abi"), receipt.get("catalogueOrigin")) != ("dragonfly:6.4:x86:64", _CATALOGUE_ORIGIN):
         raise ValueError("Select the admitted DragonFly 6.4 x86-64 DPorts closure")
     rows = receipt.get("packages")
-    if not isinstance(rows, list) or len(rows) != 20:
+    if not isinstance(rows, list) or len(rows) != 23:
         raise ValueError("Select the complete reviewed DragonFly DPorts closure")
     root = authority.path.parent / "All"
     pins = {}
@@ -63,7 +63,8 @@ def _toolchain_disc(authority: Input, scratch: Path) -> tuple[Input, str]:
                 or type(row.get("bytes")) is not int or not 0 < location.stat().st_size == row["bytes"] <= 512 * 1024**2):
             raise ValueError("DragonFly package differs from its reviewed inventory")
         pins[member] = Input.read([str(location), row.get("sha256", "")])
-    if not {"packages/pkg-2.9.2.pkg", "packages/rust-1.98.1.pkg", "packages/python314-3.14.8.pkg"} <= pins.keys():
+    if not {"packages/pkg-2.9.2.pkg", "packages/rust-1.98.1.pkg", "packages/python314-3.14.8.pkg",
+            "packages/py314-sqlite3-3.14.8_10.pkg"} <= pins.keys():
         raise ValueError("DragonFly toolchain requires the pinned pkg, Rust and Python versions")
     script = Path(__file__).resolve().parents[1] / "scripts/dragonfly-toolchain-guest.sh"
     with TemporaryDirectory(prefix=".dragonfly-input-", dir=scratch) as temporary:
@@ -271,7 +272,8 @@ def main() -> None:
             if trace.is_file():
                 raw = trace.read_bytes()
                 clean = _clean_console(raw)
-                stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE (mount|integrity|packages|tools|link)\r?\n", clean, re.M)
+                stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE (mount|integrity|packages|rustversion|"
+                                    rb"cargoversion|python|link)\r?\n", clean, re.M)
                 packages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_PKG ([a-zA-Z0-9_.+,-]{1,120}\.pkg)\r?\n", clean, re.M)
                 (directory / "failure.json").write_text(json.dumps({
                     "schema": "emulebb.dragonfly.toolchain-failure/1", "status": "failed",

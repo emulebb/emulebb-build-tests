@@ -37,7 +37,7 @@ while read -r digest path; do
     esac
 done < "$media/checksums.txt"
 
-stage=tools
+stage=rustversion
 echo "EMULEBB_DFLY_RUST_STAGE $stage"
 PATH="/usr/local/bin:$PATH"
 LD_LIBRARY_PATH=/usr/local/lib
@@ -45,7 +45,11 @@ export PATH LD_LIBRARY_PATH
 rust=$(rustc --version --verbose)
 test "$(printf '%s\n' "$rust" | sed -n 's/^release: //p')" = 1.98.1
 test "$(printf '%s\n' "$rust" | sed -n 's/^host: //p')" = x86_64-unknown-dragonfly
+stage=cargoversion
+echo "EMULEBB_DFLY_RUST_STAGE $stage"
 cargo --version | grep -Eq '^cargo 1\.98\.1( |$)'
+stage=python
+echo "EMULEBB_DFLY_RUST_STAGE $stage"
 python3.14 -B -c 'import sqlite3, sys; assert sys.version_info[:3] == (3, 14, 8); assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
 
 stage=link
