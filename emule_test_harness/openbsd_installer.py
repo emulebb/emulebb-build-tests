@@ -44,6 +44,11 @@ _BUILD_RESULT = re.compile(
 )
 _RETURN_BYTES = 128 * 1024**2
 _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([a-f0-9]{64})\r?\n", re.M)
+_BUILD_DIAGNOSTIC = re.compile(
+    rb"^\r?EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo|rust E[0-9]{4} [a-zA-Z0-9_-]{1,72} "
+    rb"[a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6})\r?\n", re.M,
+)
+_BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)\r?\n", re.M)
 _INSTALL_RESULT = re.compile(
     rb"^\r?(?:(CONGRATULATIONS! Your OpenBSD install has been successfully completed!)|failed; check /tmp/ai/ai.log)",
     re.M,
@@ -439,6 +444,12 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     if compiled is not None:
         known["nativeBuildReceiptSha256"] = compiled[1].decode("ascii")
         known["daemonSha256"] = compiled[2].decode("ascii")
+    diagnostic = _BUILD_DIAGNOSTIC.search(trace)
+    if diagnostic is not None:
+        known["buildDiagnostic"] = diagnostic[1].decode("ascii")
+    stages = _BUILD_STAGE.findall(trace)
+    if stages:
+        known["nativeBuildStage"] = stages[-1].decode("ascii")
     record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
               "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}
     with (directory / "failure.json").open("x", encoding="utf-8") as stream:

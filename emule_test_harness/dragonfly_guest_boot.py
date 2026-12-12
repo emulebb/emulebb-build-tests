@@ -2,16 +2,22 @@
 
 import argparse
 import hashlib
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import re
 import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import InstallerCleanupError, InstallerConsole, _start_guest
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
+from .portable_cidata_media import _assemble
 from .portable_guest_replay import Input, _pinned_document
+from .portable_guest_receipt import _clean_console
+from .rust_local_ed2k import file_sha256
 
 
 _ASSET = "dfly-x86_64-6.4.2_REL.iso"
@@ -21,17 +27,70 @@ _MENU = re.compile(rb"Escape to loader prompt", re.I)
 _PROMPT = re.compile(rb"^\r?(?:OK|loader>|dloader>)\s*$", re.M)
 _KERNEL = re.compile(rb"\bDragonFly(?:BSD)?\s+v?6\.4\.2-RELEASE\b", re.I)
 _LOGIN = re.compile(rb"^\r?(?:[a-zA-Z0-9.-]+ )?login:\s*$", re.M)
+_LOGIN_OR_PANIC = re.compile(_LOGIN.pattern + rb"|^\r?panic:", re.M)
 _ROOT_LOGIN = re.compile(rb"^\r?(?:[^\r\n]{0,64}# ?|Password:)\r?$", re.M)
 _NATIVE_BASE = re.compile(rb"^\r?EMULEBB_DFLY_BASE_OK x86_64((?: [01]){5})\r?\n", re.M)
 _BASE_TOOLS = ("cc", "ar", "pkg", "diskinfo", "newfs")
 _SCRATCH_BYTES = 16 * 1024**3
 _SCRATCH_RESULT = re.compile(rb"^\r?EMULEBB_DFLY_DISK_(?:OK ([0-9]{1,12})|FAILED)\r?\n", re.M)
+_TOOLCHAIN_RESULT = re.compile(rb"^\r?EMULEBB_DFLY_RUST_(?:OK (x86_64-unknown-dragonfly)|FAILED ([a-z]+))\r?\n", re.M)
+_PKG_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+,-]{0,90}")
+_PKG_STATIC_SHA = "7eba10755745cf90878e189c6df6e3c0e89fa3ffca804cf643b7a282da56001e"
+_CATALOGUE_ORIGIN = "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/packagesite.pkg"
 
 
-def _probe_scratch(console: InstallerConsole, deadline: float) -> dict:
+def _toolchain_disc(authority: Input, scratch: Path) -> tuple[Input, str]:
+    receipt = _pinned_document(authority)
+    if (receipt.get("abi"), receipt.get("catalogueOrigin")) != ("dragonfly:6.4:x86:64", _CATALOGUE_ORIGIN):
+        raise ValueError("Select the admitted DragonFly 6.4 x86-64 DPorts closure")
+    rows = receipt.get("packages")
+    if not isinstance(rows, list) or len(rows) != 20:
+        raise ValueError("Select the complete reviewed DragonFly DPorts closure")
+    root = authority.path.parent / "All"
+    pins = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("DragonFly package catalogue entry is invalid")
+        package, version = row.get("package"), row.get("version")
+        if any(not isinstance(item, str) or _PKG_NAME.fullmatch(item) is None for item in (package, version)):
+            raise ValueError("DragonFly package name or version is invalid")
+        name = f"{package}-{version}.pkg"
+        member, location = f"packages/{name}", root / name
+        if (member in pins or location.resolve(strict=True) != location or not location.is_file()
+                or type(row.get("bytes")) is not int or not 0 < location.stat().st_size == row["bytes"] <= 512 * 1024**2):
+            raise ValueError("DragonFly package differs from its reviewed inventory")
+        pins[member] = Input.read([str(location), row.get("sha256", "")])
+    if not {"packages/pkg-2.9.2.pkg", "packages/rust-1.98.1.pkg", "packages/python314-3.14.8.pkg"} <= pins.keys():
+        raise ValueError("DragonFly toolchain requires the pinned pkg, Rust and Python versions")
+    script = Path(__file__).resolve().parents[1] / "scripts/dragonfly-toolchain-guest.sh"
+    with TemporaryDirectory(prefix=".dragonfly-input-", dir=scratch) as temporary:
+        stage = Path(temporary)
+        package_tool = stage / "pkg-static"
+        with tarfile.open(pins["packages/pkg-2.9.2.pkg"].path) as archive:
+            entry = archive.getmember("/usr/local/sbin/pkg-static")
+            if not entry.isfile() or not 0 < entry.size <= 16 * 1024**2:
+                raise ValueError("DragonFly package manager seed must be a regular bounded file")
+            with archive.extractfile(entry) as stream:
+                package_tool.write_bytes(stream.read())
+        manifest = stage / "checksums.txt"
+        manifest.write_text("".join(f"{pin.digest} {name}\n" for name, pin in pins.items())
+                            + f"{_PKG_STATIC_SHA} pkg-static\n"
+                            + f"{file_sha256(script)} guest.sh\n"
+                            + f"{authority.digest} toolchain.json\n", encoding="ascii", newline="\n")
+        checksum = file_sha256(manifest)
+        pins.update({"checksums.txt": Input(manifest, checksum), "guest.sh": Input(script, file_sha256(script)),
+                     "toolchain.json": authority, "pkg-static": Input.read([str(package_tool), _PKG_STATIC_SHA])})
+        output = scratch / "dragonfly-toolchain.iso"
+        _assemble(output, "dragonfly-x64", {name: pin.path for name, pin in pins.items()},
+                  {name: pin.digest for name, pin in pins.items()}, volume="EMULEDFLY")
+        return Input(output, file_sha256(output)), checksum
+
+
+def _probe_scratch(console: InstallerConsole, deadline: float, *, keep_mounted: bool = False) -> dict:
     """Format only the single blank disk attached to this read-only CD boot."""
     after = len(console.raw)
     capacity = f"{_SCRATCH_BYTES:012x}"
+    unmount = "" if keep_mounted else "umount /mnt && "
     console.serial.sendall(
         ("sh -c 'diskinfo /dev/da0 | grep -Eq "
          f"\"^/dev/da0 +blksize=512 +offset=0x0{{12}} size=0x{capacity} \" && "
@@ -39,31 +98,38 @@ def _probe_scratch(console: InstallerConsole, deadline: float) -> dict:
          "newfs /dev/da0s1 && mount -t ufs /dev/da0s1 /mnt && "
          "echo emulebb > /mnt/probe && grep -qx emulebb /mnt/probe && "
          "space=$(df -Pk /mnt | tail -1 | tr -s \" \" | cut -d \" \" -f 4) && "
-         "umount /mnt && echo EMULEBB_DFLY_DISK_OK \"$space\" || echo EMULEBB_DFLY_DISK_FAILED'\r").encode("ascii")
+         f"{unmount}echo EMULEBB_DFLY_DISK_OK \"$space\" || echo EMULEBB_DFLY_DISK_FAILED'\r").encode("ascii")
     )
     result = _SCRATCH_RESULT.search(console.wait_for_serial(_SCRATCH_RESULT, deadline, after=after))
     if result[1] is None or int(result[1]) < 8 * 1024**2:
         raise RuntimeError("DragonFly did not verify a writable scratch filesystem and clean unmount")
-    return {"capacityBytes": _SCRATCH_BYTES, "availableKiB": int(result[1]), "filesystem": "ufs", "unmounted": True}
+    return {"capacityBytes": _SCRATCH_BYTES, "availableKiB": int(result[1]), "filesystem": "ufs",
+            "unmounted": not keep_mounted}
 
 
 def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_native_base: bool = False,
-          disk: Path | None = None) -> dict:
+          disk: Path | None = None, toolchain: tuple[Input, str] | None = None) -> dict:
     deadline = monotonic() + seconds
-    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator="tcg", memory_mib=1536) as console:
+    input_cd, checksums = toolchain or (None, None)
+    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator="tcg", memory_mib=2048, input_cd=input_cd) as console:
         console.wait_for_loader(deadline, _MENU)
         console.loader_keyboard("9")
         console.loader_keyboard("set console=comconsole\n")
         console.wait_for_serial(_PROMPT, deadline)
+        if toolchain is not None:
+            after = len(console.raw)
+            # The SCSI tools CD enumerates first. The stock AHCI release CD is cd1.
+            console.serial.sendall(b"set vfs.root.mountfrom=cd9660:cd1\r")
+            console.wait_for_serial(_PROMPT, deadline, after=after)
         after = len(console.raw)
         console.serial.sendall(b"menu\r")
         console.wait_for_serial(_MENU, deadline, after=after)
         console.serial.sendall(b"1")
-        trace = console.wait_for_serial(_LOGIN, deadline, after=after)
-        if _KERNEL.search(trace) is None:
-            raise RuntimeError("DragonFly login did not identify the selected native kernel")
+        trace = console.wait_for_serial(_LOGIN_OR_PANIC, deadline, after=after)
+        if _KERNEL.search(trace) is None or _LOGIN.search(trace) is None:
+            raise RuntimeError("DragonFly did not reach login on the selected native kernel")
         base = None
-        capacity = None
+        capacity = rust = None
         if probe_native_base or disk is not None:
             after = len(console.raw)
             console.serial.sendall(b"root\r")
@@ -82,7 +148,26 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
             match = _NATIVE_BASE.search(console.wait_for_serial(_NATIVE_BASE, deadline, after=after))
             base = dict(zip(_BASE_TOOLS, (value == b"1" for value in match[1].split()), strict=True))
             if disk is not None:
-                capacity = _probe_scratch(console, deadline)
+                capacity = _probe_scratch(console, deadline, keep_mounted=toolchain is not None)
+        if toolchain is not None:
+            after = len(console.raw)
+            console.serial.sendall(
+                ("sh -c 'mkdir /mnt/input || exit 1; for dev in /dev/cd[01] /dev/acd[01]; do "
+                 "test -c \"$dev\" && mount -rt cd9660 \"$dev\" /mnt/input || continue; "
+                 f"if test \"$(sha256 -q /mnt/input/checksums.txt 2>/dev/null)\" = {checksums}; then "
+                 "expected=$(grep \" guest.sh$\" /mnt/input/checksums.txt | cut -d \" \" -f 1); "
+                 "test \"$(sha256 -q /mnt/input/guest.sh)\" = \"$expected\" && "
+                 "cp /mnt/input/guest.sh /tmp/emulebb-dragonfly-guest.sh && "
+                 f"/bin/sh /tmp/emulebb-dragonfly-guest.sh {checksums}; exit $?; fi; umount /mnt/input || exit 1; "
+                 "done; echo EMULEBB_DFLY_RUST_FAILED media'\r").encode("ascii")
+            )
+            outcome = _TOOLCHAIN_RESULT.search(console.wait_for_serial(_TOOLCHAIN_RESULT, deadline, after=after))
+            if outcome[1] is None:
+                raise RuntimeError(f"DragonFly native toolchain stopped at {outcome[2].decode('ascii')}")
+            capacity["unmounted"] = True
+            input_cd.verify()
+            rust = {"version": "1.98.1", "host": outcome[1].decode("ascii"), "pythonVersion": "3.14.8",
+                    "isoSha256": input_cd.digest, "checksumsSha256": checksums, "nativeLinkAndExecution": True}
         console.qmp("quit")
         if console.process.wait(timeout=10) != 0:
             raise RuntimeError("DragonFly boot probe did not end cleanly")
@@ -95,6 +180,8 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
         result["nativeBase"] = {"rootShell": True, "toolsOnPath": base}
     if capacity is not None:
         result["scratch"] = capacity
+    if rust is not None:
+        result["rustToolchain"] = rust
     return result
 
 
@@ -106,6 +193,7 @@ def main() -> None:
     parser.add_argument("--deadline-seconds", type=int, default=180)
     parser.add_argument("--probe-native-base", action="store_true")
     parser.add_argument("--scratch-qemu-img", nargs=2, metavar=("PATH", "SHA256"))
+    parser.add_argument("--toolchain", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     try:
         if not 30 <= args.deadline_seconds <= 240:
@@ -116,6 +204,9 @@ def main() -> None:
         image_tool = Input.read(args.scratch_qemu_img) if args.scratch_qemu_img else None
         if image_tool is not None and image_tool.path.stem != "qemu-img":
             raise ValueError("Select the pinned qemu-img for the DragonFly scratch disk")
+        if args.toolchain and (image_tool is None or find_spec("pycdlib") is None):
+            raise ValueError("DragonFly toolchain replay requires the scratch disk and pinned pycdlib")
+        authority = Input.read(args.toolchain) if args.toolchain else None
         media = _pinned_document(Input.read(args.media))
         if (media.get("target"), media.get("asset"), media.get("sha256"), media.get("checksum"), media.get("status")) != (
             "dragonfly-x64", _ASSET, _SHA256, _MD5, "verified",
@@ -123,6 +214,8 @@ def main() -> None:
             raise ValueError("Select the admitted DragonFly 6.4.2 image")
         volume = configured_volume(required=True)
         output = get_workspace_output_root().resolve(strict=True)
+        if authority is not None and not authority.path.is_relative_to(output):
+            raise ValueError("Select the reviewed DPorts closure below workspace output")
         workspace = get_required_emule_workspace_root().resolve(strict=True)
         directory = args.report_dir.resolve()
         if (directory == output or not directory.is_relative_to(output) or volume.is_relative_to(workspace)
@@ -133,7 +226,7 @@ def main() -> None:
             raise ValueError("DragonFly media escaped its admitted path")
         directory.mkdir(parents=True, exist_ok=False)
         failure = None
-        with mechanical_volume_lease(volume):
+        with mechanical_volume_lease(volume) as scratch:
             disk = None
             unsafe = False
             try:
@@ -144,8 +237,9 @@ def main() -> None:
                     disk = fresh
                     subprocess.run([str(image_tool.path), "create", "-f", "qcow2", str(disk), str(_SCRATCH_BYTES)],
                                    check=True, timeout=20, capture_output=True)
+                toolchain = _toolchain_disc(authority, scratch) if authority is not None else None
                 result = _boot(qemu, Input.read([str(path), _SHA256]), directory, args.deadline_seconds,
-                               probe_native_base=args.probe_native_base, disk=disk)
+                               probe_native_base=args.probe_native_base, disk=disk, toolchain=toolchain)
                 if image_tool is not None:
                     cold = subprocess.check_output([str(image_tool.path), "check", "-f", "qcow2", "--output=json", str(disk)],
                                                    timeout=40)
@@ -155,15 +249,27 @@ def main() -> None:
             except InstallerCleanupError:
                 unsafe = True
                 raise
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
                 failure = error
             finally:
-                if disk is not None and not unsafe:
-                    disk.unlink(missing_ok=True)
+                if not unsafe:
+                    if disk is not None:
+                        disk.unlink(missing_ok=True)
+                    (scratch / "dragonfly-toolchain.iso").unlink(missing_ok=True)
         if failure is not None:
+            trace = directory / "serial.log"
+            if trace.is_file():
+                raw = trace.read_bytes()
+                clean = _clean_console(raw)
+                stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE ([a-z]+)\r?\n", clean, re.M)
+                (directory / "failure.json").write_text(json.dumps({
+                    "schema": "emulebb.dragonfly.toolchain-failure/1", "status": "failed",
+                    "serialSha256": hashlib.sha256(raw).hexdigest(),
+                    "toolchainStage": stages[-1].decode("ascii") if stages else None,
+                }, indent=2) + "\n", encoding="utf-8")
             raise failure
         (directory / "validation.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
 

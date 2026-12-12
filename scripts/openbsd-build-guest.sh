@@ -43,11 +43,22 @@ if ! su -m nobody -c "$builder admit-toolchain $tools --slug $slug --rust-versio
 fi
 
 stage=compile
-su -m nobody -c "$builder build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \
+if ! su -m nobody -c "$builder build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \
     --expected-archive-sha256 '$(sha "$media/source-bundle.tar.gz")' --manifest '$media/source-bundle.json' \
     --expected-manifest-sha256 '$(sha "$media/source-bundle.json")' --toolchain-receipt '$work/toolchain.json' \
     --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 2 \
-    --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result'"
+    --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics" > "$work/build.log" 2>&1; then
+    grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :
+    grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo|rust E[0-9]{4} [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6})$' "$work/build.log" || :
+    if grep -q 'BSD native build requires its provisioned scratch capacity' "$work/build.log"; then
+        stage=buildspace
+    elif grep -Eq 'BSD (Git source bundle|source bundle|material differs|Builder producer)|Vendored Cargo crate' "$work/build.log"; then
+        stage=buildinputs
+    elif grep -Eq 'Native BSD daemon does not identify|OpenBSD daemon must use|OpenBSD executable has' "$work/build.log"; then
+        stage=buildidentity
+    fi
+    exit 1
+fi
 
 build_digest=$(sha "$work/result/native-build.json")
 pkg_digest=$(sha "$work/result/payload/emulebb-rust")
