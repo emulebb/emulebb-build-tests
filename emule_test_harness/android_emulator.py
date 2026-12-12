@@ -713,8 +713,11 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             from .android_apk_lifecycle import exercise
             if apk34_rollback_preflight:
                 from .android_apk_rollback import probe_rollback_snapshot
-                value["phase"] = "apk-rollback-preflight"
-                value["rollbackPreflight"] = probe_rollback_snapshot(command, apk_payload)
+
+                def rollback_stage(stage: str) -> None:
+                    value["phase"] = "apk-rollback-" + stage
+
+                value["rollbackPreflight"] = probe_rollback_snapshot(command, apk_payload, rollback_stage)
             scope = "apk-basic" if older_apk else "apk-lifecycle"
             value.update(phase=scope, scope=scope)
             value["apk"] = exercise(command, apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,

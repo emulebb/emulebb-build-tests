@@ -27,7 +27,7 @@ def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_d
     marker = f"{data}/emulebb-rollback-preflight"
     apk = "/data/app/owned/base.apk"
     digest = "a" * 64
-    calls = []
+    calls, stages = [], []
     values = {
         ("getprop", "ro.kernel.qemu"): "1", ("getprop", "ro.build.version.sdk"): "34",
         ("getprop", "ro.debuggable"): "1", ("id", "-u"): ["2000", "0", "0", "2000"],
@@ -43,7 +43,10 @@ def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_d
         calls.append(action)
         if action[0] == "emu":
             return "OK"
-        if action[0] in {"install", "uninstall"}:
+        if action[0] == "install":
+            assert action[1] == "--no-streaming"
+            return "Performing Push Install\nSuccess"
+        if action[0] == "uninstall":
             return "Success"
         value = values.get(action[1:], "") if action[0] == "shell" else ""
         return value.pop(0) if isinstance(value, list) else value
@@ -51,10 +54,12 @@ def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_d
     payload = {"apk": {"sha256": digest}, "payloadPath": "/apk-payload/baseline.apk"}
     if lost_private_data:
         with pytest.raises(RuntimeError, match="recover app-private data"):
-            android_apk_rollback.probe_rollback_snapshot(command, payload)
+            android_apk_rollback.probe_rollback_snapshot(command, payload, stages.append)
+        assert stages[-1] == "readback"
         return
-    receipt = android_apk_rollback.probe_rollback_snapshot(command, payload)
+    receipt = android_apk_rollback.probe_rollback_snapshot(command, payload, stages.append)
     assert receipt["apkSha256"] == digest and receipt["snapshotRestoredAppData"] is True
+    assert stages[-1] == "cleanup"
     assert [call[3] for call in calls if call[0] == "emu"] == ["save", "load", "delete"]
     assert calls.count(("shell", "sha256sum", apk)) == 2
 
