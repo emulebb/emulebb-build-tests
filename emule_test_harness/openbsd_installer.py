@@ -61,6 +61,12 @@ _UPGRADE_STAGE = re.compile(
     rb"rollback-(?:package|pkg-add|pkg-check|start|bind|lock|sqlite|exit|readiness|identity|state|payload|history|shutdown)|"
     rb"complete)\r?\n", re.M,
 )
+_UPGRADE_FAILURE = re.compile(
+    rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE (http-[45][0-9]{2}(?:-(?:ed2k-not-configured|ed2k-no-server|"
+    rb"vpn-guard-blocked|client-udp-version|kad-listener-initialization|ed2k-listener-bind|nat-initial-reconcile|"
+    rb"nat-initial-timeout|local-bind-interface-missing|server-not-found))?|deadline|command|os|daemon-exit|app-identity|fixture)\r?\n",
+    re.M,
+)
 
 
 _INSTALL_RESULT = re.compile(
@@ -95,6 +101,11 @@ _OFFLINE_ANSWERS = (
 def _last_upgrade_stage(trace: bytes) -> str | None:
     stages = _UPGRADE_STAGE.findall(trace)
     return stages[-1].decode("ascii") if stages else None
+
+
+def _last_upgrade_failure(trace: bytes) -> str | None:
+    failures = _UPGRADE_FAILURE.findall(trace)
+    return failures[-1].decode("ascii") if failures else None
 
 
 class InstallerCleanupError(RuntimeError):
@@ -521,6 +532,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     upgrade_stage = _last_upgrade_stage(trace)
     if upgrade_stage is not None:
         known["nativeUpgradeStage"] = upgrade_stage
+    upgrade_failure = _last_upgrade_failure(trace)
+    if upgrade_failure is not None:
+        known["nativeUpgradeFailure"] = upgrade_failure
     record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
               "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}
     with (directory / "failure.json").open("x", encoding="utf-8") as stream:

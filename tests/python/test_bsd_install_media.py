@@ -184,6 +184,13 @@ def test_native_upgrade_failure_keeps_only_the_latest_completed_known_marker():
     assert openbsd_installer._last_upgrade_stage(trace) == "rollback-sqlite"
     package_trace = b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP package-manager-check\r\n"
     assert openbsd_installer._last_upgrade_stage(package_trace) == "package-manager-check"
+    failure_trace = (
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE http-500-ed2k-listener-bind\r\n"
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE private-path\r\n"
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE http-500-private-path\r\n"
+        b"EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE deadline"
+    )
+    assert openbsd_installer._last_upgrade_failure(failure_trace) == "http-500-ed2k-listener-bind"
 
 
 @pytest.mark.parametrize("matching", [True, False])

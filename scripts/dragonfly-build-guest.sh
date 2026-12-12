@@ -113,6 +113,7 @@ if [ -f "$media/upgrade-baseline.json" ]; then
     if ! /usr/local/bin/python3.12 -B "$work/harness/scripts/bsd-native-upgrade-guest.py" \
         "$media" "$work" "$asset" "dragonfly" > "$work/upgrade.log" 2>&1; then
         grep -E '^EMULEBB_BSD_RUNTIME_UPGRADE_STEP [a-z-]{1,32}$' "$work/upgrade.log" | tail -n 1
+        grep -E '^EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE [a-z0-9-]{1,48}$' "$work/upgrade.log" | tail -n 1
         exit 1
     fi
 fi

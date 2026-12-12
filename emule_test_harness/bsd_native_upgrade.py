@@ -13,6 +13,7 @@ from runpy import run_path
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -38,6 +39,25 @@ class NativeUpgrade:
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _failure_reason(error: Exception) -> str:
+    from .rust_local_ed2k import RustRestFailure, WaitDeadlineExceeded
+
+    if isinstance(error, RustRestFailure) and 400 <= error.status <= 599:
+        context = error.safe_failure["coreContext"]
+        return f"http-{error.status}-{context}" if context != "unrecognized" else f"http-{error.status}"
+    if isinstance(error, (TimeoutError, WaitDeadlineExceeded, subprocess.TimeoutExpired)):
+        return "deadline"
+    if isinstance(error, subprocess.CalledProcessError):
+        return "command"
+    if isinstance(error, OSError):
+        return "os"
+    if str(error).startswith("packaged daemon exited "):
+        return "daemon-exit"
+    if str(error).startswith(("Packaged REST", "Packaged CLI")):
+        return "app-identity"
+    return "fixture"
 
 
 def _smoke(channel: socket.socket, inputs: NativeUpgrade, previous: Path, candidate: Path,
@@ -110,6 +130,7 @@ def prove_native_upgrade(inputs: NativeUpgrade, install: Callable[[Path], None],
                     _smoke(child, inputs, previous, candidate, stage)
                     status = 0
                 except Exception as error:
+                    print(f"EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE {_failure_reason(error)}", file=sys.stderr, flush=True)
                     print(f"BSD unprivileged upgrade: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
                 finally:
                     child.close()
