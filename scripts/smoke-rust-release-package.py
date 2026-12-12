@@ -1681,8 +1681,10 @@ def _smoke_portable_upgrade(
 
         record_stage("candidate-package")
         replace_program(asset, receiver)
+        record_stage("candidate-start")
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
+        record_stage("candidate-backup")
         upgrades = list(receiver.glob(".emulebb-upgrade-*/backup"))
         if len(upgrades) != 1:
             raise RuntimeError("The profile upgrade did not leave exactly one backup")
@@ -1695,10 +1697,13 @@ def _smoke_portable_upgrade(
         if (target_schema <= source_schema or target_profile != profile_id
                 or target_overrides != source_overrides):
             raise RuntimeError("Migration did not preserve profile identity and settings overrides")
+        record_stage("candidate-partial")
         after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
         if any(not path.is_file() or file_sha256(path) != digest for path, digest in pieces.items()):
             raise RuntimeError("Migration changed the retained partial payload files")
+        record_stage("candidate-history")
         deliver(history_job, history_hash, history)
+        record_stage("candidate-defaults")
         settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)["data"]
         defaults = request_document(src, "GET", "/api/v1/settings", API_KEY)["data"]
         default_names = ("maxConcurrentDownloads", "maxSourcesPerFile")
@@ -1711,11 +1716,13 @@ def _smoke_portable_upgrade(
         if (automatic["mode"] != "automatic" or automatic["configuredLimit"] is not None
                 or type(automatic["target"]) is not int or automatic["target"] < 1):
             raise RuntimeError("Migration did not retain computed download concurrency")
+        record_stage("candidate-ownership")
         ownership = _reject_offline_profile_writers(binary, receiver, dst, temp_root)
         _graceful_shutdown(dst, new_process)
 
         # Restore before resuming so the old database still refers to the
         # original, intact piece directory and its recorded physical identity.
+        record_stage("prepare-rollback")
         moved = temp_root / "upgraded-profile-files"
         moved.mkdir()
         db_name = rust_metadata.RUST_PROFILE_METADATA_FILE

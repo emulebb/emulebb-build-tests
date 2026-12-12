@@ -49,6 +49,10 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
         names.append(name)
     if not {"rust-1.98.1.tgz", "python-3.14.7p0.tgz"} <= set(names):
         raise ValueError("OpenBSD toolchain requires the pinned Rust and Python packages")
+    build_packages = manifest.get("buildPackages", [])
+    if (not isinstance(build_packages, list) or len(build_packages) > 8
+            or any(not isinstance(name, str) or name not in names for name in build_packages)):
+        raise ValueError("OpenBSD build dependencies must be in the signed install closure")
     with TemporaryDirectory(prefix=".openbsd-toolchain-iso-", dir=output.parent) as temporary:
         order = Path(temporary) / "install-order.txt"
         order.write_text("".join(f"{pins['packages/' + name].digest} {name}\n" for name in names), encoding="ascii", newline="\n")
@@ -59,6 +63,8 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path) -> dict:
         identity = {"schema": "emulebb.openbsd.toolchain-media/1", "status": "sealed", "platform": platform,
                     "isoSha256": file_sha256(pending), "inputsSha256": authority.digest,
                     "guestScriptSha256": pins["guest.sh"].digest, "packageCount": len(names)}
+        if build_packages:
+            identity["buildPackages"] = build_packages
         if output.exists() or receipt.exists():
             raise ValueError("OpenBSD toolchain media destination appeared during staging")
         pending.rename(output)

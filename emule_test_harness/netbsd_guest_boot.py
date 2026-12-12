@@ -32,7 +32,56 @@ _ROOT = re.compile(_CONSOLE_PREFIX + rb"root on (?:dk\d+|(?:ld|sd|wd)\d+[a-z])\b
 _BIOS_MENU = re.compile(rb"(?:Boot normally|Press return to boot now|seconds remaining)", re.I)
 _BIOS_PROMPT = re.compile(rb"^\r?>\s*$", re.M)
 _ROOT_LOGIN = re.compile(rb"(?:^\r?[^\r\n]{0,48}# ?$|^\r?Password:\s*$)", re.M)
-_BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(?:OK (aarch64|x86_64) ([0-9]{1,12})|MISSING)\r?$", re.M)
+_BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(?:OK (aarch64|x86_64) ([0-9]{1,12})|MISSING)\r?\n", re.M)
+_SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
+_SCRATCH_BYTES = 16 * 1024**3
+
+
+def _scratch_device(trace: bytes) -> str:
+    sectors = str(_SCRATCH_BYTES // 512).encode("ascii")
+    devices = re.findall(_CONSOLE_PREFIX + rb"((?:ld|sd)[0-9]{1,2}): 16384 MB,[^\r\n]+"
+                         rb"512 bytes/sect x " + sectors + rb" sectors\r?\n", trace, re.M)
+    if len(devices) != 1:
+        raise RuntimeError("NetBSD did not report exactly one disk matching the scratch capacity")
+    return devices[0].decode("ascii")
+
+
+def _prepare_guest_scratch(console, device: str, deadline: float) -> dict:
+    after = len(console.raw)
+    # gpt create refuses a disk carrying an existing partition table without -f.
+    console.serial.sendall(
+        f"gpt create {device} && gpt add -a 1m -l emulebb-scratch {device} && echo BSD_GPT_OK "
+        "|| echo EMULEBB_NETBSD_SCRATCH_FAILED gpt\r".encode("ascii")
+    )
+    partitioned = re.compile(rb"^\r?(?:BSD_GPT_OK|EMULEBB_NETBSD_SCRATCH_FAILED gpt)\r?\n", re.M)
+    trace = console.wait_for_serial(partitioned, deadline, after=after)
+    if _SCRATCH_OK.search(trace):
+        raise RuntimeError("NetBSD could not partition its fresh scratch disk")
+    after = len(console.raw)
+    console.serial.sendall(
+        (f"w=$(dkctl {device} listwedges | awk '$2==\"emulebb-scratch,\" {{sub(/:$/,\"\",$1); print $1}}'); "
+         "case \"$w\" in dk[0-9]|dk[0-9][0-9]) echo BSD_WEDGE_OK \"$w\";; "
+         "*) echo EMULEBB_NETBSD_SCRATCH_FAILED wedge;; esac\r").encode("ascii")
+    )
+    wedge = re.compile(rb"^\r?(?:BSD_WEDGE_OK (dk[0-9]{1,2})|EMULEBB_NETBSD_SCRATCH_FAILED wedge)\r?\n", re.M)
+    match = wedge.search(console.wait_for_serial(wedge, deadline, after=after))
+    if match[1] is None:
+        raise RuntimeError("NetBSD scratch partition did not register its owned disk wedge")
+    partition = match[1].decode("ascii")
+    after = len(console.raw)
+    console.serial.sendall(
+        (f"newfs -O 2 /dev/r{partition} && mount /dev/{partition} /mnt && "
+         "echo emulebb > /mnt/scratch-probe && test \"$(cat /mnt/scratch-probe)\" = emulebb && "
+         "df -Pk /mnt | awk 'NR==2 {print \"EMULEBB_NETBSD_SCRATCH_OK\",$4}' "
+         "|| echo EMULEBB_NETBSD_SCRATCH_FAILED format\r").encode("ascii")
+    )
+    result = _SCRATCH_OK.search(console.wait_for_serial(_SCRATCH_OK, deadline, after=after))
+    if result[1] is None or int(result[1]) < 8 * 1024**2:
+        raise RuntimeError("NetBSD scratch filesystem lacks the required writable capacity")
+    after = len(console.raw)
+    console.serial.sendall(b"umount /mnt && echo BSD_SCRATCH_UNMOUNTED\r")
+    console.wait_for_serial(re.compile(rb"^\r?BSD_SCRATCH_UNMOUNTED\r?$", re.M), deadline, after=after)
+    return {"capacityBytes": _SCRATCH_BYTES, "availableKiB": int(result[1]), "filesystem": "ffs", "unmounted": True}
 
 
 def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> dict:
@@ -55,13 +104,18 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
             raise ValueError("NetBSD raw disk is truncated")
     subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", "-F", "raw", "-b", str(raw), str(disk)],
                    check=True, capture_output=True, timeout=20)
+    data = None
+    if args.probe_scratch:
+        data = scratch / "netbsd-data.qcow2"
+        subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", str(data), str(_SCRATCH_BYTES)],
+                       check=True, capture_output=True, timeout=20)
     firmware = None
     if args.architecture == "arm64":
         shutil.copyfile(args.firmware_vars.path, variables)
         firmware = (args.firmware_code, variables)
     deadline = monotonic() + args.deadline_seconds
     with _start_guest(args.qemu, directory, iso=None, disk=disk, accelerator="tcg",
-                      firmware=firmware, virtio_block=firmware is not None, memory_mib=4096) as console:
+                      firmware=firmware, virtio_block=firmware is not None, memory_mib=4096, data_disk=data) as console:
         if firmware is None:
             console.wait_for_loader(deadline, _BIOS_MENU)
             console.loader_keyboard(" 3")
@@ -73,7 +127,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         if re.search(kernel_pattern, trace, re.M) is None or _ROOT.search(trace) is None:
             raise RuntimeError("NetBSD serial login lacked the expected native kernel and disk root")
         base = None
-        if args.probe_native_base:
+        capacity = None
+        if args.probe_native_base or data is not None:
             after = len(console.raw)
             console.serial.sendall(b"root\r")
             shell = console.wait_for_serial(_ROOT_LOGIN, deadline, after=after)
@@ -91,6 +146,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
             if tools[1].decode("ascii") != machine:
                 raise RuntimeError("NetBSD reported the wrong native toolchain architecture")
             base = {"compilerAndArchiverOnPath": True, "packageToolsOnPath": True, "rootAvailableKiB": int(tools[2])}
+        if data is not None:
+            capacity = _prepare_guest_scratch(console, _scratch_device(trace), deadline)
         console.qmp("quit")
         if console.process.wait(timeout=10) != 0:
             raise RuntimeError("NetBSD boot probe did not end cleanly")
@@ -102,6 +159,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         "serialSha256": hashlib.sha256(console.raw).hexdigest(),
         "accelerator": "tcg", "nativeDiskRoot": True, "serialLogin": True, "publicationEligible": False,
         **({"nativeBase": base} if base is not None else {}),
+        **({"scratch": capacity} if capacity is not None else {}),
         **({"firmwareCodeSha256": args.firmware_code.digest, "firmwareVarsSha256": args.firmware_vars.digest}
            if firmware is not None else {}),
     }
@@ -117,6 +175,7 @@ def main() -> None:
     parser.add_argument("--report-dir", required=True, type=Path)
     parser.add_argument("--deadline-seconds", type=int, default=140)
     parser.add_argument("--probe-native-base", action="store_true", help="Verify the stock compiler and package tools.")
+    parser.add_argument("--probe-scratch", action="store_true", help="Verify a fresh writable guest build disk.")
     args = parser.parse_args()
     try:
         if not 30 <= args.deadline_seconds <= 240:
@@ -153,7 +212,7 @@ def main() -> None:
                 failure = error
             finally:
                 if safe_to_cleanup:
-                    for name in ("netbsd.qcow2", "netbsd.raw", "netbsd-vars.fd"):
+                    for name in ("netbsd.qcow2", "netbsd.raw", "netbsd-vars.fd", "netbsd-data.qcow2"):
                         (scratch / name).unlink(missing_ok=True)
         if failure is not None:
             raise failure

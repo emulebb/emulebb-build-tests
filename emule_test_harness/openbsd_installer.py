@@ -155,7 +155,7 @@ class InstallerConsole:
 @contextmanager
 def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str,
                  input_cd: Input | None = None, firmware: tuple[Input, Path] | None = None,
-                 virtio_block: bool = False, memory_mib: int = 768):
+                 virtio_block: bool = False, memory_mib: int = 768, data_disk: Path | None = None):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
           (directory / "qemu.log").open("xb") as log, (directory / "serial.log").open("xb", buffering=0) as serial_log):
@@ -186,6 +186,10 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
                             "-device", f"{disk_device}{first}"])
             if virtio_block:
                 command.extend(["-device", "virtio-rng-pci"])
+        if data_disk is not None:
+            device = "virtio-blk-device,drive=bsd-data" if virtio_block else "scsi-hd,drive=bsd-data,bus=bsd-scsi.0"
+            command.extend(["-drive", f"if=none,id=bsd-data,format=qcow2,file={_qemu_path(data_disk)}",
+                            "-device", f"{device},serial=emulebb-bsd-scratch"])
         if iso is not None and firmware is not None:
             command.extend(["-drive", f"if=none,id=installer-cd,format=raw,media=cdrom,readonly=on,file={_qemu_path(iso.path)}",
                             "-device", "scsi-cd,drive=installer-cd,bus=bsd-scsi.0,bootindex=1"])
@@ -308,6 +312,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
             result["nativeToolchain"] = {"status": "passed", "rustVersion": "1.98.1", "rustHost": rust_host,
                                          "pythonVersion": "3.14.7", "nativeLinkAndExecution": True,
                                          "inputsSha256": digest, "mediaSha256": input_cd.digest}
+            if input_receipt.get("buildPackages"):
+                result["nativeToolchain"]["buildPackages"] = input_receipt["buildPackages"]
         return result
     except InstallerCleanupError:
         cleanup_failed = True
