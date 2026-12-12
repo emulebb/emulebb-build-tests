@@ -37,7 +37,7 @@ stage=python
 /usr/local/bin/python3.14 -B -c 'import sqlite3, sys; assert sys.version_info[:3] == (3, 14, 7); assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
 if grep -q '^  "buildPackages": \[' "$media/toolchain-inputs.json"; then
     stage=builddependencies
-    /usr/local/bin/python3.14 -B -c 'import jsonschema, psutil, yaml; from pydantic import BaseModel; assert BaseModel.model_validate({}); jsonschema.validate(yaml.safe_load("ok: true"), {"type": "object"}); assert psutil.Process().is_running()'
+    /usr/local/bin/python3.14 -B -c 'import jsonschema, psutil, yaml; from pydantic import create_model; fixture = yaml.safe_load("ok: true"); assert create_model("Probe", ok=(bool, ...)).model_validate(fixture).ok; jsonschema.validate(fixture, {"type": "object"}); assert psutil.Process().is_running()'
 fi
 stage=workdir
 work=$(mktemp -d /var/tmp/emulebb-openbsd-toolchain.XXXXXXXXXX)

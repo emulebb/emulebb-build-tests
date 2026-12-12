@@ -15,7 +15,9 @@ from time import monotonic
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import InstallerCleanupError, _start_guest
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
+from .portable_cidata_media import _assemble
 from .portable_guest_replay import Input, _pinned_document
+from .rust_local_ed2k import file_sha256
 
 
 _IMAGES = {
@@ -35,6 +37,41 @@ _ROOT_LOGIN = re.compile(rb"(?:^\r?[^\r\n]{0,48}# ?$|^\r?Password:\s*$)", re.M)
 _BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(?:OK (aarch64|x86_64) ([0-9]{1,12})|MISSING)\r?\n", re.M)
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
+_RUST_INPUTS = {
+    "x64": (("rust-1.98.1-x86_64-unknown-netbsd.tar.xz", "sha256",
+             "d74092cb1b47805088569c4255d8efc475930a7d200aba2639ad404b7aeea34b"),),
+    "arm64": (
+        ("rust-1.98.1-aarch64-unknown-netbsd.tar.xz", "sha512",
+         "5e9ebe633a2d2273e5344873acfb6a98427bcb05c3fcab29e89d724b8a8d3cb243"
+         "e0f5a28ae37d74895078ac7f7d26307464b23a66630d61518d249273baac23"),
+        ("rust-std-1.98.1-aarch64-unknown-netbsd.tar.xz", "sha512",
+         "649c3c2668f18cbbc410aa43c283cd0ef5aee06bc01a66b3a77f314e6d2d531732"
+         "b7e77e77bf3817bd44d2d7a521b9ecc0b24ad67e6a8ca8f42c8821ffcdf0d2"),
+    ),
+}
+_RUST_RESULT = re.compile(
+    rb"^\r?EMULEBB_NETBSD_RUST_(?:OK ((?:x86_64|aarch64)-unknown-netbsd)|FAILED ([a-z]+))\r?\n", re.M)
+
+
+def _rust_disc(source: Path, scratch: Path, architecture: str) -> tuple[Input, str]:
+    files = {}
+    for name, algorithm, expected in _RUST_INPUTS[architecture]:
+        path = source / name
+        if path.resolve(strict=True) != path or not path.is_file() or not 0 < path.stat().st_size <= 400 * 1024**2:
+            raise ValueError("NetBSD toolchain expects regular pinned Rust packages")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, algorithm).hexdigest() != expected:
+                raise ValueError(f"NetBSD Rust input does not match its published digest: {name}")
+        files[name] = path
+    hashes = {name: file_sha256(path) for name, path in files.items()}
+    checksums = scratch / "checksums.txt"
+    checksums.write_text("".join(f"{digest} {name}\n" for name, digest in hashes.items()), encoding="ascii", newline="\n")
+    script = Path(__file__).resolve().parents[1] / "scripts/netbsd-toolchain-guest.sh"
+    files.update({"checksums.txt": checksums, "guest.sh": script})
+    hashes.update({"checksums.txt": file_sha256(checksums), "guest.sh": file_sha256(script)})
+    iso = scratch / "netbsd-rust.iso"
+    _assemble(iso, f"netbsd-{architecture}", files, hashes, volume="EMULENETBSD")
+    return Input(iso, file_sha256(iso)), hashes["checksums.txt"]
 
 
 def _scratch_device(trace: bytes) -> str:
@@ -78,10 +115,7 @@ def _prepare_guest_scratch(console, device: str, deadline: float) -> dict:
     result = _SCRATCH_OK.search(console.wait_for_serial(_SCRATCH_OK, deadline, after=after))
     if result[1] is None or int(result[1]) < 8 * 1024**2:
         raise RuntimeError("NetBSD scratch filesystem lacks the required writable capacity")
-    after = len(console.raw)
-    console.serial.sendall(b"umount /mnt && echo BSD_SCRATCH_UNMOUNTED\r")
-    console.wait_for_serial(re.compile(rb"^\r?BSD_SCRATCH_UNMOUNTED\r?$", re.M), deadline, after=after)
-    return {"capacityBytes": _SCRATCH_BYTES, "availableKiB": int(result[1]), "filesystem": "ffs", "unmounted": True}
+    return {"capacityBytes": _SCRATCH_BYTES, "availableKiB": int(result[1]), "filesystem": "ffs"}
 
 
 def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> dict:
@@ -105,17 +139,19 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
     subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", "-F", "raw", "-b", str(raw), str(disk)],
                    check=True, capture_output=True, timeout=20)
     data = None
-    if args.probe_scratch:
+    if args.probe_scratch or args.rust_input_dir:
         data = scratch / "netbsd-data.qcow2"
         subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", str(data), str(_SCRATCH_BYTES)],
                        check=True, capture_output=True, timeout=20)
+    media_input, checksums = _rust_disc(args.rust_input_dir, scratch, args.architecture) if args.rust_input_dir else (None, None)
     firmware = None
     if args.architecture == "arm64":
         shutil.copyfile(args.firmware_vars.path, variables)
         firmware = (args.firmware_code, variables)
     deadline = monotonic() + args.deadline_seconds
     with _start_guest(args.qemu, directory, iso=None, disk=disk, accelerator="tcg",
-                      firmware=firmware, virtio_block=firmware is not None, memory_mib=4096, data_disk=data) as console:
+                      firmware=firmware, virtio_block=firmware is not None, memory_mib=4096, data_disk=data,
+                      input_cd=media_input) as console:
         if firmware is None:
             console.wait_for_loader(deadline, _BIOS_MENU)
             console.loader_keyboard(" 3")
@@ -128,6 +164,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
             raise RuntimeError("NetBSD serial login lacked the expected native kernel and disk root")
         base = None
         capacity = None
+        rust = None
         if args.probe_native_base or data is not None:
             after = len(console.raw)
             console.serial.sendall(b"root\r")
@@ -148,10 +185,32 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
             base = {"compilerAndArchiverOnPath": True, "packageToolsOnPath": True, "rootAvailableKiB": int(tools[2])}
         if data is not None:
             capacity = _prepare_guest_scratch(console, _scratch_device(trace), deadline)
+            if media_input is not None:
+                after = len(console.raw)
+                console.serial.sendall((
+                    "mkdir /mnt/input && mount -rt cd9660 /dev/cd0a /mnt/input && "
+                    f"/bin/sh /mnt/input/guest.sh {checksums} || echo EMULEBB_NETBSD_RUST_FAILED media\r"
+                ).encode("ascii"))
+                result = _RUST_RESULT.search(console.wait_for_serial(_RUST_RESULT, deadline, after=after))
+                if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):
+                    raise RuntimeError(f"NetBSD Rust toolchain did not pass: {(result[2] or b'identity').decode('ascii')}")
+                rust = {"version": "1.98.1", "host": result[1].decode("ascii"), "nativeLinkAndExecution": True,
+                        "isoSha256": media_input.digest, "checksumsSha256": checksums}
+            after = len(console.raw)
+            unmount = b"umount /mnt/input && " if media_input is not None else b""
+            console.serial.sendall(unmount + b"umount /mnt && echo BSD_SCRATCH_UNMOUNTED\r")
+            console.wait_for_serial(re.compile(rb"^\r?BSD_SCRATCH_UNMOUNTED\r?\n", re.M),
+                                    monotonic() + 30, after=after)
+            capacity["unmounted"] = True
         console.qmp("quit")
         if console.process.wait(timeout=10) != 0:
             raise RuntimeError("NetBSD boot probe did not end cleanly")
     selected.verify()
+    if media_input is not None:
+        media_input.verify()
+    if data is not None:
+        subprocess.run([str(args.qemu_img.path), "check", "-f", "qcow2", str(data)],
+                       check=True, capture_output=True, timeout=30)
     return {
         "schema": "emulebb.netbsd.bootable-image/1", "status": "passed", "osVersion": "11.1",
         "architecture": args.architecture, "imageSha256": selected.digest, "imageSha512": sha512,
@@ -160,6 +219,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         "accelerator": "tcg", "nativeDiskRoot": True, "serialLogin": True, "publicationEligible": False,
         **({"nativeBase": base} if base is not None else {}),
         **({"scratch": capacity} if capacity is not None else {}),
+        **({"nativeRust": rust} if rust is not None else {}),
         **({"firmwareCodeSha256": args.firmware_code.digest, "firmwareVarsSha256": args.firmware_vars.digest}
            if firmware is not None else {}),
     }
@@ -176,6 +236,8 @@ def main() -> None:
     parser.add_argument("--deadline-seconds", type=int, default=140)
     parser.add_argument("--probe-native-base", action="store_true", help="Verify the stock compiler and package tools.")
     parser.add_argument("--probe-scratch", action="store_true", help="Verify a fresh writable guest build disk.")
+    parser.add_argument("--rust-input-dir", type=lambda path: Path(path).resolve(strict=True),
+                        help="Install and verify the pinned native Rust archives in this output directory.")
     args = parser.parse_args()
     try:
         if not 30 <= args.deadline_seconds <= 240:
@@ -194,6 +256,8 @@ def main() -> None:
             raise ValueError("Select the verified official NetBSD boot image for the requested architecture")
         output = get_workspace_output_root().resolve(strict=True)
         workspace = get_required_emule_workspace_root().resolve(strict=True)
+        if args.rust_input_dir is not None and not args.rust_input_dir.is_relative_to(output):
+            raise ValueError("Select retained Rust inputs below workspace output")
         volume = configured_volume(required=True)
         directory = args.report_dir.resolve()
         if (directory == output or not directory.is_relative_to(output)
@@ -212,7 +276,8 @@ def main() -> None:
                 failure = error
             finally:
                 if safe_to_cleanup:
-                    for name in ("netbsd.qcow2", "netbsd.raw", "netbsd-vars.fd", "netbsd-data.qcow2"):
+                    for name in ("netbsd.qcow2", "netbsd.raw", "netbsd-vars.fd", "netbsd-data.qcow2",
+                                 "netbsd-rust.iso", "checksums.txt"):
                         (scratch / name).unlink(missing_ok=True)
         if failure is not None:
             raise failure

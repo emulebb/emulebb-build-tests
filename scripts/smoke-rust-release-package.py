@@ -1585,6 +1585,29 @@ def _verify_upgrade_partial(base_url: str, job: str, ed2k_hash: str, payload: di
     return after
 
 
+def _verify_stored_partial(root: Path, payload: dict, checkpoint: dict) -> Path:
+    """Match the stopped job's verified byte ranges to the original seeded file."""
+    stored = [path for path in root.rglob("pieces.bin") if path.is_file() and not path.is_symlink()]
+    if len(stored) != 1 or not stored[0].resolve().is_relative_to(root.resolve()):
+        raise RuntimeError("The isolated upgrade fixture must have one owned partial payload")
+    verified = 0
+    with stored[0].open("rb") as pieces, Path(str(payload["path"])).open("rb") as seed:
+        for index in checkpoint["verifiedPartIndices"]:
+            offset = index * rust_metadata.ED2K_PART_SIZE
+            length = min(rust_metadata.ED2K_PART_SIZE, int(payload["sizeBytes"]) - offset)
+            if length <= 0:
+                raise RuntimeError("The upgrade fixture reported a verified range outside the seeded payload")
+            seed.seek(offset)
+            pieces.seek(offset)
+            expected = seed.read(length)
+            if len(expected) != length or pieces.read(length) != expected:
+                raise RuntimeError("The retained partial file differs from the seeded bytes in a verified range")
+            verified += length
+    if verified <= 0 or verified != checkpoint["verifiedBytes"]:
+        raise RuntimeError("The partial payload proof does not cover every verified byte")
+    return stored[0]
+
+
 def _smoke_portable_upgrade(
     asset: Path, temp_root: Path, *, rust_repo: Path, expected_identity: dict[str, str],
     old_package: Path, old_sha256: str, old_source: Path, old_revision: str,
@@ -1673,9 +1696,7 @@ def _smoke_portable_upgrade(
         source_schema, profile_id, source_overrides = _upgrade_database_state(receiver)
         if source_schema != 147 or source_overrides["network"]["nickname"] != nickname:
             raise RuntimeError("The baseline package did not leave the required schema-147 user profile")
-        pieces = {path: file_sha256(path) for path in transfer_temp.rglob("*") if path.is_file()}
-        if not any(path.stat().st_size >= before["verifiedBytes"] for path in pieces):
-            raise RuntimeError("The baseline fixture did not retain a real partial payload on disk")
+        partial_storage = _verify_stored_partial(transfer_temp, partial, before)
         if list(receiver.glob(".emulebb-upgrade-*/backup")):
             raise RuntimeError("The old fixture already has a migration backup")
 
@@ -1699,8 +1720,8 @@ def _smoke_portable_upgrade(
             raise RuntimeError("Migration did not preserve profile identity and settings overrides")
         record_stage("candidate-partial")
         after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if any(not path.is_file() or file_sha256(path) != digest for path, digest in pieces.items()):
-            raise RuntimeError("Migration changed the retained partial payload files")
+        if _verify_stored_partial(transfer_temp, partial, after) != partial_storage:
+            raise RuntimeError("Migration changed the selected partial payload path")
         record_stage("candidate-history")
         deliver(history_job, history_hash, history)
         record_stage("candidate-defaults")
@@ -1740,6 +1761,8 @@ def _smoke_portable_upgrade(
         if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
             raise RuntimeError("The old package did not open the restored database and settings")
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+        if _verify_stored_partial(transfer_temp, partial, before) != partial_storage:
+            raise RuntimeError("Rollback changed the selected partial payload path")
         deliver(history_job, history_hash, history)
         _graceful_shutdown(dst, restored_process)
 
@@ -1748,6 +1771,8 @@ def _smoke_portable_upgrade(
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
         _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+        if _verify_stored_partial(transfer_temp, partial, before) != partial_storage:
+            raise RuntimeError("Candidate reinstall changed the selected partial payload path")
         request_json(dst, "POST", "/api/v1/servers/operations/connect", API_KEY)
         settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)
         request_document(dst, "PATCH", "/api/v1/settings", API_KEY,

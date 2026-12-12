@@ -21,6 +21,23 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_upgrade_checks_the_seeded_verified_part_after_sidecar_refresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(smoke.rust_metadata, "ED2K_PART_SIZE", 5)
+    seed = tmp_path / "seed.bin"
+    seed.write_bytes(b"abcde123")
+    root = tmp_path / "transfers"
+    root.mkdir()
+    pieces = root / "pieces.bin"
+    pieces.write_bytes(b"\0\0\0\0\0" + b"123")
+    (root / "resume.json").write_text("rewritten bookkeeping", encoding="utf-8")
+    payload = {"path": str(seed), "sizeBytes": 8}
+    checkpoint = {"verifiedPartIndices": [1], "verifiedBytes": 3}
+    assert smoke._verify_stored_partial(root, payload, checkpoint) == pieces
+    pieces.write_bytes(b"\0\0\0\0\0" + b"124")
+    with pytest.raises(RuntimeError, match="verified range"):
+        smoke._verify_stored_partial(root, payload, checkpoint)
+
+
 def test_windows_zip_upgrade_replaces_only_program_files(tmp_path):
     root = tmp_path / "active"
     root.mkdir()
