@@ -53,9 +53,9 @@ _BUILD_DIAGNOSTIC = re.compile(
 )
 _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)\r?\n", re.M)
 _UPGRADE_STAGE = re.compile(
-    rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|p2p-loopback|"
+    rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|openapi-contract|p2p-loopback|"
     rb"package-authority|package-manager-(?:delete|add|check)|installed-daemon-identity|"
-    rb"candidate-seeder(?:-identity)?|baseline-(?:package|start|history|partial|profile(?:-init)?|stored-payload)|"
+    rb"candidate-seeder(?:-identity)?|baseline-(?:package|start|history|partial|profile(?:-init|-config)?|stored-payload)|"
     rb"candidate-(?:package|start|backup|partial|history|defaults|ownership|resume)|prepare-rollback|"
     rb"rollback-(?:package|pkg-add|pkg-check|start|bind|lock|sqlite|exit|readiness|identity|state|payload|history|shutdown)|"
     rb"complete)\r?\n", re.M,

@@ -51,6 +51,9 @@ cargo --version | grep -Eq '^cargo 1\.98\.1( |$)'
 stage=python
 echo "EMULEBB_DFLY_RUST_STAGE $stage"
 python3.14 -B -c 'import sqlite3, sys; assert sys.version_info[:3] == (3, 14, 8); assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
+if test -x /usr/local/bin/python3.12; then
+    python3.12 -B -c 'import jsonschema, sqlite3, yaml; jsonschema.Draft202012Validator({"type": "object"}).validate(yaml.safe_load("ok: true")); assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'
+fi
 
 stage=link
 echo "EMULEBB_DFLY_RUST_STAGE $stage"

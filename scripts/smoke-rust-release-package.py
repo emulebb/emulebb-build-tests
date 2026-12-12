@@ -1652,6 +1652,7 @@ def _smoke_portable_upgrade(
     record_stage("baseline-profile-init")
     subprocess.run([str(binary), "--profile", str(receiver), "settings", "set", "network.nickname", nickname],
                    capture_output=True, text=True, timeout=60, check=True)
+    record_stage("baseline-profile-config")
     urls, tcp_ports = [], []
     for root, source in zip(roots, (rust_repo, old_source), strict=True):
         port = _available_unique_port(reserved)

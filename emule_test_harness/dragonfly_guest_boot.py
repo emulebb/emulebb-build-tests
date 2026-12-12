@@ -55,7 +55,7 @@ def _toolchain_disc(authority: Input, scratch: Path, source_inputs: dict[str, In
     if (receipt.get("abi"), receipt.get("catalogueOrigin")) != ("dragonfly:6.4:x86:64", _CATALOGUE_ORIGIN):
         raise ValueError("Select the admitted DragonFly 6.4 x86-64 DPorts closure")
     rows = receipt.get("packages")
-    if not isinstance(rows, list) or len(rows) != 23:
+    if not isinstance(rows, list) or len(rows) not in {23, 33}:
         raise ValueError("Select the complete reviewed DragonFly DPorts closure")
     root = authority.path.parent / "All"
     pins = {}
@@ -74,6 +74,11 @@ def _toolchain_disc(authority: Input, scratch: Path, source_inputs: dict[str, In
     if not {"packages/pkg-2.9.2.pkg", "packages/rust-1.98.1.pkg", "packages/python314-3.14.8.pkg",
             "packages/py314-sqlite3-3.14.8_10.pkg"} <= pins.keys():
         raise ValueError("DragonFly toolchain requires the pinned pkg, Rust and Python versions")
+    if source_inputs and "upgrade-baseline.json" in source_inputs and not {
+        "packages/python312-3.12.15.pkg", "packages/py312-sqlite3-3.12.15_10.pkg",
+        "packages/py312-jsonschema-4.26.0.pkg", "packages/py312-pyyaml-6.0.3_1.pkg",
+    } <= pins.keys():
+        raise ValueError("DragonFly upgrade requires the pinned Python schema-validation packages")
     script = Path(__file__).resolve().parents[1] / "scripts/dragonfly-toolchain-guest.sh"
     with TemporaryDirectory(prefix=".dragonfly-input-", dir=scratch) as temporary:
         stage = Path(temporary)

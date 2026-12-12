@@ -52,9 +52,24 @@ def prove_upgrade(media: Path, work: Path, candidate: Path, family: str) -> dict
             raise RuntimeError("Native BSD baseline source archive identifies a different commit")
         archive.extractall(previous_source, filter="data")
     _stage("candidate-source")
+    contract = work / "upgrade-openapi.yaml"
     with tarfile.open(media / "source-bundle.tar.gz", "r:gz") as bundle:
         with tarfile.open(fileobj=bundle.extractfile("sources/emulebbRust.tar"), mode="r|") as archive:
             archive.extractall(candidate_source, filter="data")
+        _stage("openapi-contract")
+        with tarfile.open(fileobj=bundle.extractfile("sources/emulebbTooling.tar"), mode="r|") as archive:
+            if archive.pax_headers.get("comment") != package["source"]["emulebbTooling"]["commit"]:
+                raise RuntimeError("Native BSD OpenAPI contract archive identifies a different commit")
+            for member in archive:
+                if member.name == "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml":
+                    if not member.isfile() or not 0 < member.size <= 16 * 1024**2:
+                        raise RuntimeError("Native BSD OpenAPI contract is not a bounded regular file")
+                    contract.write_bytes(archive.extractfile(member).read())
+                    break
+            else:
+                raise RuntimeError("Native BSD source bundle has no OpenAPI contract")
+    contract.chmod(0o644)
+    os.environ["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] = str(contract)
     _stage("p2p-loopback")
     _invoke(["/sbin/ifconfig", "lo0", "inet", "192.0.2.2", "netmask", "255.255.255.255", "alias"])
     owner = pwd.getpwnam("nobody")
