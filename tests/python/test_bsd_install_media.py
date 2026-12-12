@@ -1,11 +1,57 @@
 import hashlib
 from io import BytesIO
+import json
+import tarfile
 
 import pytest
 
 from emule_test_harness import bsd_install_media as media
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import _SCRATCH_OK, _scratch_device
+from emule_test_harness.openbsd_installer import _RETURN_BYTES, _read_native_return
+
+
+def test_openbsd_native_package_return_binds_compiler_payload(tmp_path):
+    def pack(items, mode):
+        result = BytesIO()
+        with tarfile.open(fileobj=result, mode=mode) as archive:
+            for name, data in items.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, BytesIO(data))
+        return result.getvalue()
+
+    def sha(data):
+        return hashlib.sha256(data).hexdigest()
+
+    platform = "openbsd-x64"
+    version = "0.1.0"
+    source_sha = "a" * 40
+    bundle_digest = "b" * 64
+    name = f"emulebb-rust-v{version}-{platform}.tgz"
+    daemon = "libexec/emulebb-rust/emulebb-rust"
+    binary = b"native daemon"
+    package = pack({daemon: binary}, "w:gz")
+    identity = {"platform": platform, "version": version, "source": {"emulebbRust": {"commit": source_sha}}}
+    native = json.dumps(dict(identity, schema="emulebb.rust.openbsd-native-build/1", status="passed",
+                             sourceBundleSha256=bundle_digest)).encode()
+    manifest = json.dumps(dict(identity, schema="emulebb.rust.openbsd-native-package/1", asset=name,
+                               sha256=sha(package), buildReceiptSha256=sha(native), files={daemon: sha(binary)})).encode()
+    payload = pack({name: package, name + ".manifest.json": manifest, "native-build.json": native}, "w:")
+    disk = tmp_path / "return.raw"
+    with disk.open("wb") as stream:
+        stream.write(payload)
+        stream.truncate(_RETURN_BYTES)
+    output = tmp_path / "report"
+    output.mkdir()
+    media = {"platform": platform, "version": version, "sourceSha": source_sha, "sourceBundleSha256": bundle_digest}
+    build = {"nativeBuildReceiptSha256": sha(native), "daemonSha256": sha(binary)}
+    with pytest.raises(ValueError, match="daemon differs"):
+        _read_native_return(disk, output, media, dict(build, daemonSha256="c" * 64), len(payload), sha(payload))
+    assert list(output.iterdir()) == []
+    returned = _read_native_return(disk, output, media, build, len(payload), sha(payload))
+    assert returned["sha256"] == sha(package)
+    assert (output / name).read_bytes() == package
 
 
 def test_official_checksum_uses_exact_filename():

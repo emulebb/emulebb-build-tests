@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_workspace_output_root
 from .portable_cidata_media import _assemble
+from .portable_guest_receipt import _object
 from .portable_guest_replay import Input, _pinned_document
 from .rust_local_ed2k import file_sha256
 
@@ -61,6 +63,25 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dic
             if not 0 < pin.path.stat().st_size <= 2 * 1024**3:
                 raise ValueError("OpenBSD build input is outside the supported size bound")
             pins[name] = pin
+        source_manifest = source["source-bundle.json"]
+        limit = 32 * 1024**2
+        with source_manifest.path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit or hashlib.sha256(raw).hexdigest() != source_manifest.digest:
+            raise ValueError("OpenBSD build manifest differs from its pin or exceeds its size limit")
+        selected = _object(raw)
+        try:
+            source_sha = selected["source"]["emulebbRust"]["commit"]
+            bundle_digest = selected["bundle"]["sha256"]
+        except (KeyError, TypeError) as error:
+            raise ValueError("OpenBSD build manifest lacks source and bundle identities") from error
+        version = selected.get("version")
+        if (selected.get("schema") != "emulebb.rust.bsd-source-bundle/1"
+                or selected.get("status") != "passed" or selected.get("sourceDirty") is not False
+                or bundle_digest != source["source-bundle.tar.gz"].digest
+                or not isinstance(source_sha, str) or re.fullmatch(r"[a-f0-9]{40}", source_sha) is None
+                or not isinstance(version, str) or re.fullmatch(r"[0-9][a-zA-Z0-9.-]{1,95}", version) is None):
+            raise ValueError("OpenBSD build media must match the selected source bundle identity")
         pins["build.sh"] = Input(_BUILD_GUEST, file_sha256(_BUILD_GUEST))
     with TemporaryDirectory(prefix=".openbsd-toolchain-iso-", dir=output.parent) as temporary:
         order = Path(temporary) / "install-order.txt"
@@ -82,6 +103,8 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dic
         if source is not None:
             identity["sourceInputsSha256"] = pins["build-inputs.sha256"].digest
             identity["sourceBundleSha256"] = source["source-bundle.tar.gz"].digest
+            identity["sourceSha"] = source_sha
+            identity["version"] = version
         if output.exists() or receipt.exists():
             raise ValueError("OpenBSD toolchain media destination appeared during staging")
         pending.rename(output)

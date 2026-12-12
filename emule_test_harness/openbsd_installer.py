@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -14,13 +15,14 @@ import re
 import shutil
 import socket
 import subprocess
+import tarfile
 from threading import Thread
 from time import monotonic, sleep
 
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_workspace_output_root
 from .portable_guest_replay import Input, _pinned_document, _qemu_path
-from .portable_guest_receipt import _clean_console
+from .portable_guest_receipt import _clean_console, _object
 from .rust_local_ed2k import file_sha256
 
 
@@ -36,7 +38,12 @@ _TOOLCHAIN_RESULT = re.compile(
     rb"^\r?EMULEBB_OPENBSD_TOOLCHAIN_(OK 1\.98\.1 (?:x86_64|aarch64)-unknown-openbsd 3\.14\.7|FAILED [a-z]{1,24})\r?$",
     re.M,
 )
-_BUILD_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_BUILD_(?:OK ([a-f0-9]{64}) ([a-f0-9]{64})|FAILED ([a-z]{1,24}))\r?\n", re.M)
+_BUILD_RESULT = re.compile(
+    rb"^\r?EMULEBB_OPENBSD_BUILD_(?:OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([1-9][0-9]{0,8}) ([a-f0-9]{64})"
+    rb"|FAILED ([a-z]{1,24}))\r?\n", re.M,
+)
+_RETURN_BYTES = 128 * 1024**2
+_COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([a-f0-9]{64})\r?\n", re.M)
 _INSTALL_RESULT = re.compile(
     rb"^\r?(?:(CONGRATULATIONS! Your OpenBSD install has been successfully completed!)|failed; check /tmp/ai/ai.log)",
     re.M,
@@ -156,7 +163,8 @@ class InstallerConsole:
 @contextmanager
 def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str,
                  input_cd: Input | None = None, firmware: tuple[Input, Path] | None = None,
-                 virtio_block: bool = False, memory_mib: int = 768, data_disk: Path | None = None, cpu_count: int = 1):
+                 virtio_block: bool = False, memory_mib: int = 768, data_disk: Path | None = None,
+                 cpu_count: int = 1, return_disk: Path | None = None):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
           (directory / "qemu.log").open("xb") as log, (directory / "serial.log").open("xb", buffering=0) as serial_log):
@@ -197,6 +205,9 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
         if input_cd is not None:
             command.extend(["-drive", f"if=none,id=input-cd,format=raw,media=cdrom,readonly=on,file={_qemu_path(input_cd.path)}",
                             "-device", "scsi-cd,drive=input-cd,bus=bsd-scsi.0"])
+        if return_disk is not None:
+            command.extend(["-drive", f"if=none,id=bsd-return,format=raw,file={_qemu_path(return_disk)}",
+                            "-device", "scsi-hd,drive=bsd-return,bus=bsd-scsi.0,serial=emulebb-bsd-return"])
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                               creationflags=flags) as process:
             try:
@@ -255,6 +266,54 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
             "serialSha256": hashlib.sha256(console.raw).hexdigest(), "accelerator": accelerator, "publicationEligible": False}
 
 
+def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, byte_count: int, digest: str) -> dict:
+    """Read a cold, exact-length package return and check its source and binary identity."""
+    if (not 0 < byte_count <= _RETURN_BYTES or byte_count % 512 or disk.is_symlink()
+            or not disk.is_file() or disk.stat().st_size != _RETURN_BYTES):
+        raise ValueError("OpenBSD package return disk has the wrong capacity or byte count")
+    with disk.open("rb") as stream:
+        payload = stream.read(byte_count)
+    if len(payload) != byte_count or hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("OpenBSD package return differs from its guest digest")
+    name = f"emulebb-rust-v{media['version']}-{media['platform']}.tgz"
+    with tarfile.open(fileobj=BytesIO(payload), mode="r:") as archive:
+        records = archive.getmembers()
+        if (len(records) != 3 or any(not record.isfile() or not 0 < record.size <= byte_count for record in records)
+                or {record.name for record in records} != {name, name + ".manifest.json", "native-build.json"}):
+            raise ValueError("OpenBSD package return contains unexpected members")
+        files = {record.name: archive.extractfile(record).read() for record in records}
+    pkg = files[name]
+    pkg_digest = hashlib.sha256(pkg).hexdigest()
+    built = _object(files["native-build.json"])
+    manifest = _object(files[name + ".manifest.json"])
+    expected = (media["sourceSha"], media["version"], media["platform"])
+    daemon = "libexec/emulebb-rust/emulebb-rust"
+    if (hashlib.sha256(files["native-build.json"]).hexdigest() != build["nativeBuildReceiptSha256"]
+            or built.get("schema") != "emulebb.rust.openbsd-native-build/1" or built.get("status") != "passed"
+            or built.get("sourceBundleSha256") != media["sourceBundleSha256"]
+            or manifest.get("schema") != "emulebb.rust.openbsd-native-package/1"
+            or (manifest.get("asset"), manifest.get("sha256"), manifest.get("buildReceiptSha256"))
+            != (name, pkg_digest, build["nativeBuildReceiptSha256"])):
+        raise ValueError("OpenBSD package manifest does not bind the returned package to its build")
+    for receipt in (built, manifest):
+        if (receipt["source"]["emulebbRust"]["commit"], receipt.get("version"), receipt.get("platform")) != expected:
+            raise ValueError("OpenBSD package source differs from the sealed selection")
+    with tarfile.open(fileobj=BytesIO(pkg), mode="r:gz") as package:
+        binary = package.getmember(daemon)
+        if not binary.isfile():
+            raise ValueError("OpenBSD package lacks a regular native daemon")
+        with package.extractfile(binary) as stream:
+            binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if binary_digest != build["daemonSha256"] or manifest["files"].get(daemon) != binary_digest:
+        raise ValueError("OpenBSD package daemon differs from its authenticated build")
+    for filename, data in files.items():
+        with (directory / filename).open("xb") as output:
+            output.write(data)
+    return {"asset": name, "sha256": pkg_digest, "returnArchiveSha256": digest,
+            "packageInstalled": True, "installedVersionVerified": True, "packageRemoved": True,
+            "profileSentinelRetained": True}
+
+
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
                         deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None,
                         architecture: str = "x64", firmware: tuple[Input, Path] | None = None) -> dict:
@@ -264,15 +323,19 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
     if not 10 <= deadline_seconds <= (7200 if source_digest else 1200 if toolchain is not None else 240):
         raise ValueError("Select a bounded OpenBSD first boot")
     overlay = scratch / "openbsd-first-boot.qcow2"
+    return_disk = scratch / "openbsd-package-return.raw" if source_digest else None
     cleanup_failed = False
     try:
         subprocess.run([str(image.path), "create", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
                        check=True, timeout=20, capture_output=True)
+        if return_disk is not None:
+            with return_disk.open("xb") as stream:
+                stream.truncate(_RETURN_BYTES)
         deadline = monotonic() + deadline_seconds
         build = None
         resources = {"memory_mib": 4096, "cpu_count": 2} if source_digest else {}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
-                          firmware=firmware, **resources) as console:
+                          firmware=firmware, return_disk=return_disk, **resources) as console:
             console.wait_for_serial(_LOADER, deadline)
             console.serial.sendall(b"boot -s\r")
             console.wait_for_serial(_SINGLE_USER, deadline)
@@ -304,8 +367,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     console.serial.sendall(f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}\r".encode("ascii"))
                     trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after)
                     compiled = _BUILD_RESULT.search(trace)
-                    if compiled[3] is not None:
-                        raise RuntimeError(f"OpenBSD native build failed during {compiled[3].decode('ascii')}")
+                    if compiled[5] is not None:
+                        raise RuntimeError(f"OpenBSD native build failed during {compiled[5].decode('ascii')}")
                     build = {"status": "passed", "sourceInputsSha256": source_digest,
                              "sourceBundleSha256": input_receipt["sourceBundleSha256"],
                              "nativeBuildReceiptSha256": compiled[1].decode("ascii"),
@@ -331,6 +394,15 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 result["nativeToolchain"]["buildPackages"] = input_receipt["buildPackages"]
         if build is not None:
             result["nativeBuild"] = build
+            cold = subprocess.check_output([str(image.path), "check", "-f", "qcow2", "--output=json", str(overlay)],
+                                           timeout=90)
+            if json.loads(cold).get("check-errors") != 0:
+                raise RuntimeError("OpenBSD native build overlay did not pass the cold qcow2 check")
+            try:
+                result["nativePackage"] = _read_native_return(return_disk, directory, input_receipt, build,
+                                                             int(compiled[3]), compiled[4].decode("ascii"))
+            except (tarfile.TarError, EOFError, KeyError, TypeError, AttributeError) as error:
+                raise ValueError("OpenBSD package return contains invalid archive or receipt data") from error
         return result
     except InstallerCleanupError:
         cleanup_failed = True
@@ -339,6 +411,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         if not cleanup_failed:
             try:
                 overlay.unlink(missing_ok=True)
+                if return_disk is not None:
+                    return_disk.unlink(missing_ok=True)
             except OSError as error:
                 raise InstallerCleanupError("OpenBSD first boot overlay could not be retired") from error
 
@@ -360,7 +434,11 @@ def _record_failure(directory: Path, failure: Exception) -> None:
             known["toolchainFailureStage"] = detail.decode("ascii")
     build = _BUILD_RESULT.search(trace)
     if build is not None:
-        known["build"] = "passed" if build[3] is None else build[3].decode("ascii")
+        known["build"] = "passed" if build[5] is None else build[5].decode("ascii")
+    compiled = _COMPILE_RESULT.search(trace)
+    if compiled is not None:
+        known["nativeBuildReceiptSha256"] = compiled[1].decode("ascii")
+        known["daemonSha256"] = compiled[2].decode("ascii")
     record = {"schema": "emulebb.openbsd.guest-failure/1", "status": "failed", "knownStages": known,
               "errorType": type(failure).__name__, "serialSha256": hashlib.sha256(raw).hexdigest()}
     with (directory / "failure.json").open("x", encoding="utf-8") as stream:
@@ -423,7 +501,9 @@ def main() -> None:
                 raise ValueError("OpenBSD toolchain media requires its independent input identity")
             build_keys = {"sourceInputsSha256", "sourceBundleSha256"}
             if build_keys.intersection(input_receipt) and (not input_receipt.get("buildPackages") or
-                    any(re.fullmatch(r"[a-f0-9]{64}", input_receipt.get(key, "")) is None for key in build_keys)):
+                    any(re.fullmatch(r"[a-f0-9]{64}", input_receipt.get(key, "")) is None
+                        for key in build_keys | {"sourceSha"}) or
+                    re.fullmatch(r"[0-9][a-zA-Z0-9.-]{1,95}", input_receipt.get("version", "")) is None):
                 raise ValueError("OpenBSD native build media requires both source digests and the build dependencies")
             toolchain = (input_cd, input_receipt)
         receipt = _pinned_document(Input.read(args.installed or args.media))

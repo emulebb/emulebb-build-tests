@@ -49,5 +49,63 @@ su -m nobody -c "$builder build $tools --slug $slug --archive '$media/source-bun
     --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 2 \
     --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result'"
 
-stage=receipt
-printf 'EMULEBB_OPENBSD_BUILD_OK %s %s\n' "$(sha "$work/result/native-build.json")" "$(sha "$work/result/payload/emulebb-rust")"
+build_digest=$(sha "$work/result/native-build.json")
+pkg_digest=$(sha "$work/result/payload/emulebb-rust")
+printf 'EMULEBB_OPENBSD_COMPILE_OK %s %s\n' "$build_digest" "$pkg_digest"
+stage=package
+(
+    cd "$work/builder"
+    /usr/local/bin/python3.14 -B - "$work" "$slug" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from emule_workspace.openbsd_native import build_openbsd_native
+
+work = Path(sys.argv[1])
+receipt = work / "result/native-build.json"
+record = json.loads(receipt.read_bytes())
+pkg_create = Path("/usr/sbin/pkg_create")
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+asset = build_openbsd_native(
+    payload=work / "result/payload", build_receipt=receipt, expected_receipt_sha256=sha(receipt),
+    expected_source_sha=record["source"]["emulebbRust"]["commit"], version=record["version"],
+    channel=record["channel"], architecture=sys.argv[2].removeprefix("openbsd-"),
+    pkg_create=pkg_create, pkg_create_sha256=sha(pkg_create), output_root=work, destination=work / "package",
+)
+(work / "asset-path").write_text(str(asset) + "\n", encoding="ascii")
+PY
+)
+asset=$(cat "$work/asset-path")
+pkgname=$(/usr/local/bin/python3.14 -B -c 'import json,sys; print("emulebb-rust-" + json.load(open(sys.argv[1]))["pkgVersion"])' "$asset.manifest.json")
+
+stage=lifecycle
+mkdir "$work/profile"
+printf 'owned profile data\n' > "$work/profile/sentinel"
+profile_digest=$(sha "$work/profile/sentinel")
+ln "$asset" "$work/$pkgname.tgz"
+PKG_PATH="$media/packages" /usr/sbin/pkg_add -D unsigned "$work/$pkgname.tgz"
+/usr/sbin/pkg_info -e "$pkgname" >/dev/null
+test "$(sha /usr/local/libexec/emulebb-rust/emulebb-rust)" = "$pkg_digest"
+test "$(su -m nobody -c '/usr/local/bin/emulebb-rust --version')" = "$("$work/result/payload/emulebb-rust" --version)"
+/usr/sbin/pkg_delete "$pkgname"
+test ! -e /usr/local/libexec/emulebb-rust/emulebb-rust
+test "$(sha "$work/profile/sentinel")" = "$profile_digest"
+
+stage=return
+# QEMU attaches exactly one fresh 128 MiB raw disk after the OS disk.
+disklabel -d sd1 | grep -Eq '^total sectors:[[:space:]]*262144[[:space:]]*$'
+cp "$work/result/native-build.json" "$work/package/native-build.json"
+name=${asset##*/}
+tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json
+bytes=$(stat -f %z "$work/package-return.tar")
+test "$bytes" -gt 0 && test "$bytes" -le 134217728 && test "$((bytes % 512))" -eq 0
+archive_digest=$(sha "$work/package-return.tar")
+dd if="$work/package-return.tar" of=/dev/rsd1c bs=1m
+sync
+printf 'EMULEBB_OPENBSD_BUILD_OK %s %s %s %s\n' "$build_digest" "$pkg_digest" "$bytes" "$archive_digest"
