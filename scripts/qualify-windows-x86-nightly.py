@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import traceback
+from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,13 +26,13 @@ from emule_test_harness.rust_local_ed2k import file_sha256  # noqa: E402
 from emule_test_harness.windows_x86_replay_media import GUEST_TOOLS  # noqa: E402
 
 
-def pinned_bundle(repo: Path, revision: str, destination: Path, *, log=None) -> None:
+def pinned_bundle(repo: Path, revision: str, destination: Path, *, ref: str = "HEAD", log=None) -> None:
     """Capture a verified checkout's committed source without private checkout state."""
     command = ["git", "-C", str(repo)]
-    actual = subprocess.check_output([*command, "rev-parse", "HEAD"], text=True, timeout=20, stderr=log).strip()
+    actual = subprocess.check_output([*command, "rev-parse", ref + "^{commit}"], text=True, timeout=20, stderr=log).strip()
     if actual != revision:
         raise ValueError("The selected source checkout moved before replay")
-    subprocess.run([*command, "bundle", "create", str(destination), "HEAD"],
+    subprocess.run([*command, "bundle", "create", str(destination), ref],
                    check=True, timeout=180, stdout=log, stderr=log)
 
 
@@ -64,6 +65,24 @@ def verify_release_ref(channel: str, package: Path, source: str, rust_repo: Path
         subprocess.run([*git, "merge-base", "--is-ancestor", source, "FETCH_HEAD"], check=True, timeout=20)
 
 
+def published_replay_inputs(package: Path, selected_digest: str, source: str) -> tuple[dict, str]:
+    """Select the original GitHub producer behind an independently pinned published manifest."""
+    manifest = package.with_name(package.name + ".manifest.json")
+    if not re.fullmatch(r"[0-9a-f]{64}", selected_digest) or file_sha256(manifest) != selected_digest:
+        raise ValueError("Published Windows x86 manifest differs from the selected release digest")
+    record = json.loads(manifest.read_bytes())
+    workflow = record["workflow"]
+    version = record["version"]
+    if (record["asset"] != package.name or record["sha256"] != file_sha256(package)
+            or record["origin"] != "github-actions" or workflow["repository"] != "emulebb/emulebb-rust"
+            or workflow["workflowSha"] != source or record["source"]["emulebbRust"]["commit"] != source
+            or not re.fullmatch(r"[0-9a-f]{40}", source)
+            or not re.fullmatch(r"[0-9A-Za-z.-]+[.-]nightly\.[0-9]{8}\.g[0-9a-f]{7,40}", version)
+            or not source.startswith(version.rsplit(".g", 1)[1])):
+        raise ValueError("Select the exact published Windows x86 Nightly ZIP and Rust source")
+    return workflow, "refs/tags/rust-v" + version
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("package", "contract", "rust-repo", "report-dir"):
@@ -73,6 +92,10 @@ def main() -> int:
     parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly")
     parser.add_argument("--require-mechanical-volume-lease", action="store_true",
                         help="Require the dedicated runner's shared mechanical guest volume.")
+    parser.add_argument("--replay-published-manifest-sha256",
+                        help="On an interactive Windows host, replay the exact published Nightly with a local receipt.")
+    parser.add_argument("--operator-inputs", type=Path, help="Operator-local JSON map for a published ZIP replay.")
+    parser.add_argument("--preflight", action="store_true", help="Verify published replay inputs without staging a guest.")
     args = parser.parse_args()
     output = get_workspace_output_root().resolve(strict=True)
     report = args.report_dir.resolve()
@@ -80,13 +103,30 @@ def main() -> int:
         parser.error("Use a fresh receipt folder under the workspace output root")
     package = args.package.resolve(strict=True)
     rust_repo = args.rust_repo.resolve(strict=True)
+    local_pin = args.replay_published_manifest_sha256
+    if local_pin is None and (args.operator_inputs is not None or args.preflight):
+        parser.error("The operator input file and preflight are for local published ZIP replay only")
     try:
-        verify_release_ref(args.channel, package, args.source_sha, rust_repo)
-    except ValueError as error:
+        if local_pin is not None:
+            if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") == "true" or args.channel != "nightly":
+                raise ValueError("Published ZIP replay requires interactive local Windows and the Nightly channel")
+            workflow, rust_ref = published_replay_inputs(package, local_pin, args.source_sha)
+        else:
+            verify_release_ref(args.channel, package, args.source_sha, rust_repo)
+            workflow = {"repository": os.environ["GITHUB_REPOSITORY"], "runId": os.environ["GITHUB_RUN_ID"],
+                        "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"], "workflowSha": args.source_sha}
+            rust_ref = "HEAD"
+    except (KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
+    try:
+        inputs = json.loads(args.operator_inputs.read_bytes())["environment"] if args.operator_inputs else os.environ
+        if not hasattr(inputs, "get"):
+            raise ValueError("Expected a mapping")
+    except (KeyError, OSError, TypeError, ValueError):
+        parser.error("Could not read the operator-local Windows guest input map")
     operator = {}
     for key in ("QEMU_DIR", "BASE", "BASE_RECEIPT", "TOOLS", "TOOLS_RECEIPT"):
-        value = os.environ.get(f"EMULEBB_WINDOWS_X86_{key}")
+        value = inputs.get(f"EMULEBB_WINDOWS_X86_{key}")
         if not value:
             parser.error(f"Configure EMULEBB_WINDOWS_X86_{key} on the dedicated runner")
         try:
@@ -94,7 +134,7 @@ def main() -> int:
         except (OSError, RuntimeError):
             parser.error(f"Select an existing EMULEBB_WINDOWS_X86_{key} input on the dedicated runner")
     try:
-        volume = configured_volume(required=args.require_mechanical_volume_lease)
+        volume = configured_volume(required=args.require_mechanical_volume_lease or local_pin is not None)
     except ValueError as error:
         parser.error(str(error))
     if volume is not None:
@@ -108,8 +148,22 @@ def main() -> int:
             parser.error("Could not read the configured Windows base attributes")
         if not stat.S_ISREG(base_mode) or base_mode & stat.S_IWRITE:
             parser.error("Mark the sealed Windows base read-only before qualification")
-    workflow = {"repository": os.environ["GITHUB_REPOSITORY"], "runId": os.environ["GITHUB_RUN_ID"],
-                "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"], "workflowSha": args.source_sha}
+    if args.preflight:
+        for repo, ref, expected in ((rust_repo, rust_ref, args.source_sha), (ROOT, "HEAD", args.harness_sha)):
+            observed = subprocess.check_output(["git", "-C", str(repo), "rev-parse", ref + "^{commit}"],
+                                               text=True, timeout=20).strip()
+            if observed != expected:
+                parser.error("The selected Rust or Harness revision differs from the planned replay")
+        metadata = json.loads(package.with_name(package.name + ".manifest.json").read_bytes())
+        sbom = package.with_name(package.name.removesuffix(".zip") + ".sbom.spdx.json")
+        if file_sha256(sbom) != metadata["sbomSha256"] or not args.contract.is_file():
+            parser.error("The published SBOM or selected OpenAPI contract is missing or differs")
+        receipt = json.loads(operator["TOOLS_RECEIPT"].read_bytes())
+        for name in GUEST_TOOLS:
+            if file_sha256(operator["TOOLS"] / name) != receipt["tools"][name]:
+                parser.error("The retained Windows x86 guest tooling differs from its trusted receipt")
+        print("Published Windows x86 replay input checks passed")
+        return 0
     if volume is None:
         report.mkdir(parents=True, exist_ok=False)
         return qualify(args, package, rust_repo, report, operator, workflow)
@@ -119,7 +173,15 @@ def main() -> int:
             report.mkdir(parents=True, exist_ok=False)
             with (report / "qualification.log").open("xb") as log:
                 try:
-                    return qualify(args, package, rust_repo, report, operator, workflow, lease=lease, log=log)
+                    result = qualify(args, package, rust_repo, report, operator, workflow, lease=lease, log=log,
+                                     rust_ref=rust_ref, manifest_pin=local_pin)
+                    if local_pin is not None:
+                        (report / "local-replay.json").write_text(json.dumps({
+                            "origin": "local-development", "publicationEligible": False,
+                            "sourceSha": args.source_sha, "harnessSha": args.harness_sha,
+                            "publishedManifestSha256": local_pin, "producerWorkflow": workflow, "exitCode": result,
+                        }) + "\n", encoding="utf-8")
+                    return result
                 except Exception:
                     # The subprocess trace can include operator-local media paths.
                     log.write(traceback.format_exc().encode("utf-8", errors="backslashreplace"))
@@ -132,11 +194,12 @@ def main() -> int:
 
 
 def qualify(args, package: Path, rust_repo: Path, report: Path, operator: dict, workflow: dict,
-            *, lease: Path | None = None, log=None) -> int:
+            *, lease: Path | None = None, log=None, rust_ref: str = "HEAD", manifest_pin: str | None = None) -> int:
     """Run the exact package witness and reclaim its leased scratch after shutdown."""
     manifest = package.with_name(package.name + ".manifest.json")
     base = operator["BASE"]
-    replay_name = f"replay-{workflow['runId']}-{workflow['runAttempt']}"
+    replay_name = (f"local-replay-{uuid4().hex}" if manifest_pin
+                   else f"replay-{workflow['runId']}-{workflow['runAttempt']}")
     iso = base.with_name(f"{replay_name}.iso")
     overlay = base.with_name(f"{replay_name}.qcow2")
     partial_iso = iso.with_suffix(".partial.iso")
@@ -152,7 +215,7 @@ def qualify(args, package: Path, rust_repo: Path, report: Path, operator: dict, 
         shutil.copyfile(item, kit / name)
     contract = kit / "contract.yaml"
     shutil.copyfile(args.contract, contract)
-    pinned_bundle(rust_repo, args.source_sha, kit / "rust.bundle", log=log)
+    pinned_bundle(rust_repo, args.source_sha, kit / "rust.bundle", ref=rust_ref, log=log)
     pinned_bundle(ROOT, args.harness_sha, kit / "harness.bundle", log=log)
     producer = report / "producer.json"
     producer.write_text(json.dumps(workflow) + "\n", encoding="utf-8")
@@ -161,7 +224,7 @@ def qualify(args, package: Path, rust_repo: Path, report: Path, operator: dict, 
     run_script("prepare-windows-x86-replay-media.py", "--package", package, "--guest-inputs", kit,
                "--output", iso, "--receipt", media_receipt, "--source-sha", args.source_sha,
                "--harness-sha", args.harness_sha, "--contract-sha256", file_sha256(contract),
-               "--producer-workflow", producer, "--manifest-sha256", file_sha256(manifest),
+               "--producer-workflow", producer, "--manifest-sha256", manifest_pin or file_sha256(manifest),
                "--channel", args.channel, *volume_kit, log=log)
     guest = report / "guest"
     status = run_script("run-windows-x86-replay.py", "--qemu-dir", operator["QEMU_DIR"], "--iso", iso,

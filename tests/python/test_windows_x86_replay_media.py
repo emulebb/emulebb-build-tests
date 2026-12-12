@@ -76,6 +76,29 @@ def test_stable_qualification_requires_the_exact_release_caller(ref, event, work
         assert calls == []
 
 
+@pytest.mark.parametrize("version", ["0.1.0-beta.2.nightly.20261210.gaaaaaaaa", "0.1.0-nightly.20261210.gaaaaaaaa"])
+def test_local_replay_pins_original_package_and_tag(tmp_path, version):
+    script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
+    select = runpy.run_path(str(script))["published_replay_inputs"]
+    source = "a" * 40
+    package = tmp_path / f"emulebb-rust-v{version}-windows-x86.zip"
+    package.write_bytes(b"exact package")
+    manifest = package.with_name(package.name + ".manifest.json")
+    producer = {"repository": "emulebb/emulebb-rust", "workflowSha": source}
+    manifest.write_text(json.dumps({
+        "asset": package.name, "sha256": hashlib.sha256(package.read_bytes()).hexdigest(),
+        "version": version, "origin": "github-actions", "source": {"emulebbRust": {"commit": source}},
+        "workflow": producer,
+    }), encoding="utf-8")
+    pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert select(package, pin, source) == (producer, f"refs/tags/rust-v{version}")
+    with pytest.raises(ValueError, match="differs from the selected release digest"):
+        select(package, "b" * 64, source)
+    package.write_bytes(b"substituted package")
+    with pytest.raises(ValueError, match="exact published Windows x86 Nightly ZIP"):
+        select(package, pin, source)
+
+
 @pytest.mark.parametrize("shutdown_confirmed", [True, False])
 def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, shutdown_confirmed):
     script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
