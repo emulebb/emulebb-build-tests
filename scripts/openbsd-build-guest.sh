@@ -114,6 +114,12 @@ cp "$work/runtime/report.json" "$work/package/native-runtime.json"
 runtime_profile="$work/runtime/profile/emulebb-rust-metadata.db"
 runtime_digest=$(sha "$runtime_profile")
 
+if [ -f "$media/upgrade-baseline.json" ]; then
+    stage=upgrade
+    "/usr/local/bin/python3.14" -B "$work/harness/scripts/bsd-native-upgrade-guest.py" \
+        "$media" "$work" "$asset" "openbsd" > "$work/upgrade.log" 2>&1
+fi
+
 stage=remove
 /usr/sbin/pkg_delete "$pkgname"
 test "$(sha "$runtime_profile")" = "$runtime_digest"
@@ -125,7 +131,11 @@ stage=return
 disklabel -d sd1 | grep -Eq '^total sectors:[[:space:]]*262144[[:space:]]*$'
 cp "$work/result/native-build.json" "$work/package/native-build.json"
 name=${asset##*/}
-tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json native-runtime.json
+set -- "$name" "$name.manifest.json" native-build.json native-runtime.json
+if [ -f "$media/upgrade-baseline.json" ]; then
+    set -- "$@" native-upgrade.json
+fi
+tar -cf "$work/package-return.tar" -C "$work/package" "$@"
 bytes=$(stat -f %z "$work/package-return.tar")
 test "$bytes" -gt 0 && test "$bytes" -le 134217728 && test "$((bytes % 512))" -eq 0
 archive_digest=$(sha "$work/package-return.tar")

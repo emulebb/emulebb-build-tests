@@ -16,7 +16,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, archive_bsd_runtime_harness
+from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_upgrade, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import InstallerCleanupError, _RETURN_BYTES, _clean_console, _read_native_return, _start_guest
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
@@ -386,6 +386,7 @@ def main() -> None:
                         help="Install and verify the pinned native Python build prerequisites.")
     for option in ("builder", "source-bundle", "source-manifest"):
         parser.add_argument(f"--{option}", nargs=2, metavar=("PATH", "SHA256"))
+    parser.add_argument("--upgrade-inputs", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     try:
         selected_source = (args.builder, args.source_bundle, args.source_manifest)
@@ -413,6 +414,12 @@ def main() -> None:
         ):
             raise ValueError("Select the verified official NetBSD boot image for the requested architecture")
         output = get_workspace_output_root().resolve(strict=True)
+        if args.upgrade_inputs:
+            if args.source_inputs is None:
+                raise ValueError("Native BSD upgrade requires the selected candidate sources")
+            files, baseline = admit_bsd_upgrade(Input.read(args.upgrade_inputs), f"netbsd-{args.architecture}", output)
+            args.source_inputs.update(files)
+            args.source_identity["upgradeBaseline"] = baseline
         workspace = get_required_emule_workspace_root().resolve(strict=True)
         if args.source_inputs is not None and any(not pin.path.is_relative_to(output) for pin in args.source_inputs.values()):
             raise ValueError("Select NetBSD source inputs below workspace output")

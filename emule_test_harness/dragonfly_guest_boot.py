@@ -13,7 +13,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, archive_bsd_runtime_harness
+from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_upgrade, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import (
     InstallerCleanupError, InstallerConsole, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _read_native_return,
@@ -232,6 +232,7 @@ def main() -> None:
     parser.add_argument("--toolchain", nargs=2, metavar=("PATH", "SHA256"))
     for option in ("builder", "source-bundle", "source-manifest"):
         parser.add_argument(f"--{option}", nargs=2, metavar=("PATH", "SHA256"))
+    parser.add_argument("--upgrade-inputs", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     try:
         selected_source = (args.builder, args.source_bundle, args.source_manifest)
@@ -262,6 +263,12 @@ def main() -> None:
             raise ValueError("Select the admitted DragonFly 6.4.2 image")
         volume = configured_volume(required=True)
         output = get_workspace_output_root().resolve(strict=True)
+        if args.upgrade_inputs:
+            if source_inputs is None:
+                raise ValueError("Native BSD upgrade requires the selected candidate sources")
+            files, baseline = admit_bsd_upgrade(Input.read(args.upgrade_inputs), "dragonfly-x64", output)
+            source_inputs.update(files)
+            source_identity["upgradeBaseline"] = baseline
         if authority is not None and not authority.path.is_relative_to(output):
             raise ValueError("Select the reviewed DPorts closure below workspace output")
         if source_inputs is not None and any(not pin.path.is_relative_to(output) for pin in source_inputs.values()):
@@ -321,7 +328,8 @@ def main() -> None:
                 raw = trace.read_bytes()
                 clean = _clean_console(raw)
                 stages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_STAGE (mount|integrity|packages|rustversion|"
-                                    rb"cargoversion|python|link|source|package|lifecycle|runtime|remove|return)\r?\n", clean, re.M)
+                                    rb"cargoversion|python|link|source|package|lifecycle|runtime|upgrade|remove|return)\r?\n",
+                                    clean, re.M)
                 packages = re.findall(rb"^\r?EMULEBB_DFLY_RUST_PKG ([a-zA-Z0-9_.+,-]{1,120}\.pkg)\r?\n", clean, re.M)
                 outcome = _TOOLCHAIN_RESULT.search(clean)
                 stage = _BUILD_STAGE.findall(clean)

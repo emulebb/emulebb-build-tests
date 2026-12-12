@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_workspace_output_root
-from .bsd_source_media import archive_bsd_runtime_harness
+from .bsd_source_media import admit_bsd_upgrade, archive_bsd_runtime_harness
 from .portable_cidata_media import _assemble
 from .portable_guest_receipt import _object
 from .portable_guest_replay import Input, _pinned_document
@@ -25,7 +25,8 @@ _BUILD_GUEST = _GUEST.with_name("openbsd-build-guest.sh")
 _PACKAGE_ARCHES = {"openbsd-x64": "amd64", "openbsd-arm64": "aarch64"}
 
 
-def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dict[str, Input] | None = None) -> dict:
+def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dict[str, Input] | None = None,
+                   upgrade: Input | None = None) -> dict:
     """Bind the catalogue, package bytes and guest installer to the generated CD."""
     manifest = _pinned_document(authority)
     platform = manifest.get("platform")
@@ -57,6 +58,9 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dic
     if (not isinstance(build_packages, list) or len(build_packages) > 8
             or any(not isinstance(name, str) or name not in names for name in build_packages)):
         raise ValueError("OpenBSD build dependencies must be in the signed install closure")
+    upgrade_receipt = None
+    if upgrade is not None and source is None:
+        raise ValueError("OpenBSD upgrade requires selected candidate sources")
     if source is not None:
         if not build_packages or set(source) != {"builder.tar", "source-bundle.tar.gz", "source-bundle.json"}:
             raise ValueError("OpenBSD source builds require the signed dependency closure and all three source inputs")
@@ -84,6 +88,10 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dic
                 or not isinstance(version, str) or re.fullmatch(r"[0-9][a-zA-Z0-9.-]{1,95}", version) is None):
             raise ValueError("OpenBSD build media must match the selected source bundle identity")
         pins["build.sh"] = Input(_BUILD_GUEST, file_sha256(_BUILD_GUEST))
+        if upgrade is not None:
+            staged, upgrade_receipt = admit_bsd_upgrade(upgrade, platform, get_workspace_output_root().resolve())
+            pins.update(staged)
+            source = {**source, **staged}
     with TemporaryDirectory(prefix=".openbsd-toolchain-iso-", dir=output.parent) as temporary:
         order = Path(temporary) / "install-order.txt"
         order.write_text("".join(f"{pins['packages/' + name].digest} {name}\n" for name in names), encoding="ascii", newline="\n")
@@ -108,6 +116,8 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dic
             identity["sourceBundleSha256"] = source["source-bundle.tar.gz"].digest
             identity["sourceSha"] = source_sha
             identity["version"] = version
+        if upgrade_receipt is not None:
+            identity["upgradeBaseline"] = upgrade_receipt
         if output.exists() or receipt.exists():
             raise ValueError("OpenBSD toolchain media destination appeared during staging")
         pending.rename(output)
@@ -123,6 +133,7 @@ def main() -> None:
     parser.add_argument("--receipt", type=Path, required=True)
     for name in ("builder", "source-bundle", "source-manifest"):
         parser.add_argument(f"--{name}", nargs=2, metavar=("PATH", "SHA256"))
+    parser.add_argument("--upgrade-inputs", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -141,7 +152,8 @@ def main() -> None:
         with mechanical_volume_lease(volume):
             output.parent.mkdir(parents=True, exist_ok=True)
             try:
-                print(seal_toolchain(authority, output, receipt, source=source))
+                upgrade = Input.read(args.upgrade_inputs) if args.upgrade_inputs else None
+                print(seal_toolchain(authority, output, receipt, source=source, upgrade=upgrade))
             except (OSError, ValueError, RuntimeError) as failure:
                 # The ISO operation owns no live guest and has already retired its staging directory.
                 error = failure

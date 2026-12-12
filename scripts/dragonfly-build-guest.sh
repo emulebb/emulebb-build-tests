@@ -104,6 +104,12 @@ cp "$work/runtime/report.json" "$work/package/native-runtime.json"
 runtime_profile="$work/runtime/profile/emulebb-rust-metadata.db"
 runtime_digest=$(sha "$runtime_profile")
 
+if [ -f "$media/upgrade-baseline.json" ]; then
+    stage=upgrade
+    "$python" -B "$work/harness/scripts/bsd-native-upgrade-guest.py" \
+        "$media" "$work" "$asset" "dragonfly" > "$work/upgrade.log" 2>&1
+fi
+
 stage=remove
 pkg delete -q emulebb-rust
 test "$(sha "$runtime_profile")" = "$runtime_digest"
@@ -116,7 +122,11 @@ echo 'EMULEBB_DFLY_RUST_STAGE return'
 diskinfo /dev/da1 | grep -Eq '^/dev/da1 +blksize=512 +offset=0x0{12} size=0x000008000000 '
 cp "$work/result/native-build.json" "$work/package/native-build.json"
 name=${asset##*/}
-tar -cf "$work/package-return.tar" -C "$work/package" "$name" "$name.manifest.json" native-build.json native-runtime.json
+set -- "$name" "$name.manifest.json" native-build.json native-runtime.json
+if [ -f "$media/upgrade-baseline.json" ]; then
+    set -- "$@" native-upgrade.json
+fi
+tar -cf "$work/package-return.tar" -C "$work/package" "$@"
 bytes=$(stat -f %z "$work/package-return.tar")
 test "$bytes" -gt 0 && test "$bytes" -le 134217728 && test "$((bytes % 512))" -eq 0
 dd if="$work/package-return.tar" of=/dev/da1 bs=1m

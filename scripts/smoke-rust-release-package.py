@@ -1632,10 +1632,11 @@ def _smoke_portable_upgrade(
     old_package: Path, old_sha256: str, old_source: Path, old_revision: str,
     replace_program: Callable[[Path, Path], Path],
     record_stage: Callable[[str], None] = lambda _: None,
+    p2p_ip: str | None = None,
 ) -> dict:
     """Upgrade and roll back one portable installation with a real partial download."""
     reserved: set[int] = set()
-    p2p_ip = _local_p2p_ip()
+    p2p_ip = p2p_ip or _local_p2p_ip()
     endpoint = _reserve_runtime_server_endpoint(reserved, p2p_ip)
     roots = [temp_root / "seeder", temp_root / "receiver"]
     seeder, receiver = roots

@@ -1,0 +1,101 @@
+"""Adapt the native upgrade smoke to the selected BSD package manager."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import subprocess
+import sys
+import tarfile
+
+
+_PREFIX = {"openbsd": "/usr/local", "netbsd": "/usr/pkg", "dragonfly": "/usr/local"}
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _invoke(arguments: list[str], *, timeout: int = 120) -> None:
+    subprocess.run(arguments, check=True, timeout=timeout, stdout=sys.stderr)
+
+
+def _stage(name: str) -> None:
+    print(f"EMULEBB_BSD_RUNTIME_UPGRADE_STEP {name}", file=sys.stderr, flush=True)
+
+
+def prove_upgrade(media: Path, work: Path, candidate: Path, family: str) -> dict:
+    sys.path.insert(0, str(work / "harness"))
+    from emule_test_harness.bsd_native_upgrade import NativeUpgrade, prove_native_upgrade
+
+    package = json.loads(candidate.with_name(candidate.name + ".manifest.json").read_bytes())
+    baseline = json.loads((media / "upgrade-baseline.json").read_bytes())
+    lane = f"{family}-x64"
+    if package["platform"] != lane or baseline["platform"] != lane:
+        raise RuntimeError("Native BSD profile upgrade requires a matching x86-64 package pair")
+    filename = baseline["file"]
+    if re.fullmatch(r"emulebb-rust-[0-9][0-9A-Za-z.]*\.(?:pkg|tgz)", filename) is None:
+        raise RuntimeError("Native BSD upgrade baseline has an invalid package name")
+    previous = media / filename
+    source = media / "upgrade-rust.tar"
+    candidate_source = work / "rust"
+    previous_source = work / "upgrade-source"
+    if _digest(source) != baseline["sourceArchiveSha256"] or _digest(candidate) != package["sha256"]:
+        raise RuntimeError("Native BSD upgrade input differs from its sealed digest")
+    with tarfile.open(source, "r:") as archive:
+        if archive.pax_headers.get("comment") != baseline["sourceSha"]:
+            raise RuntimeError("Native BSD baseline source archive identifies a different commit")
+        archive.extractall(previous_source, filter="data")
+    with tarfile.open(media / "source-bundle.tar.gz", "r:gz") as bundle:
+        with tarfile.open(fileobj=bundle.extractfile("sources/emulebbRust.tar"), mode="r|") as archive:
+            archive.extractall(candidate_source, filter="data")
+    _invoke(["/sbin/ifconfig", "lo0", "inet", "192.0.2.2", "netmask", "255.255.255.255", "alias"])
+    owner = pwd.getpwnam("nobody")
+    package_name = f"emulebb-rust-{package['pkgVersion']}"
+    install_name = candidate.name if family == "dragonfly" else f"{package_name}.tgz"
+    inputs = NativeUpgrade(
+        installed=Path(_PREFIX[family]) / "libexec/emulebb-rust",
+        candidate=candidate, previous=previous, baseline=baseline,
+        candidate_daemon_sha256=package["files"]["libexec/emulebb-rust/emulebb-rust"],
+        identity={"version": package["version"], "build": "release", "platform": "x64",
+                  "channel": package["channel"], "sourceRevision": package["source"]["emulebbRust"]["commit"]},
+        fixture=work / "native-package-upgrade",
+        harness_script=work / "harness/scripts/smoke-rust-release-package.py",
+        rust_source=candidate_source, previous_source=previous_source,
+        uid=owner.pw_uid, gid=owner.pw_gid, p2p_ip="192.0.2.2",
+        candidate_install_name=install_name,
+    )
+    current = package_name
+    names = {previous.name: f"emulebb-rust-{baseline['pkgVersion']}", install_name: current}
+
+    def install(asset: Path) -> None:
+        nonlocal current
+        next_package = names[asset.name]
+        if family == "dragonfly":
+            manager = ["/mnt/pkg-static", "-C", "/mnt/offline-pkg.conf"]
+            _invoke(["env", "ASSUME_ALWAYS_YES=yes", *manager, "add", "-fq", str(asset)])
+            _invoke([*manager, "check", "-s", "emulebb-rust"])
+        elif family == "openbsd":
+            _invoke(["/usr/sbin/pkg_delete", current])
+            _invoke(["/usr/sbin/pkg_add", "-D", "unsigned", str(asset)])
+            _invoke(["/usr/sbin/pkg_info", "-e", next_package])
+        else:
+            _invoke(["/usr/sbin/pkg_delete", "-K", "/mnt/pkgdb", current])
+            _invoke(["/usr/sbin/pkg_add", "-K", "/mnt/pkgdb", str(asset)])
+            _invoke(["/usr/sbin/pkg_info", "-K", "/mnt/pkgdb", "-e", next_package])
+        current = next_package
+
+    report = prove_native_upgrade(inputs, install, stage=_stage)
+    return {"schema": "emulebb.rust.bsd-native-profile-upgrade/1",
+            "platform": lane, "sourceSha": inputs.identity["sourceRevision"],
+            "packageManager": "pkg" if family == "dragonfly" else "pkg_add", **report}
+
+
+if __name__ == "__main__":
+    media, work, candidate = (Path(item) for item in sys.argv[1:4])
+    result = prove_upgrade(media, work, candidate, sys.argv[4])
+    with (work / "package/native-upgrade.json").open("x", encoding="utf-8") as output:
+        json.dump(result, output, sort_keys=True)

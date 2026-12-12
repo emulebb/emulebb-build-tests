@@ -122,6 +122,31 @@ def test_bsd_native_package_return_binds_compiler_payload(tmp_path, family, mode
     assert returned["nativeRuntimeSha256"] == sha(members["native-runtime.json"])
     assert (output / name).read_bytes() == package
 
+    baseline = {"sourceSha": "d" * 40, "packageSha256": "e" * 64}
+    earlier = {"sourceRevision": baseline["sourceSha"], "assetSha256": baseline["packageSha256"], "schema": 147}
+    upgrade = {
+        "schema": "emulebb.rust.bsd-native-profile-upgrade/1", "platform": platform, "status": "passed",
+        "sourceSha": source_sha, "candidatePackageSha256": sha(package), "packageReplaceCount": 4,
+        "upgrade": {"baseline": earlier, **{flag: True for flag in (
+            "sameProfile", "backupBeforeMigration", "manualRestore", "bootstrapBytesPreserved",
+            "savedOverridesPreserved", "gracefulShutdown",
+        )}},
+    }
+    upgrade_data = json.dumps(upgrade).encode()
+    replacement = pack({**members, "native-upgrade.json": upgrade_data}, "w:")
+    with disk.open("r+b") as stream:
+        stream.write(replacement)
+    upgrade_output = tmp_path / "upgrade-report"
+    upgrade_output.mkdir()
+    with pytest.raises(ValueError, match="unexpected members"):
+        _read_native_return(disk, upgrade_output, media, build, len(replacement), sha(replacement), family=family)
+    with pytest.raises(ValueError, match="sealed baseline"):
+        rejected = {**media, "upgradeBaseline": dict(baseline, sourceSha="f" * 40)}
+        _read_native_return(disk, upgrade_output, rejected, build, len(replacement), sha(replacement), family=family)
+    accepted = {**media, "upgradeBaseline": baseline}
+    returned = _read_native_return(disk, upgrade_output, accepted, build, len(replacement), sha(replacement), family=family)
+    assert returned["nativeUpgradeSha256"] == sha(upgrade_data)
+
 
 def test_official_checksum_uses_exact_filename():
     iso = "dfly-x86_64-6.4.2_REL.iso"

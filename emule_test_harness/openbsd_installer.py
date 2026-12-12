@@ -290,9 +290,12 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
         "dragonfly": (".pkg", "r:xz", "/usr/local/"),
     }[family]
     name = f"emulebb-rust-v{media['version']}-{media['platform']}{extension}"
+    baseline = media.get("upgradeBaseline")
     with tarfile.open(fileobj=BytesIO(payload), mode="r:") as archive:
         records = archive.getmembers()
         expected_files = {name, name + ".manifest.json", "native-build.json", "native-runtime.json"}
+        if baseline is not None:
+            expected_files.add("native-upgrade.json")
         if (len(records) != len(expected_files)
                 or any(not record.isfile() or not 0 < record.size <= byte_count for record in records)
                 or {record.name for record in records} != expected_files):
@@ -333,13 +336,30 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
             binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if binary_digest != build["daemonSha256"] or manifest["files"].get(daemon) != binary_digest:
         raise ValueError("BSD package daemon differs from its authenticated build")
+    upgrade_result = {}
+    if baseline is not None:
+        upgrade = _object(files["native-upgrade.json"])
+        result = upgrade.get("upgrade", {})
+        previous = result.get("baseline", {})
+        if ((upgrade.get("schema"), upgrade.get("status"), upgrade.get("platform"), upgrade.get("sourceSha"),
+             upgrade.get("candidatePackageSha256"), upgrade.get("packageReplaceCount")) !=
+                ("emulebb.rust.bsd-native-profile-upgrade/1", "passed", media["platform"], media["sourceSha"],
+                 pkg_digest, 4)
+                or (previous.get("sourceRevision"), previous.get("assetSha256"), previous.get("schema")) !=
+                (baseline["sourceSha"], baseline["packageSha256"], 147)
+                or any(result.get(flag) is not True for flag in (
+                    "sameProfile", "backupBeforeMigration", "manualRestore", "bootstrapBytesPreserved",
+                    "savedOverridesPreserved", "gracefulShutdown",
+                ))):
+            raise ValueError("BSD native upgrade differs from the sealed baseline or lifecycle proof")
+        upgrade_result["nativeUpgradeSha256"] = hashlib.sha256(files["native-upgrade.json"]).hexdigest()
     for filename, data in files.items():
         with (directory / filename).open("xb") as output:
             output.write(data)
     return {"asset": name, "sha256": pkg_digest, "returnArchiveSha256": digest,
             "packageInstalled": True, "installedVersionVerified": True, "packageRemoved": True,
             "profileSentinelRetained": True, "runtimeProfileRetained": True,
-            "nativeRuntimeSha256": hashlib.sha256(files["native-runtime.json"]).hexdigest()}
+            "nativeRuntimeSha256": hashlib.sha256(files["native-runtime.json"]).hexdigest(), **upgrade_result}
 
 
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
