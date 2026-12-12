@@ -988,7 +988,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
              peer_payload: dict | None = None, rust_source: Path | None = None,
              adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False,
              universal_api28: bool = False, expected_runtime_abi: str = "x86_64",
-             exercise_apk36_recovery: bool = False) -> dict:
+             exercise_apk36_recovery: bool = False, upgrade_to: dict | None = None,
+             upgrade_stage=None) -> dict:
     """Install and exercise the actual APK through its normal UI and loopback REST.
 
     The caller owns a fresh disposable guest. Long screen-off observation is an
@@ -1001,6 +1002,10 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         raise ValueError("Universal APK exercise requires an admitted signed API 28 APK and its selected runtime ABI")
     if not universal_api28 and payload.get("minSdk") == 28:
         raise ValueError("API 28 APK exercise requires the explicit universal production contract")
+    if upgrade_to is not None and (not universal_api28 or soak_seconds or exercise_apk36_recovery
+                                   or peer_payload is None or rust_source is None or adb is None or child is None
+                                   or upgrade_stage is None):
+        raise ValueError("Signed profile upgrade requires the disposable universal APK guest and an admitted peer")
     cases = []
     result = {"schema": "emulebb.android.apk-lifecycle/1", "status": "failed",
               "apkSha256": payload["apk"]["sha256"], "sourceRevision": payload["buildIdentity"]["sourceRevision"],
@@ -1313,6 +1318,27 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         if status != 200 or b"<html" not in body.lower():
             raise RuntimeError("APK must serve the bundled WebUI")
         passed("bundled-webui")
+        if upgrade_to is not None:
+            from .android_apk_upgrade import exercise_signed_upgrade
+
+            def stop_upgrade_service():
+                reopen()
+                click("stop_service")
+                wait_state("Stopped")
+                assert_listener_stopped()
+
+            def start_upgrade_service():
+                reopen()
+                wait_state("Stopped")
+                click("start_service")
+                wait_state("Running")
+
+            setup_stage = "signed-upgrade"
+            result["profileUpgrade"] = exercise_signed_upgrade(command, payload, upgrade_to, port=port,
+                api_key=key, report_dir=report_dir, peer=peer_payload, adb=adb, child=child, rust_source=rust_source,
+                start_service=start_upgrade_service, stop_service=stop_upgrade_service, set_stage=upgrade_stage)
+            result["status"] = "passed"
+            return result
         setup_stage = "graceful-stop"
         click("stop_service")
         wait_state("Stopped")

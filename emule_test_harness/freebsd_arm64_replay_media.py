@@ -204,7 +204,9 @@ def _stage_native_guest_files(staged: Path, inputs: dict, architecture: str) -> 
     userdata = staged / "user-data"
     userdata.write_text(
         "#cloud-config\ndisable_root: true\nssh_pwauth: false\nruncmd:\n  - |\n"
-        "    exec >/dev/console 2>&1\n    set -eu\n    mkdir -p /mnt/emulebb-fixture\n"
+        # The x86 UEFI image selects graphics for userspace /dev/console.
+        f"    exec >{'/dev/ttyu0' if architecture == 'x64' else '/dev/console'} 2>&1\n"
+        "    set -eu\n    mkdir -p /mnt/emulebb-fixture\n"
         "    mount -t cd9660 -o ro /dev/cd0 /mnt/emulebb-fixture\n"
         "    cp /mnt/emulebb-fixture/bootstrap.sh /tmp/emulebb-native-bootstrap.sh\n"
         "    exec /bin/sh /tmp/emulebb-native-bootstrap.sh\n", encoding="ascii", newline="\n",

@@ -31,6 +31,9 @@ def main() -> None:
                         help="Select the signed API 28 APK with ARM64, x86_64, and ARMv7 slices.")
     parser.add_argument("--exercise-apk36-recovery", action="store_true")
     parser.add_argument("--apk34-rollback-preflight", action="store_true")
+    parser.add_argument("--upgrade-baseline-source-sha")
+    parser.add_argument("--upgrade-baseline-manifest-sha256")
+    parser.add_argument("--upgrade-baseline-manifest-name")
     arguments = parser.parse_args()
     print(probe_guest(**vars(arguments)))
 

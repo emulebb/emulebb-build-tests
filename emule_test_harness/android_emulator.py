@@ -550,7 +550,9 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                 apk_manifest_name: str | None = None, apk_soak_seconds: int = 0,
                 apk_peer_manifest_sha256: str | None = None, apk_rust_source: Path | None = None,
                 expected_cert_sha256: str | None = None, universal_api28: bool = False,
-                exercise_apk36_recovery: bool = False, apk34_rollback_preflight: bool = False) -> Path:
+                exercise_apk36_recovery: bool = False, apk34_rollback_preflight: bool = False,
+                upgrade_baseline_source_sha: str | None = None, upgrade_baseline_manifest_sha256: str | None = None,
+                upgrade_baseline_manifest_name: str | None = None) -> Path:
     """Boot one fresh guest in an isolated container and stop only owned resources."""
     if (platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0
             or not Path("/.dockerenv").is_file() or {name for _, name in socket.if_nameindex()} != {"lo"}):
@@ -572,9 +574,14 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         raise ValueError("Recovery replay requires the API 36 guest and signed APK")
     if apk34_rollback_preflight and (api != 34 or page_size != 4096 or not universal_api28 or apk_source_sha is None):
         raise ValueError("Rollback snapshot preflight requires the API 34 guest and signed APK")
+    upgrade_inputs = (upgrade_baseline_source_sha, upgrade_baseline_manifest_sha256, upgrade_baseline_manifest_name)
+    upgrade = any(item is not None for item in upgrade_inputs)
+    if upgrade and (not all(upgrade_inputs) or api != 34 or page_size != 4096 or not universal_api28
+                    or apk_source_sha is None or apk34_rollback_preflight or exercise_apk36_recovery or apk_soak_seconds):
+        raise ValueError("Signed profile upgrade requires two APKs and the dedicated API 34 guest")
     if apk_soak_seconds and apk_source_sha is None:
         raise ValueError("APK observation requires an admitted APK")
-    apk_payload, peer_payload = None, None
+    apk_payload, peer_payload, upgrade_baseline = None, None, None
     older_apk = False
     if apk_source_sha is not None:
         from .android_apk_lifecycle import OLDER_ANDROID_APIS, SUPPORTED_ANDROID_APIS, admit_payload
@@ -588,6 +595,13 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         apk_payload = admit_payload(Path("/apk-payload"), apk_manifest_name,
                                     source_sha=apk_source_sha, manifest_sha256=apk_manifest_sha256,
                                     expected_cert_sha256=expected_cert_sha256, universal_api28=universal_api28)
+        if upgrade:
+            from .android_apk_upgrade import require_upgrade_pair
+
+            upgrade_baseline = admit_payload(Path("/apk-baseline"), upgrade_baseline_manifest_name,
+                source_sha=upgrade_baseline_source_sha, manifest_sha256=upgrade_baseline_manifest_sha256,
+                expected_cert_sha256=expected_cert_sha256, universal_api28=True)
+            require_upgrade_pair(upgrade_baseline, apk_payload)
         if not older_apk:
             from .android_apk_peer import admit_peer
 
@@ -595,8 +609,9 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                 raise ValueError("APK qualification requires its source-bound native peer and selected Rust source")
             peer_payload = admit_peer(Path("/apk-peer-payload"), manifest_sha256=apk_peer_manifest_sha256,
                                       identity=apk_payload["buildIdentity"], expected_abi="x86_64")
-            from .rust_webui_live_proof import require_file_link_browser
-            require_file_link_browser()
+            if not upgrade:
+                from .rust_webui_live_proof import require_file_link_browser
+                require_file_link_browser()
     elif apk_peer_manifest_sha256 is not None or apk_rust_source is not None:
         raise ValueError("APK peer inputs require an admitted application payload")
     output_root, sdk_root, image_dir = output_root.resolve(), sdk_root.resolve(), image_dir.resolve()
@@ -662,7 +677,7 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         adb_started = True
         command("start-server")
         value["phase"] = "emulator-start"
-        snapshots = ["-no-snapshot-load", "-no-snapshot-save"] if apk34_rollback_preflight else ["-no-snapshot"]
+        snapshots = ["-no-snapshot-load", "-no-snapshot-save"] if apk34_rollback_preflight or upgrade else ["-no-snapshot"]
         process = subprocess.Popen([emulator, "-avd", name, "-port", "5554", "-no-window", "-no-audio",
                                     *snapshots, "-no-boot-anim", "-gpu", "swiftshader", "-accel", "on"],
                                    env=child, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -718,13 +733,23 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                     value["phase"] = "apk-rollback-" + stage
 
                 value["rollbackPreflight"] = probe_rollback_snapshot(command, apk_payload, rollback_stage)
-            scope = "apk-basic" if older_apk else "apk-lifecycle"
+            scope = "apk-profile-upgrade" if upgrade else "apk-basic" if older_apk else "apk-lifecycle"
             value.update(phase=scope, scope=scope)
-            value["apk"] = exercise(command, apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,
+            baseline_kwargs = {}
+            if upgrade_baseline is not None:
+                from .android_apk_rollback import OwnedAndroidSnapshot
+
+                def record_upgrade_stage(stage: str) -> None:
+                    value["phase"] = "apk-upgrade-" + stage
+
+                OwnedAndroidSnapshot(command).root(record_upgrade_stage)
+                record_upgrade_stage("baseline")
+                baseline_kwargs = {"upgrade_to": apk_payload, "upgrade_stage": record_upgrade_stage}
+            value["apk"] = exercise(command, upgrade_baseline or apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,
                                     peer_payload=peer_payload, rust_source=apk_rust_source, adb=adb, child=child,
                                     qualify_file_links=not older_apk, universal_api28=universal_api28,
                                     expected_runtime_abi="x86_64",
-                                    exercise_apk36_recovery=exercise_apk36_recovery)
+                                    exercise_apk36_recovery=exercise_apk36_recovery, **baseline_kwargs)
             value["applicationQualification"] = scope
         value["status"] = "passed"
         value["phase"] = "complete"

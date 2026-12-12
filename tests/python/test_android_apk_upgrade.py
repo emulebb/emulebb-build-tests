@@ -1,0 +1,38 @@
+"""Exercise admission and version-scoped bootstrap readback for APK upgrades."""
+
+import copy
+
+import pytest
+
+from emule_test_harness.android_apk_upgrade import APPLICATION_ID, BOOTSTRAP, PRIVATE, _bootstrap, require_upgrade_pair
+
+
+def packages():
+    baseline = {"applicationId": APPLICATION_ID, "debug": False, "versionCode": 100, "minSdk": 28,
+                "signerSha256": "f" * 64, "buildIdentity": {"sourceRevision": "a" * 40, "channel": "nightly"},
+                "apk": {"sha256": "1" * 64}}
+    candidate = copy.deepcopy(baseline)
+    candidate.update(versionCode=101, apk={"sha256": "2" * 64},
+                     buildIdentity={"sourceRevision": "b" * 40, "channel": "stable"})
+    return baseline, candidate
+
+
+@pytest.mark.parametrize("changes", [
+    {"signerSha256": "e" * 64}, {"versionCode": 100}, {"debug": True},
+    {"buildIdentity": {"sourceRevision": "a" * 40, "channel": "stable"}}, {"apk": {"sha256": "1" * 64}},
+])
+def test_upgrade_rejects_unrelated_or_nonmonotonic_candidates(changes):
+    baseline, candidate = packages()
+    require_upgrade_pair(baseline, candidate)
+    candidate.update(changes)
+    with pytest.raises(RuntimeError, match="production-signed APK"):
+        require_upgrade_pair(baseline, candidate)
+
+
+def test_bootstrap_requires_the_installed_webui_and_preserves_the_other_settings(tmp_path):
+    path = tmp_path / BOOTSTRAP
+    path.write_text(f'[rest]\napi_key = "sample"\nbind_addr = "127.0.0.1:20017"\n'
+                    f'web_root_dir = "{PRIVATE}/webui-101"\n', encoding="utf-8")
+    assert _bootstrap(tmp_path, 101) == {"rest": {"api_key": "sample", "bind_addr": "127.0.0.1:20017"}}
+    with pytest.raises(RuntimeError, match="installed APK WebUI"):
+        _bootstrap(tmp_path, 100)

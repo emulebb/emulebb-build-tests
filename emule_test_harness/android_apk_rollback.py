@@ -8,42 +8,57 @@ import shlex
 from .android_apk_lifecycle import APPLICATION_ID, PREFIX
 
 
-def probe_rollback_snapshot(command, payload: dict, set_stage) -> dict:
-    """Recover a private app-data marker and the exact baseline APK from one snapshot."""
-    def shell(*arguments: str) -> str:
-        return command(*PREFIX, "shell", *arguments)
+class OwnedAndroidSnapshot:
+    """Operate on the one disposable API 34 emulator owned by the guest probe."""
 
-    def snapshot(operation: str) -> None:
-        result = command(*PREFIX, "emu", "avd", "snapshot", operation, "emulebb-pre-update", timeout=120)
+    def __init__(self, command):
+        self.command = command
+
+    def shell(self, *arguments: str) -> str:
+        return self.command(*PREFIX, "shell", *arguments)
+
+    def snapshot(self, operation: str) -> None:
+        result = self.command(*PREFIX, "emu", "avd", "snapshot", operation, "emulebb-pre-update", timeout=120)
         if result.splitlines()[-1:] != ["OK"]:
             raise RuntimeError(f"Owned Android snapshot {operation} did not succeed")
 
-    def wait_for_adbd() -> None:
-        command(*PREFIX, "wait-for-device", timeout=45)
+    def wait_for_adbd(self) -> None:
+        self.command(*PREFIX, "wait-for-device", timeout=45)
 
-    def verify_baseline_apk() -> None:
-        paths = shell("pm", "path", APPLICATION_ID).splitlines()
+    def root(self, set_stage) -> None:
+        set_stage("guest")
+        if (self.shell("getprop", "ro.kernel.qemu") != "1" or self.shell("getprop", "ro.build.version.sdk") != "34"
+                or self.shell("getprop", "ro.debuggable") != "1" or self.shell("id", "-u") != "2000"):
+            raise RuntimeError("Rollback snapshot preflight requires a fresh debuggable API 34 emulator")
+        set_stage("adb-root")
+        self.command(*PREFIX, "root")
+        self.wait_for_adbd()
+        if self.shell("id", "-u") != "0":
+            raise RuntimeError("Owned Android adbd did not grant private app-data access")
+
+    def verify_apk(self, payload: dict) -> None:
+        paths = self.shell("pm", "path", APPLICATION_ID).splitlines()
         if len(paths) != 1 or re.fullmatch(r"package:/data/app/[A-Za-z0-9_~=./-]+/base\.apk", paths[0]) is None:
             raise RuntimeError("Owned Android snapshot requires one installed APK")
-        digest = shell("sha256sum", paths[0].removeprefix("package:")).split()
+        digest = self.shell("sha256sum", paths[0].removeprefix("package:")).split()
         if not digest or digest[0] != payload["apk"]["sha256"]:
-            raise RuntimeError("Owned Android baseline APK differs from the signed fixture")
+            raise RuntimeError("Owned Android installed APK differs from the signed fixture")
 
-    set_stage("guest")
-    if (shell("getprop", "ro.kernel.qemu") != "1" or shell("getprop", "ro.build.version.sdk") != "34"
-            or shell("getprop", "ro.debuggable") != "1" or shell("id", "-u") != "2000"):
-        raise RuntimeError("Rollback snapshot preflight requires a fresh debuggable API 34 emulator")
-    set_stage("adb-root")
-    command(*PREFIX, "root")
-    wait_for_adbd()
-    if shell("id", "-u") != "0":
-        raise RuntimeError("Owned Android adbd did not grant private app-data access")
+    def install(self, payload: dict, *, replace: bool = False) -> None:
+        options = ("-r",) if replace else ()
+        result = self.command(*PREFIX, "install", *options, "--no-streaming", payload["payloadPath"], timeout=120)
+        if result.splitlines()[-1:] != ["Success"]:
+            raise RuntimeError("Owned Android baseline APK could not be installed for snapshot restore")
+        self.verify_apk(payload)
 
+
+def probe_rollback_snapshot(command, payload: dict, set_stage) -> dict:
+    """Recover a private app-data marker and the exact baseline APK from one snapshot."""
+    guest = OwnedAndroidSnapshot(command)
+    shell = guest.shell
+    guest.root(set_stage)
     set_stage("install")
-    installation = command(*PREFIX, "install", "--no-streaming", payload["payloadPath"], timeout=120)
-    if installation.splitlines()[-1:] != ["Success"]:
-        raise RuntimeError("Owned Android baseline APK could not be installed for snapshot restore")
-    verify_baseline_apk()
+    guest.install(payload)
     set_stage("private-data")
     data = f"/data/user/0/{APPLICATION_ID}"
     marker = f"{data}/emulebb-rollback-preflight"
@@ -55,7 +70,7 @@ def probe_rollback_snapshot(command, payload: dict, set_stage) -> dict:
     shell("chown", owner, marker)
     shell("sync")
     set_stage("save")
-    snapshot("save")
+    guest.snapshot("save")
     set_stage("remove")
     if command(*PREFIX, "uninstall", APPLICATION_ID, timeout=60) != "Success":
         raise RuntimeError("Owned Android baseline APK could not be removed before snapshot restore")
@@ -63,19 +78,19 @@ def probe_rollback_snapshot(command, payload: dict, set_stage) -> dict:
         raise RuntimeError("Owned Android snapshot did not have a changed package state to restore")
 
     set_stage("load")
-    snapshot("load")
-    wait_for_adbd()
+    guest.snapshot("load")
+    guest.wait_for_adbd()
     set_stage("readback")
     if (shell("id", "-u") != "0" or shell("stat", "-c", "%u:%g:%a", marker) != f"{owner}:600"
             or shell("cat", marker) != "emulebb-rollback-check"):
         raise RuntimeError("Owned Android snapshot did not recover app-private data and its permissions")
-    verify_baseline_apk()
+    guest.verify_apk(payload)
     set_stage("cleanup")
-    snapshot("delete")
+    guest.snapshot("delete")
     if command(*PREFIX, "uninstall", APPLICATION_ID, timeout=60) != "Success":
         raise RuntimeError("Owned Android rollback preflight could not clear its baseline APK")
     command(*PREFIX, "unroot")
-    wait_for_adbd()
+    guest.wait_for_adbd()
     if shell("id", "-u") != "2000":
         raise RuntimeError("Owned Android adbd did not restore its ordinary shell user")
     return {"schema": "emulebb.android.apk-rollback-preflight/1", "status": "passed",

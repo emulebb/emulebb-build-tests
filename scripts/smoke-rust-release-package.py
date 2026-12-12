@@ -40,6 +40,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness import rust_client, rust_metadata  # noqa: E402
+from emule_test_harness.rust_rest_contract import verified_partial_snapshot as _partial_snapshot
 from emule_test_harness.rust_rest_contract import iter_library_locations, iter_library_roots, settings_patch
 from emule_test_harness.build_provenance import require_clean_git_source  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
@@ -342,42 +343,6 @@ def _write_transfer_payload(path: Path, size_bytes: int = TRANSFER_SIZE_BYTES, *
         "sizeBytes": path.stat().st_size,
         "sha256": file_sha256(path),
     }
-
-
-def _partial_snapshot(details: dict, *, download_id: str, expected_hash: str, expected_size: int) -> dict | None:
-    """Describe independently verified parts of the same unfinished job."""
-    download, parts = details.get("download"), details.get("parts")
-    if (not isinstance(download, dict) or not isinstance(parts, list) or not parts
-            or download.get("id") != download_id or download.get("hash") != expected_hash
-            or download.get("sizeBytes") != expected_size):
-        raise RuntimeError("Packaged download details do not match the admitted job")
-    verified, seen, geometry = {}, set(), []
-    for part in parts:
-        if (not isinstance(part, dict) or type(part.get("index")) is not int
-                or not 0 <= part["index"] < len(parts) or part["index"] in seen
-                or type(part.get("sizeBytes")) is not int or part["sizeBytes"] <= 0
-                or type(part.get("start")) is not int or type(part.get("end")) is not int
-                or part["start"] < 0 or part["end"] < part["start"]
-                or part["end"] - part["start"] + 1 != part["sizeBytes"]):
-            raise RuntimeError("Packaged download has invalid part geometry")
-        seen.add(part["index"])
-        geometry.append((part["index"], part["start"], part["end"]))
-        # Fully received bytes can precede hash verification. The native
-        # DownloadPart contract defines complete as the verification verdict.
-        if (part.get("complete") is True and part.get("corrupted") is False
-                and type(part.get("presentBytes")) is int and part["presentBytes"] == part["sizeBytes"]):
-            verified[part["index"]] = part["sizeBytes"]
-    ordered = sorted(geometry)
-    if (seen != set(range(len(parts))) or ordered[0][1] != 0
-            or ordered[-1][2] != expected_size - 1
-            or any(current[1] != previous[2] + 1 for previous, current in zip(ordered, ordered[1:]))):
-        raise RuntimeError("Packaged download has incomplete part geometry")
-    verified_bytes = sum(verified.values())
-    if (not verified or not 0 < verified_bytes < expected_size
-            or download.get("completedAt") is not None or download.get("payloadVerified") is not False):
-        return None
-    return {"partsTotal": len(parts), "verifiedPartIndices": sorted(verified), "verifiedBytes": verified_bytes,
-            "state": download.get("state"), "intent": download.get("intent")}
 
 
 def _read_partial_snapshot(base_url: str, download_id: str, expected_hash: str, expected_size: int) -> dict | None:
