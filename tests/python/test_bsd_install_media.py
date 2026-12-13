@@ -5,12 +5,13 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import sys
 import tarfile
 from types import SimpleNamespace
 
 import pytest
 
-from emule_test_harness import bsd_install_media as media, netbsd_guest_boot, openbsd_installer
+from emule_test_harness import bsd_install_media as media, netbsd_guest_boot, openbsd_installer, openbsd_toolchain_media
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import (
     _BASE_STATUS, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _handoff_x64_console, _pkgsrc_files, _scratch_device, _stage_rust_archive,
@@ -136,6 +137,32 @@ def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path,
     with pytest.raises(ValueError, match="bounded OpenBSD first boot"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
                                              architecture="x64", deadline_seconds=18_000, toolchain=toolchain)
+
+
+def test_openbsd_media_releases_the_lease_when_its_iso_library_is_missing(tmp_path, monkeypatch, capsys):
+    volume = tmp_path / "guest-volume"
+    volume.mkdir()
+    inputs = tmp_path / "inputs.json"
+    inputs.write_bytes(b"{}")
+
+    def missing_iso_library(*args, **kwargs):
+        assert (volume / LEASE_NAME).is_dir()
+        raise ModuleNotFoundError("No module named 'pycdlib'")
+
+    monkeypatch.setattr(openbsd_toolchain_media, "configured_volume", lambda **kwargs: volume)
+    monkeypatch.setattr(openbsd_toolchain_media, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(openbsd_toolchain_media, "seal_toolchain", missing_iso_library)
+    monkeypatch.setattr(sys, "argv", [
+        "openbsd_toolchain_media", "--inputs", str(inputs), hashlib.sha256(b"{}").hexdigest(),
+        "--output", str(volume / "sealed.iso"), "--receipt", str(tmp_path / "receipt.json"),
+    ])
+
+    with pytest.raises(SystemExit) as failure:
+        openbsd_toolchain_media.main()
+
+    assert failure.value.code == 2
+    assert "No module named 'pycdlib'" in capsys.readouterr().err
+    assert not (volume / LEASE_NAME).exists()
 
 
 @pytest.mark.parametrize(("probe_jobs", "package_cpus", "expected_cpus", "memory_mib"), [

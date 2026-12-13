@@ -120,9 +120,15 @@ def seal_toolchain(authority: Input, output: Path, receipt: Path, *, source: dic
             identity["upgradeBaseline"] = upgrade_receipt
         if output.exists() or receipt.exists():
             raise ValueError("OpenBSD toolchain media destination appeared during staging")
-        pending.rename(output)
-        with receipt.open("x", encoding="utf-8") as stream:
-            stream.write(json.dumps(identity, indent=2) + "\n")
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        stream = receipt.open("x", encoding="utf-8")
+        try:
+            with stream:
+                stream.write(json.dumps(identity, indent=2) + "\n")
+            pending.rename(output)
+        except OSError:
+            receipt.unlink()
+            raise
     return identity
 
 
@@ -154,12 +160,12 @@ def main() -> None:
             try:
                 upgrade = Input.read(args.upgrade_inputs) if args.upgrade_inputs else None
                 print(seal_toolchain(authority, output, receipt, source=source, upgrade=upgrade))
-            except (OSError, ValueError, RuntimeError) as failure:
+            except (ImportError, OSError, ValueError, RuntimeError) as failure:
                 # The ISO operation owns no live guest and has already retired its staging directory.
                 error = failure
         if error is not None:
             raise error
-    except (OSError, RuntimeError, ValueError) as error:
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
 
 
