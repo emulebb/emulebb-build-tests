@@ -13,7 +13,7 @@ import pytest
 from emule_test_harness import bsd_install_media as media, netbsd_guest_boot, openbsd_installer
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import (
-    _BASE_CAPACITY, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _handoff_x64_console, _pkgsrc_files, _scratch_device, _stage_rust_archive,
+    _BASE_STATUS, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _handoff_x64_console, _pkgsrc_files, _scratch_device, _stage_rust_archive,
     _wait_for_guest_stage,
 )
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
@@ -414,10 +414,28 @@ def test_netbsd_waits_for_root_prompt_after_partial_banner():
     assert _ROOT_LOGIN.search(b"\r\nPassword: ")
     assert _SHELL_READY.search(b"arm64# echo EMULEBB_NETBSD_SHELL_READY\r\n") is None
     assert _SHELL_READY.search(b"\r\nEMULEBB_NETBSD_SHELL_READY\r\n")
-    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB 752") is None
-    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB 752\r\n")[1] == b"752"
-    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB -32\r\n")[1] == b"-32"
-    assert _BASE_CAPACITY.search(b"\r\nEMULEBB_NETBSD_ROOT_KIB unavailable\r\n")[1] == b"unavailable"
+    base = b"\r\nEMULEBB_NETBSD_BASE_OK aarch64 "
+    assert _BASE_STATUS.search(base + b"752") is None
+    assert _BASE_STATUS.search(base + b"752\r\n")[2] == b"752"
+    assert _BASE_STATUS.search(base + b"-32\r\n")[2] == b"-32"
+    assert _BASE_STATUS.search(base + b"unavailable\r\n")[2] == b"unavailable"
+
+
+def test_netbsd_base_readback_retries_an_unanswered_probe_once(monkeypatch):
+    commands = []
+    replies = iter((TimeoutError(), b"\r\narm64# ", b"\r\nEMULEBB_NETBSD_BASE_OK aarch64 -32\r\n"))
+
+    def read(pattern, deadline, *, after):
+        response = next(replies)
+        if isinstance(response, TimeoutError):
+            raise response
+        assert pattern.search(response)
+        return response
+
+    console = SimpleNamespace(raw=b"", serial=SimpleNamespace(sendall=commands.append), wait_for_serial=read)
+    monkeypatch.setattr(netbsd_guest_boot, "monotonic", lambda: 0)
+    assert netbsd_guest_boot._probe_native_base(console, 90, "aarch64")["rootAvailableKiB"] == -32
+    assert commands[0] == commands[2] and commands[1] == b"\x03"
 
 
 def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():

@@ -46,9 +46,9 @@ _BIOS_PROMPT = re.compile(rb"^\r?>\s*$", re.M)
 _ROOT_LOGIN = re.compile(rb"^\r?(?:(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,62})?# |Password: ?)\r?$", re.M)
 _SHELL_READY = re.compile(rb"^\r?EMULEBB_NETBSD_SHELL_READY\r?\n", re.M)
 _MEDIA_STATUS = re.compile(rb"^\r?(?:(EMULEBB_NETBSD_MEDIA_OK)|EMULEBB_NETBSD_RUST_FAILED media)\r?\n", re.M)
-_BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(OK|MISSING)\r?\n", re.M)
-_BASE_MACHINE = re.compile(rb"^\r?EMULEBB_NETBSD_MACHINE (aarch64|x86_64)\r?\n", re.M)
-_BASE_CAPACITY = re.compile(rb"^\r?EMULEBB_NETBSD_ROOT_KIB (-?[0-9]{1,12}|unavailable)\r?\n", re.M)
+_BASE_STATUS = re.compile(
+    rb"^\r?EMULEBB_NETBSD_BASE_(?:OK (aarch64|x86_64) (-?[0-9]{1,12}|unavailable)|MISSING)\r?\n", re.M,
+)
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
 _BUILD_BYTES = 32 * 1024**3
@@ -185,6 +185,36 @@ def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, afte
         raise RuntimeError(f"NetBSD guest did not reach the {stage} stage") from error
 
 
+def _probe_native_base(console, deadline: float, machine: str) -> dict:
+    # Keep one reply for these read-only facts. Prompt and echo timing can vary under TCG.
+    command = (
+        b'(for tool in cc ar pkg_add pkg_create; do command -v "$tool" || exit 1; done) >/dev/null && '
+        b'printf "\\nEMULEBB_NETBSD_BASE_OK %s %s\\n" "$(uname -p)" '
+        b'"$(df -Pk / | awk \'END {print $4 ~ /^-?[0-9]+$/ ? $4 : "unavailable"}\')" '
+        b'|| printf "\\nEMULEBB_NETBSD_BASE_MISSING\\n"\r'
+    )
+    after = len(console.raw)
+    console.serial.sendall(command)
+    try:
+        trace = _wait_for_guest_stage(console, _BASE_STATUS, min(deadline, monotonic() + 30), "base-readback", after=after)
+    except RuntimeError as error:
+        if not isinstance(error.__cause__, TimeoutError) or monotonic() >= deadline:
+            raise
+        after = len(console.raw)
+        console.serial.sendall(b"\x03")
+        _wait_for_guest_stage(console, _ROOT_LOGIN, min(deadline, monotonic() + 10), "base-retry-shell", after=after)
+        after = len(console.raw)
+        console.serial.sendall(command)
+        trace = _wait_for_guest_stage(console, _BASE_STATUS, deadline, "base-readback", after=after)
+    found = _BASE_STATUS.search(trace)
+    if found[1] is None:
+        raise RuntimeError("NetBSD stock image lacks a compiler, archiver or package tool")
+    if found[1].decode("ascii") != machine:
+        raise RuntimeError("NetBSD reported the wrong native toolchain architecture")
+    return {"compilerAndArchiverOnPath": True, "packageToolsOnPath": True,
+            "rootAvailableKiB": None if found[2] == b"unavailable" else int(found[2])}
+
+
 def _handoff_x64_console(console, deadline: float) -> None:
     # Space stops the countdown and changes the loader to line-based input.
     for pattern, stage, keys in (
@@ -302,36 +332,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
             shell = _wait_for_guest_stage(console, _ROOT_LOGIN, deadline, "root-shell", after=after)
             if shell.rstrip().endswith(b"Password:"):
                 raise RuntimeError("NetBSD stock image requested a password for root login")
-            # Verify the login shell accepts commands before sending the tool and disk probes.
-            base_deadline = min(deadline, monotonic() + 90)
-            after = len(console.raw)
-            console.serial.sendall(b"echo EMULEBB_NETBSD_SHELL_READY\r")
-            _wait_for_guest_stage(console, _SHELL_READY, base_deadline, "root-ready", after=after)
-            after = len(console.raw)
-            console.serial.sendall(
-                b"(for tool in cc ar pkg_add pkg_create; do command -v \"$tool\" || exit 1; done) >/dev/null && "
-                b"echo EMULEBB_NETBSD_BASE_OK "
-                b"|| echo EMULEBB_NETBSD_BASE_MISSING\r"
-            )
-            tools = _BASE_TOOLS.search(_wait_for_guest_stage(console, _BASE_TOOLS, base_deadline, "base-tools", after=after))
-            if tools[1] == b"MISSING":
-                raise RuntimeError("NetBSD stock image lacks a compiler, archiver or package tool")
-            after = len(console.raw)
-            console.serial.sendall(b'echo EMULEBB_NETBSD_MACHINE "$(uname -p)"\r')
-            host = _BASE_MACHINE.search(_wait_for_guest_stage(console, _BASE_MACHINE, base_deadline,
-                                                            "base-machine", after=after))
-            if host[1].decode("ascii") != machine:
-                raise RuntimeError("NetBSD reported the wrong native toolchain architecture")
-            after = len(console.raw)
             # The stock FFS image can use its reserved blocks. Build capacity is checked on the separate scratch disk.
-            console.serial.sendall(
-                b"echo EMULEBB_NETBSD_ROOT_KIB \"$(df -Pk / | "
-                b"awk 'END {print $4 ~ /^-?[0-9]+$/ ? $4 : \"unavailable\"}')\"\r"
-            )
-            free = _BASE_CAPACITY.search(_wait_for_guest_stage(console, _BASE_CAPACITY, base_deadline,
-                                                             "base-capacity", after=after))
-            base = {"compilerAndArchiverOnPath": True, "packageToolsOnPath": True,
-                    "rootAvailableKiB": None if free[1] == b"unavailable" else int(free[1])}
+            base = _probe_native_base(console, min(deadline, monotonic() + 90), machine)
         if data is not None:
             capacity = _prepare_guest_scratch(console, _scratch_device(trace, scratch_bytes), deadline, scratch_bytes)
             if media_input is not None:
