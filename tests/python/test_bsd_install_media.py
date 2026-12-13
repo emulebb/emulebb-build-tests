@@ -74,7 +74,10 @@ def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path,
     toolchain = (image, {"sourceInputsSha256": "b" * 64})
     with pytest.raises(OSError, match="overlay creation reached"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
-                                             architecture="arm64", deadline_seconds=18_000, toolchain=toolchain)
+                                             architecture="arm64", deadline_seconds=20_100, toolchain=toolchain)
+    with pytest.raises(ValueError, match="bounded OpenBSD first boot"):
+        openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
+                                             architecture="arm64", deadline_seconds=20_101, toolchain=toolchain)
     with pytest.raises(ValueError, match="bounded OpenBSD first boot"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
                                              architecture="x64", deadline_seconds=18_000, toolchain=toolchain)

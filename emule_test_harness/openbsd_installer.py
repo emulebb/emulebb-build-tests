@@ -408,7 +408,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
     if source_digest:
-        maximum_seconds = 18_000 if architecture == "arm64" else 7_200
+        maximum_seconds = 20_100 if architecture == "arm64" else 7_200
     else:
         maximum_seconds = 1_200 if toolchain is not None else 240
     if not 10 <= deadline_seconds <= maximum_seconds:
