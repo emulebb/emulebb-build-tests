@@ -1,6 +1,8 @@
 import hashlib
 from io import BytesIO
 import json
+from pathlib import Path
+import re
 import tarfile
 
 import pytest
@@ -110,6 +112,15 @@ def test_guest_receipt_admits_bounded_build_script_failures(diagnostic):
     marker = b"EMULEBB_BSD_NATIVE_DIAGNOSTIC " + diagnostic
     assert openbsd_installer._BUILD_DIAGNOSTIC.search(marker + b"\n")[1] == diagnostic
     assert openbsd_installer._BUILD_DIAGNOSTIC.search(marker + b" /private/path\n") is None
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    for system in ("openbsd", "netbsd", "dragonfly"):
+        lines = (scripts / f"{system}-build-guest.sh").read_bytes().splitlines()
+        pattern, = (
+            line.split(b"'", 2)[1] for line in lines
+            if line.lstrip().startswith(b"grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo")
+        )
+        assert re.fullmatch(pattern, marker), system
+        assert re.fullmatch(pattern, marker + b" /private/path") is None, system
 
 
 def test_netbsd_serial_deadline_retains_the_guest_stage():
