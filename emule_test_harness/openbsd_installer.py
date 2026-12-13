@@ -48,7 +48,9 @@ _BUILD_DIAGNOSTIC = re.compile(
     rb"^\r?EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo(?: (?:diskfull|permissions|manifest|source|dependency|offline|"
     rb"execute|rustprobe|killed|execformat|linker(?: (?:missing-library|undefined-symbol|unsupported-option|relocation|wrong-format|memory|signal|unknown) [a-zA-Z0-9_-]{1,72}(?: [a-zA-Z0-9_.$+-]{1,72})?)?|timeout|signal(?: (?:sigsegv|sigbus|sigabrt)(?: [a-zA-Z0-9_-]{1,72})?)?|crate [a-zA-Z0-9_-]{1,72}))?|"
     rb"buildscript [a-zA-Z0-9_-]{1,72}(?: exit [1-9][0-9]{0,2}| signal sig(?:segv|bus|abrt|kill))?|"
-    rb"native [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.[chSs] [0-9]{1,6}|rust (?:E[0-9]{4}|none) [a-zA-Z0-9_-]{1,72} "
+    rb"native [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.[chSs] [0-9]{1,6}"
+    rb"(?: (?:missing-include|directive|instruction|option|permissions|diskfull|memory|syntax|operand|register))?|"
+    rb"rust (?:E[0-9]{4}|none) [a-zA-Z0-9_-]{1,72} "
     rb"[a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6}|abi (?:architecture|reader|loader|search-path|libc|soname|"
     rb"library lib[a-zA-Z0-9_+.-]{1,93}))\r?\n", re.M,
 )
