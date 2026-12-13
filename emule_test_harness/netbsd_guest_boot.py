@@ -40,6 +40,7 @@ _LOGIN = re.compile(rb"^\r?(?:[a-zA-Z0-9.-]+ )?login:\s*$", re.M)
 _CONSOLE_PREFIX = rb"^\r?(?:\[ *\d+\.\d+\] )?"
 _ROOT = re.compile(_CONSOLE_PREFIX + rb"root on (?:dk\d+|(?:ld|sd|wd)\d+[a-z])\b", re.M)
 _BIOS_MENU = re.compile(rb"(?:Boot normally|Press return to boot now|seconds remaining)", re.I)
+_BIOS_CHOICE = re.compile(rb"^\r?Option: \[1\]:\s*$", re.M)
 _BIOS_PROMPT = re.compile(rb"^\r?>\s*$", re.M)
 # Serial chunks can end at the kernel banner's "#". Wait for the shell's actual prompt.
 _ROOT_LOGIN = re.compile(rb"^\r?(?:(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,62})?# |Password: ?)\r?$", re.M)
@@ -183,6 +184,22 @@ def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, afte
         raise RuntimeError(f"NetBSD guest did not reach the {stage} stage") from error
 
 
+def _handoff_x64_console(console, deadline: float) -> None:
+    # Space stops the countdown and changes the loader to line-based input.
+    for pattern, stage, keys in (
+        (_BIOS_MENU, "bios-menu", " "),
+        (_BIOS_CHOICE, "bios-choice", "3\n"),
+        (_BIOS_PROMPT, "bios-prompt", "consdev com0\n"),
+    ):
+        try:
+            console.wait_for_loader(deadline, pattern)
+        except RuntimeError as error:
+            raise RuntimeError(f"NetBSD guest did not reach the {stage} stage") from error
+        console.loader_keyboard(keys)
+    _wait_for_guest_stage(console, _BIOS_PROMPT, deadline, "bios-serial")
+    console.serial.sendall(b"boot\r")
+
+
 def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int) -> dict:
     partition_deadline = min(deadline, monotonic() + 120)
     after = len(console.raw)
@@ -267,13 +284,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                       firmware=firmware, virtio_block=firmware is not None, memory_mib=4096, data_disk=data,
                       input_cd=media_input, cpu_count=2 if args.source_inputs else 1, return_disk=return_disk) as console:
         if firmware is None:
-            bios_deadline = min(deadline, monotonic() + 180)
-            console.wait_for_loader(bios_deadline, _BIOS_MENU)
-            console.loader_keyboard(" 3")
-            console.wait_for_loader(bios_deadline, _BIOS_PROMPT)
-            console.loader_keyboard("consdev com0\n")
-            _wait_for_guest_stage(console, _BIOS_PROMPT, bios_deadline, "bios-serial")
-            console.serial.sendall(b"boot\r")
+            _handoff_x64_console(console, min(deadline, monotonic() + 180))
         trace = _wait_for_guest_stage(console, _LOGIN, deadline, "serial-login")
         kernel_pattern = _CONSOLE_PREFIX + rb"NetBSD 11\.1 \(" + kernel.encode("ascii") + rb"\)"
         if re.search(kernel_pattern, trace, re.M) is None or _ROOT.search(trace) is None:

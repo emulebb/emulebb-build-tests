@@ -8,7 +8,7 @@ import pytest
 from emule_test_harness import bsd_install_media as media, openbsd_installer
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import (
-    _BASE_CAPACITY, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _pkgsrc_files, _scratch_device, _stage_rust_archive,
+    _BASE_CAPACITY, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _handoff_x64_console, _pkgsrc_files, _scratch_device, _stage_rust_archive,
     _wait_for_guest_stage,
 )
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
@@ -85,6 +85,31 @@ def test_netbsd_serial_deadline_retains_the_guest_stage():
     with pytest.raises(RuntimeError, match="NetBSD guest did not reach the root-ready stage") as failure:
         _wait_for_guest_stage(console, _SHELL_READY, 0, "root-ready", after=len(console.raw))
     assert isinstance(failure.value.__cause__, TimeoutError)
+
+
+def test_netbsd_bios_choice_waits_for_paused_menu_and_submits_line():
+    class Console:
+        def __init__(self):
+            self.serial = self
+            self.prompts = iter((b"1. Boot normally\n", b"Option: [1]:", b">"))
+            self.keys = []
+
+        def wait_for_loader(self, deadline, pattern):
+            assert pattern.search(next(self.prompts))
+
+        def loader_keyboard(self, keys):
+            self.keys.append(keys)
+
+        def wait_for_serial(self, pattern, deadline, *, after):
+            assert self.keys == [" ", "3\n", "consdev com0\n"]
+            assert pattern.search(b">")
+
+        def sendall(self, command):
+            self.keys.append(command)
+
+    console = Console()
+    _handoff_x64_console(console, 120)
+    assert console.keys[-1] == b"boot\r"
 
 
 @pytest.mark.parametrize(("family", "mode", "extension", "prefix"), [
