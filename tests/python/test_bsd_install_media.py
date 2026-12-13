@@ -128,6 +128,13 @@ def test_guest_receipt_admits_bounded_build_script_failures(diagnostic):
         assert re.fullmatch(pattern, marker + b" /private/path") is None, system
 
 
+def test_netbsd_source_build_deadline_matches_the_arm64_workflow():
+    from emule_test_harness.netbsd_guest_boot import _probe_deadline_limit
+
+    assert _probe_deadline_limit("arm64", True) == 12_600
+    assert _probe_deadline_limit("x64", True) == 7200
+
+
 def test_netbsd_serial_deadline_retains_the_guest_stage():
     console = object.__new__(openbsd_installer.InstallerConsole)
     console.raw = bytearray(b"EMULEBB_NETBSD_SHELL_READY\r\n")

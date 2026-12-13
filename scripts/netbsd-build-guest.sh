@@ -29,11 +29,14 @@ su -m nobody -c "$builder admit-toolchain $tools --slug netbsd-$architecture --r
     --output-root '$work' --destination '$work/toolchain.json'" > "$work/toolchain.log" 2>&1
 
 stage=build
+jobs=2
+if [ "$architecture" = arm64 ]; then jobs=3; fi
+echo 'EMULEBB_NETBSD_RUST_STAGE compile'
 # The stock root has limited space for unprivileged compiler temporaries.
 if ! TMPDIR="$work/scratch" su -m nobody -c "$builder build $tools --slug netbsd-$architecture --archive '$media/source-bundle.tar.gz' \
     --expected-archive-sha256 '$(sha "$media/source-bundle.tar.gz")' --manifest '$media/source-bundle.json' \
     --expected-manifest-sha256 '$(sha "$media/source-bundle.json")' --toolchain-receipt '$work/toolchain.json' \
-    --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 2 \
+    --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs $jobs \
     --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics" > "$work/build.log" 2>&1; then
     grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC abi (architecture|reader|loader|search-path|libc|soname|library lib[a-zA-Z0-9_+.-]{1,93})$' "$work/build.log" || :

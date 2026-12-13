@@ -3,6 +3,7 @@
 set -eu
 
 stage=identity
+echo 'EMULEBB_NETBSD_RUST_STAGE identity'
 trap 'status=$?; if [ "$status" -ne 0 ]; then echo "EMULEBB_NETBSD_RUST_FAILED $stage"; fi' EXIT
 test "$(uname -sr)" = 'NetBSD 11.1'
 target="$(uname -p)-unknown-netbsd"

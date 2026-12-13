@@ -45,6 +45,7 @@ _BIOS_PROMPT = re.compile(rb"^\r?>\s*$", re.M)
 # Serial chunks can end at the kernel banner's "#". Wait for the shell's actual prompt.
 _ROOT_LOGIN = re.compile(rb"^\r?(?:(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,62})?# |Password: ?)\r?$", re.M)
 _SHELL_READY = re.compile(rb"^\r?EMULEBB_NETBSD_SHELL_READY\r?\n", re.M)
+_MEDIA_STATUS = re.compile(rb"^\r?(?:(EMULEBB_NETBSD_MEDIA_OK)|EMULEBB_NETBSD_RUST_FAILED media)\r?\n", re.M)
 _BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(OK|MISSING)\r?\n", re.M)
 _BASE_MACHINE = re.compile(rb"^\r?EMULEBB_NETBSD_MACHINE (aarch64|x86_64)\r?\n", re.M)
 _BASE_CAPACITY = re.compile(rb"^\r?EMULEBB_NETBSD_ROOT_KIB (-?[0-9]{1,12}|unavailable)\r?\n", re.M)
@@ -280,9 +281,11 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         shutil.copyfile(args.firmware_vars.path, variables)
         firmware = (args.firmware_code, variables)
     deadline = monotonic() + args.deadline_seconds
+    arm_source = bool(args.source_inputs and args.architecture == "arm64")
+    cpu_count = 3 if arm_source else 2 if args.source_inputs else 1
     with _start_guest(args.qemu, directory, iso=None, disk=disk, accelerator=args.accelerator,
-                      firmware=firmware, virtio_block=firmware is not None, memory_mib=4096, data_disk=data,
-                      input_cd=media_input, cpu_count=2 if args.source_inputs else 1, return_disk=return_disk,
+                      firmware=firmware, virtio_block=firmware is not None, memory_mib=8192 if arm_source else 4096,
+                      data_disk=data, input_cd=media_input, cpu_count=cpu_count, return_disk=return_disk,
                       isolated_ethernet=bool(args.source_identity and args.source_identity.get("upgradeBaseline"))) as console:
         if firmware is None:
             _handoff_x64_console(console, min(deadline, monotonic() + 180))
@@ -332,12 +335,22 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         if data is not None:
             capacity = _prepare_guest_scratch(console, _scratch_device(trace, scratch_bytes), deadline, scratch_bytes)
             if media_input is not None:
+                media_deadline = min(deadline, monotonic() + 90)
+                after = len(console.raw)
+                console.serial.sendall(b"echo EMULEBB_NETBSD_SHELL_READY\r")
+                _wait_for_guest_stage(console, _SHELL_READY, media_deadline, "scratch-ready", after=after)
+                after = len(console.raw)
+                console.serial.sendall(
+                    b"mkdir /mnt/input && mount -rt cd9660 /dev/cd0a /mnt/input && "
+                    b"echo EMULEBB_NETBSD_MEDIA_OK || echo EMULEBB_NETBSD_RUST_FAILED media\r"
+                )
+                media_status = _MEDIA_STATUS.search(
+                    _wait_for_guest_stage(console, _MEDIA_STATUS, media_deadline, "media-mount", after=after))
+                if media_status[1] is None:
+                    raise RuntimeError("NetBSD did not mount the selected toolchain media")
                 after = len(console.raw)
                 return_arg = " " + _scratch_device(trace, _RETURN_BYTES) if return_disk is not None else ""
-                console.serial.sendall((
-                    "mkdir /mnt/input && mount -rt cd9660 /dev/cd0a /mnt/input && "
-                    f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg} || echo EMULEBB_NETBSD_RUST_FAILED media\r"
-                ).encode("ascii"))
+                console.serial.sendall(f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg}\r".encode("ascii"))
                 trace = _wait_for_guest_stage(console, _RUST_RESULT, deadline, "native-result", after=after)
                 result = _RUST_RESULT.search(trace)
                 if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):
@@ -399,7 +412,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     with path.open("rb") as stream:
         raw = stream.read(1024**2)
     trace = _clean_console(raw)
-    stages = re.findall(rb"^\r?EMULEBB_NETBSD_RUST_STAGE (install|tools|link|pkgsrc|source|package)\r?\n", trace, re.M)
+    stages = re.findall(rb"^\r?EMULEBB_NETBSD_RUST_STAGE (identity|install|tools|link|pkgsrc|source|compile|package)\r?\n", trace, re.M)
     packages = re.findall(rb"^\r?EMULEBB_NETBSD_PKG ([a-zA-Z0-9_.+-]{1,110}\.tgz)\r?\n", trace, re.M)
     result = _RUST_RESULT.search(trace)
     scratch = _SCRATCH_OK.search(trace)
@@ -425,6 +438,12 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "failedGuestStage": failed_stage[1] if failed_stage is not None else None,
     }
     (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
+def _probe_deadline_limit(architecture: str, source_build: bool) -> int:
+    if source_build:
+        return 12_600 if architecture == "arm64" else 7200
+    return 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
 
 
 def main() -> None:
@@ -455,7 +474,7 @@ def main() -> None:
                 raise ValueError("Select all three exact NetBSD source inputs and the Python prerequisites")
             args.source_inputs = {name: Input.read(pin) for name, pin in zip(SOURCE_MEDIA_NAMES, selected_source, strict=True)}
             args.source_identity = admit_bsd_source(args.source_inputs)
-        upper_deadline = 7200 if args.source_inputs else 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
+        upper_deadline = _probe_deadline_limit(args.architecture, bool(args.source_inputs))
         if not 30 <= args.deadline_seconds <= upper_deadline:
             raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")
         if args.accelerator == "kvm" and (os.name != "posix" or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
