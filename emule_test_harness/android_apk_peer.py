@@ -1,7 +1,7 @@
 """Same-guest, source-bound production CLI peer for APK transfer qualification."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import ipaddress
 import json
@@ -10,7 +10,9 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import sqlite3
 import sys
+from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
 
@@ -19,6 +21,7 @@ from .rust_shared_library_fixture import deterministic_payload
 from .android_adb_failure import AdbOperationFailure
 from .android_apk_cleanup import COLLISION_OCCUPANT, OwnedFixtureFailure, remove_owned_fixture
 from .rust_rest_contract import iter_library_files, iter_library_locations, iter_library_roots, iter_servers, settings_patch, restore_settings_patch
+from .rust_metadata import RUST_PROFILE_METADATA_FILE
 from .vm_guest_profiles import http_json
 
 PREFIX = ("-s", "emulator-5554")
@@ -314,10 +317,57 @@ def _uses_automatic_peer_route(prefix, effective: dict) -> bool:
     )
 
 
+class RetainedPeerIdentity:
+    """Keep the synthetic seeder's network identity across upgrade phases."""
+
+    def __init__(self):
+        self._rows = []
+
+    def capture(self, command, prefix, home):
+        with TemporaryDirectory(prefix="emulebb-apk-peer-identity-") as directory:
+            database = Path(directory) / RUST_PROFILE_METADATA_FILE
+            for suffix in ("", "-wal", "-shm"):
+                remote = f"{home}/{database.name}{suffix}"
+                size = command(*prefix, "shell", "stat", "-c", "%s", remote, check=False)
+                if suffix and not size:
+                    continue
+                if re.fullmatch(r"[0-9]{1,8}", size) is None or int(size) > 64 * 1024**2:
+                    raise RuntimeError("Stopped APK peer database is missing or exceeds its test bound")
+                local = database.with_name(database.name + suffix)
+                command(*prefix, "pull", remote, str(local), timeout=60)
+                if local.stat().st_size != int(size):
+                    raise RuntimeError("Stopped APK peer database changed during readback")
+            uri = database.as_uri() + "?mode=ro"
+            if not database.with_name(database.name + "-wal").exists():
+                uri += "&immutable=1"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                rows = db.execute("""
+                    SELECT identity_kind, public_identity, private_secret, created_at_s, updated_at_s
+                    FROM local_identities WHERE identity_kind IN ('ed2k-user-hash', 'ed2k-secure-ident')
+                    ORDER BY identity_kind
+                    """).fetchall()
+            if (len(rows) != 2 or rows[0][1] is not None or not isinstance(rows[0][2], bytes)
+                    or not 0 < len(rows[0][2]) <= 4096 or not isinstance(rows[1][1], bytes)
+                    or len(rows[1][1]) != 16 or rows[1][2] is not None):
+                raise RuntimeError("Stopped APK peer did not persist its eD2k identities")
+            self._rows = rows
+
+    def seed(self, profile):
+        if not self._rows:
+            raise RuntimeError("The APK seeder identity was not captured before resume")
+        with closing(sqlite3.connect(profile / RUST_PROFILE_METADATA_FILE)) as db:
+            db.executemany("""
+                INSERT INTO local_identities(identity_kind, public_identity, private_secret, created_at_s, updated_at_s)
+                VALUES (?, ?, ?, ?, ?)
+                """, self._rows)
+            db.commit()
+
+
 @contextmanager
 def production_peer(command, peer: dict, *, adb: str, child: dict, report_dir: Path, rust_source: Path, bind_ip: str,
                     prefix=PREFIX, bind_interface: str | None = None, automatic_route: bool = False,
-                    spawn_daemon=None, stop_client=None, campaign=None):
+                    spawn_daemon=None, stop_client=None, campaign=None,
+                    seed_identity: RetainedPeerIdentity | None = None, capture_identity: RetainedPeerIdentity | None = None):
     """Own a disjoint CLI profile and verify kernel process identity before signals."""
     from .android_emulator import _app_identity, _daemon_identity, _rest_app, _start_production_daemon, _stop_group
     from .rust_client import write_rust_profile
@@ -369,6 +419,8 @@ def production_peer(command, peer: dict, *, adb: str, child: dict, report_dir: P
                 'network.servers.reconnectIntervalSeconds': 60,
             },
         )
+        if seed_identity is not None:
+            seed_identity.seed(profile)
         stage("peer-home-create")
         command(*prefix, "shell", "mkdir", "-m", "700", home)
         home_created = True
@@ -447,6 +499,8 @@ def production_peer(command, peer: dict, *, adb: str, child: dict, report_dir: P
         request_json(f"http://127.0.0.1:{forward}", "POST", "/api/v1/app/shutdown", PEER_KEY, {"confirmShutdown": True})
         if process.wait(timeout=30) != 0:
             raise RuntimeError("APK qualification peer did not exit gracefully")
+        if capture_identity is not None:
+            capture_identity.capture(command, prefix, home)
     except Exception as error:
         if campaign is not None:
             campaign.fail(error)

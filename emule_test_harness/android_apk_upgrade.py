@@ -14,7 +14,7 @@ import tomllib
 from uuid import uuid4
 
 from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _request
-from .android_apk_peer import (PEER_KEY, CampaignFailure, _completion_sample, _uses_automatic_peer_route,
+from .android_apk_peer import (PEER_KEY, CampaignFailure, RetainedPeerIdentity, _completion_sample, _uses_automatic_peer_route,
                                guest_sha256, local_listener, production_peer)
 from .android_apk_rollback import OwnedAndroidSnapshot
 from .rust_client import RUST_PROFILE_METADATA_FILE as DATABASE, RUST_PROFILE_SETTINGS_FILE as BOOTSTRAP
@@ -232,11 +232,12 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
             }) from error
 
     @contextmanager
-    def connected_peer(name):
+    def connected_peer(name, **identity_options):
         peer_report = fixtures / name
         peer_report.mkdir()
         with production_peer(command, peer, adb=adb, child=child, report_dir=peer_report, rust_source=rust_source,
-                             bind_ip=bind_ip, bind_interface=interface, automatic_route=automatic_route) as (home, peer_port):
+                             bind_ip=bind_ip, bind_interface=interface, automatic_route=automatic_route,
+                             **identity_options) as (home, peer_port):
             # Library roots must be non-overlapping, and each enqueue registers its root.
             shares = {history_name: home + "/history", partial_name: home + "/partial"}
             for filename, root in shares.items():
@@ -279,7 +280,8 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         (fixtures / name).write_bytes(content)
         digests[name] = hashlib.sha256(content).hexdigest()
     set_stage("baseline-peer")
-    with connected_peer("baseline-peer") as (peer_url, shares, _):
+    seeder_identity = RetainedPeerIdentity()
+    with connected_peer("baseline-peer", capture_identity=seeder_identity) as (peer_url, shares, _):
         set_stage("history-admission")
         history_job, history_hash = enqueue(peer_url, shares[history_name], history_name, history_size)
         set_stage("history-delivery")
@@ -392,7 +394,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     set_stage("resume-settings")
     patch(reset=("transfers.downloadLimitBytesPerSecond",))
     set_stage("resume-peer")
-    with connected_peer("resume-peer") as (peer_url, shares, _):
+    with connected_peer("resume-peer", seed_identity=seeder_identity) as (peer_url, shares, _):
         set_stage("resume-share")
         item = publish_shared_tree(peer_url, PEER_KEY, root=shares[partial_name], file_name=partial_name)["sharedFiles"]["matched"]
         if item["hash"].lower() != file_hash:
