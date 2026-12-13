@@ -424,7 +424,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 stream.truncate(_RETURN_BYTES)
         deadline = monotonic() + deadline_seconds
         build = None
-        resources = {"memory_mib": 8192, "cpu_count": 3 if architecture == "arm64" else 2} if source_digest else {}
+        resources = {"memory_mib": 10240 if architecture == "arm64" else 8192,
+                     "cpu_count": 3 if architecture == "arm64" else 2} if source_digest else {}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk,
                           isolated_ethernet=bool(input_receipt and input_receipt.get("upgradeBaseline")),
