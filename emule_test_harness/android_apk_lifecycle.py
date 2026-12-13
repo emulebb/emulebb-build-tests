@@ -520,7 +520,7 @@ def _diagnostic_read(shell, *args) -> str | None:
 
 
 def _startup_routes(shell) -> dict:
-    """Classify framework and kernel main-table evidence without retaining route data."""
+    """Classify framework, main-table and app-UID route lookups without retaining route data."""
     facts = {key: "unavailable" for key in ("frameworkDefault", "kernelIpv4MainDefault", "kernelIpv6MainDefault")}
     connectivity = _diagnostic_read(shell, "dumpsys", "connectivity")
     if connectivity is not None:
@@ -534,6 +534,20 @@ def _startup_routes(shell) -> dict:
                 facts[key] = "absent"
             elif re.search(r"(?m)^default(?:[ \t]|$)", routes):
                 facts[key] = "present"
+    packages = _diagnostic_read(shell, "cmd", "package", "list", "packages", "-U", APPLICATION_ID)
+    if packages is not None:
+        uids = re.findall(r"(?m)^package:" + re.escape(APPLICATION_ID) + r" uid:([1-9][0-9]{0,8})\s*$", packages)
+        if len(uids) == 1:
+            sources = []
+            for reference in ("1.1.1.1", "8.8.8.8"):
+                route = _diagnostic_read(shell, "ip", "-4", "route", "get", reference, "uid", uids[0])
+                matches = re.findall(r"\bsrc ((?:[0-9]{1,3}\.){3}[0-9]{1,3})(?=\s|$)", route or "")
+                if len(matches) == 1:
+                    sources.append(matches[0])
+            if len(sources) == 2:
+                facts["uidIpv4RouteSources"] = "same" if sources[0] == sources[1] else "different"
+            else:
+                facts["uidIpv4RouteSources"] = "one-reported" if sources else "neither-reported"
     return facts
 
 

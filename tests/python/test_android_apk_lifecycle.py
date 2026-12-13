@@ -375,6 +375,24 @@ def test_startup_routes_do_not_treat_oversize_or_ambiguous_output_as_absence():
     }
 
 
+@pytest.mark.parametrize("other_source, expected", [
+    ("192.168.1.10", "same"), ("192.168.1.11", "different"), (None, "one-reported"),
+])
+def test_startup_route_diagnostics_compare_app_uid_sources_without_exposing_them(other_source, expected):
+    def shell(*args):
+        if args == ("cmd", "package", "list", "packages", "-U", subject.APPLICATION_ID):
+            return f"package:{subject.APPLICATION_ID} uid:10123"
+        if args == ("ip", "-4", "route", "get", "1.1.1.1", "uid", "10123"):
+            return "1.1.1.1 dev private-interface src 192.168.1.10"
+        if args == ("ip", "-4", "route", "get", "8.8.8.8", "uid", "10123") and other_source:
+            return f"8.8.8.8 dev private-interface src {other_source}"
+        return ""
+
+    result = subject._startup_routes(shell)
+    assert result["uidIpv4RouteSources"] == expected
+    assert "192.168." not in json.dumps(result) and "10123" not in json.dumps(result)
+
+
 def test_lifecycle_projects_typed_browser_failure_phase():
     from emule_test_harness.rust_webui_live_proof import FileLinkBrowserFailure
 
