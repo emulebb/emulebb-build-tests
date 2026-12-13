@@ -23,8 +23,8 @@ class OwnedAndroidSnapshot:
         if result.splitlines()[-1:] != ["OK"]:
             raise RuntimeError(f"Owned Android snapshot {operation} did not succeed")
 
-    def wait_for_adbd(self) -> None:
-        self.command(*PREFIX, "wait-for-device", timeout=45)
+    def wait_for_adbd(self, *, timeout: int = 45) -> None:
+        self.command(*PREFIX, "wait-for-device", timeout=timeout)
 
     def restore(self, payload: dict, set_stage) -> None:
         """Verify the old APK even if a completed snapshot lost its console reply."""
@@ -37,7 +37,17 @@ class OwnedAndroidSnapshot:
             set_stage("restore-adbd-after-timeout")
         else:
             set_stage("restore-adbd")
-        self.wait_for_adbd()
+        try:
+            self.wait_for_adbd(timeout=12)
+        except TimeoutExpired:
+            set_stage("restore-adbd-reconnect")
+            devices = self.command("devices", timeout=5).splitlines()
+            if (devices[:1] != ["List of devices attached"]
+                    or any(line.split()[0] != PREFIX[1] for line in devices[1:] if line.strip())):
+                raise RuntimeError("Android snapshot reconnect requires the owned ADB server")
+            # Loading a snapshot can leave the old offline transport registered.
+            self.command("reconnect", "offline", timeout=8)
+            self.wait_for_adbd(timeout=20)
         set_stage("restore-root")
         if self.shell("id", "-u") != "0":
             raise RuntimeError("Android rollback lost its owned app-data inspection access")

@@ -68,6 +68,30 @@ def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_d
     assert calls.count(("shell", "sha256sum", apk)) == 2
 
 
+@pytest.mark.parametrize("other_device", [False, True])
+def test_rollback_reconnects_only_the_owned_adb_server_after_wait_timeout(other_device):
+    apk = "/data/app/owned/base.apk"
+    digest = "a" * 64
+    listing = "List of devices attached\nemulator-5554\toffline"
+    if other_device:
+        listing += "\nother-device\tdevice"
+    command = Mock(side_effect=["OK", subprocess.TimeoutExpired("wait-for-device", 12), listing,
+                                "", "", "0", f"package:{apk}", f"{digest}  {apk}"])
+    snapshot = android_apk_rollback.OwnedAndroidSnapshot(command)
+    stages = []
+    if other_device:
+        with pytest.raises(RuntimeError, match="owned ADB server"):
+            snapshot.restore({"apk": {"sha256": digest}}, stages.append)
+        assert command.call_count == 3
+        return
+    snapshot.restore({"apk": {"sha256": digest}}, stages.append)
+    assert stages == ["load", "restore-adbd", "restore-adbd-reconnect", "restore-root", "restore-apk"]
+    assert [(call.args, call.kwargs) for call in command.call_args_list[3:5]] == [
+        (("reconnect", "offline"), {"timeout": 8}),
+        ((*android_apk_rollback.PREFIX, "wait-for-device"), {"timeout": 20}),
+    ]
+
+
 @pytest.mark.parametrize("page", [4096, 16384])
 def test_kernel_auxv_reads_page_size_without_exposing_process_addresses(page):
     data = struct.pack("<QQQQQQ", 33, 0xABCDEF, 6, page, 0, 0)
