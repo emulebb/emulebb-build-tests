@@ -1,15 +1,51 @@
 """The APK transfer fixture admits exact peer bytes and verifies delivered content."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import hashlib
 import ipaddress
 import json
+from pathlib import Path, PurePosixPath
+import shutil
+import sqlite3
 
 import pytest
 
 from emule_test_harness import android_apk_peer as subject
 
 IDENTITY = {"sourceRevision": "a" * 40, "version": "0.1.0-test", "channel": "development"}
+
+
+def test_recreated_upgrade_peer_copies_only_ed2k_identities_from_wal(tmp_path):
+    schema = """CREATE TABLE local_identities (
+        identity_kind TEXT PRIMARY KEY, public_identity BLOB, private_secret BLOB,
+        created_at_s INTEGER, updated_at_s INTEGER)"""
+    rows = [("ed2k-user-hash", bytes(range(16)), None, 1, 1),
+            ("ed2k-secure-ident", None, b"synthetic-key", 1, 2)]
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+
+    def command(*args, **kwargs):
+        if args[2] == "shell":
+            path = source / PurePosixPath(args[-1]).name
+            return str(path.stat().st_size) if path.exists() else ""
+        assert args[2] == "pull"
+        shutil.copyfile(source / PurePosixPath(args[-2]).name, Path(args[-1]))
+
+    with closing(sqlite3.connect(source / subject.RUST_PROFILE_METADATA_FILE)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute(schema)
+        db.executemany("INSERT INTO local_identities VALUES (?, ?, ?, ?, ?)",
+                       [*rows, ("other-fixture-identity", b"other", None, 1, 1)])
+        db.commit()
+        identity = subject.RetainedPeerIdentity()
+        identity.capture(command, subject.PREFIX, "/data/local/tmp/owned-peer")
+
+    with closing(sqlite3.connect(target / subject.RUST_PROFILE_METADATA_FILE)) as db:
+        db.execute(schema)
+        identity.seed(target)
+        assert db.execute("SELECT * FROM local_identities ORDER BY identity_kind").fetchall() == sorted(rows)
 
 
 @pytest.mark.parametrize("prefix,bind_ip,interface,vpn_mode,expected", [

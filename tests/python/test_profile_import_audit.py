@@ -343,3 +343,17 @@ def test_recovery_rejections_only_allow_wholly_absent_sets(tmp_path, state, reje
     else:
         result = validate_imported_hashes(tmp_path, exchange, rejected_recovery_sets=rejections)
         assert result["unavailableRecoverySets"] == rejections
+
+
+def test_import_fixture_mfc_retains_distinct_monitored_and_explicit_roots(tmp_path: Path) -> None:
+    root = tmp_path / "mfc-fixture"
+    result = profile_import_audit.create_import_fixture(root, output_root=tmp_path, flavor="mfc")
+    config = root / "mfc" / "config"
+    shared, monitored = root / "shared", root / "monitored"
+    assert (config / "shareddir.dat").read_text(encoding="utf-16").splitlines() == [str(shared), str(monitored)]
+    for name in ("shareddir.monitored.dat", "shareddir.monitor-owned.dat"):
+        assert (config / name).read_text(encoding="utf-16").splitlines() == [str(monitored)]
+    assert len(list(shared.iterdir())) == 3
+    assert len(list(monitored.iterdir())) == 1
+    assert result["files"] == 4
+    assert "flavor='mfc'" in Path(result["windowsConfig"]).read_text(encoding="utf-8")

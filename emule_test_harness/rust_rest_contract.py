@@ -99,6 +99,17 @@ def iter_servers(fetch_page: Callable[[str], dict[str, Any]]) -> Iterator[dict[s
     return _iter_id_resources(fetch_page, "/servers", {"limit": 200}, descending=False)
 
 
+def iter_categories(fetch_page: Callable[[str], dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Stream native category rows in creation order without exposing SQL IDs."""
+    for rows in _iter_resource_pages(fetch_page, "/categories", {"limit": 100}):
+        for row in rows:
+            name = row.get("name") if isinstance(row, dict) else None
+            if (not isinstance(name, str) or not 1 <= len(name) <= 64 or not name.isascii()
+                    or not name[0].isalnum() or not name.replace("-", "").isalnum()):
+                raise RuntimeError("/categories requires a canonical name")
+            yield row
+
+
 def iter_library_roots(fetch_page: Callable[[str], dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Stream ID-ordered root pages using an existing authenticated request owner."""
     return _iter_id_resources(fetch_page, "/library/roots", {"limit": 100}, descending=False)
@@ -168,3 +179,39 @@ RUST_PRIVATE_DIAGNOSTICS_ROUTES = frozenset(
         ("POST", "/api/v1/diagnostics/protocol-fixtures/queued-lowid-sources"),
     }
 )
+
+
+def verified_partial_snapshot(details: dict, *, download_id: str, expected_hash: str, expected_size: int) -> dict | None:
+    """Describe independently verified parts of the same unfinished job."""
+    download, parts = details.get("download"), details.get("parts")
+    if (not isinstance(download, dict) or not isinstance(parts, list) or not parts
+            or download.get("id") != download_id or download.get("hash") != expected_hash
+            or download.get("sizeBytes") != expected_size):
+        raise RuntimeError("Packaged download details do not match the admitted job")
+    verified, seen, geometry = {}, set(), []
+    for part in parts:
+        if (not isinstance(part, dict) or type(part.get("index")) is not int
+                or not 0 <= part["index"] < len(parts) or part["index"] in seen
+                or type(part.get("sizeBytes")) is not int or part["sizeBytes"] <= 0
+                or type(part.get("start")) is not int or type(part.get("end")) is not int
+                or part["start"] < 0 or part["end"] < part["start"]
+                or part["end"] - part["start"] + 1 != part["sizeBytes"]):
+            raise RuntimeError("Packaged download has invalid part geometry")
+        seen.add(part["index"])
+        geometry.append((part["index"], part["start"], part["end"]))
+        # Fully received bytes can precede hash verification. The native
+        # DownloadPart contract defines complete as the verification verdict.
+        if (part.get("complete") is True and part.get("corrupted") is False
+                and type(part.get("presentBytes")) is int and part["presentBytes"] == part["sizeBytes"]):
+            verified[part["index"]] = part["sizeBytes"]
+    ordered = sorted(geometry)
+    if (seen != set(range(len(parts))) or ordered[0][1] != 0
+            or ordered[-1][2] != expected_size - 1
+            or any(current[1] != previous[2] + 1 for previous, current in zip(ordered, ordered[1:]))):
+        raise RuntimeError("Packaged download has incomplete part geometry")
+    verified_bytes = sum(verified.values())
+    if (not verified or not 0 < verified_bytes < expected_size
+            or download.get("completedAt") is not None or download.get("payloadVerified") is not False):
+        return None
+    return {"partsTotal": len(parts), "verifiedPartIndices": sorted(verified), "verifiedBytes": verified_bytes,
+            "state": download.get("state"), "intent": download.get("intent")}

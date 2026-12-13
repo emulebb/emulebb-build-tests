@@ -11,7 +11,8 @@ import re
 import shutil
 import subprocess
 
-from .paths import exclusive_file_lock, get_required_emule_workspace_root, get_workspace_output_root
+from .mechanical_guest_volume import local_or_hosted_disk_lease
+from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import MAX_CONSOLE_BYTES, read_serial_evidence
 from .portable_guest_replay import Input, _checked_chain, _qemu_path, _require_package_identity
 from .rust_local_ed2k import file_sha256
@@ -188,7 +189,7 @@ def main() -> None:
     if (not args.output_dir.is_relative_to(output) or args.work_dir.is_relative_to(workspace)
             or args.work_dir.exists() or args.output_dir.exists()):
         parser.error("Select a fresh workspace report directory and a fresh VM directory outside the source workspace")
-    with exclusive_file_lock(output / ".qemu-guest-disk.lock", busy_message="Wait for the active QEMU disk replay"):
+    with local_or_hosted_disk_lease(output, workspace, args.work_dir) as local:
         _require_qemu_slot()
         tools = _launch_tools(args)
         if explicit:
@@ -203,3 +204,7 @@ def main() -> None:
             raise ValueError("LoongArch media differs from its readback receipt")
         base_sha = args.base_disk_sha256 if explicit else file_sha256(args.base_disk)
         _run(args, pins, tools, base_sha)
+        if local:
+            (args.work_dir / "guest.qcow2").unlink()
+            (args.work_dir / "vars.fd").unlink()
+            args.work_dir.rmdir()

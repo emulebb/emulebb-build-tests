@@ -2,16 +2,62 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import jsonschema
+from jsonschema.validators import extend
 
 from emule_test_harness.rust_openapi_yaml import read_openapi_yaml
 from emule_test_harness.workspace_layout import resolve_rust_openapi_contract
 
 OPENAPI_CONTRACT_PATH = resolve_rust_openapi_contract()
 JSON_MEDIA_TYPE = "application/json"
+
+
+def _max_utf8_bytes(_validator, maximum, value, _schema):
+    if isinstance(value, str) and len(value.encode("utf-8")) > maximum:
+        yield jsonschema.ValidationError(f"String exceeds {maximum} UTF-8 bytes")
+
+
+def _min_utf8_bytes(_validator, minimum, value, _schema):
+    if isinstance(value, str) and len(value.encode("utf-8")) < minimum:
+        yield jsonschema.ValidationError(f"UTF-8 byte length is below {minimum}")
+
+
+def _maximum_decimal_value(_validator, maximum, value, _schema):
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        if (len(value), value) > (len(maximum), maximum):
+            yield jsonschema.ValidationError(f"Decimal string exceeds {maximum}")
+
+
+def _max_serialized_bytes(_validator, maximum, value, _schema):
+    # The settings limits describe compact UTF-8 JSON rather than HTTP framing.
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > maximum:
+        yield jsonschema.ValidationError(f"JSON exceeds {maximum} serialized bytes")
+
+
+def _unique_string_property(_validator, key, value, _schema):
+    if not isinstance(value, list):
+        return
+    seen = set()
+    for index, item in enumerate(value):
+        field = item.get(key) if isinstance(item, dict) else None
+        if isinstance(field, str):
+            if field in seen:
+                yield jsonschema.ValidationError(f"Duplicate {key!r} property", path=(index, key))
+            seen.add(field)
+
+
+_NativeContractValidator = extend(jsonschema.Draft202012Validator, {
+    "x-maxUtf8Bytes": _max_utf8_bytes,
+    "x-minUtf8Bytes": _min_utf8_bytes,
+    "x-maximumDecimalValue": _maximum_decimal_value,
+    "x-maxSerializedBytes": _max_serialized_bytes,
+    "x-uniqueBy": _unique_string_property,
+})
 
 
 def load_openapi_document(openapi_path: Path = OPENAPI_CONTRACT_PATH) -> dict[str, Any]:
@@ -147,8 +193,11 @@ def response_json_schema(response: dict[str, Any], label: str) -> dict[str, Any]
 
 
 def validate_openapi_schema(document: dict[str, Any], schema: dict[str, Any], payload: object) -> None:
-    validator = jsonschema.Draft202012Validator(document).evolve(schema=schema)
-    validator.validate(payload)
+    validator = _NativeContractValidator(document).evolve(schema=schema)
+    try:
+        validator.validate(payload)
+    except UnicodeEncodeError as error:
+        raise jsonschema.ValidationError("String contains an invalid Unicode scalar") from error
     if schema.get("$ref") == "#/components/schemas/SettingsSurfaceEnvelope":
         validate_settings_surface_schemas(document, payload)
 

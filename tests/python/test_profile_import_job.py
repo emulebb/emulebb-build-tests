@@ -1,15 +1,20 @@
 """Operator import jobs stay offline and independent of development workspaces."""
+from contextlib import closing
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 
 from emule_test_harness import profile_import_job as module
+from emule_test_harness import rust_client, rust_shared_library_io
 
 
 @pytest.fixture
@@ -45,6 +50,185 @@ target={json.dumps(target)}
 @pytest.fixture
 def quiet_roots(monkeypatch):
     monkeypatch.setattr(module.export, "discover_shared_roots", lambda *args: [])
+
+
+@pytest.mark.native
+@pytest.mark.skipif(os.name != "nt", reason="packaged Windows profile import")
+@pytest.mark.parametrize("flavor", ["stock", "mfc"])
+@pytest.mark.parametrize("source_schema", [None, 149, 147], ids=["current", "schema-149", "published-nightly"])
+def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path, flavor, source_schema):
+    if package := os.environ.get("EMULEBB_IMPORT_TEST_WINDOWS_ZIP"):
+        binary = tmp_path / "emulebb-rust.exe"
+        with ZipFile(package) as archive, archive.open("emulebb-rust/emulebb-rust.exe") as member:
+            with binary.open("xb") as destination:
+                shutil.copyfileobj(member, destination)
+    elif executable := os.environ.get("EMULEBB_IMPORT_TEST_BINARY"):
+        binary = Path(executable).resolve(strict=True)
+    else:
+        pytest.skip("Set EMULEBB_IMPORT_TEST_WINDOWS_ZIP or EMULEBB_IMPORT_TEST_BINARY to a stable-channel build")
+    previous = os.environ.get("EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP") if source_schema == 147 else None
+    if source_schema == 147 and not previous:
+        pytest.skip("Set EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP to the published schema-147 build")
+    importer = Path(__file__).resolve().parents[2] / "scripts/import-emule-profile.py"
+    fixture = tmp_path / "fixture"
+    generated = module.audit.create_import_fixture(fixture)
+    source = fixture / "stock/config"
+    (source / "preferences.ini").unlink()
+    media = tmp_path / "relocated-media"
+    library = r"D:\Shared"
+    source_root = library
+    if flavor == "mfc":
+        source_root += r"\movies"
+        media.mkdir()
+        (source / "shareddir.monitored.dat").write_text(library + "\r\n", encoding="utf-16")
+        (source / "shareddir.monitor-owned.dat").write_text(source_root + "\r\n", encoding="utf-16")
+    (source / "shareddir.dat").write_text(source_root + "\r\n", encoding="utf-16")
+    Path(generated["shared"]).rename(media / "movies" if flavor == "mfc" else media)
+
+    destination = tmp_path / "destination"
+    prefix = [str(binary), "--profile", str(destination)]
+    settings = "emulebb-rust-settings.toml"
+    if previous:
+        old_binary = tmp_path / "previous-nightly.exe"
+        destination.mkdir()
+        with ZipFile(previous) as archive:
+            with archive.open("emulebb-rust/emulebb-rust.exe") as member, old_binary.open("xb") as target:
+                shutil.copyfileobj(member, target)
+            (destination / settings).write_bytes(archive.read(f"emulebb-rust/{settings}"))
+        setup = [str(old_binary), "--profile", str(destination)]
+    else:
+        module.audit.run_json(prefix + ["import", "prepare-profile"], 60)
+        setup = prefix
+    subprocess.run(setup + ["settings", "set", "network.nickname", "Before import"],
+                   capture_output=True, text=True, timeout=60, check=True)
+    database = destination / module.RUST_PROFILE_METADATA_FILE
+    original_settings = (destination / settings).read_bytes()
+    with closing(sqlite3.connect(database)) as db:
+        profile_id = db.execute("SELECT uuid FROM profile").fetchone()[0]
+        initial_schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
+        if previous:
+            assert initial_schema == 147
+            with db:
+                db.execute("""INSERT INTO download_job_outcomes
+                              (job_id, ed2k_hash, expected_size_bytes, outcome, outcome_at_s)
+                              VALUES (1, zeroblob(16), 1024, 'cancelled', 1)""")
+        if source_schema == 149:
+            # Schema 150 only added profile_compatibility. Reconstruct the exact
+            # previous table layout before testing this migration.
+            assert initial_schema == 150, "update the upgrade fixture for the new schema"
+            db.executescript("DROP TABLE profile_compatibility; UPDATE metadata_schema SET schema_version = 149;")
+
+    config = tmp_path / "import.toml"
+    config.write_text(f"""schema_version = 1
+[source]
+profile = 'fixture/stock'
+[target]
+backend = 'windows'
+profile = 'destination'
+binary = {json.dumps(str(binary))}
+[output]
+directory = 'reports'
+[[path_mappings]]
+source = '{library}'
+host = 'relocated-media'
+target = {json.dumps(str(media))}
+""", encoding="utf-8")
+    result = subprocess.run([sys.executable, "-B", str(importer), "--config", str(config)],
+                            capture_output=True, text=True, timeout=60)
+    report_path, = (tmp_path / "reports").glob("*/summary.json")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert result.returncode == 0, (result.stdout, result.stderr, report.get("error"))
+    assert report["status"] == "complete"
+    assert not report["networkStarted"]
+    assert report["auditBaseline"]["contentRecords"] == 0
+    assert report["import"]["exactPaths"] == generated["files"]
+    assert report["bindingValidation"]["verifiedPathBindings"] == generated["files"]
+    assert report["hashValidation"]["verifiedRecoverySets"] == 3
+    assert report["counts"]["download_jobs"] == 0
+    assert (destination / settings).read_bytes() == original_settings
+    with closing(module.audit.open_profile_snapshot(destination)) as db:
+        schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
+        if previous:
+            assert schema >= 150
+        else:
+            assert schema == initial_schema
+        assert db.execute("SELECT stable_schema, nightly_backup_id FROM profile_compatibility").fetchone() == (
+            schema, None,
+        )
+        assert db.execute("SELECT uuid FROM profile").fetchone() == (profile_id,)
+        assert db.execute("SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings").fetchone() == (
+            "Before import",
+        )
+        assert db.execute("SELECT count(*) FROM known_files").fetchone() == (3,)
+        root, = db.execute("""SELECT p.display_path FROM shared_directory_roots s
+                            JOIN local_paths p ON s.path_id=p.id WHERE s.enabled=1""").fetchone()
+        assert Path(root).samefile(media)
+        if previous:
+            assert db.execute(
+                "SELECT outcome, cancelled_aich_root FROM download_job_outcomes WHERE job_id=1"
+            ).fetchone() == ("cancelled", None)
+            indexes = {row[1] for row in db.execute("PRAGMA index_list(download_jobs)")}
+            assert {"download_jobs_live_storage_identity_idx", "download_jobs_live_storage_marker_idx"} <= indexes
+    backups = list(destination.glob(".emulebb-upgrade-*/backup"))
+    if source_schema is None:
+        assert backups == []
+    else:
+        backup, = backups
+        assert (backup / settings).read_bytes() == original_settings
+        with closing(module.audit.open_profile_snapshot(backup)) as db:
+            assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source_schema,)
+            assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
+        if previous:
+            restored = tmp_path / "restored"
+            restored.mkdir()
+            for name in (module.RUST_PROFILE_METADATA_FILE, settings):
+                shutil.copyfile(backup / name, restored / name)
+            old = [str(old_binary), "--profile", str(restored)]
+            result = subprocess.run(old + ["settings", "get", "network.nickname"],
+                                    capture_output=True, text=True, timeout=60, check=True)
+            assert result.stdout.strip() == "Before import"
+            if flavor == "stock":
+                check_startup_after_repair(binary, restored, old, original_settings, schema)
+
+
+def check_startup_after_repair(binary, profile, old, original_settings, schema):
+    interface_key = "network.p2p.bindInterface"
+    subprocess.run(old + ["settings", "set", interface_key, "   "],
+                   capture_output=True, text=True, timeout=60, check=True)
+    report = subprocess.run([str(binary), "--profile", str(profile), "import", "prepare-profile"],
+                            capture_output=True, text=True, timeout=60)
+    assert report.returncode != 0
+    assert "repair the reported setting with the previous build" in report.stderr
+    assert interface_key in report.stderr
+    bootstrap = profile / "emulebb-rust-settings.toml"
+    assert bootstrap.read_bytes() == original_settings
+    with closing(module.audit.open_profile_snapshot(profile)) as db:
+        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (147,)
+        assert db.execute(
+            "SELECT json_extract(overrides_json, '$.network.p2p.bindInterface') FROM app_settings"
+        ).fetchone() == ("   ",)
+
+    subprocess.run(old + ["settings", "reset", interface_key],
+                   capture_output=True, text=True, timeout=60, check=True)
+    for key in ("network.ed2kEnabled", "network.kadEnabled"):
+        subprocess.run(old + ["settings", "set", key, "false"],
+                       capture_output=True, text=True, timeout=60, check=True)
+    port = rust_shared_library_io.choose_loopback_port()
+    api_key = rust_shared_library_io.API_KEY
+    bootstrap.write_text(f'[rest]\nbind_addr = "127.0.0.1:{port}"\napi_key = "{api_key}"\n', encoding="utf-8")
+    client = rust_shared_library_io.RestClient(f"http://127.0.0.1:{port}/api/v1", api_key)
+    with (profile.parent / "upgrade-startup.log").open("w", encoding="utf-8") as log:
+        process = rust_client.spawn_rust_daemon(binary, profile, output_handle=log)
+        try:
+            rust_shared_library_io.wait_for_rest(client, process, 60.0)
+        finally:
+            shutdown = rust_shared_library_io.stop_daemon(process, client)
+    assert shutdown == {"method": "rest", "exitCode": 0}
+    with closing(module.audit.open_profile_snapshot(profile)) as db:
+        assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (schema,)
+        assert db.execute("SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings").fetchone() == (
+            "Before import",
+        )
 
 
 def test_job_resolves_relative_paths_without_workspace(job, quiet_roots, monkeypatch):
@@ -98,8 +282,84 @@ def test_operator_status_keeps_valid_import_without_hashing(job, quiet_roots, mo
     code, report = module.run_job(parsed)
     assert code == expected
     assert report["destinationModified"]
-    assert calls == [["sample-client", "import", "profile", str(Path(report["report"]).parent / "hashes.sqlite")]]
+    archive = str(Path(report["report"]).parent / "hashes.sqlite") if parsed.backend == "windows" else "/import/hashes.sqlite"
+    assert calls == [["sample-client", "import", "profile", archive]]
+    assert report["auditBaseline"] == {"contentRecords": 0, "pathBindings": 0, "recoverySets": 0}
     assert Path(report["report"]).is_file()
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    (None, None),
+    ("prepare", "sample preparation failure"),
+    ("receipt", "did not report a valid metadata schema version"),
+    ("mismatch", "does not have the prepared metadata schema"),
+    ("audit", "no such table: verified_local_content"),
+])
+def test_existing_profile_import_waits_for_preparation_and_current_schema_baseline(
+        job, quiet_roots, monkeypatch, failure, message):
+    parsed = module.load_job(job)
+    parsed.profile.mkdir()
+    database = parsed.profile / "emulebb-rust-metadata.db"
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            CREATE TABLE metadata_schema(schema_id,schema_version);
+            INSERT INTO metadata_schema VALUES ('emulebb.metadata',10000);
+            CREATE TABLE known_files(id,ed2k_hash,size_bytes,aich_root);
+            INSERT INTO known_files VALUES(1,X'aa',5,NULL);
+        """)
+
+    def export_archive(exchange, **kwargs):
+        with closing(sqlite3.connect(exchange.output_manifest)) as db:
+            db.execute("CREATE TABLE recovery_sets(root,size_bytes)")
+        return {"summary": {"recoveryMissingSets": 0, "skippedKnown": 0}}
+
+    calls = []
+
+    def run(command, timeout):
+        calls.append(command[1:3])
+        if calls[-1] == ["import", "prepare-profile"]:
+            if failure == "prepare":
+                raise RuntimeError(message)
+            if failure == "receipt":
+                return {"metadataSchemaVersion": True}
+            if failure == "mismatch":
+                return {"metadataSchemaVersion": 10001}
+            with closing(sqlite3.connect(database)) as db:
+                db.executescript("UPDATE metadata_schema SET schema_version=10001")
+                if failure is None:
+                    db.executescript("""
+                        CREATE TABLE verified_local_content(known_file_id,aich_root_verified);
+                        INSERT INTO verified_local_content VALUES(1,0);
+                        CREATE TABLE verified_local_md4_hashes(known_file_id,part_index,md4_hash);
+                        CREATE TABLE verified_local_aich_hashes(known_file_id,part_index,aich_hash);
+                        CREATE TABLE local_file_instances(path_id,size_bytes,verified_fingerprint,known_file_id);
+                        CREATE TABLE local_paths(id,platform,native_path);
+                        CREATE TABLE aich_recovery_sets(root,size_bytes);
+                    """)
+            return {"metadataSchemaVersion": 10001}
+        baseline = next(parsed.output.glob("*/audit-baseline.sqlite"))
+        with closing(sqlite3.connect(baseline)) as db:
+            assert db.execute("SELECT file_hash FROM content").fetchall() == [(b"\xaa",)]
+        return {"rejectedRecoverySets": 0}
+
+    monkeypatch.setattr(module, "write_exchange", export_archive)
+    monkeypatch.setattr(module, "command_prefix", lambda *a: ["sample-client"])
+    monkeypatch.setattr(module.audit, "run_json", run)
+    for name in ("validate_imported_hashes", "validate_stock_records", "validate_native_bindings", "profile_counts"):
+        monkeypatch.setattr(module.audit, name, lambda *a, **k: {})
+    code, report = module.run_job(parsed)
+
+    assert report["destinationModified"] and not report["networkStarted"]
+    assert calls[0] == ["import", "prepare-profile"]
+    if failure is None:
+        assert code == 0
+        assert calls[1:] == [["import", "profile"]]
+        assert report["auditBaseline"] == {"contentRecords": 1, "pathBindings": 0, "recoverySets": 0}
+    else:
+        assert code == 1
+        assert len(calls) == 1
+        assert message in report["error"]
+        assert "import" not in report and "auditBaseline" not in report
 
 
 @pytest.fixture

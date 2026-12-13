@@ -49,7 +49,11 @@ TRANSFER_FAILURE_PHASES = frozenset({
     "directed-connect", "connect-acknowledgement", "ready", "owned-server-disable-precondition", "owned-server-disable",
     "owned-disabled-row-verification", "preexisting-server-configuration-preservation")})
 ADB_OPERATIONS = frozenset({"shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys", "binary-read", "push", "forward", "install", "device-command"})
-ADB_REASONS = frozenset({"unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied", "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset", "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed"})
+ADB_REASONS = frozenset({
+    "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
+    "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
+    "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed",
+})
 REST_CODES = frozenset({"BAD_REQUEST", "INVALID_ARGUMENT", "NOT_FOUND", "EMULE_ERROR", "INTERNAL_SERVER_ERROR", "UNAUTHORIZED", "FORBIDDEN", "DOWNLOAD_CONFLICT", "unrecognized"})
 REST_CONTEXTS = frozenset({"ed2k-not-configured", "ed2k-disabled", "ed2k-no-server", "vpn-guard-blocked", "client-udp-version", "kad-listener-initialization", "ed2k-listener-bind", "nat-initial-reconcile", "nat-initial-timeout", "local-bind-interface-missing", "server-not-found", "unrecognized"})
 FIXTURE_CODES = frozenset({"inventory-invalid", "inventory-limit", "nonce-invalid", "payload-authority-invalid", "protected-root", "unsafe-directory-type", "directory-redirected", "unknown-contents", "unsafe-entry-type", "entry-changed-before-delete", "entry-delete-failed", "directory-remove-failed"})
@@ -66,7 +70,7 @@ APK_LIFECYCLE_STAGES = frozenset({
     "file-link-webui-confirmation", "screen-off-doze", "case-coverage",
     "all-files-access", "notification-permission", "android-api", "local-network-permission",
     "battery-exemption", "wake-display", "dismiss-keyguard", "launch-main", "wait-stopped",
-    "read-api-key", "validate-api-key",
+    "read-api-key", "validate-api-key", "signed-upgrade",
 })
 APK_LIFECYCLE_FAILURE_CODES = frozenset({
     "adb-command-failed", "command-timeout", "device-locked", "app-not-visible",
@@ -202,7 +206,7 @@ def _admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_
             or value.get("source", {}).get("emulebbRust", {}).get("commit") != source_sha
             or identity.get("sourceRevision") != source_sha
             or not isinstance(identity.get("version"), str) or not identity["version"]
-            or identity.get("channel") not in {"development", "nightly"}
+            or identity.get("channel") not in {"development", "nightly", "stable"}
             or re.fullmatch(r"[0-9a-f]{64}", value.get("signerSha256", "")) is None
             or not isinstance(apk.get("path"), str) or Path(apk["path"]).name != apk["path"]
             or "\\" in apk["path"] or not apk["path"].endswith(".apk")
@@ -366,8 +370,12 @@ def _lifecycle_failure(error: Exception, stage: str, observation: dict) -> dict:
 
 def _safe_adb_failure(value: dict) -> dict:
     """Project only fixed ADB operation, reason and bounded exit category."""
+    # Release admission loads this module directly from the pinned Harness checkout.
+    from .android_adb_failure import APK_INSTALL_REASONS
+
     result = {}
-    for name, allowed in (("operation", ADB_OPERATIONS), ("reason", ADB_REASONS)):
+    reasons = ADB_REASONS.union(APK_INSTALL_REASONS.values())
+    for name, allowed in (("operation", ADB_OPERATIONS), ("reason", reasons)):
         if isinstance(value.get(name), str) and value[name] in allowed:
             result[name] = value[name]
     exit_code = value.get("exitCode")
@@ -512,7 +520,7 @@ def _diagnostic_read(shell, *args) -> str | None:
 
 
 def _startup_routes(shell) -> dict:
-    """Classify framework and kernel main-table evidence without retaining route data."""
+    """Classify framework, main-table and app-UID route lookups without retaining route data."""
     facts = {key: "unavailable" for key in ("frameworkDefault", "kernelIpv4MainDefault", "kernelIpv6MainDefault")}
     connectivity = _diagnostic_read(shell, "dumpsys", "connectivity")
     if connectivity is not None:
@@ -526,6 +534,20 @@ def _startup_routes(shell) -> dict:
                 facts[key] = "absent"
             elif re.search(r"(?m)^default(?:[ \t]|$)", routes):
                 facts[key] = "present"
+    packages = _diagnostic_read(shell, "cmd", "package", "list", "packages", "-U", APPLICATION_ID)
+    if packages is not None:
+        uids = re.findall(r"(?m)^package:" + re.escape(APPLICATION_ID) + r" uid:([1-9][0-9]{0,8})\s*$", packages)
+        if len(uids) == 1:
+            sources = []
+            for reference in ("1.1.1.1", "8.8.8.8"):
+                route = _diagnostic_read(shell, "ip", "-4", "route", "get", reference, "uid", uids[0])
+                matches = re.findall(r"\bsrc ((?:[0-9]{1,3}\.){3}[0-9]{1,3})(?=\s|$)", route or "")
+                if len(matches) == 1:
+                    sources.append(matches[0])
+            if len(sources) == 2:
+                facts["uidIpv4RouteSources"] = "same" if sources[0] == sources[1] else "different"
+            else:
+                facts["uidIpv4RouteSources"] = "one-reported" if sources else "neither-reported"
     return facts
 
 
@@ -988,7 +1010,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
              peer_payload: dict | None = None, rust_source: Path | None = None,
              adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False,
              universal_api28: bool = False, expected_runtime_abi: str = "x86_64",
-             exercise_apk36_recovery: bool = False) -> dict:
+             exercise_apk36_recovery: bool = False, upgrade_to: dict | None = None,
+             upgrade_stage=None) -> dict:
     """Install and exercise the actual APK through its normal UI and loopback REST.
 
     The caller owns a fresh disposable guest. Long screen-off observation is an
@@ -1001,6 +1024,10 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         raise ValueError("Universal APK exercise requires an admitted signed API 28 APK and its selected runtime ABI")
     if not universal_api28 and payload.get("minSdk") == 28:
         raise ValueError("API 28 APK exercise requires the explicit universal production contract")
+    if upgrade_to is not None and (not universal_api28 or soak_seconds or exercise_apk36_recovery
+                                   or peer_payload is None or rust_source is None or adb is None or child is None
+                                   or upgrade_stage is None):
+        raise ValueError("Signed profile upgrade requires the disposable universal APK guest and an admitted peer")
     cases = []
     result = {"schema": "emulebb.android.apk-lifecycle/1", "status": "failed",
               "apkSha256": payload["apk"]["sha256"], "sourceRevision": payload["buildIdentity"]["sourceRevision"],
@@ -1253,10 +1280,11 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         setup_stage = "wait-stopped"
         # These are the verified producer and boot inputs carried into the
         # isolated emulator container by Builder.
+        channel = payload["buildIdentity"]["channel"]
         use_focused_window = (api == 36 and universal_api28 and expected_runtime_abi == "x86_64"
                               and payload.get("origin") == "github-actions"
-                              and payload["buildIdentity"]["channel"] == "nightly")
-        if exercise_apk36_recovery and not use_focused_window:
+                              and channel in {"nightly", "stable"})
+        if exercise_apk36_recovery and (not use_focused_window or channel != "nightly"):
             raise RuntimeError("Recovery replay requires the hosted API 36 Nightly proof inputs")
 
         def wait_initial_state(expected):
@@ -1312,6 +1340,27 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         if status != 200 or b"<html" not in body.lower():
             raise RuntimeError("APK must serve the bundled WebUI")
         passed("bundled-webui")
+        if upgrade_to is not None:
+            from .android_apk_upgrade import exercise_signed_upgrade
+
+            def stop_upgrade_service():
+                reopen()
+                click("stop_service")
+                wait_state("Stopped")
+                assert_listener_stopped()
+
+            def start_upgrade_service():
+                reopen()
+                wait_state("Stopped")
+                click("start_service")
+                wait_state("Running")
+
+            setup_stage = "signed-upgrade"
+            result["profileUpgrade"] = exercise_signed_upgrade(command, payload, upgrade_to, port=port,
+                api_key=key, report_dir=report_dir, peer=peer_payload, adb=adb, child=child, rust_source=rust_source,
+                start_service=start_upgrade_service, stop_service=stop_upgrade_service, set_stage=upgrade_stage)
+            result["status"] = "passed"
+            return result
         setup_stage = "graceful-stop"
         click("stop_service")
         wait_state("Stopped")

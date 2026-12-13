@@ -42,6 +42,7 @@ class RustRestFailure(RuntimeError):
         text = str(value.get("message", "")).lower() if isinstance(value, dict) else ""
         contexts = (("ed2k network is not configured", "ed2k-not-configured"),
             ("ed2k connect requires at least one configured server", "ed2k-no-server"),
+            ("p2p has no admitted local route", "p2p-route-unavailable"),
             ("blocked by vpn guard", "vpn-guard-blocked"),
             ("failed to configure the local ed2k client-udp version", "client-udp-version"),
             ("failed to initialize kad runtime for ed2k listener", "kad-listener-initialization"),

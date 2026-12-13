@@ -107,7 +107,7 @@ def _hosted_workflow() -> dict[str, str]:
 
 
 def _archive(target: str, package: Input, manifest_sha: str, source: str,
-             hosted_workflow: dict[str, str] | None = None) -> tuple[dict, Input, Input]:
+             hosted_workflow: dict[str, str] | None = None, channel: str = "nightly") -> tuple[dict, Input, Input]:
     manifest = Input.read([str(package.path) + ".manifest.json", manifest_sha])
     data = json.loads(manifest.path.read_bytes())
     version = data["version"]
@@ -125,12 +125,20 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str,
         if (data.get("origin"), data.get("channel")) != ("local-development", "development"):
             raise ValueError("Replay package must have a local development origin and channel")
     else:
-        tagged_source = re.search(r"\.nightly\.\d{8}\.g([0-9a-f]{7,40})$", version)
-        if (target not in {"s390x", "loong64"} or data.get("origin") != "github-actions" or data.get("channel") != "nightly"
-                or data.get("workflow") != hosted_workflow or tagged_source is None
-                or not source.startswith(tagged_source[1])):
-            raise ValueError("Hosted replay requires the exact Nightly archive from this workflow run and attempt")
+        if (target not in {"s390x", "loong64"} or data.get("origin") != "github-actions" or data.get("channel") != channel
+                or data.get("workflow") != hosted_workflow
+                or not hosted_release_version(version, channel, source, hosted_workflow)):
+            raise ValueError("Hosted replay requires the exact release archive from this workflow run and attempt")
     return data, manifest, Input.read([str(package.path.with_name(sbom_name)), data["sbomSha256"]])
+
+
+def hosted_release_version(version: str, channel: str, source: str, workflow: dict[str, str]) -> bool:
+    """Bind portable guest inputs to the independently selected release channel."""
+    if channel == "stable":
+        return (re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) is not None
+                and workflow.get("repository") == "emulebb/emulebb-rust" and workflow.get("workflowSha") == source)
+    match = re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?[.-]nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
+    return channel == "nightly" and match is not None and source.startswith(match[1])
 
 
 def _s390x_template(debs: Path, contract: Input, directory: Path) -> dict[str, Path]:
@@ -266,6 +274,7 @@ def main() -> None:
         parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--native-debs", type=Path, help="Pinned Ubuntu tool closure for the checked-in IBM Z template")
     parser.add_argument("--hosted-run", action="store_true", help="Require provenance from this exact GitHub Actions attempt")
+    parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly", help="Expected hosted release channel")
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--harness-sha", required=True)
@@ -289,7 +298,9 @@ def main() -> None:
         parser.error("Use a fresh ISO outside sources and a fresh receipt under the workspace output root")
     package, rust_git, harness_git = Input.read(args.package), Input.read(args.rust_git), Input.read(args.harness_git)
     workflow = _hosted_workflow() if args.hosted_run else None
-    archive, manifest, sbom = _archive(args.target, package, args.manifest_sha256, args.source_sha, workflow)
+    if args.channel == "stable" and not args.hosted_run:
+        parser.error("Stable portable replay requires the exact hosted release workflow")
+    archive, manifest, sbom = _archive(args.target, package, args.manifest_sha256, args.source_sha, workflow, args.channel)
     with TemporaryDirectory(dir=output.parent, prefix="portable-replay-") as scratch:
         directory = Path(scratch)
         if fresh_s390x:

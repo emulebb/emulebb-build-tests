@@ -18,6 +18,10 @@ import zlib
 MAX_RECEIPT_BYTES = 4 * 1024**2
 MAX_CONSOLE_BYTES = 64 * 1024**2
 MAX_CHUNKS = 10_000
+FREEBSD_NATIVE_TARGET = "freebsd-arm64-native"
+FREEBSD_NATIVE_TARGETS = {FREEBSD_NATIVE_TARGET: ("arm64", "aarch64"), "freebsd-x64-native": ("x64", "amd64")}
+FREEBSD_UPGRADE_BASELINE_SOURCE = "808e0c0191e73ca32bcb9abedbdd37c747152968"
+FREEBSD_UPGRADE_BASELINE_VERSION = "0.1.0-beta.2.nightly.20261210.g808e0c01"
 # A new OSC can interrupt the previous one on the guest console. Stop at its
 # opener so the next match removes it without consuming the kernel line.
 TERMINAL_CODES = re.compile(
@@ -136,29 +140,42 @@ def _terminal_marker(console: bytes, marker: bytes, prefix: bytes = b"") -> int 
 def read_serial_evidence(target: str, console: bytes) -> dict:
     """Report serial facts independently of the host's exit and cold disk checks."""
     clean = _clean_console(console)
+    details = {}
     if target == "i686":
         report = _read_i686_receipt(clean)
         guest_exit = _terminal_marker(clean, b"EMULEBB_I686_ARTIFACT_PROBE_EXIT=", I686_PREFIX)
-    elif target == "freebsd-arm64":
-        receipts = re.findall(rb"^EMULEBB_FREEBSD_ARM64_RUNTIME_RECEIPT ([^\r\n]*)\r?$", clean, re.M)
+    elif target == "freebsd-arm64" or target in FREEBSD_NATIVE_TARGETS:
+        architecture = FREEBSD_NATIVE_TARGETS.get(target, ("arm64", "aarch64"))[0]
+        marker = f"EMULEBB_FREEBSD_{architecture.upper()}_RUNTIME_".encode("ascii")
+        receipts = re.findall(rb"^" + marker + rb"RECEIPT ([^\r\n]*)\r?$", clean, re.M)
         if len(receipts) > 1 or (receipts and len(receipts[0]) > MAX_RECEIPT_BYTES):
             raise ValueError("Invalid FreeBSD guest receipt")
         report = _object(receipts[0]) if receipts else None
-        guest_exit = _terminal_marker(clean, b"EMULEBB_FREEBSD_ARM64_RUNTIME_EXIT_")
+        guest_exit = _terminal_marker(clean, marker + b"EXIT_")
+        stage = re.findall(rb"^" + marker + rb"STAGE ([a-z]+)\r?$", clean, re.M)
+        if len(stage) == 1 and stage[0] in {
+            b"integrity", b"disks", b"materialize", b"toolchain", b"package", b"network", b"transfer",
+            b"upgrade", b"remove", b"return", b"complete",
+        }:
+            details["guestStage"] = stage[0].decode("ascii")
+            if stage[0] == b"upgrade":
+                steps = re.findall(rb"^" + marker + rb"UPGRADE_STEP ([a-z-]{1,24})\r?$", clean, re.M)
+                if steps:
+                    details["guestUpgradeStep"] = steps[-1].decode("ascii")
     else:
         profile = PROFILES[target]
         report = read_framed_receipt(console, profile)
         guest_exit = _terminal_marker(clean, profile.exit_marker, profile.prefix)
     powered_down = bool(LINUX_POWEROFF.search(clean) or SYSTEMD_POWEROFF.search(clean))
-    if target == "freebsd-arm64":
+    if target == "freebsd-arm64" or target in FREEBSD_NATIVE_TARGETS:
         powered_down = bool(re.search(rb"^All buffers synced\.\r?$", clean, re.M))
     return {"target": target, "serialSha256": hashlib.sha256(console).hexdigest(),
-            "guestExit": guest_exit, "shutdownMarker": powered_down, "guestReport": report}
+            "guestExit": guest_exit, "shutdownMarker": powered_down, "guestReport": report, **details}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=[*PROFILES, "i686", "freebsd-arm64"])
+    parser.add_argument("target", choices=[*PROFILES, "i686", "freebsd-arm64", *FREEBSD_NATIVE_TARGETS])
     parser.add_argument("console", type=Path)
     args = parser.parse_args()
     with args.console.open("rb") as stream:
