@@ -50,7 +50,7 @@ _BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(OK|MISSING)\r?\n", re.M)
 _BASE_MACHINE = re.compile(rb"^\r?EMULEBB_NETBSD_MACHINE (aarch64|x86_64)\r?\n", re.M)
 _BASE_CAPACITY = re.compile(rb"^\r?EMULEBB_NETBSD_ROOT_KIB (-?[0-9]{1,12}|unavailable)\r?\n", re.M)
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
-_ONLINE_CPUS = re.compile(rb"^\r?EMULEBB_NETBSD_ONLINE_CPUS ([1-9][0-9]?)\r?$", re.M)
+_ONLINE_CPUS = re.compile(rb"^\r?EMULEBB_NETBSD_ONLINE_CPUS ([1-9][0-9]?|unavailable)\r?\n", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
 _BUILD_BYTES = 32 * 1024**3
 _BUILD_RESULT = re.compile(
@@ -336,9 +336,14 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                     "rootAvailableKiB": None if free[1] == b"unavailable" else int(free[1])}
             if arm_toolchain:
                 after = len(console.raw)
-                console.serial.sendall(b'echo EMULEBB_NETBSD_ONLINE_CPUS "$(sysctl -n hw.ncpuonline)"\r')
+                console.serial.sendall(
+                    b'value=$(/sbin/sysctl -n hw.ncpuonline 2>/dev/null) && test -n "$value" || value=unavailable; '
+                    b'printf "\\nEMULEBB_NETBSD_ONLINE_CPUS %s\\n" "$value"\r'
+                )
                 online = _ONLINE_CPUS.search(_wait_for_guest_stage(
                     console, _ONLINE_CPUS, base_deadline, "online-cpus", after=after))
+                if online[1] == b"unavailable":
+                    raise RuntimeError("NetBSD ARM64 could not read the online CPU count from sysctl")
                 base.update(configuredCpus=cpu_count, onlineCpus=int(online[1]))
                 if arm_source and base["onlineCpus"] != cpu_count:
                     raise RuntimeError("NetBSD ARM64 package build did not have all assigned CPUs online")
@@ -445,7 +450,8 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "buildDiagnostic": build[1].decode("ascii") if build is not None else None,
         "cargoTimeoutProgress": _cargo_progress(trace),
         "nativeBuildStage": build_stages[-1].decode("ascii") if build_stages else None,
-        "onlineCpus": int(online[1]) if online is not None else None,
+        "onlineCpus": int(online[1]) if online is not None and online[1] != b"unavailable" else None,
+        "onlineCpuProbeUnavailable": online is not None and online[1] == b"unavailable",
         "nativeUpgradeStage": _last_upgrade_stage(trace),
         "nativeUpgradeFailure": _last_upgrade_failure(trace),
         "failedGuestStage": failed_stage[1] if failed_stage is not None else None,
