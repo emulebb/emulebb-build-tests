@@ -153,13 +153,15 @@ def test_guest_receipt_admits_bounded_build_script_failures(diagnostic):
 
 
 def test_netbsd_source_build_deadline_matches_the_arm64_workflow():
-    from emule_test_harness.netbsd_guest_boot import _CARGO_PROGRESS, _probe_deadline_limit
+    from emule_test_harness.netbsd_guest_boot import _probe_deadline_limit
 
     assert _probe_deadline_limit("arm64", True) == 20_100
     assert _probe_deadline_limit("x64", True) == 7200
     marker = b"EMULEBB_BSD_CARGO_PROGRESS 125 603 aws-lc-sys"
-    assert _CARGO_PROGRESS.search(marker + b"\r\n").groups() == (b"125", b"603", b"aws-lc-sys")
-    assert _CARGO_PROGRESS.search(marker + b" /private/target\r\n") is None
+    assert openbsd_installer._cargo_progress(marker + b"\r\n") == {
+        "compilerArtifactEvents": 125, "secondsSinceOutput": 603, "lastStartedCrate": "aws-lc-sys",
+    }
+    assert openbsd_installer._cargo_progress(marker + b" /private/target\r\n") is None
 
 
 @pytest.mark.parametrize("accelerator,cpu", [("kvm", "host"), ("tcg", "cortex-a72")])

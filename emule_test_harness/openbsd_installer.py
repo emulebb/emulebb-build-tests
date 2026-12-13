@@ -55,6 +55,9 @@ _BUILD_DIAGNOSTIC = re.compile(
     rb"library lib[a-zA-Z0-9_+.-]{1,93}))\r?\n", re.M,
 )
 _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)\r?\n", re.M)
+_CARGO_PROGRESS = re.compile(
+    rb"^\r?EMULEBB_BSD_CARGO_PROGRESS ([0-9]{1,5}) ([0-9]{1,5}) ([A-Za-z0-9_-]{1,72})\r?$", re.M,
+)
 _UPGRADE_STAGE = re.compile(
     rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|openapi-contract|p2p-(?:loopback|route)|"
     rb"package-authority|package-manager-(?:delete|add|check)|installed-daemon-identity|"
@@ -403,10 +406,13 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
 
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
                         deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None,
-                        architecture: str = "x64", firmware: tuple[Input, Path] | None = None) -> dict:
+                        architecture: str = "x64", firmware: tuple[Input, Path] | None = None,
+                        compile_probe: bool = False) -> dict:
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
+    if compile_probe and (architecture != "arm64" or not source_digest):
+        raise ValueError("The OpenBSD compile probe requires ARM64 and admitted package source inputs")
     if source_digest:
         maximum_seconds = 20_100 if architecture == "arm64" else 7_200
     else:
@@ -458,7 +464,9 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     raise RuntimeError(f"OpenBSD native toolchain returned {observed}")
                 if source_digest is not None:
                     after = len(console.raw)
-                    console.serial.sendall(f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}\r".encode("ascii"))
+                    compile_option = " --compile-probe" if compile_probe else ""
+                    console.serial.sendall(
+                        f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option}\r".encode("ascii"))
                     trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after)
                     compiled = _BUILD_RESULT.search(trace)
                     if compiled[5] is not None:
@@ -511,6 +519,14 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 raise InstallerCleanupError("OpenBSD first boot overlay could not be retired") from error
 
 
+def _cargo_progress(trace: bytes) -> dict | None:
+    match = _CARGO_PROGRESS.search(trace)
+    if match is None:
+        return None
+    return {"compilerArtifactEvents": int(match[1]), "secondsSinceOutput": int(match[2]),
+            "lastStartedCrate": match[3].decode("ascii")}
+
+
 def _record_failure(directory: Path, failure: Exception) -> None:
     path = directory / "serial.log"
     with path.open("rb") as stream:
@@ -537,6 +553,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     diagnostic = _BUILD_DIAGNOSTIC.search(trace)
     if diagnostic is not None:
         known["buildDiagnostic"] = diagnostic[1].decode("ascii")
+    cargo_progress = _cargo_progress(trace)
+    if cargo_progress is not None:
+        known["cargoTimeoutProgress"] = cargo_progress
     data_limit = re.search(rb"^\r?EMULEBB_OPENBSD_DATA_LIMIT_KIB ([1-9][0-9]{0,10}|unlimited)\r?$", trace, re.M)
     if data_limit is not None:
         known["compilerDataLimitKiB"] = data_limit[1].decode("ascii")
@@ -588,6 +607,7 @@ def main() -> None:
     parser.add_argument("--firmware-code", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--firmware-vars", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--with-toolchain", nargs=4, metavar=("ISO", "SHA256", "RECEIPT", "SHA256"))
+    parser.add_argument("--compile-probe", action="store_true", help="Limit the package Cargo probe to 30 minutes.")
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -612,6 +632,8 @@ def main() -> None:
             raise ValueError("Select the pinned qemu-img together with the OpenBSD disk")
         if args.installed and args.install_disk:
             raise ValueError("Select one OpenBSD disk operation")
+        if args.compile_probe and (not args.installed or not args.with_toolchain):
+            raise ValueError("An OpenBSD compile probe requires an installed disk and source toolchain media")
         if args.install_capacity_gib != 32 and not args.install_disk:
             raise ValueError("The selected capacity applies to a fresh installation disk")
         toolchain = None
@@ -652,7 +674,7 @@ def main() -> None:
                     base = Input.read([str(disk), receipt["diskSha256"]])
                     result = boot_installed_disk(qemu, image, base, directory, lease, deadline_seconds=args.deadline_seconds,
                                                  accelerator=args.accelerator, toolchain=toolchain,
-                                                 architecture=architecture, firmware=firmware)
+                                                 architecture=architecture, firmware=firmware, compile_probe=args.compile_probe)
                 else:
                     path = volume / f"bsd-release-media/openbsd-{architecture}/install80.iso"
                     if path.resolve() != path:
