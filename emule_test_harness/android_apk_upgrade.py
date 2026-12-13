@@ -48,7 +48,8 @@ def require_upgrade_pair(baseline: dict, candidate: dict) -> None:
 def _capture_profile(guest: OwnedAndroidSnapshot, source: str, destination: Path) -> tuple[int, str, dict]:
     """Read one stopped profile or migration backup without exposing private bytes in ADB output."""
     destination.mkdir(mode=0o700)
-    for name in (DATABASE, BOOTSTRAP, DATABASE + "-wal", DATABASE + "-shm"):
+    sidecars = (DATABASE + "-wal", DATABASE + "-shm")
+    for name in (DATABASE, BOOTSTRAP, *sidecars):
         remote = f"{source}/{name}"
         size = guest.command(*PREFIX, "shell", "stat", "-c", "%s", remote, check=False)
         if not size and name.endswith(("-wal", "-shm")):
@@ -59,6 +60,10 @@ def _capture_profile(guest: OwnedAndroidSnapshot, source: str, destination: Path
         if (destination / name).stat().st_size != int(size):
             raise RuntimeError("Stopped Android profile file changed during readback")
     database = (destination / DATABASE).as_uri() + "?mode=ro"
+    # A standalone SQLite snapshot can retain a WAL-mode header. Inspect the
+    # sealed local copy without creating sidecars that would change the restore.
+    if not any((destination / name).exists() for name in sidecars):
+        database += "&immutable=1"
     with closing(sqlite3.connect(database, uri=True)) as db:
         schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
         profile, = db.execute("SELECT uuid FROM profile").fetchone()

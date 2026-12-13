@@ -1,6 +1,10 @@
 """Exercise admission and version-scoped bootstrap readback for APK upgrades."""
 
 import copy
+from contextlib import closing
+from pathlib import Path
+import shutil
+import sqlite3
 
 import pytest
 
@@ -10,11 +14,44 @@ from emule_test_harness.android_apk_lifecycle import _lifecycle_failure
 from emule_test_harness.android_apk_upgrade import (
     APPLICATION_ID,
     BOOTSTRAP,
+    DATABASE,
     PRIVATE,
     _bootstrap,
+    _capture_profile,
     _verify_migration_bootstrap,
     require_upgrade_pair,
 )
+
+
+def test_migration_snapshot_readback_preserves_the_standalone_restore_files(tmp_path):
+    guest_backup = tmp_path / "guest-backup"
+    guest_backup.mkdir()
+    with closing(sqlite3.connect(tmp_path / "profile.db")) as source:
+        source.execute("PRAGMA journal_mode=WAL")
+        source.executescript(
+            "CREATE TABLE metadata_schema (schema_version INTEGER); INSERT INTO metadata_schema VALUES (147);"
+            "CREATE TABLE profile (uuid TEXT); INSERT INTO profile VALUES ('profile-fixture');"
+            "CREATE TABLE app_settings (overrides_json TEXT); INSERT INTO app_settings VALUES ('{}');"
+        )
+        with closing(sqlite3.connect(guest_backup / DATABASE)) as target:
+            source.backup(target)
+            assert target.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    (guest_backup / BOOTSTRAP).write_bytes(b"[rest]\n")
+    assert {file.name for file in guest_backup.iterdir()} == {DATABASE, BOOTSTRAP}
+
+    class Guest:
+        @staticmethod
+        def command(*arguments, **kwargs):
+            if "stat" in arguments:
+                source = guest_backup / Path(arguments[-1]).name
+                return str(source.stat().st_size) if source.exists() else ""
+            assert "pull" in arguments
+            shutil.copyfile(guest_backup / Path(arguments[-2]).name, arguments[-1])
+
+    captured = tmp_path / "captured"
+    assert _capture_profile(Guest(), "/guest/backup", captured) == (147, "profile-fixture", {})
+    assert {file.name for file in captured.iterdir()} == {DATABASE, BOOTSTRAP}
+    assert (captured / DATABASE).read_bytes() == (guest_backup / DATABASE).read_bytes()
 
 
 def test_upgrade_install_failure_keeps_only_the_fixed_package_manager_reason():
