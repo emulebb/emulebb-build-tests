@@ -21,6 +21,151 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_upgrade_rollback_restores_exact_private_bootstrap(tmp_path):
+    profile, backup, retired = (tmp_path / name for name in ("profile", "backup", "retired"))
+    profile.mkdir()
+    backup.mkdir()
+    metadata = smoke.rust_metadata.RUST_PROFILE_METADATA_FILE
+    settings = smoke.rust_client.RUST_PROFILE_SETTINGS_FILE
+    old_settings = b'[rest]\r\napi_key = "fixture key"\r\n'
+    (profile / settings).write_bytes(b"new bootstrap")
+    (profile / metadata).write_bytes(b"new database")
+    (profile / (metadata + "-wal")).write_bytes(b"new sidecar")
+    (backup / settings).write_bytes(old_settings)
+    (backup / metadata).write_bytes(b"old database")
+
+    smoke._restore_upgrade_profile(profile, backup, retired)
+
+    assert (profile / settings).read_bytes() == old_settings
+    assert (profile / metadata).read_bytes() == b"old database"
+    if os.name == "posix":
+        assert stat.S_IMODE((profile / settings).stat().st_mode) == 0o600
+    assert (retired / settings).read_bytes() == b"new bootstrap"
+    assert (retired / (metadata + "-wal")).read_bytes() == b"new sidecar"
+    assert not (profile / (metadata + "-wal")).exists()
+
+
+def test_upgrade_checks_the_seeded_verified_part_after_sidecar_refresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(smoke.rust_metadata, "ED2K_PART_SIZE", 5)
+    seed = tmp_path / "seed.bin"
+    seed.write_bytes(b"abcde123")
+    root = tmp_path / "transfers"
+    root.mkdir()
+    pieces = root / "2-marker" / "pieces.bin"
+    pieces.parent.mkdir()
+    other = root / "1-history" / "pieces.bin"
+    other.parent.mkdir()
+    other.write_bytes(b"earlier completed transfer")
+    pieces.write_bytes(b"\0\0\0\0\0" + b"123")
+    (root / "resume.json").write_text("rewritten bookkeeping", encoding="utf-8")
+    payload = {"path": str(seed), "sizeBytes": 8}
+    checkpoint = {"verifiedPartIndices": [1], "verifiedBytes": 3}
+    assert smoke._verify_stored_partial(root, "2", payload, checkpoint) == pieces
+    pieces.write_bytes(b"\0\0\0\0\0" + b"124")
+    with pytest.raises(RuntimeError, match="verified range"):
+        smoke._verify_stored_partial(root, "2", payload, checkpoint)
+
+
+def test_windows_zip_upgrade_replaces_only_program_files(tmp_path):
+    root = tmp_path / "active"
+    root.mkdir()
+    (root / "webui").mkdir()
+    obsolete = root / "webui" / "obsolete.js"
+    obsolete.write_bytes(b"old WebUI")
+    protected = ("emulebb-rust-settings.toml", "emulebb-rust-metadata.db", "incoming/fixture.bin", "temp/partial")
+    for name in protected:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"current user bytes")
+    package = tmp_path / "update.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        for name in protected:
+            archive.writestr(f"emulebb-rust/{name}", "archive content")
+        archive.writestr("emulebb-rust/emulebb-rust.exe", "new executable")
+        archive.writestr("emulebb-rust/webui/index.html", "new WebUI")
+    assert smoke._replace_windows_program(package, root).read_bytes() == b"new executable"
+    assert (root / "webui" / "index.html").read_bytes() == b"new WebUI"
+    assert not obsolete.exists()
+    for name in protected:
+        assert (root / name).read_bytes() == b"current user bytes"
+
+
+def test_windows_zip_upgrade_requires_the_kept_partial_job(monkeypatch):
+    before = {"partsTotal": 2, "verifiedPartIndices": [0], "verifiedBytes": 42,
+              "state": "stopped", "intent": "stopped"}
+    monkeypatch.setattr(smoke, "_read_partial_snapshot", lambda *args: before)
+    assert smoke._verify_upgrade_partial("http://127.0.0.1:20017", "1", "a" * 32, {"sizeBytes": 84}, before) == before
+    monkeypatch.setattr(smoke, "_read_partial_snapshot", lambda *args: None)
+    with pytest.raises(RuntimeError, match="did not retain"):
+        smoke._verify_upgrade_partial("http://127.0.0.1:20017", "1", "a" * 32, {"sizeBytes": 84}, before)
+
+
+@pytest.mark.parametrize("wrong_baseline", [False, True])
+@pytest.mark.parametrize("os_name", ["windows", "linux"])
+def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, monkeypatch, wrong_baseline, os_name):
+    from emule_test_harness import paths
+
+    source, old_source = tmp_path / "source", tmp_path / "old-source"
+    source.mkdir()
+    old_source.mkdir()
+    old_zip = tmp_path / "old.zip"
+    old_zip.write_bytes(b"baseline package")
+    old_digest = smoke.file_sha256(old_zip)
+    windows = os_name == "windows"
+    target = tmp_path / ("emulebb-rust-v0.1.0-windows-x64.zip" if windows else
+                         "emulebb-rust-v0.1.0-linux-amd64-musl.tar.zst")
+    target.write_bytes(b"target package")
+    target_manifest = target.with_name(target.name + ".manifest.json")
+    target_manifest.write_text("manifest", encoding="utf-8")
+    current_revision, old_revision, harness = "a" * 40, "b" * 40, "c" * 40
+    revisions = {source: current_revision, old_source: old_revision, smoke.REPO_ROOT: harness}
+    monkeypatch.setattr(paths, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(smoke.sys, "platform", "win32" if windows else "linux")
+    monkeypatch.setattr(smoke.platform, "system", lambda: os_name.capitalize())
+    monkeypatch.setattr(smoke.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(smoke, "_windows_host_identity", lambda: {"nativeMachine": 0x8664})
+    monkeypatch.setattr(smoke, "require_clean_git_source",
+                        lambda path, **kwargs: SimpleNamespace(revision=revisions[path]))
+
+    def verify(asset, source_sha, version, target_triple):
+        triple = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-musl"
+        assert (asset, source_sha, version, target_triple) == (target, current_revision, "0.1.0", triple)
+        return {"sha256": smoke.file_sha256(asset), "sbomSha256": "d" * 64}
+
+    def run(asset, scratch, **inputs):
+        assert asset == target and scratch.is_relative_to(tmp_path)
+        assert (inputs["old_package"], inputs["old_sha256"], inputs["old_revision"]) == (old_zip, old_digest, old_revision)
+        assert inputs["replace_program"] is (smoke._replace_windows_program if windows else smoke._replace_linux_program)
+        return {"status": "passed", "appVersion": "0.1.0", "appBuild": "release", "appPlatform": "x64",
+                "appChannel": "stable", "appSourceRevision": current_revision}
+
+    monkeypatch.setattr(smoke, "_verify_package_manifest", verify)
+    monkeypatch.setattr(smoke, "_smoke_portable_upgrade", run)
+    report = tmp_path / "upgrade.json"
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", "0.1.0",
+        "--target-os", os_name, "--platform", "x64", "--expected-channel", "stable",
+        "--expected-source-sha", current_revision, "--rust-repo", str(source), "--report-path", str(report),
+        "--expected-harness-sha", harness,
+        "--upgrade-from-windows-zip" if windows else "--upgrade-from-linux-archive", str(old_zip),
+        "--upgrade-from-rust-repo", str(old_source),
+        "--upgrade-from-sha256", "e" * 64 if wrong_baseline else old_digest,
+        *([] if windows else ["--linux-libc", "musl"]),
+    ])
+    if wrong_baseline:
+        with pytest.raises(SystemExit) as failure:
+            smoke.main()
+        assert failure.value.code == 2
+        assert not report.exists()
+        return
+    assert smoke.main() == 0
+    evidence = json.loads(report.read_text(encoding="utf-8"))
+    assert evidence["schema"] == f"emulebb.rust.{os_name}-profile-upgrade/1"
+    assert evidence["guestClass"] == f"{os_name}-x64"
+    assert evidence["harnessSha"] == harness and evidence["runtimeExecution"] == "native"
+    assert evidence["results"][0]["assetSha256"] == smoke.file_sha256(target)
+
+
 def test_stalled_source_diagnostics_capture_only_bounded_fixture_state(monkeypatch):
     calls = []
 
@@ -512,11 +657,13 @@ def test_parallel_read_retries_only_recorded_typed_admission_pressure(monkeypatc
     ("success", 1), ("busy-success", 2), ("busy-exhausted", 5),
     ("commit-unknown", 1), ("storage", 1), ("wrong-hash", 1),
 ])
-def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, outcome, expected_calls):
+@pytest.mark.parametrize("intent", ["started", "stopped"])
+def test_download_create_retries_only_busy_for_the_same_download(monkeypatch, outcome, expected_calls, intent):
     attempts, delays, calls = [], [], []
     file_hash = "a" * 32
-    body = {"source": {"type": "ed2k-link", "link": f"ed2k://|file|test.bin|1024|{file_hash}|/"},
-            "intent": "stopped"}
+    link = f"ed2k://|file|test.bin|1024|{file_hash}|/"
+    body = {"source": {"type": "ed2k-link", "link": link}, "intent": intent}
+    url = "http://127.0.0.1"
     monkeypatch.setattr(smoke.time, "sleep", delays.append)
 
     def request(base_url, method, path, key, request_body, *, expected_statuses):
@@ -533,15 +680,23 @@ def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, ou
                                     detail=json.dumps({"error": {"code": code}}))
 
     monkeypatch.setattr(smoke, "request_json", request)
+
+    def create():
+        if intent == "started":
+            return smoke._admit_direct_download(url, link, file_hash)
+        return smoke._create_download_job(url, body, file_hash=file_hash, attempts=attempts)
+
     if outcome in ("success", "busy-success"):
-        assert smoke._create_parallel_job("http://127.0.0.1", body, file_hash=file_hash, attempts=attempts) == "7"
-        assert attempts[-1]["id"] == "7"
+        assert create() == "7"
+        if intent == "stopped":
+            assert attempts[-1]["id"] == "7"
     else:
         with pytest.raises(RuntimeError if outcome == "wrong-hash" else smoke.RustRestFailure):
-            smoke._create_parallel_job("http://127.0.0.1", body, file_hash=file_hash, attempts=attempts)
+            create()
     assert calls == [(201,)] + [(200, 201)] * (expected_calls - 1)
-    assert [receipt["attempt"] for receipt in attempts] == list(range(1, expected_calls + 1))
-    assert all(receipt["hash"] == file_hash for receipt in attempts)
+    if intent == "stopped":
+        assert [receipt["attempt"] for receipt in attempts] == list(range(1, expected_calls + 1))
+        assert all(receipt["hash"] == file_hash for receipt in attempts)
     assert delays == [0.25 * 2 ** index for index in range(expected_calls - 1)]
 
 
@@ -677,8 +832,9 @@ def ownership_contenders(monkeypatch):
         temporary.cleanup()
 
 
-def test_busy_profile_contenders_require_specific_failure_and_preserve_fixture(ownership_contenders):
+def test_busy_profile_contenders_require_specific_failure_and_preserve_fixture(ownership_contenders, monkeypatch):
     profile, bootstrap, state, tmp_path = ownership_contenders
+    monkeypatch.delenv("EMULEBB_WORKSPACE_OUTPUT_ROOT", raising=False)
     before = bootstrap.read_bytes()
     result = smoke._reject_offline_profile_writers(tmp_path / "daemon", profile, "http://127.0.0.1:4711", tmp_path)
     assert len(result) == 4 and all(item["profileBusy"] for item in result)
@@ -1635,12 +1791,16 @@ def test_parallel_resources_preserve_budget_and_fixed_burst_contract(fault):
         assert peaks["chargedActive"] == 20
 
 
-@pytest.mark.parametrize("fault", [None, "wrong-source", "corrupt-sbom", "stem-manifest", "wrong-cpu", "changed-during-smoke",
-                                  "dirty-harness-before", "dirty-harness-during", "harness-head-change",
-                                  "wrong-runtime-source", "wrong-runtime-channel", "capture-ok",
-                                  "capture-tampered", "capture-not-created"])
-def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(monkeypatch, tmp_path, capsys, fault):
-    version = "0.1.0-beta.2"
+@pytest.mark.parametrize(("channel", "fault"), [
+    *[("nightly", fault) for fault in (
+        None, "wrong-source", "corrupt-sbom", "stem-manifest", "wrong-cpu", "changed-during-smoke",
+        "dirty-harness-before", "dirty-harness-during", "harness-head-change", "wrong-runtime-source",
+        "wrong-runtime-channel", "capture-ok", "capture-tampered", "capture-not-created")],
+    ("stable", None), ("stable", "wrong-runtime-channel"),
+])
+def test_main_binds_every_native_package_before_launch_and_retains_exact_source_proof(
+        monkeypatch, tmp_path, capsys, channel, fault):
+    version = "0.1.0" if channel == "stable" else "0.1.0-beta.2"
     asset = tmp_path / f"emulebb-rust-v{version}-windows-x64.zip"
     asset.write_bytes(b"synthetic Windows package")
     sbom = tmp_path / "package.spdx.json"
@@ -1660,7 +1820,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     capture = fault is not None and fault.startswith("capture-")
     def probe(*args, **kwargs):
         assert kwargs["expected_identity"] == {"version": version, "build": "release", "platform": "x64",
-                                               "channel": "nightly", "sourceRevision": "a" * 40}
+                                               "channel": channel, "sourceRevision": "a" * 40}
         launches.append(args)
         if fault == "changed-during-smoke":
             asset.write_bytes(b"new package from another operation")
@@ -1668,7 +1828,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
             manifest_path.write_text(json.dumps(manifest))
         result = {"status": "passed", "appVersion": version, "appBuild": "release",
                 "appPlatform": "arm64" if fault == "wrong-cpu" else "x64",
-                "appChannel": "candidate" if fault == "wrong-runtime-channel" else "nightly",
+                "appChannel": "beta" if fault == "wrong-runtime-channel" else channel,
                 "appSourceRevision": ("b" if fault == "wrong-runtime-source" else "a") * 40}
         if capture:
             image = kwargs["public_capture_path"]
@@ -1703,7 +1863,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     monkeypatch.setattr(smoke.sys, "argv", ["smoke-rust-release-package.py", "--release-dir", str(tmp_path),
                                            "--release-version", version, "--rust-repo", str(tmp_path),
                                            "--target-os", "windows", "--platform", "x64",
-                                           "--expected-source-sha", "a" * 40, "--expected-channel", "nightly",
+                                           "--expected-source-sha", "a" * 40, "--expected-channel", channel,
                                            "--report-path", str(report),
                                            *(["--capture-public-webui", "--render-webui"] if capture else [])])
     if fault not in {None, "capture-ok"}:
@@ -1722,11 +1882,58 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
         assert result["harnessSha"] == "c" * 40 and len(harness_checks) == 2
         assert result["results"][0]["assetSha256"] == smoke.file_sha256(asset)
         assert result["results"][0]["packageManifestSha256"] == smoke.file_sha256(manifest_path)
+        assert result["results"][0]["appChannel"] == channel
         assert ("publicWebuiCapture" in result["results"][0]) == capture
     progress = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
     assert all(item["asset"] == asset.name and item["phase"] == "packaged-lifecycle" for item in progress)
     expected = (["running", "passed"] if len(harness_checks) == 2 else ["running"]) if launches else []
     assert [item["status"] for item in progress] == expected
+
+
+@pytest.mark.parametrize(("channel", "fault"), [
+    ("stable", None), ("nightly", None), ("stable", "channel"), ("stable", "sourceRevision"),
+])
+def test_musl_archive_verifies_release_identity_without_channel_argument(monkeypatch, tmp_path, channel, fault):
+    version = "0.1.0" if channel == "stable" else "0.1.0-beta.2.nightly.20261213.gaaaaaaa"
+    source = "a" * 40
+    asset = tmp_path / f"emulebb-rust-v{version}-linux-arm64-musl.tar.zst"
+    asset.write_bytes(b"synthetic static archive")
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}", encoding="utf-8")
+    asset.with_name(asset.name + ".manifest.json").write_text(json.dumps({
+        "schema": "emulebb.rust.package/2", "version": version, "channel": channel, "sourceDirty": False,
+        "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
+        "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}},
+        "target": "aarch64-unknown-linux-musl",
+    }), encoding="utf-8")
+
+    def probe(*args, expected_identity, **kwargs):
+        application = {"name": "eMuleBB", "apiVersion": "v1", "version": version, "build": "release",
+                       "platform": "arm64", "channel": channel, "sourceRevision": source,
+                       "lifecycle": {"state": "running"}}
+        if fault == "channel":
+            application[fault] = "beta"
+        if fault == "sourceRevision":
+            application[fault] = "b" * 40
+        return {"status": "passed", **smoke._app_metadata(application, expected_identity)}
+
+    report = tmp_path / "smoke.json"
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(smoke, "require_clean_git_source", lambda *args, **kwargs: SimpleNamespace(revision="c" * 40))
+    monkeypatch.setattr(smoke, "_smoke_portable_archive", probe)
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", version,
+        "--rust-repo", str(tmp_path), "--target-os", "linux", "--linux-libc", "musl", "--platform", "ARM64",
+        "--expected-source-sha", source, "--report-path", str(report),
+    ])
+    if fault:
+        with pytest.raises(RuntimeError, match="REST build identity"):
+            smoke.main()
+        assert not report.exists()
+    else:
+        assert smoke.main() == 0
+        result, = json.loads(report.read_text(encoding="utf-8"))["results"]
+        assert result["appChannel"] == channel and result["appSourceRevision"] == source
 
 
 @pytest.mark.parametrize(("machine", "magic", "valid"), [
@@ -1748,6 +1955,38 @@ def test_windows_x86_payload_checks_i386_and_pe32(machine, magic, valid):
         else:
             with pytest.raises(RuntimeError, match="requires an i386 PE32 executable"):
                 smoke._verify_windows_x86_payload(archive)
+
+
+@pytest.mark.parametrize(("platform", "machine", "magic", "error"), [
+    ("x64", 0x8664, 0x20B, None),
+    ("x86", 0x8664, 0x20B, "source provenance"),
+    ("x64", 0xAA64, 0x20B, "AMD64 PE32"),
+    ("x64", 0x8664, 0x10B, "AMD64 PE32"),
+])
+def test_windows_x64_upgrade_admits_standard_release_zip(tmp_path, platform, machine, magic, error):
+    version = "0.1.0"
+    asset = tmp_path / f"emulebb-rust-v{version}-windows-x64.zip"
+    program = "emulebb-rust/emulebb-rust.exe"
+    executable = bytearray(0x58 + 224)
+    executable[:2] = b"MZ"
+    struct.pack_into("<I", executable, 0x3C, 0x40)
+    struct.pack_into("<4sH", executable, 0x40, b"PE\0\0", machine)
+    struct.pack_into("<H", executable, 0x54, 224)
+    struct.pack_into("<H", executable, 0x58, magic)
+    with zipfile.ZipFile(asset, "w") as archive:
+        archive.writestr(program, executable)
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}")
+    data = {"schema": smoke.RELEASE_PACKAGE_SCHEMA, "version": version, "package": "emulebb-rust",
+            "platform": platform, "configuration": "Release", "executable": program, "sourceDirty": False,
+            "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
+            "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": "a" * 40}}}
+    asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(data))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            smoke._verify_package_manifest(asset, "a" * 40, version, "x86_64-pc-windows-msvc")
+    else:
+        assert smoke._verify_package_manifest(asset, "a" * 40, version, "x86_64-pc-windows-msvc") == data
 
 
 @pytest.mark.parametrize(("machine", "validator", "execution"), [

@@ -14,6 +14,7 @@ import uuid
 from . import emule_profile_export as export
 from . import profile_import_audit as audit
 from .profile_exchange import write_exchange
+from .rust_metadata import RUST_PROFILE_METADATA_FILE
 
 
 @dataclass(frozen=True)
@@ -199,10 +200,22 @@ def run_job(job: ImportJob) -> tuple[int, dict]:
         archive = report_dir / "hashes.sqlite"
         report["export"] = write_exchange(export.replace(job.exchange, output_manifest=archive), host_mappings=job.hosts)["summary"]
         baseline = report_dir / "audit-baseline.sqlite"
-        report["auditBaseline"] = audit.capture_import_baseline(job.profile, archive, baseline)
         job.profile.mkdir(parents=True, exist_ok=True)
         with ExitStack() as cleanup:
             prefix = command_prefix(job, report_dir, cleanup)
+            expected_schema_version = None
+            if (job.profile / RUST_PROFILE_METADATA_FILE).exists():
+                # WHY: conflict checks fingerprint current-schema rows. Prepare
+                # the stopped profile before taking its pre-import baseline.
+                report["destinationModified"] = True
+                prepared = audit.run_json(prefix + ["import", "prepare-profile"], job.timeout)
+                version = prepared.get("metadataSchemaVersion") if isinstance(prepared, dict) else None
+                if type(version) is not int or version <= 0:
+                    raise RuntimeError("offline profile preparation did not report a valid metadata schema version")
+                expected_schema_version = version
+            report["auditBaseline"] = audit.capture_import_baseline(
+                job.profile, archive, baseline, expected_schema_version=expected_schema_version,
+            )
             report["destinationModified"] = True
             path = str(archive) if job.backend == "windows" else "/import/hashes.sqlite"
             report["import"] = audit.run_json(prefix + ["import", "profile", path], job.timeout)

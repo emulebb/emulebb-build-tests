@@ -16,7 +16,8 @@ from .loongarch_guest_smoke import _disk_check, _require_qemu_slot, _write_recei
 from .loongarch_host_tools import verify_host_tools
 from .loongarch_install_proof import UEFI_CONSOLE_CODES, _phase, prove_installed_guest
 from .loongarch_installer_media import INITRD, INPUTS, INSTALLER, KERNEL, KERNEL_APPEND, SIGNER
-from .paths import exclusive_file_lock, get_required_emule_workspace_root, get_workspace_output_root
+from .mechanical_guest_volume import local_or_hosted_disk_lease
+from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import MAX_CONSOLE_BYTES, _clean_console, read_serial_evidence
 from .portable_guest_replay import Input, _checked_chain, _pinned_document, _qemu_path
 from .rust_local_ed2k import file_sha256
@@ -170,8 +171,7 @@ def main() -> None:
             or args.work_dir.is_relative_to(args.output_dir) or args.output_dir.is_relative_to(args.work_dir)):
         parser.error("Select separate fresh report and VM directories, with the VM directory outside the source workspace")
     try:
-        with exclusive_file_lock(output_root / ".qemu-guest-disk.lock",
-                                 busy_message="Wait for the active QEMU disk replay"):
+        with local_or_hosted_disk_lease(output_root, workspace, args.work_dir):
             _require_qemu_slot()
             paths = {name: getattr(args, name) for name in ("qemu", "qemu_img", "firmware", "firmware_vars")}
             host = verify_host_tools(paths)

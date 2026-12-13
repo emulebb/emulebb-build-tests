@@ -11,6 +11,7 @@ from .loongarch_guest_smoke import _verify_guest_package
 from .loongarch_install_proof import MAX_EXIT_BYTES, UEFI_CONSOLE_CODES, UEFI_DISK_BOOT, prove_installed_guest
 from .loongarch_replay_media import FIXTURE_SCHEMA
 from .paths import get_workspace_output_root
+from .portable_cidata_media import hosted_release_version
 from .portable_guest_receipt import MAX_CONSOLE_BYTES, MAX_RECEIPT_BYTES, _clean_console, _object, read_serial_evidence
 from .portable_guest_replay import _write_json
 
@@ -49,7 +50,8 @@ def _boot_partition(console: bytes) -> bytes:
     return boot[0].lower().split(b" from ", 1)[1].split(b")/", 1)[0]
 
 
-def verify_runtime_serial(console: bytes, status: dict, report: dict, pins: dict, *, version: str, boot_console: bytes) -> str:
+def verify_runtime_serial(console: bytes, status: dict, report: dict, pins: dict, *,
+                          version: str, channel: str, boot_console: bytes) -> str:
     """Read the native serial and compare it to both retained runtime receipts."""
     runtime = read_serial_evidence("loong64", console)
     _require_fields(status, {
@@ -65,7 +67,7 @@ def verify_runtime_serial(console: bytes, status: dict, report: dict, pins: dict
     _verify_guest_package(report, pins)
     result = report["results"][0]
     _require_fields(result, {
-        "appBuild": "release", "appChannel": "nightly", "appPlatform": "loongarch64",
+        "appBuild": "release", "appChannel": channel, "appPlatform": "loongarch64",
         "appVersion": version, "unauthenticatedStatus": 401,
     }, "native package lifecycle")
     _require_fields(_object_value(result, "portableAbi"), {
@@ -86,6 +88,7 @@ def verify_guest_archive(
     path: Path, *, guest_archive_sha256: str, asset: str, source_sha: str, harness_sha: str,
     package_sha256: str, manifest_sha256: str, sbom_sha256: str, base_sha256: str, workflow: dict,
     installer_sha256: str | None = None, installer_checksums_sha256: str | None = None,
+    channel: str = "nightly",
 ) -> dict:
     """Verify one completed same-run guest by rereading its raw serial and receipts."""
     pins = {
@@ -100,12 +103,9 @@ def verify_guest_archive(
         if not (_digest(installer_sha256) and _digest(installer_checksums_sha256)):
             raise ValueError("Select both independent LoongArch installer and signed checksum pins")
         installer_pins = {"installerSha256": installer_sha256, "signedManifestSha256": installer_checksums_sha256}
-    match = re.fullmatch(
-        r"emulebb-rust-v(\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?\.nightly\.\d{8}\.g([a-f0-9]{7,40}))-linux-loong64-gnu\.tar\.zst",
-        asset,
-    )
-    if match is None or not source_sha.startswith(match[2]):
-        raise ValueError("LoongArch verification requires the source-bound Nightly package name")
+    match = re.fullmatch(r"emulebb-rust-v(.+)-linux-loong64-gnu\.tar\.zst", asset)
+    if match is None or not hosted_release_version(match[1], channel, source_sha, workflow):
+        raise ValueError("LoongArch verification requires the source-bound release package name")
     version = match[1]
     if (set(workflow) != {"repository", "runId", "runAttempt", "workflowSha"}
             or workflow["repository"] not in {"emulebb/emulebb-build", "emulebb/emulebb-rust"}
@@ -122,11 +122,14 @@ def verify_guest_archive(
             names = archive.namelist()
             if len(names) != len(set(names)):
                 raise ValueError("LoongArch guest archive contains duplicate members")
-            return _verify_members(archive, pins, base_sha256, workflow, asset, version, guest_archive_sha256, installer_pins)
+            return _verify_members(
+                archive, pins, base_sha256, workflow, asset, version, channel, guest_archive_sha256, installer_pins,
+            )
 
 
 def _verify_members(
-    archive: ZipFile, pins: dict, base: str, workflow: dict, asset: str, version: str, digest: str, installer_pins: dict,
+    archive: ZipFile, pins: dict, base: str, workflow: dict, asset: str, version: str,
+    channel: str, digest: str, installer_pins: dict,
 ) -> dict:
     def doc(name):
         return _object(_bounded(archive, name, MAX_RECEIPT_BYTES))
@@ -165,7 +168,7 @@ def _verify_members(
     fixture = doc("runtime-fixture.json")
     _require_fields(fixture, {
         **pins, "schema": FIXTURE_SCHEMA, "status": "verified-guest-inputs", "version": version,
-        "channel": "nightly", "runtimePlatform": "loong64", "workflow": workflow,
+        "channel": channel, "runtimePlatform": "loong64", "workflow": workflow,
         "runtimeExecuted": False, "publicationEligible": False,
     }, "runtime fixture")
     if "replayScope" in fixture:
@@ -190,7 +193,7 @@ def _verify_members(
     serial = verify_runtime_serial(
         _bounded(archive, "replay/guest.log", MAX_CONSOLE_BYTES),
         doc("replay/runtime-exit.json"), doc("replay/package-smoke.json"),
-        {**pins, "artifact": asset}, version=version, boot_console=boot_console,
+        {**pins, "artifact": asset}, version=version, channel=channel, boot_console=boot_console,
     )
     return {
         "schema": SCHEMA, "status": "passed", "target": "loong64", "workflow": workflow, "asset": asset, **pins,
@@ -206,6 +209,7 @@ def main() -> None:
     parser.add_argument("--guest-archive", nargs=2, metavar=("PATH", "SHA256"), required=True)
     parser.add_argument("--workflow", nargs=4, metavar=("REPOSITORY", "RUN_ID", "ATTEMPT", "WORKFLOW_SHA"), required=True)
     parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly")
     parser.add_argument("--installer-sha256")
     parser.add_argument("--installer-checksums-sha256")
     for name in ("asset", "source-sha", "harness-sha", "package-sha256", "manifest-sha256", "sbom-sha256", "base-sha256"):

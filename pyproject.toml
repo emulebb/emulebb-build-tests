@@ -48,6 +48,9 @@ testpaths = [
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
 ]
+"emule_test_harness/mechanical_guest_volume.py" = [
+    "test_windows_x86_replay_media.py",
+]
 "emule_test_harness/paths.py" = [
     "test_bounded_process_output.py",
     "test_persisted_soak_controller.py",
@@ -55,4 +58,7 @@ testpaths = [
 "emule_test_harness/soak_report_summary.py" = [
     "test_persisted_soak_controller.py",
     "test_soak_offline_diff.py",
+]
+"scripts/qualify-windows-x86-nightly.py" = [
+    "test_windows_x86_replay_media.py",
 ]

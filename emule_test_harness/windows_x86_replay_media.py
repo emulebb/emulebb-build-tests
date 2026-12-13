@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from zipfile import ZipFile
 
+from .mechanical_guest_volume import LEASE_NAME, configured_volume
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .rust_local_ed2k import file_sha256
 
@@ -71,10 +72,16 @@ def _verify_package_origin(manifest: dict, workflow: dict | None) -> None:
         raise ValueError("Windows x86 manifest producer differs from the selected origin and workflow")
 
 
-def _write_iso(files: dict[str, Path], hashes: dict[str, str], staging: Path) -> None:
+def load_iso_writer():
+    """Check the pinned host ISO dependency without staging guest media."""
     from pycdlib import PyCdlib
 
-    image = PyCdlib()
+    return PyCdlib
+
+
+def _write_iso(files: dict[str, Path], hashes: dict[str, str], staging: Path) -> None:
+    iso_writer = load_iso_writer()
+    image = iso_writer()
     image.new(joliet=3, vol_ident="EMULEBB_X86_QA")
     try:
         for name, path in files.items():
@@ -101,10 +108,13 @@ def main() -> None:
         parser.add_argument(f"--{flag}", type=Path, required=True)
     for flag in ("source-sha", "harness-sha", "contract-sha256"):
         parser.add_argument(f"--{flag}", required=True)
+    parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly")
     parser.add_argument("--producer-workflow", type=Path, help="Independently selected Actions producer workflow JSON.")
     parser.add_argument("--manifest-sha256", help="Independently selected manifest digest for the hosted ZIP.")
     parser.add_argument("--retained-bootstrap", action="store_true",
                         help="Use retained guest scripts from the kit for a historical local replay.")
+    parser.add_argument("--leased-guest-kit", action="store_true",
+                        help="Use the qualification kit inside the held mechanical guest volume lease.")
     parser.add_argument("--provision-startup", action="store_true",
                         help="Include the startup installer for a separate local provisioning overlay.")
     args = parser.parse_args()
@@ -127,9 +137,20 @@ def main() -> None:
 
     root = get_workspace_output_root().resolve(strict=True)
     package, kit, receipt = (path.resolve() for path in (args.package, args.guest_inputs, args.receipt))
-    if not all(path.is_relative_to(root) for path in (package, kit, receipt)):
-        parser.error("Package, guest inputs, and receipt must be below the workspace output root")
     output = args.output.resolve()
+    if not all(path.is_relative_to(root) for path in (package, receipt)):
+        parser.error("Package and receipt must be below the workspace output root")
+    if args.leased_guest_kit:
+        try:
+            volume = configured_volume(required=True)
+        except ValueError as error:
+            parser.error(str(error))
+        lease = volume / LEASE_NAME
+        if (not lease.is_dir() or lease.is_symlink() or kit != lease / "guest-inputs"
+                or not output.is_relative_to(volume)):
+            parser.error("Use the active mechanical volume lease for guest inputs and media")
+    elif not kit.is_relative_to(root):
+        parser.error("Guest inputs must be below the workspace output root")
     if output.is_relative_to(get_required_emule_workspace_root().resolve(strict=True)):
         parser.error("Replay media must be outside the source workspace")
     staging = output.with_suffix(".partial.iso")
@@ -138,6 +159,8 @@ def main() -> None:
             or any(path.exists() for path in (output, staging, receipt))):
         parser.error("Select a Windows x86 package and fresh ISO and receipt paths")
     version = match[1]
+    if args.channel == "stable" and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) is None:
+        parser.error("Stable replay requires a numbered package version")
     files = {
         "package.zip": package, "manifest.json": package.with_name(package.name + ".manifest.json"),
         "sbom.json": package.with_suffix(".sbom.spdx.json"),
@@ -163,7 +186,7 @@ def main() -> None:
         if not any(line.startswith(revision + " ") for line in heads.splitlines()):
             raise ValueError(f"{name} does not advertise {revision}")
     spec = {
-        "version": version, "channel": "nightly", "sourceSha": args.source_sha, "harnessSha": args.harness_sha,
+        "version": version, "channel": args.channel, "sourceSha": args.source_sha, "harnessSha": args.harness_sha,
         "packageSha256": hashes["package.zip"], "manifestSha256": hashes["manifest.json"], "sbomSha256": hashes["sbom.json"],
         "contractSha256": hashes["contract.yaml"], "rustBundleSha256": hashes["rust.bundle"],
         "harnessBundleSha256": hashes["harness.bundle"],

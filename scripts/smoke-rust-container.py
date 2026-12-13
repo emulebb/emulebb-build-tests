@@ -34,6 +34,7 @@ from emule_test_harness.rust_local_ed2k import (
     request_json, require_download_batch, require_download_id, wait_for,
 )
 
+RELEASE_CHANNELS = ("development", "candidate", "beta", "nightly", "stable")
 NAS_SERVICE = "emulebb-rust"
 NAS_SEEDER = "fixture-seeder"
 NAS_FILE = "eMuleBB.NAS.Transfer.bin"
@@ -112,7 +113,8 @@ def _configured_api_key(container: str) -> str:
 
 
 def authenticated_app(container: str, architecture: str, *, host_port: int | None = None,
-                      expected_source: str | None = None) -> dict[str, object]:
+                      expected_source: str | None = None, expected_channel: str | None = None,
+                      expected_version: str | None = None) -> dict[str, object]:
     """Prove the configured key works without placing it in argv or evidence."""
     key = _configured_api_key(container)
     try:
@@ -136,14 +138,21 @@ def authenticated_app(container: str, architecture: str, *, host_port: int | Non
                 or not isinstance(app.get("version"), str) or not app["version"].strip()
                 or app.get("build") != "release" or app.get("platform") != expected_cpu
                 or not isinstance(app.get("lifecycle"), dict) or app["lifecycle"].get("state") != "running"
-                or expected_source is not None and app.get("sourceRevision") != expected_source):
+                or expected_source is not None and app.get("sourceRevision") != expected_source
+                or expected_channel is not None and app.get("channel") != expected_channel
+                or expected_version is not None and app["version"] != expected_version):
             raise ValueError("invalid app identity")
     except (OSError, subprocess.SubprocessError, ValueError, http.client.HTTPException):
-        raise RuntimeError("Authenticated image REST must return HTTP 200 and the running release app for the selected CPU") from None
+        raise RuntimeError(
+            "Authenticated image REST must return HTTP 200 and the running release app for the selected CPU "
+            "and expected version, channel and source revision"
+        ) from None
     result = {"authenticatedStatus": 200, "appVersion": app["version"],
               "appBuild": app["build"], "appPlatform": app["platform"]}
     if expected_source is not None:
         result["appSourceRevision"] = app["sourceRevision"]
+    if expected_channel is not None:
+        result["appChannel"] = app["channel"]
     return result
 
 
@@ -246,7 +255,9 @@ def debian_runtime(container: str, architecture: str) -> dict:
             "caCertificates": int(count[1]), "caCertificatesSha256": digest[0]}
 
 
-def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None) -> dict[str, object]:
+def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None,
+                   expected_source: str | None = None, expected_channel: str | None = None,
+                   expected_version: str | None = None) -> dict[str, object]:
     architecture = platform.removeprefix("linux/")
     run_id = run_id or uuid4().hex
     container = f"emulebb-rust-image-smoke-{architecture}-{run_id}"
@@ -332,7 +343,8 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             if not isinstance(exposed, dict) or set(exposed) != {"20017/tcp", "20019/tcp", "20020/udp"}:
                 raise RuntimeError("Debian image exposed ports differ from the WebUI and peer contract")
             runtime = {"debianRuntime": debian_runtime(container, architecture), "exposedPorts": sorted(exposed)}
-        app = authenticated_app(container, architecture)
+        app = authenticated_app(container, architecture, expected_source=expected_source,
+                                expected_channel=expected_channel, expected_version=expected_version)
         docker("stop", "--time", "30", container)
         exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
         if exit_code != "0":
@@ -504,7 +516,8 @@ def _nas_lan_probe(tcp_port: int, udp_port: int) -> dict:
 
 def _nas_runtime(container: str, platform: str, version: str, project: str,
                  mounts: dict[str, Path], image_identity: dict[str, str], fixture_server_id: str | None,
-                 *, expected_source: str | None = None, named_volumes: dict[str, str] | None = None) -> dict:
+                 *, expected_source: str | None = None, expected_channel: str | None = None,
+                 named_volumes: dict[str, str] | None = None) -> dict:
     state, = json.loads(docker("container", "inspect", container).stdout)
     bridge = project + "_default"
     networks = state["NetworkSettings"]["Networks"]
@@ -555,9 +568,7 @@ def _nas_runtime(container: str, platform: str, version: str, project: str,
     if _host_http(published[20017], "/api/v1/app")[0] != 401:
         raise RuntimeError("NAS REST accepted an unauthenticated request")
     app = authenticated_app(container, platform.removeprefix("linux/"), host_port=published[20017],
-                            expected_source=expected_source)
-    if app["appVersion"] != version:
-        raise RuntimeError("NAS runtime version differs from the selected release")
+                            expected_source=expected_source, expected_channel=expected_channel, expected_version=version)
     pid = docker("exec", container, "pgrep", "-f", "/usr/lib/emulebb-rust/emulebb-rust").stdout.strip()
     if (not re.fullmatch(r"[1-9][0-9]{0,9}", pid)
             or docker("exec", container, "ps", "-o", "uid=,gid=", "-p", pid).stdout.split() != ["1234", "1235"]
@@ -671,7 +682,8 @@ def _nas_finish_transfer(runtime: dict, download_id: str, ed2k_hash: str, digest
 
 def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
                   version: str, scratch_root: Path, report: dict, *, plain: bool = False,
-                  test_image: str | None = None, expected_source: str | None = None) -> None:
+                  test_image: str | None = None, expected_source: str | None = None,
+                  expected_channel: str | None = None) -> None:
     """Run the direct or NAS bundle through the same native Compose lifecycle fixture."""
     architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(host_platform.machine())
     if (host_platform.system() != "Linux" or platform != f"linux/{architecture}"
@@ -795,7 +807,8 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
 
         def capture(fixture_server_id: str | None = None) -> dict:
             return _nas_runtime(container_id(), platform, version, project, mounts, report, fixture_server_id,
-                                expected_source=expected_source, named_volumes=named_volumes)
+                                expected_source=expected_source, expected_channel=expected_channel,
+                                named_volumes=named_volumes)
 
         report["networkFixture"] = "ipv4-disposable-bridge-without-service-default-route; ephemeral-loopback-publications"
         marker_paths = ("/config/nas-smoke-proof", "/data/incoming/nas-smoke-proof", "/data/temp/nas-smoke-proof")
@@ -808,7 +821,8 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
                 {**settings, "transfers.downloadLimitBytesPerSecond": str(512 * 1024)}, uid=1234, gid=1235))
             compose("up", "--detach", "--pull", "never", NAS_SERVICE, NAS_SEEDER)
             seeder = _nas_runtime(container_id(NAS_SEEDER), platform, version, project, seed_mounts, report, None,
-                                  expected_source=expected_source, named_volumes=seed_named_volumes)
+                                  expected_source=expected_source, expected_channel=expected_channel,
+                                  named_volumes=seed_named_volumes)
             first = capture()
             report["seeder"] = seeder
             identity = docker("exec", first["containerId"], "sha256sum",
@@ -897,7 +911,10 @@ def main() -> int:
     parser.add_argument("--plain-test-image", help="Same Debian OCI index at a disposable loopback registry.")
     parser.add_argument("--plain-expected-source-sha")
     parser.add_argument("--scratch-root", type=Path)
-    parser.add_argument("--release-version")
+    parser.add_argument("--release-version", help="Release version reported by the running daemon.")
+    parser.add_argument("--expected-channel", choices=RELEASE_CHANNELS,
+                        help="Expected channel reported by the running daemon.")
+    parser.add_argument("--expected-source-sha", help="Full expected live daemon source SHA for an OCI archive.")
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
     parser.add_argument("--report-path", type=Path)
@@ -908,6 +925,8 @@ def main() -> int:
     if not args.plain_compose and (args.plain_test_image or args.plain_expected_source_sha):
         parser.error("Direct Compose qualification options require --plain-compose")
     if args.nas_compose or args.plain_compose:
+        if args.expected_source_sha is not None:
+            parser.error("--expected-source-sha requires --archive")
         if not args.platform or len(args.platform) != 1 or not args.scratch_root or not args.release_version:
             parser.error("Compose requires one --platform, --scratch-root, and --release-version")
         plain = args.plain_compose is not None
@@ -915,13 +934,15 @@ def main() -> int:
         expected_source = args.plain_expected_source_sha if plain else args.nas_expected_source_sha
         if bool(test_image) != bool(expected_source):
             parser.error("Compose local mirror and trusted source inputs are required together")
+        if args.expected_channel is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_source or ""):
+            parser.error("Compose channel verification requires the local mirror and its full trusted source SHA")
         variant = "plain" if plain else "nas"
         report = {"schema": f"emulebb.rust.{variant}-compose-smoke/1", "status": "failed", "image": args.image,
                   "platform": args.platform[0], "releaseVersion": args.release_version}
         try:
             smoke_compose(args.plain_compose or args.nas_compose, args.nas_share, args.image, args.platform[0],
                           args.release_version, args.scratch_root, report, plain=plain, test_image=test_image,
-                          expected_source=expected_source)
+                          expected_source=expected_source, expected_channel=args.expected_channel)
             report["status"] = "passed"
         except Exception as error:
             report["error"] = str(error)
@@ -932,8 +953,14 @@ def main() -> int:
                 args.report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, sort_keys=True))
         return 0
-    if args.scratch_root or args.release_version:
-        parser.error("Compose qualification options require --nas-compose or --plain-compose")
+    if args.scratch_root:
+        parser.error("--scratch-root requires --nas-compose or --plain-compose")
+    archive_identity = (args.release_version, args.expected_channel, args.expected_source_sha)
+    if any(value is not None for value in archive_identity):
+        if not all(archive_identity) or not args.release_version.strip():
+            parser.error("OCI runtime identity requires --release-version, --expected-channel and --expected-source-sha")
+        if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
+            parser.error("--expected-source-sha must be a full lowercase commit SHA")
     if re.fullmatch(r"[0-9a-f]{32}", args.run_id) is None:
         parser.error("--run-id must be a lowercase UUID hex owner token")
     if not args.archive.is_file():
@@ -953,7 +980,10 @@ def main() -> int:
             raise RuntimeError("Docker could not load the OCI candidate: "
                                + loaded.stderr[-2000:] + loaded.stdout[-2000:])
         for platform in selected:
-            report["platforms"].append(smoke_platform(args.image, platform, identities[platform], run_id=args.run_id))
+            report["platforms"].append(smoke_platform(
+                args.image, platform, identities[platform], run_id=args.run_id, expected_version=args.release_version,
+                expected_channel=args.expected_channel, expected_source=args.expected_source_sha,
+            ))
         report["status"] = "passed"
     except Exception as error:
         report["error"] = str(error)

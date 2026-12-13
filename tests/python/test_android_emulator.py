@@ -13,10 +13,83 @@ from unittest.mock import Mock
 import pytest
 
 from emule_test_harness import android_emulator as subject
+from emule_test_harness import android_apk_rollback
 
 
 PROPERTIES = {"sdk": "37", "codename": "REL", "machine": "x86_64", "pageSize": "16384",
               "abis64": "x86_64,arm64-v8a", "qemu": "1"}
+
+
+@pytest.mark.parametrize("lost_private_data", [False, True])
+@pytest.mark.parametrize("lost_console_reply", [False, True])
+def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_data, lost_console_reply):
+    app = android_apk_rollback.APPLICATION_ID
+    data = f"/data/user/0/{app}"
+    marker = f"{data}/emulebb-rollback-preflight"
+    apk = "/data/app/owned/base.apk"
+    digest = "a" * 64
+    calls, stages = [], []
+    values = {
+        ("getprop", "ro.kernel.qemu"): "1", ("getprop", "ro.build.version.sdk"): "34",
+        ("getprop", "ro.debuggable"): "1", ("id", "-u"): ["2000", "0", "0", "2000"],
+        ("pm", "path", app): [f"package:{apk}", "", f"package:{apk}"],
+        ("sha256sum", apk): f"{digest}  {apk}", ("stat", "-c", "%u:%g", data): "10123:10123",
+        ("stat", "-c", "%u:%g:%a", marker): "10123:10123:600",
+        ("cat", marker): "" if lost_private_data else "emulebb-rollback-check",
+    }
+
+    def command(*arguments, **kwargs):
+        assert arguments[:2] == android_apk_rollback.PREFIX
+        action = arguments[2:]
+        calls.append(action)
+        if action[0] == "emu":
+            if action[3] == "load" and lost_console_reply:
+                raise subprocess.TimeoutExpired(action, 120)
+            return "OK"
+        if action[0] == "install":
+            assert action[1] == "--no-streaming"
+            return "Performing Push Install\nSuccess"
+        if action[0] == "uninstall":
+            return "Success"
+        value = values.get(action[1:], "") if action[0] == "shell" else ""
+        return value.pop(0) if isinstance(value, list) else value
+
+    payload = {"apk": {"sha256": digest}, "payloadPath": "/apk-payload/baseline.apk"}
+    if lost_private_data:
+        with pytest.raises(RuntimeError, match="recover app-private data"):
+            android_apk_rollback.probe_rollback_snapshot(command, payload, stages.append)
+        assert stages[-1] == "readback"
+        return
+    receipt = android_apk_rollback.probe_rollback_snapshot(command, payload, stages.append)
+    assert receipt["apkSha256"] == digest and receipt["snapshotRestoredAppData"] is True
+    assert stages[-1] == "cleanup"
+    assert ("restore-adbd-after-timeout" in stages) is lost_console_reply
+    assert [call[3] for call in calls if call[0] == "emu"] == ["save", "load", "delete"]
+    assert calls.count(("shell", "sha256sum", apk)) == 2
+
+
+@pytest.mark.parametrize("other_device", [False, True])
+def test_rollback_reconnects_only_the_owned_adb_server_after_wait_timeout(other_device):
+    apk = "/data/app/owned/base.apk"
+    digest = "a" * 64
+    listing = "List of devices attached\nemulator-5554\toffline"
+    if other_device:
+        listing += "\nother-device\tdevice"
+    command = Mock(side_effect=["OK", subprocess.TimeoutExpired("wait-for-device", 12), listing,
+                                "", "", "0", f"package:{apk}", f"{digest}  {apk}"])
+    snapshot = android_apk_rollback.OwnedAndroidSnapshot(command)
+    stages = []
+    if other_device:
+        with pytest.raises(RuntimeError, match="owned ADB server"):
+            snapshot.restore({"apk": {"sha256": digest}}, stages.append)
+        assert command.call_count == 3
+        return
+    snapshot.restore({"apk": {"sha256": digest}}, stages.append)
+    assert stages == ["load", "restore-adbd", "restore-adbd-reconnect", "restore-root", "restore-apk"]
+    assert [(call.args, call.kwargs) for call in command.call_args_list[3:5]] == [
+        (("reconnect", "offline"), {"timeout": 8}),
+        ((*android_apk_rollback.PREFIX, "wait-for-device"), {"timeout": 20}),
+    ]
 
 
 @pytest.mark.parametrize("page", [4096, 16384])
@@ -347,10 +420,12 @@ def tls_manifest(root):
     return value
 
 
-@pytest.mark.parametrize("bad", [None, "manifest-hash", "file-hash", "source", "dirty", "abi", "extra", "size", "missing", "old-schema"])
+@pytest.mark.parametrize("bad", [None, "manifest-hash", "file-hash", "source", "dirty", "abi", "extra", "size",
+                                 "missing", "old-schema", "bad-channel"])
 def test_tls_payload_binds_regular_fixed_files_and_source(tmp_path, bad):
     root = tmp_path / "payload"
     value = tls_manifest(root)
+    value["buildIdentity"]["channel"] = "unknown" if bad == "bad-channel" else "stable"
     if bad == "source": value["source"]["emulebbRust"]["commit"] = "2" * 40
     if bad == "dirty": value["sourceDirty"] = True
     if bad == "abi": value["abi"] = "arm64-v8a"

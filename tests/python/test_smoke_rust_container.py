@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -183,9 +184,10 @@ def image_runtime(monkeypatch):
     return runtime
 
 
-def run_image_runtime(runtime):
+def run_image_runtime(runtime, **identity):
     return smoke.smoke_platform("local/test:beta", "linux/" + runtime.architecture,
-                                {"manifestDigest": "sha256:" + "a" * 64, "configDigest": "sha256:" + "b" * 64})
+                                {"manifestDigest": "sha256:" + "a" * 64, "configDigest": "sha256:" + "b" * 64},
+                                **identity)
 
 
 @pytest.mark.parametrize("architecture,app_cpu", [("amd64", "x64"), ("arm64", "arm64")])
@@ -198,6 +200,7 @@ def test_image_proves_authenticated_release_and_real_daemon_identity(image_runti
     assert (result["unauthenticatedStatus"], result["authenticatedStatus"]) == (401, 200)
     assert (result["daemonUid"], result["daemonGid"]) == (1234, 1235)
     assert (result["appBuild"], result["appPlatform"], result["appVersion"]) == ("release", app_cpu, "0.1.0-beta.2")
+    assert {"appChannel", "appSourceRevision"}.isdisjoint(result)
     assert result["imageVariant"] == variant
     if variant == "debian":
         assert result["debianRuntime"]["caCertificates"] == 147
@@ -209,6 +212,100 @@ def test_image_proves_authenticated_release_and_real_daemon_identity(image_runti
     assert image_runtime.key not in json.dumps(result)
     assert all(image_runtime.key not in str(args) for args, _ in image_runtime.calls)
     assert image_runtime.calls[-1][0][:2] == ("network", "rm")
+
+
+@pytest.mark.parametrize("architecture,app_cpu", [("amd64", "x64"), ("arm64", "arm64")])
+def test_image_proves_expected_runtime_release_identity(image_runtime, architecture, app_cpu):
+    image_runtime.architecture = architecture
+    image_runtime.app.update(version="1.0.0", channel="stable", sourceRevision="c" * 40, platform=app_cpu)
+    result = run_image_runtime(image_runtime, expected_version="1.0.0", expected_channel="stable",
+                               expected_source="c" * 40)
+    assert (result["appVersion"], result["appChannel"], result["appSourceRevision"], result["appPlatform"]) == (
+        "1.0.0", "stable", "c" * 40, app_cpu,
+    )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("version", "0.9.0"), ("channel", "nightly"), ("channel", None),
+    ("sourceRevision", "d" * 40), ("sourceRevision", None),
+])
+def test_image_rejects_wrong_runtime_release_identity(image_runtime, field, value):
+    image_runtime.app.update(version="1.0.0", channel="stable", sourceRevision="c" * 40)
+    if value is None:
+        del image_runtime.app[field]
+    else:
+        image_runtime.app[field] = value
+    with pytest.raises(RuntimeError, match="expected version, channel and source revision"):
+        run_image_runtime(image_runtime, expected_version="1.0.0", expected_channel="stable", expected_source="c" * 40)
+    assert image_runtime.calls[-2][0][:2] == ("rm", "--force")
+    assert image_runtime.calls[-1][0][:2] == ("network", "rm")
+
+
+def test_archive_cli_binds_expected_runtime_identity_to_the_manifest(tmp_path, monkeypatch):
+    archive = tmp_path / "image.oci.tar"
+    expected_manifest = write_oci(archive)
+    report = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--archive", str(archive),
+                                     "--image", "local/test:stable", "--platform", "linux/amd64",
+                                     "--release-version", "1.0.0", "--expected-channel", "stable",
+                                     "--expected-source-sha", "c" * 40, "--report-path", str(report)])
+
+    def docker(*arguments, **kwargs):
+        assert arguments == ("load", "--input", str(archive))
+        return subprocess.CompletedProcess(arguments, 0, "", "")
+
+    def smoke_platform(image, platform, manifest, *, run_id, expected_version, expected_channel, expected_source):
+        assert (image, platform, manifest) == ("local/test:stable", "linux/amd64", expected_manifest)
+        assert (expected_version, expected_channel, expected_source) == ("1.0.0", "stable", "c" * 40)
+        return {"platform": platform, "appVersion": "1.0.0", "appChannel": "stable", "appSourceRevision": "c" * 40}
+
+    monkeypatch.setattr(smoke, "docker", docker)
+    monkeypatch.setattr(smoke, "smoke_platform", smoke_platform)
+    assert smoke.main() == 0
+    evidence = json.loads(report.read_text(encoding="utf-8"))
+    assert evidence["schema"] == "emulebb.rust.image-smoke/5"
+    assert evidence["archiveSha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert evidence["platforms"][0]["appSourceRevision"] == "c" * 40
+
+
+@pytest.mark.parametrize("flags,message", [
+    (["--release-version", "1.0.0", "--expected-channel", "stable"], "OCI runtime identity requires"),
+    (["--release-version", "1.0.0", "--expected-channel", "stable", "--expected-source-sha", "c" * 8],
+     "must be a full lowercase commit SHA"),
+])
+def test_archive_cli_rejects_incomplete_release_identity(monkeypatch, capsys, flags, message):
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--archive", "image.oci.tar",
+                                     "--image", "local/test:stable", *flags])
+    with pytest.raises(SystemExit) as error:
+        smoke.main()
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("lane", ["nas", "plain"])
+def test_compose_cli_uses_channel_and_existing_mirror_authority(lane, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", f"--{lane}-compose", "bundle",
+                                     "--image", "public", "--platform", "linux/amd64", "--release-version", "1.0.0",
+                                     "--scratch-root", str(tmp_path), f"--{lane}-test-image", "mirror",
+                                     f"--{lane}-expected-source-sha", "c" * 40, "--expected-channel", "stable"])
+
+    def smoke_compose(compose, share, image, platform, version, scratch_root, report, **identity):
+        assert (image, platform, version) == ("public", "linux/amd64", "1.0.0")
+        assert identity == {"plain": lane == "plain", "test_image": "mirror",
+                            "expected_source": "c" * 40, "expected_channel": "stable"}
+
+    monkeypatch.setattr(smoke, "smoke_compose", smoke_compose)
+    assert smoke.main() == 0
+
+
+def test_compose_cli_rejects_channel_without_mirror_source(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--plain-compose", "bundle",
+                                     "--image", "public", "--platform", "linux/amd64", "--release-version", "1.0.0",
+                                     "--scratch-root", str(tmp_path), "--expected-channel", "stable"])
+    with pytest.raises(SystemExit) as error:
+        smoke.main()
+    assert error.value.code == 2
+    assert "Compose channel verification requires the local mirror and its full trusted source SHA" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("ordinal,fault", [(1, "missing"), (2, "malformed"), (3, "stale")])
@@ -557,7 +654,12 @@ def test_nas_runtime_accepts_docker_index_id_and_binds_native_manifest(monkeypat
 
     monkeypatch.setattr(smoke, "docker", docker)
     monkeypatch.setattr(smoke, "_host_http", lambda port, path: (200, "eMuleBB WebUI") if path == "/" else (401, ""))
-    monkeypatch.setattr(smoke, "authenticated_app", lambda *args, **kwargs: {"appVersion": "1.2.3"})
+    def authenticated_app(container, architecture, *, host_port, expected_version, expected_source, expected_channel):
+        assert (container, architecture, host_port) == ("container", "amd64", 20017)
+        assert expected_version == "1.2.3"
+        return {"appVersion": expected_version, "appSourceRevision": expected_source, "appChannel": expected_channel}
+
+    monkeypatch.setattr(smoke, "authenticated_app", authenticated_app)
     monkeypatch.setattr(smoke, "_configured_api_key", lambda container: "fixture-key")
     monkeypatch.setattr(smoke, "_start_isolated_lan_peer", lambda *args: "1")
     monkeypatch.setattr(smoke, "_nas_lan_probe", lambda *args: {})
@@ -565,8 +667,10 @@ def test_nas_runtime_accepts_docker_index_id_and_binds_native_manifest(monkeypat
         with pytest.raises(RuntimeError, match="does not match the pinned platform and owned Compose project"):
             smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
     else:
-        result = smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None)
+        result = smoke._nas_runtime("container", "linux/amd64", "1.2.3", "test", {}, expected, None,
+                                    expected_source="c" * 40, expected_channel="stable")
         assert result["bridgeIPv4"] == "172.17.0.2" and result["fixtureServerId"] == "1"
+        assert (result["appVersion"], result["appSourceRevision"], result["appChannel"]) == ("1.2.3", "c" * 40, "stable")
 
 
 def test_nas_lan_probe_reports_startup_timeout(monkeypatch):

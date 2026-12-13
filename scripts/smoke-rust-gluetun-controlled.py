@@ -409,12 +409,15 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 page = docker("exec", app, "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:20017/", check=False)
                 return page.returncode == 0 and "eMuleBB WebUI" in page.stdout
 
+            def verify_runtime() -> dict:
+                return image_smoke.authenticated_app(
+                    app, arch, expected_source=args.expected_source_sha,
+                    expected_channel=args.expected_channel, expected_version=args.release_version,
+                )
+
             wait_until(webui_ready, 75, "controlled Gluetun WebUI")
             initial_pid = daemon_pid(app)
-            proof = image_smoke.authenticated_app(app, arch, expected_source=args.expected_source_sha)
-            if proof["appVersion"] != args.release_version:
-                raise RuntimeError("Controlled app version differs from the selected release")
-            report.update(proof, webui=True, serviceHealthGate=True)
+            report.update(verify_runtime(), webui=True, serviceHealthGate=True)
             secret = image_smoke._configured_api_key(app)
             request_header = f"X-API-Key: {secret}\n"
 
@@ -538,6 +541,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             restored_pid = daemon_pid(app)
             if restored_pid == initial_pid:
                 raise RuntimeError("Cold restore did not restart the daemon")
+            if args.expected_channel is not None:
+                report["coldRestartApp"] = verify_runtime()
             wait_until(lambda: request_app(app, secret, "/kad")["connected"] is True
                        and any(event.get("source") == "10.77.0.243" and event["kind"] == "kadExchange"
                                for event in events()), 120,
@@ -555,6 +560,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                     f"rm -f {db}-wal {db}-shm; chown 1000:1000 {db}; chmod 600 {db}")
             compose("start", RUST)
             wait_until(webui_ready, 75, "REST after the cleared Kad cold restart")
+            if args.expected_channel is not None:
+                report["clearedRestartApp"] = verify_runtime()
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 kad = request_app(app, secret, "/kad")
@@ -590,6 +597,8 @@ def main() -> int:
     parser.add_argument("--image", required=True)
     parser.add_argument("--test-image", required=True)
     parser.add_argument("--expected-source-sha", required=True)
+    parser.add_argument("--expected-channel", choices=image_smoke.RELEASE_CHANNELS,
+                        help="Expected channel on initial startup and both cold restarts.")
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), required=True)
     parser.add_argument("--release-version", required=True)
     parser.add_argument("--scratch-root", type=Path, required=True)
@@ -601,6 +610,8 @@ def main() -> int:
     args = parser.parse_args()
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha requires a full source revision")
+    if args.compat_prior_nightly and args.expected_channel not in {None, "nightly"}:
+        parser.error("--compat-prior-nightly requires the Nightly channel")
     report = {"schema": "emulebb.rust.gluetun-controlled-smoke/2", "status": "failed", "platform": args.platform,
               "image": args.image, "gluetunImage": GLUETUN, "releaseVersion": args.release_version,
               "runtimeImage": args.test_image, "runtimeExecution": "native", "freshProfileSettings": False,

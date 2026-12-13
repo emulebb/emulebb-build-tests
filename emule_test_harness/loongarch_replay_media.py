@@ -64,7 +64,7 @@ def _prepare_payload(package: Path, fixture: Path, pins: dict) -> tuple[dict[str
             target, pins["version"], pins["channel"], pins["sourceSha"], package.name,
             hashes[f"release/{package.name}"], sbom.name, hashes[f"release/{sbom.name}"]):
         raise ValueError("LoongArch archive or manifest differs from the selected run")
-    if pins.get("schema") is not None or archive["channel"] == "nightly":
+    if pins.get("schema") is not None or archive["channel"] in {"nightly", "stable"}:
         identities = (pins.get("packageSha256"), pins.get("manifestSha256"), pins.get("sbomSha256"))
         if (pins.get("schema") != FIXTURE_SCHEMA or pins.get("runtimeExecuted") is not False
                 or pins.get("publicationEligible") is not False
