@@ -138,12 +138,17 @@ def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path,
                                              architecture="x64", deadline_seconds=18_000, toolchain=toolchain)
 
 
-@pytest.mark.parametrize(("probe_jobs", "expected_cpus"), [(None, 4), (3, 3), (4, 4)])
-def test_openbsd_arm64_source_build_allocates_the_selected_cpus(tmp_path, monkeypatch, probe_jobs, expected_cpus):
+@pytest.mark.parametrize(("probe_jobs", "package_cpus", "expected_cpus", "memory_mib"), [
+    (None, None, 4, 10240), (3, None, 3, 10240), (4, None, 4, 10240), (None, 8, 8, 18432),
+])
+def test_openbsd_arm64_source_build_allocates_the_selected_cpus(tmp_path, monkeypatch, probe_jobs, package_cpus,
+                                                              expected_cpus, memory_mib):
     def capture_guest(*args, **kwargs):
         assert kwargs["cpu_count"] == expected_cpus
+        assert kwargs["memory_mib"] == memory_mib
         raise OSError("captured guest configuration")
 
+    monkeypatch.setattr(openbsd_installer.os, "process_cpu_count", lambda: 8, raising=False)
     monkeypatch.setattr(openbsd_installer.subprocess, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(openbsd_installer, "_RETURN_BYTES", 512)
     monkeypatch.setattr(openbsd_installer, "_start_guest", capture_guest)
@@ -151,7 +156,17 @@ def test_openbsd_arm64_source_build_allocates_the_selected_cpus(tmp_path, monkey
     toolchain = (image, {"sourceInputsSha256": "b" * 64})
     with pytest.raises(OSError, match="captured guest configuration"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path, architecture="arm64",
-                                             deadline_seconds=20_100, toolchain=toolchain, compile_probe=probe_jobs)
+                                             deadline_seconds=20_100, toolchain=toolchain, compile_probe=probe_jobs,
+                                             package_cpus=package_cpus)
+
+
+def test_openbsd_arm64_rejects_a_package_cpu_override_above_host_capacity(tmp_path, monkeypatch):
+    monkeypatch.setattr(openbsd_installer.os, "process_cpu_count", lambda: 4, raising=False)
+    image = Input(tmp_path / "disk", "a" * 64)
+    toolchain = (image, {"sourceInputsSha256": "b" * 64})
+    with pytest.raises(ValueError, match="available host CPUs"):
+        openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path, architecture="arm64",
+                                             deadline_seconds=20_100, toolchain=toolchain, package_cpus=8)
 
 
 @pytest.mark.parametrize("upgrade", [False, True])

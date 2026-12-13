@@ -420,12 +420,18 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
                         deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None,
                         architecture: str = "x64", firmware: tuple[Input, Path] | None = None,
-                        compile_probe: int | None = None) -> dict:
+                        compile_probe: int | None = None, package_cpus: int | None = None) -> dict:
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
     if compile_probe is not None and (compile_probe not in {3, 4} or architecture != "arm64" or not source_digest):
         raise ValueError("The OpenBSD compile probe requires ARM64 and admitted package source inputs")
+    if package_cpus is not None:
+        if architecture != "arm64" or not source_digest or compile_probe is not None:
+            raise ValueError("Select package CPUs only for a full OpenBSD ARM64 source build")
+        host_cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        if not 3 <= package_cpus <= min(8, host_cpus):
+            raise ValueError("Select three to eight package CPUs within the available host CPUs")
     if source_digest:
         maximum_seconds = 20_100 if architecture == "arm64" else 7_200
     else:
@@ -443,11 +449,11 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 stream.truncate(_RETURN_BYTES)
         deadline = monotonic() + deadline_seconds
         build = None
-        resources = {"memory_mib": 10240 if architecture == "arm64" else 8192,
-                     "cpu_count": 4 if architecture == "arm64" else 2} if source_digest else {}
-        if compile_probe is not None:
-            resources["cpu_count"] = compile_probe
         arm_package = source_digest is not None and architecture == "arm64"
+        resources = {"memory_mib": 8192, "cpu_count": 2} if source_digest else {}
+        if arm_package:
+            cpus = package_cpus or compile_probe or 4
+            resources = {"memory_mib": 10240 + max(0, cpus - 4) * 2048, "cpu_count": cpus}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk,
                           isolated_ethernet=bool(input_receipt and input_receipt.get("upgradeBaseline")),
@@ -646,8 +652,11 @@ def main() -> None:
     parser.add_argument("--firmware-code", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--firmware-vars", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--with-toolchain", nargs=4, metavar=("ISO", "SHA256", "RECEIPT", "SHA256"))
-    parser.add_argument("--compile-probe", nargs="?", const=3, type=int, choices=(3, 4),
-                        help="Limit the package Cargo probe to 30 minutes at the selected job count.")
+    concurrency = parser.add_mutually_exclusive_group()
+    concurrency.add_argument("--compile-probe", nargs="?", const=3, type=int, choices=(3, 4),
+                             help="Limit the package Cargo probe to 30 minutes at the selected job count.")
+    concurrency.add_argument("--package-cpus", type=int, choices=range(3, 9),
+                             help="Allocate more host CPUs to a full OpenBSD ARM64 package build.")
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -674,6 +683,8 @@ def main() -> None:
             raise ValueError("Select one OpenBSD disk operation")
         if args.compile_probe and (not args.installed or not args.with_toolchain):
             raise ValueError("An OpenBSD compile probe requires an installed disk and source toolchain media")
+        if args.package_cpus is not None and (not args.installed or not args.with_toolchain):
+            raise ValueError("Selecting package CPUs requires an installed disk and source toolchain media")
         if args.install_capacity_gib != 32 and not args.install_disk:
             raise ValueError("The selected capacity applies to a fresh installation disk")
         toolchain = None
@@ -714,7 +725,8 @@ def main() -> None:
                     base = Input.read([str(disk), receipt["diskSha256"]])
                     result = boot_installed_disk(qemu, image, base, directory, lease, deadline_seconds=args.deadline_seconds,
                                                  accelerator=args.accelerator, toolchain=toolchain,
-                                                 architecture=architecture, firmware=firmware, compile_probe=args.compile_probe)
+                                                 architecture=architecture, firmware=firmware,
+                                                 compile_probe=args.compile_probe, package_cpus=args.package_cpus)
                 else:
                     path = volume / f"bsd-release-media/openbsd-{architecture}/install80.iso"
                     if path.resolve() != path:

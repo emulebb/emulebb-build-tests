@@ -49,7 +49,7 @@ echo EMULEBB_OPENBSD_BUILD_STARTED
 jobs=1
 if [ "$slug" = openbsd-arm64 ]; then
     jobs=$(sysctl -n hw.ncpuonline)
-    case "$jobs" in 3|4) ;; *) exit 1 ;; esac
+    case "$jobs" in [3-8]) ;; *) exit 1 ;; esac
 fi
 if [ -n "$compile_probe" ]; then
     test "$slug" = openbsd-arm64
