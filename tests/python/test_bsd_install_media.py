@@ -101,6 +101,17 @@ def test_bsd_upgrade_network_has_no_host_uplink(tmp_path, monkeypatch, upgrade):
             pytest.fail("guest process was not intercepted")
 
 
+@pytest.mark.parametrize("diagnostic", [
+    b"buildscript aws-lc-sys exit 1",
+    b"buildscript aws-lc-sys signal sigkill",
+    b"native aws-lc-sys aarch64.S 30",
+])
+def test_guest_receipt_admits_bounded_build_script_failures(diagnostic):
+    marker = b"EMULEBB_BSD_NATIVE_DIAGNOSTIC " + diagnostic
+    assert openbsd_installer._BUILD_DIAGNOSTIC.search(marker + b"\n")[1] == diagnostic
+    assert openbsd_installer._BUILD_DIAGNOSTIC.search(marker + b" /private/path\n") is None
+
+
 def test_netbsd_serial_deadline_retains_the_guest_stage():
     console = object.__new__(openbsd_installer.InstallerConsole)
     console.raw = bytearray(b"EMULEBB_NETBSD_SHELL_READY\r\n")
