@@ -18,7 +18,7 @@ from .android_apk_peer import PEER_KEY, _uses_automatic_peer_route, guest_sha256
 from .android_apk_rollback import OwnedAndroidSnapshot
 from .rust_client import RUST_PROFILE_METADATA_FILE as DATABASE, RUST_PROFILE_SETTINGS_FILE as BOOTSTRAP
 from .rust_local_ed2k import (RustRestFailure, ed2k_link_with_source, publish_shared_tree, request_json,
-                             require_download_batch, require_download_id, wait_for)
+                             require_download_batch, require_download_id, WaitDeadlineExceeded, wait_for)
 from .rust_rest_contract import iter_library_locations, settings_patch, verified_partial_snapshot
 from .rust_shared_library_fixture import deterministic_payload
 from .vm_guest_profiles import http_json
@@ -216,7 +216,11 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
                 raise RuntimeError("Android upgraded delivery does not match the seeded bytes")
             return {"id": job, "sha256": digest, "sizeBytes": expected_size, "state": "completed"}
 
-        return wait_for(completed, timeout_seconds=120, interval_seconds=0.5, description="Android owned verified delivery")
+        try:
+            return wait_for(completed, timeout_seconds=120, interval_seconds=0.5,
+                            description="Android owned verified delivery")
+        except WaitDeadlineExceeded as error:
+            raise RuntimeError("Android owned verified delivery timed out") from error
 
     @contextmanager
     def connected_peer(name):
@@ -372,16 +376,24 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     guest.install(candidate, replace=True)
     set_stage("resume-start")
     start_service()
-    set_stage("resume")
+    set_stage("resume-identity")
     identify(candidate)
+    set_stage("resume-retention")
     retained()
+    set_stage("resume-settings")
     patch(reset=("transfers.downloadLimitBytesPerSecond",))
+    set_stage("resume-peer")
     with connected_peer("resume-peer") as (peer_url, shares, _):
+        set_stage("resume-share")
         item = publish_shared_tree(peer_url, PEER_KEY, root=shares[partial_name], file_name=partial_name)["sharedFiles"]["matched"]
         if item["hash"].lower() != file_hash:
             raise RuntimeError("The resumed Android peer does not own the same payload")
+        set_stage("resume-action")
         action(job, "start")
+        set_stage("resume-delivery")
         delivered = deliver(job, file_hash, TRANSFER_BYTES, digests[partial_name])
+        set_stage("resume-peer-shutdown")
+    set_stage("resume-shutdown")
     stop_service()
     set_stage("cleanup")
     guest.snapshot("delete")
