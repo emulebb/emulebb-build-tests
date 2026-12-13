@@ -74,6 +74,15 @@ def _bootstrap(path: Path, version_code: int) -> dict:
     return value
 
 
+def _verify_migration_bootstrap(
+    baseline: Path, backup: Path, installed: Path, baseline_settings: dict, candidate_version_code: int
+) -> None:
+    if (backup / BOOTSTRAP).read_bytes() != (baseline / BOOTSTRAP).read_bytes():
+        raise RuntimeError("Android migration backup did not preserve the original bootstrap bytes")
+    if _bootstrap(installed, candidate_version_code) != baseline_settings:
+        raise RuntimeError("Android candidate changed bootstrap settings outside its bundled WebUI path")
+
+
 def _backup_dir(guest: OwnedAndroidSnapshot) -> str | None:
     raw = guest.shell("find", PROFILE, "-mindepth", "2", "-maxdepth", "2", "-name", "backup", "-type", "d")
     paths = raw.splitlines()
@@ -327,12 +336,13 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     if backup is None:
         raise RuntimeError("Android update did not create a migration backup")
     backup_files, current_files = fixtures / "backup", fixtures / "candidate"
+    set_stage("backup-readback")
     backup_state = _capture_profile(guest, backup, backup_files)
     target = _capture_profile(guest, PROFILE, current_files)
-    if (backup_state != old_state or target[0] <= old_state[0] or target[1:] != old_state[1:]
-            or _bootstrap(backup_files, candidate["versionCode"]) != old_bootstrap
-            or (backup_files / BOOTSTRAP).read_bytes() != (current_files / BOOTSTRAP).read_bytes()):
-        raise RuntimeError("Android migration backup, bootstrap or preserved profile identity differs")
+    if backup_state != old_state or target[0] <= old_state[0] or target[1:] != old_state[1:]:
+        raise RuntimeError("Android migration backup or preserved profile identity differs")
+    set_stage("backup-bootstrap")
+    _verify_migration_bootstrap(old_files, backup_files, current_files, old_bootstrap, candidate["versionCode"])
 
     set_stage("load")
     guest.snapshot("load")
