@@ -40,6 +40,7 @@ if ! TMPDIR="$work/scratch" su -m nobody -c "$builder build $tools --slug netbsd
     --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics" > "$work/build.log" 2>&1; then
     grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC abi (architecture|reader|loader|search-path|libc|soname|library lib[a-zA-Z0-9_+.-]{1,93})$' "$work/build.log" || :
+    grep -E '^EMULEBB_BSD_CARGO_PROGRESS [0-9]{1,5} [0-9]{1,5} [A-Za-z0-9_-]{1,72}$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo( (diskfull|permissions|manifest|source|dependency|offline|execute|rustprobe|killed|execformat|linker( (missing-library|undefined-symbol|unsupported-option|relocation|wrong-format|memory|signal|unknown) [a-zA-Z0-9_-]{1,72}( [a-zA-Z0-9_.$+-]{1,72})?)?|timeout|signal( (sigsegv|sigbus|sigabrt)( [a-zA-Z0-9_-]{1,72})?)?|crate [a-zA-Z0-9_-]{1,72}))?|buildscript [a-zA-Z0-9_-]{1,72}( exit [1-9][0-9]{0,2}| signal sig(segv|bus|abrt|kill))?|native [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.[chSs] [0-9]{1,6}( (missing-include|directive|instruction|option|permissions|diskfull|memory|syntax|operand|register))?|rust (E[0-9]{4}|none) [a-zA-Z0-9_-]{1,72} [a-zA-Z0-9_-]{1,72}\.rs [0-9]{1,6})$' "$work/build.log" || :
     exit 1
 fi

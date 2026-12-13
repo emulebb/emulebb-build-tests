@@ -129,10 +129,28 @@ def test_guest_receipt_admits_bounded_build_script_failures(diagnostic):
 
 
 def test_netbsd_source_build_deadline_matches_the_arm64_workflow():
-    from emule_test_harness.netbsd_guest_boot import _probe_deadline_limit
+    from emule_test_harness.netbsd_guest_boot import _CARGO_PROGRESS, _probe_deadline_limit
 
-    assert _probe_deadline_limit("arm64", True) == 12_600
+    assert _probe_deadline_limit("arm64", True) == 20_100
     assert _probe_deadline_limit("x64", True) == 7200
+    marker = b"EMULEBB_BSD_CARGO_PROGRESS 125 603 aws-lc-sys"
+    assert _CARGO_PROGRESS.search(marker + b"\r\n").groups() == (b"125", b"603", b"aws-lc-sys")
+    assert _CARGO_PROGRESS.search(marker + b" /private/target\r\n") is None
+
+
+@pytest.mark.parametrize("accelerator,cpu", [("kvm", "host"), ("tcg", "cortex-a72")])
+def test_arm_guest_cpu_matches_the_selected_accelerator(tmp_path, monkeypatch, accelerator, cpu):
+    def capture_command(command, **kwargs):
+        assert command[command.index("-cpu") + 1] == cpu
+        raise OSError("captured ARM guest configuration")
+
+    monkeypatch.setattr(openbsd_installer.subprocess, "Popen", capture_command)
+    qemu = Input(tmp_path / "qemu", "a" * 64)
+    firmware = (Input(tmp_path / "firmware", "b" * 64), tmp_path / "vars")
+    with pytest.raises(OSError, match="captured ARM guest configuration"):
+        with openbsd_installer._start_guest(qemu, tmp_path, iso=None, disk=None,
+                                           accelerator=accelerator, firmware=firmware):
+            pytest.fail("guest process was not intercepted")
 
 
 def test_netbsd_serial_deadline_retains_the_guest_stage():

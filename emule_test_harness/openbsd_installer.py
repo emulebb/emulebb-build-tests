@@ -227,7 +227,7 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
             command.extend(["-boot", "order=d" if iso is not None else "order=c"])
         else:
             code, variables = firmware
-            command.extend(["-cpu", "cortex-a72",
+            command.extend(["-cpu", "host" if accelerator == "kvm" else "cortex-a72",
                             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={_qemu_path(code.path)}",
                             "-drive", f"if=pflash,unit=1,format=raw,file={_qemu_path(variables)}"])
         scsi_installer = iso is not None and (firmware is not None or scsi_boot_cd)

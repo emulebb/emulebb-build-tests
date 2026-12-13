@@ -55,6 +55,9 @@ _BUILD_BYTES = 32 * 1024**3
 _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_BUILD_OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([0-9]{1,9}) ([a-f0-9]{64})\r?\n", re.M,
 )
+_CARGO_PROGRESS = re.compile(
+    rb"^\r?EMULEBB_BSD_CARGO_PROGRESS ([0-9]{1,5}) ([0-9]{1,5}) ([A-Za-z0-9_-]{1,72})\r?$", re.M,
+)
 _RUST_INPUTS = {
     "x64": (("rust-1.98.1-x86_64-unknown-netbsd.tar.xz", "sha256",
              "d74092cb1b47805088569c4255d8efc475930a7d200aba2639ad404b7aeea34b"),),
@@ -417,6 +420,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     result = _RUST_RESULT.search(trace)
     scratch = _SCRATCH_OK.search(trace)
     build = _BUILD_DIAGNOSTIC.search(trace)
+    cargo_progress = _CARGO_PROGRESS.search(trace)
     build_stages = _BUILD_STAGE.findall(trace)
     failed_stage = re.fullmatch(r"NetBSD guest did not reach the ([a-z-]+) stage", str(failure))
     receipt = {
@@ -432,6 +436,11 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "pkgsrcPackage": packages[-1].decode("ascii") if packages else None,
         "rustResult": (result[2] or b"passed").decode("ascii") if result is not None else None,
         "buildDiagnostic": build[1].decode("ascii") if build is not None else None,
+        "cargoTimeoutProgress": {
+            "compilerArtifactEvents": int(cargo_progress[1]),
+            "secondsSinceOutput": int(cargo_progress[2]),
+            "lastStartedCrate": cargo_progress[3].decode("ascii"),
+        } if cargo_progress is not None else None,
         "nativeBuildStage": build_stages[-1].decode("ascii") if build_stages else None,
         "nativeUpgradeStage": _last_upgrade_stage(trace),
         "nativeUpgradeFailure": _last_upgrade_failure(trace),
@@ -442,7 +451,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
 
 def _probe_deadline_limit(architecture: str, source_build: bool) -> int:
     if source_build:
-        return 12_600 if architecture == "arm64" else 7200
+        return 20_100 if architecture == "arm64" else 7200
     return 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
 
 
