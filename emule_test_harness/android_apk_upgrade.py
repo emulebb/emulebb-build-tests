@@ -14,7 +14,8 @@ import tomllib
 from uuid import uuid4
 
 from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _request
-from .android_apk_peer import PEER_KEY, _uses_automatic_peer_route, guest_sha256, local_listener, production_peer
+from .android_apk_peer import (PEER_KEY, CampaignFailure, _completion_sample, _uses_automatic_peer_route,
+                               guest_sha256, local_listener, production_peer)
 from .android_apk_rollback import OwnedAndroidSnapshot
 from .rust_client import RUST_PROFILE_METADATA_FILE as DATABASE, RUST_PROFILE_SETTINGS_FILE as BOOTSTRAP
 from .rust_local_ed2k import (RustRestFailure, ed2k_link_with_source, publish_shared_tree, request_json,
@@ -220,7 +221,15 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
             return wait_for(completed, timeout_seconds=120, interval_seconds=0.5,
                             description="Android owned verified delivery")
         except WaitDeadlineExceeded as error:
-            raise RuntimeError("Android owned verified delivery timed out") from error
+            sample = _completion_sample(
+                lambda method, path: request(method, path.removeprefix("/api/v1")),
+                job, file_hash, "unavailable",
+            )
+            raise CampaignFailure({
+                "phase": "await-completed-delivery",
+                "code": "await-completed-delivery-failed",
+                "completion": {"reason": "deadline-exhausted", "samples": [sample]},
+            }) from error
 
     @contextmanager
     def connected_peer(name):
