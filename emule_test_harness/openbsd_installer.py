@@ -61,6 +61,10 @@ _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pin
 _CARGO_PROGRESS = re.compile(
     rb"^\r?EMULEBB_BSD_CARGO_PROGRESS ([0-9]{1,5}) ([0-9]{1,5}) ([A-Za-z0-9_-]{1,72})\r?$", re.M,
 )
+_CARGO_WORKER = re.compile(
+    rb"^\r?EMULEBB_BSD_CARGO_WORKER (as|build-script-build|cc|c[+][+]|clang|clang[+][+]|ld|ld[.]lld|rust-lld|rustc) "
+    rb"([A-Za-z0-9_]{1,72}) ([A-Z]) ([0-9:.]{1,20})\r?$", re.M,
+)
 _UPGRADE_STAGE = re.compile(
     rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|openapi-contract|p2p-(?:loopback|route)|"
     rb"package-authority|package-manager-(?:delete|add|check)|installed-daemon-identity|"
@@ -577,6 +581,13 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     cargo_progress = _cargo_progress(trace)
     if cargo_progress is not None:
         known["cargoTimeoutProgress"] = cargo_progress
+    workers = _CARGO_WORKER.findall(trace)[:16]
+    if workers:
+        known["cargoTimeoutWorkers"] = [
+            {"tool": tool.decode("ascii"), "crate": crate.decode("ascii"),
+             "state": state.decode("ascii"), "cpuTime": cpu.decode("ascii")}
+            for tool, crate, state, cpu in workers
+        ]
     build_cpus = re.search(rb"^\r?EMULEBB_OPENBSD_BUILD_CPUS ([1-9][0-9]?) ([1-9][0-9]?)\r?$", trace, re.M)
     if build_cpus is not None:
         known["buildCpuAllocation"] = {"guestCpus": int(build_cpus[1]), "cargoJobs": int(build_cpus[2])}

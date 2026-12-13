@@ -199,6 +199,21 @@ def test_guest_receipt_admits_bounded_build_script_failures(diagnostic):
         assert re.fullmatch(pattern, marker + b" /private/path") is None, system
 
 
+def test_openbsd_failure_receipt_keeps_sanitized_compiler_workers(tmp_path):
+    markers = (
+        b"EMULEBB_BSD_CARGO_WORKER rustc emulebb_rest R 10:34.20\n"
+        b"EMULEBB_BSD_CARGO_WORKER clang++ unknown S 0:03.91\n"
+        b"EMULEBB_BSD_CARGO_WORKER rustc /private/argv R 10:34.20\n"
+    )
+    (tmp_path / "serial.log").write_bytes(markers)
+    openbsd_installer._record_failure(tmp_path, RuntimeError("cargo timed out"))
+    report = json.loads((tmp_path / "failure.json").read_text(encoding="utf-8"))
+    assert report["knownStages"]["cargoTimeoutWorkers"] == [
+        {"tool": "rustc", "crate": "emulebb_rest", "state": "R", "cpuTime": "10:34.20"},
+        {"tool": "clang++", "crate": "unknown", "state": "S", "cpuTime": "0:03.91"},
+    ]
+
+
 def test_netbsd_source_build_deadline_matches_the_arm64_workflow():
     from emule_test_harness.netbsd_guest_boot import _probe_deadline_limit
 
