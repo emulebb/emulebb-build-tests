@@ -2505,10 +2505,6 @@ def main() -> int:
     if package_peer_timeout and (windows_host is None or not _native_windows_10_x86(windows_host)):
         parser.error("--windows-x86-use-package-peer-timeout requires native Windows 10 x86")
     application_arch = arch if portable_port is None else portable_port.application_arch
-    expected_identity = None if args.expected_channel is None else {
-        "version": args.release_version, "build": "release", "platform": application_arch,
-        "channel": args.expected_channel, "sourceRevision": args.expected_source_sha,
-    }
     expected_target = portable_port.target if portable_port is not None else None
     if windows_x86 or windows_upgrade:
         expected_target = "i686-pc-windows-msvc" if windows_x86 else "x86_64-pc-windows-msvc"
@@ -2565,6 +2561,16 @@ def main() -> int:
                     raise RuntimeError("Package manifest differs from the independently selected SHA-256.")
                 if basic_deb and manifest["sha256"] != args.basic_deb_sha256:
                     raise RuntimeError("DEB differs from the independently selected package SHA-256.")
+            expected_channel = args.expected_channel
+            # The pinned musl packager calls the Harness without a channel argument.
+            if expected_channel is None and args.linux_libc == "musl":
+                archive_channel = manifest.get("channel")
+                if archive_channel in ("nightly", "stable"):
+                    expected_channel = archive_channel
+            expected_identity = None if expected_channel is None else {
+                "version": args.release_version, "build": "release", "platform": application_arch,
+                "channel": expected_channel, "sourceRevision": args.expected_source_sha,
+            }
             child = temp_root / str(len(reports))
             child.mkdir()
             capture = args.report_path.parent / f"{asset.stem}-public-webui.png" if args.capture_public_webui else None
@@ -2608,7 +2614,7 @@ def main() -> int:
             if (result.get("status") != "passed" or result.get("appVersion") != args.release_version or result.get("appBuild") != "release"
                     or result.get("appPlatform") != application_arch
                     or (expected_identity is not None and
-                        (result.get("appChannel") != args.expected_channel or
+                        (result.get("appChannel") != expected_channel or
                          result.get("appSourceRevision") != args.expected_source_sha))):
                 raise RuntimeError("Running package build identity does not match the selected release asset")
             if universal2:

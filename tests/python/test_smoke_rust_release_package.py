@@ -1890,6 +1890,52 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
     assert [item["status"] for item in progress] == expected
 
 
+@pytest.mark.parametrize(("channel", "fault"), [
+    ("stable", None), ("nightly", None), ("stable", "channel"), ("stable", "sourceRevision"),
+])
+def test_musl_archive_verifies_release_identity_without_channel_argument(monkeypatch, tmp_path, channel, fault):
+    version = "0.1.0" if channel == "stable" else "0.1.0-beta.2.nightly.20261213.gaaaaaaa"
+    source = "a" * 40
+    asset = tmp_path / f"emulebb-rust-v{version}-linux-arm64-musl.tar.zst"
+    asset.write_bytes(b"synthetic static archive")
+    sbom = tmp_path / "package.spdx.json"
+    sbom.write_text("{}", encoding="utf-8")
+    asset.with_name(asset.name + ".manifest.json").write_text(json.dumps({
+        "schema": "emulebb.rust.package/2", "version": version, "channel": channel, "sourceDirty": False,
+        "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
+        "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}},
+        "target": "aarch64-unknown-linux-musl",
+    }), encoding="utf-8")
+
+    def probe(*args, expected_identity, **kwargs):
+        application = {"name": "eMuleBB", "apiVersion": "v1", "version": version, "build": "release",
+                       "platform": "arm64", "channel": channel, "sourceRevision": source,
+                       "lifecycle": {"state": "running"}}
+        if fault == "channel":
+            application[fault] = "beta"
+        if fault == "sourceRevision":
+            application[fault] = "b" * 40
+        return {"status": "passed", **smoke._app_metadata(application, expected_identity)}
+
+    report = tmp_path / "smoke.json"
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(smoke, "require_clean_git_source", lambda *args, **kwargs: SimpleNamespace(revision="c" * 40))
+    monkeypatch.setattr(smoke, "_smoke_portable_archive", probe)
+    monkeypatch.setattr(smoke.sys, "argv", [
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", version,
+        "--rust-repo", str(tmp_path), "--target-os", "linux", "--linux-libc", "musl", "--platform", "ARM64",
+        "--expected-source-sha", source, "--report-path", str(report),
+    ])
+    if fault:
+        with pytest.raises(RuntimeError, match="REST build identity"):
+            smoke.main()
+        assert not report.exists()
+    else:
+        assert smoke.main() == 0
+        result, = json.loads(report.read_text(encoding="utf-8"))["results"]
+        assert result["appChannel"] == channel and result["appSourceRevision"] == source
+
+
 @pytest.mark.parametrize(("machine", "magic", "valid"), [
     (0x014C, 0x10B, True), (0x8664, 0x20B, False), (0x014C, 0x20B, False),
 ])
