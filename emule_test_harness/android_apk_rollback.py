@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from subprocess import TimeoutExpired
 
 from .android_apk_lifecycle import APPLICATION_ID, PREFIX
 
@@ -24,6 +25,24 @@ class OwnedAndroidSnapshot:
 
     def wait_for_adbd(self) -> None:
         self.command(*PREFIX, "wait-for-device", timeout=45)
+
+    def restore(self, payload: dict, set_stage) -> None:
+        """Verify the old APK even if a completed snapshot lost its console reply."""
+        set_stage("load")
+        try:
+            self.snapshot("load")
+        except TimeoutExpired:
+            # The console can lose its reply during the restore. Never submit a
+            # second load while the first may be applying.
+            set_stage("restore-adbd-after-timeout")
+        else:
+            set_stage("restore-adbd")
+        self.wait_for_adbd()
+        set_stage("restore-root")
+        if self.shell("id", "-u") != "0":
+            raise RuntimeError("Android rollback lost its owned app-data inspection access")
+        set_stage("restore-apk")
+        self.verify_apk(payload)
 
     def root(self, set_stage) -> None:
         set_stage("guest")
@@ -82,14 +101,11 @@ def probe_rollback_snapshot(command, payload: dict, set_stage) -> dict:
     if command(*PREFIX, "shell", "pm", "path", APPLICATION_ID, check=False):
         raise RuntimeError("Owned Android snapshot did not have a changed package state to restore")
 
-    set_stage("load")
-    guest.snapshot("load")
-    guest.wait_for_adbd()
+    guest.restore(payload, set_stage)
     set_stage("readback")
-    if (shell("id", "-u") != "0" or shell("stat", "-c", "%u:%g:%a", marker) != f"{owner}:600"
+    if (shell("stat", "-c", "%u:%g:%a", marker) != f"{owner}:600"
             or shell("cat", marker) != "emulebb-rollback-check"):
         raise RuntimeError("Owned Android snapshot did not recover app-private data and its permissions")
-    guest.verify_apk(payload)
     set_stage("cleanup")
     guest.snapshot("delete")
     if command(*PREFIX, "uninstall", APPLICATION_ID, timeout=60) != "Success":

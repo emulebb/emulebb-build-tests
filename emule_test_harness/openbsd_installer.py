@@ -407,11 +407,11 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
                         deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None,
                         architecture: str = "x64", firmware: tuple[Input, Path] | None = None,
-                        compile_probe: bool = False) -> dict:
+                        compile_probe: int | None = None) -> dict:
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
-    if compile_probe and (architecture != "arm64" or not source_digest):
+    if compile_probe is not None and (compile_probe not in {3, 4} or architecture != "arm64" or not source_digest):
         raise ValueError("The OpenBSD compile probe requires ARM64 and admitted package source inputs")
     if source_digest:
         maximum_seconds = 20_100 if architecture == "arm64" else 7_200
@@ -432,6 +432,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         build = None
         resources = {"memory_mib": 10240 if architecture == "arm64" else 8192,
                      "cpu_count": 3 if architecture == "arm64" else 2} if source_digest else {}
+        if compile_probe is not None:
+            resources["cpu_count"] = compile_probe
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk,
                           isolated_ethernet=bool(input_receipt and input_receipt.get("upgradeBaseline")),
@@ -464,7 +466,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     raise RuntimeError(f"OpenBSD native toolchain returned {observed}")
                 if source_digest is not None:
                     after = len(console.raw)
-                    compile_option = " --compile-probe" if compile_probe else ""
+                    compile_option = f" --compile-probe {compile_probe}" if compile_probe is not None else ""
                     console.serial.sendall(
                         f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option}\r".encode("ascii"))
                     trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after)
@@ -556,6 +558,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     cargo_progress = _cargo_progress(trace)
     if cargo_progress is not None:
         known["cargoTimeoutProgress"] = cargo_progress
+    build_cpus = re.search(rb"^\r?EMULEBB_OPENBSD_BUILD_CPUS ([1-9][0-9]?) ([1-9][0-9]?)\r?$", trace, re.M)
+    if build_cpus is not None:
+        known["buildCpuAllocation"] = {"guestCpus": int(build_cpus[1]), "cargoJobs": int(build_cpus[2])}
     data_limit = re.search(rb"^\r?EMULEBB_OPENBSD_DATA_LIMIT_KIB ([1-9][0-9]{0,10}|unlimited)\r?$", trace, re.M)
     if data_limit is not None:
         known["compilerDataLimitKiB"] = data_limit[1].decode("ascii")
@@ -607,7 +612,8 @@ def main() -> None:
     parser.add_argument("--firmware-code", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--firmware-vars", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--with-toolchain", nargs=4, metavar=("ISO", "SHA256", "RECEIPT", "SHA256"))
-    parser.add_argument("--compile-probe", action="store_true", help="Limit the package Cargo probe to 30 minutes.")
+    parser.add_argument("--compile-probe", nargs="?", const=3, type=int, choices=(3, 4),
+                        help="Limit the package Cargo probe to 30 minutes at the selected job count.")
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)

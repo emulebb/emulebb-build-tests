@@ -48,6 +48,10 @@ stage=compile
 echo EMULEBB_OPENBSD_BUILD_STARTED
 jobs=1
 if [ "$slug" = openbsd-arm64 ]; then jobs=3; fi
+if [ -n "$compile_probe" ]; then
+    case "${3:-}" in 3|4) jobs=$3 ;; *) exit 1 ;; esac
+fi
+printf 'EMULEBB_OPENBSD_BUILD_CPUS %s %s\n' "$(sysctl -n hw.ncpu)" "$jobs"
 # Use OpenBSD's build login class for rustc under the same unprivileged uid.
 build_command='printf "EMULEBB_OPENBSD_DATA_LIMIT_KIB %s\n" "$(ulimit -d)" && '"$builder"
 if ! su -m -c pbuild nobody -c "$build_command build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \

@@ -364,13 +364,9 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     set_stage("backup-bootstrap")
     _verify_migration_bootstrap(old_files, backup_files, current_files, old_bootstrap, candidate["versionCode"])
 
-    set_stage("load")
-    guest.snapshot("load")
-    guest.wait_for_adbd()
-    if guest.shell("id", "-u") != "0":
-        raise RuntimeError("Android rollback lost its owned app-data inspection access")
+    guest.restore(baseline, set_stage)
+    set_stage("restore-forward")
     command(*PREFIX, "forward", "tcp:" + str(port), "tcp:20017")
-    guest.verify_apk(baseline)
     set_stage("restore-profile")
     _restore_profile(guest, backup_files)
     set_stage("restore-start")

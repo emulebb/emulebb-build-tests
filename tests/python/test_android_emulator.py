@@ -21,7 +21,8 @@ PROPERTIES = {"sdk": "37", "codename": "REL", "machine": "x86_64", "pageSize": "
 
 
 @pytest.mark.parametrize("lost_private_data", [False, True])
-def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_data):
+@pytest.mark.parametrize("lost_console_reply", [False, True])
+def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_data, lost_console_reply):
     app = android_apk_rollback.APPLICATION_ID
     data = f"/data/user/0/{app}"
     marker = f"{data}/emulebb-rollback-preflight"
@@ -42,6 +43,8 @@ def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_d
         action = arguments[2:]
         calls.append(action)
         if action[0] == "emu":
+            if action[3] == "load" and lost_console_reply:
+                raise subprocess.TimeoutExpired(action, 120)
             return "OK"
         if action[0] == "install":
             assert action[1] == "--no-streaming"
@@ -60,6 +63,7 @@ def test_rollback_preflight_checks_exact_package_and_private_data(lost_private_d
     receipt = android_apk_rollback.probe_rollback_snapshot(command, payload, stages.append)
     assert receipt["apkSha256"] == digest and receipt["snapshotRestoredAppData"] is True
     assert stages[-1] == "cleanup"
+    assert ("restore-adbd-after-timeout" in stages) is lost_console_reply
     assert [call[3] for call in calls if call[0] == "emu"] == ["save", "load", "delete"]
     assert calls.count(("shell", "sha256sum", apk)) == 2
 
