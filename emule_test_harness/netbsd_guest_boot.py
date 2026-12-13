@@ -50,6 +50,7 @@ _BASE_TOOLS = re.compile(rb"^\r?EMULEBB_NETBSD_BASE_(OK|MISSING)\r?\n", re.M)
 _BASE_MACHINE = re.compile(rb"^\r?EMULEBB_NETBSD_MACHINE (aarch64|x86_64)\r?\n", re.M)
 _BASE_CAPACITY = re.compile(rb"^\r?EMULEBB_NETBSD_ROOT_KIB (-?[0-9]{1,12}|unavailable)\r?\n", re.M)
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
+_ONLINE_CPUS = re.compile(rb"^\r?EMULEBB_NETBSD_ONLINE_CPUS ([1-9][0-9]?)\r?$", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
 _BUILD_BYTES = 32 * 1024**3
 _BUILD_RESULT = re.compile(
@@ -282,7 +283,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         firmware = (args.firmware_code, variables)
     deadline = monotonic() + args.deadline_seconds
     arm_source = bool(args.source_inputs and args.architecture == "arm64")
-    cpu_count = 3 if arm_source else 2 if args.source_inputs else 1
+    arm_toolchain = args.architecture == "arm64" and args.rust_input_dir is not None
+    cpu_count = 3 if arm_toolchain else 2 if args.source_inputs else 1
     with _start_guest(args.qemu, directory, iso=None, disk=disk, accelerator=args.accelerator,
                       firmware=firmware, virtio_block=firmware is not None, memory_mib=8192 if arm_source else 4096,
                       data_disk=data, input_cd=media_input, cpu_count=cpu_count, return_disk=return_disk,
@@ -332,6 +334,14 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                                                              "base-capacity", after=after))
             base = {"compilerAndArchiverOnPath": True, "packageToolsOnPath": True,
                     "rootAvailableKiB": None if free[1] == b"unavailable" else int(free[1])}
+            if arm_toolchain:
+                after = len(console.raw)
+                console.serial.sendall(b'echo EMULEBB_NETBSD_ONLINE_CPUS "$(sysctl -n hw.ncpuonline)"\r')
+                online = _ONLINE_CPUS.search(_wait_for_guest_stage(
+                    console, _ONLINE_CPUS, base_deadline, "online-cpus", after=after))
+                base.update(configuredCpus=cpu_count, onlineCpus=int(online[1]))
+                if arm_source and base["onlineCpus"] != cpu_count:
+                    raise RuntimeError("NetBSD ARM64 package build did not have all assigned CPUs online")
         if data is not None:
             capacity = _prepare_guest_scratch(console, _scratch_device(trace, scratch_bytes), deadline, scratch_bytes)
             if media_input is not None:
@@ -418,6 +428,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     scratch = _SCRATCH_OK.search(trace)
     build = _BUILD_DIAGNOSTIC.search(trace)
     build_stages = _BUILD_STAGE.findall(trace)
+    online = _ONLINE_CPUS.search(trace)
     failed_stage = re.fullmatch(r"NetBSD guest did not reach the ([a-z-]+) stage", str(failure))
     receipt = {
         "schema": "emulebb.netbsd.bootable-image-failure/1",
@@ -434,6 +445,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "buildDiagnostic": build[1].decode("ascii") if build is not None else None,
         "cargoTimeoutProgress": _cargo_progress(trace),
         "nativeBuildStage": build_stages[-1].decode("ascii") if build_stages else None,
+        "onlineCpus": int(online[1]) if online is not None else None,
         "nativeUpgradeStage": _last_upgrade_stage(trace),
         "nativeUpgradeFailure": _last_upgrade_failure(trace),
         "failedGuestStage": failed_stage[1] if failed_stage is not None else None,
