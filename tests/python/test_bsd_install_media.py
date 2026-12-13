@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+from contextlib import contextmanager
 from io import BytesIO
 import json
 from pathlib import Path
@@ -32,6 +33,36 @@ def test_netbsd_arm64_stages_installer_and_only_required_compiler_components(tmp
     with tarfile.open(output) as archive:
         assert archive.getnames() == [f"{root}/{path}" for path in ("install.sh", "rustc/bin/rustc", "cargo/bin/cargo")]
         assert archive.extractfile(f"{root}/rustc/bin/rustc").read() == b"rustc/bin/rustc"
+
+
+@pytest.mark.parametrize("selected_mp", [True, False])
+def test_arm64_installer_exposes_multiple_cpus_and_checks_kernel_selection(tmp_path, monkeypatch, selected_mp):
+    trace = (b"OpenBSD 8.0 (RAMDISK_CD) #1: fixture\n"
+             b"Welcome to the OpenBSD/arm64 8.0 installation program.\n"
+             b"CONGRATULATIONS! Your OpenBSD install has been successfully completed!\n")
+    if selected_mp:
+        trace += b"Multiprocessor machine; using bsd.mp instead of bsd.\n"
+
+    @contextmanager
+    def start_guest(*args, **kwargs):
+        assert kwargs["cpu_count"] == 2
+        yield SimpleNamespace(raw=trace, serial=SimpleNamespace(sendall=lambda _data: None),
+                              wait_for_serial=lambda *args, **kwargs: trace,
+                              process=SimpleNamespace(wait=lambda **kwargs: 0))
+
+    monkeypatch.setattr(openbsd_installer, "_start_guest", start_guest)
+    qemu = Input(tmp_path / "qemu", "a" * 64)
+    iso = Input(tmp_path / "iso", "b" * 64)
+    def install():
+        return openbsd_installer.boot_installer(qemu, iso, tmp_path, deadline_seconds=30,
+                                               disk=tmp_path / "disk", architecture="arm64",
+                                               firmware=(qemu, tmp_path / "vars"))
+
+    if selected_mp:
+        assert install()["status"] == "passed"
+    else:
+        with pytest.raises(RuntimeError, match="multiprocessor kernel"):
+            install()
 
 
 def test_netbsd_toolchain_only_reaches_boot_without_source_identity(tmp_path, monkeypatch):

@@ -34,6 +34,9 @@ _SHELL = re.compile(rb"^\r?# ?$", re.M)
 _SINGLE_USER = re.compile(rb"Enter pathname of shell or RETURN for sh")
 _NATIVE_ROOT = re.compile(rb"^\r?/dev/sd0a(?: \([0-9a-f]+\.a\))? on / type ffs\b", re.M)
 _NATIVE_SYSTEM = re.compile(rb"^\r?OpenBSD 8\.0 amd64\r?$", re.M)
+_ARM_MP_KERNEL = re.compile(rb"^\r?OpenBSD 8\.0 \(GENERIC\.MP\) #", re.M)
+_ONLINE_CPUS = re.compile(rb"^\r?EMULEBB_OPENBSD_ONLINE_CPUS ([1-9][0-9]?)\r?$", re.M)
+_MP_INSTALL = b"Multiprocessor machine; using bsd.mp instead of bsd."
 _TOOLCHAIN_RESULT = re.compile(
     rb"^\r?EMULEBB_OPENBSD_TOOLCHAIN_(OK 1\.98\.1 (?:x86_64|aarch64)-unknown-openbsd 3\.14\.7|FAILED [a-z]{1,24})\r?$",
     re.M,
@@ -280,7 +283,11 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
     if not 10 <= deadline_seconds <= (1200 if disk else 240):
         raise ValueError("Select a bounded OpenBSD installer boot")
     deadline = monotonic() + deadline_seconds
-    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator=accelerator, firmware=firmware) as console:
+    # The arm64 RAMDISK installer selects bsd.mp only when it finds more than
+    # one CPU. Adding vCPUs after installing GENERIC cannot enable SMP.
+    mp_install = disk is not None and architecture == "arm64"
+    with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator=accelerator, firmware=firmware,
+                      cpu_count=2 if mp_install else 1) as console:
         if firmware is None:
             console.wait_for_loader(deadline)
             console.loader_keyboard("set tty com0\n")
@@ -308,6 +315,8 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
             trace = console.wait_for_serial(_INSTALL_RESULT, deadline, after=after)
             if _INSTALL_RESULT.search(trace)[1] is None:
                 raise RuntimeError("OpenBSD autoinstall reported failure")
+            if mp_install and _MP_INSTALL not in trace:
+                raise RuntimeError("OpenBSD ARM64 installer did not select its multiprocessor kernel")
         if console.process.wait(timeout=max(1, min(45, deadline - monotonic()))) != 0:
             raise RuntimeError("OpenBSD installer did not exit cleanly")
     schema = "emulebb.openbsd.installer-boot/1" if disk is None else "emulebb.openbsd.installed-disk/1"
@@ -434,6 +443,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                      "cpu_count": 3 if architecture == "arm64" else 2} if source_digest else {}
         if compile_probe is not None:
             resources["cpu_count"] = compile_probe
+        arm_package = source_digest is not None and architecture == "arm64"
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk,
                           isolated_ethernet=bool(input_receipt and input_receipt.get("upgradeBaseline")),
@@ -444,11 +454,18 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
             after = len(console.raw)
             console.serial.sendall(b"\r")
             console.wait_for_serial(_SHELL, deadline, after=after)
-            console.serial.sendall(b"mount -uw / && mount -a && uname -srm && mount && echo EMULEBB_OPENBSD_BOOT_OK\r")
+            boot = "mount -uw / && mount -a && uname -srm && mount && "
+            if arm_package:
+                boot += 'echo EMULEBB_OPENBSD_ONLINE_CPUS "$(sysctl -n hw.ncpuonline)" && '
+            console.serial.sendall((boot + "echo EMULEBB_OPENBSD_BOOT_OK\r").encode("ascii"))
             trace = console.wait_for_serial(re.compile(rb"^\r?EMULEBB_OPENBSD_BOOT_OK\r?$", re.M), deadline, after=after)
             system = _NATIVE_SYSTEM if architecture == "x64" else re.compile(rb"^\r?OpenBSD 8\.0 arm64\r?$", re.M)
             if system.search(trace) is None or _NATIVE_ROOT.search(trace) is None:
                 raise RuntimeError("OpenBSD first boot did not prove an installed native FFS root")
+            if arm_package:
+                online = _ONLINE_CPUS.search(trace)
+                if _ARM_MP_KERNEL.search(trace) is None or online is None or int(online[1]) != resources["cpu_count"]:
+                    raise RuntimeError("OpenBSD ARM64 package build requires its multiprocessor kernel and all assigned CPUs")
             if input_receipt is not None:
                 digest = input_receipt["inputsSha256"]
                 rust_host = _QEMU_ARCHES[architecture] + "-unknown-openbsd"
@@ -477,6 +494,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                              "sourceBundleSha256": input_receipt["sourceBundleSha256"],
                              "nativeBuildReceiptSha256": compiled[1].decode("ascii"),
                              "daemonSha256": compiled[2].decode("ascii")}
+                    if arm_package:
+                        build.update(kernel="GENERIC.MP", onlineCpus=int(online[1]))
             console.serial.sendall(b"halt -p\r")
             console.wait_for_serial(re.compile(rb"syncing disks.*done|The operating system has halted", re.I), deadline)
             if console.process.wait(timeout=20) != 0:
@@ -561,6 +580,10 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     build_cpus = re.search(rb"^\r?EMULEBB_OPENBSD_BUILD_CPUS ([1-9][0-9]?) ([1-9][0-9]?)\r?$", trace, re.M)
     if build_cpus is not None:
         known["buildCpuAllocation"] = {"guestCpus": int(build_cpus[1]), "cargoJobs": int(build_cpus[2])}
+    online = _ONLINE_CPUS.search(trace)
+    if online is not None:
+        known["onlineCpus"] = int(online[1])
+        known["multiprocessorKernel"] = _ARM_MP_KERNEL.search(trace) is not None
     data_limit = re.search(rb"^\r?EMULEBB_OPENBSD_DATA_LIMIT_KIB ([1-9][0-9]{0,10}|unlimited)\r?$", trace, re.M)
     if data_limit is not None:
         known["compilerDataLimitKiB"] = data_limit[1].decode("ascii")
