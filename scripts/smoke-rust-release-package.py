@@ -1701,9 +1701,10 @@ def _smoke_portable_upgrade(
                     "channel": "nightly", "sourceRevision": old_revision}
         _app_metadata(raw_baseline, baseline)
         _verify_cli_identity(binary, baseline)
+        record_stage("candidate-seeder-connect")
+        request_json(src, "POST", "/api/v1/servers/operations/connect", API_KEY)
         record_stage("baseline-connect")
-        for url in urls:
-            request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+        request_json(dst, "POST", "/api/v1/servers/operations/connect", API_KEY)
         record_stage("baseline-history")
         history_job, history_hash = begin(history)
         history_delivery = deliver(history_job, history_hash, history)
