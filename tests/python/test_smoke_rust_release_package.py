@@ -657,11 +657,13 @@ def test_parallel_read_retries_only_recorded_typed_admission_pressure(monkeypatc
     ("success", 1), ("busy-success", 2), ("busy-exhausted", 5),
     ("commit-unknown", 1), ("storage", 1), ("wrong-hash", 1),
 ])
-def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, outcome, expected_calls):
+@pytest.mark.parametrize("intent", ["started", "stopped"])
+def test_download_create_retries_only_busy_for_the_same_download(monkeypatch, outcome, expected_calls, intent):
     attempts, delays, calls = [], [], []
     file_hash = "a" * 32
-    body = {"source": {"type": "ed2k-link", "link": f"ed2k://|file|test.bin|1024|{file_hash}|/"},
-            "intent": "stopped"}
+    link = f"ed2k://|file|test.bin|1024|{file_hash}|/"
+    body = {"source": {"type": "ed2k-link", "link": link}, "intent": intent}
+    url = "http://127.0.0.1"
     monkeypatch.setattr(smoke.time, "sleep", delays.append)
 
     def request(base_url, method, path, key, request_body, *, expected_statuses):
@@ -678,15 +680,23 @@ def test_parallel_create_retries_only_busy_for_the_same_download(monkeypatch, ou
                                     detail=json.dumps({"error": {"code": code}}))
 
     monkeypatch.setattr(smoke, "request_json", request)
+
+    def create():
+        if intent == "started":
+            return smoke._admit_direct_download(url, link, file_hash)
+        return smoke._create_download_job(url, body, file_hash=file_hash, attempts=attempts)
+
     if outcome in ("success", "busy-success"):
-        assert smoke._create_parallel_job("http://127.0.0.1", body, file_hash=file_hash, attempts=attempts) == "7"
-        assert attempts[-1]["id"] == "7"
+        assert create() == "7"
+        if intent == "stopped":
+            assert attempts[-1]["id"] == "7"
     else:
         with pytest.raises(RuntimeError if outcome == "wrong-hash" else smoke.RustRestFailure):
-            smoke._create_parallel_job("http://127.0.0.1", body, file_hash=file_hash, attempts=attempts)
+            create()
     assert calls == [(201,)] + [(200, 201)] * (expected_calls - 1)
-    assert [receipt["attempt"] for receipt in attempts] == list(range(1, expected_calls + 1))
-    assert all(receipt["hash"] == file_hash for receipt in attempts)
+    if intent == "stopped":
+        assert [receipt["attempt"] for receipt in attempts] == list(range(1, expected_calls + 1))
+        assert all(receipt["hash"] == file_hash for receipt in attempts)
     assert delays == [0.25 * 2 ** index for index in range(expected_calls - 1)]
 
 
