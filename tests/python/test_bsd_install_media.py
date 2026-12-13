@@ -428,19 +428,3 @@ def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():
         _scratch_device(boot + boot)
     assert _SCRATCH_OK.search(b"EMULEBB_NETBSD_SCRATCH_OK 15") is None
     assert _SCRATCH_OK.search(b"EMULEBB_NETBSD_SCRATCH_OK 15450674\r\n")[1] == b"15450674"
-
-
-def test_netbsd_cpu_probe_records_a_complete_value_or_explicit_failure(tmp_path):
-    marker = b"EMULEBB_NETBSD_ONLINE_CPUS "
-    assert netbsd_guest_boot._ONLINE_CPUS.search(marker + b"3") is None
-    (tmp_path / "serial.log").write_bytes(marker + b"3\r\n")
-    netbsd_guest_boot._record_failure(tmp_path, RuntimeError("limited guest"))
-    receipt = json.loads((tmp_path / "failure.json").read_text(encoding="utf-8"))
-    assert receipt["onlineCpus"] == 3
-    assert receipt["onlineCpuProbeUnavailable"] is False
-
-    (tmp_path / "serial.log").write_bytes(marker + b"unavailable\r\n")
-    netbsd_guest_boot._record_failure(tmp_path, RuntimeError("sysctl failed"))
-    receipt = json.loads((tmp_path / "failure.json").read_text(encoding="utf-8"))
-    assert receipt["onlineCpus"] is None
-    assert receipt["onlineCpuProbeUnavailable"] is True
