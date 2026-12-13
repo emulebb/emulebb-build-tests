@@ -29,7 +29,8 @@ su -m nobody -c "$builder admit-toolchain $tools --slug netbsd-$architecture --r
     --output-root '$work' --destination '$work/toolchain.json'" > "$work/toolchain.log" 2>&1
 
 stage=build
-if ! su -m nobody -c "$builder build $tools --slug netbsd-$architecture --archive '$media/source-bundle.tar.gz' \
+# The stock root has limited space for unprivileged compiler temporaries.
+if ! TMPDIR="$work/scratch" su -m nobody -c "$builder build $tools --slug netbsd-$architecture --archive '$media/source-bundle.tar.gz' \
     --expected-archive-sha256 '$(sha "$media/source-bundle.tar.gz")' --manifest '$media/source-bundle.json' \
     --expected-manifest-sha256 '$(sha "$media/source-bundle.json")' --toolchain-receipt '$work/toolchain.json' \
     --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs 2 \
