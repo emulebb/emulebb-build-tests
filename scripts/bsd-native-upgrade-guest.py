@@ -12,6 +12,8 @@ import tarfile
 
 
 _PREFIX = {"openbsd": "/usr/local", "netbsd": "/usr/pkg", "dragonfly": "/usr/local"}
+_FIXTURE_INTERFACE = {"openbsd": "em0", "netbsd": "wm0", "dragonfly": "em0"}
+_FIXTURE_ADDRESS = "192.0.2.2"
 
 
 def _digest(path: Path) -> str:
@@ -70,8 +72,10 @@ def prove_upgrade(media: Path, work: Path, candidate: Path, family: str) -> dict
                 raise RuntimeError("Native BSD source bundle has no OpenAPI contract")
     contract.chmod(0o644)
     os.environ["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] = str(contract)
-    _stage("p2p-loopback")
-    _invoke(["/sbin/ifconfig", "lo0", "inet", "192.0.2.2", "netmask", "255.255.255.255", "alias"])
+    _stage("p2p-route")
+    _invoke(["/sbin/ifconfig", _FIXTURE_INTERFACE[family], "inet", _FIXTURE_ADDRESS,
+             "netmask", "255.255.255.0", "up"])
+    _invoke(["/sbin/route", "-n", "add", "-inet", "default", "192.0.2.1"])
     owner = pwd.getpwnam("nobody")
     package_name = f"emulebb-rust-{package['pkgVersion']}"
     install_name = candidate.name if family == "dragonfly" else f"{package_name}.tgz"
@@ -84,7 +88,7 @@ def prove_upgrade(media: Path, work: Path, candidate: Path, family: str) -> dict
         fixture=work / "native-package-upgrade",
         harness_script=work / "harness/scripts/smoke-rust-release-package.py",
         rust_source=candidate_source, previous_source=previous_source,
-        uid=owner.pw_uid, gid=owner.pw_gid, p2p_ip="192.0.2.2",
+        uid=owner.pw_uid, gid=owner.pw_gid, p2p_ip=_FIXTURE_ADDRESS,
         candidate_install_name=install_name,
     )
     current = package_name

@@ -137,7 +137,8 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
     # The stock kernel boots cd0. Keep both discs on one bus in attachment order.
     with _start_guest(qemu, directory, iso=iso, disk=disk, accelerator=accelerator,
                       memory_mib=8192 if source_identity else 2048, cpu_count=2 if source_identity else 1,
-                      input_cd=input_cd, scsi_boot_cd=input_cd is not None, return_disk=return_disk) as console:
+                      input_cd=input_cd, scsi_boot_cd=input_cd is not None, return_disk=return_disk,
+                      isolated_ethernet=bool(source_identity and source_identity.get("upgradeBaseline"))) as console:
         console.wait_for_loader(deadline, _MENU)
         console.loader_keyboard("9")
         console.loader_keyboard("set console=comconsole\n")

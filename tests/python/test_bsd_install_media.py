@@ -78,6 +78,29 @@ def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path,
                                              architecture="x64", deadline_seconds=18_000, toolchain=toolchain)
 
 
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_bsd_upgrade_network_has_no_host_uplink(tmp_path, monkeypatch, upgrade):
+    def capture_command(command, **kwargs):
+        devices = [command[index + 1] for index, option in enumerate(command) if option == "-device"]
+        backends = [command[index + 1] for index, option in enumerate(command) if option == "-netdev"]
+        assert "-net" not in command
+        if upgrade:
+            assert "-nic" not in command
+            assert backends == ["hubport,id=bsd-fixture,hubid=0"]
+            assert devices == ["e1000,netdev=bsd-fixture"]
+        else:
+            assert command[command.index("-nic") + 1] == "none"
+            assert backends == devices == []
+        raise OSError("captured guest configuration")
+
+    monkeypatch.setattr(openbsd_installer.subprocess, "Popen", capture_command)
+    qemu = Input(tmp_path / "qemu", "a" * 64)
+    with pytest.raises(OSError, match="captured guest configuration"):
+        with openbsd_installer._start_guest(qemu, tmp_path, iso=None, disk=None,
+                                           accelerator="tcg", isolated_ethernet=upgrade):
+            pytest.fail("guest process was not intercepted")
+
+
 def test_netbsd_serial_deadline_retains_the_guest_stage():
     console = object.__new__(openbsd_installer.InstallerConsole)
     console.raw = bytearray(b"EMULEBB_NETBSD_SHELL_READY\r\n")
@@ -226,6 +249,21 @@ def test_native_upgrade_failure_keeps_only_the_latest_completed_known_marker():
         b"EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE deadline"
     )
     assert openbsd_installer._last_upgrade_failure(failure_trace) == "http-500-ed2k-listener-bind"
+    assert openbsd_installer._last_upgrade_stage(b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP p2p-route\r\n") == "p2p-route"
+
+
+def test_native_upgrade_reports_route_unavailability_without_the_error_body():
+    from emule_test_harness.bsd_native_upgrade import _failure_reason
+    from emule_test_harness.rust_local_ed2k import RustRestFailure
+
+    error = RustRestFailure("connect failed", status=400, detail=json.dumps({
+        "error": {"code": "INVALID_ARGUMENT", "message": "P2P has no admitted local route"},
+    }))
+    reason = _failure_reason(error)
+    assert reason == "http-400-p2p-route-unavailable"
+    assert openbsd_installer._last_upgrade_failure(
+        f"EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE {reason}\r\n".encode()
+    ) == reason
 
 
 @pytest.mark.parametrize("matching", [True, False])

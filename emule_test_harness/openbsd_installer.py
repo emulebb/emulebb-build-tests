@@ -53,7 +53,7 @@ _BUILD_DIAGNOSTIC = re.compile(
 )
 _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)\r?\n", re.M)
 _UPGRADE_STAGE = re.compile(
-    rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|openapi-contract|p2p-loopback|"
+    rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|openapi-contract|p2p-(?:loopback|route)|"
     rb"package-authority|package-manager-(?:delete|add|check)|installed-daemon-identity|"
     rb"candidate-seeder(?:-identity|-start|-readiness|-connect)?|baseline-(?:package|start|readiness|identity|connect|"
     rb"history|partial|profile(?:-init|-config)?|stored-payload)|"
@@ -64,7 +64,8 @@ _UPGRADE_STAGE = re.compile(
 _UPGRADE_FAILURE = re.compile(
     rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_FAILURE (http-[45][0-9]{2}(?:-(?:ed2k-not-configured|ed2k-no-server|"
     rb"vpn-guard-blocked|client-udp-version|kad-listener-initialization|ed2k-listener-bind|nat-initial-reconcile|"
-    rb"nat-initial-timeout|local-bind-interface-missing|server-not-found))?|deadline|command|os|daemon-exit|app-identity|fixture)\r?\n",
+    rb"nat-initial-timeout|local-bind-interface-missing|p2p-route-unavailable|server-not-found))?|"
+    rb"deadline|command|os|daemon-exit|app-identity|fixture)\r?\n",
     re.M,
 )
 
@@ -201,7 +202,8 @@ class InstallerConsole:
 def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path | None, accelerator: str,
                  input_cd: Input | None = None, firmware: tuple[Input, Path] | None = None,
                  virtio_block: bool = False, memory_mib: int = 768, data_disk: Path | None = None,
-                 cpu_count: int = 1, return_disk: Path | None = None, scsi_boot_cd: bool = False):
+                 cpu_count: int = 1, return_disk: Path | None = None, scsi_boot_cd: bool = False,
+                 isolated_ethernet: bool = False):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
           (directory / "qemu.log").open("xb") as log, (directory / "serial.log").open("xb", buffering=0) as serial_log):
@@ -210,8 +212,12 @@ def _start_guest(qemu: Input, directory: Path, *, iso: Input | None, disk: Path 
         listener.settimeout(10)
         port = listener.getsockname()[1]
         machine = "q35" if firmware is None else "virt,gic-version=3"
+        # This hub has no host uplink. The upgrade fixture uses the guest NIC for
+        # ordinary route selection while all transfers stay inside the guest.
+        network = (["-netdev", "hubport,id=bsd-fixture,hubid=0", "-device", "e1000,netdev=bsd-fixture"]
+                   if isolated_ethernet else ["-nic", "none"])
         command = [str(qemu.path), "-machine", machine, "-accel", accelerator, "-m", str(memory_mib), "-smp", str(cpu_count),
-                   "-display", "none", "-monitor", "none", "-qmp", "stdio", "-nic", "none",
+                   "-display", "none", "-monitor", "none", "-qmp", "stdio", *network,
                    "-chardev", f"socket,id=installer,host=127.0.0.1,port={port}", "-serial", "chardev:installer",
                    "-no-reboot"]
         if firmware is None:
@@ -417,7 +423,9 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         build = None
         resources = {"memory_mib": 8192, "cpu_count": 3 if architecture == "arm64" else 2} if source_digest else {}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
-                          firmware=firmware, return_disk=return_disk, **resources) as console:
+                          firmware=firmware, return_disk=return_disk,
+                          isolated_ethernet=bool(input_receipt and input_receipt.get("upgradeBaseline")),
+                          **resources) as console:
             console.wait_for_serial(_LOADER, deadline)
             console.serial.sendall(b"boot -s\r")
             console.wait_for_serial(_SINGLE_USER, deadline)
