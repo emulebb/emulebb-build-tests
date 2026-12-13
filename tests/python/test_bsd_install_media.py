@@ -138,6 +138,22 @@ def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path,
                                              architecture="x64", deadline_seconds=18_000, toolchain=toolchain)
 
 
+@pytest.mark.parametrize(("probe_jobs", "expected_cpus"), [(None, 4), (3, 3), (4, 4)])
+def test_openbsd_arm64_source_build_allocates_the_selected_cpus(tmp_path, monkeypatch, probe_jobs, expected_cpus):
+    def capture_guest(*args, **kwargs):
+        assert kwargs["cpu_count"] == expected_cpus
+        raise OSError("captured guest configuration")
+
+    monkeypatch.setattr(openbsd_installer.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(openbsd_installer, "_RETURN_BYTES", 512)
+    monkeypatch.setattr(openbsd_installer, "_start_guest", capture_guest)
+    image = Input(tmp_path / "disk", "a" * 64)
+    toolchain = (image, {"sourceInputsSha256": "b" * 64})
+    with pytest.raises(OSError, match="captured guest configuration"):
+        openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path, architecture="arm64",
+                                             deadline_seconds=20_100, toolchain=toolchain, compile_probe=probe_jobs)
+
+
 @pytest.mark.parametrize("upgrade", [False, True])
 def test_bsd_upgrade_network_has_no_host_uplink(tmp_path, monkeypatch, upgrade):
     def capture_command(command, **kwargs):

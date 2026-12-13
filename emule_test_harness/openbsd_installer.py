@@ -440,7 +440,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         deadline = monotonic() + deadline_seconds
         build = None
         resources = {"memory_mib": 10240 if architecture == "arm64" else 8192,
-                     "cpu_count": 3 if architecture == "arm64" else 2} if source_digest else {}
+                     "cpu_count": 4 if architecture == "arm64" else 2} if source_digest else {}
         if compile_probe is not None:
             resources["cpu_count"] = compile_probe
         arm_package = source_digest is not None and architecture == "arm64"

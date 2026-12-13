@@ -47,9 +47,13 @@ fi
 stage=compile
 echo EMULEBB_OPENBSD_BUILD_STARTED
 jobs=1
-if [ "$slug" = openbsd-arm64 ]; then jobs=3; fi
+if [ "$slug" = openbsd-arm64 ]; then
+    jobs=$(sysctl -n hw.ncpuonline)
+    case "$jobs" in 3|4) ;; *) exit 1 ;; esac
+fi
 if [ -n "$compile_probe" ]; then
-    case "${3:-}" in 3|4) jobs=$3 ;; *) exit 1 ;; esac
+    test "$slug" = openbsd-arm64
+    test "$jobs" = "${3:-}"
 fi
 printf 'EMULEBB_OPENBSD_BUILD_CPUS %s %s\n' "$(sysctl -n hw.ncpu)" "$jobs"
 # Use OpenBSD's build login class for rustc under the same unprivileged uid.
