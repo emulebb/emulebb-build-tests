@@ -289,7 +289,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
     with _start_guest(args.qemu, directory, iso=None, disk=disk, accelerator=args.accelerator,
                       firmware=firmware, virtio_block=firmware is not None, memory_mib=8192 if arm_source else 4096,
                       data_disk=data, input_cd=media_input, cpu_count=cpu_count, return_disk=return_disk,
-                      isolated_ethernet=bool(args.source_identity and args.source_identity.get("upgradeBaseline"))) as console:
+                      isolated_ethernet=bool(args.source_inputs and args.source_identity.get("upgradeBaseline"))) as console:
         if firmware is None:
             _handoff_x64_console(console, min(deadline, monotonic() + 180))
         trace = _wait_for_guest_stage(console, _LOGIN, deadline, "serial-login")

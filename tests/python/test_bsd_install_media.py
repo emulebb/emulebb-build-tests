@@ -1,13 +1,15 @@
+import gzip
 import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
 import re
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
-from emule_test_harness import bsd_install_media as media, openbsd_installer
+from emule_test_harness import bsd_install_media as media, netbsd_guest_boot, openbsd_installer
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
 from emule_test_harness.netbsd_guest_boot import (
     _BASE_CAPACITY, _ROOT_LOGIN, _SCRATCH_OK, _SHELL_READY, _handoff_x64_console, _pkgsrc_files, _scratch_device, _stage_rust_archive,
@@ -30,6 +32,28 @@ def test_netbsd_arm64_stages_installer_and_only_required_compiler_components(tmp
     with tarfile.open(output) as archive:
         assert archive.getnames() == [f"{root}/{path}" for path in ("install.sh", "rustc/bin/rustc", "cargo/bin/cargo")]
         assert archive.extractfile(f"{root}/rustc/bin/rustc").read() == b"rustc/bin/rustc"
+
+
+def test_netbsd_toolchain_only_reaches_boot_without_source_identity(tmp_path, monkeypatch):
+    disk = tmp_path / "bsd-release-media" / "netbsd-x64-boot" / "disk.img.gz"
+    disk.parent.mkdir(parents=True)
+    compressed = gzip.compress(bytes(512))
+    disk.write_bytes(compressed)
+    monkeypatch.setitem(netbsd_guest_boot._IMAGES, "x64",
+                        (disk.name, 1, "x86_64", "GENERIC", hashlib.sha512(compressed).hexdigest()))
+    monkeypatch.setattr(netbsd_guest_boot.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(netbsd_guest_boot, "_rust_disc", lambda *args: (None, {}))
+
+    def capture_guest(*args, **kwargs):
+        assert kwargs["isolated_ethernet"] is False
+        raise OSError("captured NetBSD toolchain boot")
+
+    monkeypatch.setattr(netbsd_guest_boot, "_start_guest", capture_guest)
+    args = SimpleNamespace(architecture="x64", source_inputs=None, probe_scratch=False,
+                           qemu_img=Input(tmp_path / "qemu-img", "a" * 64), qemu=None, accelerator="tcg",
+                           rust_input_dir=tmp_path, pkgsrc=None, deadline_seconds=30)
+    with pytest.raises(OSError, match="captured NetBSD toolchain boot"):
+        netbsd_guest_boot._boot(args, tmp_path, tmp_path, tmp_path, {"sha256": hashlib.sha256(compressed).hexdigest()})
 
 
 def test_netbsd_pkgsrc_readback_uses_selected_cpu_and_sha512(tmp_path):
