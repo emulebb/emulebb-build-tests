@@ -436,6 +436,7 @@ def test_netbsd_base_readback_retries_an_unanswered_probe_once(monkeypatch):
     monkeypatch.setattr(netbsd_guest_boot, "monotonic", lambda: 0)
     assert netbsd_guest_boot._probe_native_base(console, 90, "aarch64")["rootAvailableKiB"] == -32
     assert commands[0] == commands[2] and commands[1] == b"\x03"
+    assert len(commands[0]) <= 255
 
 
 def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():

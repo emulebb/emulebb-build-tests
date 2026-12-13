@@ -186,12 +186,12 @@ def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, afte
 
 
 def _probe_native_base(console, deadline: float, machine: str) -> dict:
-    # Keep one reply for these read-only facts. Prompt and echo timing can vary under TCG.
+    # Keep one reply for these facts and stay within NetBSD's 255-byte canonical input limit.
     command = (
-        b'(for tool in cc ar pkg_add pkg_create; do command -v "$tool" || exit 1; done) >/dev/null && '
+        b'(for t in cc ar pkg_add pkg_create;do command -v "$t"||exit 1;done)>/dev/null&&'
         b'printf "\\nEMULEBB_NETBSD_BASE_OK %s %s\\n" "$(uname -p)" '
-        b'"$(df -Pk / | awk \'END {print $4 ~ /^-?[0-9]+$/ ? $4 : "unavailable"}\')" '
-        b'|| printf "\\nEMULEBB_NETBSD_BASE_MISSING\\n"\r'
+        b'"$(df -Pk /|awk \'END{print $4~/^-?[0-9]+$/?$4:"unavailable"}\')"||'
+        b'printf "\\nEMULEBB_NETBSD_BASE_MISSING\\n"\r'
     )
     after = len(console.raw)
     console.serial.sendall(command)
