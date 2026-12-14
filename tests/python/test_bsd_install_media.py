@@ -414,6 +414,31 @@ def test_official_checksum_uses_exact_filename():
         media._expected_digest(checksum * 2, iso, "md5")
 
 
+@pytest.mark.parametrize(("target", "directory", "asset"), [
+    ("netbsd-x64", "images", "NetBSD-11.1-amd64.iso"),
+    ("netbsd-arm64", "images", "NetBSD-11.1-evbarm-aarch64.iso"),
+    ("netbsd-x64-boot", "images", "NetBSD-11.1-amd64-live.img.gz"),
+    ("netbsd-arm64-boot", "evbarm-aarch64/binary/gzimg", "arm64.img.gz"),
+])
+def test_netbsd_media_and_checksum_use_the_official_cdn(tmp_path, monkeypatch, target, directory, asset):
+    base = f"https://cdn.netbsd.org/pub/NetBSD/NetBSD-11.1/{directory}"
+    data = b"synthetic NetBSD media"
+    digest = hashlib.sha512(data).hexdigest()
+    responses = {
+        f"{base}/SHA512": f"SHA512 ({asset}) = {digest}\n".encode(),
+        f"{base}/{asset}": data,
+    }
+    monkeypatch.setattr(media, "_open_https", lambda url: BytesIO(responses[url]))
+
+    report = media.admit_media(target, tmp_path)
+
+    assert report["source"] == f"{base}/{asset}"
+    assert report["checksumSource"] == f"{base}/SHA512"
+    assert report["checksumAlgorithm"] == "sha512"
+    assert report["checksum"] == digest
+    assert report["bytes"] == len(data)
+
+
 def test_native_upgrade_failure_keeps_only_the_latest_completed_known_marker():
     trace = (
         b"EMULEBB_BSD_RUNTIME_UPGRADE_STEP candidate-source\r\n"
