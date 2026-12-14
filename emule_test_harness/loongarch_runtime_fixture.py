@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -45,6 +46,14 @@ def _capsule(repo: Path, revision: str, output: Path, scratch: Path) -> None:
 def stage_fixture(args: argparse.Namespace) -> dict:
     package = Input.read(args.package)
     workflow = _hosted_workflow() if args.hosted_run else None
+    channel = "nightly"
+    if workflow is not None:
+        # The Builder job selects the release channel before downloading the archive.
+        channel = os.environ.get("PORT_MODE", "")
+        if channel == "diagnostic" and workflow["repository"] == "emulebb/emulebb-build":
+            channel = "nightly"
+        if channel not in {"nightly", "stable"}:
+            raise ValueError("Hosted LoongArch replay requires the workflow's selected Nightly or Stable channel")
     if args.retained_hosted_run is not None:
         run_id, attempt, revision = args.retained_hosted_run
         if (args.hosted_run or any(re.fullmatch(r"[1-9][0-9]*", value) is None for value in (run_id, attempt))
@@ -52,7 +61,7 @@ def stage_fixture(args: argparse.Namespace) -> dict:
             raise ValueError("Select a separate retained LoongArch build run, attempt, and exact Builder commit")
         workflow = {"repository": "emulebb/emulebb-build", "runId": run_id,
                     "runAttempt": attempt, "workflowSha": revision}
-    manifest, archive_pin, sbom_pin = _archive("loong64", package, args.manifest_sha256, args.source_sha, workflow)
+    manifest, archive_pin, sbom_pin = _archive("loong64", package, args.manifest_sha256, args.source_sha, workflow, channel)
     contract = Input.read(args.contract)
     tools = Input.read(args.tools_iso)
     with TemporaryDirectory(dir=args.output.parent, prefix="loong64-runtime-") as temporary:
@@ -94,7 +103,7 @@ def main() -> None:
         parser.add_argument(f"--{flag}", type=lambda value: Path(value).resolve(), required=True)
     origin = parser.add_mutually_exclusive_group()
     origin.add_argument("--hosted-run", action="store_true",
-                        help="Require a Nightly package produced by the current GitHub Actions attempt")
+                        help="Require a package from the selected channel and current GitHub Actions attempt")
     origin.add_argument("--retained-hosted-run", nargs=3, metavar=("RUN_ID", "ATTEMPT", "BUILDER_SHA"),
                         help="Replay a previously verified GitHub Actions package locally")
     args = parser.parse_args()

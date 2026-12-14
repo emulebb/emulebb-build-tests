@@ -30,11 +30,11 @@ def _checkout(path, name):
 
 
 @pytest.fixture
-def inputs(tmp_path):
+def inputs(tmp_path, request):
     rust, harness = tmp_path / "rust", tmp_path / "harness"
     source_sha = _checkout(rust, "rust selected tree")
     harness_sha = _checkout(harness, "harness selected tree")
-    version = "0.1.0-beta.2.nightly.20261208.g" + source_sha[:8]
+    version = getattr(request, "param", "0.1.0-beta.2.nightly.20261208.g" + source_sha[:8])
     package = tmp_path / f"emulebb-rust-v{version}-linux-loong64-gnu.tar.zst"
     sbom = tmp_path / f"emulebb-rust-v{version}-linux-loong64-gnu.sbom.spdx.json"
     package.write_bytes(b"sealed package")
@@ -82,14 +82,15 @@ def test_stage_binds_commit_tree_guest_files_and_exact_package(tmp_path, inputs)
         _prepare_payload(package, args.output, result)
 
 
-def test_hosted_mode_requires_the_exact_clean_nightly_run_and_attempt(inputs, monkeypatch):
+@pytest.mark.parametrize(("repository", "mode"), [("emulebb/emulebb-rust", "nightly"), ("emulebb/emulebb-build", "diagnostic")])
+def test_hosted_mode_requires_the_exact_clean_nightly_run_and_attempt(inputs, monkeypatch, repository, mode):
     args, manifest, payload = inputs
     args.hosted_run = True
-    context = {"repository": "emulebb/emulebb-build", "runId": "100", "runAttempt": "2", "workflowSha": "c" * 40}
+    context = {"repository": repository, "runId": "100", "runAttempt": "2", "workflowSha": "c" * 40}
     for name, value in (
         ("GITHUB_ACTIONS", "true"), ("GITHUB_REPOSITORY", context["repository"]),
         ("GITHUB_RUN_ID", context["runId"]), ("GITHUB_RUN_ATTEMPT", context["runAttempt"]),
-        ("GITHUB_WORKFLOW_SHA", context["workflowSha"]),
+        ("GITHUB_WORKFLOW_SHA", context["workflowSha"]), ("PORT_MODE", mode),
     ):
         monkeypatch.setenv(name, value)
     payload.update(origin="github-actions", channel="nightly", workflow={**context, "runAttempt": "1"})
@@ -107,6 +108,43 @@ def test_hosted_mode_requires_the_exact_clean_nightly_run_and_attempt(inputs, mo
     del result["schema"]
     with pytest.raises(ValueError, match="staged package and provenance"):
         _prepare_payload(Path(args.package[0]), args.output, result)
+
+
+@pytest.mark.parametrize("inputs", ["0.1.0"], indirect=True)
+def test_hosted_stable_binds_workflow_channel_run_and_attempt(inputs, monkeypatch):
+    args, manifest, payload = inputs
+    args.hosted_run = True
+    workflow = {"repository": "emulebb/emulebb-rust", "runId": "100", "runAttempt": "2", "workflowSha": args.source_sha}
+    for name, value in (
+        ("GITHUB_ACTIONS", "true"), ("GITHUB_REPOSITORY", workflow["repository"]),
+        ("GITHUB_RUN_ID", workflow["runId"]), ("GITHUB_RUN_ATTEMPT", workflow["runAttempt"]),
+        ("GITHUB_WORKFLOW_SHA", workflow["workflowSha"]),
+    ):
+        monkeypatch.setenv(name, value)
+    payload.update(origin="github-actions", channel="stable", workflow=workflow)
+    for selected_channel, producer in (
+        ("nightly", workflow), ("stable", {**workflow, "runId": "101"}),
+        ("stable", {**workflow, "runAttempt": "1"}), ("stable", {**workflow, "workflowSha": "c" * 40}),
+    ):
+        monkeypatch.setenv("PORT_MODE", selected_channel)
+        manifest.write_text(json.dumps({**payload, "workflow": producer}), encoding="utf-8")
+        args.manifest_sha256 = file_sha256(manifest)
+        with pytest.raises(ValueError, match="exact release archive from this workflow run and attempt"):
+            stage_fixture(args)
+        assert not args.output.exists()
+
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    args.manifest_sha256 = file_sha256(manifest)
+    for selected_channel in ("", "diagnostic"):
+        monkeypatch.setenv("PORT_MODE", selected_channel)
+        with pytest.raises(ValueError, match="workflow's selected Nightly or Stable channel"):
+            stage_fixture(args)
+        assert not args.output.exists()
+
+    monkeypatch.setenv("PORT_MODE", "stable")
+    result = stage_fixture(args)
+    assert result["workflow"] == workflow and result["channel"] == "stable" and result["version"] == "0.1.0"
+    _prepare_payload(Path(args.package[0]), args.output, result)
 
 
 def test_retained_hosted_package_keeps_producer_identity_and_local_scope(inputs):
