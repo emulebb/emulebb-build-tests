@@ -432,10 +432,12 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         host_cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
         if not 3 <= package_cpus <= min(8, host_cpus):
             raise ValueError("Select three to eight package CPUs within the available host CPUs")
-    if source_digest:
-        maximum_seconds = 20_100 if architecture == "arm64" else 7_200
-    else:
+    if not source_digest:
         maximum_seconds = 1_200 if toolchain is not None else 240
+    elif architecture == "arm64":
+        maximum_seconds = 20_700 if compile_probe is None else 20_100
+    else:
+        maximum_seconds = 7_200
     if not 10 <= deadline_seconds <= maximum_seconds:
         raise ValueError("Select a bounded OpenBSD first boot")
     overlay = scratch / "openbsd-first-boot.qcow2"
