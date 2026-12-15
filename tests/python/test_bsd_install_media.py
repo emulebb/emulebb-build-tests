@@ -609,7 +609,8 @@ def test_netbsd_waits_for_root_prompt_after_partial_banner():
 
 def test_netbsd_base_readback_retries_an_unanswered_probe_once(monkeypatch):
     commands = []
-    replies = iter((TimeoutError(), b"\r\narm64# ", b"\r\nEMULEBB_NETBSD_BASE_OK aarch64 -32\r\n"))
+    status = b"\r\nEMULEBB_NETBSD_BASE_OK aarch64 -32\r\n"
+    replies = iter((TimeoutError(), b"\r\narm64# ", status, status + b"arm64# "))
 
     def read(pattern, deadline, *, after):
         response = next(replies)
@@ -625,7 +626,40 @@ def test_netbsd_base_readback_retries_an_unanswered_probe_once(monkeypatch):
     assert len(commands[0]) <= 255
 
 
-@pytest.mark.parametrize("stopped_stage", [None, "wedge", "format", "mount", "readback", "capacity"])
+@pytest.mark.parametrize("prompt_arrives", [True, False])
+def test_netbsd_base_handoff_requires_prompt_after_the_result_without_resending(monkeypatch, prompt_arrives):
+    commands = []
+    boot = b"NetBSD 11.1 (GENERIC64) #0\r\narm64# "
+    result = b"\r\nEMULEBB_NETBSD_BASE_OK aarch64 9012\r\n"
+    console = SimpleNamespace(raw=bytearray(boot), serial=SimpleNamespace(sendall=commands.append))
+
+    def read(pattern, deadline, *, after):
+        assert after == len(boot)
+        assert len(commands) == 1
+        if bytes(console.raw) == boot:
+            console.raw.extend(result)
+            assert pattern.search(console.raw[after:])
+        else:
+            assert not pattern.search(console.raw[after:])
+            console.raw.extend(b"arm64#")
+            assert not pattern.search(console.raw[after:])
+            if not prompt_arrives:
+                raise TimeoutError()
+            console.raw.extend(b" ")
+            assert pattern.search(console.raw[after:])
+        return bytes(console.raw)
+
+    console.wait_for_serial = read
+    monkeypatch.setattr(netbsd_guest_boot, "monotonic", lambda: 0)
+    if prompt_arrives:
+        assert netbsd_guest_boot._probe_native_base(console, 90, "aarch64")["rootAvailableKiB"] == 9012
+    else:
+        with pytest.raises(RuntimeError, match="base-return-prompt"):
+            netbsd_guest_boot._probe_native_base(console, 90, "aarch64")
+    assert len(commands) == 1
+
+
+@pytest.mark.parametrize("stopped_stage", [None, "ready", "partition", "wedge", "format", "mount", "readback", "capacity"])
 def test_netbsd_scratch_routes_short_commands_only_after_fresh_root_prompt(monkeypatch, stopped_stage):
     subject = netbsd_guest_boot
     before = 500
@@ -643,12 +677,22 @@ def test_netbsd_scratch_routes_short_commands_only_after_fresh_root_prompt(monke
     pending = iter(replies)
 
     def wait_for_serial(pattern, stage_deadline, *, after):
+        if len(sent) == 1:
+            assert stage_deadline == before + 30
+            assert sent[0] == b"set +o emacs && PS1='NBSD-SCRATCH# ' && printf '\\nNBSD_%s\\n' READY\r"
+            console.raw.extend(b"\r\nNBSD_READY\r\n")
+            assert pattern.search(console.raw[after:]) is None
+            if stopped_stage == "ready":
+                raise TimeoutError()
+            console.raw.extend(b"NBSD-SCRATCH# ")
+            assert pattern.search(console.raw[after:])
+            return bytes(console.raw)
         stage, output, command, expected_deadline = next(pending)
         assert stage_deadline == expected_deadline
         assert after == len(console.raw)
         line = sent[-1]
         assert command.encode() in line and len(line) <= 255
-        assert line.startswith(f"echo NBSD_BEGIN {stage};".encode())
+        assert line.startswith(f"printf '\\nNBSD_%s\\n' 'BEGIN {stage}';".encode())
         # Old prompts and echoed commands cannot satisfy the fresh marker + prompt check.
         assert pattern.search(console.raw) is None
         console.raw.extend(b"\r\nnetbsd# " + line + b"\r\n")
@@ -656,7 +700,7 @@ def test_netbsd_scratch_routes_short_commands_only_after_fresh_root_prompt(monke
         console.raw.extend(f"NBSD_BEGIN {stage}\r\n".encode())
         if stopped_stage != stage:
             console.raw.extend(output + b"\r\n")
-        console.raw.extend(b"netbsd#")
+        console.raw.extend(b"NBSD-SCRATCH#")
         assert pattern.search(console.raw[after:]) is None
         console.raw.extend(b" ")
         assert pattern.search(console.raw[after:])
@@ -668,11 +712,15 @@ def test_netbsd_scratch_routes_short_commands_only_after_fresh_root_prompt(monke
         assert subject._prepare_guest_scratch(console, "ld12", deadline, 32 * 1024**3) == {
             "capacityBytes": 32 * 1024**3, "availableKiB": 30_000_000, "filesystem": "ffs",
         }
-        assert len(sent) == len(replies)
-    else:
-        with pytest.raises(RuntimeError, match="owned disk wedge|scratch-(format|mount|readback)|writable capacity"):
+        assert len(sent) == len(replies) + 1
+    elif stopped_stage == "ready":
+        with pytest.raises(RuntimeError, match="scratch-shell-ready"):
             subject._prepare_guest_scratch(console, "ld12", deadline, 32 * 1024**3)
-        assert len(sent) == [stage for stage, *_ in replies].index(stopped_stage) + 1
+        assert len(sent) == 1
+    else:
+        with pytest.raises(RuntimeError, match="partition|owned disk wedge|scratch-(format|mount|readback)|writable capacity"):
+            subject._prepare_guest_scratch(console, "ld12", deadline, 32 * 1024**3)
+        assert len(sent) == [stage for stage, *_ in replies].index(stopped_stage) + 2
 
 
 @pytest.mark.parametrize("flags", [
@@ -710,3 +758,41 @@ def test_netbsd_scratch_failure_retains_only_closed_stage_and_format_progress(tm
     assert receipt["scratchFormatted"] is True
     assert receipt["failedGuestStage"] == "scratch-mount"
     assert "private" not in raw
+
+
+@pytest.mark.parametrize(("tail", "expected"), [
+    (b"", (False, False, False)),
+    (b"printf '\\nNBSD_%s\\n' 'BEGIN partition';gpt create /private\r\n", (True, False, False)),
+    (b"printf '\\nNBSD_%s\\n' 'BEGIN partition';gpt /private\r\nNBSD-SCRATCH# ", (True, False, True)),
+    (b"\r\nNBSD_BEGIN partition\r\n/private\r\nNBSD-SCRATCH# ", (False, True, True)),
+])
+def test_netbsd_serial_failure_distinguishes_echo_begin_and_returned_prompt(tmp_path, tail, expected):
+    (tmp_path / "serial.log").write_bytes(
+        b"\r\nEMULEBB_NETBSD_BASE_OK aarch64 14\r\narm64# \r\nNBSD_READY\r\nNBSD-SCRATCH# " + tail
+    )
+    netbsd_guest_boot._record_failure(tmp_path, RuntimeError("NetBSD guest did not reach the scratch-partition stage"),
+                                      {"scratchReadySeen": True, "scratchReadyPromptSeen": True})
+    raw = (tmp_path / "failure.json").read_text()
+    receipt = json.loads(raw)
+    assert receipt["baseResultSeen"] and receipt["basePromptSeen"]
+    assert receipt["scratchReadySeen"] and receipt["scratchReadyPromptSeen"]
+    echo, begin, prompt = expected
+    assert receipt["scratchCommand"] == {
+        "stage": "partition", "commandEchoSeen": echo, "commandBeginSeen": begin, "returnedPromptSeen": prompt,
+    }
+    assert "private" not in raw
+
+
+def test_netbsd_failure_keeps_latched_prompts_after_command_echo(tmp_path):
+    (tmp_path / "serial.log").write_bytes(
+        b"login: root\r\nEMULEBB_NETBSD_BASE_OK aarch64 14\r\narm64# set +o emacs\r\n"
+        b"NBSD_READY\r\nNBSD-SCRATCH# printf '\\nNBSD_%s\\n' 'BEGIN partition';gpt private\r\n"
+    )
+    netbsd_guest_boot._record_failure(tmp_path, RuntimeError("NetBSD guest did not reach the scratch-partition stage"),
+        {"serialLogin": True, "baseResultSeen": True, "basePromptSeen": True,
+         "scratchReadySeen": True, "scratchReadyPromptSeen": True})
+    receipt = json.loads((tmp_path / "failure.json").read_text())
+    assert receipt["serialLogin"] and receipt["basePromptSeen"] and receipt["scratchReadyPromptSeen"]
+    assert receipt["scratchCommand"] == {
+        "stage": "partition", "commandEchoSeen": True, "commandBeginSeen": False, "returnedPromptSeen": False,
+    }
