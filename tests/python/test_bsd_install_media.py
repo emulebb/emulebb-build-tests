@@ -5,6 +5,9 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import tarfile
 from types import SimpleNamespace
@@ -52,6 +55,71 @@ def test_bsd_native_stage_observer_frames_and_filters_guest_serial(capsys):
     assert not capsys.readouterr().out
     observer(b"\nEMULEBB_NETBSD_RUST_STAGE install\nEMULEBB_NETBSD_RUST_STAGE pkgsrc\n")
     assert capsys.readouterr().out.splitlines() == ["NetBSD guest: install", "NetBSD guest: pkgsrc"]
+
+
+def test_openbsd_native_observer_only_reports_complete_bounded_cargo_samples(capsys):
+    console = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
+    console(b"EMULEBB_BSD_CARGO_SAMPLE 100000 0 1 1\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 100000 1 1\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 0 17 1\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 0 1 2\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 01 0 1 0\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 0 1 0 /private/argv\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 99999 99999 16")
+    assert not capsys.readouterr().out
+    console(b" 16\r\nEMULEBB_BSD_CARGO_SAMPLE 0 0 0 0\n")
+    assert capsys.readouterr().out.splitlines() == [
+        "OpenBSD Cargo: 99999 compiler artifacts, 99999s since Cargo output, 16 rustc workers, 16 with CPU advance",
+        "OpenBSD Cargo: 0 compiler artifacts, 0s since Cargo output, 0 rustc workers, 0 with CPU advance",
+    ]
+
+
+@pytest.mark.parametrize(("slug", "probe", "status", "relays"), [
+    ("openbsd-arm64", "", 0, True),
+    ("openbsd-arm64", "", 23, True),
+    ("openbsd-arm64", "--compile-probe", 23, False),
+    ("openbsd-x64", "", 23, False),
+])
+def test_openbsd_foreground_build_relays_only_samples_and_keeps_status(tmp_path, slug, probe, status, relays):
+    shell = shutil.which("sh")
+    if shell is None and sys.platform == "win32" and (git := shutil.which("git")):
+        git_shell = Path(git).resolve().parents[1] / "usr/bin/sh.exe"
+        if git_shell.is_file():
+            shell = str(git_shell)
+    if shell is None:
+        pytest.skip("requires a POSIX shell")
+
+    guest = Path(__file__).resolve().parents[2] / "scripts/openbsd-build-guest.sh"
+    wrapper = guest.read_text().split("native_build() {", 1)[1].split("\n}\n", 1)[0]
+    python = Path(sys.executable).as_posix()
+    wrapper = wrapper.replace("/usr/local/bin/python3.14", shlex.quote(python))
+    script = ('set -eu\nPATH=/usr/bin:$PATH\nnative_build() {' + wrapper + '\n}\n'
+              'slug=$1; compile_probe=$2; work=$3; shift 3\n'
+              'if native_build "$@"; then status=0; else status=$?; fi\n'
+              'printf "build exit %s\\n" "$status"\nexit "$status"\n')
+    sample = "EMULEBB_BSD_CARGO_SAMPLE 15 2 2 1"
+    command = (
+        "import sys, time\n"
+        "assert sys.stdin.read() == 'owned-stdin\\n'\n"
+        "print('private compiler path', file=sys.stderr, flush=True)\n"
+        "print('EMULEBB_BSD_CARGO_SAMPLE 15 2 2 3', flush=True)\n"
+        "print('EMULEBB_BSD_CARGO_SAMPLE 15 2 2 1 private', flush=True)\n"
+        "print('x' * 160 + 'EMULEBB_BSD_CARGO_SAMPLE 15 2 2 1', flush=True)\n"
+        f"print({sample[:25]!r}, end='', flush=True)\n"
+        "time.sleep(0.1)\n"
+        f"print({sample[25:]!r}, flush=True)\n"
+        "time.sleep(2 * int(sys.argv[2]))\n"
+        "print('EMULEBB_BSD_CARGO_SAMPLE 16 0 1 1', end='', flush=True)\n"
+        "raise SystemExit(int(sys.argv[1]))\n"
+    )
+    result = subprocess.run([shell, "-c", script, "guest", slug, probe, tmp_path.as_posix(),
+                             python, "-B", "-c", command, str(status), str(int(relays))],
+                            input="owned-stdin\n", text=True, capture_output=True, timeout=15)
+    assert result.returncode == status and not result.stderr
+    assert result.stdout.splitlines() == ([sample] if relays else []) + [f"build exit {status}"]
+    private_log = (tmp_path / "build.log").read_text()
+    assert "private compiler path" in private_log and "15 2 2 3" in private_log
+    assert private_log.endswith("EMULEBB_BSD_CARGO_SAMPLE 16 0 1 1")
 
 
 @pytest.mark.parametrize(("guest", "marker", "proof_pattern", "proof"), [

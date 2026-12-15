@@ -48,6 +48,9 @@ _BUILD_RESULT = re.compile(
 )
 _RETURN_BYTES = 128 * 1024**2
 _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([a-f0-9]{64})\r?\n", re.M)
+_CARGO_SAMPLE = re.compile(
+    rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])\n"
+)
 _NATIVE_STAGE_MARKERS = {
     "OpenBSD": (
         (re.compile(rb"EMULEBB_OPENBSD_BUILD_STARTED\n"), "compile"),
@@ -146,18 +149,26 @@ class _NativeStageObserver:
         self.discard = not at_line_start
         self.reported: set[str] = set()
 
+    def _report(self, line: bytes) -> None:
+        if self.guest == "OpenBSD" and (sample := _CARGO_SAMPLE.fullmatch(line)):
+            artifacts, idle_seconds, workers, with_cpu_advance = map(int, sample.groups())
+            if with_cpu_advance <= workers:
+                print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
+                      f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
+        for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
+            if label not in self.reported and pattern.fullmatch(line):
+                self.reported.add(label)
+                print(f"{self.guest} guest: {label}", flush=True)
+
     def __call__(self, chunk: bytes) -> None:
         parts = chunk.split(b"\n")
         for fragment in parts[:-1]:
             if not self.discard and len(self.partial) + len(fragment) <= 256:
                 line = (self.partial + fragment).removesuffix(b"\r") + b"\n"
-                for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
-                    if label not in self.reported and pattern.fullmatch(line):
-                        self.reported.add(label)
-                        try:
-                            print(f"{self.guest} guest: {label}", flush=True)
-                        except OSError:
-                            pass
+                try:
+                    self._report(line)
+                except OSError:
+                    pass
             self.partial = b""
             self.discard = False
         tail = parts[-1]
