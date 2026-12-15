@@ -44,6 +44,7 @@ _BIOS_CHOICE = re.compile(rb"^\r?Option: \[1\]:\s*$", re.M)
 _BIOS_PROMPT = re.compile(rb"^\r?>\s*$", re.M)
 # Serial chunks can end at the kernel banner's "#". Wait for the shell's actual prompt.
 _ROOT_LOGIN = re.compile(rb"^\r?(?:(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,62})?# |Password: ?)\r?$", re.M)
+_ROOT_PROMPT = rb"^\r?(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,62})?# \r?$"
 _SHELL_READY = re.compile(rb"^\r?EMULEBB_NETBSD_SHELL_READY\r?\n", re.M)
 _MEDIA_STATUS = re.compile(rb"^\r?(?:(EMULEBB_NETBSD_MEDIA_OK)|EMULEBB_NETBSD_RUST_FAILED media)\r?\n", re.M)
 _BASE_STATUS = re.compile(
@@ -231,43 +232,58 @@ def _handoff_x64_console(console, deadline: float) -> None:
     console.serial.sendall(b"boot\r")
 
 
+def _scratch_command(console, command: str, deadline: float, stage: str) -> bytes:
+    # Accept only the prompt after this command's marker.
+    marker = f"NBSD_BEGIN {stage}"
+    line = f"echo {marker};{command}\r".encode("ascii")
+    if len(line) > 255:
+        raise ValueError("NetBSD scratch command exceeds the canonical console input limit")
+    response = re.compile(rb"^\r?" + marker.encode("ascii") + rb"\r?\n(?s:.*?)" + _ROOT_PROMPT, re.M)
+    after = len(console.raw)
+    print(f"NetBSD guest scratch: {stage}", flush=True)
+    console.serial.sendall(line)
+    trace = _wait_for_guest_stage(console, response, deadline, f"scratch-{stage}", after=after)
+    return list(response.finditer(trace))[-1][0]
+
+
 def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int) -> dict:
-    partition_deadline = min(deadline, monotonic() + 120)
-    after = len(console.raw)
+    if not re.fullmatch(r"(?:ld|sd)[0-9]{1,2}", device):
+        raise ValueError("NetBSD scratch setup requires the admitted guest disk")
     # gpt create refuses a disk carrying an existing partition table without -f.
-    console.serial.sendall(
+    trace = _scratch_command(console,
         f"gpt create {device} && gpt add -a 1m -l emulebb-scratch {device} && echo BSD_GPT_OK "
-        "|| echo EMULEBB_NETBSD_SCRATCH_FAILED gpt\r".encode("ascii")
-    )
-    partitioned = re.compile(rb"^\r?(?:BSD_GPT_OK|EMULEBB_NETBSD_SCRATCH_FAILED gpt)\r?\n", re.M)
-    trace = _wait_for_guest_stage(console, partitioned, partition_deadline, "scratch-partition", after=after)
-    if _SCRATCH_OK.search(trace):
+        "|| echo NBSD_FAILED partition", min(deadline, monotonic() + 120), "partition")
+    if re.search(rb"^\r?BSD_GPT_OK\r?$", trace, re.M) is None:
         raise RuntimeError("NetBSD could not partition its fresh scratch disk")
-    after = len(console.raw)
-    console.serial.sendall(b"echo EMULEBB_NETBSD_SHELL_READY\r")
-    _wait_for_guest_stage(console, _SHELL_READY, partition_deadline, "scratch-prompt", after=after)
-    after = len(console.raw)
-    console.serial.sendall(
-        (f"(i=0; while [ \"$i\" -lt 30 ]; do w=$(dkctl {device} listwedges | "
-         "awk '$2==\"emulebb-scratch,\" {sub(/:$/,\"\",$1); print $1}'); "
-         "case \"$w\" in dk[0-9]|dk[0-9][0-9]) echo BSD_WEDGE_OK \"$w\"; exit 0;; esac; "
-         "i=$((i+1)); sleep 1; done; echo EMULEBB_NETBSD_SCRATCH_FAILED wedge)\r").encode("ascii")
-    )
-    wedge = re.compile(rb"^\r?(?:BSD_WEDGE_OK (dk[0-9]{1,2})|EMULEBB_NETBSD_SCRATCH_FAILED wedge)\r?\n", re.M)
-    wedge_deadline = min(deadline, monotonic() + 90)
-    match = wedge.search(_wait_for_guest_stage(console, wedge, wedge_deadline, "scratch-wedge", after=after))
-    if match[1] is None:
+
+    trace = _scratch_command(console,
+        f"(i=0;while [ $i -lt 30 ];do w=$(dkctl {device} listwedges|"
+        "awk '$2==\"emulebb-scratch,\" {sub(/:$/,\"\",$1);print $1}');"
+        'case "$w" in dk[0-9]|dk[0-9][0-9]) echo BSD_WEDGE_OK "$w";exit;;esac;'
+        "i=$((i+1));sleep 1;done;echo NBSD_FAILED wedge)", min(deadline, monotonic() + 90), "wedge")
+    wedges = re.findall(rb"^\r?BSD_WEDGE_OK (dk[0-9]{1,2})\r?$", trace, re.M)
+    if len(wedges) != 1:
         raise RuntimeError("NetBSD scratch partition did not register its owned disk wedge")
-    partition = match[1].decode("ascii")
-    after = len(console.raw)
-    console.serial.sendall(
-        (f"newfs -O 2 /dev/r{partition} && mount /dev/{partition} /mnt && "
-         "echo emulebb > /mnt/scratch-probe && test \"$(cat /mnt/scratch-probe)\" = emulebb && "
-         "df -Pk /mnt | awk 'NR==2 {print \"EMULEBB_NETBSD_SCRATCH_OK\",$4}' "
-         "|| echo EMULEBB_NETBSD_SCRATCH_FAILED format\r").encode("ascii")
-    )
-    result = _SCRATCH_OK.search(_wait_for_guest_stage(console, _SCRATCH_OK, deadline, "scratch-mount", after=after))
-    if result[1] is None or int(result[1]) < 8 * 1024**2:
+    partition = wedges[0].decode("ascii")
+
+    for stage, command in (
+        ("format", f"newfs -O 2 /dev/r{partition}"),
+        ("mount", f"mount /dev/{partition} /mnt"),
+        ("readback", 'echo emulebb >/mnt/scratch-probe && test "$(cat /mnt/scratch-probe)" = emulebb'),
+    ):
+        # Formatting can be doing active I/O. It has the enclosing guest deadline.
+        stage_deadline = deadline if stage == "format" else min(deadline, monotonic() + 90)
+        trace = _scratch_command(console, f"{command} && echo NBSD_OK {stage} || echo NBSD_FAILED {stage}",
+                                 stage_deadline, stage)
+        if re.search(rb"^\r?NBSD_OK " + stage.encode("ascii") + rb"\r?$", trace, re.M) is None:
+            raise RuntimeError(f"NetBSD guest did not reach the scratch-{stage} stage")
+
+    trace = _scratch_command(console,
+        'd=$(df -Pk /mnt) && printf "%s\\n" "$d" | '
+        """awk 'NR==2&&$4~/^[0-9]+$/{print "EMULEBB_NETBSD_SCRATCH_OK",$4;ok=1} END{exit !ok}' """
+        "|| echo EMULEBB_NETBSD_SCRATCH_FAILED capacity", min(deadline, monotonic() + 90), "capacity")
+    result = _SCRATCH_OK.search(trace)
+    if result is None or result[1] is None or int(result[1]) < 8 * 1024**2:
         raise RuntimeError("NetBSD scratch filesystem lacks the required writable capacity")
     return {"capacityBytes": capacity, "availableKiB": int(result[1]), "filesystem": "ffs"}
 
@@ -293,8 +309,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
     subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", "-F", "raw", "-b", str(raw), str(disk)],
                    check=True, capture_output=True, timeout=20)
     data = return_disk = None
-    scratch_bytes = _BUILD_BYTES if args.source_inputs else _SCRATCH_BYTES
-    if args.probe_scratch or args.rust_input_dir:
+    scratch_bytes = _BUILD_BYTES if args.source_inputs or args.probe_build_scratch_only else _SCRATCH_BYTES
+    if args.probe_scratch or args.probe_build_scratch_only or args.rust_input_dir:
         data = scratch / "netbsd-data.qcow2"
         subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", str(data), str(scratch_bytes)],
                        check=True, capture_output=True, timeout=20)
@@ -311,10 +327,10 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
         shutil.copyfile(args.firmware_vars.path, variables)
         firmware = (args.firmware_code, variables)
     deadline = monotonic() + args.deadline_seconds
-    arm_source = bool(args.source_inputs and args.architecture == "arm64")
-    cpu_count = 3 if arm_source else 2 if args.source_inputs else 1
+    arm_build_resources = args.architecture == "arm64" and scratch_bytes == _BUILD_BYTES
+    cpu_count = 3 if arm_build_resources else 2 if args.source_inputs else 1
     with _start_guest(args.qemu, directory, iso=None, disk=disk, accelerator=args.accelerator,
-                      firmware=firmware, virtio_block=firmware is not None, memory_mib=8192 if arm_source else 4096,
+                      firmware=firmware, virtio_block=firmware is not None, memory_mib=8192 if arm_build_resources else 4096,
                       data_disk=data, input_cd=media_input, cpu_count=cpu_count, return_disk=return_disk,
                       isolated_ethernet=bool(args.source_inputs and args.source_identity.get("upgradeBaseline"))) as console:
         if firmware is None:
@@ -418,6 +434,7 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     packages = re.findall(rb"^\r?EMULEBB_NETBSD_PKG ([a-zA-Z0-9_.+-]{1,110}\.tgz)\r?\n", trace, re.M)
     result = _RUST_RESULT.search(trace)
     scratch = _SCRATCH_OK.search(trace)
+    scratch_stages = re.findall(rb"^\r?NBSD_BEGIN (partition|wedge|format|mount|readback|capacity)\r?$", trace, re.M)
     build = _BUILD_DIAGNOSTIC.search(trace)
     build_stages = _BUILD_STAGE.findall(trace)
     failed_stage = re.fullmatch(r"NetBSD guest did not reach the ([a-z-]+) stage", str(failure))
@@ -428,7 +445,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
         "serialSha256": hashlib.sha256(raw).hexdigest(),
         "nativeRoot": _ROOT.search(trace) is not None,
         "serialLogin": _LOGIN.search(trace) is not None,
-        "scratchFormatted": scratch is not None and scratch[1] is not None,
+        "scratchFormatted": (re.search(rb"^\r?NBSD_OK format\r?$", trace, re.M) is not None
+                             or scratch is not None and scratch[1] is not None),
+        "scratchStage": scratch_stages[-1].decode("ascii") if scratch_stages else None,
         "scratchUnmounted": b"\nBSD_SCRATCH_UNMOUNTED\r\n" in raw,
         "rustStage": stages[-1].decode("ascii") if stages else None,
         "pkgsrcPackage": packages[-1].decode("ascii") if packages else None,
@@ -460,7 +479,10 @@ def main() -> None:
     parser.add_argument("--deadline-seconds", type=int, default=140)
     parser.add_argument("--accelerator", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--probe-native-base", action="store_true", help="Verify the stock compiler and package tools.")
-    parser.add_argument("--probe-scratch", action="store_true", help="Verify a fresh writable guest build disk.")
+    scratch = parser.add_mutually_exclusive_group()
+    scratch.add_argument("--probe-scratch", action="store_true", help="Verify a fresh writable guest scratch disk.")
+    scratch.add_argument("--probe-build-scratch-only", action="store_true",
+                         help="Verify the 32 GiB ARM64 build scratch disk in TCG without compiler or source inputs.")
     parser.add_argument("--rust-input-dir", type=lambda path: Path(path).resolve(strict=True),
                         help="Install and verify the pinned native Rust archives in this output directory.")
     parser.add_argument("--pkgsrc", nargs=2, metavar=("PATH", "SHA256"),
@@ -471,13 +493,16 @@ def main() -> None:
     args = parser.parse_args()
     try:
         selected_source = (args.builder, args.source_bundle, args.source_manifest)
+        if args.probe_build_scratch_only and (args.architecture != "arm64" or args.accelerator != "tcg"
+                or any((*selected_source, args.pkgsrc, args.rust_input_dir, args.upgrade_inputs))):
+            raise ValueError("The build scratch-only probe requires NetBSD ARM64 TCG without compiler or source inputs")
         args.source_inputs = None
         if any(selected_source):
             if not all(selected_source) or args.pkgsrc is None:
                 raise ValueError("Select all three exact NetBSD source inputs and the Python prerequisites")
             args.source_inputs = {name: Input.read(pin) for name, pin in zip(SOURCE_MEDIA_NAMES, selected_source, strict=True)}
             args.source_identity = admit_bsd_source(args.source_inputs)
-        upper_deadline = _probe_deadline_limit(args.architecture, bool(args.source_inputs))
+        upper_deadline = 900 if args.probe_build_scratch_only else _probe_deadline_limit(args.architecture, bool(args.source_inputs))
         if not 30 <= args.deadline_seconds <= upper_deadline:
             raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")
         if args.accelerator == "kvm" and (os.name != "posix" or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
