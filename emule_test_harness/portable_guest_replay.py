@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import os
@@ -411,7 +412,46 @@ def _read_freebsd_return(disk: Path, package: dict, output: Path) -> Path:
     return asset
 
 
+class _EarlyS390xBootPanic(RuntimeError):
+    """The disposable guest halted before qualification and may be booted once more."""
+
+
+def _s390x_early_boot_panic(console: bytes) -> bool:
+    # WHY: udev can also run after boot. Require the observed kernel diagnostic
+    # during initial boot and no smoke-start, receipt, or exit markers.
+    if b"EMULEBB_S390X_" in console:
+        return False
+    return re.search(
+        rb"^\[ *(?:[0-9]|[12][0-9])\.[0-9]+\] Kernel panic - not syncing: Corrupt kernel stack, can't continue\.\r?\n"
+        rb"\[ *[0-9]+\.[0-9]+\] CPU: [0-9]+ PID: [0-9]+ Comm: \(udev-worker\) [^\r\n]+\r?$",
+        console, re.M,
+    ) is not None
+
+
 def _run(
+    args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
+    *, native_media: dict | None = None, freebsd_accelerator: str = "kvm",
+) -> None:
+    run_once = partial(_run_once, pins=pins, backing=backing, authority=authority,
+                       native_media=native_media, freebsd_accelerator=freebsd_accelerator)
+    try:
+        run_once(args)
+    except _EarlyS390xBootPanic:
+        # The first attempt joined QEMU and proved the overlay and base intact.
+        # Preserve its receipts under a diagnostic-only path. The pinned ISO
+        # stays in place and the verifier consumes the normal runtime paths.
+        first_output = args.output_dir.with_name(args.output_dir.name + "-early-boot")
+        retry_work = args.work_dir.with_name(args.work_dir.name + "-retry")
+        if first_output.exists() or first_output.is_symlink() or retry_work.exists() or retry_work.is_symlink():
+            raise RuntimeError("IBM Z cold-boot retry requires fresh work and evidence paths")
+        args.output_dir.rename(first_output)
+        if any(file_sha256(pin.path) != pin.digest for pin in pins.values()):
+            raise ValueError("IBM Z replay inputs changed before the cold-boot retry")
+        print("IBM Z guest panicked during early udev boot. Retrying once with a fresh overlay.", flush=True)
+        run_once(argparse.Namespace(**(vars(args) | {"work_dir": retry_work})))
+
+
+def _run_once(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
     *, native_media: dict | None = None, freebsd_accelerator: str = "kvm",
 ) -> None:
@@ -487,6 +527,7 @@ def _run(
                 process.wait(timeout=20)
     evidence = {"guestExit": None, "shutdownMarker": False, "serialSha256": None, "guestReport": None}
     evidence_error = None
+    raw = b""
     if console.is_file():
         try:
             with console.open("rb") as stream:
@@ -504,17 +545,23 @@ def _run(
         _write_json(args.output_dir / "package-smoke.json", report)
     cold = [_cold_check(image, overlay) for overlay in overlays]
     base_unchanged = all(file_sha256(pin.path) == pin.digest for pin in [*bases, *backing])
-    completed = (not timed_out and process.returncode == 0 and evidence["guestExit"] == 0
-                 and evidence["shutdownMarker"] and base_unchanged
-                 and all(row["commandExit"] == 0 and row.get("check-errors") == 0 for row in cold))
+    host_clean = (not timed_out and process.returncode == 0 and base_unchanged
+                  and all(row["commandExit"] == 0 and row.get("check-errors") == 0 for row in cold))
+    completed = host_clean and evidence["guestExit"] == 0 and evidence["shutdownMarker"]
+    early_boot_panic = (args.target == "s390x" and not backing and host_clean and evidence_error is None
+                        and report is None and evidence["guestExit"] is None and not evidence["shutdownMarker"]
+                        and _s390x_early_boot_panic(raw))
     if report is not None and authority is not None:
         report["hostLifecycleVerified"] = completed
         _write_json(args.output_dir / "compose-smoke.json", report)
     _write_json(args.output_dir / "runtime-exit.json", {
         **evidence, "qemuExit": process.returncode, "timeout": timed_out, "coldChecks": cold,
         "baseUnchanged": base_unchanged, "evidenceError": evidence_error, "publicationEligible": False,
+        **({"earlyBootFailure": "s390x-udev-kernel-panic"} if early_boot_panic else {}),
         **({"qemuAccelerator": freebsd_accelerator} if native_media is not None else {}),
     })
+    if early_boot_panic:
+        raise _EarlyS390xBootPanic("IBM Z guest halted during early udev boot")
     if not completed:
         raise RuntimeError("Replay did not complete guest shutdown and cold overlay checks")
     if native_media is not None:
