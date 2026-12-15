@@ -1245,18 +1245,22 @@ def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmat
     assert peer.key not in (tmp_path / "apk-lifecycle.json").read_text()
 
 
-@pytest.mark.parametrize(("stage", "operation", "service_running"), [
-    ("file-link-stop-request", ("shell", "wm", "size"), True),
-    ("file-link-stop-observe", ("shell", "uiautomator", "dump"), False),
-    ("file-link-resolve-activity", ("shell", "cmd", "package", "resolve-activity"), False),
+@pytest.mark.parametrize(("stage", "operation", "service_running", "projected_operation"), [
+    ("file-link-stop-request", ("shell", "wm", "size"), True, "shell-wm-size"),
+    ("file-link-stop-observe", ("shell", "wm", "size"), False, "shell-wm-size"),
+    ("file-link-stop-observe", ("shell", "rm", "-f"), False, "shell-ui-snapshot-cleanup"),
+    ("file-link-stop-observe", ("shell", "uiautomator", "dump"), False, "shell-uiautomator-dump"),
+    ("file-link-resolve-activity", ("shell", "cmd", "package", "resolve-activity"), False, "device-command"),
 ])
-def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkeypatch, stage, operation, service_running):
+def test_file_link_preflight_retains_the_failed_operation_stage(
+        tmp_path, monkeypatch, stage, operation, service_running, projected_operation):
     from emule_test_harness import rust_local_ed2k
 
     peer, admitted = guest(tmp_path, monkeypatch)
-    peer.api = 33
+    peer.api = 32
     file_link_started = False
     failures = 0
+    failed_path = None
     private = "synthetic-private-output ed2k://fixture /private/android/path"
 
     def downloads(*args, **kwargs):
@@ -1265,10 +1269,11 @@ def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkey
         return {"data": [], "meta": {"hasMore": False, "nextCursor": None}}
 
     def command(*arguments, **kwargs):
-        nonlocal failures
+        nonlocal failures, failed_path
         args = arguments[2:]
         if file_link_started and not failures and peer.running is service_running and args[:len(operation)] == operation:
             failures += 1
+            failed_path = next((argument for argument in args if argument.startswith("/data/local/tmp/")), None)
             raise AdbOperationFailure(args, exit_code=1, stderr=private, message="Owned Android ADB command failed")
         return peer.command(*arguments, **kwargs)
 
@@ -1281,10 +1286,24 @@ def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkey
     assert failures == 1
     assert failure["stage"] == stage and stage in subject.APK_LIFECYCLE_STAGES
     assert failure["code"] == "adb-command-failed"
-    assert failure["adb"] == {"exitCategory": "nonzero", "operation": "device-command",
+    assert failure["adb"] == {"exitCategory": "nonzero", "operation": projected_operation,
                               "reason": "unclassified-command-failure"}
     assert not any(args[2:5] == ("shell", "am", "start") and "-d" in args for args in peer.calls)
     assert all(value not in raw for value in private.split())
+    assert failed_path is None or failed_path not in raw
+
+
+@pytest.mark.parametrize("arguments", [
+    ("shell", "wm", "size", "320x240"),
+    ("shell", "rm", "-f", "/data/local/tmp/synthetic-private.xml"),
+    ("shell", "uiautomator", "events"),
+])
+def test_other_adb_commands_keep_the_generic_failure_category(arguments):
+    failure = AdbOperationFailure(arguments, exit_code=1, stderr="private native output")
+    assert failure.safe_failure == {
+        "operation": "device-command", "reason": "unclassified-command-failure", "exitCode": 1,
+    }
+    assert "private" not in str(failure)
 
 
 @pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
