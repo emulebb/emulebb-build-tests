@@ -300,6 +300,56 @@ def test_netbsd_serial_deadline_retains_the_guest_stage():
     assert isinstance(failure.value.__cause__, TimeoutError)
 
 
+@pytest.mark.parametrize("initial_serial", [None, b"UEFI booting\r\n", b"\x1b[0m"])
+def test_netbsd_arm64_kvm_falls_back_only_on_an_empty_serial_stream(tmp_path, monkeypatch, initial_serial):
+    class Serial:
+        now = 0.0
+
+        def __init__(self, entries):
+            self.entries = list(entries)
+
+        def settimeout(self, seconds):
+            self.timeout = seconds
+
+        def recv(self, _size):
+            deadline = self.now + self.timeout
+            if self.entries and self.entries[0][0] <= deadline:
+                self.now, chunk = self.entries.pop(0)
+                return chunk
+            self.now = deadline
+            raise TimeoutError
+
+    serial = Serial([(90, initial_serial), (240, b"\r\nlogin: ")] if initial_serial else [])
+
+    def clock():
+        return serial.now
+
+    monkeypatch.setattr(netbsd_guest_boot, "monotonic", clock)
+    monkeypatch.setattr(openbsd_installer, "monotonic", clock)
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    console.raw = bytearray()
+    console.serial = serial
+    deadline = netbsd_guest_boot._probe_deadline_limit("arm64", True)
+    with (tmp_path / "serial.log").open("wb") as console.transcript:
+        if initial_serial:
+            trace = netbsd_guest_boot._wait_for_arm64_kvm_login(console, deadline)
+            assert netbsd_guest_boot._LOGIN.search(trace)
+            assert serial.now == 240
+            return
+        with pytest.raises(RuntimeError, match="did not reach the kvm-serial-start stage") as failure:
+            netbsd_guest_boot._wait_for_arm64_kvm_login(console, deadline)
+
+    assert isinstance(failure.value.__cause__, TimeoutError)
+    assert serial.now == 180
+    # Observed hosted staging and TCG guest durations, with two minutes left for evidence.
+    assert 355 * 60 - 681 - serial.now - 120 >= 11_473
+    netbsd_guest_boot._record_failure(tmp_path, failure.value)
+    receipt = json.loads((tmp_path / "failure.json").read_bytes())
+    assert receipt["status"] == "failed" and receipt["nativeRoot"] is False
+    assert receipt["serialSha256"] == hashlib.sha256(b"").hexdigest()
+    assert receipt["failedGuestStage"] == "kvm-serial-start"
+
+
 def test_netbsd_bios_choice_waits_for_paused_menu_and_submits_line():
     class Console:
         def __init__(self):

@@ -52,6 +52,7 @@ _BASE_STATUS = re.compile(
 _SCRATCH_OK = re.compile(rb"^\r?EMULEBB_NETBSD_SCRATCH_(?:OK ([0-9]{1,12})|FAILED ([a-z]+))\r?\n", re.M)
 _SCRATCH_BYTES = 16 * 1024**3
 _BUILD_BYTES = 32 * 1024**3
+_KVM_SERIAL_READINESS_SECONDS = 180
 _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_BUILD_OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([0-9]{1,9}) ([a-f0-9]{64})\r?\n", re.M,
 )
@@ -183,6 +184,17 @@ def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, afte
         return console.wait_for_serial(pattern, deadline, after=after)
     except (RuntimeError, TimeoutError) as error:
         raise RuntimeError(f"NetBSD guest did not reach the {stage} stage") from error
+
+
+def _wait_for_arm64_kvm_login(console, deadline: float) -> bytes:
+    """Give the hosted fallback time to run only if KVM stays entirely silent."""
+    startup = min(deadline, monotonic() + _KVM_SERIAL_READINESS_SECONDS)
+    try:
+        return _wait_for_guest_stage(console, _LOGIN, startup, "kvm-serial-start")
+    except RuntimeError as error:
+        if not isinstance(error.__cause__, TimeoutError) or not console.raw:
+            raise
+    return _wait_for_guest_stage(console, _LOGIN, deadline, "serial-login")
 
 
 def _probe_native_base(console, deadline: float, machine: str) -> dict:
@@ -319,7 +331,10 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict) -> di
                       isolated_ethernet=bool(args.source_inputs and args.source_identity.get("upgradeBaseline"))) as console:
         if firmware is None:
             _handoff_x64_console(console, min(deadline, monotonic() + 180))
-        trace = _wait_for_guest_stage(console, _LOGIN, deadline, "serial-login")
+        if arm_source and args.accelerator == "kvm" and os.environ.get("GITHUB_ACTIONS") == "true":
+            trace = _wait_for_arm64_kvm_login(console, deadline)
+        else:
+            trace = _wait_for_guest_stage(console, _LOGIN, deadline, "serial-login")
         kernel_pattern = _CONSOLE_PREFIX + rb"NetBSD 11\.1 \(" + kernel.encode("ascii") + rb"\)"
         if re.search(kernel_pattern, trace, re.M) is None or _ROOT.search(trace) is None:
             raise RuntimeError("NetBSD serial login lacked the expected native kernel and disk root")
