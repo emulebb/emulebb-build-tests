@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import gzip
 import hashlib
 from importlib.util import find_spec
@@ -20,7 +21,7 @@ from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_up
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .openbsd_installer import (
     InstallerCleanupError, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _cargo_progress, _clean_console, _read_native_return,
-    _last_upgrade_failure, _last_upgrade_stage, _start_guest,
+    _last_upgrade_failure, _last_upgrade_stage, _native_stage_observer, _start_guest,
 )
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _assemble
@@ -186,8 +187,11 @@ def _scratch_device(trace: bytes, capacity: int = _SCRATCH_BYTES) -> str:
     return devices[0].decode("ascii")
 
 
-def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, after: int = 0) -> bytes:
+def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, after: int = 0,
+                          observe: Callable[[bytes], None] | None = None) -> bytes:
     try:
+        if observe is not None:
+            return console.wait_for_serial(pattern, deadline, after=after, observe=observe)
         return console.wait_for_serial(pattern, deadline, after=after)
     except (RuntimeError, TimeoutError) as error:
         raise RuntimeError(f"NetBSD guest did not reach the {stage} stage") from error
@@ -410,7 +414,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                 after = len(console.raw)
                 return_arg = " " + _scratch_device(trace, _RETURN_BYTES) if return_disk is not None else ""
                 console.serial.sendall(f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg}\r".encode("ascii"))
-                trace = _wait_for_guest_stage(console, _RUST_RESULT, deadline, "native-result", after=after)
+                trace = _wait_for_guest_stage(console, _RUST_RESULT, deadline, "native-result", after=after,
+                                              observe=_native_stage_observer("NetBSD", console))
                 result = _RUST_RESULT.search(trace)
                 if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):
                     raise RuntimeError(f"NetBSD Rust toolchain did not pass: {(result[2] or b'identity').decode('ascii')}")

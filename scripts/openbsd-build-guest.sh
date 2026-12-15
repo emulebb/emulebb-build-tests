@@ -56,13 +56,86 @@ if [ -n "$compile_probe" ]; then
     test "$jobs" = "${3:-}"
 fi
 printf 'EMULEBB_OPENBSD_BUILD_CPUS %s %s\n' "$(sysctl -n hw.ncpu)" "$jobs"
+native_build() {
+    if [ "$slug" != openbsd-arm64 ] || [ -n "$compile_probe" ]; then
+        "$@" > "$work/build.log" 2>&1
+        return
+    fi
+    # Keep su in the foreground. The optional observer dies with this wrapper
+    # even if serial output stops draining. It cannot signal or wait on Cargo.
+    observer_code=$(cat <<'PY'
+import os
+import re
+import subprocess
+import sys
+from threading import Event, Thread
+
+log = sys.argv[1]
+stop = Event()
+sample = re.compile(
+    rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])"
+)
+
+
+def follow():
+    partial = b""
+    discard = False
+    try:
+        with open(log, "rb", buffering=0) as stream:
+            while not stop.is_set():
+                chunk = stream.read(4096)
+                if not chunk:
+                    stop.wait(1)
+                    continue
+                parts = chunk.split(b"\n")
+                for fragment in parts[:-1]:
+                    if not discard and len(partial) + len(fragment) <= 128:
+                        line = (partial + fragment).removesuffix(b"\r")
+                        match = sample.fullmatch(line)
+                        if match and int(match[4]) <= int(match[3]):
+                            os.write(1, line + b"\n")
+                    partial = b""
+                    discard = False
+                if not discard:
+                    tail = parts[-1]
+                    if len(partial) + len(tail) <= 128:
+                        partial += tail
+                    else:
+                        partial = b""
+                        discard = True
+    except OSError:
+        pass
+
+
+try:
+    output = open(log, "wb")
+except OSError:
+    raise SystemExit(1)
+with output:
+    try:
+        Thread(target=follow, daemon=True).start()
+    except RuntimeError:
+        pass
+    try:
+        status = subprocess.run(sys.argv[2:], stdout=output, stderr=subprocess.STDOUT, check=False).returncode
+    except FileNotFoundError:
+        status = 127
+    except OSError:
+        status = 126
+    finally:
+        stop.set()
+raise SystemExit(status if status >= 0 else 128 - status)
+PY
+    ) || return 1
+    /usr/local/bin/python3.14 -B -c "$observer_code" "$work/build.log" "$@"
+}
 # Use OpenBSD's build login class for rustc under the same unprivileged uid.
 build_command='printf "EMULEBB_OPENBSD_DATA_LIMIT_KIB %s\n" "$(ulimit -d)" && '"$builder"
-if ! su -m -c pbuild nobody -c "$build_command build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \
+if ! native_build su -m -c pbuild nobody -c "$build_command build $tools --slug $slug --archive '$media/source-bundle.tar.gz' \
     --expected-archive-sha256 '$(sha "$media/source-bundle.tar.gz")' --manifest '$media/source-bundle.json' \
     --expected-manifest-sha256 '$(sha "$media/source-bundle.json")' --toolchain-receipt '$work/toolchain.json' \
     --expected-toolchain-sha256 '$(sha "$work/toolchain.json")' --minimum-free-bytes 8589934592 --jobs $jobs \
-    --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics $compile_probe" > "$work/build.log" 2>&1; then
+    --output-root '$work' --scratch-root '$work/scratch' --destination '$work/result' --diagnostics $compile_probe"; then
     grep -E '^EMULEBB_OPENBSD_DATA_LIMIT_KIB ([1-9][0-9]{0,10}|unlimited)$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_NATIVE_STAGE (authority|extract|pins|cargo|identity|abi|payload)$' "$work/build.log" || :
     grep -E '^EMULEBB_BSD_CARGO_PROGRESS [0-9]{1,5} [0-9]{1,5} [A-Za-z0-9_-]{1,72}$' "$work/build.log" || :

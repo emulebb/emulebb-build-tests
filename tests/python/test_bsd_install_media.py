@@ -5,6 +5,9 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import tarfile
 from types import SimpleNamespace
@@ -34,6 +37,164 @@ def test_netbsd_arm64_stages_installer_and_only_required_compiler_components(tmp
     with tarfile.open(output) as archive:
         assert archive.getnames() == [f"{root}/{path}" for path in ("install.sh", "rustc/bin/rustc", "cargo/bin/cargo")]
         assert archive.extractfile(f"{root}/rustc/bin/rustc").read() == b"rustc/bin/rustc"
+
+
+def test_bsd_native_stage_observer_frames_and_filters_guest_serial(capsys):
+    observer = openbsd_installer._NativeStageObserver("NetBSD", at_line_start=False)
+    observer(b"EMULEBB_NETBSD_RUST_STAGE identity\r\n")  # This began before observation.
+    observer(b"echo EMULEBB_NETBSD_RUST_STAGE tools\n"
+             b"\x1b[31mEMULEBB_NETBSD_RUST_STAGE tools\n"
+             b"EMULEBB_NETBSD_RUST_STAGE tools /private/source\n"
+             b"EMULEBB_NETBSD_RUST_STAGE arbitrary-private\n"
+             b"EMULEBB_OPENBSD_BUILD_STARTED\n")
+    observer(b"*" * 300 + b"EMULEBB_NETBSD_RUST_STAGE tools")
+    assert not observer.partial
+    observer(b"\nEMULEBB_NETBSD_RUST_STAGE in")
+    assert not capsys.readouterr().out
+    observer(b"stall\r")
+    assert not capsys.readouterr().out
+    observer(b"\nEMULEBB_NETBSD_RUST_STAGE install\nEMULEBB_NETBSD_RUST_STAGE pkgsrc\n")
+    assert capsys.readouterr().out.splitlines() == ["NetBSD guest: install", "NetBSD guest: pkgsrc"]
+
+
+def test_openbsd_native_observer_only_reports_complete_bounded_cargo_samples(capsys):
+    console = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
+    console(b"EMULEBB_BSD_CARGO_SAMPLE 100000 0 1 1\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 100000 1 1\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 0 17 1\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 0 1 2\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 01 0 1 0\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 1 0 1 0 /private/argv\n"
+            b"EMULEBB_BSD_CARGO_SAMPLE 99999 99999 16")
+    assert not capsys.readouterr().out
+    console(b" 16\r\nEMULEBB_BSD_CARGO_SAMPLE 0 0 0 0\n")
+    assert capsys.readouterr().out.splitlines() == [
+        "OpenBSD Cargo: 99999 compiler artifacts, 99999s since Cargo output, 16 rustc workers, 16 with CPU advance",
+        "OpenBSD Cargo: 0 compiler artifacts, 0s since Cargo output, 0 rustc workers, 0 with CPU advance",
+    ]
+
+
+@pytest.mark.parametrize("valid", [
+    b"",
+    b"EMULEBB_BSD_CARGO_SAMPLE 100 0 3 0\nEMULEBB_BSD_CARGO_SAMPLE 323 1011 2 2\r\n",
+])
+def test_openbsd_failure_reports_only_the_last_valid_complete_cargo_sample(tmp_path, valid):
+    (tmp_path / "serial.log").write_bytes(
+        valid + b"EMULEBB_BSD_CARGO_SAMPLE 324 0 1 2\n"
+        b"EMULEBB_BSD_CARGO_SAMPLE 324 0 1 1 /private/source\n"
+        b"\x1b[31mEMULEBB_BSD_CARGO_SAMPLE 999 0 1 1\n"
+        b"EMULEBB_BSD_CARGO_SAMPLE 325 0 1 1"
+    )
+    openbsd_installer._record_failure(tmp_path, TimeoutError("synthetic-private-path"))
+    receipt_text = (tmp_path / "failure.json").read_text()
+    stages = json.loads(receipt_text)["knownStages"]
+
+    if valid:
+        assert stages["lastCargoSample"] == {
+            "compilerArtifactEvents": 323, "secondsSinceOutput": 1011,
+            "rustcWorkers": 2, "workersWithCpuAdvance": 2,
+        }
+    else:
+        assert "lastCargoSample" not in stages
+    assert "private" not in receipt_text and "EMULEBB_BSD_CARGO_SAMPLE" not in receipt_text
+
+
+@pytest.mark.parametrize(("slug", "probe", "status", "relays"), [
+    ("openbsd-arm64", "", 0, True),
+    ("openbsd-arm64", "", 23, True),
+    ("openbsd-arm64", "--compile-probe", 23, False),
+    ("openbsd-x64", "", 23, False),
+])
+def test_openbsd_foreground_build_relays_only_samples_and_keeps_status(tmp_path, slug, probe, status, relays):
+    shell = shutil.which("sh")
+    if shell is None and sys.platform == "win32" and (git := shutil.which("git")):
+        git_shell = Path(git).resolve().parents[1] / "usr/bin/sh.exe"
+        if git_shell.is_file():
+            shell = str(git_shell)
+    if shell is None:
+        pytest.skip("requires a POSIX shell")
+
+    guest = Path(__file__).resolve().parents[2] / "scripts/openbsd-build-guest.sh"
+    wrapper = guest.read_text().split("native_build() {", 1)[1].split("\n}\n", 1)[0]
+    python = Path(sys.executable).as_posix()
+    wrapper = wrapper.replace("/usr/local/bin/python3.14", shlex.quote(python))
+    script = ('set -eu\nPATH=/usr/bin:$PATH\nnative_build() {' + wrapper + '\n}\n'
+              'slug=$1; compile_probe=$2; work=$3; shift 3\n'
+              'if native_build "$@"; then status=0; else status=$?; fi\n'
+              'printf "build exit %s\\n" "$status"\nexit "$status"\n')
+    sample = "EMULEBB_BSD_CARGO_SAMPLE 15 2 2 1"
+    command = (
+        "import sys, time\n"
+        "assert sys.stdin.read() == 'owned-stdin\\n'\n"
+        "print('private compiler path', file=sys.stderr, flush=True)\n"
+        "print('EMULEBB_BSD_CARGO_SAMPLE 15 2 2 3', flush=True)\n"
+        "print('EMULEBB_BSD_CARGO_SAMPLE 15 2 2 1 private', flush=True)\n"
+        "print('x' * 160 + 'EMULEBB_BSD_CARGO_SAMPLE 15 2 2 1', flush=True)\n"
+        f"print({sample[:25]!r}, end='', flush=True)\n"
+        "time.sleep(0.1)\n"
+        f"print({sample[25:]!r}, flush=True)\n"
+        "time.sleep(2 * int(sys.argv[2]))\n"
+        "print('EMULEBB_BSD_CARGO_SAMPLE 16 0 1 1', end='', flush=True)\n"
+        "raise SystemExit(int(sys.argv[1]))\n"
+    )
+    result = subprocess.run([shell, "-c", script, "guest", slug, probe, tmp_path.as_posix(),
+                             python, "-B", "-c", command, str(status), str(int(relays))],
+                            input="owned-stdin\n", text=True, capture_output=True, timeout=15)
+    assert result.returncode == status and not result.stderr
+    assert result.stdout.splitlines() == ([sample] if relays else []) + [f"build exit {status}"]
+    private_log = (tmp_path / "build.log").read_text()
+    assert "private compiler path" in private_log and "15 2 2 3" in private_log
+    assert private_log.endswith("EMULEBB_BSD_CARGO_SAMPLE 16 0 1 1")
+
+
+@pytest.mark.parametrize(("guest", "marker", "proof_pattern", "proof"), [
+    ("OpenBSD", b"EMULEBB_OPENBSD_BUILD_STARTED\nEMULEBB_OPENBSD_COMPILE_OK " + b"1" * 64 + b" " + b"2" * 64 + b"\n",
+     openbsd_installer._BUILD_RESULT, b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"),
+    ("NetBSD", b"EMULEBB_NETBSD_RUST_STAGE compile\nEMULEBB_NETBSD_RUST_STAGE package\n",
+     netbsd_guest_boot._RUST_RESULT, b"EMULEBB_NETBSD_RUST_OK aarch64-unknown-netbsd\n"),
+])
+@pytest.mark.parametrize("qualified", [False, True])
+def test_bsd_live_stages_do_not_satisfy_proof_or_replace_private_serial(
+        monkeypatch, capsys, guest, marker, proof_pattern, proof, qualified):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    console.raw = bytearray(b"private before observation\n")
+    console.transcript = BytesIO()
+    incoming = marker + (proof if qualified else b"")
+    chunks = iter((incoming[:12], incoming[12:]))
+    now = 0
+
+    def receive(_):
+        nonlocal now
+        chunk = next(chunks, None)
+        if chunk is None:
+            now = 10
+            raise TimeoutError()
+        return chunk
+
+    console.serial = SimpleNamespace(settimeout=lambda _: None, recv=receive)
+    monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
+    observe = openbsd_installer._native_stage_observer(guest, console)
+    after = len(console.raw)
+
+    def wait_for_proof():
+        if guest == "NetBSD":
+            return netbsd_guest_boot._wait_for_guest_stage(
+                console, proof_pattern, 10, "native-result", after=after, observe=observe)
+        return console.wait_for_serial(proof_pattern, 10, after=after, observe=observe)
+
+    if qualified:
+        assert proof_pattern.search(wait_for_proof())
+    elif guest == "NetBSD":
+        with pytest.raises(RuntimeError, match="NetBSD guest did not reach the native-result stage") as failure:
+            wait_for_proof()
+        assert isinstance(failure.value.__cause__, TimeoutError)
+    else:
+        with pytest.raises(TimeoutError):
+            wait_for_proof()
+    assert capsys.readouterr().out.splitlines() == [f"{guest} guest: compile", f"{guest} guest: package"]
+    assert console.transcript.getvalue() == incoming
+    assert console.raw[after:] == incoming
 
 
 @pytest.mark.parametrize("selected_mp", [True, False])
