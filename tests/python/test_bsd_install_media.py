@@ -36,6 +36,74 @@ def test_netbsd_arm64_stages_installer_and_only_required_compiler_components(tmp
         assert archive.extractfile(f"{root}/rustc/bin/rustc").read() == b"rustc/bin/rustc"
 
 
+def test_bsd_native_stage_observer_frames_and_filters_guest_serial(capsys):
+    observer = openbsd_installer._NativeStageObserver("NetBSD", at_line_start=False)
+    observer(b"EMULEBB_NETBSD_RUST_STAGE identity\r\n")  # This began before observation.
+    observer(b"echo EMULEBB_NETBSD_RUST_STAGE tools\n"
+             b"\x1b[31mEMULEBB_NETBSD_RUST_STAGE tools\n"
+             b"EMULEBB_NETBSD_RUST_STAGE tools /private/source\n"
+             b"EMULEBB_NETBSD_RUST_STAGE arbitrary-private\n"
+             b"EMULEBB_OPENBSD_BUILD_STARTED\n")
+    observer(b"*" * 300 + b"EMULEBB_NETBSD_RUST_STAGE tools")
+    assert not observer.partial
+    observer(b"\nEMULEBB_NETBSD_RUST_STAGE in")
+    assert not capsys.readouterr().out
+    observer(b"stall\r")
+    assert not capsys.readouterr().out
+    observer(b"\nEMULEBB_NETBSD_RUST_STAGE install\nEMULEBB_NETBSD_RUST_STAGE pkgsrc\n")
+    assert capsys.readouterr().out.splitlines() == ["NetBSD guest: install", "NetBSD guest: pkgsrc"]
+
+
+@pytest.mark.parametrize(("guest", "marker", "proof_pattern", "proof"), [
+    ("OpenBSD", b"EMULEBB_OPENBSD_BUILD_STARTED\nEMULEBB_OPENBSD_COMPILE_OK " + b"1" * 64 + b" " + b"2" * 64 + b"\n",
+     openbsd_installer._BUILD_RESULT, b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"),
+    ("NetBSD", b"EMULEBB_NETBSD_RUST_STAGE compile\nEMULEBB_NETBSD_RUST_STAGE package\n",
+     netbsd_guest_boot._RUST_RESULT, b"EMULEBB_NETBSD_RUST_OK aarch64-unknown-netbsd\n"),
+])
+@pytest.mark.parametrize("qualified", [False, True])
+def test_bsd_live_stages_do_not_satisfy_proof_or_replace_private_serial(
+        monkeypatch, capsys, guest, marker, proof_pattern, proof, qualified):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    console.raw = bytearray(b"private before observation\n")
+    console.transcript = BytesIO()
+    incoming = marker + (proof if qualified else b"")
+    chunks = iter((incoming[:12], incoming[12:]))
+    now = 0
+
+    def receive(_):
+        nonlocal now
+        chunk = next(chunks, None)
+        if chunk is None:
+            now = 10
+            raise TimeoutError()
+        return chunk
+
+    console.serial = SimpleNamespace(settimeout=lambda _: None, recv=receive)
+    monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
+    observe = openbsd_installer._native_stage_observer(guest, console)
+    after = len(console.raw)
+
+    def wait_for_proof():
+        if guest == "NetBSD":
+            return netbsd_guest_boot._wait_for_guest_stage(
+                console, proof_pattern, 10, "native-result", after=after, observe=observe)
+        return console.wait_for_serial(proof_pattern, 10, after=after, observe=observe)
+
+    if qualified:
+        assert proof_pattern.search(wait_for_proof())
+    elif guest == "NetBSD":
+        with pytest.raises(RuntimeError, match="NetBSD guest did not reach the native-result stage") as failure:
+            wait_for_proof()
+        assert isinstance(failure.value.__cause__, TimeoutError)
+    else:
+        with pytest.raises(TimeoutError):
+            wait_for_proof()
+    assert capsys.readouterr().out.splitlines() == [f"{guest} guest: compile", f"{guest} guest: package"]
+    assert console.transcript.getvalue() == incoming
+    assert console.raw[after:] == incoming
+
+
 @pytest.mark.parametrize("selected_mp", [True, False])
 def test_arm64_installer_exposes_multiple_cpus_and_checks_kernel_selection(tmp_path, monkeypatch, selected_mp):
     trace = (b"OpenBSD 8.0 (RAMDISK_CD) #1: fixture\n"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from contextlib import contextmanager
 import hashlib
 from io import BytesIO
@@ -47,6 +48,16 @@ _BUILD_RESULT = re.compile(
 )
 _RETURN_BYTES = 128 * 1024**2
 _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([a-f0-9]{64})\r?\n", re.M)
+_NATIVE_STAGE_MARKERS = {
+    "OpenBSD": (
+        (re.compile(rb"EMULEBB_OPENBSD_BUILD_STARTED\n"), "compile"),
+        (_COMPILE_RESULT, "package"),
+    ),
+    "NetBSD": tuple(
+        (re.compile(rb"EMULEBB_NETBSD_RUST_STAGE " + stage.encode("ascii") + rb"\n"), stage)
+        for stage in ("identity", "install", "tools", "link", "pkgsrc", "source", "compile", "package")
+    ),
+}
 _BUILD_DIAGNOSTIC = re.compile(
     rb"^\r?EMULEBB_BSD_NATIVE_DIAGNOSTIC (cargo(?: (?:diskfull|permissions|manifest|source|dependency|offline|"
     rb"execute|rustprobe|killed|execformat|linker(?: (?:missing-library|undefined-symbol|unsupported-option|relocation|wrong-format|memory|signal|unknown) [a-zA-Z0-9_-]{1,72}(?: [a-zA-Z0-9_.$+-]{1,72})?)?|timeout|signal(?: (?:sigsegv|sigbus|sigabrt)(?: [a-zA-Z0-9_-]{1,72})?)?|crate [a-zA-Z0-9_-]{1,72}))?|"
@@ -126,6 +137,44 @@ class InstallerCleanupError(RuntimeError):
     """The owner could not confirm QEMU stopped."""
 
 
+class _NativeStageObserver:
+    """Observe complete serial lines and report only fixed native stage labels."""
+
+    def __init__(self, guest: str, *, at_line_start: bool):
+        self.guest = guest
+        self.partial = b""
+        self.discard = not at_line_start
+        self.reported: set[str] = set()
+
+    def __call__(self, chunk: bytes) -> None:
+        parts = chunk.split(b"\n")
+        for fragment in parts[:-1]:
+            if not self.discard and len(self.partial) + len(fragment) <= 256:
+                line = (self.partial + fragment).removesuffix(b"\r") + b"\n"
+                for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
+                    if label not in self.reported and pattern.fullmatch(line):
+                        self.reported.add(label)
+                        try:
+                            print(f"{self.guest} guest: {label}", flush=True)
+                        except OSError:
+                            pass
+            self.partial = b""
+            self.discard = False
+        tail = parts[-1]
+        if not self.discard:
+            if len(self.partial) + len(tail) <= 256:
+                self.partial += tail
+            else:
+                self.partial = b""
+                self.discard = True
+
+
+def _native_stage_observer(guest: str, console) -> _NativeStageObserver | None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return _NativeStageObserver(guest, at_line_start=not console.raw or console.raw.endswith(b"\n"))
+    return None
+
+
 class InstallerConsole:
     """Own a single offline QEMU process and its keyboard, VGA and serial channels."""
 
@@ -190,7 +239,8 @@ class InstallerConsole:
             sleep(0.25)
         raise RuntimeError("OpenBSD installer did not show its VGA boot prompt")
 
-    def wait_for_serial(self, pattern: re.Pattern, deadline: float, *, after: int = 0) -> bytes:
+    def wait_for_serial(self, pattern: re.Pattern, deadline: float, *, after: int = 0,
+                        observe: Callable[[bytes], None] | None = None) -> bytes:
         if pattern.search(_clean_console(bytes(self.raw[after:]))):
             return _clean_console(bytes(self.raw))
         while monotonic() < deadline:
@@ -205,6 +255,8 @@ class InstallerConsole:
                 raise RuntimeError("OpenBSD installer serial output exceeded its bound")
             self.raw.extend(chunk)
             self.transcript.write(chunk)
+            if observe is not None:
+                observe(chunk)
             cleaned = _clean_console(bytes(self.raw))
             if pattern.search(_clean_console(bytes(self.raw[after:])) if after else cleaned):
                 return cleaned
@@ -498,7 +550,8 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     compile_option = f" --compile-probe {compile_probe}" if compile_probe is not None else ""
                     console.serial.sendall(
                         f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option}\r".encode("ascii"))
-                    trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after)
+                    trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after,
+                                                    observe=_native_stage_observer("OpenBSD", console))
                     compiled = _BUILD_RESULT.search(trace)
                     if compiled[5] is not None:
                         raise RuntimeError(f"OpenBSD native build failed during {compiled[5].decode('ascii')}")
