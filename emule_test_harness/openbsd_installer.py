@@ -140,6 +140,14 @@ class InstallerCleanupError(RuntimeError):
     """The owner could not confirm QEMU stopped."""
 
 
+def _cargo_sample(line: bytes) -> tuple[int, int, int, int] | None:
+    if match := _CARGO_SAMPLE.fullmatch(line):
+        artifacts, idle_seconds, workers, with_cpu_advance = map(int, match.groups())
+        if with_cpu_advance <= workers:
+            return artifacts, idle_seconds, workers, with_cpu_advance
+    return None
+
+
 class _NativeStageObserver:
     """Observe complete serial lines and report only fixed native stage labels."""
 
@@ -150,11 +158,10 @@ class _NativeStageObserver:
         self.reported: set[str] = set()
 
     def _report(self, line: bytes) -> None:
-        if self.guest == "OpenBSD" and (sample := _CARGO_SAMPLE.fullmatch(line)):
-            artifacts, idle_seconds, workers, with_cpu_advance = map(int, sample.groups())
-            if with_cpu_advance <= workers:
-                print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
-                      f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
+        if self.guest == "OpenBSD" and (sample := _cargo_sample(line)):
+            artifacts, idle_seconds, workers, with_cpu_advance = sample
+            print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
+                  f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
         for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
             if label not in self.reported and pattern.fullmatch(line):
                 self.reported.add(label)
@@ -653,6 +660,15 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     cargo_progress = _cargo_progress(trace)
     if cargo_progress is not None:
         known["cargoTimeoutProgress"] = cargo_progress
+    # Use the same complete, unmodified serial records as live observation.
+    for line in reversed(raw.split(b"\n")[:-1]):
+        if sample := _cargo_sample(line.removesuffix(b"\r") + b"\n"):
+            artifacts, idle_seconds, workers, with_cpu_advance = sample
+            known["lastCargoSample"] = {
+                "compilerArtifactEvents": artifacts, "secondsSinceOutput": idle_seconds,
+                "rustcWorkers": workers, "workersWithCpuAdvance": with_cpu_advance,
+            }
+            break
     workers = _CARGO_WORKER.findall(trace)[:16]
     if workers:
         known["cargoTimeoutWorkers"] = [

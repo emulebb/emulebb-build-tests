@@ -74,6 +74,31 @@ def test_openbsd_native_observer_only_reports_complete_bounded_cargo_samples(cap
     ]
 
 
+@pytest.mark.parametrize("valid", [
+    b"",
+    b"EMULEBB_BSD_CARGO_SAMPLE 100 0 3 0\nEMULEBB_BSD_CARGO_SAMPLE 323 1011 2 2\r\n",
+])
+def test_openbsd_failure_reports_only_the_last_valid_complete_cargo_sample(tmp_path, valid):
+    (tmp_path / "serial.log").write_bytes(
+        valid + b"EMULEBB_BSD_CARGO_SAMPLE 324 0 1 2\n"
+        b"EMULEBB_BSD_CARGO_SAMPLE 324 0 1 1 /private/source\n"
+        b"\x1b[31mEMULEBB_BSD_CARGO_SAMPLE 999 0 1 1\n"
+        b"EMULEBB_BSD_CARGO_SAMPLE 325 0 1 1"
+    )
+    openbsd_installer._record_failure(tmp_path, TimeoutError("synthetic-private-path"))
+    receipt_text = (tmp_path / "failure.json").read_text()
+    stages = json.loads(receipt_text)["knownStages"]
+
+    if valid:
+        assert stages["lastCargoSample"] == {
+            "compilerArtifactEvents": 323, "secondsSinceOutput": 1011,
+            "rustcWorkers": 2, "workersWithCpuAdvance": 2,
+        }
+    else:
+        assert "lastCargoSample" not in stages
+    assert "private" not in receipt_text and "EMULEBB_BSD_CARGO_SAMPLE" not in receipt_text
+
+
 @pytest.mark.parametrize(("slug", "probe", "status", "relays"), [
     ("openbsd-arm64", "", 0, True),
     ("openbsd-arm64", "", 23, True),
