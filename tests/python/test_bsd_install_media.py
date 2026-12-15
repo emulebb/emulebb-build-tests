@@ -121,22 +121,30 @@ def test_openbsd_sealed_media_uses_a_git_commit_and_separate_sha256_digests(tmp_
         _admit_toolchain_media(disc, dict(build, sourceSha="e" * 64), "x64")
 
 
-def test_openbsd_arm64_admits_the_workflow_deadline_for_a_source_build(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("architecture", "mode", "maximum"), [
+    ("arm64", "source", 20_700),
+    ("arm64", "compile-probe", 20_100),
+    ("x64", "source", 7_200),
+    ("arm64", "toolchain", 1_200),
+    ("arm64", "boot", 240),
+])
+def test_openbsd_first_boot_deadline_for_selected_mode(tmp_path, monkeypatch, architecture, mode, maximum):
     def stop_at_overlay(*args, **kwargs):
         raise OSError("overlay creation reached")
 
     monkeypatch.setattr(openbsd_installer.subprocess, "run", stop_at_overlay)
     image = Input(tmp_path / "disk", "a" * 64)
-    toolchain = (image, {"sourceInputsSha256": "b" * 64})
+    receipt = {"sourceInputsSha256": "b" * 64} if mode in {"source", "compile-probe"} else {}
+    toolchain = (image, receipt) if mode != "boot" else None
+    probe = 3 if mode == "compile-probe" else None
     with pytest.raises(OSError, match="overlay creation reached"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
-                                             architecture="arm64", deadline_seconds=20_100, toolchain=toolchain)
+                                             architecture=architecture, deadline_seconds=maximum,
+                                             toolchain=toolchain, compile_probe=probe)
     with pytest.raises(ValueError, match="bounded OpenBSD first boot"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
-                                             architecture="arm64", deadline_seconds=20_101, toolchain=toolchain)
-    with pytest.raises(ValueError, match="bounded OpenBSD first boot"):
-        openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path,
-                                             architecture="x64", deadline_seconds=18_000, toolchain=toolchain)
+                                             architecture=architecture, deadline_seconds=maximum + 1,
+                                             toolchain=toolchain, compile_probe=probe)
 
 
 def test_openbsd_media_releases_the_lease_when_its_iso_library_is_missing(tmp_path, monkeypatch, capsys):
