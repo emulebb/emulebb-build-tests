@@ -1,4 +1,6 @@
 import argparse
+import base64
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -290,6 +292,108 @@ def test_replay_rejects_an_unpinned_backing_disk(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="unpinned or cyclic"):
         replay._checked_chain(Path("qemu-img"), [replay.Input(base, "0" * 64)], [base])
     replay._checked_chain(Path("qemu-img"), [replay.Input(path, "0" * 64) for path in (base, backing)], [base])
+
+
+_EARLY_S390X_PANIC = (
+    b"[    8.621580] Kernel panic - not syncing: Corrupt kernel stack, can't continue.\r\n"
+    b"[    8.621720] CPU: 0 PID: 118 Comm: (udev-worker) Ubuntu test kernel\r\n"
+)
+
+
+@pytest.mark.parametrize(
+    "case", ["success", "second-panic", "unclassified", "late-panic", "started", "bad-serial",
+             "qemu-failed", "timeout", "cold-check", "changed-base", "changed-iso", "other-target"],
+)
+def test_ibm_z_retries_only_an_early_udev_panic_after_verified_cleanup(monkeypatch, tmp_path, case):
+    args = argparse.Namespace(target="ppc64le" if case == "other-target" else "s390x", preflight=False,
+                              work_dir=tmp_path / "overlay", output_dir=tmp_path / "runtime",
+                              source="1" * 40, harness="2" * 40, package="a" * 64, manifest="b" * 64)
+    first_output = tmp_path / "runtime-early-boot"
+    pins = {name: _pin(tmp_path / name, name.encode()) for name in ("qemu", "qemu_img", "base", "iso")}
+    report = {
+        "status": "passed", "sourceSha": args.source, "harnessSha": args.harness,
+        "runtimeExecution": "native", "platform": "linux-s390x-gnu", "results": [{
+            "assetSha256": args.package, "packageManifestSha256": args.manifest, "appSourceRevision": args.source,
+            "restStatus": True, "gracefulShutdown": True,
+            "parallelDownloads": {"status": "passed", "jobs": 16, "deliveries": [{}] * 16},
+        }],
+    }
+    raw_report = json.dumps(report).encode()
+    accepted_serial = (
+        b"EMULEBB_S390X_TEST_START\nEMULEBB_S390X_RECEIPT_BEGIN 1 " + hashlib.sha256(raw_report).hexdigest().encode()
+        + b"\nEMULEBB_S390X_RECEIPT_CHUNK 0 " + base64.b64encode(gzip.compress(raw_report))
+        + b"\nEMULEBB_S390X_RECEIPT_END\nEMULEBB_S390X_TEST_EXIT=0\nPower down\n"
+    )
+    consoles = {
+        "unclassified": b"Unexpected QEMU shutdown\n",
+        "late-panic": _EARLY_S390X_PANIC.replace(b"8.62", b"38.62"),
+        "started": b"EMULEBB_S390X_TEST_START\n" + _EARLY_S390X_PANIC,
+        "bad-serial": b"EMULEBB_S390X_RECEIPT_BEGIN invalid\n" + _EARLY_S390X_PANIC,
+    }
+    cold_checks = []
+    monkeypatch.setattr(replay, "_checked_chain", lambda *_args: {})
+    monkeypatch.setattr(replay.subprocess, "check_output", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(replay.subprocess, "run", lambda *_args, **_kwargs: None)
+
+    def cold_check(_image, overlay):
+        cold_checks.append(overlay)
+        return {"commandExit": 0, "check-errors": int(case == "cold-check")}
+
+    monkeypatch.setattr(replay, "_cold_check", cold_check)
+
+    class FakeProcess:
+        pid = 1234
+        returncode = int(case == "qemu-failed")
+
+        def __enter__(self):
+            serial = consoles.get(case, _EARLY_S390X_PANIC)
+            if cold_checks:
+                assert len(cold_checks) == 1
+                assert (first_output / "runtime-exit.json").is_file()
+                if case != "second-panic":
+                    serial = accepted_serial
+            (args.output_dir / "guest-console.log").write_bytes(serial)
+            if case in {"changed-base", "changed-iso"}:
+                pins[case.removeprefix("changed-")].path.write_bytes(b"changed")
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def wait(self, timeout):
+            if case == "timeout" and timeout != 20:
+                raise replay.subprocess.TimeoutExpired("qemu-system-s390x", timeout)
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess())
+    if case == "success":
+        replay._run(args, pins, [])
+        assert (args.output_dir / "guest-console.log").read_bytes() == accepted_serial
+        assert json.loads((args.output_dir / "package-smoke.json").read_bytes()) == report
+        result = json.loads((args.output_dir / "runtime-exit.json").read_bytes())
+        assert result["guestExit"] == 0
+        assert result["serialSha256"] == hashlib.sha256(accepted_serial).hexdigest()
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            replay._run(args, pins, [])
+        assert not (args.output_dir / "package-smoke.json").exists()
+
+    if case in {"success", "second-panic", "changed-iso"}:
+        assert (first_output / "guest-console.log").read_bytes() == _EARLY_S390X_PANIC
+        first = json.loads((first_output / "runtime-exit.json").read_bytes())
+        assert first["earlyBootFailure"] == "s390x-udev-kernel-panic"
+        assert first["serialSha256"] == hashlib.sha256(_EARLY_S390X_PANIC).hexdigest()
+        assert not (first_output / "package-smoke.json").exists()
+    else:
+        assert not first_output.exists()
+    if case in {"success", "second-panic"}:
+        assert cold_checks == [tmp_path / "overlay" / "guest.qcow2", tmp_path / "overlay-retry" / "guest.qcow2"]
+        assert (first_output / "runtime-inputs.json").read_bytes() == (args.output_dir / "runtime-inputs.json").read_bytes()
+    else:
+        assert cold_checks == [tmp_path / "overlay" / "guest.qcow2"]
 
 
 def test_guest_result_must_prove_exact_identity_and_all_sixteen_transfers():

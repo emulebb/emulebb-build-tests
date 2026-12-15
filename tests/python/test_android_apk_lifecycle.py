@@ -390,7 +390,33 @@ def test_startup_route_diagnostics_compare_app_uid_sources_without_exposing_them
 
     result = subject._startup_routes(shell)
     assert result["uidIpv4RouteSources"] == expected
+    assert result["uidIpv4RouteQueries"] == ["source-present", "source-present" if other_source else "source-absent"]
     assert "192.168." not in json.dumps(result) and "10123" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("invalid_reply", [
+    pytest.param(None, id="command-error"),
+    pytest.param("z" * 65537, id="oversized-output"),
+    pytest.param("src private-address", id="invalid-source"),
+    pytest.param("src 192.0.2.1 src 192.0.2.2", id="ambiguous-source"),
+])
+def test_startup_routes_distinguish_failed_query_from_success_without_source(invalid_reply):
+    def shell(*args):
+        if args[:4] == ("cmd", "package", "list", "packages"):
+            return f"package:{subject.APPLICATION_ID} uid:10123"
+        if args[:5] == ("ip", "-4", "route", "get", "1.1.1.1"):
+            if invalid_reply is None:
+                raise RuntimeError("private-route-command")
+            return invalid_reply
+        if args[:5] == ("ip", "-4", "route", "get", "8.8.8.8"):
+            return "unreachable dev private-interface"
+        return ""
+
+    result = subject._startup_routes(shell)
+    assert result["uidIpv4RouteQueries"] == ["query-failed", "source-absent"]
+    assert result["uidIpv4RouteSources"] == "neither-reported"
+    assert all(private not in json.dumps(result)
+               for private in ("private", "10123", subject.APPLICATION_ID, "192.0.2.", "1.1.1.1", "8.8.8.8"))
 
 
 def test_lifecycle_projects_typed_browser_failure_phase():
@@ -1217,6 +1243,48 @@ def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmat
             "native-browser-dispatch-without-enqueue", "bundled-webui-confirmation"]
         assert {case["name"] for case in result["fileLinks"]["cases"]} == subject.APK_FILE_LINK_CASES
     assert peer.key not in (tmp_path / "apk-lifecycle.json").read_text()
+
+
+@pytest.mark.parametrize(("stage", "operation", "service_running"), [
+    ("file-link-stop-request", ("shell", "wm", "size"), True),
+    ("file-link-stop-observe", ("shell", "uiautomator", "dump"), False),
+    ("file-link-resolve-activity", ("shell", "cmd", "package", "resolve-activity"), False),
+])
+def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkeypatch, stage, operation, service_running):
+    from emule_test_harness import rust_local_ed2k
+
+    peer, admitted = guest(tmp_path, monkeypatch)
+    peer.api = 33
+    file_link_started = False
+    failures = 0
+    private = "synthetic-private-output ed2k://fixture /private/android/path"
+
+    def downloads(*args, **kwargs):
+        nonlocal file_link_started
+        file_link_started = True
+        return {"data": [], "meta": {"hasMore": False, "nextCursor": None}}
+
+    def command(*arguments, **kwargs):
+        nonlocal failures
+        args = arguments[2:]
+        if file_link_started and not failures and peer.running is service_running and args[:len(operation)] == operation:
+            failures += 1
+            raise AdbOperationFailure(args, exit_code=1, stderr=private, message="Owned Android ADB command failed")
+        return peer.command(*arguments, **kwargs)
+
+    monkeypatch.setattr(rust_local_ed2k, "request_json", downloads)
+    with pytest.raises(AdbOperationFailure):
+        subject.exercise(command, admitted, report_dir=tmp_path, qualify_file_links=True)
+
+    raw = (tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8")
+    failure = json.loads(raw)["failure"]
+    assert failures == 1
+    assert failure["stage"] == stage and stage in subject.APK_LIFECYCLE_STAGES
+    assert failure["code"] == "adb-command-failed"
+    assert failure["adb"] == {"exitCategory": "nonzero", "operation": "device-command",
+                              "reason": "unclassified-command-failure"}
+    assert not any(args[2:5] == ("shell", "am", "start") and "-d" in args for args in peer.calls)
+    assert all(value not in raw for value in private.split())
 
 
 @pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
