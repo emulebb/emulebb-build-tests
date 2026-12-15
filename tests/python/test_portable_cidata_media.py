@@ -154,7 +154,9 @@ def test_ibm_z_fixture_seals_native_dependencies_and_the_selected_channel(tmp_pa
     assert files["run-package.py"] == launcher.path
     assert files["debs/tool_s390x.deb"] == tool.path
     assert "ssh_pwauth: false" in files["user-data"].read_text()
-    assert b"EMULEBB_S390X_TEST_EXIT=" in files["user-data"].read_bytes()
+    user_data = files["user-data"].read_bytes()
+    assert user_data.index(b"EMULEBB_S390X_TEST_START") < user_data.index(b"/run/emulebb-media/run-package.py")
+    assert b"EMULEBB_S390X_TEST_EXIT=" in user_data
     package, manifest, sbom, rust, harness = [
         _pin(tmp_path / name, name.encode()) for name in ("selected.tar.zst", "selected.manifest.json", "selected.sbom.json",
                                                          "rust.tar.gz", "harness.tar.gz")
