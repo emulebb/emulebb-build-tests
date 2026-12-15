@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+from ipaddress import IPv4Address
 import json
 from pathlib import Path
 import re
@@ -65,7 +66,8 @@ APK_LIFECYCLE_STAGES = frozenset({
     "all-files-restoration-wait-running", "all-files-restoration-authentication",
     "local-network-revocation", "local-network-restoration", "explicit-stop",
     "task-manager-stop", "force-stop", "restart", "local-transfer",
-    "file-link-intents", "file-link-cold-and-pending", "file-link-start-and-receive",
+    "file-link-intents", "file-link-stop-request", "file-link-stop-observe", "file-link-resolve-activity",
+    "file-link-cold-and-pending", "file-link-start-and-receive",
     "file-link-browser-resolve", "file-link-browser-dispatch", "file-link-browser-return",
     "file-link-webui-confirmation", "screen-off-doze", "case-coverage",
     "all-files-access", "notification-permission", "android-api", "local-network-permission",
@@ -539,11 +541,27 @@ def _startup_routes(shell) -> dict:
         uids = re.findall(r"(?m)^package:" + re.escape(APPLICATION_ID) + r" uid:([1-9][0-9]{0,8})\s*$", packages)
         if len(uids) == 1:
             sources = []
+            # Keep one outcome per fixed query in order without retaining its operands.
+            queries = []
             for reference in ("1.1.1.1", "8.8.8.8"):
                 route = _diagnostic_read(shell, "ip", "-4", "route", "get", reference, "uid", uids[0])
-                matches = re.findall(r"\bsrc ((?:[0-9]{1,3}\.){3}[0-9]{1,3})(?=\s|$)", route or "")
-                if len(matches) == 1:
-                    sources.append(matches[0])
+                if route is None:
+                    queries.append("query-failed")
+                    continue
+                matches = re.findall(r"\bsrc\b(?:[ \t]+(\S+))?", route)
+                if not matches:
+                    queries.append("source-absent")
+                    continue
+                try:
+                    source = IPv4Address(matches[0]) if len(matches) == 1 else None
+                except ValueError:
+                    source = None
+                if source is None:
+                    queries.append("query-failed")
+                else:
+                    queries.append("source-present")
+                    sources.append(source)
+            facts["uidIpv4RouteQueries"] = queries
             if len(sources) == 2:
                 facts["uidIpv4RouteSources"] = "same" if sources[0] == sources[1] else "different"
             else:
@@ -1149,9 +1167,12 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             return count, digest.hexdigest()
 
         baseline = download_signature()
+        setup_stage = "file-link-stop-request"
         click("stop_service")
+        setup_stage = "file-link-stop-observe"
         wait_state("Stopped")
         assert_listener_stopped()
+        setup_stage = "file-link-resolve-activity"
         resolved = shell("cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.VIEW",
                          "-c", "android.intent.category.BROWSABLE", "-d", shlex.quote(link))
         if (not resolved.splitlines() or resolved.splitlines()[-1]

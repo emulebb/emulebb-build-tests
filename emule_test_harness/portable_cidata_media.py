@@ -34,6 +34,7 @@ disable_root: true
 ssh_pwauth: false
 runcmd:
   - |
+    printf '\\nEMULEBB_S390X_TEST_START\\n' > /dev/console
     systemctl stop serial-getty@hvc0.service serial-getty@ttysclp0.service || true
     log=/var/log/emulebb-qualification.log
     : > "$log"
