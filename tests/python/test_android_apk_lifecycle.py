@@ -390,7 +390,33 @@ def test_startup_route_diagnostics_compare_app_uid_sources_without_exposing_them
 
     result = subject._startup_routes(shell)
     assert result["uidIpv4RouteSources"] == expected
+    assert result["uidIpv4RouteQueries"] == ["source-present", "source-present" if other_source else "source-absent"]
     assert "192.168." not in json.dumps(result) and "10123" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("invalid_reply", [
+    pytest.param(None, id="command-error"),
+    pytest.param("z" * 65537, id="oversized-output"),
+    pytest.param("src private-address", id="invalid-source"),
+    pytest.param("src 192.0.2.1 src 192.0.2.2", id="ambiguous-source"),
+])
+def test_startup_routes_distinguish_failed_query_from_success_without_source(invalid_reply):
+    def shell(*args):
+        if args[:4] == ("cmd", "package", "list", "packages"):
+            return f"package:{subject.APPLICATION_ID} uid:10123"
+        if args[:5] == ("ip", "-4", "route", "get", "1.1.1.1"):
+            if invalid_reply is None:
+                raise RuntimeError("private-route-command")
+            return invalid_reply
+        if args[:5] == ("ip", "-4", "route", "get", "8.8.8.8"):
+            return "unreachable dev private-interface"
+        return ""
+
+    result = subject._startup_routes(shell)
+    assert result["uidIpv4RouteQueries"] == ["query-failed", "source-absent"]
+    assert result["uidIpv4RouteSources"] == "neither-reported"
+    assert all(private not in json.dumps(result)
+               for private in ("private", "10123", subject.APPLICATION_ID, "192.0.2.", "1.1.1.1", "8.8.8.8"))
 
 
 def test_lifecycle_projects_typed_browser_failure_phase():
