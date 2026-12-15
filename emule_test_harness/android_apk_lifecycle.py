@@ -66,7 +66,8 @@ APK_LIFECYCLE_STAGES = frozenset({
     "all-files-restoration-wait-running", "all-files-restoration-authentication",
     "local-network-revocation", "local-network-restoration", "explicit-stop",
     "task-manager-stop", "force-stop", "restart", "local-transfer",
-    "file-link-intents", "file-link-cold-and-pending", "file-link-start-and-receive",
+    "file-link-intents", "file-link-stop-request", "file-link-stop-observe", "file-link-resolve-activity",
+    "file-link-cold-and-pending", "file-link-start-and-receive",
     "file-link-browser-resolve", "file-link-browser-dispatch", "file-link-browser-return",
     "file-link-webui-confirmation", "screen-off-doze", "case-coverage",
     "all-files-access", "notification-permission", "android-api", "local-network-permission",
@@ -1166,9 +1167,12 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             return count, digest.hexdigest()
 
         baseline = download_signature()
+        setup_stage = "file-link-stop-request"
         click("stop_service")
+        setup_stage = "file-link-stop-observe"
         wait_state("Stopped")
         assert_listener_stopped()
+        setup_stage = "file-link-resolve-activity"
         resolved = shell("cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.VIEW",
                          "-c", "android.intent.category.BROWSABLE", "-d", shlex.quote(link))
         if (not resolved.splitlines() or resolved.splitlines()[-1]

@@ -1245,6 +1245,48 @@ def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmat
     assert peer.key not in (tmp_path / "apk-lifecycle.json").read_text()
 
 
+@pytest.mark.parametrize(("stage", "operation", "service_running"), [
+    ("file-link-stop-request", ("shell", "wm", "size"), True),
+    ("file-link-stop-observe", ("shell", "uiautomator", "dump"), False),
+    ("file-link-resolve-activity", ("shell", "cmd", "package", "resolve-activity"), False),
+])
+def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkeypatch, stage, operation, service_running):
+    from emule_test_harness import rust_local_ed2k
+
+    peer, admitted = guest(tmp_path, monkeypatch)
+    peer.api = 33
+    file_link_started = False
+    failures = 0
+    private = "synthetic-private-output ed2k://fixture /private/android/path"
+
+    def downloads(*args, **kwargs):
+        nonlocal file_link_started
+        file_link_started = True
+        return {"data": [], "meta": {"hasMore": False, "nextCursor": None}}
+
+    def command(*arguments, **kwargs):
+        nonlocal failures
+        args = arguments[2:]
+        if file_link_started and not failures and peer.running is service_running and args[:len(operation)] == operation:
+            failures += 1
+            raise AdbOperationFailure(args, exit_code=1, stderr=private, message="Owned Android ADB command failed")
+        return peer.command(*arguments, **kwargs)
+
+    monkeypatch.setattr(rust_local_ed2k, "request_json", downloads)
+    with pytest.raises(AdbOperationFailure):
+        subject.exercise(command, admitted, report_dir=tmp_path, qualify_file_links=True)
+
+    raw = (tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8")
+    failure = json.loads(raw)["failure"]
+    assert failures == 1
+    assert failure["stage"] == stage and stage in subject.APK_LIFECYCLE_STAGES
+    assert failure["code"] == "adb-command-failed"
+    assert failure["adb"] == {"exitCategory": "nonzero", "operation": "device-command",
+                              "reason": "unclassified-command-failure"}
+    assert not any(args[2:5] == ("shell", "am", "start") and "-d" in args for args in peer.calls)
+    assert all(value not in raw for value in private.split())
+
+
 @pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
 @pytest.mark.parametrize("universal_api28", [False, True])
 def test_full_official_path_matches_source_owned_case_contract(tmp_path, monkeypatch, api, universal_api28):
