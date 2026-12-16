@@ -373,7 +373,7 @@ def _ui_failure_metadata(ui: ProductionUi) -> dict:
     return result
 
 
-def runtime_permission_granted(document: str, permission: str) -> bool:
+def runtime_permission_granted(document: str, permission: str, *, require_record: bool = False) -> bool:
     """Read only the selected package's User 0 runtime-permission grant record."""
     if len(document.encode("utf-8")) > 1024**2:
         raise RuntimeError("Android package permission dump exceeds its bound")
@@ -399,6 +399,8 @@ def runtime_permission_granted(document: str, permission: str) -> bool:
         raise RuntimeError("Android permission dump does not identify the installed primary-user package")
     sections = [index for index in block(users[0]) if lines[index].strip() == "runtime permissions:"]
     if not sections:
+        if require_record:
+            raise RuntimeError("Android package is missing the selected runtime permission record")
         return False
     if len(sections) != 1:
         raise RuntimeError("Android package has ambiguous runtime permission sections")
@@ -409,6 +411,8 @@ def runtime_permission_granted(document: str, permission: str) -> bool:
             matches.append(match[1] == "true")
     if len(matches) > 1:
         raise RuntimeError("Android package has ambiguous runtime permission records")
+    if require_record and not matches:
+        raise RuntimeError("Android package is missing the selected runtime permission record")
     return bool(matches and matches[0])
 
 
