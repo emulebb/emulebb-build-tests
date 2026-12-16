@@ -699,6 +699,25 @@ def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenti
         ui.focused_window_fallback = previous_fallback
 
 
+def _start_after_local_network_revoke(ui, permission: str) -> None:
+    from .android_apk_device import runtime_permission_granted
+
+    def require_denied_before_tap():
+        if ui._keyguard_showing():
+            raise DeviceUiUnavailable("device-locked")
+        if runtime_permission_granted(ui.shell("dumpsys", "package", APPLICATION_ID),
+                                      permission, require_record=True):
+            raise RuntimeError("Android local-network permission remained granted after revocation")
+
+    previous_owned = ui.require_owned_hierarchy
+    ui.require_owned_hierarchy = True
+    try:
+        ui.wait_for_owned_app()
+        ui.click("start_service", before_tap=require_denied_before_tap)
+    finally:
+        ui.require_owned_hierarchy = previous_owned
+
+
 def wait_dpad_state(ui, expected, timeout=90):
     # MainActivity keeps the status above the TV's focusable controls in a
     # ScrollView. An owned lower viewport may omit it from the hierarchy.
@@ -892,6 +911,10 @@ class ProductionUi:
         """Inspect stock permission UI only in memory, with the same size bound."""
         return self._observe_hierarchy()[1]
 
+    def _keyguard_showing(self):
+        policy = self.shell("dumpsys", "window", "policy")
+        return re.search(r"(?m)^\s*(?:mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*true\b", policy) is not None
+
     def _require_app(self, nodes):
         if nodes and (not self.require_owned_hierarchy or self.hierarchy_owner == "owned"):
             return
@@ -899,10 +922,21 @@ class ProductionUi:
         locked = any(node.get("resource-id") in {
             "com.android.systemui:id/keyguard_root_view", "com.android.systemui:id/keyguard_status_view",
         } for node in elements)
-        if not locked:
-            policy = self.shell("dumpsys", "window", "policy")
-            locked = re.search(r"(?m)^\s*(?:mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*true\b", policy) is not None
+        locked = locked or self._keyguard_showing()
         raise DeviceUiUnavailable("device-locked" if locked else "app-not-visible")
+
+    def wait_for_owned_app(self, timeout=90):
+        """Observe the production hierarchy before existing control navigation."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self._require_app(self.inspect())
+                return
+            except DeviceUiUnavailable as failure:
+                remaining = deadline - time.monotonic()
+                if failure.reason != "app-not-visible" or remaining <= 0:
+                    raise
+                time.sleep(min(1, remaining))
 
     def find(self, name, *, enabled=False):
         size = re.findall(r"(\d+)x(\d+)", self.shell("wm", "size"))
@@ -984,7 +1018,7 @@ class ProductionUi:
             if name not in nodes:
                 raise RuntimeError("APK required control is not reachable: " + name)
 
-    def click(self, name):
+    def click(self, name, *, before_tap=None):
         size = re.findall(r"(\d+)x(\d+)", self.shell("wm", "size"))
         if not size:
             raise RuntimeError("Cannot determine owned Android display dimensions")
@@ -999,6 +1033,8 @@ class ProductionUi:
             self.last_action = {"resourceId": APPLICATION_ID + ":id/" + name, "bounds": [x1, y1, x2, y2],
                                 "viewport": [0, top, width, bottom], "scrollAttempts": attempt, "tapped": False}
             if 0 <= x1 < x2 <= width and top <= y1 < y2 <= bottom:
+                if before_tap is not None:
+                    before_tap()
                 current = self.inspect()
                 self._require_app(current)
                 if (name not in current or current[name].get("bounds") != node.get("bounds")
@@ -1517,14 +1553,17 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             return result
 
         if api >= 37:
+            local_network = "android.permission.ACCESS_LOCAL_NETWORK"
             setup_stage = "local-network-revocation"
-            shell("pm", "revoke", APPLICATION_ID, "android.permission.ACCESS_LOCAL_NETWORK")
+            shell("pm", "revoke", APPLICATION_ID, local_network)
+            ui.hierarchy_owner = None
             reopen()
             assert_listener_stopped()
-            click("start_service")
+            _start_after_local_network_revoke(ui, local_network)
             assert_listener_stopped()
             setup_stage = "local-network-restoration"
-            shell("pm", "grant", APPLICATION_ID, "android.permission.ACCESS_LOCAL_NETWORK")
+            shell("pm", "grant", APPLICATION_ID, local_network)
+            ui.hierarchy_owner = None
             reopen()
             click("start_service")
             wait_state("Running")
