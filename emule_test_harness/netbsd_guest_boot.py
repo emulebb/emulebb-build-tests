@@ -375,7 +375,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
     subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", "-F", "raw", "-b", str(raw), str(disk)],
                    check=True, capture_output=True, timeout=20)
     data = return_disk = None
-    scratch_bytes = _BUILD_BYTES if args.source_inputs or args.probe_build_scratch_only else _SCRATCH_BYTES
+    build_scratch = args.probe_build_scratch_only or args.probe_build_scratch_with_toolchain
+    scratch_bytes = _BUILD_BYTES if args.source_inputs or build_scratch else _SCRATCH_BYTES
     if args.probe_scratch or args.probe_build_scratch_only or args.rust_input_dir:
         data = scratch / "netbsd-data.qcow2"
         subprocess.run([str(args.qemu_img.path), "create", "-f", "qcow2", str(data), str(scratch_bytes)],
@@ -578,6 +579,8 @@ def main() -> None:
     scratch.add_argument("--probe-scratch", action="store_true", help="Verify a fresh writable guest scratch disk.")
     scratch.add_argument("--probe-build-scratch-only", action="store_true",
                          help="Verify the 32 GiB ARM64 build scratch disk in TCG without compiler or source inputs.")
+    scratch.add_argument("--probe-build-scratch-with-toolchain", action="store_true",
+                         help="Verify the 32 GiB ARM64 build scratch disk and pinned toolchain media in TCG.")
     parser.add_argument("--rust-input-dir", type=lambda path: Path(path).resolve(strict=True),
                         help="Install and verify the pinned native Rust archives in this output directory.")
     parser.add_argument("--pkgsrc", nargs=2, metavar=("PATH", "SHA256"),
@@ -591,13 +594,18 @@ def main() -> None:
         if args.probe_build_scratch_only and (args.architecture != "arm64" or args.accelerator != "tcg"
                 or any((*selected_source, args.pkgsrc, args.rust_input_dir, args.upgrade_inputs))):
             raise ValueError("The build scratch-only probe requires NetBSD ARM64 TCG without compiler or source inputs")
+        if args.probe_build_scratch_with_toolchain and (args.architecture != "arm64" or args.accelerator != "tcg"
+                or not (args.rust_input_dir and args.pkgsrc) or any((*selected_source, args.upgrade_inputs))):
+            raise ValueError("The build scratch toolchain probe requires NetBSD ARM64 TCG and pinned Rust and pkgsrc "
+                             "media without source or upgrade inputs")
         args.source_inputs = None
         if any(selected_source):
             if not all(selected_source) or args.pkgsrc is None:
                 raise ValueError("Select all three exact NetBSD source inputs and the Python prerequisites")
             args.source_inputs = {name: Input.read(pin) for name, pin in zip(SOURCE_MEDIA_NAMES, selected_source, strict=True)}
             args.source_identity = admit_bsd_source(args.source_inputs)
-        upper_deadline = 900 if args.probe_build_scratch_only else _probe_deadline_limit(args.architecture, bool(args.source_inputs))
+        build_scratch = args.probe_build_scratch_only or args.probe_build_scratch_with_toolchain
+        upper_deadline = 900 if build_scratch else _probe_deadline_limit(args.architecture, bool(args.source_inputs))
         if not 30 <= args.deadline_seconds <= upper_deadline:
             raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")
         if args.accelerator == "kvm" and (os.name != "posix" or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
