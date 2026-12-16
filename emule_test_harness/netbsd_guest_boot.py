@@ -80,6 +80,9 @@ _RUST_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_RUST_(?:OK ((?:x86_64|aarch64)-unknown-netbsd)|FAILED ([a-z]+))\r?\n", re.M)
 
 
+_RUST_RESPONSE = re.compile(_RUST_RESULT.pattern + _SCRATCH_PROMPT_AFTER_REPLY, re.M)
+
+
 def _pkgsrc_files(authority: Input, architecture: str) -> dict[str, Path]:
     receipt = _pinned_document(authority)
     if (receipt.get("schema"), receipt.get("status"), receipt.get("packageArchitecture"),
@@ -327,6 +330,29 @@ def _prepare_guest_scratch(console, device: str, deadline: float, capacity: int,
     return {"capacityBytes": capacity, "availableKiB": int(result[1]), "filesystem": "ffs"}
 
 
+def _unmount_guest_scratch(console, deadline: float, native_after: int | None, progress: dict) -> None:
+    teardown = progress["scratchTeardown"] = {}
+    mounts = (("unmount-scratch", "/mnt"),)
+    if native_after is not None:
+        teardown["nativePromptSeen"] = False
+        # The native script prints its result before its parent shell is ready for input.
+        _wait_for_guest_stage(console, _RUST_RESPONSE, deadline, "native-return-prompt", after=native_after)
+        teardown["nativePromptSeen"] = True
+        mounts = (("unmount-media", "/mnt/input"), *mounts)
+
+    for stage, mount in mounts:
+        teardown[stage] = "pending"
+        if monotonic() >= deadline:
+            raise RuntimeError(f"NetBSD guest did not reach the scratch-{stage} stage")
+        trace = _scratch_command(console, f"if umount {mount}; then echo NBSD_OK {stage}; "
+                                 f"else echo NBSD_FAILED {stage}; fi", deadline, stage)
+        status = re.findall(rb"^\r?NBSD_(OK|FAILED) " + stage.encode("ascii") + rb"\r?\n", trace, re.M)
+        if status != [b"OK"]:
+            teardown[stage] = "failed" if status == [b"FAILED"] else "invalid-result"
+            raise RuntimeError(f"NetBSD guest did not reach the scratch-{stage} stage")
+        teardown[stage] = "passed"
+
+
 def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progress: dict | None = None) -> dict:
     progress = {} if progress is None else progress
     name, sectors, machine, kernel, sha512 = _IMAGES[args.architecture]
@@ -397,6 +423,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
             base = _probe_native_base(console, min(deadline, monotonic() + 90), machine, progress)
         if data is not None:
             capacity = _prepare_guest_scratch(console, _scratch_device(trace, scratch_bytes), deadline, scratch_bytes, progress)
+            native_after = None
             if media_input is not None:
                 media_deadline = min(deadline, monotonic() + 90)
                 after = len(console.raw)
@@ -411,11 +438,12 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                     _wait_for_guest_stage(console, _MEDIA_STATUS, media_deadline, "media-mount", after=after))
                 if media_status[1] is None:
                     raise RuntimeError("NetBSD did not mount the selected toolchain media")
-                after = len(console.raw)
+                native_after = len(console.raw)
                 return_arg = " " + _scratch_device(trace, _RETURN_BYTES) if return_disk is not None else ""
                 console.serial.sendall(f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg}\r".encode("ascii"))
-                trace = _wait_for_guest_stage(console, _RUST_RESULT, deadline, "native-result", after=after,
-                                              observe=_native_stage_observer("NetBSD", console))
+                _wait_for_guest_stage(console, _RUST_RESULT, deadline, "native-result", after=native_after,
+                                      observe=_native_stage_observer("NetBSD", console))
+                trace = _clean_console(bytes(console.raw[native_after:]))
                 result = _RUST_RESULT.search(trace)
                 if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):
                     raise RuntimeError(f"NetBSD Rust toolchain did not pass: {(result[2] or b'identity').decode('ascii')}")
@@ -431,11 +459,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                     native = {**args.source_identity, "nativeBuildReceiptSha256": result[1].decode("ascii"),
                               "daemonSha256": result[2].decode("ascii")}
                     byte_count, return_digest = int(result[3]), result[4].decode("ascii")
-            after = len(console.raw)
-            unmount = b"umount /mnt/input && " if media_input is not None else b""
-            console.serial.sendall(unmount + b"umount /mnt && echo BSD_SCRATCH_UNMOUNTED\r")
-            console.wait_for_serial(re.compile(rb"^\r?BSD_SCRATCH_UNMOUNTED\r?\n", re.M),
-                                    monotonic() + 30, after=after)
+            _unmount_guest_scratch(console, deadline, native_after, progress)
             capacity["unmounted"] = True
         console.qmp("quit")
         if console.process.wait(timeout=10) != 0:
@@ -514,7 +538,7 @@ def _record_failure(directory: Path, failure: Exception, progress: dict | None =
         "scratchFormatted": (re.search(rb"^\r?NBSD_OK format\r?$", trace, re.M) is not None
                              or scratch is not None and scratch[1] is not None),
         "scratchStage": scratch_stage,
-        "scratchUnmounted": b"\nBSD_SCRATCH_UNMOUNTED\r\n" in raw,
+        "scratchUnmounted": progress.get("scratchTeardown", {}).get("unmount-scratch") == "passed",
         "rustStage": stages[-1].decode("ascii") if stages else None,
         "pkgsrcPackage": packages[-1].decode("ascii") if packages else None,
         "rustResult": (result[2] or b"passed").decode("ascii") if result is not None else None,
@@ -528,6 +552,8 @@ def _record_failure(directory: Path, failure: Exception, progress: dict | None =
     evidence_stage = failed_scratch_stage if failed_scratch_stage in _SCRATCH_STAGES else scratch_stage
     if evidence_stage is not None:
         receipt["scratchCommand"] = _scratch_serial_evidence(trace, evidence_stage)
+    if "scratchTeardown" in progress:
+        receipt["scratchTeardown"] = progress["scratchTeardown"]
     (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 

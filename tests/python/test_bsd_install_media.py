@@ -907,6 +907,122 @@ def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():
     assert _SCRATCH_OK.search(b"EMULEBB_NETBSD_SCRATCH_OK 15450674\r\n")[1] == b"15450674"
 
 
+@pytest.mark.parametrize("with_media", [True, False])
+def test_netbsd_unmount_waits_for_split_prompt_and_remaining_guest_time(monkeypatch, capsys, with_media):
+    raw = bytearray(b"NBSD-SCRATCH# /bin/sh /mnt/input/guest.sh\r\n")
+    native_after = len(raw) if with_media else None
+    sent = []
+    now = 100
+    chunks = []
+    if with_media:
+        chunks += [
+            (105, 0, b"EMULEBB_NETBSD_RUST_OK aarch64-unknown-netbsd\r\n"),
+            (119, 0, b"NBSD-SCRATCH#"), (122, 0, b" "),
+            (123, 1, b"\r\nNBSD_BEGIN unmount-media\r\n"),
+            (165, 1, b"private-media-output\r\nNBSD_OK unmount-media\r\nNBSD-SCRATCH# "),
+        ]
+    chunks += [
+        (166, 2 if with_media else 1, b"\r\nNBSD_BEGIN unmount-scratch\r\n"),
+        (212, 2 if with_media else 1, b"private-scratch-output\r\nNBSD_OK unmount-scratch\r\nNBSD-SCRATCH#"),
+        (218, 2 if with_media else 1, b" "),
+    ]
+    pending = iter(chunks)
+
+    def receive(_size):
+        nonlocal now
+        now, expected_sends, chunk = next(pending)
+        assert len(sent) == expected_sends
+        return chunk
+
+    serial = SimpleNamespace(sendall=sent.append, settimeout=lambda _: None, recv=receive)
+    console = SimpleNamespace(raw=raw, serial=serial, transcript=BytesIO())
+    console.wait_for_serial = openbsd_installer.InstallerConsole.wait_for_serial.__get__(console)
+    monkeypatch.setattr(netbsd_guest_boot, "monotonic", lambda: now)
+    monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
+    progress = {}
+    netbsd_guest_boot._unmount_guest_scratch(console, 240, native_after, progress)
+    assert now == 218
+    assert len(sent) == (2 if with_media else 1)
+    assert b"if umount /mnt;" in sent[-1]
+    if with_media:
+        assert b"if umount /mnt/input;" in sent[0]
+    assert progress["scratchTeardown"] == ({
+        "nativePromptSeen": True, "unmount-media": "passed", "unmount-scratch": "passed",
+    } if with_media else {"unmount-scratch": "passed"})
+    assert "private" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("result", "outcome"), [
+    (b"NBSD_FAILED unmount-media\r\n", "failed"),
+    (b"echo NBSD_OK unmount-media\r\nNBSD_OK unmount-scratch\r\n", "invalid-result"),
+    (b"NBSD_OK unmount-media\r\nNBSD_FAILED unmount-media\r\n", "invalid-result"),
+])
+def test_netbsd_unmount_rejects_failed_or_false_media_result(tmp_path, monkeypatch, result, outcome):
+    raw = bytearray(b"EMULEBB_NETBSD_RUST_OK aarch64-unknown-netbsd\r\nNBSD-SCRATCH# ")
+    sent = []
+    console = SimpleNamespace(raw=raw, serial=SimpleNamespace(sendall=sent.append))
+
+    def wait_for_serial(pattern, deadline, *, after):
+        assert deadline == 350
+        if sent:
+            assert len(sent) == 1
+            raw.extend(b"\r\nNBSD_BEGIN unmount-media\r\n/private/device\r\n" + result + b"NBSD-SCRATCH# ")
+        assert pattern.search(raw[after:])
+        return bytes(raw)
+
+    console.wait_for_serial = wait_for_serial
+    monkeypatch.setattr(netbsd_guest_boot, "monotonic", lambda: 100)
+    progress = {}
+    with pytest.raises(RuntimeError, match="scratch-unmount-media") as failure:
+        netbsd_guest_boot._unmount_guest_scratch(console, 350, 0, progress)
+    assert len(sent) == 1
+    (tmp_path / "serial.log").write_bytes(raw)
+    netbsd_guest_boot._record_failure(tmp_path, failure.value, progress)
+    contents = (tmp_path / "failure.json").read_text()
+    receipt = json.loads(contents)
+    assert receipt["failedGuestStage"] == "scratch-unmount-media"
+    assert receipt["scratchUnmounted"] is False
+    assert receipt["scratchTeardown"] == {"nativePromptSeen": True, "unmount-media": outcome}
+    assert "/private/device" not in contents
+
+
+def test_netbsd_unmount_does_not_mutate_without_a_fresh_native_prompt(monkeypatch):
+    sent = []
+    raw = bytearray(b"NBSD-SCRATCH# \r\n")
+    after = len(raw)
+    raw.extend(b"EMULEBB_NETBSD_RUST_OK aarch64-unknown-netbsd\r\nNBSD-SCRATCH#")
+
+    def wait_for_serial(pattern, deadline, *, after):
+        assert deadline == 350
+        assert pattern.search(raw[after:]) is None
+        raise TimeoutError()
+
+    console = SimpleNamespace(raw=raw, serial=SimpleNamespace(sendall=sent.append), wait_for_serial=wait_for_serial)
+    progress = {}
+    with pytest.raises(RuntimeError, match="native-return-prompt"):
+        netbsd_guest_boot._unmount_guest_scratch(console, 350, after, progress)
+    assert sent == []
+    assert progress["scratchTeardown"] == {"nativePromptSeen": False}
+
+
+def test_netbsd_unmount_hard_fails_an_explicit_scratch_error(monkeypatch):
+    sent = []
+    raw = bytearray(b"NBSD-SCRATCH# ")
+
+    def wait_for_serial(pattern, deadline, *, after):
+        raw.extend(b"\r\nNBSD_BEGIN unmount-scratch\r\nNBSD_FAILED unmount-scratch\r\nNBSD-SCRATCH# ")
+        assert pattern.search(raw[after:])
+        return bytes(raw)
+
+    console = SimpleNamespace(raw=raw, serial=SimpleNamespace(sendall=sent.append), wait_for_serial=wait_for_serial)
+    monkeypatch.setattr(netbsd_guest_boot, "monotonic", lambda: 100)
+    progress = {}
+    with pytest.raises(RuntimeError, match="scratch-unmount-scratch"):
+        netbsd_guest_boot._unmount_guest_scratch(console, 350, None, progress)
+    assert len(sent) == 1
+    assert progress["scratchTeardown"] == {"unmount-scratch": "failed"}
+
+
 def test_netbsd_scratch_failure_retains_only_closed_stage_and_format_progress(tmp_path):
     (tmp_path / "serial.log").write_bytes(
         b"NBSD_BEGIN format\r\nprivate format output\r\nNBSD_OK format\r\n"
