@@ -1093,6 +1093,103 @@ def test_lifecycle_uses_production_controls_and_persists_no_credentials(tmp_path
         assert peer.key not in path.read_text()
 
 
+@pytest.mark.parametrize(("visibility", "permission", "expected_start"), [
+    ("owned", "denied", True), ("delayed", "denied", True), ("recoverable", "denied", True),
+    ("foreign", "denied", False), ("foreign-focus", "denied", False), ("mixed", "denied", False),
+    ("locked", "denied", False), ("unconfirmed-launch", "denied", False),
+    ("unknown-keyguard", "denied", False),
+    ("owned", "granted", False), ("owned", "missing", False),
+    ("owned", "granted-after-start", True),
+])
+def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_controls_and_denial(
+        tmp_path, monkeypatch, visibility, permission, expected_start):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True, channel="stable")
+    stub_modern_qualification(monkeypatch)
+    peer.api = 36
+    admitted["origin"] = "github-actions"
+    notification = "android.permission.POST_NOTIFICATIONS"
+    after_revoke = False
+    primary_reads = 0
+    all_windows = False
+    recovery_count = 0
+    start_count = 0
+    permission_checks = []
+
+    def command(*arguments, **kwargs):
+        nonlocal after_revoke, primary_reads, all_windows, recovery_count, start_count
+        args = arguments[2:]
+        result = peer.command(*arguments, **kwargs)
+        if args == ("shell", "pm", "revoke", subject.APPLICATION_ID, notification):
+            assert not after_revoke
+            after_revoke = True
+        if args == ("shell", "pm", "grant", subject.APPLICATION_ID, notification):
+            after_revoke = False
+        if not after_revoke:
+            return result
+        if args[:3] == ("shell", "am", "start"):
+            assert "-S" not in args
+            return "Status: timeout\n" if visibility == "unconfirmed-launch" else "Status: ok\nprivate-launch-data"
+        if args[:3] == ("shell", "uiautomator", "dump"):
+            all_windows = "--windows" in args
+            if all_windows:
+                recovery_count += 1
+        if args[:2] == ("shell", "cat"):
+            owned = result.replace("<node ", '<node package="org.emulebb.android" ')
+            if all_windows:
+                if visibility == "foreign-focus":
+                    return ('<displays><display id="0"><window focused="true" type="TYPE_APPLICATION">'
+                            '<hierarchy><node package="synthetic.foreign"/></hierarchy>'
+                            '</window></display></displays>')
+                return ('<displays><display id="0"><window focused="true" type="TYPE_APPLICATION">'
+                        + owned.replace("<hierarchy>", '<hierarchy><node package="org.emulebb.android">')
+                               .replace("</hierarchy>", "</node></hierarchy>")
+                        + "</window></display></displays>")
+            primary_reads += 1
+            if visibility == "owned" or (visibility == "delayed" and primary_reads >= 3):
+                return owned
+            if visibility == "mixed":
+                return owned.replace("</hierarchy>", '<node package="synthetic.foreign"/></hierarchy>')
+            if visibility == "locked":
+                return ('<hierarchy><node package="com.android.systemui" '
+                        'resource-id="com.android.systemui:id/keyguard_root_view"/></hierarchy>')
+            return '<hierarchy><node package="synthetic.foreign" text="private-overlay"/></hierarchy>'
+        if args == ("shell", "dumpsys", "activity", "activities"):
+            activity = "synthetic.foreign/.Overlay" if visibility == "foreign" else subject.APPLICATION_ID + "/.MainActivity"
+            return f"topResumedActivity=ActivityRecord{{a u0 {activity} t1}}\n"
+        if args == ("shell", "dumpsys", "window", "windows"):
+            return f"Window #0 Window{{a u0 {subject.APPLICATION_ID}/{subject.APPLICATION_ID}.MainActivity}}:\n"
+        if args == ("shell", "dumpsys", "window", "policy"):
+            return "" if visibility == "unknown-keyguard" else "mKeyguardShowing=false\n"
+        if args == ("shell", "pidof", subject.APPLICATION_ID):
+            return "1234\n"
+        if args == ("shell", "dumpsys", "package", subject.APPLICATION_ID):
+            permission_checks.append(start_count)
+            granted = permission == "granted" or (permission == "granted-after-start" and start_count)
+            record = "" if permission == "missing" else f"        {notification}: granted={str(bool(granted)).lower()}\n"
+            return result + "    User 0: installed=true\n      runtime permissions:\n" + record
+        if args[:4] == ("shell", "input", "tap", "50"):
+            start_count += 1
+        return result
+
+    passed = expected_start and permission != "granted-after-start"
+    options = {"report_dir": tmp_path, "universal_api28": True, "peer_payload": {},
+               "rust_source": tmp_path, "adb": "adb", "child": {}, "qualify_file_links": True}
+    if passed:
+        result = subject.exercise(command, admitted, **options)
+        assert result["status"] == "passed"
+        assert permission_checks == [0, 1]
+    else:
+        with pytest.raises(RuntimeError):
+            subject.exercise(command, admitted, **options)
+        result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
+        assert result["failure"]["stage"] == "notification-denial"
+    assert result["runtimeExecution"] == "executed"
+    assert any(case["name"] == "notification-denied-service-start" for case in result["cases"]) is passed
+    assert start_count == int(expected_start)
+    assert bool(recovery_count) is (visibility in {"recoverable", "foreign-focus"})
+    assert "private-launch-data" not in json.dumps(result) and "private-overlay" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("details", ["Unknown command", "versionCode=41", "versionCode=42\nversionCode=43"])
 def test_guest_does_not_claim_install_identity_for_missing_wrong_or_ambiguous_version(tmp_path, monkeypatch, details):
     peer, admitted = guest(tmp_path, monkeypatch)
@@ -1329,18 +1426,22 @@ def test_other_adb_commands_keep_the_generic_failure_category(arguments):
     assert "private" not in str(failure)
 
 
-@pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
-@pytest.mark.parametrize("universal_api28", [False, True])
-def test_full_official_path_matches_source_owned_case_contract(tmp_path, monkeypatch, api, universal_api28):
+def stub_modern_qualification(monkeypatch):
     from emule_test_harness import android_apk_peer, rust_local_ed2k, rust_webui_live_proof
-    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=universal_api28)
-    peer.api = api
     digest = "d" * 64
     monkeypatch.setattr(android_apk_peer, "transfer_proof", lambda *args, **kwargs: {
         "status": "passed", "sha256": digest, "completedDeliverySurvivesRestart": True})
     monkeypatch.setattr(android_apk_peer, "guest_sha256", lambda *args: digest)
     monkeypatch.setattr(rust_local_ed2k, "request_json", lambda *args, **kwargs: {"data": [], "meta": {"hasMore": False, "nextCursor": None}})
     monkeypatch.setattr(rust_webui_live_proof, "run_file_link_browser_proof", lambda **kwargs: {"status": "passed"})
+
+
+@pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
+@pytest.mark.parametrize("universal_api28", [False, True])
+def test_full_official_path_matches_source_owned_case_contract(tmp_path, monkeypatch, api, universal_api28):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=universal_api28)
+    peer.api = api
+    stub_modern_qualification(monkeypatch)
     result = subject.exercise(peer.command, admitted, report_dir=tmp_path, peer_payload={},
                               rust_source=tmp_path, adb="adb", child={}, qualify_file_links=True,
                               universal_api28=universal_api28)

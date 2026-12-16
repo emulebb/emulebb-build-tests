@@ -659,6 +659,46 @@ def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, o
         recovery["appControlsReturned"] = True
 
 
+def _require_notifications_denied(shell) -> None:
+    from .android_apk_device import runtime_permission_granted
+
+    if runtime_permission_granted(shell("dumpsys", "package", APPLICATION_ID),
+                                  "android.permission.POST_NOTIFICATIONS", require_record=True):
+        raise RuntimeError("Android notification permission remained granted after revocation")
+
+
+def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenticated) -> None:
+    """Reacquire stopped, owned controls without repeating a service action."""
+    previous_fallback = ui.focused_window_fallback
+    ui.focused_window_fallback = False
+    ui.require_owned_hierarchy = True
+    try:
+        try:
+            ui.wait_state("Stopped", observe_only=True)
+        except DeviceUiUnavailable as error:
+            if (error.reason != "app-not-visible" or ui.hierarchy_owner != "other"
+                    or not isinstance(launch, str)
+                    or re.findall(r"(?m)^Status:\s*(ok|timeout|error)\s*$", launch) != ["ok"]):
+                raise
+            facts = _initial_visibility_facts(diagnostic_shell)
+            if any(facts.get(name) != value for name, value in (
+                ("resumed", "owned"), ("window", "present"), ("process", "present"), ("keyguard", "hidden"),
+            )):
+                raise
+            ui.focused_window_fallback = True
+            controls = ui.inspect()
+            if ui.hierarchy_owner != "owned" or controls.get("service_status", {}).get("text") != "Stopped":
+                raise
+        _require_notifications_denied(ui.shell)
+        ui.click("start_service")
+        ui.wait_state("Running")
+        authenticated()
+        _require_notifications_denied(ui.shell)
+    finally:
+        ui.require_owned_hierarchy = False
+        ui.focused_window_fallback = previous_fallback
+
+
 def wait_dpad_state(ui, expected, timeout=90):
     # MainActivity keeps the status above the TV's focusable controls in a
     # ScrollView. An owned lower viewport may omit it from the hierarchy.
@@ -721,6 +761,7 @@ class ProductionUi:
         self.pointer_scroll = None
         self.hierarchy_owner = None
         self.focused_window_fallback = False
+        self.require_owned_hierarchy = False
         self.focused_window_used = False
         self.focused_window_selection = "not-observed"
         self.focused_window_diagnostics = {}
@@ -852,7 +893,7 @@ class ProductionUi:
         return self._observe_hierarchy()[1]
 
     def _require_app(self, nodes):
-        if nodes:
+        if nodes and (not self.require_owned_hierarchy or self.hierarchy_owner == "owned"):
             return
         elements = self.elements()
         locked = any(node.get("resource-id") in {
@@ -1415,10 +1456,13 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             setup_stage = "notification-denial"
             shell("pm", "revoke", APPLICATION_ID, "android.permission.POST_NOTIFICATIONS")
             # Permission changes may terminate the activity's UID.
-            reopen()
-            click("start_service")
-            wait_state("Running")
-            authenticated()
+            launch = reopen()
+            if use_focused_window:
+                _start_after_notification_revoke(ui, diagnostic_shell, launch, authenticated)
+            else:
+                click("start_service")
+                wait_state("Running")
+                authenticated()
             passed("notification-denied-service-start")
             setup_stage = "notification-restoration"
             shell("pm", "grant", APPLICATION_ID, "android.permission.POST_NOTIFICATIONS")
