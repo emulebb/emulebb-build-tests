@@ -442,8 +442,12 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                 native_after = len(console.raw)
                 return_arg = " " + _scratch_device(trace, _RETURN_BYTES) if return_disk is not None else ""
                 console.serial.sendall(f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg}\r".encode("ascii"))
-                _wait_for_guest_stage(console, _RUST_RESULT, deadline, "native-result", after=native_after,
-                                      observe=_native_stage_observer("NetBSD", console))
+                _wait_for_guest_stage(
+                    console, _RUST_RESULT, deadline, "native-result", after=native_after,
+                    observe=_native_stage_observer(
+                        "NetBSD", console, netbsd_cargo=machine == "aarch64" and bool(args.source_inputs),
+                    ),
+                )
                 trace = _clean_console(bytes(console.raw[native_after:]))
                 result = _RUST_RESULT.search(trace)
                 if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):

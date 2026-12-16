@@ -51,6 +51,7 @@ _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([
 _CARGO_SAMPLE = re.compile(
     rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])\n"
 )
+_NETBSD_CARGO_SAMPLE = re.compile(rb"EMULEBB_NETBSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4})\n")
 _NATIVE_STAGE_MARKERS = {
     "OpenBSD": (
         (re.compile(rb"EMULEBB_OPENBSD_BUILD_STARTED\n"), "compile"),
@@ -151,8 +152,9 @@ def _cargo_sample(line: bytes) -> tuple[int, int, int, int] | None:
 class _NativeStageObserver:
     """Observe complete serial lines and report only fixed native stage labels."""
 
-    def __init__(self, guest: str, *, at_line_start: bool):
+    def __init__(self, guest: str, *, at_line_start: bool, netbsd_cargo: bool = False):
         self.guest = guest
+        self.netbsd_cargo = netbsd_cargo and guest == "NetBSD"
         self.partial = b""
         self.discard = not at_line_start
         self.reported: set[str] = set()
@@ -162,6 +164,10 @@ class _NativeStageObserver:
             artifacts, idle_seconds, workers, with_cpu_advance = sample
             print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
                   f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
+        if self.netbsd_cargo and "compile" in self.reported and "package" not in self.reported:
+            if match := _NETBSD_CARGO_SAMPLE.fullmatch(line):
+                artifacts, idle_seconds = map(int, match.groups())
+                print(f"NetBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output", flush=True)
         for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
             if label not in self.reported and pattern.fullmatch(line):
                 self.reported.add(label)
@@ -187,9 +193,10 @@ class _NativeStageObserver:
                 self.discard = True
 
 
-def _native_stage_observer(guest: str, console) -> _NativeStageObserver | None:
+def _native_stage_observer(guest: str, console, *, netbsd_cargo: bool = False) -> _NativeStageObserver | None:
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        return _NativeStageObserver(guest, at_line_start=not console.raw or console.raw.endswith(b"\n"))
+        return _NativeStageObserver(guest, at_line_start=not console.raw or console.raw.endswith(b"\n"),
+                                    netbsd_cargo=netbsd_cargo)
     return None
 
 
