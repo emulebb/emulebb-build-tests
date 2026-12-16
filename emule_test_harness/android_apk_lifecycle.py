@@ -49,7 +49,11 @@ TRANSFER_FAILURE_PHASES = frozenset({
     "server-inventory", "allocate-owned-loopback-endpoint", "server-create", "created-configuration-admission",
     "directed-connect", "connect-acknowledgement", "ready", "owned-server-disable-precondition", "owned-server-disable",
     "owned-disabled-row-verification", "preexisting-server-configuration-preservation")})
-ADB_OPERATIONS = frozenset({"shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys", "binary-read", "push", "forward", "install", "device-command"})
+ADB_OPERATIONS = frozenset({
+    "shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys",
+    "shell-wm-size", "shell-ui-snapshot-cleanup", "shell-uiautomator-dump", "binary-read", "push", "forward",
+    "install", "device-command",
+})
 ADB_REASONS = frozenset({
     "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
     "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
@@ -238,7 +242,18 @@ def ui_elements(xml: str) -> list[dict[str, str]]:
     return [dict(node.attrib) for node in _ui_tree(xml).iter("node")]
 
 
-def _focused_app_hierarchy(xml: str, *, require_service_status: bool) -> tuple[str | None, str]:
+_NON_APPLICATION_WINDOW_TYPES = {
+    "TYPE_INPUT_METHOD": "input-method",
+    "TYPE_SYSTEM": "system",
+    "TYPE_ACCESSIBILITY_OVERLAY": "accessibility-overlay",
+    "TYPE_SPLIT_SCREEN_DIVIDER": "split-screen-divider",
+    "TYPE_MAGNIFICATION_OVERLAY": "magnification-overlay",
+    "TYPE_WINDOW_CONTROL": "window-control",
+}
+
+
+def _focused_app_hierarchy(xml: str, *, require_service_status: bool,
+                           window_diagnostics: dict[str, str] | None = None) -> tuple[str | None, str]:
     """Return only an admitted hierarchy and a fixed selection outcome."""
     tree = _ui_tree(xml)
     if tree.tag != "displays":
@@ -252,7 +267,10 @@ def _focused_app_hierarchy(xml: str, *, require_service_status: bool) -> tuple[s
     focused = [window for window in windows if window.get("focused") == "true"]
     if len(focused) != 1:
         return None, "focus-missing" if not focused else "focus-ambiguous"
-    if focused[0].get("type") != "TYPE_APPLICATION":
+    window_type = focused[0].get("type")
+    if window_type != "TYPE_APPLICATION":
+        if window_diagnostics is not None:
+            window_diagnostics["windowType"] = _NON_APPLICATION_WINDOW_TYPES.get(window_type or "", "unknown")
         return None, "focus-not-application"
     hierarchies = focused[0].findall("hierarchy")
     if len(hierarchies) != 1 or len(hierarchies[0].findall("node")) != 1:
@@ -705,6 +723,7 @@ class ProductionUi:
         self.focused_window_fallback = False
         self.focused_window_used = False
         self.focused_window_selection = "not-observed"
+        self.focused_window_diagnostics = {}
         self.exercise_apk36_recovery = exercise_apk36_recovery
 
     def shell(self, *args):
@@ -754,10 +773,12 @@ class ProductionUi:
         if allow_focused_window and self.focused_window_fallback and self.hierarchy_owner == "other":
             # Preserve a safe outcome even when the dump or parser raises.
             self.focused_window_selection = "dump-unavailable"
+            self.focused_window_diagnostics = {}
             windows = self._hierarchy(all_windows=True)
             self.focused_window_selection = "dump-invalid"
             selected, self.focused_window_selection = _focused_app_hierarchy(
                 windows, require_service_status=not self.focused_window_used,
+                window_diagnostics=self.focused_window_diagnostics,
             )
             if selected is not None:
                 self.hierarchy_owner = "owned"
@@ -1325,6 +1346,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
                     recovery["focusedWindowFallback"] = {
                         "selection": ui.focused_window_selection,
                         "defaultDisplayFocus": _default_display_focus(diagnostic_shell),
+                        **ui.focused_window_diagnostics,
                     }
                 result["initialVisibilityRecovery"] = recovery
         setup_stage = "read-api-key"

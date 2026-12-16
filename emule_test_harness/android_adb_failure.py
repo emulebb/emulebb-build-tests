@@ -26,6 +26,15 @@ class AdbOperationFailure(RuntimeError):
                      ("shell", "sh"): "shell-script", ("shell", "input"): "shell-input",
                      ("shell", "dumpsys"): "shell-dumpsys", ("exec-out", "cat"): "binary-read"}.get(tuple(arguments[:2]))
         operation = operation or {"push": "push", "forward": "forward", "install": "install"}.get(arguments[0], "device-command")
+        command = tuple(arguments[:3])
+        if command == ("shell", "wm", "size") and len(arguments) == 3:
+            operation = "shell-wm-size"
+        elif (command == ("shell", "rm", "-f") and len(arguments) == 4
+              and isinstance(arguments[3], str)
+              and re.fullmatch(r"/data/local/tmp/emulebb-apk-ui-[0-9a-f]{32}\.xml", arguments[3])):
+            operation = "shell-ui-snapshot-cleanup"
+        elif command == ("shell", "uiautomator", "dump"):
+            operation = "shell-uiautomator-dump"
         reason = "unclassified-command-failure"
         if output_bound:
             reason = "output-bound-exceeded"

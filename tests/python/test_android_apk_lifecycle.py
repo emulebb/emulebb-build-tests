@@ -57,6 +57,26 @@ def test_focused_app_selection_rejects_unsafe_windows(fault, reason):
     assert subject._focused_app_hierarchy(xml, require_service_status=True) == (None, reason)
 
 
+@pytest.mark.parametrize(("window_type", "expected"), [
+    ("TYPE_INPUT_METHOD", "input-method"),
+    ("TYPE_SYSTEM", "system"),
+    ("TYPE_ACCESSIBILITY_OVERLAY", "accessibility-overlay"),
+    ("TYPE_MAGNIFICATION_OVERLAY", "magnification-overlay"),
+    ("TYPE_SPLIT_SCREEN_DIVIDER", "split-screen-divider"),
+    ("TYPE_WINDOW_CONTROL", "window-control"),
+    ("synthetic-private/path", "unknown"),
+    ("", "unknown"),
+])
+def test_focused_window_rejection_records_type_without_accepting_its_controls(window_type, expected):
+    xml = focused_windows(app_control("service_status", "synthetic-private-control"), window_type=window_type)
+    xml = xml.replace("<window ", '<window title="synthetic-private-window" ')
+    details = {}
+    assert subject._focused_app_hierarchy(xml, require_service_status=True, window_diagnostics=details) == (
+        None, "focus-not-application",
+    )
+    assert details == {"windowType": expected}
+
+
 @pytest.mark.parametrize("xml, error", [("<displays>", "malformed"), ("<hierarchy/>", "unexpected root"),
                                       ("x" * 65537, "inspection bound")],
                          ids=["malformed", "incorrect-root", "oversized"])
@@ -333,7 +353,10 @@ def test_focused_window_recovery_only_admits_hosted_api36_release_builds(
     assert "synthetic.private" not in json.dumps(result)
     recovery = result["initialVisibilityRecovery"]
     if selection is not None:
-        assert recovery["focusedWindowFallback"] == {"defaultDisplayFocus": "other", "selection": selection}
+        expected = {"defaultDisplayFocus": "other", "selection": selection}
+        if selection == "focus-not-application":
+            expected["windowType"] = "system"
+        assert recovery["focusedWindowFallback"] == expected
     else:
         assert "focusedWindowFallback" not in recovery
     if selection == "accepted":
@@ -1245,18 +1268,22 @@ def test_real_intent_dispatch_requires_user_start_and_explicit_browser_confirmat
     assert peer.key not in (tmp_path / "apk-lifecycle.json").read_text()
 
 
-@pytest.mark.parametrize(("stage", "operation", "service_running"), [
-    ("file-link-stop-request", ("shell", "wm", "size"), True),
-    ("file-link-stop-observe", ("shell", "uiautomator", "dump"), False),
-    ("file-link-resolve-activity", ("shell", "cmd", "package", "resolve-activity"), False),
+@pytest.mark.parametrize(("stage", "operation", "service_running", "projected_operation"), [
+    ("file-link-stop-request", ("shell", "wm", "size"), True, "shell-wm-size"),
+    ("file-link-stop-observe", ("shell", "wm", "size"), False, "shell-wm-size"),
+    ("file-link-stop-observe", ("shell", "rm", "-f"), False, "shell-ui-snapshot-cleanup"),
+    ("file-link-stop-observe", ("shell", "uiautomator", "dump"), False, "shell-uiautomator-dump"),
+    ("file-link-resolve-activity", ("shell", "cmd", "package", "resolve-activity"), False, "device-command"),
 ])
-def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkeypatch, stage, operation, service_running):
+def test_file_link_preflight_retains_the_failed_operation_stage(
+        tmp_path, monkeypatch, stage, operation, service_running, projected_operation):
     from emule_test_harness import rust_local_ed2k
 
     peer, admitted = guest(tmp_path, monkeypatch)
-    peer.api = 33
+    peer.api = 32
     file_link_started = False
     failures = 0
+    failed_path = None
     private = "synthetic-private-output ed2k://fixture /private/android/path"
 
     def downloads(*args, **kwargs):
@@ -1265,10 +1292,11 @@ def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkey
         return {"data": [], "meta": {"hasMore": False, "nextCursor": None}}
 
     def command(*arguments, **kwargs):
-        nonlocal failures
+        nonlocal failures, failed_path
         args = arguments[2:]
         if file_link_started and not failures and peer.running is service_running and args[:len(operation)] == operation:
             failures += 1
+            failed_path = next((argument for argument in args if argument.startswith("/data/local/tmp/")), None)
             raise AdbOperationFailure(args, exit_code=1, stderr=private, message="Owned Android ADB command failed")
         return peer.command(*arguments, **kwargs)
 
@@ -1281,10 +1309,24 @@ def test_file_link_preflight_retains_the_failed_operation_stage(tmp_path, monkey
     assert failures == 1
     assert failure["stage"] == stage and stage in subject.APK_LIFECYCLE_STAGES
     assert failure["code"] == "adb-command-failed"
-    assert failure["adb"] == {"exitCategory": "nonzero", "operation": "device-command",
+    assert failure["adb"] == {"exitCategory": "nonzero", "operation": projected_operation,
                               "reason": "unclassified-command-failure"}
     assert not any(args[2:5] == ("shell", "am", "start") and "-d" in args for args in peer.calls)
     assert all(value not in raw for value in private.split())
+    assert failed_path is None or failed_path not in raw
+
+
+@pytest.mark.parametrize("arguments", [
+    ("shell", "wm", "size", "320x240"),
+    ("shell", "rm", "-f", "/data/local/tmp/synthetic-private.xml"),
+    ("shell", "uiautomator", "events"),
+])
+def test_other_adb_commands_keep_the_generic_failure_category(arguments):
+    failure = AdbOperationFailure(arguments, exit_code=1, stderr="private native output")
+    assert failure.safe_failure == {
+        "operation": "device-command", "reason": "unclassified-command-failure", "exitCode": 1,
+    }
+    assert "private" not in str(failure)
 
 
 @pytest.mark.parametrize("api", [31, 32, 33, 34, 35, 36, 37])
