@@ -1,10 +1,32 @@
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
+
 import json
 import re
 from pathlib import Path
 
 import yaml
+
+
+def test_fast_harness_ci_deduplicates_only_delivery_branch_pushes() -> None:
+    workflow = Path(__file__).resolve().parents[2] / ".github/workflows/fast-harness-ci.yml"
+    triggers = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["on"]
+    assert set(triggers) == {"push", "pull_request", "workflow_dispatch"}
+    assert set(triggers["push"]) == {"branches-ignore", "tags"}
+    assert triggers["push"]["tags"] == ["**"]
+
+    ignores = triggers["push"]["branches-ignore"]
+    assert ignores == ["stale/**", "**-delivery"]
+    # Both filters use GitHub's ** wildcard, which includes slash.
+    for branch in (
+        "stale/distribution-phase-4-full-history",
+        "fix/distribution-phase-4-bsd-failure-sample-delivery",
+        "feature/release/companion-delivery",
+    ):
+        assert any(fnmatchcase(branch, pattern) for pattern in ignores)
+    for branch in ("main", "fix/distribution-phase-4-bsd-failure-sample", "feature/release-delivery-scratch"):
+        assert not any(fnmatchcase(branch, pattern) for pattern in ignores)
 
 
 def test_fast_harness_ci_pins_companions_for_contract_tests() -> None:
