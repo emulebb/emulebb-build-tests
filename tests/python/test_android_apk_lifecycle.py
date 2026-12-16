@@ -57,6 +57,26 @@ def test_focused_app_selection_rejects_unsafe_windows(fault, reason):
     assert subject._focused_app_hierarchy(xml, require_service_status=True) == (None, reason)
 
 
+@pytest.mark.parametrize(("window_type", "expected"), [
+    ("TYPE_INPUT_METHOD", "input-method"),
+    ("TYPE_SYSTEM", "system"),
+    ("TYPE_ACCESSIBILITY_OVERLAY", "accessibility-overlay"),
+    ("TYPE_MAGNIFICATION_OVERLAY", "magnification-overlay"),
+    ("TYPE_SPLIT_SCREEN_DIVIDER", "split-screen-divider"),
+    ("TYPE_WINDOW_CONTROL", "window-control"),
+    ("synthetic-private/path", "unknown"),
+    ("", "unknown"),
+])
+def test_focused_window_rejection_records_type_without_accepting_its_controls(window_type, expected):
+    xml = focused_windows(app_control("service_status", "synthetic-private-control"), window_type=window_type)
+    xml = xml.replace("<window ", '<window title="synthetic-private-window" ')
+    details = {}
+    assert subject._focused_app_hierarchy(xml, require_service_status=True, window_diagnostics=details) == (
+        None, "focus-not-application",
+    )
+    assert details == {"windowType": expected}
+
+
 @pytest.mark.parametrize("xml, error", [("<displays>", "malformed"), ("<hierarchy/>", "unexpected root"),
                                       ("x" * 65537, "inspection bound")],
                          ids=["malformed", "incorrect-root", "oversized"])
@@ -333,7 +353,10 @@ def test_focused_window_recovery_only_admits_hosted_api36_release_builds(
     assert "synthetic.private" not in json.dumps(result)
     recovery = result["initialVisibilityRecovery"]
     if selection is not None:
-        assert recovery["focusedWindowFallback"] == {"defaultDisplayFocus": "other", "selection": selection}
+        expected = {"defaultDisplayFocus": "other", "selection": selection}
+        if selection == "focus-not-application":
+            expected["windowType"] = "system"
+        assert recovery["focusedWindowFallback"] == expected
     else:
         assert "focusedWindowFallback" not in recovery
     if selection == "accepted":
