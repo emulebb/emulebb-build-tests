@@ -19,13 +19,13 @@ jobs:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout test harness
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repos/emulebb-build-tests
 
       - &checkout-tooling
         name: Checkout tooling docs
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
           # Keep the beta API contract aligned with the tested Rust revision.
@@ -34,7 +34,7 @@ jobs:
 
       - &checkout-rust
         name: Checkout Rust client
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-rust
           ref: 744731e0f9f00dc0bb3ea032b7de1d5752b2118d
@@ -42,12 +42,12 @@ jobs:
 
       - &setup-python
         name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.3"
 
       - name: Install preflight dependencies
-        run: python -m pip install PyYAML==6.0.3 pytest==9.1.1
+        run: python -m pip install PyYAML==6.0.5 pytest==9.2.0
 
       - name: Check Rust OpenAPI metadata drift
         working-directory: repos/emulebb-build-tests
@@ -81,12 +81,12 @@ jobs:
           - windows-2022
     steps:
       - name: Checkout test harness
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repos/emulebb-build-tests
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.3"
 
@@ -114,33 +114,33 @@ jobs:
 
     steps:
       - name: Checkout test harness
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repos/emulebb-build-tests
 
       - name: Checkout app source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb
           ref: main
           path: workspaces/workspace/app/emulebb-main
 
       - name: Checkout stock source authority
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: irwir/eMule
           ref: ac3d52eafd88e9f6d9e0c2204c6dbead18db750b
           path: repos/emule-stock
 
       - name: Checkout stock instrumented authority
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb
           ref: c547b7cf2b6b59d971600111e425330ec8d2944d
           path: workspaces/workspace/app/emulebb-community-baseline
 
       - name: Checkout current upstream aMule
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: amule-org/amule
           path: repos/amule
@@ -148,7 +148,7 @@ jobs:
       - *checkout-tooling
 
       - name: Checkout build tooling
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
           ref: 988b3e4f61eeec8bde68089a695ac2ef3c7e6d9f
@@ -157,7 +157,7 @@ jobs:
       - *checkout-rust
 
       - name: Checkout the managed ed2k-server fork
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/ed2k-server
           path: repos/ed2k-server
@@ -166,7 +166,7 @@ jobs:
       # MiniUPnP source from repos/third_party/emulebb-miniupnp/miniupnpc, so the
       # Rust cargo integration tests need that third-party source materialized.
       - name: Checkout MiniUPnP third-party source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-miniupnp
           ref: miniupnpc-master-emule
@@ -175,7 +175,7 @@ jobs:
       # Cargo integration tests compile the PCP/NAT-PMP sys crate from the
       # workspace-owned native source tree at this canonical path.
       - name: Checkout PCP/NAT-PMP third-party source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-libpcpnatpmp
           ref: a6e787f837e507336a8774522c33b54264ef4a4b
