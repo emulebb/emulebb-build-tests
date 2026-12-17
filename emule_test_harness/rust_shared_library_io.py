@@ -1373,6 +1373,29 @@ class _MissingHashingOverlap(RuntimeError):
     """The complete transfer lifecycle passed without concurrent hashing."""
 
 
+def require_low_resource_activation_server(native, base_url: str, expected: dict) -> dict:
+    """Require the same single enabled static loopback endpoint around restart."""
+    servers = rust_rest_contract.iter_servers(
+        lambda path: native.request_document(base_url, "GET", "/api/v1" + path, API_KEY),
+    )
+    rows = list(islice(servers, 2))
+    if (len(rows) != 1 or rows[0].get("address") != COUPLED_P2P_IP
+            or rows[0].get("static") is not True or rows[0].get("enabled") is not True
+            or any(rows[0].get(key) != expected.get(key) for key in ("id", "address", "port"))):
+        raise RuntimeError("Low-resource transport requires the same single enabled static loopback server")
+    return {key: rows[0][key] for key in ("id", "address", "port", "static", "enabled")}
+
+
+def reactivate_low_resource_receiver(native, base_url: str, evidence: dict) -> None:
+    """Restore public eD2K transport only after the local activation fixture checks out."""
+    evidence["activationServerAfterRestart"] = require_low_resource_activation_server(
+        native, base_url, evidence["activationServer"],
+    )
+    acknowledgement = native.request_json(base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+    rust_openapi_responses.validate_openapi_schema_component_payload("ServerConnectAcknowledgement", acknowledgement)
+    evidence["networkActivationAfterRestart"] = acknowledgement
+
+
 def verify_coupled_watcher(
     *, run_root: Path, watch_root: Path, profile_dir: Path,
     observe: Callable[[], dict[str, object]], timeout_seconds: float,
@@ -1513,10 +1536,20 @@ def run_coupled_reload(
         ports.add(source_rest)
         server_port = native._available_unique_port(ports, host=ip)
         evidence["networkActivation"] = {}
+        server_settings = {"address": ip, "port": server_port}
+        if low_resource_restart is not None:
+            # The loopback endpoint deliberately refuses connections. A static
+            # fixture survives the product's persisted non-static dead-server
+            # retirement so the receiver can explicitly reconnect after restart.
+            server_settings.update(static=True, enabled=True)
         for label, url in (("source", source_client.base_url.removesuffix("/api/v1")),
                            ("receiver", base_url)):
-            native.request_json(url, "POST", "/api/v1/servers", API_KEY,
-                                {"address": ip, "port": server_port}, expected_statuses=(201,))
+            created = native.request_json(url, "POST", "/api/v1/servers", API_KEY,
+                                          server_settings, expected_statuses=(201,))
+            if low_resource_restart is not None and label == "receiver":
+                evidence["activationServer"] = require_low_resource_activation_server(
+                    native, url, {**server_settings, "id": created.get("id")},
+                )
             activated = native.request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
             evidence["networkActivation"][label] = activated
             rust_openapi_responses.validate_openapi_schema(openapi, acknowledgement_schema, activated)
@@ -5065,7 +5098,7 @@ def run_low_resource_campaign(
             raise RuntimeError("Receiver restart changed the persisted verified partial")
         transfer["partialAfterRestart"] = after
         stage("transfer-resume")
-        native.request_json(base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+        reactivate_low_resource_receiver(native, base_url, transfer)
         native._start_parallel_job(base_url, job_id, transfer["startAttempts"], api_key=API_KEY)
         return client, sampler
 

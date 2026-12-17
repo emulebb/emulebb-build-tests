@@ -123,8 +123,13 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("fault", [None, "activation", "no-hashing", "no-byte-growth", "budget", "scan", "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown"])
-def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(monkeypatch, tmp_path, fault):
+@pytest.mark.parametrize(("fault", "low_resource"), [
+    (fault, False) for fault in (None, "activation", "no-hashing", "no-byte-growth", "budget", "scan",
+                                 "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown")
+] + [(None, True), ("disabled-after-restart", True)])
+def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(
+    monkeypatch, tmp_path, fault, low_resource,
+):
     native_owner = subject._native_transfer_harness()
     state = {"parts": 0, "removed": False}
     file_hash, job_id = "31" * 16, "100001"
@@ -147,6 +152,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     monkeypatch.setattr(subject, "choose_loopback_port", lambda: 53002)
     ports = iter((53000, 53001, 53003))
     activated = set()
+    connect_calls, server_reads = [], []
     resources = {"active": 1, "preparing": 0, "waiting": 100,
                  "concurrency": {"mode": "automatic", "configuredLimit": None, "target": 16, "burstActive": 0},
                  "residentMemory": {"usedBytes": 128 * 1024 * 1024 + 1 if fault == "budget" else 4096,
@@ -156,10 +162,14 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert key == subject.API_KEY
         if method == "POST":
             if path == "/api/v1/servers":
-                assert body == {"address": "127.0.0.1", "port": 53003}
+                expected_settings = {"address": "127.0.0.1", "port": 53003}
+                if low_resource:
+                    expected_settings.update(static=True, enabled=True)
+                assert body == expected_settings
                 return {"id": "1"}
             if path == "/api/v1/servers/operations/connect":
                 activated.add(url)
+                connect_calls.append(url)
                 return {"operationQueued": fault != "activation", "connected": False,
                         "connecting": True, "currentServer": None, "ed2kIdState": "unknown",
                         "serverCount": 1}
@@ -181,6 +191,11 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     def request_document(url, method, path, key, body=None, **kwargs):
         if method == "GET":
             assert url == "http://receiver" and key == subject.API_KEY
+            if low_resource and path == "/api/v1/servers?limit=200":
+                server_reads.append(path)
+                return {"data": [{"id": "1", "address": "127.0.0.1", "port": 53003, "static": True,
+                                  "enabled": fault != "disabled-after-restart" or len(server_reads) == 1}],
+                        "meta": {"hasMore": False, "nextCursor": None}}
             parsed = urlsplit(path)
             assert parsed.path == "/api/v1/library/files"
             query = parse_qs(parsed.query)
@@ -257,14 +272,21 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert state["parts"] > 0 and started == [job_id]
         mutations.append("after-payload-progress")
 
+    def restart(**arguments):
+        assert arguments["job_id"] == job_id and arguments["file_hash"] == file_hash
+        subject.reactivate_low_resource_receiver(native, "http://receiver", evidence)
+        state["parts"] = 3
+        return receiver, sample
+
     def run():
         return subject.run_coupled_reload(
             paths=SimpleNamespace(rust_repo=tmp_path), run_root=tmp_path, profile_dir=profile,
             client=receiver, process=object(), sampler=sample, evidence=evidence,
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
-            watch_root=tmp_path if fault is None else None,
+            watch_root=tmp_path if fault is None and not low_resource else None,
             reload_args={"label": "onePercentMutation", "timeout_seconds": 60.0, "poll_seconds": 2.0},
+            require_hashing_overlap=not low_resource, low_resource_restart=restart if low_resource else None,
         )
     if fault:
         expected_error = (jsonschema.ValidationError if fault == "activation" else
@@ -272,6 +294,9 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         with pytest.raises(expected_error):
             run()
         assert evidence["status"] == "failed"
+        if fault == "disabled-after-restart":
+            assert len(server_reads) == 2 and connect_calls == ["http://source", "http://receiver"]
+            assert "networkActivationAfterRestart" not in evidence
         if fault in {"cleanup", "library-presence"}:
             assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": fault == "library-presence",
                                                "outputExists": fault == "cleanup"}
@@ -280,6 +305,12 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             assert evidence["activeHashObservations"] == (0 if fault == "no-hashing" else 2)
             assert evidence["baselineRestored"]["ok"] and evidence["sourceShutdown"]["exitCode"] == 0
             assert evidence["delivery"]["ownership"] == "owned"
+    elif low_resource:
+        assert run() == {}
+        assert evidence["activationServer"] == evidence["activationServerAfterRestart"]
+        assert len(server_reads) == 2 and connect_calls == ["http://source", "http://receiver", "http://receiver"]
+        assert evidence["networkActivationAfterRestart"]["operationQueued"] is True
+        assert evidence["delivery"]["verifiedSha256"] == "a" * 64 and evidence["baselineRestored"]["ok"]
     else:
         assert run()["label"] == "onePercentMutation"
         assert evidence["status"] == "passed" and evidence["ok"]
