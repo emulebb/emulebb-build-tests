@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_replay import Input
+from . import portable_i686_tools
 from .rust_local_ed2k import file_sha256
 
 
@@ -76,6 +77,23 @@ I686_IDS = {
     "genericpath-module.txt": "GENERIC.TXT", "filter-proof.py": "FILTER.PY",
     "python-license.txt": "PYTHON.LIC", "inputs.json": "INPUTS.JSN",
 }
+I686_TOOL_TEMPLATE = "b11c32d6771392edcb7a011402d5ab503fc74560055191fe1b7a354642a3e1a9"
+I686_TOOL_INPUTS = "25c2630fb036c50542897f664c722c8a5bf26f77f8eb9ccf0090bbecd1cfe42a"
+
+
+def _i686_offline_tools(files: dict[str, Path], pins: dict, roots: list[Path]) -> None:
+    deps = portable_i686_tools.verified_debs(pins, *roots)
+    runner = files["runner.py"]
+    original = runner.read_bytes()
+    anchor = b"    prepare_guest(pins, work)\n"
+    preflight = (b"    from runpy import run_path\n"
+                 b'    require(sha(MEDIA / "offline-tools.py") == pins["mediaFiles"]["offline-tools.py"], "Offline tool setup changed")\n'
+                 b'    run_path(str(MEDIA / "offline-tools.py"))["prepare_offline_tools"](MEDIA, pins)\n')
+    if original.count(anchor) != 1 or preflight in original:
+        raise ValueError("The retained i686 launcher needs one unmodified tool setup call")
+    runner.write_bytes(original.replace(anchor, preflight + anchor, 1))
+    files.update({f"debs/{path.name}": path for path in deps.values()})
+    files["offline-tools.py"] = Path(portable_i686_tools.__file__)
 
 
 class _HashWriter:
@@ -231,6 +249,10 @@ def _rebind(
         meta.write_bytes(contents)
         inventory = "files"
     hashes = {name: file_sha256(path) for name, path in files.items()}
+    if target == "i686" and "offline-tools.py" in files and any(
+        hashes[f"debs/{row['file']}"] != row["sha256"] for row in pins["nativeTools"]
+    ):
+        raise ValueError("A retained i686 tool package changed during media staging")
     updated[inventory] = {name: digest for name, digest in hashes.items() if name not in CLOUD_MEMBERS}
     inputs_file = directory / "inputs.json"
     inputs_file.write_text(json.dumps(updated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -261,7 +283,15 @@ def _assemble(
             iso_directories[directory] = iso_path
         for index, (name, source) in enumerate(sorted(files.items())):
             relative = PurePosixPath(name)
-            primary = I686_IDS.get(name) if target == "i686" else f"F{index:07d}.BIN"
+            if target == "i686":
+                if name == "offline-tools.py":
+                    primary = "OFFLINE.PY"
+                elif relative.parent == PurePosixPath("debs"):
+                    primary = f"D{index:07d}.DEB"
+                else:
+                    primary = I686_IDS[name]
+            else:
+                primary = f"F{index:07d}.BIN"
             iso_path = f"{iso_directories[relative.parent]}/{primary};1"
             options = {"joliet_path": "/" + name} if use_joliet else {}
             disc.add_file(str(source), iso_path=iso_path, rr_name=relative.name, **options)
@@ -290,7 +320,7 @@ def _local_cidata_volume(args: argparse.Namespace, output: Path, workspace: Path
     inputs = [Path(item[0]) for item in (
         args.package, args.rust_git, args.harness_git, args.template, args.template_inputs, args.contract,
     )]
-    return local_media_volume(output, workspace, reports, [*inputs, *sidecars])
+    return local_media_volume(output, workspace, reports, [*inputs, *sidecars, *(args.i686_native_tools or ())])
 
 
 def main() -> None:
@@ -301,6 +331,8 @@ def main() -> None:
     for flag in ("template", "template-inputs", "contract"):
         parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--native-debs", type=Path, help="Pinned Ubuntu tool closure for the checked-in IBM Z template")
+    parser.add_argument("--i686-native-tools", type=Path, nargs=2, metavar=("ARCHIVES", "PERL_SUPPLEMENT"),
+                        help="Retained signed Bookworm i386 archives for a local single-transfer replay")
     parser.add_argument("--hosted-run", action="store_true", help="Require provenance from this exact GitHub Actions attempt")
     parser.add_argument("--local-single-transfer", action="store_true",
                         help="Select the nonpublishing restart diagnostic on PPC64LE or i686")
@@ -318,6 +350,9 @@ def main() -> None:
         or os.environ.get("GITHUB_ACTIONS") == "true"
     ):
         parser.error("The single-transfer diagnostic requires local PPC64LE or i686 and the exact contract")
+    if args.i686_native_tools and (args.target != "i686" or not args.local_single_transfer or not args.template
+            or not args.template_inputs or args.template[1] != I686_TOOL_TEMPLATE or args.template_inputs[1] != I686_TOOL_INPUTS):
+        parser.error("Offline i686 tools require the local single-transfer replay and its exact retained tool template")
     fresh_s390x = args.target == "s390x" and args.native_debs is not None and args.contract is not None
     retained = args.template is not None and args.template_inputs is not None
     if fresh_s390x:
@@ -368,6 +403,9 @@ def _prepare_media(args: argparse.Namespace, output: Path, receipt: Path, fresh_
             files["contract.yaml"] = contract.path
             pins.update(toolingSha=archive["source"]["emulebbTooling"]["commit"], openApiSha256=contract.digest)
             template_identity.update(smokeScope="single-transfer", openApiSha256=contract.digest)
+        if args.i686_native_tools:
+            _i686_offline_tools(files, pins, args.i686_native_tools)
+            template_identity["offlineTools"] = "debian-bookworm-i386"
         hashes = _rebind(args.target, files, pins, package, manifest, sbom, rust_git, harness_git,
                          source=args.source_sha, harness=args.harness_sha, archive=archive, directory=directory)
         staged = directory / "fixture.iso"
