@@ -427,6 +427,7 @@ def prepare_fixture(
     *,
     allow_non_ssd: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC,
+    observe_progress: Callable[[int], object] | None = None,
 ) -> dict[str, object]:
     """Create or resume the owned synthetic library; never removes user data."""
 
@@ -502,6 +503,8 @@ def prepare_fixture(
             print(
                 f"prepared {created + reused:,}/{spec.file_count:,} files", flush=True
             )
+            if observe_progress is not None:
+                observe_progress(created + reused)
     validation = validate_fixture(paths.fixture_root, spec)
     if not validation["ok"]:
         raise RuntimeError(f"fixture validation failed: {validation}")
@@ -4864,8 +4867,22 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         # this campaign qualifies resource limits and correctness, not SSD speed.
         controller = _load_psutil().Process(os.getpid())
         result["controllerMemory"] = {"beforePreparationWorkingSetBytes": int(controller.memory_info().rss)}
-        result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
+
+        def record_preparation_memory(phase: str, count: int) -> dict:
+            counters = rust_cgroup_budget.sample_memory_pressure()
+            if counters:
+                evidence = {"phase": phase, "preparedFiles": count, "counters": counters}
+                print("fixtureMemory: " + json.dumps(evidence, sort_keys=True), flush=True)
+            return counters
+
+        result["preparation"] = prepare_fixture(
+            paths, allow_non_ssd=True, spec=spec,
+            observe_progress=lambda count: record_preparation_memory("writing", count),
+        )
         result["controllerMemory"]["afterPreparationWorkingSetBytes"] = int(controller.memory_info().rss)
+        checkpoint = record_preparation_memory("before-campaign", spec.file_count)
+        if checkpoint:
+            result["controllerMemory"]["cgroupBeforeCampaign"] = checkpoint
         campaign_args = build_parser().parse_args(["run", "--allow-non-ssd"])
         report_path, report = run_campaign(
             paths, campaign_args, spec=spec, memory_bytes=memory_bytes,

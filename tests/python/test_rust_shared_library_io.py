@@ -390,6 +390,33 @@ def cgroup_files(tmp_path):
     return root, membership
 
 
+def test_cgroup_memory_pressure_continues_without_optional_kernel_files(tmp_path):
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {}
+    (tmp_path / "memory.current").write_text("481000000\n", encoding="ascii")
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {"memory.current": 481000000}
+
+
+def test_cgroup_memory_pressure_keeps_only_bounded_allowlisted_counters(tmp_path):
+    (tmp_path / "memory.current").write_text("-1\n", encoding="ascii")
+    (tmp_path / "memory.peak").write_text("18446744073709551616\n", encoding="ascii")
+    (tmp_path / "memory.stat").write_text(
+        "anon 56\nfile 321\nkernel 28\nfile_dirty 67\nfile_writeback 3\nslab_reclaimable 10\n"
+        "excluded 12\nslab number\n", encoding="ascii",
+    )
+    (tmp_path / "memory.events").write_text("max 3\noom 1\noom_kill 0\noom_group_kill 0\nexcluded 12\n", encoding="ascii")
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {
+        "memory.stat": {"anon": 56, "file": 321, "kernel": 28, "file_dirty": 67, "file_writeback": 3,
+                        "slab_reclaimable": 10},
+        "memory.events": {"max": 3, "oom": 1, "oom_kill": 0, "oom_group_kill": 0},
+    }
+
+
+def test_cgroup_memory_pressure_does_not_report_truncated_or_non_ascii_files(tmp_path):
+    (tmp_path / "memory.stat").write_bytes(b"anon 12\n" + b"unknown 1\n" * 2000)
+    (tmp_path / "memory.events").write_bytes(b"oom 0\n\xff")
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {}
+
+
 def test_cgroup_budget_requires_kernel_membership_and_reads_the_actual_limits(tmp_path):
     root, membership = cgroup_files(tmp_path)
     value = cgroup_budget.sample_budget(root=root, membership=membership)
@@ -2129,7 +2156,7 @@ def test_dynamic_reload_checkpoints_running_progress(
 @pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight",
                                    "preparation-oom", "campaign-failure"])
 def test_container_campaign_measures_preparation_and_requires_campaign_acceptance(
-    tmp_path, monkeypatch, fault, library_files, larger_host, persistence_policy,
+    tmp_path, monkeypatch, capsys, fault, library_files, larger_host, persistence_policy,
 ):
     from emule_test_harness import build_provenance
 
@@ -2182,11 +2209,13 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         def __exit__(self, *args): pass
         def communicate(self): return b"", b""
     monkeypatch.setattr(subject.subprocess, "Popen", lambda *a, **k: Process())
-    def prepare(paths, *, allow_non_ssd, spec):
+    monkeypatch.setattr(cgroup_budget, "sample_memory_pressure", lambda: {"memory.current": 200})
+    def prepare(paths, *, allow_non_ssd, spec, observe_progress):
         assert spec == expected_spec
         stages.append("prepare")
         assert allow_non_ssd and paths.staged_executable.is_file()
         assert paths.scenario_root.is_relative_to(native)
+        observe_progress(1000)
         if fault == "preparation-oom":
             (root / "memory.events").write_text("oom 1\noom_kill 1\noom_group_kill 0\n")
         return {"status": "prepared"}
@@ -2240,6 +2269,16 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         assert result["status"] == ("passed" if fault == "none" else "failed")
         assert stages == ["verify", "extract", "preflight", "prepare", "campaign"]
     retained = json.loads((args.report_root / "container-result.json").read_text())
+    memory_samples = [json.loads(line.removeprefix("fixtureMemory: "))
+                      for line in capsys.readouterr().out.splitlines() if line.startswith("fixtureMemory: ")]
+    if "prepare" in stages:
+        assert memory_samples == [
+            {"phase": "writing", "preparedFiles": 1000, "counters": {"memory.current": 200}},
+            {"phase": "before-campaign", "preparedFiles": library_files, "counters": {"memory.current": 200}},
+        ]
+        assert retained["controllerMemory"]["cgroupBeforeCampaign"] == {"memory.current": 200}
+    else:
+        assert memory_samples == []
     assert retained["status"] == ("passed" if fault == "none" else "failed")
     assert retained["acceptance"]["ok"] is (fault == "none")
     assert retained["capacityTarget"] == {"libraryFiles": library_files, "memoryBytes": expected_memory, "retainedJobs": 100_000}

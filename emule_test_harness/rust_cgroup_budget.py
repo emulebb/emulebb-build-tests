@@ -6,6 +6,45 @@ import os
 from pathlib import Path
 
 
+_MAX_MEMORY_SAMPLE_BYTES = 16 * 1024
+_MEMORY_COUNTERS = {
+    "memory.stat": {"anon", "file", "kernel", "file_dirty", "file_writeback", "slab", "slab_reclaimable"},
+    "memory.events": {"max", "oom", "oom_kill", "oom_group_kill"},
+}
+
+
+def _read_memory_sample(path: Path) -> str:
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(_MAX_MEMORY_SAMPLE_BYTES + 1)
+        if len(data) <= _MAX_MEMORY_SAMPLE_BYTES:
+            return data.decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def sample_memory_pressure(*, root: Path = Path("/sys/fs/cgroup")) -> dict[str, int | dict[str, int]]:
+    """Read only selected counters from an already admitted campaign cgroup."""
+    sample = {}
+    for filename in ("memory.current", "memory.peak"):
+        value = _read_memory_sample(root / filename)
+        if value.isdecimal() and len(value) <= 20 and int(value) < 2**64:
+            sample[filename] = int(value)
+    for filename, allowed in _MEMORY_COUNTERS.items():
+        counters = {}
+        for line in _read_memory_sample(root / filename).splitlines():
+            fields = line.split()
+            if len(fields) != 2 or fields[0] not in allowed:
+                continue
+            name, value = fields
+            if value.isdecimal() and len(value) <= 20 and int(value) < 2**64:
+                counters[name] = int(value)
+        if counters:
+            sample[filename] = counters
+    return sample
+
+
 def _number(value: str) -> int:
     number = int(value)
     if number < 0:
