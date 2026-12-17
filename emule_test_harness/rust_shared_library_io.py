@@ -62,6 +62,7 @@ FIXTURE_SCHEMA = fixture.FIXTURE_SCHEMA
 API_KEY = "rust-shared-library-io-local-only-key"
 COUPLED_P2P_IP = "127.0.0.1"
 COUPLED_KAD_PORT = 20020
+COUPLED_SCAN_POLL_SECONDS = 0.25
 PERSISTENCE_POLICY_ENV = "EMULEBB_PERSISTENCE_QUALIFICATION"
 PERSISTENCE_POLICIES = ("adaptive", "fixed", "scaled-bytes", "candidate-eight")
 PERSISTENCE_TRACE_TARGET = "transfer_persistence"
@@ -1428,8 +1429,11 @@ def run_coupled_reload(
     upload_poller = None
     read_attempts: list[dict] = []
     start_attempts: list[dict] = []
+    # A warm, small mutation can hash between the normal scan polls.
+    coupled_poll_seconds = min(float(reload_args["poll_seconds"]), COUPLED_SCAN_POLL_SECONDS)
     evidence.update(status="running", readAttempts=read_attempts, startAttempts=start_attempts,
-                    observations=[], overlapObservations=0)
+                    observations=[], overlapObservations=0, activeHashObservations=0,
+                    scanPollSeconds=coupled_poll_seconds)
 
     def remaining() -> float:
         value = deadline - time.monotonic()
@@ -1579,6 +1583,7 @@ def run_coupled_reload(
                         if traversed_pages:
                             evidence["libraryPaging"]["duringHashing"] += 1
             if observed["activeHashCount"] > 0:
+                evidence["activeHashObservations"] += 1
                 if previous_hashing_bytes is not None and observed["presentBytes"] > previous_hashing_bytes:
                     evidence["overlapObservations"] += 1
                 previous_hashing_bytes = observed["presentBytes"]
@@ -1606,7 +1611,8 @@ def run_coupled_reload(
             reload_args = {**reload_args, "completion_logs": (profile_dir, reload_log_offsets(profile_dir))}
         client.request("POST", "/library/scan", {})
         changed = wait_for_reload(client=client, process=process, sampler=sampler,
-                                  **{**reload_args, "timeout_seconds": remaining()}, observe=observe)
+                                  **{**reload_args, "timeout_seconds": remaining(),
+                                     "poll_seconds": coupled_poll_seconds}, observe=observe)
         evidence["mutationScan"] = changed
         rust_local_ed2k.wait_for(
             lambda: True if observe({})["state"] == "completed" else None,

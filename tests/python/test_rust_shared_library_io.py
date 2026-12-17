@@ -233,6 +233,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
 
     def reload(**kwargs):
         assert mutations == ["after-payload-progress"]
+        assert kwargs["poll_seconds"] == subject.COUPLED_SCAN_POLL_SECONDS
         if fault == "scan":
             raise RuntimeError("scan failure")
         for _ in range(2):
@@ -262,7 +263,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
             watch_root=tmp_path if fault is None else None,
-            reload_args={"label": "onePercentMutation", "timeout_seconds": 60.0},
+            reload_args={"label": "onePercentMutation", "timeout_seconds": 60.0, "poll_seconds": 2.0},
         )
     if fault:
         expected_error = (jsonschema.ValidationError if fault == "activation" else
@@ -274,12 +275,15 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": fault == "library-presence",
                                                "outputExists": fault == "cleanup"}
         if fault in {"no-hashing", "no-byte-growth"}:
+            assert evidence["overlapObservations"] == 0
+            assert evidence["activeHashObservations"] == (0 if fault == "no-hashing" else 2)
             assert evidence["baselineRestored"]["ok"] and evidence["sourceShutdown"]["exitCode"] == 0
             assert evidence["delivery"]["ownership"] == "owned"
     else:
         assert run()["label"] == "onePercentMutation"
         assert evidence["status"] == "passed" and evidence["ok"]
         assert evidence["overlapObservations"] == 1
+        assert evidence["activeHashObservations"] == 2
         assert evidence["libraryPaging"]["completedTraversals"] >= 1
         assert paging_cursors[:2] == [None, "next"]
         assert evidence["delivery"]["verifiedSha256"] == "a" * 64
