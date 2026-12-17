@@ -201,7 +201,7 @@ def staged_amule(tmp_path: Path, monkeypatch):
         assert repo == amule_repo
         return {
             ("config", "--local", "--get", "remote.origin.url"): multi_client.AMULE_SOURCE_URL,
-            ("rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"): "b" * 40,
+            ("ls-remote", "--exit-code", multi_client.AMULE_SOURCE_URL, "HEAD"): f"{'b' * 40}\tHEAD",
         }[args]
 
     monkeypatch.setattr(multi_client, "_git_repo_value", git_value)
@@ -246,7 +246,7 @@ def test_resolve_amule_client_rejects_unverified_stage(staged_amule, name, tampe
     assert error in available.reason
 
 
-def test_resolve_amule_client_honors_verified_run_pin(staged_amule) -> None:
+def test_resolve_amule_client_rejects_a_stale_explicit_run_pin(staged_amule) -> None:
     workspace, output_root, stage, receipt = staged_amule
     receipt["revision"] = "a" * 40
     (stage / "amule-build.json").write_text(json.dumps(receipt), encoding="utf-8")
@@ -258,9 +258,8 @@ def test_resolve_amule_client_honors_verified_run_pin(staged_amule) -> None:
 
     assert unpinned.available is False
     assert "does not match selected upstream" in unpinned.reason
-    assert pinned.available is True
-    assert pinned.source_revision == "a" * 40
-    assert pinned.gui_executable == stage / "amule.exe"
+    assert pinned.available is False
+    assert "does not match current official upstream" in pinned.reason
 
 
 def test_resolve_amule_client_checks_overrides_against_receipt(staged_amule) -> None:

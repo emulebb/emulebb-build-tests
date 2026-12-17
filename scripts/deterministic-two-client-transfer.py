@@ -4422,6 +4422,17 @@ def main(argv: list[str] | None = None) -> int:
             observe_native_server_size_boundary(paths, args, profile_seed_dir, p2p_address, report["checks"])
             report["status"] = "passed"
             return 0
+        amule_availability = None
+        if args.client2_identity == "amule":
+            current_phase = "verify_amule_source"
+            amule_availability = resolve_client2_availability(
+                paths.workspace_root, args.configuration, args.client2_app_exe,
+                args.client2_identity, args.client2_control_exe,
+                amule_revision=args.amule_revision,
+                amule_require_gui=verify_amule_browse and verify_reverse_browse,
+            )
+            if not amule_availability.available:
+                raise RuntimeError(f"Could not verify the aMule reference client: {amule_availability.reason}")
         if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback:
             if args.p2p_bind_interface_name or args.p2p_bind_interface_address:
                 raise ValueError(
@@ -4531,6 +4542,7 @@ def main(argv: list[str] | None = None) -> int:
             windows_client_address=server_connect_address,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
+            allow_historical=args.client2_identity == "stock_emule",
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
@@ -5039,7 +5051,7 @@ def main(argv: list[str] | None = None) -> int:
                 [],
                 client2_identity.profile_id,
             )
-        client2_availability = resolve_client2_availability(
+        client2_availability = amule_availability or resolve_client2_availability(
             paths.workspace_root,
             args.configuration,
             args.client2_app_exe,
