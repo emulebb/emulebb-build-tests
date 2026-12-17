@@ -9,11 +9,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
 from .loongarch_replay_media import FIXTURE_SCHEMA, GUEST_FILES
-from .paths import get_workspace_output_root
+from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _archive, _hosted_workflow
 from .portable_guest_replay import Input
 from .rust_local_ed2k import file_sha256
@@ -31,7 +32,8 @@ def _git(directory: Path, *args: str) -> str:
 def _capsule(repo: Path, revision: str, output: Path, scratch: Path) -> None:
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None or _git(repo, "rev-parse", f"{revision}^{{commit}}") != revision:
         raise ValueError("Each source capsule requires an exact full Git commit SHA")
-    bare = scratch / output.name.removesuffix(".tar.gz")
+    compressed = output.name.endswith(".tar.gz")
+    bare = scratch / output.name.removesuffix(".tar.gz" if compressed else ".tar")
     _git(scratch, "init", "--quiet", "--bare", "--template=", "--initial-branch=fixture", str(bare))
     # A local fetch copies the selected commit and tree without copying checkout
     # metadata, remote credentials, or dirty files from the source repository.
@@ -39,8 +41,32 @@ def _capsule(repo: Path, revision: str, output: Path, scratch: Path) -> None:
          "--depth=1", repo.as_uri(), f"{revision}:refs/heads/fixture")
     if _git(bare, "rev-parse", "HEAD") != revision or _git(bare, "rev-list", "--count", "HEAD") != "1":
         raise ValueError("Source capsule differs from the selected one-commit snapshot")
-    with tarfile.open(output, "x:gz") as archive:
+    with tarfile.open(output, "x:gz" if compressed else "x") as archive:
         archive.add(bare, arcname=".")
+
+
+def _source_capsule_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(description="Archive one exact commit as a bare, shallow guest source capsule.")
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    workspace = get_required_emule_workspace_root().resolve(strict=True)
+    root = get_workspace_output_root().resolve(strict=True)
+    repo, output = args.repo.resolve(strict=True), args.output.resolve()
+    if (not any(repo.is_relative_to(workspace / boundary) for boundary in ("repos", "workspaces"))
+            or not output.is_relative_to(root) or output.exists() or not output.parent.is_dir()
+            or not output.name.endswith((".tar.gz", ".tar"))):
+        parser.error("Select a managed repo and a fresh .tar.gz or .tar under the workspace output root")
+    try:
+        with TemporaryDirectory(dir=output.parent, prefix="exact-source-capsule-") as temporary:
+            directory = Path(temporary)
+            capsule = directory / output.name
+            _capsule(repo, args.revision, capsule, directory)
+            os.link(capsule, output)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        parser.error(str(error))
+    print(f"{file_sha256(output)}  {output}")
 
 
 def stage_fixture(args: argparse.Namespace) -> dict:
@@ -94,7 +120,10 @@ def stage_fixture(args: argparse.Namespace) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["source-capsule"]:
+        _source_capsule_command(sys.argv[2:])
+        return
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use source-capsule --help to archive an exact source commit.")
     for flag in ("package", "contract", "tools-iso"):
         parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"), required=True)
     for flag in ("manifest-sha256", "source-sha", "harness-sha"):

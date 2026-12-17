@@ -4,6 +4,7 @@ import json
 import pytest
 
 from emule_test_harness import portable_cidata_media as media
+from emule_test_harness.mechanical_guest_volume import LEASE_NAME
 
 
 def _pin(path, data):
@@ -18,6 +19,48 @@ def test_local_single_transfer_rebind_changes_only_the_verified_launcher_argumen
     for invalid in (b"missing invocation", runner * 2, diagnostic):
         with pytest.raises(ValueError, match="one unmodified"):
             media.local_single_transfer_runner(invalid)
+
+
+@pytest.mark.parametrize("fault", [None, "dependency", "outside-input", "outside-output", "leased"])
+def test_local_cidata_guards_inputs_and_stages_under_the_selected_volume(monkeypatch, tmp_path, fault):
+    workspace, reports, volume = [tmp_path / name for name in ("workspace", "reports", "mechanical")]
+    for directory in (workspace, reports, volume):
+        directory.mkdir()
+    monkeypatch.setattr(media, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(media, "get_workspace_output_root", lambda: reports)
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(media, "find_spec", lambda name: None if fault == "dependency" else object())
+    package = reports / "emulebb-rust-v0.1.1-linux-ppc64le-gnu.tar.zst"
+    package.touch()
+    package.with_name(package.name + ".manifest.json").touch()
+    package.with_name(package.name.removesuffix(".tar.zst") + ".sbom.spdx.json").touch()
+    exact_input = (tmp_path if fault == "outside-input" else reports) / "fixture"
+    exact_input.touch()
+    iso = (reports if fault == "outside-output" else volume) / "diagnostic.iso"
+    receipt = reports / "receipt.json"
+    argv = ["portable_cidata_media", "ppc64le", "--local-single-transfer", "--source-sha", "a" * 40, "--harness-sha",
+            "b" * 40, "--manifest-sha256", "d" * 64, "--output", str(iso), "--receipt", str(receipt)]
+    for flag in ("package", "rust-git", "harness-git", "template", "template-inputs", "contract"):
+        argv.extend((f"--{flag}", str(package if flag == "package" else exact_input), "b" * 64))
+    monkeypatch.setattr("sys.argv", argv)
+    seen = []
+
+    def prepare(_args, output, result, fresh_s390x):
+        assert (volume / LEASE_NAME).is_dir()
+        seen.append((output, result, fresh_s390x))
+
+    monkeypatch.setattr(media, "_prepare_media", prepare)
+    if fault == "leased":
+        (volume / LEASE_NAME).mkdir()
+    if fault is None:
+        media.main()
+        assert seen == [(iso, receipt, False)]
+    else:
+        with pytest.raises(SystemExit):
+            media.main()
+        assert not seen
+    assert (volume / LEASE_NAME).exists() is (fault == "leased")
 
 
 @pytest.mark.parametrize("bad", ["../outside", "debs/..", "debs/file:stream", "inputs.json", "user-data"])

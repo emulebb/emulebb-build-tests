@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import hashlib
+from importlib.util import find_spec
 from io import BytesIO
 import json
 import os
@@ -11,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 from tempfile import TemporaryDirectory
 
+from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_replay import Input
 from .rust_local_ed2k import file_sha256
@@ -277,6 +280,26 @@ def _assemble(
         disc.close()
 
 
+def _local_cidata_volume(args: argparse.Namespace, output: Path, workspace: Path, reports: Path) -> Path:
+    """Keep a local diagnostic ISO and its staging on the selected leased disk."""
+    if find_spec("pycdlib") is None:
+        raise ValueError("Local CIDATA media requires the workspace's pinned pycdlib package")
+    volume = configured_volume(required=True)
+    assert volume is not None
+    if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume) or not output.is_relative_to(volume)):
+        raise ValueError("Put the diagnostic ISO on the selected mechanical volume outside sources")
+    package = Path(args.package[0]).resolve(strict=True)
+    sidecars = [package.with_name(package.name + ".manifest.json"),
+                package.with_name(package.name.removesuffix(".tar.zst") + ".sbom.spdx.json")]
+    inputs = [Path(item[0]) for item in (
+        args.package, args.rust_git, args.harness_git, args.template, args.template_inputs, args.contract,
+    )]
+    if any(not (path.is_relative_to(volume) or path.is_relative_to(reports))
+           for path in (item.resolve(strict=True) for item in [*inputs, *sidecars])):
+        raise ValueError("Keep CIDATA inputs on the selected volume or under the managed output root")
+    return volume
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=CIDATA_TARGETS)
@@ -315,10 +338,22 @@ def main() -> None:
     if (output.suffix != ".iso" or output.is_relative_to(workspace) or not receipt.is_relative_to(reports)
             or output == receipt or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))):
         parser.error("Use a fresh ISO outside sources and a fresh receipt under the workspace output root")
-    package, rust_git, harness_git = Input.read(args.package), Input.read(args.rust_git), Input.read(args.harness_git)
-    workflow = _hosted_workflow() if args.hosted_run else None
     if args.channel == "stable" and not args.hosted_run:
         parser.error("Stable portable replay requires the exact hosted release workflow")
+    try:
+        volume = _local_cidata_volume(args, output, workspace, reports) if args.local_single_transfer else None
+        with mechanical_volume_lease(volume) if volume is not None else nullcontext():
+            _prepare_media(args, output, receipt, fresh_s390x)
+    except (OSError, RuntimeError, ValueError) as error:
+        if not args.local_single_transfer:
+            raise
+        parser.error(str(error))
+    print(receipt)
+
+
+def _prepare_media(args: argparse.Namespace, output: Path, receipt: Path, fresh_s390x: bool) -> None:
+    package, rust_git, harness_git = Input.read(args.package), Input.read(args.rust_git), Input.read(args.harness_git)
+    workflow = _hosted_workflow() if args.hosted_run else None
     archive, manifest, sbom = _archive(args.target, package, args.manifest_sha256, args.source_sha, workflow, args.channel)
     with TemporaryDirectory(dir=output.parent, prefix="portable-replay-") as scratch:
         directory = Path(scratch)
@@ -353,7 +388,6 @@ def main() -> None:
                    "members": hashes, "runtimeExecuted": False, "publicationEligible": False},
                   stream, indent=2, sort_keys=True)
         stream.write("\n")
-    print(receipt)
 
 
 if __name__ == "__main__":
