@@ -28,6 +28,19 @@ def configured_volume(*, required: bool = False) -> Path | None:
     return volume
 
 
+def local_media_volume(destination: Path, workspace: Path, output: Path, inputs: list[Path]) -> Path:
+    """Select one local media volume with no inputs on another mechanical disk."""
+    volume = configured_volume(required=True)
+    assert volume is not None
+    if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume)
+            or not destination.is_relative_to(volume)):
+        raise ValueError("Put the diagnostic media on the selected mechanical volume outside sources")
+    if any(not (path.is_relative_to(volume) or path.is_relative_to(output))
+           for path in (item.resolve(strict=True) for item in inputs)):
+        raise ValueError("Keep media inputs on the selected volume or under the managed output root")
+    return volume
+
+
 @contextmanager
 def mechanical_volume_lease(volume: Path) -> Iterator[Path]:
     """Hold the disk until the scope exits normally.

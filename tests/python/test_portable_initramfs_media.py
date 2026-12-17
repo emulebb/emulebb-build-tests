@@ -5,6 +5,8 @@ import stat
 import pytest
 
 from emule_test_harness import portable_initramfs_media as media
+from emule_test_harness.mechanical_guest_volume import LEASE_NAME
+from emule_test_harness.portable_guest_replay import _readonly_image
 
 
 SOURCE = "2" * 40
@@ -140,6 +142,59 @@ def test_local_diagnostic_rebinds_the_verified_runner_and_contract(prepared, tmp
     assert b'"--local-portable-single-transfer"' not in original[media.PREFIX + runner][1]
     assert emitted[media.PREFIX + "contract.yaml"][1] == contract.path.read_bytes()
     assert receipt["members"][runner] == digest(emitted[media.PREFIX + runner][1])
+
+
+@pytest.mark.parametrize("fault", ("", "missing-profile-pin", "wrong-kernel", "used-disk"))
+def test_local_stage_pairs_signed_kernel_with_pristine_profile(prepared, monkeypatch, tmp_path, fault):
+    target, template, fixture, package, manifest, rust, harness = prepared
+    pristine = b"pristine profile"
+    document = json.loads(fixture.path.read_bytes())
+    if fault != "missing-profile-pin":
+        document.update(profileDiskSha256=digest(pristine), profileDiskBytes=len(pristine))
+    fixture = pin(fixture.path, json.dumps(document).encode())
+    boot = {
+        "schema": f"emulebb.{target}.media-preflight/1", "status": "passed", "origin": "github-actions",
+        "runtimeExecuted": False, "publicationEligible": False, "firmwareSha256": "f" * 64,
+        "kernelSha256": ("b" if fault == "wrong-kernel" else "a") * 64,
+    }
+    boot = pin(tmp_path / "signed-media.json", json.dumps(boot).encode())
+    image = pin(tmp_path / "qemu-img.exe", b"pinned qemu-img")
+    contract = pin(tmp_path / "current.yaml", b"candidate contract")
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    output, profile = volume / "local.cpio", volume / "profile.qcow2"
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    started = []
+
+    def create(command, **_options):
+        assert (volume / LEASE_NAME).is_dir()
+        assert command[1:5] == ["create", "-q", "-f", "qcow2"] and command[-1] == "8G"
+        staged = profile.parent / command[-2]
+        staged.write_bytes(b"running disk use" if fault == "used-disk" else pristine)
+        started.append(staged)
+
+    monkeypatch.setattr(media.subprocess, "run", create)
+    monkeypatch.setattr(media, "_cold_check", lambda _image, path: {
+        "commandExit": 0, "check-errors": int(path not in started),
+    })
+    args = (target, [template, fixture, package, rust, harness], manifest, SOURCE, HARNESS,
+            output, profile, contract, image, boot, tmp_path / "sources", tmp_path)
+    if fault:
+        with pytest.raises(ValueError, match={
+            "missing-profile-pin": "independently pin", "wrong-kernel": "confirm the exact fixture kernel",
+            "used-disk": "differs from the independently pinned pristine disk",
+        }[fault]):
+            media._seal_local_media(*args)
+        assert bool(started) is (fault == "used-disk")
+        assert not output.exists() and not profile.exists()
+    else:
+        receipt = media._seal_local_media(*args)
+        assert receipt["profileDiskSha256"] == digest(pristine)
+        assert receipt["profileDiskBytes"] == len(pristine)
+        assert receipt["signedBootReceiptSha256"] == boot.digest
+        assert receipt.get("firmwareSha256") == ("f" * 64 if target == "riscv64" else None)
+        assert profile.read_bytes() == pristine and _readonly_image(profile) and output.is_file()
+        assert not (volume / LEASE_NAME).exists()
 
 
 def test_rejects_parent_traversal_and_truncated_newc_entry(tmp_path):

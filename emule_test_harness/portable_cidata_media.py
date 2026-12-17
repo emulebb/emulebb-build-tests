@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 from tempfile import TemporaryDirectory
 
-from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_replay import Input
 from .rust_local_ed2k import file_sha256
@@ -284,20 +284,13 @@ def _local_cidata_volume(args: argparse.Namespace, output: Path, workspace: Path
     """Keep a local diagnostic ISO and its staging on the selected leased disk."""
     if find_spec("pycdlib") is None:
         raise ValueError("Local CIDATA media requires the workspace's pinned pycdlib package")
-    volume = configured_volume(required=True)
-    assert volume is not None
-    if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume) or not output.is_relative_to(volume)):
-        raise ValueError("Put the diagnostic ISO on the selected mechanical volume outside sources")
     package = Path(args.package[0]).resolve(strict=True)
     sidecars = [package.with_name(package.name + ".manifest.json"),
                 package.with_name(package.name.removesuffix(".tar.zst") + ".sbom.spdx.json")]
     inputs = [Path(item[0]) for item in (
         args.package, args.rust_git, args.harness_git, args.template, args.template_inputs, args.contract,
     )]
-    if any(not (path.is_relative_to(volume) or path.is_relative_to(reports))
-           for path in (item.resolve(strict=True) for item in [*inputs, *sidecars])):
-        raise ValueError("Keep CIDATA inputs on the selected volume or under the managed output root")
-    return volume
+    return local_media_volume(output, workspace, reports, [*inputs, *sidecars])
 
 
 def main() -> None:

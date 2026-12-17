@@ -10,12 +10,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
+from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _archive, local_single_transfer_runner
-from .portable_guest_replay import Input
+from .portable_guest_replay import Input, _cold_check, _pinned_document
 from .rust_local_ed2k import file_sha256
 
 TARGETS = ("armv7", "riscv64")
@@ -258,6 +260,64 @@ def seal_initramfs(
     }
 
 
+def _seal_local_media(
+    target: str, pins: list[Input], manifest_sha: str, source_sha: str, harness_sha: str,
+    output: Path, profile: Path, contract: Input, image: Input, signed_boot: Input,
+    workspace: Path, reports: Path,
+) -> dict:
+    package = pins[2].path
+    sidecars = [package.with_name(package.name + ".manifest.json"),
+                package.with_name(package.name.removesuffix(".tar.zst") + ".sbom.spdx.json")]
+    volume = local_media_volume(output, workspace, reports, [
+        *(pin.path for pin in (*pins, contract, image, signed_boot)), *sidecars,
+    ])
+    if not profile.is_relative_to(volume) or profile.suffix != ".qcow2" or not profile.parent.is_dir():
+        raise ValueError("Put the fresh .qcow2 profile disk on the selected mechanical volume")
+    if image.path.stem.lower() != "qemu-img":
+        raise ValueError("The local profile disk requires a pinned qemu-img")
+    with mechanical_volume_lease(volume) as lease:
+        if output.exists() or profile.exists():
+            raise FileExistsError("Use fresh initramfs and profile disk paths")
+        fixture = _pinned_document(pins[1])
+        _layout(target, fixture)
+        profile_sha, profile_size = fixture.get("profileDiskSha256"), fixture.get("profileDiskBytes")
+        if re.fullmatch(SHA256, str(profile_sha)) is None or type(profile_size) is not int or profile_size <= 0:
+            raise ValueError("The historical fixture must independently pin the pristine profile disk bytes")
+        boot = _pinned_document(signed_boot)
+        if (boot.get("schema") != f"emulebb.{target}.media-preflight/1" or boot.get("status") != "passed"
+                or boot.get("origin") != "github-actions" or boot.get("runtimeExecuted") is not False
+                or boot.get("publicationEligible") is not False
+                or boot.get("kernelSha256") != fixture["bootImageSha256"]):
+            raise ValueError("Signed media preflight must confirm the exact fixture kernel")
+        firmware_sha = boot.get("firmwareSha256")
+        if target == "riscv64" and re.fullmatch(SHA256, str(firmware_sha)) is None:
+            raise ValueError("RISC-V signed media preflight must pin the exact OpenSBI firmware")
+        image.verify()
+        with TemporaryDirectory(prefix="initramfs-local-media-", dir=lease) as scratch:
+            staged_profile = Path(scratch) / "profile.qcow2"
+            staged_initrd = Path(scratch) / "guest.cpio"
+            subprocess.run(
+                [str(image.path), "create", "-q", "-f", "qcow2", str(staged_profile), "8G"],
+                capture_output=True, timeout=90, check=True,
+            )
+            disk_check = _cold_check(image.path, staged_profile)
+            if disk_check.get("commandExit") != 0 or disk_check.get("check-errors") != 0:
+                raise ValueError("Cold check of the fresh profile disk failed")
+            if staged_profile.stat().st_size != profile_size or file_sha256(staged_profile) != profile_sha:
+                raise ValueError("Generated profile disk differs from the independently pinned pristine disk")
+            media = seal_initramfs(
+                target, *pins[:3], manifest_sha, *pins[3:], source_sha=source_sha, harness_sha=harness_sha,
+                output=staged_initrd, local_contract=contract,
+            )
+            os.link(staged_profile, profile)
+            staged_profile.unlink()
+            profile.chmod(stat.S_IREAD if os.name == "nt" else 0o444)
+            os.link(staged_initrd, output)
+    return {**media, "profileDiskSha256": profile_sha, "profileDiskBytes": profile_size,
+            "signedBootReceiptSha256": signed_boot.digest,
+            **({"firmwareSha256": firmware_sha} if target == "riscv64" else {})}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
@@ -269,6 +329,9 @@ def main() -> None:
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--local-single-transfer-contract", nargs=2, metavar=("PATH", "SHA256"),
                         help="Select a nonpublishing single-transfer replay with this exact OpenAPI contract")
+    parser.add_argument("--local-qemu-img", nargs=2, metavar=("PATH", "SHA256"))
+    parser.add_argument("--local-profile-disk", type=Path)
+    parser.add_argument("--local-signed-boot-receipt", nargs=2, metavar=("PATH", "SHA256"))
     args = parser.parse_args()
     output, receipt = args.output.resolve(), args.receipt.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
@@ -276,21 +339,38 @@ def main() -> None:
     if (output.suffix != ".cpio" or output.is_relative_to(workspace) or not receipt.is_relative_to(reports)
             or output == receipt or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))):
         parser.error("Use a fresh .cpio outside sources and a fresh receipt under the workspace output root")
-    if args.local_single_transfer_contract and os.environ.get("GITHUB_ACTIONS") == "true":
+    local_fields = (args.local_single_transfer_contract, args.local_qemu_img, args.local_profile_disk,
+                    args.local_signed_boot_receipt)
+    if any(local_fields) and not all(local_fields):
+        parser.error("Local replay requires the contract, qemu-img, profile disk path, and signed boot receipt")
+    if any(local_fields) and os.environ.get("GITHUB_ACTIONS") == "true":
         parser.error("The single-transfer diagnostic is local-only")
+    profile = args.local_profile_disk.resolve() if args.local_profile_disk else None
+    if profile in {output, receipt}:
+        parser.error("Use distinct paths for the initramfs, profile disk, and receipt")
     try:
         pins = [Input(Path(path).resolve(strict=True), digest) for path, digest in (
             args.template, args.template_fixture, args.package, args.rust_git, args.harness_git,
         )]
-        result = seal_initramfs(
-            args.target, *pins[:3], args.manifest_sha256, *pins[3:],
-            source_sha=args.source_sha, harness_sha=args.harness_sha, output=output,
-            local_contract=Input.read(args.local_single_transfer_contract) if args.local_single_transfer_contract else None,
-        )
+        if all(local_fields):
+            contract, image, signed_boot = (
+                Input(Path(path).resolve(strict=True), digest)
+                for path, digest in (args.local_single_transfer_contract, args.local_qemu_img,
+                                     args.local_signed_boot_receipt)
+            )
+            result = _seal_local_media(
+                args.target, pins, args.manifest_sha256, args.source_sha, args.harness_sha, output,
+                profile, contract, image, signed_boot, workspace, reports,
+            )
+        else:
+            result = seal_initramfs(
+                args.target, *pins[:3], args.manifest_sha256, *pins[3:],
+                source_sha=args.source_sha, harness_sha=args.harness_sha, output=output,
+            )
         with receipt.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(result, stream, indent=2, sort_keys=True)
             stream.write("\n")
-    except (OSError, KeyError, TypeError, ValueError) as error:
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     print(receipt)
 

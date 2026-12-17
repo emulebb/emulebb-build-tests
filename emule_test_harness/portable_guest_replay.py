@@ -137,6 +137,13 @@ def _local_single_transfer_volume(args: argparse.Namespace, workspace: Path, out
         raise ValueError("Local replay media receipt differs from the exact single-transfer inputs")
     if boot_key == "initrd" and media.get("bootImageSha256") != args.kernel[1]:
         raise ValueError("The local replay must use the pinned kernel for this initramfs")
+    if boot_key == "initrd" and (
+        args.backing_file or media.get("profileDiskSha256") != args.base[1]
+        or re.fullmatch(r"[a-f0-9]{64}", str(media.get("signedBootReceiptSha256"))) is None
+    ):
+        raise ValueError("The local replay must use its pinned pristine profile disk and signed boot media")
+    if args.target == "riscv64" and media.get("firmwareSha256") != args.firmware[1]:
+        raise ValueError("The local RISC-V replay must use its pinned OpenSBI firmware")
     disk_inputs = [args.base, *args.backing_file]
     boot_inputs = [part for part in (args.iso, args.initrd, args.kernel, args.firmware) if part]
     for selected in [*disk_inputs, *boot_inputs]:
@@ -146,6 +153,8 @@ def _local_single_transfer_volume(args: argparse.Namespace, workspace: Path, out
         path = Path(selected[0]).resolve(strict=True)
         if not _readonly_image(path):
             raise ValueError(f"Seal the guest base read-only before replay: {path.name}")
+        if boot_key == "initrd" and path.stat().st_size != media.get("profileDiskBytes"):
+            raise ValueError("The local profile disk size differs from media staging")
     return volume
 
 

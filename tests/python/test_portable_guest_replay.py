@@ -126,6 +126,52 @@ def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(
         base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
+@pytest.mark.parametrize(("target", "fault"), [
+    ("armv7", None), ("armv7", "profile"), ("armv7", "size"), ("armv7", "backing"),
+    ("riscv64", None), ("riscv64", "firmware"), ("riscv64", "signed-boot"),
+])
+def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypatch, tmp_path, target, fault):
+    workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    base = _pin(volume / "base.qcow2", b"base")
+    base.path.chmod(stat.S_IREAD)
+    kernel = _pin(volume / "kernel", b"kernel")
+    firmware = _pin(volume / "firmware", b"firmware") if target == "riscv64" else None
+    initrd = _pin(volume / "initrd", b"initrd")
+    source, harness, package, manifest = "a" * 40, "b" * 40, "c" * 64, "d" * 64
+    document = {
+        "schema": "emulebb.rust.portable-replay-media/1", "status": "verified", "target": target,
+        "sourceSha": source, "harnessSha": harness, "packageSha256": package, "manifestSha256": manifest,
+        "initramfsSha256": initrd.digest, "smokeScope": "single-transfer", "bootImageSha256": kernel.digest,
+        "profileDiskSha256": "e" * 64 if fault == "profile" else base.digest,
+        "profileDiskBytes": 5 if fault == "size" else 4, "signedBootReceiptSha256": "f" * 64,
+        "runtimeExecuted": False, "publicationEligible": False,
+    }
+    if fault == "signed-boot":
+        del document["signedBootReceiptSha256"]
+    if firmware:
+        document["firmwareSha256"] = "e" * 64 if fault == "firmware" else firmware.digest
+    receipt = _pin(output / "media.json", json.dumps(document).encode())
+    args = argparse.Namespace(
+        target=target, base=(base.path, base.digest), kernel=(kernel.path, kernel.digest),
+        firmware=(firmware.path, firmware.digest) if firmware else None, initrd=(initrd.path, initrd.digest),
+        work_dir=volume / "work", source=source, harness=harness, package=package, manifest=manifest,
+        local_single_transfer_receipt=(receipt.path, receipt.digest), iso=None,
+        backing_file=[(base.path, base.digest)] if fault == "backing" else [],
+    )
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    try:
+        if fault:
+            with pytest.raises(ValueError, match="profile disk|OpenSBI"):
+                replay._local_single_transfer_volume(args, workspace, output)
+        else:
+            assert replay._local_single_transfer_volume(args, workspace, output) == volume
+    finally:
+        base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
 def test_local_replay_admits_only_its_exact_single_transfer_scope():
     source, harness, package, manifest = "a" * 40, "b" * 40, "c" * 64, "d" * 64
     partial = {"state": "stopped", "verifiedBytes": 9 * 1024**2}
