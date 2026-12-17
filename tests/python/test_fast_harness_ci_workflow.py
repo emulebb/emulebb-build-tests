@@ -78,7 +78,8 @@ def test_fast_harness_ci_materializes_pinned_protocol_authorities() -> None:
     checkout_by_path = {
         step["with"]["path"]: step["with"]
         for step in workflow["jobs"]["python-harness"]["steps"]
-        if step.get("uses") == "actions/checkout@v7" and "path" in step.get("with", {})
+        if re.fullmatch(r"actions/checkout@[0-9a-f]{40}", step.get("uses", ""))
+        and "path" in step.get("with", {})
     }
     expected_repositories = {
         "stock-source": "irwir/eMule",
