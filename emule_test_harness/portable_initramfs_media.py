@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
-from .portable_cidata_media import _archive
+from .portable_cidata_media import _archive, local_single_transfer_runner
 from .portable_guest_replay import Input
 from .rust_local_ed2k import file_sha256
 
@@ -109,6 +109,7 @@ def _layout(target: str, fixture: dict) -> set[str]:
 
 def _copy_template(
     source: BinaryIO, output: BinaryIO, template: Input, target: str, fixture: dict, replaced: set[str],
+    *, runner: BytesIO | None = None,
 ) -> tuple[dict, int]:
     expected = {PREFIX + name: digest for name, digest in fixture["files"].items()}
     removed = {PREFIX + name for name in replaced} | {GUEST_INPUTS}
@@ -153,6 +154,10 @@ def _copy_template(
             if destination is not None:
                 destination.write(header)
             member_digest = hashlib.sha256() if member else None
+            if runner is not None and name == PREFIX + f"run-{target}-portable-guest.py":
+                if size > MAX_INPUTS_BYTES:
+                    raise ValueError("Guest runner is too large")
+                destination = runner
             _transfer(source, size, output=destination, digest=digest, member_digest=member_digest)
             if member_digest is not None and member_digest.hexdigest() != expected[name]:
                 raise ValueError(f"Template guest member differs from its exact pin: {name}")
@@ -177,7 +182,7 @@ def _copy_template(
 
 def seal_initramfs(
     target: str, template: Input, fixture_pin: Input, package: Input, manifest_sha: str, rust_git: Input,
-    harness_git: Input, *, source_sha: str, harness_sha: str, output: Path,
+    harness_git: Input, *, source_sha: str, harness_sha: str, output: Path, local_contract: Input | None = None,
 ) -> dict:
     """Replace the archive payload without rebuilding or extracting the native guest closure."""
     if output.exists():
@@ -205,10 +210,20 @@ def seal_initramfs(
     archive, manifest, sbom = _archive(target, package, manifest_sha, source_sha)
     new_files = {"rust-git.tar.gz": rust_git, "harness-git.tar.gz": harness_git,
                  **{f"release/{item.path.name}": item for item in (package, manifest, sbom)}}
+    runner_name = f"run-{target}-portable-guest.py"
+    runner = None
+    if local_contract is not None:
+        runner = BytesIO()
+        replaced.update({"contract.yaml", runner_name})
+        new_files["contract.yaml"] = local_contract
     with TemporaryDirectory(dir=output.parent, prefix="portable-initramfs-") as scratch:
         staged = Path(scratch) / "fixture.cpio"
         with template.path.open("rb") as prior, staged.open("xb") as result:
-            pins, inode = _copy_template(prior, result, template, target, fixture, replaced)
+            pins, inode = _copy_template(prior, result, template, target, fixture, replaced, runner=runner)
+            if runner is not None:
+                launcher = Path(scratch) / runner_name
+                launcher.write_bytes(local_single_transfer_runner(runner.getvalue()))
+                new_files[runner_name] = Input(launcher, file_sha256(launcher))
             pins.update(
                 sourceSha=source_sha, harnessSha=harness_sha, version=archive["version"],
                 toolingSha=archive["source"]["emulebbTooling"]["commit"],
@@ -239,6 +254,7 @@ def seal_initramfs(
         "manifestSha256": manifest.digest, "bootImageSha256": fixture["bootImageSha256"],
         "templateSha256": template.digest, "templateFixtureSha256": fixture_pin.digest,
         "initramfsSha256": initrd_sha, "members": pins["files"], "runtimeExecuted": False, "publicationEligible": False,
+        **({"smokeScope": "single-transfer", "openApiSha256": local_contract.digest} if local_contract else {}),
     }
 
 
@@ -251,6 +267,8 @@ def main() -> None:
         parser.add_argument(f"--{flag}", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--local-single-transfer-contract", nargs=2, metavar=("PATH", "SHA256"),
+                        help="Select a nonpublishing single-transfer replay with this exact OpenAPI contract")
     args = parser.parse_args()
     output, receipt = args.output.resolve(), args.receipt.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
@@ -258,6 +276,8 @@ def main() -> None:
     if (output.suffix != ".cpio" or output.is_relative_to(workspace) or not receipt.is_relative_to(reports)
             or output == receipt or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))):
         parser.error("Use a fresh .cpio outside sources and a fresh receipt under the workspace output root")
+    if args.local_single_transfer_contract and os.environ.get("GITHUB_ACTIONS") == "true":
+        parser.error("The single-transfer diagnostic is local-only")
     try:
         pins = [Input(Path(path).resolve(strict=True), digest) for path, digest in (
             args.template, args.template_fixture, args.package, args.rust_git, args.harness_git,
@@ -265,6 +285,7 @@ def main() -> None:
         result = seal_initramfs(
             args.target, *pins[:3], args.manifest_sha256, *pins[3:],
             source_sha=args.source_sha, harness_sha=args.harness_sha, output=output,
+            local_contract=Input.read(args.local_single_transfer_contract) if args.local_single_transfer_contract else None,
         )
         with receipt.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(result, stream, indent=2, sort_keys=True)

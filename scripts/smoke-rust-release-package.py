@@ -1083,6 +1083,7 @@ def _smoke_binary(
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
     transfer_checkpoint: Callable[[dict[str, object]], None] | None = None,
+    local_single_transfer: bool = False,
 ) -> dict[str, object]:
     if not binary.is_file() or not (webui / "index.html").is_file():
         raise RuntimeError("package is missing its daemon or embedded WebUI")
@@ -1283,13 +1284,18 @@ def _smoke_binary(
         if transfer_checkpoint is not None:
             transfer_checkpoint(local_download)
 
-        print("packageLifecycle: retained direct transfer verified, starting parallel sources",
-              file=sys.stderr, flush=True)
-        parallel_downloads = _parallel_download_proof(
-            temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
-            p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
-            seeder_process=seeder_process, leecher_process=leecher_process,
-            binary=binary, rust_repo=rust_repo, reserved_ports=reserved_ports)
+        if local_single_transfer:
+            print("packageLifecycle: retained direct transfer verified, shutting down local diagnostic",
+                  file=sys.stderr, flush=True)
+            parallel_evidence = {}
+        else:
+            print("packageLifecycle: retained direct transfer verified, starting parallel sources",
+                  file=sys.stderr, flush=True)
+            parallel_evidence = {"parallelDownloads": _parallel_download_proof(
+                temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
+                p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
+                seeder_process=seeder_process, leecher_process=leecher_process,
+                binary=binary, rust_repo=rust_repo, reserved_ports=reserved_ports)}
         _graceful_shutdown(leecher_base_url, leecher_process)
         _graceful_shutdown(seeder_base_url, seeder_process)
         ownership = {}
@@ -1314,8 +1320,8 @@ def _smoke_binary(
             "restStatus": True,
             "webuiPanelBackends": panel_routes,
             "gracefulShutdown": True,
-            "sharedRoots": PARALLEL_DOWNLOAD_COUNT + 1,
-            "parallelDownloads": parallel_downloads,
+            "sharedRoots": 1 if local_single_transfer else PARALLEL_DOWNLOAD_COUNT + 1,
+            **parallel_evidence,
             "profile": "fresh-local-only",
             "renderedWebui": bool(rendered_webui),
             **({"webuiSettings": rendered_webui["checks"]["settingsForm"]} if rendered_webui else {}),
@@ -1975,7 +1981,7 @@ def _verify_sparse_large_offset(directory: Path) -> dict[str, int]:
         allocated = storage.st_blocks * 512
         if (storage.st_size != offset + len(token) or fixture.read(len(token)) != token
                 or allocated > 1024 * 1024):
-            raise RuntimeError("ARMv7 guest failed the sparse file check above 4 GiB")
+            raise RuntimeError("Portable guest failed the sparse file check above 4 GiB")
     return {"offsetBytes": offset, "logicalSizeBytes": storage.st_size, "allocatedBytes": allocated}
 
 
@@ -1997,19 +2003,20 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
                             render_webui: bool, verify_profile_ownership: bool = False,
                             expected_identity: dict[str, str] | None = None,
                             public_capture_path: Path | None = None,
-                            portable_port: tuple[PortablePort, dict] | None = None) -> dict[str, object]:
+                            portable_port: tuple[PortablePort, dict] | None = None,
+                            local_single_transfer: bool = False) -> dict[str, object]:
     _unpack_portable_archive(asset, temp_root)
     root = temp_root / "emulebb-rust"
     evidence = None
     if portable_port is not None:
         port, manifest = portable_port
         evidence = _verify_portable_port(root, manifest, port)
-        if port.application_arch == "arm":
+        if port.application_arch == "arm" or (local_single_transfer and port.elf_bits == 32):
             evidence["sparseLargeFile"] = _verify_sparse_large_offset(temp_root)
     result = _smoke_binary(root / "emulebb-rust", root / "webui", temp_root,
                            rust_repo=rust_repo, render_webui=render_webui,
                            verify_profile_ownership=verify_profile_ownership, expected_identity=expected_identity,
-                           public_capture_path=public_capture_path)
+                           public_capture_path=public_capture_path, local_single_transfer=local_single_transfer)
     if evidence is not None:
         result["portableAbi"] = evidence
     return result
@@ -2402,6 +2409,8 @@ def main() -> int:
                         help="Prove same-schema continuity from this published Stable version.")
     parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
+    parser.add_argument("--local-portable-single-transfer", action="store_true",
+                        help="Run one verified transfer and restart for a local development GNU portable package.")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
     parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
@@ -2447,6 +2456,11 @@ def main() -> int:
                                         or stable_baseline_version == args.release_version):
             parser.error("Stable continuity requires a distinct Stable candidate build and version")
     portable_port = PORTABLE_PORTS.get((args.target_os, arch))
+    if args.local_portable_single_transfer and (
+        portable_port is None or args.target_os != "linux" or args.linux_libc != "gnu"
+        or args.expected_channel != "development" or os.environ.get("GITHUB_ACTIONS") == "true"
+    ):
+        parser.error("The single-transfer diagnostic requires a local development GNU portable package")
     if portable_port is None and (args.target_os == "freebsd" or arch in linux_ports):
         parser.error("Select a supported portable OS and CPU combination")
     if portable_port is not None:
@@ -2594,6 +2608,11 @@ def main() -> int:
                 provenance = {"candidateManifestSha256": candidate_digest}
             else:
                 manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
+                if args.local_portable_single_transfer and (
+                    manifest.get("origin") != "local-development" or manifest.get("channel") != "development"
+                    or manifest.get("workflow") is not None
+                ):
+                    raise RuntimeError("The single-transfer diagnostic requires a local development package manifest")
                 if args.retained_package_sha256 and manifest["sha256"] != args.retained_package_sha256:
                     raise RuntimeError("Package manifest differs from the independently selected SHA-256.")
                 if basic_deb and manifest["sha256"] != args.basic_deb_sha256:
@@ -2636,6 +2655,7 @@ def main() -> int:
                         **({"basic_deb": True} if basic_deb else {}),
                         **({"verify_x86": True} if windows_x86 else {}),
                         **({"portable_port": (portable_port, manifest)} if portable_port is not None else {}),
+                        **({"local_single_transfer": True} if args.local_portable_single_transfer else {}),
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
@@ -2693,8 +2713,11 @@ def main() -> int:
                   else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     proof_name = "continuity" if stable_baseline_version else "upgrade"
+    schema = f"emulebb.rust.{args.target_os}-profile-{proof_name}/1" if upgrade else "emulebb.rust.package-smoke/3"
+    if args.local_portable_single_transfer:
+        schema = "emulebb.rust.portable-single-transfer/1"
     report = {
-        "schema": f"emulebb.rust.{args.target_os}-profile-{proof_name}/1" if upgrade else "emulebb.rust.package-smoke/3",
+        "schema": schema,
         "status": "passed", "sourceSha": args.expected_source_sha,
         "harnessSha": harness_before.revision,
         "origin": "github-actions" if hosted else "local-development",
@@ -2705,6 +2728,7 @@ def main() -> int:
         **({"guestClass": f"{args.target_os}-x64",
             "job": os.environ.get("GITHUB_JOB") if hosted else None} if upgrade else {}),
         **({"windowsHost": windows_host} if windows_host is not None else {}),
+        **({"publicationEligible": False} if args.local_portable_single_transfer else {}),
         **({"httpSocketTimeoutSeconds": http_timeout} if http_timeout is not None else {}),
         **({"peerConnectionTimeout": "package-default"} if package_peer_timeout else {}),
         "platform": f"{args.target_os}-{arch}" + (f"-{args.linux_libc}" if args.linux_libc else ""),

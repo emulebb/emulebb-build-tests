@@ -326,17 +326,18 @@ def test_portable_gnu_elf_requires_the_target_machine_byte_order_and_abi(
             smoke._audit_portable_elf(executable, port)
 
 
-@pytest.mark.parametrize(("wrong_guest", "timeout", "fails"), [
-    (False, None, False),
-    (False, 3, False),
-    (False, 20, False),
-    (False, 30, False),
-    (False, 2, False),
-    (False, 31, False),
-    (True, 20, False),
-    (False, 20, True),
+@pytest.mark.parametrize(("wrong_guest", "timeout", "fails", "local"), [
+    (False, None, False, False),
+    (False, 3, False, False),
+    (False, 20, False, False),
+    (False, 30, False, False),
+    (False, 2, False, False),
+    (False, 31, False, False),
+    (True, 20, False, False),
+    (False, 20, True, False),
+    (False, 20, False, True),
 ])
-def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest, timeout, fails):
+def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest, timeout, fails, local):
     source = "a" * 40
     harness = "b" * 40
     version = "0.1.0-beta.2"
@@ -348,6 +349,9 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
                 "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
                 "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}},
                 "target": "riscv64gc-unknown-linux-gnu"}
+    if local:
+        manifest.update(origin="local-development", channel="development", workflow=None)
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(smoke, "require_clean_git_source", lambda path, **kwargs: SimpleNamespace(
         revision=harness if path == smoke.REPO_ROOT else source))
@@ -357,11 +361,12 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
     def probe(path, temp, **kwargs):
         assert path == asset and kwargs["portable_port"] == (smoke.PORTABLE_PORTS["linux", "riscv64"], manifest)
         assert kwargs["expected_identity"]["platform"] == "riscv64"
+        assert kwargs.get("local_single_transfer", False) is local
         assert smoke.HTTP_TIMEOUT_SECONDS.get() == (3 if timeout is None else timeout)
         if fails:
             raise TimeoutError("fixture HTTP timeout")
         return {"status": "passed", "appVersion": version, "appBuild": "release", "appPlatform": "riscv64",
-                "appChannel": "nightly", "appSourceRevision": source}
+                "appChannel": "development" if local else "nightly", "appSourceRevision": source}
 
     monkeypatch.setattr(smoke, "_smoke_portable_archive", probe)
     report = tmp_path / "smoke.json"
@@ -369,7 +374,10 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
                  "--release-version", version, "--rust-repo", str(tmp_path), "--target-os",
                  "linux", "--platform", "riscv64", "--linux-libc", "gnu", "--report-path",
                  str(report), "--expected-source-sha", source, "--expected-harness-sha",
-                 harness, "--retained-package-sha256", manifest["sha256"], "--expected-channel", "nightly"]
+                 harness, "--retained-package-sha256", manifest["sha256"], "--expected-channel",
+                 "development" if local else "nightly"]
+    if local:
+        arguments.append("--local-portable-single-transfer")
     if timeout is not None:
         arguments.extend(["--portable-http-timeout-seconds", str(timeout)])
     if fails:
@@ -393,6 +401,8 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
         data = json.loads(report.read_text())
         assert data["platform"] == "linux-riscv64-gnu" and data["runtimeExecution"] == "native"
         assert data.get("httpSocketTimeoutSeconds") == timeout
+        assert data["schema"] == ("emulebb.rust.portable-single-transfer/1" if local else "emulebb.rust.package-smoke/3")
+        assert data.get("publicationEligible") is (False if local else None)
     assert smoke.HTTP_TIMEOUT_SECONDS.get() == 3
 
 

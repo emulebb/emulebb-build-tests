@@ -11,6 +11,15 @@ def _pin(path, data):
     return media.Input(path, hashlib.sha256(data).hexdigest())
 
 
+def test_local_single_transfer_rebind_changes_only_the_verified_launcher_argument():
+    runner = b'command = [python, "--retained-package-sha256", pins["packageSha256"]]\n'
+    diagnostic = media.local_single_transfer_runner(runner)
+    assert diagnostic.replace(b'"--local-portable-single-transfer", ', b"", 1) == runner
+    for invalid in (b"missing invocation", runner * 2, diagnostic):
+        with pytest.raises(ValueError, match="one unmodified"):
+            media.local_single_transfer_runner(invalid)
+
+
 @pytest.mark.parametrize("bad", ["../outside", "debs/..", "debs/file:stream", "inputs.json", "user-data"])
 def test_template_cannot_escape_or_override_cidata_members(bad):
     files = dict.fromkeys(("contract.yaml", "run-package.py", "rust-git.tar.gz", "harness-git.tar.gz", bad), "1" * 64)

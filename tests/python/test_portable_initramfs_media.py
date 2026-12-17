@@ -54,6 +54,7 @@ def prepared(request, tmp_path):
         f"run-{target}-portable-guest.py", "rust-git.tar.gz", "harness-git.tar.gz", "contract.yaml",
         old + ".tar.zst", old + ".tar.zst.manifest.json", old + ".sbom.spdx.json",
     )}
+    members[f"run-{target}-portable-guest.py"] = b'command = [python, "--retained-package-sha256", package_digest]\n'
     original = {
         "sourceSha": "a" * 40, "harnessSha": "b" * 40, "toolingSha": "c" * 40, "builderSha": "d" * 40,
         "version": old_version, "packageSha256": digest(members[old + ".tar.zst"]),
@@ -123,6 +124,22 @@ def test_refuses_changed_template_with_valid_newc_structure(prepared, tmp_path):
     with pytest.raises(ValueError, match="Template initramfs SHA-256 differs"):
         media.seal_initramfs(*prepared, source_sha=SOURCE, harness_sha=HARNESS, output=output)
     assert not output.exists()
+
+
+def test_local_diagnostic_rebinds_the_verified_runner_and_contract(prepared, tmp_path):
+    target, template, *_ = prepared
+    output = tmp_path / "local.cpio"
+    contract = pin(tmp_path / "current.yaml", b"candidate contract")
+    receipt = media.seal_initramfs(*prepared, source_sha=SOURCE, harness_sha=HARNESS, output=output,
+                                    local_contract=contract)
+    assert receipt["smokeScope"] == "single-transfer"
+    assert receipt["openApiSha256"] == contract.digest and receipt["publicationEligible"] is False
+    emitted, original = read_newc(output), read_newc(template.path)
+    runner = f"run-{target}-portable-guest.py"
+    assert b'"--local-portable-single-transfer"' in emitted[media.PREFIX + runner][1]
+    assert b'"--local-portable-single-transfer"' not in original[media.PREFIX + runner][1]
+    assert emitted[media.PREFIX + "contract.yaml"][1] == contract.path.read_bytes()
+    assert receipt["members"][runner] == digest(emitted[media.PREFIX + runner][1])
 
 
 def test_rejects_parent_traversal_and_truncated_newc_entry(tmp_path):

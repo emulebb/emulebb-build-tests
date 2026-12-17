@@ -27,6 +27,17 @@ GNU_TARGETS = {
 CIDATA_TARGETS = ("ppc64le", "s390x", "i686")
 CLOUD_MEMBERS = {"meta-data", "network-config", "user-data"}
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def local_single_transfer_runner(script: bytes) -> bytes:
+    """Select the local diagnostic in an already verified guest runner."""
+    anchor = b'"--retained-package-sha256"'
+    flag = b'"--local-portable-single-transfer"'
+    if script.count(anchor) != 1 or flag in script:
+        raise ValueError("Guest runner does not have one unmodified portable package smoke invocation")
+    return script.replace(anchor, flag + b", " + anchor, 1)
+
+
 S390X_USER_DATA = """\
 #cloud-config
 users: []
@@ -275,6 +286,8 @@ def main() -> None:
         parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--native-debs", type=Path, help="Pinned Ubuntu tool closure for the checked-in IBM Z template")
     parser.add_argument("--hosted-run", action="store_true", help="Require provenance from this exact GitHub Actions attempt")
+    parser.add_argument("--local-single-transfer", action="store_true",
+                        help="Select the nonpublishing restart diagnostic on PPC64LE or i686")
     parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly", help="Expected hosted release channel")
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--source-sha", required=True)
@@ -284,12 +297,17 @@ def main() -> None:
     args = parser.parse_args()
     if any(re.fullmatch(r"[a-f0-9]{40}", revision) is None for revision in (args.source_sha, args.harness_sha)):
         parser.error("Provide the exact Rust and Harness commits")
+    if args.local_single_transfer and (
+        args.target not in {"ppc64le", "i686"} or args.hosted_run or not args.contract
+        or os.environ.get("GITHUB_ACTIONS") == "true"
+    ):
+        parser.error("The single-transfer diagnostic requires local PPC64LE or i686 and the exact contract")
     fresh_s390x = args.target == "s390x" and args.native_debs is not None and args.contract is not None
     retained = args.template is not None and args.template_inputs is not None
     if fresh_s390x:
         if args.template or args.template_inputs:
             parser.error("Use either the checked-in IBM Z fixture or a retained template")
-    elif not retained or args.native_debs or args.contract or args.hosted_run:
+    elif not retained or args.native_debs or (args.contract and not args.local_single_transfer) or args.hosted_run:
         parser.error("Provide the pinned retained template and its inputs, or the IBM Z native DEBs and pinned contract")
     output, receipt = args.output.resolve(), args.receipt.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
@@ -315,6 +333,13 @@ def main() -> None:
             pins = json.loads(inputs)
             files = _extract_template(template.path, args.target, pins, inputs, directory)
             template_identity = {"templateSha256": template.digest}
+        if args.local_single_transfer:
+            launcher = files["runner.py" if args.target == "i686" else "run-package.py"]
+            launcher.write_bytes(local_single_transfer_runner(launcher.read_bytes()))
+            contract = Input.read(args.contract)
+            files["contract.yaml"] = contract.path
+            pins.update(toolingSha=archive["source"]["emulebbTooling"]["commit"], openApiSha256=contract.digest)
+            template_identity.update(smokeScope="single-transfer", openApiSha256=contract.digest)
         hashes = _rebind(args.target, files, pins, package, manifest, sbom, rust_git, harness_git,
                          source=args.source_sha, harness=args.harness_sha, archive=archive, directory=directory)
         staged = directory / "fixture.iso"
