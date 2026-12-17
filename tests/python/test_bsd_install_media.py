@@ -482,6 +482,62 @@ def test_openbsd_arm64_rejects_a_package_cpu_override_above_host_capacity(tmp_pa
                                              deadline_seconds=20_100, toolchain=toolchain, package_cpus=8)
 
 
+@pytest.mark.parametrize(("mode", "message"), [
+    ("hosted", "local full"), ("x64", "local full"), ("probe", "local full"),
+    ("no-source", "local full"), ("no-lease", "mechanical volume lease"),
+])
+def test_openbsd_local_progress_requires_a_full_leased_local_arm64_build(tmp_path, monkeypatch, mode, message):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true" if mode == "hosted" else "false")
+    monkeypatch.setattr(openbsd_installer, "configured_volume", lambda **kwargs: tmp_path)
+    image = Input(tmp_path / "disk", "a" * 64)
+    toolchain = (image, {} if mode == "no-source" else {"sourceInputsSha256": "b" * 64})
+    with pytest.raises(ValueError, match=message):
+        openbsd_installer.boot_installed_disk(
+            image, image, image, tmp_path, tmp_path, deadline_seconds=180, toolchain=toolchain,
+            architecture="x64" if mode == "x64" else "arm64",
+            compile_probe=3 if mode == "probe" else None, local_compile_progress=True,
+        )
+
+
+@pytest.mark.parametrize("mode", ["cpu", "artifact", "zero", "malformed", "no-stage", "closed", "default"])
+def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkeypatch, mode):
+    samples = {"cpu": b"0 4 1 1", "artifact": b"1 4 0 0", "zero": b"0 4 0 0", "malformed": b"1 4 1 2"}
+    marker = b"" if mode == "no-stage" else b"EMULEBB_OPENBSD_BUILD_STARTED\n"
+    proof = b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"
+    events = iter([(1, marker + b"EMULEBB_BSD_CARGO_"),
+                   (2, b"SAMPLE " + samples.get(mode, samples["cpu"]) + b"\r\n"),
+                   (11, None), (12, b"" if mode == "closed" else proof)])
+    now = 0
+
+    def receive(_):
+        nonlocal now
+        now, chunk = next(events)
+        if chunk is None:
+            raise TimeoutError()
+        return chunk
+
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    console.raw = bytearray()
+    console.transcript = BytesIO()
+    console.serial = SimpleNamespace(settimeout=lambda _: None, recv=receive)
+    monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
+    observe = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
+
+    def wait():
+        return console.wait_for_serial(openbsd_installer._BUILD_RESULT, 10, observe=observe,
+                                       continue_after_deadline=None if mode == "default" else lambda: observe.compiler_progress)
+
+    if mode in {"cpu", "artifact"}:
+        assert openbsd_installer._BUILD_RESULT.search(wait())
+        assert now == 12
+    elif mode == "closed":
+        with pytest.raises(RuntimeError, match="serial connection closed"):
+            wait()
+    else:
+        with pytest.raises(TimeoutError):
+            wait()
+
+
 @pytest.mark.parametrize("upgrade", [False, True])
 def test_bsd_upgrade_network_has_no_host_uplink(tmp_path, monkeypatch, upgrade):
     def capture_command(command, **kwargs):

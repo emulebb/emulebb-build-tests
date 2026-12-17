@@ -20,7 +20,7 @@ import tarfile
 from threading import Thread
 from time import monotonic, sleep
 
-from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .mechanical_guest_volume import LEASE_NAME, configured_volume, mechanical_volume_lease
 from .paths import get_workspace_output_root
 from .portable_guest_replay import Input, _pinned_document, _qemu_path
 from .portable_guest_receipt import _clean_console, _object
@@ -158,10 +158,13 @@ class _NativeStageObserver:
         self.partial = b""
         self.discard = not at_line_start
         self.reported: set[str] = set()
+        self.compiler_progress = False
 
     def _report(self, line: bytes) -> None:
         if self.guest == "OpenBSD" and (sample := _cargo_sample(line)):
             artifacts, idle_seconds, workers, with_cpu_advance = sample
+            if "compile" in self.reported and (artifacts > 0 or with_cpu_advance > 0):
+                self.compiler_progress = True
             print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
                   f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
         if self.netbsd_cargo and "compile" in self.reported and "package" not in self.reported:
@@ -265,11 +268,15 @@ class InstallerConsole:
         raise RuntimeError("OpenBSD installer did not show its VGA boot prompt")
 
     def wait_for_serial(self, pattern: re.Pattern, deadline: float, *, after: int = 0,
-                        observe: Callable[[bytes], None] | None = None) -> bytes:
+                        observe: Callable[[bytes], None] | None = None,
+                        continue_after_deadline: Callable[[], bool] | None = None) -> bytes:
         if pattern.search(_clean_console(bytes(self.raw[after:]))):
             return _clean_console(bytes(self.raw))
-        while monotonic() < deadline:
-            self.serial.settimeout(min(0.5, max(0.01, deadline - monotonic())))
+        while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0 and (continue_after_deadline is None or not continue_after_deadline()):
+                break
+            self.serial.settimeout(0.5 if remaining <= 0 else min(0.5, max(0.01, remaining)))
             try:
                 chunk = self.serial.recv(4096)
             except TimeoutError:
@@ -497,10 +504,17 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
                         deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None,
                         architecture: str = "x64", firmware: tuple[Input, Path] | None = None,
-                        compile_probe: int | None = None, package_cpus: int | None = None) -> dict:
+                        compile_probe: int | None = None, package_cpus: int | None = None,
+                        local_compile_progress: bool = False) -> dict:
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
+    if local_compile_progress:
+        if (os.environ.get("GITHUB_ACTIONS") == "true" or architecture != "arm64"
+                or not source_digest or compile_probe is not None):
+            raise ValueError("Local compile progress requires a local full OpenBSD ARM64 source build")
+        if scratch != configured_volume(required=True) / LEASE_NAME or not scratch.is_dir():
+            raise ValueError("Local compile progress requires the selected mechanical volume lease")
     if compile_probe is not None and (compile_probe not in {3, 4} or architecture != "arm64" or not source_digest):
         raise ValueError("The OpenBSD compile probe requires ARM64 and admitted package source inputs")
     if package_cpus is not None:
@@ -575,8 +589,15 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     compile_option = f" --compile-probe {compile_probe}" if compile_probe is not None else ""
                     console.serial.sendall(
                         f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option}\r".encode("ascii"))
-                    trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after,
-                                                    observe=_native_stage_observer("OpenBSD", console))
+                    if local_compile_progress:
+                        observer = _NativeStageObserver("OpenBSD", at_line_start=console.raw.endswith(b"\n"))
+                        # Rust CPU samples cannot prove absence of useful linker or packaging work.
+                        trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after, observe=observer,
+                                                        continue_after_deadline=lambda: observer.compiler_progress)
+                        deadline = monotonic() + 60
+                    else:
+                        trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after,
+                                                        observe=_native_stage_observer("OpenBSD", console))
                     compiled = _BUILD_RESULT.search(trace)
                     if compiled[5] is not None:
                         raise RuntimeError(f"OpenBSD native build failed during {compiled[5].decode('ascii')}")
@@ -746,6 +767,8 @@ def main() -> None:
                              help="Limit the package Cargo probe to 30 minutes at the selected job count.")
     concurrency.add_argument("--package-cpus", type=int, choices=range(3, 9),
                              help="Allocate more host CPUs to a full OpenBSD ARM64 package build.")
+    parser.add_argument("--local-compile-progress", action="store_true",
+                        help="Let an observed local ARM64 source build continue to a native result.")
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -774,6 +797,8 @@ def main() -> None:
             raise ValueError("An OpenBSD compile probe requires an installed disk and source toolchain media")
         if args.package_cpus is not None and (not args.installed or not args.with_toolchain):
             raise ValueError("Selecting package CPUs requires an installed disk and source toolchain media")
+        if args.local_compile_progress and not args.installed:
+            raise ValueError("Local compile progress requires an installed OpenBSD disk")
         if args.install_capacity_gib != 32 and not args.install_disk:
             raise ValueError("The selected capacity applies to a fresh installation disk")
         toolchain = None
@@ -815,7 +840,8 @@ def main() -> None:
                     result = boot_installed_disk(qemu, image, base, directory, lease, deadline_seconds=args.deadline_seconds,
                                                  accelerator=args.accelerator, toolchain=toolchain,
                                                  architecture=architecture, firmware=firmware,
-                                                 compile_probe=args.compile_probe, package_cpus=args.package_cpus)
+                                                 compile_probe=args.compile_probe, package_cpus=args.package_cpus,
+                                                 local_compile_progress=args.local_compile_progress)
                 else:
                     path = volume / f"bsd-release-media/openbsd-{architecture}/install80.iso"
                     if path.resolve() != path:
