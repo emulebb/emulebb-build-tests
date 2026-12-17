@@ -1051,6 +1051,74 @@ def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settle
     assert [row["running"] for row in observed] == [True, False]
 
 
+@pytest.mark.parametrize("mode", ["productive", "fixed", "stalled", "unproved", "daemon-exit", "rest-timeout"])
+def test_initial_scan_only_credits_bounded_counter_progress(monkeypatch, tmp_path, mode):
+    now = 0.0
+    requests = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def request(method, path, *, timeout_seconds):
+        assert method == "GET" and timeout_seconds == subject.STATUS_LATENCY_LIMIT_SECONDS
+        requests.append(path)
+        if path == subject.LIBRARY_FILES_PROBE_PATH:
+            return {"meta": {"total": 5}}
+        if mode == "rest-timeout" and now >= 1:
+            raise TimeoutError("REST unavailable")
+        running = mode not in {"productive", "unproved"} or now < 7
+        progress = {"running": running, "pending": False, "scannedCount": 5,
+                    "hashedCount": 1, "completedReadBytes": 10}
+        if mode in {"productive", "unproved"}:
+            progress["completedReadBytes"] = min(100, int(now + 1) * 15)
+        elif mode == "stalled" and now >= 1:
+            progress.update(scannedCount=6, hashedCount=True, completedReadBytes=int(now) % 2)
+        return {"hashingCount": int(running), "reloadProgress": progress}
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    monkeypatch.setattr(subject, "disk_io_snapshot", lambda _: {})
+    monkeypatch.setattr(subject, "INITIAL_SCAN_NO_PROGRESS_SECONDS", 3)
+    monkeypatch.setattr(subject, "completed_reload_from_logs",
+                        lambda *_: None if mode == "unproved" else {"hashedCount": 5})
+    budget = subject.InitialScanBudget(now, 5, 100)
+    process = SimpleNamespace(poll=lambda: 1 if mode == "daemon-exit" and now >= 1 else None, returncode=1)
+    sampler = SimpleNamespace(samples=[], maybe_sample=lambda **_: None, summary=lambda _: {})
+
+    def wait():
+        return subject.wait_for_reload(
+            label="bestEffortInitial", client=SimpleNamespace(request=request), process=process,
+            sampler=sampler, disk_counter_key=None, expected_scanned=5, timeout_seconds=2 if mode == "fixed" else 4,
+            poll_seconds=1, completion_logs=(tmp_path, {}), initial_budget=None if mode == "fixed" else budget,
+        )
+
+    if mode == "productive":
+        result = wait()
+        assert result["elapsedSeconds"] == 7
+        assert result["completionSource"] == "structuredLog"
+        assert result["progress"]["hashedCount"] == 5
+        assert budget.high_water == {"scannedCount": 5, "hashedCount": 1, "completedReadBytes": 100}
+        assert budget.credited_seconds == 6
+    elif mode in {"stalled", "unproved"}:
+        with pytest.raises(subject.InitialScanStalled, match="stopped advancing"):
+            wait()
+        assert now == (3 if mode == "stalled" else 9)
+        assert budget.credited_seconds == (0 if mode == "stalled" else 6)
+        assert budget.high_water["completedReadBytes"] == (10 if mode == "stalled" else 100)
+        assert subject.LIBRARY_FILES_PROBE_PATH not in requests
+    else:
+        error_type, match = {
+            "fixed": (TimeoutError, "did not settle within 2s"),
+            "daemon-exit": (RuntimeError, "exited during bestEffortInitial"),
+            "rest-timeout": (TimeoutError, "REST unavailable"),
+        }[mode]
+        with pytest.raises(error_type, match=match):
+            wait()
+        assert now == (2 if mode == "fixed" else 1)
+        assert len(requests) == (1 if mode == "daemon-exit" else 2)
+
+
 @pytest.mark.parametrize("value", [True, -1, "100000", None])
 def test_reload_completion_refuses_invalid_counters(tmp_path, value):
     logs = tmp_path / "logs"
@@ -2456,13 +2524,15 @@ def test_dynamic_reload_checkpoints_running_progress(
     assert checkpoints[0]["physicalDiskIoDeltas"]["physicaldrive1"] == {"read_count": 1}
 
 
-@pytest.mark.parametrize("library_files,larger_host,persistence_policy", [
-    (50_000, False, None), (100_000, False, None), (100_000, True, "candidate-eight"),
+@pytest.mark.parametrize("library_files,larger_host,persistence_policy,hosted", [
+    (50_000, False, None, False), (100_000, False, None, False),
+    (50_000, False, "adaptive", False), (100_000, False, "adaptive", False),
+    (100_000, True, "candidate-eight", False), (100_000, False, "adaptive", True),
 ])
 @pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight",
                                    "preparation-oom", "campaign-failure"])
 def test_container_campaign_measures_preparation_and_requires_campaign_acceptance(
-    tmp_path, monkeypatch, capsys, fault, library_files, larger_host, persistence_policy,
+    tmp_path, monkeypatch, capsys, fault, library_files, larger_host, persistence_policy, hosted,
 ):
     from emule_test_harness import build_provenance
 
@@ -2476,7 +2546,7 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     args = SimpleNamespace(native_root=native, report_root=output / "reports", archive=archive,
                            rust_repo=source, source_sha="a" * 40, version="0.1.0-beta.2", library_files=library_files,
                            larger_host=larger_host, persistence_policy=persistence_policy,
-                           hosted_disk_preflight=fault == "disk")
+                           hosted_disk_preflight=hosted or fault == "disk")
     monkeypatch.setattr(subject.sys, "platform", "linux")
     monkeypatch.setattr(subject, "get_workspace_output_root", lambda: output)
     monkeypatch.setattr(subject, "get_required_emule_workspace_root", lambda: tmp_path / "workspace")
@@ -2525,17 +2595,24 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         if fault == "preparation-oom":
             (root / "memory.events").write_text("oom 1\noom_kill 1\noom_group_kill 0\n")
         return {"status": "prepared"}
-    def campaign(paths, options, *, spec, memory_bytes, larger_host, persistence_policy_evidence):
+    expected_cpus = 8 if larger_host else 1
+    work_units = 8 if larger_host else 4
+    transient_bytes = expected_memory // 64
+
+    def campaign(paths, options, *, spec, memory_bytes, larger_host, persistence_policy_evidence,
+                 productive_initial_scan):
         assert spec == expected_spec and memory_bytes == expected_memory
         assert larger_host == args.larger_host
+        assert productive_initial_scan is (persistence_policy is not None and not larger_host and not hosted)
         if persistence_policy_evidence is not None:
             assert persistence_policy_evidence["requested"] == persistence_policy
             log = tmp_path / "receiver.log"
             log.write_text('INFO transfer_persistence: resolved transfer persistence limits '
-                           'policy="candidate-eight" source="linux_cgroup_and_process" '
-                           'memory_bytes=4294967296 effective_cpus=8 transient_bytes=67108864 work_units=8\n',
+                           f'policy="{persistence_policy}" source="linux_cgroup_and_process" '
+                           f'memory_bytes={memory_bytes} effective_cpus={expected_cpus} '
+                           f'transient_bytes={transient_bytes} work_units={work_units}\n',
                            encoding="utf-8")
-            subject.verify_persistence_policy(log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=8)
+            subject.verify_persistence_policy(log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=expected_cpus)
             offset = log.stat().st_size
             with log.open("ab") as stream:
                 stream.write(b"INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
@@ -2559,8 +2636,11 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     monkeypatch.setattr(subject, "run_coupled_preflight", preflight)
     monkeypatch.setattr(subject, "prepare_fixture", prepare)
     monkeypatch.setattr(subject, "run_campaign", campaign)
-    if fault == "disk":
-        monkeypatch.setattr(subject.shutil, "disk_usage", lambda _path: SimpleNamespace(free=expected_spec.total_bytes))
+    if args.hosted_disk_preflight:
+        free = expected_spec.total_bytes
+        if fault != "disk":
+            free += subject.HOSTED_LIBRARY_DISK_RESERVE_BYTES
+        monkeypatch.setattr(subject.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free))
     if fault in {"missing-budget", "wrong-budget", "wrong-cpu", "disk"}:
         match = "fixture and working data" if fault == "disk" else "kernel limits"
         with pytest.raises(RuntimeError, match=match):
@@ -2598,9 +2678,9 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         assert policy["requested"] == persistence_policy
         assert policy["verified"] is observed
         if observed:
-            assert policy["observed"] == {"policy": "candidate-eight", "source": "linux_cgroup_and_process",
-                                          "memoryBytes": expected_memory, "effectiveCpus": 8,
-                                          "transientBytes": 64 * 1024 ** 2, "workUnits": 8}
+            assert policy["observed"] == {"policy": persistence_policy, "source": "linux_cgroup_and_process",
+                                          "memoryBytes": expected_memory, "effectiveCpus": expected_cpus,
+                                          "transientBytes": transient_bytes, "workUnits": work_units}
             assert policy["usage"]["peakOccupiedWorkers"] == 2
             assert policy["usage"]["totalRefusals"] == 0
         else:

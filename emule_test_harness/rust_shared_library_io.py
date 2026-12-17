@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cache
 from itertools import islice
@@ -72,6 +72,7 @@ PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES = 1024 * 1024
 LARGER_HOST_MEMORY_BYTES = 4 * 1024 ** 3
 LARGER_HOST_CPUS = 8
 DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60
+INITIAL_SCAN_NO_PROGRESS_SECONDS = 5 * 60
 DEFAULT_WATCHER_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_WATCHER_POLL_SECONDS = 0.5
 STARTUP_SHARED_CATALOG_COHORT = 200
@@ -903,6 +904,42 @@ def completed_reload_from_logs(
     return None
 
 
+class InitialScanStalled(TimeoutError):
+    """The initial scan stopped advancing its bounded workload counters."""
+
+
+@dataclass
+class InitialScanBudget:
+    """Credit elapsed scan time only through the last verified counter advance."""
+
+    started: float
+    expected_files: int
+    expected_bytes: int
+    last_progress: float | None = None
+    high_water: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def credited_seconds(self) -> float:
+        return 0.0 if self.last_progress is None else self.last_progress - self.started
+
+    def observe(self, progress: dict[str, object], now: float) -> None:
+        counters = {"scannedCount": self.expected_files, "hashedCount": self.expected_files,
+                    "completedReadBytes": self.expected_bytes}
+        advanced = False
+        for name, limit in counters.items():
+            value = progress.get(name)
+            if type(value) is int and self.high_water.get(name, 0) < value <= limit:
+                self.high_water[name] = value
+                advanced = True
+        if advanced:
+            self.last_progress = now
+
+    def check_idle(self, now: float) -> None:
+        last_progress = self.started if self.last_progress is None else self.last_progress
+        if now - last_progress >= INITIAL_SCAN_NO_PROGRESS_SECONDS:
+            raise InitialScanStalled("Initial scan counters stopped advancing")
+
+
 def wait_for_reload(
     *,
     label: str,
@@ -915,6 +952,7 @@ def wait_for_reload(
     poll_seconds: float,
     completion_logs: tuple[Path, dict[Path, int]] | None = None,
     observe: Callable[[dict[str, object]], None] | None = None,
+    initial_budget: InitialScanBudget | None = None,
 ) -> dict[str, object]:
     """Poll one reload to completion while retaining only sanitized counters."""
 
@@ -927,16 +965,20 @@ def wait_for_reload(
     observations: list[dict[str, object]] = []
     final: dict[str, object] | None = None
     completed_reload: dict[str, object] | None = None
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline + (initial_budget.credited_seconds if initial_budget else 0):
         if process.poll() is not None:
             raise RuntimeError(
                 f"emulebb-rust exited during {label} with code {process.returncode}"
             )
+        if initial_budget is not None:
+            initial_budget.check_idle(time.monotonic())
         sampler.maybe_sample()
         data = client.request(
             "GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
         )
         progress = compact_progress(data)
+        if initial_budget is not None:
+            initial_budget.observe(progress, time.monotonic())
         if observe is not None:
             observe(progress)
         max_active = max(max_active, int(progress.get("activeHashCount") or 0))
@@ -3855,6 +3897,7 @@ def run_campaign(
     heap_profile_dir: Path | None = None, stop_after_watcher_create: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC, memory_bytes: int | None = None,
     larger_host: bool = False, persistence_policy_evidence: dict | None = None,
+    productive_initial_scan: bool = False,
 ) -> tuple[Path, dict[str, object]]:
     """Run initial scan, watcher lifecycle, reload, and persistence phases."""
 
@@ -3862,6 +3905,8 @@ def run_campaign(
     cpus = 1
     if policy is not None and (memory_bytes is None or args.watcher_replay_from is not None):
         raise ValueError("persistence policy requires a full container campaign")
+    if productive_initial_scan and (policy is None or larger_host):
+        raise ValueError("Productive initial scan requires an explicit persistence policy at a standard capacity tier")
     if memory_bytes is not None:
         capacity_spec, capacity_memory, cpus = container_capacity(
             spec.file_count, larger_host=larger_host, persistence_policy=policy,
@@ -3963,12 +4008,14 @@ def run_campaign(
     log_paths: list[Path] = []
     overall_started = time.monotonic()
     overall_deadline = overall_started + args.timeout_seconds
+    credited_scan_seconds = 0.0
+    initial_budget = None
 
     def remaining_seconds() -> float:
         remaining = overall_deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(
-                f"campaign exceeded the {args.timeout_seconds:.0f}s overall timeout"
+                f"campaign exceeded the {overall_deadline - overall_started:.0f}s overall allowance"
             )
         return remaining
 
@@ -3999,6 +4046,8 @@ def run_campaign(
                 "POST", "/library/roots",
                 {"path": str(paths.fixture_root) + os.sep, "watchEnabled": False},
             )
+        if productive_initial_scan:
+            initial_budget = InitialScanBudget(time.monotonic(), spec.file_count, spec.total_bytes)
         initial = wait_for_reload(
             label="watcherReplayBaseline" if replay else "bestEffortInitial",
             client=client,
@@ -4009,7 +4058,11 @@ def run_campaign(
             timeout_seconds=remaining_seconds(),
             poll_seconds=args.poll_seconds,
             completion_logs=initial_completion_logs,
+            initial_budget=initial_budget,
         )
+        if initial_budget is not None:
+            credited_scan_seconds = initial_budget.credited_seconds
+            overall_deadline += credited_scan_seconds
         initial["storage"] = profile_storage_snapshot(profile_dir)
         initial["acceptance"] = phase_acceptance(
             initial,
@@ -4442,7 +4495,7 @@ def run_campaign(
             or functional_watcher_registration,
             "noWatcherErrors": int(logs["watcherErrors"]) == 0,
             "noRestErrors": rest["errorCount"] == 0,
-            "withinTimeout": time.monotonic() - overall_started <= args.timeout_seconds,
+            "withinTimeout": time.monotonic() <= overall_deadline,
         }
         if kad_publications is not None:
             coupled = report["coupledTransfer"]
@@ -4496,6 +4549,15 @@ def run_campaign(
         rust_cgroup_budget.finish_report(report, resource_budget_before, memory_bytes=memory_bytes, cpus=cpus)
         report["finishedAtUtc"] = utc_now()
         report["elapsedSeconds"] = round(time.monotonic() - overall_started, 3)
+        if initial_budget is not None:
+            report["campaignTimeBudget"] = {
+                "baseAllowanceSeconds": args.timeout_seconds,
+                "initialScanNoProgressSeconds": INITIAL_SCAN_NO_PROGRESS_SECONDS,
+                "initialScanVerifiedProgressSeconds": round(initial_budget.credited_seconds, 3),
+                "initialScanCreditAppliedSeconds": round(credited_scan_seconds, 3),
+                "initialScanHighWater": initial_budget.high_water,
+                "effectiveAllowanceSeconds": round(overall_deadline - overall_started, 3),
+            }
         write_json(report_path, report)
     return report_path, report
 
@@ -5383,6 +5445,8 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         report_path, report = run_campaign(
             paths, campaign_args, spec=spec, memory_bytes=memory_bytes,
             larger_host=args.larger_host, persistence_policy_evidence=policy_evidence,
+            productive_initial_scan=(policy_evidence is not None and not args.larger_host
+                                     and not args.hosted_disk_preflight),
         )
         if policy_evidence is not None and (policy_evidence["verified"] is not True or policy_evidence["usage"] is None):
             raise RuntimeError("Container campaign did not verify the receiver persistence policy and usage")
