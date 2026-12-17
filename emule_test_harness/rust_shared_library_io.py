@@ -1396,6 +1396,32 @@ def reactivate_low_resource_receiver(native, base_url: str, evidence: dict) -> N
     evidence["networkActivationAfterRestart"] = acknowledgement
 
 
+def _read_post_restart_detail(native, base_url: str, path: str, deadline: float,
+                              read_attempts: list[dict], observation: dict) -> dict:
+    """Bound each completion GET by the existing poll deadline and retain its timing."""
+    def fetch() -> dict:
+        started = time.monotonic()
+        remaining = deadline - started
+        if remaining <= 0:
+            raise rust_local_ed2k.WaitDeadlineExceeded("Post-restart download detail deadline expired")
+        observation["attemptCount"] += 1
+        attempt = {"attempt": observation["attemptCount"]}
+        timeout = native.HTTP_TIMEOUT_SECONDS
+        token = timeout.set(min(timeout.get(), remaining))
+        try:
+            return native.request_json(base_url, "GET", "/api/v1" + path, API_KEY)
+        except TimeoutError:
+            observation["timeoutCount"] += 1
+            observation["timeoutAttempts"].append(attempt)
+            raise
+        finally:
+            timeout.reset(token)
+            attempt["latencySeconds"] = round(time.monotonic() - started, 6)
+            observation["lastAttempt"] = attempt
+
+    return native._parallel_read(fetch, read_attempts, path=path)
+
+
 def verify_coupled_watcher(
     *, run_root: Path, watch_root: Path, profile_dir: Path,
     observe: Callable[[], dict[str, object]], timeout_seconds: float,
@@ -1580,11 +1606,11 @@ def run_coupled_reload(
         if kad_publications is not None:
             evidence["kadSamplesDuringHashing"] = 0
 
-        def observe(progress: dict[str, object]) -> dict[str, object]:
+        def observe(progress: dict[str, object], *, detail: dict | None = None) -> dict[str, object]:
             nonlocal previous_hashing_bytes, last_print, last_library_probe
             source_sampler.maybe_sample()
             sampler.maybe_sample()
-            row = read(f"/downloads/{job_id}")
+            row = read(f"/downloads/{job_id}") if detail is None else detail
             totals = native._parallel_read(
                 lambda: rust_local_ed2k.download_part_totals(base_url, API_KEY, job_id),
                 read_attempts, path=f"/downloads/{job_id}/parts",
@@ -1668,9 +1694,32 @@ def run_coupled_reload(
                                       **{**reload_args, "timeout_seconds": remaining(),
                                          "poll_seconds": coupled_poll_seconds}, observe=observe)
             evidence["mutationScan"] = changed
+        completion_deadline = min(deadline, time.monotonic() + 300)
+        completion_poll_seconds = 0.5
+        detail_observation = None
+        path = f"/downloads/{job_id}"
+        if low_resource_restart is not None:
+            detail_observation = {"path": "/api/v1" + path, "attemptCount": 0, "timeoutCount": 0, "timeoutAttempts": []}
+            evidence["postRestartCompletionDetail"] = detail_observation
+
+        def completion_probe() -> bool | None:
+            detail = None
+            if detail_observation is not None:
+                try:
+                    detail = _read_post_restart_detail(native, base_url, path, completion_deadline,
+                                                       read_attempts, detail_observation)
+                except TimeoutError as error:
+                    # This one read can time out while delivery is still committing.
+                    if completion_deadline - time.monotonic() <= completion_poll_seconds:
+                        raise rust_local_ed2k.WaitDeadlineExceeded(
+                            "Post-restart download detail deadline expired after a transport timeout"
+                        ) from error
+                    return None
+            return True if observe({}, detail=detail)["state"] == "completed" else None
+
         rust_local_ed2k.wait_for(
-            lambda: True if observe({})["state"] == "completed" else None,
-            timeout_seconds=min(300, remaining()), interval_seconds=0.5,
+            completion_probe,
+            timeout_seconds=min(300, remaining()), interval_seconds=completion_poll_seconds,
             description="coupled payload completion after scan", retry_exceptions=(),
         )
         delivered = rust_local_ed2k.wait_for_download_completed(

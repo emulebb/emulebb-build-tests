@@ -126,7 +126,8 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
 @pytest.mark.parametrize(("fault", "low_resource"), [
     (fault, False) for fault in (None, "activation", "no-hashing", "no-byte-growth", "budget", "scan",
                                  "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown")
-] + [(None, True), ("disabled-after-restart", True)])
+] + [(fault, True) for fault in (None, "disabled-after-restart", "restart-detail-timeout",
+                                  "restart-detail-deadline", "restart-detail-rest-error", "restart-parts-timeout")])
 def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(
     monkeypatch, tmp_path, fault, low_resource,
 ):
@@ -140,6 +141,9 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     source_process = object()
     sample = SimpleNamespace(maybe_sample=lambda **kwargs: None, summary=lambda: {"sampleCount": 4})
     source_client = SimpleNamespace(base_url="http://source/api/v1")
+    now = 100.0
+    if fault in {"restart-detail-timeout", "restart-detail-deadline"}:
+        monkeypatch.setattr(subject.time, "monotonic", lambda: now)
     (tmp_path / "receiver.log").write_text(
         "initial shared-directory reload disabled by daemon settings\n", encoding="utf-8")
     receiver = SimpleNamespace(base_url="http://receiver/api/v1",
@@ -159,6 +163,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
                                     "softTargetBytes": 64 * 1024 * 1024, "limitBytes": 128 * 1024 * 1024}}
 
     def request(url, method, path, key, body=None, **kwargs):
+        nonlocal now
         assert key == subject.API_KEY
         if method == "POST":
             if path == "/api/v1/servers":
@@ -180,6 +185,16 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             if state["removed"]:
                 raise subject.rust_local_ed2k.RustRestFailure("removed", status=404,
                     detail=json.dumps({"error": {"code": "NOT_FOUND"}}))
+            if state.get("restarted") and not state.get("firstCompletionRead"):
+                state["firstCompletionRead"] = True
+                if fault in {"restart-detail-timeout", "restart-detail-deadline"}:
+                    timeout = native_owner.HTTP_TIMEOUT_SECONDS.get()
+                    assert timeout == (0.25 if fault == "restart-detail-deadline" else 3)
+                    now += timeout
+                    raise TimeoutError("observed socket timeout")
+                if fault == "restart-detail-rest-error":
+                    raise subject.rust_local_ed2k.RustRestFailure("typed error", status=409,
+                        detail=json.dumps({"error": {"code": "CONFLICT"}}))
             return {"id": job_id, "hash": file_hash, "state": "completed" if state["parts"] >= 3 else "downloading"}
         if path == "/api/v1/library/scan":
             return {"reloadProgress": {"running": False, "pending": False}, "hashingCount": 0}
@@ -223,6 +238,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         _write_transfer_payload=lambda *args, **kwargs: {"sizeBytes": 10, "sha256": "a" * 64},
         _available_unique_port=lambda *args, **kwargs: next(ports),
         _parallel_read=native_owner._parallel_read, _start_parallel_job=start,
+        HTTP_TIMEOUT_SECONDS=native_owner.HTTP_TIMEOUT_SECONDS,
         _attach_failure_diagnostics=lambda error, name, url, log, **kwargs: error.add_note(name),
         request_json=request, request_document=request_document,
     )
@@ -233,6 +249,8 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     monkeypatch.setattr(subject.rust_local_ed2k, "publish_shared_tree", publish)
 
     def parts(*args):
+        if fault == "restart-parts-timeout" and state.get("restarted"):
+            raise TimeoutError("adjacent route socket timeout")
         state["parts"] += 1
         count = state["parts"]
         present = 1 if fault == "no-byte-growth" and count < 4 else (1, 3, 6, 10)[min(count - 1, 3)]
@@ -240,8 +258,16 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
 
     monkeypatch.setattr(subject.rust_local_ed2k, "download_part_totals", parts)
     def wait(probe, **kwargs):
+        nonlocal now
         assert kwargs["retry_exceptions"] == ()
+        completion = kwargs["description"] == "coupled payload completion after scan"
+        if completion and fault == "restart-detail-deadline":
+            now += kwargs["timeout_seconds"] - 0.25
         value = probe()
+        if completion and fault == "restart-detail-timeout":
+            assert value is None
+            now += kwargs["interval_seconds"]
+            value = probe()
         if value is None:
             raise RuntimeError("synthetic fixture did not settle")
         return value
@@ -276,6 +302,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert arguments["job_id"] == job_id and arguments["file_hash"] == file_hash
         subject.reactivate_low_resource_receiver(native, "http://receiver", evidence)
         state["parts"] = 3
+        state["restarted"] = True
         return receiver, sample
 
     def run():
@@ -288,12 +315,25 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             reload_args={"label": "onePercentMutation", "timeout_seconds": 60.0, "poll_seconds": 2.0},
             require_hashing_overlap=not low_resource, low_resource_restart=restart if low_resource else None,
         )
-    if fault:
+    if fault and fault != "restart-detail-timeout":
         expected_error = (jsonschema.ValidationError if fault == "activation" else
+                          TimeoutError if fault == "restart-parts-timeout" else
                           subject._MissingHashingOverlap if fault in {"no-hashing", "no-byte-growth"} else RuntimeError)
-        with pytest.raises(expected_error):
+        with pytest.raises(expected_error) as failure:
             run()
         assert evidence["status"] == "failed"
+        if fault == "restart-detail-deadline":
+            assert isinstance(failure.value, subject.rust_local_ed2k.WaitDeadlineExceeded)
+            assert evidence["postRestartCompletionDetail"]["attemptCount"] == 1
+            assert evidence["postRestartCompletionDetail"]["timeoutAttempts"] == [{"attempt": 1, "latencySeconds": 0.25}]
+            assert not state["removed"] and "delivery" not in evidence
+        if fault == "restart-detail-rest-error":
+            assert isinstance(failure.value, subject.rust_local_ed2k.RustRestFailure)
+            assert failure.value.status == 409 and failure.value.response_error["code"] == "CONFLICT"
+            assert evidence["postRestartCompletionDetail"]["timeoutCount"] == 0
+        if fault == "restart-parts-timeout":
+            assert evidence["postRestartCompletionDetail"]["attemptCount"] == 1
+            assert evidence["postRestartCompletionDetail"]["timeoutCount"] == 0
         if fault == "disabled-after-restart":
             assert len(server_reads) == 2 and connect_calls == ["http://source", "http://receiver"]
             assert "networkActivationAfterRestart" not in evidence
@@ -311,6 +351,14 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert len(server_reads) == 2 and connect_calls == ["http://source", "http://receiver", "http://receiver"]
         assert evidence["networkActivationAfterRestart"]["operationQueued"] is True
         assert evidence["delivery"]["verifiedSha256"] == "a" * 64 and evidence["baselineRestored"]["ok"]
+        assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": False, "outputExists": False}
+        detail = evidence["postRestartCompletionDetail"]
+        assert detail["path"] == f"/api/v1/downloads/{job_id}"
+        assert detail["attemptCount"] == (2 if fault else 1) and detail["timeoutCount"] == int(bool(fault))
+        if fault == "restart-detail-timeout":
+            assert detail["timeoutAttempts"] == [{"attempt": 1, "latencySeconds": 3.0}]
+            assert detail["lastAttempt"] == {"attempt": 2, "latencySeconds": 0.0}
+        assert native_owner.HTTP_TIMEOUT_SECONDS.get() == 3
     else:
         assert run()["label"] == "onePercentMutation"
         assert evidence["status"] == "passed" and evidence["ok"]
