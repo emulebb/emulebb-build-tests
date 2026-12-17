@@ -524,27 +524,33 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
             raise OSError(errno.ENOSPC, "no space")
         return original_touch(path, *args, **kwargs)
 
-    def json_request(_url, method, path, _key, body=None, **_kwargs):
+    def json_request(_url, method, path, _key, body=None, **kwargs):
         if path == "/api/v1/categories":
-            assert body == {"name": "Low Resource Disk Probe", "destinationDir": str(mount / "incoming")}
+            assert method == "POST" and kwargs["expected_statuses"] == (200,)
+            assert body == {"name": "Low-Resource-Disk-Probe", "destinationDir": str(mount / "incoming")}
             return {"name": body["name"]}
         if path == "/api/v1/downloads":
-            assert body["category"] == "Low Resource Disk Probe" and body["intent"] == "stopped"
+            assert method == "POST" and kwargs["expected_statuses"] == (201,)
+            assert body == {"category": "Low-Resource-Disk-Probe", "intent": "stopped", "source": {
+                "type": "ed2k-link", "link": subject.rust_local_ed2k.ed2k_link_with_source(
+                    f"ed2k://|file|sample|131072|{file_hash}|/", subject.COUPLED_P2P_IP, 1012),
+            }}
             return {"id": "1002", "hash": file_hash}
         assert method == "GET" and path == "/api/v1/downloads/1002"
         if states["removed"]:
             raise subject.rust_local_ed2k.RustRestFailure(
-                "not found", status=404, detail='{"error":{"code":"NOT_FOUND"}}',
+                "not found", status=404, detail='{"error":{"code":"NOT_FOUND","message":"download not found","details":{}}}',
             )
         return {"id": "1002", "hash": file_hash, "state": "failed", "payloadVerified": True,
-                "failure": {"code": "DELIVERY_FAILED",
+                "failure": {"code": "DELIVERY_FAILED", "failedAt": 1,
                             "message": "Some other I/O error" if wrong_failure else "No space (os error 28)"}}
 
     def document_request(_url, method, path, _key, body=None, **_kwargs):
         if path == "/api/v1/downloads/remove":
             assert body == {"ids": ["1002"], "deleteData": True}
+            assert method == "POST" and _kwargs["expected_statuses"] == (207,)
             states["removed"] = True
-            return {"data": [{"id": "1002", "status": "accepted", "httpStatus": 202}]}
+            return {"data": [{"id": "1002", "status": "accepted", "httpStatus": 202}], "meta": {"apiVersion": "v1"}}
         assert path == "/api/v1/settings"
         if method == "PATCH":
             assert body["expectedRevision"] == "1"
@@ -583,8 +589,10 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     })
     monkeypatch.setattr(subject.rust_local_ed2k, "wait_for_download_completed", deliver)
     result = {}
+    openapi = subject.rust_openapi_responses.load_openapi_document()
     inputs = {"run_root": tmp_path, "receiver_url": "http://127.0.0.1:1010",
-              "source_url": "http://127.0.0.1:1011", "source_port": 1012}
+              "source_url": "http://127.0.0.1:1011", "source_port": 1012,
+              "openapi": openapi, "requests": subject._low_disk_rest_requests(openapi, mount / "incoming")}
     if wrong_failure:
         with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
@@ -596,6 +604,32 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         assert result["delivery"] == {"jobId": "1002", "hash": file_hash, "sha256": sha256, "reusedJob": True}
         assert result["recovered"] is True and states == {"removed": True, "reserve": 0}
     assert not list((mount / "pressure").iterdir())
+
+
+@pytest.mark.parametrize(("route", "field", "wrong"), [
+    ("/api/v1/categories", "name", "Low Resource Disk Probe"),
+    ("/api/v1/downloads", "category", {"name": "Low-Resource-Disk-Probe"}),
+    ("/api/v1/downloads/remove", "ids", [1002]),
+    ("/api/v1/downloads/remove", "deleteData", "true"),
+])
+def test_low_disk_preflight_rejects_requests_outside_the_existing_openapi(route, field, wrong):
+    openapi = subject.rust_openapi_responses.load_openapi_document()
+    requests = subject._low_disk_rest_requests(openapi, Path("/emulebb-low-disk/incoming"))
+    invalid = {**requests[route], field: wrong}
+    with pytest.raises(jsonschema.ValidationError):
+        subject._validate_low_disk_post(openapi, route, invalid)
+
+
+def test_low_disk_gate_refuses_unpinned_openapi_before_fixture(tmp_path, monkeypatch):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "ci-toolchain.json").write_text(json.dumps({"openapi_sha256": "0" * 64}), encoding="utf-8")
+    monkeypatch.setattr(subject, "prepare_fixture", lambda *_args, **_kwargs: pytest.fail("fixture must not start"))
+    result = {"gate": True}
+    with pytest.raises(RuntimeError, match="exact Rust source OpenAPI pin"):
+        subject.run_low_resource_campaign(SimpleNamespace(rust_repo=tmp_path), None, "regression-256",
+                                          {"libraryFiles": 1, "retainedJobs": 1, "incompleteJobs": 1}, result)
+    assert result["firstBlocker"] == "low-disk-contract"
 
 
 def test_cgroup_budget_reports_cpu_throttle_delta(tmp_path, monkeypatch):

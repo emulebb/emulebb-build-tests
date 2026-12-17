@@ -4890,8 +4890,31 @@ def low_disk_capacity(root: Path) -> LowDiskCapacity:
     }
 
 
+def _validate_low_disk_post(openapi: dict, route: str, body: dict) -> None:
+    operation = openapi["paths"][route.removeprefix("/api/v1")]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    rust_openapi_responses.validate_openapi_schema(openapi, schema, body)
+
+
+def _low_disk_rest_requests(openapi: dict, incoming: Path) -> dict[str, dict]:
+    """Check the exact wire shape before running the resource gate."""
+    category = "Low-Resource-Disk-Probe"
+    # Only the published link and returned job ID are replaced during the run.
+    sample_link = f"ed2k://|file|Foundation.Low.Disk.Payload.bin|131072|{'a' * 32}|/"
+    requests = {
+        "/api/v1/categories": {"name": category, "destinationDir": str(incoming)},
+        "/api/v1/downloads": {"source": {"type": "ed2k-link", "link": sample_link},
+                              "intent": "stopped", "category": category},
+        "/api/v1/downloads/remove": {"ids": ["1"], "deleteData": True},
+    }
+    for route, body in requests.items():
+        _validate_low_disk_post(openapi, route, body)
+    return requests
+
+
 def low_resource_disk_recovery(
     root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
+    openapi: dict, requests: dict[str, dict],
 ) -> None:
     """Drive real delivery through ENOSPC and recover the same verified job."""
     floor = 1024 * 1024
@@ -4908,7 +4931,6 @@ def low_resource_disk_recovery(
     native = _native_transfer_harness()
     key = "minFreeIncomingBytes"
     setting = f"storage.{key}"
-    category = "Low Resource Disk Probe"
     settings_path = "/api/v1/settings"
     snapshot = native.request_document(receiver_url, "GET", settings_path, API_KEY)
     saved = snapshot["data"]["saved"]["storage"][key]
@@ -4918,7 +4940,7 @@ def low_resource_disk_recovery(
         raise RuntimeError("Low-disk delivery requires the fixed incoming reserve to take effect live")
     evidence["incomingReserveBytes"] = floor
     native.request_json(receiver_url, "POST", "/api/v1/categories", API_KEY,
-                        {"name": category, "destinationDir": str(incoming)})
+                        requests["/api/v1/categories"], expected_statuses=(200,))
     payload_path = run_root / "low-disk-seed" / "Foundation.Low.Disk.Payload.bin"
     payload = native._write_transfer_payload(payload_path, payload_bytes, identity=b"low-resource-disk")
     published = rust_local_ed2k.publish_shared_tree(
@@ -4926,10 +4948,11 @@ def low_resource_disk_recovery(
     )["sharedFiles"]["matched"]
     file_hash = published["hash"]
     link = rust_local_ed2k.ed2k_link_with_source(published["ed2kLink"], COUPLED_P2P_IP, source_port)
+    download = requests["/api/v1/downloads"]
+    download["source"]["link"] = link
+    _validate_low_disk_post(openapi, "/api/v1/downloads", download)
     admission = native.request_json(
-        receiver_url, "POST", "/api/v1/downloads", API_KEY,
-        {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped", "category": category},
-        expected_statuses=(201,),
+        receiver_url, "POST", "/api/v1/downloads", API_KEY, download, expected_statuses=(201,),
     )
     job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
     job_path = f"/api/v1/downloads/{job_id}"
@@ -4964,6 +4987,8 @@ def low_resource_disk_recovery(
             if row["state"] != "failed":
                 return None
             fault = row.get("failure") or {}
+            fault_schema = rust_openapi_responses.openapi_schema_component(openapi, "DownloadFailure")
+            rust_openapi_responses.validate_openapi_schema(openapi, fault_schema, fault)
             if (row.get("id") != job_id or row.get("hash") != file_hash or row.get("payloadVerified") is not True
                     or fault.get("code") != "DELIVERY_FAILED"
                     or "os error 28" not in fault.get("message", "").lower()):
@@ -4988,10 +5013,15 @@ def low_resource_disk_recovery(
     if delivered["deliveryOwnership"] != "owned":
         raise RuntimeError("Low-disk delivery output does not belong to the scenario job")
     evidence["delivery"] = {"jobId": job_id, "hash": file_hash, "sha256": payload["sha256"], "reusedJob": True}
+    removal = requests["/api/v1/downloads/remove"]
+    removal["ids"] = [job_id]
+    _validate_low_disk_post(openapi, "/api/v1/downloads/remove", removal)
     removed = native.request_document(
-        receiver_url, "POST", "/api/v1/downloads/remove", API_KEY,
-        {"ids": [job_id], "deleteData": True}, expected_statuses=(207,),
+        receiver_url, "POST", "/api/v1/downloads/remove", API_KEY, removal, expected_statuses=(207,),
     )
+    response = rust_openapi_responses.openapi_operation_response(openapi, "POST", "/downloads/remove", 207)
+    schema = rust_openapi_responses.response_json_schema(response, "POST /downloads/remove 207")
+    rust_openapi_responses.validate_openapi_schema(openapi, schema, removed)
     if rust_local_ed2k.require_download_batch(removed, job_id).get("status") != "accepted":
         raise RuntimeError("Low-disk transfer could not retire its copied output")
 
@@ -5001,6 +5031,9 @@ def low_resource_disk_recovery(
         except rust_local_ed2k.RustRestFailure as error:
             if error.status != 404 or error.response_error.get("code") != "NOT_FOUND":
                 raise
+            response = rust_openapi_responses.openapi_operation_response(openapi, "GET", "/downloads/{id}", 404)
+            schema = rust_openapi_responses.response_json_schema(response, "GET /downloads/{id} 404")
+            rust_openapi_responses.validate_openapi_schema(openapi, schema, {"error": error.response_error})
             return True if not delivered_path.exists() else None
         return None
 
@@ -5025,6 +5058,17 @@ def run_low_resource_campaign(
     def stage(name: str) -> None:
         result["firstBlocker"] = name
         print(f"{profile}: {name}", file=sys.stderr, flush=True)
+
+    low_disk_root = Path("/emulebb-low-disk")
+    disk_contract = None
+    if result["gate"]:
+        stage("low-disk-contract")
+        contract = rust_openapi_responses.OPENAPI_CONTRACT_PATH
+        toolchain = json.loads((paths.rust_repo / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+        if hashlib.sha256(contract.read_bytes()).hexdigest() != toolchain["openapi_sha256"]:
+            raise RuntimeError("Low-disk proof requires the exact Rust source OpenAPI pin")
+        openapi = rust_openapi_responses.load_openapi_document(contract)
+        disk_contract = (openapi, _low_disk_rest_requests(openapi, low_disk_root / "incoming"))
 
     stage("fixture")
     result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
@@ -5105,9 +5149,12 @@ def run_low_resource_campaign(
     def prove_low_disk(source_url: str, source_port: int) -> None:
         stage("low-disk-recovery")
         result["boundedFilesystem"] = {}
+        assert disk_contract is not None
+        openapi, requests = disk_contract
         low_resource_disk_recovery(
-            Path("/emulebb-low-disk"), result["boundedFilesystem"], run_root=run_root,
+            low_disk_root, result["boundedFilesystem"], run_root=run_root,
             receiver_url=client.base_url.removesuffix("/api/v1"), source_url=source_url, source_port=source_port,
+            openapi=openapi, requests=requests,
         )
         result["retainedAfterLowDisk"] = retained_download_observation(client, expected)
         if not result["retainedAfterLowDisk"]["ok"]:
