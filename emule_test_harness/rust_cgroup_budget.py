@@ -11,6 +11,7 @@ _MEMORY_COUNTERS = {
     "memory.stat": {"anon", "file", "kernel", "file_dirty", "file_writeback", "slab", "slab_reclaimable"},
     "memory.events": {"max", "oom", "oom_kill", "oom_group_kill"},
 }
+CPU_THROTTLE_COUNTERS = ("nr_periods", "nr_throttled", "throttled_usec")
 
 
 def _read_memory_sample(path: Path) -> str:
@@ -79,7 +80,7 @@ def sample_budget(*, root: Path = Path("/sys/fs/cgroup"),
         raise ValueError("cgroup CPU period must be positive")
     identity = root.stat()
     events = _counters(root / "memory.events")
-    return {
+    sample = {
         "scope": "campaign-process-tree",
         "scopeIdentity": [identity.st_dev, identity.st_ino],
         "memoryMaxBytes": _limit((root / "memory.max").read_text(encoding="ascii").strip()),
@@ -89,6 +90,10 @@ def sample_budget(*, root: Path = Path("/sys/fs/cgroup"),
         "oom": events["oom"], "oomKill": events["oom_kill"],
         "oomGroupKill": events["oom_group_kill"],
     }
+    if (root / "cpu.stat").is_file():
+        cpu = _counters(root / "cpu.stat")
+        sample["cpuThrottling"] = {key: cpu[key] for key in CPU_THROTTLE_COUNTERS if key in cpu}
+    return sample
 
 
 def matches_target(value: dict, memory_bytes: int, *, cpus: int = 1) -> bool:
@@ -108,6 +113,12 @@ def finish_report(
     try:
         after = sample_budget()
         evidence["after"] = after
+        if after is not None and "cpuThrottling" in before and "cpuThrottling" in after:
+            evidence["cpuThrottlingDelta"] = {
+                key: after["cpuThrottling"][key] - before["cpuThrottling"][key]
+                for key in CPU_THROTTLE_COUNTERS
+                if key in before["cpuThrottling"] and key in after["cpuThrottling"]
+            }
         limit_fields = ("memoryMaxBytes", "swapMaxBytes", "cpuQuotaMicros", "cpuPeriodMicros")
         checks = {
             "sameScope": after is not None and before["scopeIdentity"] == after["scopeIdentity"],

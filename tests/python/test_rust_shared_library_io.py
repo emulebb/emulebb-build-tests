@@ -390,6 +390,38 @@ def cgroup_files(tmp_path):
     return root, membership
 
 
+@pytest.mark.parametrize(("profile", "mib", "files", "unfinished", "seconds"), [
+    ("regression-256", 256, 1000, 20, 1800),
+    ("advisory-128", 128, 100, 2, 600),
+])
+def test_low_resource_profiles_pin_fixture_and_budget(profile, mib, files, unfinished, seconds):
+    args = subject.build_parser().parse_args([
+        "container-run", "--archive", "asset", "--source-sha", "a" * 40, "--version", "0.1.0",
+        "--native-root", "native", "--report-root", "reports", "--resource-profile", profile,
+    ])
+    spec, capacity = subject.low_resource_capacity(args.resource_profile)
+    spec.validate()
+    assert args.library_files is None and spec.file_count == files
+    assert capacity == {"libraryFiles": files, "memoryBytes": mib * 1024 ** 2, "retainedJobs": files,
+                        "incompleteJobs": unfinished, "observationSeconds": seconds}
+
+
+def test_cgroup_budget_reports_cpu_throttle_delta(tmp_path, monkeypatch):
+    root, membership = cgroup_files(tmp_path)
+    statistics = root / "cpu.stat"
+    statistics.write_text("usage_usec 44\nnr_periods 20\nnr_throttled 2\nthrottled_usec 410\n")
+    before = cgroup_budget.sample_budget(root=root, membership=membership)
+    statistics.write_text("usage_usec 102\nnr_periods 40\nnr_throttled 8\nthrottled_usec 1410\n")
+    after = cgroup_budget.sample_budget(root=root, membership=membership)
+    monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: after)
+    report = {"status": "passed", "qualificationScope": {}}
+    cgroup_budget.finish_report(report, before, memory_bytes=512 * 1024 ** 2)
+    assert report["kernelResourceBudget"]["cpuThrottlingDelta"] == {
+        "nr_periods": 20, "nr_throttled": 6, "throttled_usec": 1000,
+    }
+    assert report["kernelResourceBudget"]["ok"] is True
+
+
 def test_cgroup_memory_pressure_continues_without_optional_kernel_files(tmp_path):
     assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {}
     (tmp_path / "memory.current").write_text("481000000\n", encoding="ascii")

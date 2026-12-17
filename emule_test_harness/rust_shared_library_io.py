@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
+import math
 import os
 import shlex
 import socket
@@ -78,6 +80,10 @@ DEFAULT_LAN_STARTUP_TIMEOUT_SECONDS = 5 * 60
 DEFAULT_OFFERFILES_SCALE_TIMEOUT_SECONDS = 3 * 60 * 60
 HOSTED_LIBRARY_DISK_RESERVE_BYTES = 2 * 1024 ** 3
 STATUS_LATENCY_LIMIT_SECONDS = 10.0
+LOW_RESOURCE_PROFILES = {
+    "regression-256": (256, 1_000, 20, 30 * 60),
+    "advisory-128": (128, 100, 2, 10 * 60),
+}
 LIBRARY_FILES_PROBE_PATH = "/library/files?view=shared&limit=1&countTotal=true"
 LIBRARY_FILE_SORTS = (
     "displayName", "sizeBytes", "sessionUploadedBytes", "sessionUploadRequests",
@@ -1185,7 +1191,9 @@ def storage_acceptance(
     return checks
 
 
-def retained_download_observation(client: RestClient) -> dict[str, object]:
+def retained_download_observation(
+    client: RestClient, expected: dict[str, int] = RETAINED_DOWNLOAD_EXPECTED,
+) -> dict[str, object]:
     """Capture the combined workload's public counts without timing promises."""
     counts = client.request("GET", "/snapshot")["downloads"]
     stats = client.request("GET", "/stats")
@@ -1196,10 +1204,10 @@ def retained_download_observation(client: RestClient) -> dict[str, object]:
         "started": sum(resources.get(key, 0) for key in ("active", "preparing", "waiting")),
     }
     observed["ok"] = observed == {
-        "unfinished": RETAINED_DOWNLOAD_EXPECTED["unfinishedDownloads"],
-        "completed": RETAINED_DOWNLOAD_EXPECTED["completedDownloads"],
-        "total": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"],
-        "started": RETAINED_DOWNLOAD_EXPECTED["startedDownloads"],
+        "unfinished": expected["unfinishedDownloads"],
+        "completed": expected["completedDownloads"],
+        "total": expected["downloadJobs"],
+        "started": expected["startedDownloads"],
     }
     return observed
 
@@ -1418,6 +1426,8 @@ def run_coupled_reload(
     require_hashing_overlap: bool = True,
     kad_publications: CoupledKadPublications | None = None,
     watch_root: Path | None = None,
+    low_resource_restart: Callable[..., tuple] | None = None,
+    retained_expected: dict[str, int] | None = None,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1474,7 +1484,8 @@ def run_coupled_reload(
         acknowledgement_schema = rust_openapi_responses.openapi_schema_component(
             openapi, "ServerConnectAcknowledgement")
         payload_path = run_root / "coupled-source-data" / "Foundation.Coupled.Payload.bin"
-        payload = native._write_transfer_payload(payload_path, 64 * 1024 * 1024,
+        payload_mib = 24 if low_resource_restart is not None else 64
+        payload = native._write_transfer_payload(payload_path, payload_mib * 1024 * 1024,
                                                  identity=b"foundation-coupled-scan")
         ip = COUPLED_P2P_IP
         ports: set[int] = {20019, COUPLED_KAD_PORT}
@@ -1608,15 +1619,21 @@ def run_coupled_reload(
                 run_root=run_root, watch_root=watch_root, profile_dir=profile_dir,
                 observe=lambda: observe({}), timeout_seconds=min(40, remaining()),
             )
-        if before_scan is not None:
-            before_scan()
-        if "completion_logs" in reload_args:
-            reload_args = {**reload_args, "completion_logs": (profile_dir, reload_log_offsets(profile_dir))}
-        client.request("POST", "/library/scan", {})
-        changed = wait_for_reload(client=client, process=process, sampler=sampler,
-                                  **{**reload_args, "timeout_seconds": remaining(),
-                                     "poll_seconds": coupled_poll_seconds}, observe=observe)
-        evidence["mutationScan"] = changed
+        changed = {}
+        if low_resource_restart is not None:
+            client, sampler = low_resource_restart(
+                job_id=job_id, file_hash=file_hash, payload=payload, timeout_seconds=remaining(),
+            )
+        else:
+            if before_scan is not None:
+                before_scan()
+            if "completion_logs" in reload_args:
+                reload_args = {**reload_args, "completion_logs": (profile_dir, reload_log_offsets(profile_dir))}
+            client.request("POST", "/library/scan", {})
+            changed = wait_for_reload(client=client, process=process, sampler=sampler,
+                                      **{**reload_args, "timeout_seconds": remaining(),
+                                         "poll_seconds": coupled_poll_seconds}, observe=observe)
+            evidence["mutationScan"] = changed
         rust_local_ed2k.wait_for(
             lambda: True if observe({})["state"] == "completed" else None,
             timeout_seconds=min(300, remaining()), interval_seconds=0.5,
@@ -1664,7 +1681,13 @@ def run_coupled_reload(
 
         rust_local_ed2k.wait_for(retired, timeout_seconds=min(120, remaining()), interval_seconds=0.5,
                                 description="coupled fixture retirement", retry_exceptions=())
-        evidence["baselineRestored"] = retained_download_observation(client)
+        evidence["baselineRestored"] = (
+            retained_download_observation(client)
+            if retained_expected is None else retained_download_observation(client, retained_expected)
+        )
+        if low_resource_restart is not None and watch_root is not None:
+            if evidence["libraryPaging"]["completedTraversals"] == 0:
+                raise RuntimeError("low-resource transfer had no overlapping paged read")
         evidence["ok"] = (not require_hashing_overlap or evidence["overlapObservations"] > 0) and evidence["baselineRestored"]["ok"]
         evidence["status"] = "passed" if evidence["ok"] else "failed"
     except Exception as error:
@@ -1781,7 +1804,8 @@ def run_mixed_transfer(paths: HarnessPaths) -> Path:
 
 def start_daemon(
     paths: HarnessPaths, profile_dir: Path, log_path: Path, port: int,
-    *, retained_downloads: int = 0, trace_metadata: bool = False, heap_profile_dir: Path | None = None,
+    *, retained_downloads: int = 0, unfinished_downloads: int | None = None,
+    trace_metadata: bool = False, heap_profile_dir: Path | None = None,
     p2p_bind_ip: str | None = None, coupled_kad: bool = False,
     persistence_policy: str | None = None, trace_source_preparation: bool = False,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
@@ -1816,6 +1840,7 @@ def start_daemon(
     if retained_downloads:
         rust_metadata.seed_retained_download_scale(
             profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE, count=retained_downloads,
+            **({"unfinished_count": unfinished_downloads} if unfinished_downloads is not None else {}),
         )
     process_env = (
         os.environ.copy()
@@ -1863,6 +1888,7 @@ def start_configured_daemon(
         if persistence_policy is not None:
             process_env[PERSISTENCE_POLICY_ENV] = persistence_policy
             process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{PERSISTENCE_TRACE_TARGET}=info"
+    started_at = time.monotonic()
     if heap_profile_dir is not None:
         heap_profile_dir.mkdir(parents=True, exist_ok=False)
         with log_path.open("w", encoding="utf-8") as output:
@@ -1876,6 +1902,7 @@ def start_configured_daemon(
     client = RestClient(f"http://{rest_address}:{rest_port}/api/v1", API_KEY)
     try:
         wait_for_rest(client, process, 300.0 if heap_profile_dir is not None else 60.0)
+        client.startup_seconds = time.monotonic() - started_at
         observed_pid = None
         if heap_profile_dir is not None:
             # Observe the daemon, not heaptrack's shell/interpreter processes.
@@ -4798,13 +4825,216 @@ def extract_container_archive(archive: Path, unpacked: Path) -> Path:
     return unpacked / "emulebb-rust/emulebb-rust"
 
 
+def low_resource_capacity(profile: str) -> tuple[FixtureSpec, dict[str, int]]:
+    """Resolve the fixed local workload and kernel budget."""
+    memory_mib, files, unfinished, seconds = LOW_RESOURCE_PROFILES[profile]
+    spec = FixtureSpec(
+        top_directories=files // 100, leaf_directories_per_top=10,
+        small_count=files * 8 // 10, medium_count=files * 15 // 100, large_count=files * 5 // 100,
+        small_size=4096, medium_size=16384, large_size=65536,
+    )
+    return spec, {"libraryFiles": files, "memoryBytes": memory_mib * 1024 * 1024,
+                  "retainedJobs": files, "incompleteJobs": unfinished, "observationSeconds": seconds}
+
+
+def low_resource_disk_recovery(root: Path, evidence: dict) -> None:
+    """Prove ENOSPC and write/readback recovery on the isolated bounded mount."""
+    free = shutil.disk_usage(root).free
+    if root.is_symlink() or not root.is_mount() or not 0 < free <= 4 * 1024 * 1024:
+        raise RuntimeError("Low-disk probe requires the owned bounded tmpfs")
+    filler = root / "fill.bin"
+    payload = root / "recovery.bin"
+    block = b"e" * 4096
+    evidence["freeBytesBefore"] = free
+    with filler.open("xb", buffering=0) as handle:
+        while shutil.disk_usage(root).free >= len(block) and handle.tell() < free:
+            handle.write(block)
+    try:
+        with payload.open("xb", buffering=0) as handle:
+            handle.write(block)
+    except OSError as failure:
+        if failure.errno != errno.ENOSPC:
+            raise
+        evidence["observedEnospc"] = True
+    finally:
+        payload.unlink(missing_ok=True)
+        filler.unlink()
+    if not evidence.get("observedEnospc"):
+        raise RuntimeError("Bounded volume allowed writes after filling")
+    try:
+        with payload.open("xb") as handle:
+            handle.write(block)
+        evidence["recovered"] = payload.read_bytes() == block
+        if not evidence["recovered"]:
+            raise RuntimeError("Bounded volume recovery readback failed")
+    finally:
+        payload.unlink(missing_ok=True)
+
+
+def run_low_resource_campaign(
+    paths: HarnessPaths, spec: FixtureSpec, profile: str, capacity: dict[str, int], result: dict,
+) -> None:
+    """Exercise the small fixture and a same-profile transfer restart inside one cap."""
+    files, jobs, unfinished = (capacity[key] for key in ("libraryFiles", "retainedJobs", "incompleteJobs"))
+    expected = {"downloadJobs": jobs, "unfinishedDownloads": unfinished,
+                "completedDownloads": jobs - unfinished, "startedDownloads": 0}
+    def stage(name: str) -> None:
+        result["firstBlocker"] = name
+        print(f"{profile}: {name}", file=sys.stderr, flush=True)
+
+    stage("fixture")
+    result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
+    run_root = paths.runs_root / "low-resource"
+    run_root.mkdir(parents=True)
+    profile_dir = run_root / "receiver"
+    log_path = run_root / "receiver.log"
+    port = choose_loopback_port()
+    clients: list[RestClient] = []
+    process = client = sampler = None
+    transfer: dict = {}
+    result["transfer"] = transfer
+    duration = capacity["observationSeconds"]
+    started = time.monotonic()
+
+    def library_pages() -> None:
+        rows = rust_rest_contract.iter_library_files(
+            lambda path: client.request("GET", path, timeout_seconds=15), view="shared", limit=50,
+        )
+        if len(list(islice(rows, 51))) != 51:
+            raise RuntimeError("Small library did not expose a continuation page")
+
+    def restart(*, job_id: str, file_hash: str, payload: dict, timeout_seconds: float) -> tuple:
+        nonlocal process, client, sampler
+        stage("verified-partial")
+        native = _native_transfer_harness()
+        base_url = client.base_url.removesuffix("/api/v1")
+        size = int(payload["sizeBytes"])
+        path = f"/downloads/{job_id}/parts?limit=200"
+
+        def partial(stopped: bool) -> dict | None:
+            pages = client.request("GET", path)
+            if pages.get("meta", {}).get("hasMore") is not False:
+                raise RuntimeError("Partial verification requires all parts in the bounded page")
+            data = {"download": client.request("GET", f"/downloads/{job_id}"), "parts": pages.get("data")}
+            snapshot = rust_rest_contract.verified_partial_snapshot(
+                data, download_id=job_id, expected_hash=file_hash, expected_size=size,
+            )
+            if snapshot and (not stopped or (snapshot["intent"] == "stopped" and snapshot["state"] == "stopped")):
+                return snapshot
+            return None
+
+        def wait_partial(stopped: bool) -> dict:
+            return rust_local_ed2k.wait_for(
+                lambda: partial(stopped), timeout_seconds=min(90, timeout_seconds),
+                interval_seconds=0.5, description="low-resource verified partial checkpoint",
+                retry_exceptions=(),
+            )
+
+        wait_partial(False)
+        stopped = native.request_document(
+            base_url, "POST", "/api/v1/downloads/stop", API_KEY, {"ids": [job_id]}, expected_statuses=(207,),
+        )
+        if rust_local_ed2k.require_download_batch(stopped, job_id).get("status") != "accepted":
+            raise RuntimeError("Low-resource partial download did not stop")
+        before = wait_partial(True)
+        transfer["partialBeforeRestart"] = before
+        stage("restart")
+        shutdown = stop_daemon(process, client)
+        transfer["preRestartShutdown"] = shutdown
+        if shutdown.get("method") != "rest" or shutdown.get("exitCode") != 0:
+            raise RuntimeError("Receiver pre-restart shutdown was not graceful")
+        stored = native._verify_stored_partial(profile_dir / "temp", job_id, payload, before)
+        process, client, sampler = start_configured_daemon(
+            paths, profile_dir, run_root / "receiver-restart.log", rest_address="127.0.0.1", rest_port=port,
+        )
+        transfer["restartSeconds"] = client.startup_seconds
+        clients.append(client)
+        after = partial(True)
+        if after != before or native._verify_stored_partial(profile_dir / "temp", job_id, payload, after) != stored:
+            raise RuntimeError("Receiver restart changed the persisted verified partial")
+        transfer["partialAfterRestart"] = after
+        stage("transfer-resume")
+        native.request_json(base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+        native._start_parallel_job(base_url, job_id, transfer["startAttempts"], api_key=API_KEY)
+        return client, sampler
+
+    try:
+        stage("startup")
+        process, client, sampler = start_daemon(
+            paths, profile_dir, log_path, port, retained_downloads=jobs,
+            unfinished_downloads=unfinished, p2p_bind_ip=COUPLED_P2P_IP,
+        )
+        result["startupSeconds"] = client.startup_seconds
+        clients.append(client)
+        stage("library-and-history")
+        result["retainedDownloadFixture"] = retained_download_observation(client, expected)
+        if not result["retainedDownloadFixture"]["ok"]:
+            raise RuntimeError("Low-resource retained fixture differed from its profile")
+        client.request("POST", "/library/roots", {"path": str(paths.fixture_root), "watchEnabled": True})
+        initial = wait_for_reload(
+            label="lowResourceInitial", client=client, process=process, sampler=sampler,
+            disk_counter_key=None, expected_scanned=files, timeout_seconds=180, poll_seconds=0.5,
+        )
+        result["initialCatalog"] = initial["sharedFilesTotal"]
+        if initial["sharedFilesTotal"] != files:
+            raise RuntimeError("Low-resource shared catalog differed from its profile")
+        library_pages()
+        stage("transfer-and-watcher" if result["gate"] else "transfer")
+        run_coupled_reload(
+            paths=paths, run_root=run_root, client=client, process=process, sampler=sampler,
+            profile_dir=profile_dir, receiver_log_path=log_path, evidence=transfer,
+            reload_args={"timeout_seconds": 480, "poll_seconds": 0.5},
+            require_hashing_overlap=False, watch_root=paths.fixture_root if result["gate"] else None,
+            low_resource_restart=restart, retained_expected=expected,
+        )
+        if result["gate"]:
+            stage("low-disk-recovery")
+            result["boundedFilesystem"] = {}
+            low_resource_disk_recovery(Path("/emulebb-low-disk"), result["boundedFilesystem"])
+        stage("sustained-rest")
+        while True:
+            client.request("GET", "/stats", timeout_seconds=15)
+            library_pages()
+            sampler.maybe_sample()
+            elapsed = time.monotonic() - started
+            if elapsed >= duration:
+                break
+            print(f"{profile}: {elapsed:.0f}/{duration}s, REST and library paging responding", file=sys.stderr, flush=True)
+            time.sleep(min(15, duration - elapsed))
+        stage("shutdown")
+        result["observationSeconds"] = elapsed
+        result["receiverShutdown"] = stop_daemon(process, client)
+        if result["receiverShutdown"].get("method") != "rest" or result["receiverShutdown"].get("exitCode") != 0:
+            raise RuntimeError("Final receiver shutdown was not graceful")
+        result.update(status="passed", acceptance={"ok": True}, firstBlocker=None)
+    finally:
+        if "receiverShutdown" not in result:
+            result["receiverShutdown"] = stop_daemon(process, client)
+        if sampler is not None:
+            result["receiverProcess"] = sampler.summary()
+        requests = sorted(float(row["latencySeconds"]) for source in clients for row in source.samples
+                          if row["method"] == "GET")
+        result["rest"] = {"getCount": len(requests),
+                          "getP95Seconds": requests[math.ceil(len(requests) * 0.95) - 1] if requests else None,
+                          "errorCount": sum(len(source.errors) for source in clients)}
+
+
 def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
-    spec, memory_bytes, cpus = container_capacity(
-        args.library_files, larger_host=args.larger_host, persistence_policy=args.persistence_policy,
-    )
+    profile = getattr(args, "resource_profile", None)
+    if profile:
+        if args.larger_host or args.persistence_policy is not None or args.hosted_disk_preflight:
+            raise ValueError("Low-resource profiles are for local packages without a persistence override")
+        spec, capacity = low_resource_capacity(profile)
+        memory_bytes, cpus = capacity["memoryBytes"], 1
+    else:
+        spec, memory_bytes, cpus = container_capacity(
+            args.library_files, larger_host=args.larger_host, persistence_policy=args.persistence_policy,
+        )
+        capacity = {"libraryFiles": spec.file_count, "memoryBytes": memory_bytes,
+                    "retainedJobs": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"]}
     if sys.platform != "linux":
         raise RuntimeError("Container campaign requires native Linux execution")
     output = get_workspace_output_root().resolve()
@@ -4820,9 +5050,10 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         raise RuntimeError("Container Rust source differs from the admitted archive")
     reports.mkdir(parents=True, exist_ok=True)
     result = {"schema": "emulebb.rust-container-campaign.v1", "status": "running",
-              "capacityTarget": {"libraryFiles": spec.file_count, "memoryBytes": memory_bytes,
-                                 "retainedJobs": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"]},
+              "capacityTarget": capacity,
               "qualificationScope": {"containerLimitsEnforced": False}, "acceptance": {"ok": False}}
+    if profile:
+        result.update(profile=profile, gate=profile == "regression-256", firstBlocker="kernel-budget")
     policy_evidence = None
     if args.persistence_policy is not None:
         policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False, "usage": None}
@@ -4832,6 +5063,8 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         before = rust_cgroup_budget.sample_budget()
         if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes, cpus=cpus):
             raise RuntimeError("Container campaign kernel limits do not match the required budget")
+        if profile and set(before.get("cpuThrottling", {})) != set(rust_cgroup_budget.CPU_THROTTLE_COUNTERS):
+            raise RuntimeError("Low-resource campaign requires kernel CPU throttling counters")
         if args.hosted_disk_preflight:
             # WHY: the runner's advertised SSD does not describe the free space
             # on the Docker volume after the archive and runtime image arrive.
@@ -4844,6 +5077,8 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             result["hostedDiskPreflight"] = disk
             if not disk["admitted"]:
                 raise RuntimeError("Hosted runner does not have space for the fixture and working data")
+        if profile:
+            result["firstBlocker"] = "archive"
         package = load_script_module("shared_library_portable_package", "smoke-rust-release-package.py")
         manifest = package._verify_package_manifest(
             archive, args.source_sha, args.version, "x86_64-unknown-linux-gnu",
@@ -4861,6 +5096,10 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             runs_root=scenario / "runs", reports_root=reports / "campaign",
             staged_executable=executable,
         )
+        if profile:
+            result.update(sourceSha=args.source_sha, archiveSha256=manifest["sha256"])
+            run_low_resource_campaign(paths, spec, profile, capacity, result)
+            return result
         result["coupledPreflight"] = {}
         run_coupled_preflight(paths, native / "preflight", result["coupledPreflight"], prove_kad=True)
         # Docker's physical backing may be opaque. Retain the actual inventory;
@@ -4895,10 +5134,21 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
                       acceptance={"ok": report.get("acceptance", {}).get("ok") is True})
     except BaseException as error:
         result.update(status="failed", error=type(error).__name__)
-        raise
+        if profile != "advisory-128" or not isinstance(error, Exception) or "archiveSha256" not in result:
+            raise
+        result["failureMessage"] = str(error)
     finally:
         # Cover extraction and fixture preparation as well as all daemon phases.
         rust_cgroup_budget.finish_report(result, before, memory_bytes=memory_bytes, cpus=cpus)
+        if profile and before is not None:
+            counters = result["kernelResourceBudget"].get("cpuThrottlingDelta", {})
+            if set(counters) != set(rust_cgroup_budget.CPU_THROTTLE_COUNTERS) or any(n < 0 for n in counters.values()):
+                result.update(status="failed", acceptance={"ok": False})
+            if result["status"] == "failed" and result["firstBlocker"] is None:
+                result["firstBlocker"] = "kernel-resource-accounting"
+            if (profile == "advisory-128" and result["status"] == "failed"
+                    and result["qualificationScope"]["containerLimitsEnforced"] and "archiveSha256" in result):
+                result["status"] = "advisoryFailed"
         write_json(reports / "container-result.json", result)
     return result
 
@@ -4939,7 +5189,9 @@ def build_parser() -> argparse.ArgumentParser:
     container.add_argument("--version", required=True)
     container.add_argument("--native-root", type=Path, required=True)
     container.add_argument("--report-root", type=Path, required=True)
-    container.add_argument("--library-files", type=int, choices=(50_000, 100_000), required=True)
+    capacity = container.add_mutually_exclusive_group(required=True)
+    capacity.add_argument("--library-files", type=int, choices=(50_000, 100_000))
+    capacity.add_argument("--resource-profile", choices=LOW_RESOURCE_PROFILES)
     container.add_argument("--persistence-policy", choices=PERSISTENCE_POLICIES,
                            help="Select and verify the coupled receiver's qualification policy")
     container.add_argument("--larger-host", action="store_true",
@@ -5034,7 +5286,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "container-run":
             result = run_container_campaign(args)
             print(json.dumps(result, indent=2, sort_keys=True))
-            return 0 if result["status"] == "passed" else 1
+            return 0 if result["status"] in ("passed", "advisoryFailed") else 1
         paths = resolve_paths(rust_repo=args.rust_repo, registered_stage=args.registered_stage,
                               require_runtime=args.command not in {"describe", "prepare"})
         if args.command == "describe":
