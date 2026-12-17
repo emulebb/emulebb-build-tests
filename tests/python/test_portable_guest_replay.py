@@ -2,6 +2,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import stat
@@ -147,6 +148,61 @@ def test_local_replay_admits_only_its_exact_single_transfer_scope():
     with pytest.raises(ValueError, match="single-transfer and restart"):
         replay._require_package_identity("ppc64le", report, source, harness, package, manifest,
                                          local_single_transfer=True)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-digest", "wrong-readback", "oversize", "insecure", "existing", "hosted"])
+def test_ppc64le_base_intake_is_exact_readonly_and_does_not_overwrite(monkeypatch, tmp_path, fault):
+    workspace, output, volume = (tmp_path / name for name in ("workspace", "output", "volume"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    work_dir, reports = volume / "ppc64le", output / "report"
+    contents = b"pinned PPC64LE base image"
+    expected_sha = hashlib.sha512(contents).hexdigest()
+    monkeypatch.setattr(replay, "PPC64LE_BASE_SIZE", len(contents))
+    monkeypatch.setattr(replay, "PPC64LE_BASE_SHA512", expected_sha)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true" if fault == "hosted" else "false")
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    if fault == "existing":
+        work_dir.mkdir()
+        (work_dir / replay.PPC64LE_BASE_NAME).write_bytes(b"preserved")
+    calls = []
+
+    class Response(BytesIO):
+        def geturl(self):
+            return "http://fixture.invalid/image" if fault == "insecure" else "https://fixture.invalid/image"
+
+    def open_response(url, *, timeout):
+        assert url == replay.PPC64LE_BASE_URL and timeout == 90
+        assert (volume / LEASE_NAME).is_dir()
+        calls.append(url)
+        if fault == "wrong-digest":
+            return Response(b"x" * len(contents))
+        return Response(contents + (b"x" if fault == "oversize" else b""))
+
+    monkeypatch.setattr(replay, "urlopen", open_response)
+    if fault == "wrong-readback":
+        monkeypatch.setattr(replay, "file_sha256", lambda _file: "0" * 64)
+    if fault is not None:
+        with pytest.raises(ValueError):
+            replay._intake_ppc64le_base(work_dir, reports, workspace)
+        assert not reports.exists()
+        if fault in {"existing", "hosted"}:
+            assert calls == []
+        if fault == "existing":
+            assert (work_dir / replay.PPC64LE_BASE_NAME).read_bytes() == b"preserved"
+        else:
+            assert not work_dir.exists()
+    else:
+        receipt = replay._intake_ppc64le_base(work_dir, reports, workspace)
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        archive = work_dir / data["file"]
+        try:
+            assert data["sha512"] == expected_sha and data["sha256"] == hashlib.sha256(contents).hexdigest()
+            assert data["status"] == "verified" and data["readOnly"] is True
+            assert archive.read_bytes() == contents and replay._readonly_image(archive)
+        finally:
+            archive.chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert not (volume / LEASE_NAME).exists()
 
 
 def _native_identity():

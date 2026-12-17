@@ -15,6 +15,8 @@ import shutil
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from urllib.request import urlopen
 
 from .arm64_compose_receipt import MAC, PLATFORM, _pins, verify_arm64_compose_serial
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
@@ -54,6 +56,13 @@ FREEBSD_RETURN_BYTES = 128 * 1024**2
 FREEBSD_RETURN_SERIAL = "emulebb-pkg-return"
 FREEBSD_PROFILE_SERIAL = "emulebb-profile"
 LOCAL_SINGLE_TRANSFER_TARGETS = {"ppc64le", "i686", "armv7", "riscv64"}
+PPC64LE_BASE_NAME = "debian-13-generic-ppc64el-20261130-2678.qcow2"
+PPC64LE_BASE_URL = f"https://cloud.debian.org/images/cloud/trixie/20261130-2678/{PPC64LE_BASE_NAME}"
+PPC64LE_BASE_SIZE = 397344768
+PPC64LE_BASE_SHA512 = (
+    "d70c94e569941745d521f9c7fa4381d06e8b6a4f5881b02e1578ffadc5d170dfe77890bcdd8c37ba6c8b2ea3819259340b4"
+    "77fb00e1ccda540bbff15527ab45c"
+)
 
 
 @dataclass(frozen=True)
@@ -92,6 +101,15 @@ def _pinned_document(pin: Input) -> dict:
     return _object(data)
 
 
+def _readonly_image(path: Path) -> bool:
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if os.name == "nt":
+        return bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+    return not bool(info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+
+
 def _local_single_transfer_volume(args: argparse.Namespace, workspace: Path, output: Path) -> Path:
     """Admit same-volume local media before performing any guest disk reads."""
     if args.target not in LOCAL_SINGLE_TRANSFER_TARGETS or os.environ.get("GITHUB_ACTIONS") == "true":
@@ -126,14 +144,89 @@ def _local_single_transfer_volume(args: argparse.Namespace, workspace: Path, out
             raise ValueError("Stage every guest disk and boot input on the selected mechanical volume first")
     for selected in disk_inputs:
         path = Path(selected[0]).resolve(strict=True)
-        info = path.stat()
-        if os.name == "nt":
-            readonly = bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
-        else:
-            readonly = not bool(info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
-        if not readonly or not stat.S_ISREG(info.st_mode):
+        if not _readonly_image(path):
             raise ValueError(f"Seal the guest base read-only before replay: {path.name}")
     return volume
+
+
+def _download_ppc64le_base(staged: Path) -> str:
+    """Read back exactly the disk bytes already pinned by the historical guest."""
+    digest, sha256 = hashlib.sha512(), hashlib.sha256()
+    received = 0
+    with urlopen(PPC64LE_BASE_URL, timeout=90) as response, staged.open("xb") as stream:
+        if not response.geturl().startswith("https://"):
+            raise ValueError("PPC64LE cloud base intake requires HTTPS through any redirect")
+        while block := response.read(min(1024**2, PPC64LE_BASE_SIZE - received + 1)):
+            received += len(block)
+            if received > PPC64LE_BASE_SIZE:
+                raise ValueError("PPC64LE cloud base exceeds its pinned size")
+            stream.write(block)
+            digest.update(block)
+            sha256.update(block)
+    if received != PPC64LE_BASE_SIZE or digest.hexdigest() != PPC64LE_BASE_SHA512:
+        raise ValueError("PPC64LE cloud base differs from its pinned SHA-512 or size")
+    admitted = sha256.hexdigest()
+    if file_sha256(staged) != admitted:
+        raise ValueError("PPC64LE cloud base differs on disk readback")
+    return admitted
+
+
+def _intake_ppc64le_base(work_dir: Path, output_dir: Path, workspace: Path) -> Path:
+    """Stage the pinned PPC64LE cloud base without opening the guest disk."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        raise ValueError("PPC64LE cloud base intake is local-only")
+    volume = configured_volume(required=True)
+    assert volume is not None
+    if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume)
+            or not work_dir.is_relative_to(volume)):
+        raise ValueError("Place the PPC64LE cloud base on the selected mechanical volume outside sources")
+    if work_dir.exists() or output_dir.exists():
+        raise ValueError("Use fresh PPC64LE cloud base and report directories")
+    asset = work_dir / PPC64LE_BASE_NAME
+    receipt = output_dir / "base-intake.json"
+    with mechanical_volume_lease(volume) as lease:
+        if work_dir.exists() or output_dir.exists():
+            raise ValueError("Use fresh PPC64LE cloud base and report directories")
+        error = None
+        with TemporaryDirectory(prefix="ppc64le-base-intake-", dir=lease) as temporary:
+            staged = Path(temporary) / PPC64LE_BASE_NAME
+            try:
+                sha256 = _download_ppc64le_base(staged)
+            except (OSError, ValueError) as failure:
+                # No guest or staged base owns the disk after a rejected download.
+                error = failure
+            if error is None:
+                work_dir.mkdir()
+                output_dir.mkdir()
+                os.link(staged, asset)
+                staged.unlink()
+                asset.chmod(stat.S_IREAD if os.name == "nt" else 0o444)
+                if not _readonly_image(asset):
+                    raise RuntimeError("The verified PPC64LE cloud base could not be sealed read-only")
+                _write_json(receipt, {"schema": "emulebb.rust.ppc64le-base-intake/1", "status": "verified",
+                                      "source": PPC64LE_BASE_URL, "file": asset.name, "bytes": PPC64LE_BASE_SIZE,
+                                      "sha512": PPC64LE_BASE_SHA512, "sha256": sha256, "readOnly": True})
+    if error is not None:
+        raise error
+    return receipt
+
+
+def _intake_ppc64le_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(description="Seal the independently pinned local PPC64LE Debian base.")
+    parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args(argv)
+    work_dir, output_dir = args.work_dir.resolve(), args.output_dir.resolve()
+    workspace = get_required_emule_workspace_root().resolve(strict=True)
+    output = get_workspace_output_root().resolve(strict=True)
+    if (not output_dir.is_relative_to(output) or output_dir == output
+            or any(path.exists() or not path.parent.is_dir() for path in (work_dir, output_dir))
+            or work_dir.is_relative_to(output_dir) or output_dir.is_relative_to(work_dir)):
+        parser.error("Use distinct fresh work and report directories with reports under the workspace output root")
+    try:
+        print(_intake_ppc64le_base(work_dir, output_dir, workspace))
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(str(error))
 
 
 def _freebsd_native_media(pins: dict[str, Input], target: str = FREEBSD_NATIVE_TARGET) -> dict:
@@ -649,7 +742,10 @@ def _run_once(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["intake-ppc64le-base"]:
+        _intake_ppc64le_command(sys.argv[2:])
+        return
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use intake-ppc64le-base --help to stage the local PPC64LE base.")
     parser.add_argument("target", choices=GUESTS)
     compose_help = {
         "iso": "Pinned fixture ISO. For ARM64 Compose this is the CIDATA disc.",
