@@ -4,10 +4,12 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import stat
 
 import pytest
 
 from emule_test_harness import portable_guest_replay as replay
+from emule_test_harness.mechanical_guest_volume import LEASE_NAME
 
 
 @pytest.mark.parametrize(
@@ -66,6 +68,85 @@ def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_d
 def _pin(path, raw):
     path.write_bytes(raw)
     return replay.Input(path, hashlib.sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("fault", [None, "hosted", "writable", "other-volume", "wrong-package"])
+def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(monkeypatch, tmp_path, fault):
+    workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    base = _pin(volume / "base.qcow2", b"base")
+    if fault != "writable":
+        base.path.chmod(stat.S_IREAD)
+    iso = _pin((tmp_path if fault == "other-volume" else volume) / "fixture.iso", b"iso")
+    qemu = _pin(output / "qemu-system-ppc64", b"qemu")
+    image = _pin(output / "qemu-img", b"qemu img")
+    source, harness = "a" * 40, "b" * 40
+    package, manifest = "c" * 64, "d" * 64
+    receipt = _pin(output / "receipt.json", json.dumps({
+        "schema": "emulebb.rust.portable-replay-media/1", "status": "verified", "target": "ppc64le",
+        "sourceSha": source, "harnessSha": harness, "packageSha256": "e" * 64 if fault == "wrong-package" else package,
+        "manifestSha256": manifest, "isoSha256": iso.digest, "smokeScope": "single-transfer",
+        "runtimeExecuted": False, "publicationEligible": False,
+    }).encode())
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true" if fault == "hosted" else "false")
+    monkeypatch.setattr(replay, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(replay, "get_workspace_output_root", lambda: output)
+    args = ["replay", "ppc64le", "--source", source, "--harness", harness, "--package", package, "--manifest", manifest,
+            "--work-dir", str(volume / "work"), "--output-dir", str(output / "run"), "--preflight"]
+    for flag, pin in (("base", base), ("iso", iso), ("qemu", qemu), ("qemu-img", image),
+                      ("local-single-transfer-receipt", receipt)):
+        args.extend((f"--{flag}", str(pin.path), pin.digest))
+    monkeypatch.setattr(replay.sys, "argv", args)
+    calls = []
+    verify = replay.Input.verify
+
+    def verify_under_lease(pin):
+        assert (volume / LEASE_NAME).is_dir()
+        return verify(pin)
+
+    def report_preflight(args, *_args, **_options):
+        assert args.preflight and (volume / LEASE_NAME).is_dir()
+        calls.append(args.target)
+
+    monkeypatch.setattr(replay.Input, "verify", verify_under_lease)
+    monkeypatch.setattr(replay, "_run", report_preflight)
+    try:
+        if fault is None:
+            replay.main()
+            assert calls == ["ppc64le"]
+        else:
+            with pytest.raises(SystemExit):
+                replay.main()
+            assert calls == []
+        assert not (volume / LEASE_NAME).exists()
+    finally:
+        base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_local_replay_admits_only_its_exact_single_transfer_scope():
+    source, harness, package, manifest = "a" * 40, "b" * 40, "c" * 64, "d" * 64
+    partial = {"state": "stopped", "verifiedBytes": 9 * 1024**2}
+    asset = {"assetSha256": package, "packageManifestSha256": manifest, "appSourceRevision": source,
+             "restStatus": True, "unauthenticatedStatus": 401, "webuiAssets": 2, "gracefulShutdown": True,
+             "appChannel": "development", "localDownload": {
+                 "payload": {"sha256": "f" * 64, "sizeBytes": 12 * 1024**2},
+                 "delivery": {"state": "completed", "deliveredSha256": "f" * 64, "completedBytes": 12 * 1024**2},
+                 "retainedCompletedJob": True, "gracefulShutdowns": 3,
+                 "partialRestart": {"before": partial, "after": partial, "sameProfile": True, "sameBinary": True},
+             }}
+    report = {"sourceSha": source, "harnessSha": harness, "status": "passed", "runtimeExecution": "native",
+              "schema": "emulebb.rust.portable-single-transfer/1", "publicationEligible": False,
+              "origin": "local-development", "workflow": None, "platform": "linux-ppc64le-gnu", "results": [asset]}
+    replay._require_package_identity("ppc64le", {"harnessReport": report}, source, harness, package, manifest,
+                                     local_single_transfer=True)
+    with pytest.raises(ValueError, match="required lifecycle"):
+        replay._require_package_identity("ppc64le", report, source, harness, package, manifest)
+    asset["localDownload"]["delivery"]["deliveredSha256"] = "e" * 64
+    with pytest.raises(ValueError, match="single-transfer and restart"):
+        replay._require_package_identity("ppc64le", report, source, harness, package, manifest,
+                                         local_single_transfer=True)
 
 
 def _native_identity():

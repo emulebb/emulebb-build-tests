@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -11,10 +12,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 
 from .arm64_compose_receipt import MAC, PLATFORM, _pins, verify_arm64_compose_serial
+from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import (
     FREEBSD_NATIVE_TARGET, FREEBSD_NATIVE_TARGETS, FREEBSD_UPGRADE_BASELINE_SOURCE, FREEBSD_UPGRADE_BASELINE_VERSION,
@@ -50,6 +53,7 @@ COMPOSE_DISK_BYTES = 10 * 1024**3
 FREEBSD_RETURN_BYTES = 128 * 1024**2
 FREEBSD_RETURN_SERIAL = "emulebb-pkg-return"
 FREEBSD_PROFILE_SERIAL = "emulebb-profile"
+LOCAL_SINGLE_TRANSFER_TARGETS = {"ppc64le", "i686", "armv7", "riscv64"}
 
 
 @dataclass(frozen=True)
@@ -86,6 +90,50 @@ def _pinned_document(pin: Input) -> dict:
     if len(data) > MAX_RECEIPT_BYTES or hashlib.sha256(data).hexdigest() != pin.digest:
         raise ValueError("Replay metadata differs from its pin or exceeds the size limit")
     return _object(data)
+
+
+def _local_single_transfer_volume(args: argparse.Namespace, workspace: Path, output: Path) -> Path:
+    """Admit same-volume local media before performing any guest disk reads."""
+    if args.target not in LOCAL_SINGLE_TRANSFER_TARGETS or os.environ.get("GITHUB_ACTIONS") == "true":
+        raise ValueError("The single-transfer replay requires a local portable GNU guest")
+    volume = configured_volume(required=True)
+    assert volume is not None
+    if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume)
+            or not args.work_dir.is_relative_to(volume)):
+        raise ValueError("Put the local guest work directory on the selected mechanical volume outside sources")
+    receipt_path, receipt_digest = args.local_single_transfer_receipt
+    receipt = Path(receipt_path).resolve(strict=True)
+    if not receipt.is_relative_to(output):
+        raise ValueError("The local replay media receipt must be under the workspace output root")
+    media = _pinned_document(Input(receipt, receipt_digest))
+    boot_key = "initrd" if GUESTS[args.target].boot == "kernel" else "iso"
+    media_key = "initramfsSha256" if boot_key == "initrd" else "isoSha256"
+    expected = {"schema": "emulebb.rust.portable-replay-media/1", "target": args.target,
+                "status": "verified", "smokeScope": "single-transfer", "runtimeExecuted": False,
+                "publicationEligible": False, "sourceSha": args.source, "harnessSha": args.harness,
+                "packageSha256": args.package, "manifestSha256": args.manifest,
+                media_key: getattr(args, boot_key)[1]}
+    if any(media.get(key) != value for key, value in expected.items()) or (
+        media.get("runtimeExecuted") is not False or media.get("publicationEligible") is not False
+    ):
+        raise ValueError("Local replay media receipt differs from the exact single-transfer inputs")
+    if boot_key == "initrd" and media.get("bootImageSha256") != args.kernel[1]:
+        raise ValueError("The local replay must use the pinned kernel for this initramfs")
+    disk_inputs = [args.base, *args.backing_file]
+    boot_inputs = [part for part in (args.iso, args.initrd, args.kernel, args.firmware) if part]
+    for selected in [*disk_inputs, *boot_inputs]:
+        if not Path(selected[0]).resolve(strict=True).is_relative_to(volume):
+            raise ValueError("Stage every guest disk and boot input on the selected mechanical volume first")
+    for selected in disk_inputs:
+        path = Path(selected[0]).resolve(strict=True)
+        info = path.stat()
+        if os.name == "nt":
+            readonly = bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+        else:
+            readonly = not bool(info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        if not readonly or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Seal the guest base read-only before replay: {path.name}")
+    return volume
 
 
 def _freebsd_native_media(pins: dict[str, Input], target: str = FREEBSD_NATIVE_TARGET) -> dict:
@@ -274,8 +322,10 @@ def _write_json(path: Path, result: dict) -> None:
 
 def _require_package_identity(
     target: str, result: dict | None, source: str, harness: str, package: str, manifest: str,
-    *, platform: str | None = None,
+    *, platform: str | None = None, local_single_transfer: bool = False,
 ) -> None:
+    if local_single_transfer and result and "harnessReport" in result:
+        result = result["harnessReport"]
     if (not result or result.get("sourceSha") != source or result.get("harnessSha") != harness
             or result.get("status") != "passed"):
         raise ValueError("Guest did not prove the selected source and Harness revisions")
@@ -292,8 +342,29 @@ def _require_package_identity(
     expected_platform = GUESTS[target].platform if platform is None else platform
     if (received != (package, manifest, expected_platform)
             or asset.get("appSourceRevision") != source or asset.get("restStatus") is not True
-            or asset.get("gracefulShutdown") is not True or parallel.get("status") != "passed"
-            or parallel.get("jobs") != 16 or len(parallel.get("deliveries", [])) != 16):
+            or asset.get("gracefulShutdown") is not True):
+        raise ValueError("Guest result does not match the exact package and required lifecycle checks")
+    if local_single_transfer:
+        download = asset.get("localDownload", {})
+        payload, delivery = download.get("payload", {}), download.get("delivery", {})
+        digest = payload.get("sha256")
+        restart = download.get("partialRestart", {})
+        before = restart.get("before", {})
+        if (result.get("schema") != "emulebb.rust.portable-single-transfer/1"
+                or result.get("publicationEligible") is not False or result.get("origin") != "local-development"
+                or result.get("workflow") is not None or asset.get("appChannel") != "development"
+                or asset.get("unauthenticatedStatus") != 401 or not asset.get("webuiAssets")
+                or re.fullmatch(r"[a-f0-9]{64}", str(digest)) is None or delivery.get("deliveredSha256") != digest
+                or delivery.get("state") != "completed" or payload.get("sizeBytes") != 12 * 1024**2
+                or delivery.get("completedBytes") != payload["sizeBytes"] or download.get("retainedCompletedJob") is not True
+                or download.get("gracefulShutdowns") != 3 or before != restart.get("after")
+                or restart.get("sameProfile") is not True or restart.get("sameBinary") is not True
+                or before.get("state") != "stopped" or type(before.get("verifiedBytes")) is not int
+                or not 0 < before["verifiedBytes"] < payload["sizeBytes"]
+                or (target in {"armv7", "i686"} and asset.get("portableAbi", {}).get(
+                    "sparseLargeFile", {}).get("offsetBytes", 0) <= 2**32)):
+            raise ValueError("Guest did not prove the local single-transfer and restart checks")
+    elif parallel.get("status") != "passed" or parallel.get("jobs") != 16 or len(parallel.get("deliveries", [])) != 16:
         raise ValueError("Guest result does not match the exact package and required lifecycle checks")
 
 
@@ -573,7 +644,8 @@ def _run_once(
                                                             "publicationEligible": False,
                                                             "qemuAccelerator": freebsd_accelerator})
     elif authority is None:
-        _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest)
+        _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest,
+                                  local_single_transfer=bool(getattr(args, "local_single_transfer_receipt", None)))
 
 
 def main() -> None:
@@ -596,6 +668,8 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--preflight", action="store_true", help="Verify pinned inputs only")
+    parser.add_argument("--local-single-transfer-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                        help="Require a verified diagnostic receipt and the selected local mechanical volume lease")
     parser.add_argument("--freebsd-accelerator", choices=("kvm", "tcg"),
                         help="FreeBSD ARM64 native package replay accelerator (default: kvm).")
     args = parser.parse_args()
@@ -629,16 +703,25 @@ def main() -> None:
             or any(path.exists() or not path.parent.is_dir() for path in (args.work_dir, args.output_dir))
             or args.work_dir.is_relative_to(args.output_dir) or args.output_dir.is_relative_to(args.work_dir)):
         parser.error("Use distinct fresh directories outside sources, with reports under the workspace output root")
-    documents = {"media_receipt", "authority"} if compose else {"native_media_receipt"} if native else set()
-    pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys - documents))}
-    for key in documents:
-        path, digest = getattr(args, key)
-        pins[key] = Input(Path(path).resolve(strict=True), digest)
-    authority = _compose_authority(pins) if compose else None
-    native_media = _freebsd_native_media(pins, args.target) if native else None
-    backing = [Input.read(pair) for pair in args.backing_file]
-    _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
-    _run(args, pins, backing, authority, native_media=native_media, freebsd_accelerator=args.freebsd_accelerator or "kvm")
+    volume = None
+    if args.local_single_transfer_receipt:
+        try:
+            volume = _local_single_transfer_volume(args, workspace, output)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    with ExitStack() as owned:
+        if volume is not None:
+            owned.enter_context(mechanical_volume_lease(volume))
+        documents = {"media_receipt", "authority"} if compose else {"native_media_receipt"} if native else set()
+        pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys - documents))}
+        for key in documents:
+            path, digest = getattr(args, key)
+            pins[key] = Input(Path(path).resolve(strict=True), digest)
+        authority = _compose_authority(pins) if compose else None
+        native_media = _freebsd_native_media(pins, args.target) if native else None
+        backing = [Input.read(pair) for pair in args.backing_file]
+        _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
+        _run(args, pins, backing, authority, native_media=native_media, freebsd_accelerator=args.freebsd_accelerator or "kvm")
 
 
 if __name__ == "__main__":
