@@ -126,6 +126,81 @@ def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(
         base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
+@pytest.mark.parametrize("failure", ["clean", "no-shutdown", "no-exit", "bad-serial", "qemu", "cold", "base", "timeout"])
+def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_proved(monkeypatch, tmp_path, failure):
+    workspace, output, volume = (tmp_path / name for name in ("workspace", "output", "disk"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    base = _pin(volume / "base.qcow2", b"base")
+    base.path.chmod(stat.S_IREAD)
+    iso = _pin(volume / "fixture.iso", b"iso")
+    qemu = _pin(output / "qemu-system-i386", b"qemu")
+    image = _pin(output / "qemu-img", b"qemu img")
+    source, harness, package, manifest = "a" * 40, "b" * 40, "c" * 64, "d" * 64
+    receipt = _pin(output / "receipt.json", json.dumps({
+        "schema": "emulebb.rust.portable-replay-media/1", "status": "verified", "target": "i686",
+        "sourceSha": source, "harnessSha": harness, "packageSha256": package, "manifestSha256": manifest,
+        "isoSha256": iso.digest, "smokeScope": "single-transfer", "runtimeExecuted": False, "publicationEligible": False,
+    }).encode())
+    report = output / "runtime"
+    args = ["replay", "i686", "--source", source, "--harness", harness, "--package", package, "--manifest", manifest,
+            "--work-dir", str(volume / "work"), "--output-dir", str(report)]
+    for flag, pin in (("base", base), ("iso", iso), ("qemu", qemu), ("qemu-img", image),
+                      ("local-single-transfer-receipt", receipt)):
+        args.extend((f"--{flag}", str(pin.path), pin.digest))
+    lease = volume / LEASE_NAME
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(replay.sys, "argv", args)
+    monkeypatch.setattr(replay, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(replay, "get_workspace_output_root", lambda: output)
+    monkeypatch.setattr(replay, "_checked_chain", lambda *_args: {})
+    monkeypatch.setattr(replay, "_cold_check", lambda *_args: {"commandExit": 0, "check-errors": int(failure == "cold")})
+    monkeypatch.setattr(replay.subprocess, "check_output", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(replay.subprocess, "run", lambda *_args, **_kwargs: None)
+
+    class FakeProcess:
+        pid = 1234
+        returncode = int(failure == "qemu")
+
+        def __enter__(self):
+            assert lease.is_dir()
+            terminal = b"[   24.190231] emulebb-guest-probe[385]: EMULEBB_I686_ARTIFACT_PROBE_EXIT=1\n"
+            poweroff = b"[   26.804801] reboot: Power down\n"
+            (report / "guest-console.log").write_bytes(
+                (b"" if failure == "no-exit" else terminal)
+                + (terminal if failure == "bad-serial" else b"")
+                + (b"" if failure == "no-shutdown" else poweroff),
+            )
+            if failure == "base":
+                base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+                base.path.write_bytes(b"mutable base violation")
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def wait(self, timeout):
+            if failure == "timeout":
+                raise replay.subprocess.TimeoutExpired("qemu-system-i386", timeout)
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess())
+    try:
+        message = "guest failed with exit 1 and shut down cleanly" if failure == "clean" else "did not complete"
+        with pytest.raises(RuntimeError, match=message):
+            replay.main()
+        outcome = json.loads((report / "runtime-exit.json").read_bytes())
+        assert outcome.get("cleanGuestFailure", False) is (failure == "clean")
+        assert lease.exists() is (failure != "clean")
+        assert not (report / "package-smoke.json").exists()
+    finally:
+        base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
 @pytest.mark.parametrize(("target", "fault"), [
     ("armv7", None), ("armv7", "profile"), ("armv7", "size"), ("armv7", "backing"),
     ("riscv64", None), ("riscv64", "firmware"), ("riscv64", "signed-boot"),

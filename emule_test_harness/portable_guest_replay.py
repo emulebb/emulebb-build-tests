@@ -589,6 +589,10 @@ class _EarlyS390xBootPanic(RuntimeError):
     """The disposable guest halted before qualification and may be booted once more."""
 
 
+class _CleanLocalGuestFailure(RuntimeError):
+    """Qualification failed after the local guest stopped and cold disk checks passed."""
+
+
 def _s390x_early_boot_panic(console: bytes) -> bool:
     # WHY: udev can also run after boot. Require the observed kernel diagnostic
     # during initial boot and no smoke-start, receipt, or exit markers.
@@ -721,6 +725,9 @@ def _run_once(
     host_clean = (not timed_out and process.returncode == 0 and base_unchanged
                   and all(row["commandExit"] == 0 and row.get("check-errors") == 0 for row in cold))
     completed = host_clean and evidence["guestExit"] == 0 and evidence["shutdownMarker"]
+    clean_local_failure = (getattr(args, "local_single_transfer_receipt", None) and host_clean
+                           and evidence_error is None and evidence["shutdownMarker"]
+                           and type(evidence["guestExit"]) is int and evidence["guestExit"] > 0)
     early_boot_panic = (args.target == "s390x" and not backing and host_clean and evidence_error is None
                         and report is None and evidence["guestExit"] is None and not evidence["shutdownMarker"]
                         and _s390x_early_boot_panic(raw))
@@ -730,11 +737,14 @@ def _run_once(
     _write_json(args.output_dir / "runtime-exit.json", {
         **evidence, "qemuExit": process.returncode, "timeout": timed_out, "coldChecks": cold,
         "baseUnchanged": base_unchanged, "evidenceError": evidence_error, "publicationEligible": False,
+        **({"cleanGuestFailure": True} if clean_local_failure else {}),
         **({"earlyBootFailure": "s390x-udev-kernel-panic"} if early_boot_panic else {}),
         **({"qemuAccelerator": freebsd_accelerator} if native_media is not None else {}),
     })
     if early_boot_panic:
         raise _EarlyS390xBootPanic("IBM Z guest halted during early udev boot")
+    if clean_local_failure:
+        raise _CleanLocalGuestFailure(f"Local replay guest failed with exit {evidence['guestExit']} and shut down cleanly")
     if not completed:
         raise RuntimeError("Replay did not complete guest shutdown and cold overlay checks")
     if native_media is not None:
@@ -814,6 +824,7 @@ def main() -> None:
             volume = _local_single_transfer_volume(args, workspace, output)
         except (OSError, ValueError) as error:
             parser.error(str(error))
+    clean_failure = None
     with ExitStack() as owned:
         if volume is not None:
             owned.enter_context(mechanical_volume_lease(volume))
@@ -826,7 +837,15 @@ def main() -> None:
         native_media = _freebsd_native_media(pins, args.target) if native else None
         backing = [Input.read(pair) for pair in args.backing_file]
         _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
-        _run(args, pins, backing, authority, native_media=native_media, freebsd_accelerator=args.freebsd_accelerator or "kvm")
+        try:
+            _run(args, pins, backing, authority, native_media=native_media,
+                 freebsd_accelerator=args.freebsd_accelerator or "kvm")
+        except _CleanLocalGuestFailure as error:
+            # The lease normally survives exceptions for recovery. This run has
+            # retained its failure receipt and verified the stopped guest/disks.
+            clean_failure = error
+    if clean_failure is not None:
+        raise clean_failure
 
 
 if __name__ == "__main__":
