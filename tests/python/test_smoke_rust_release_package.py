@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import io
 import struct
@@ -11,7 +12,7 @@ import tempfile
 import zipfile
 from types import SimpleNamespace
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -43,6 +44,42 @@ def test_upgrade_rollback_restores_exact_private_bootstrap(tmp_path):
     assert (retired / settings).read_bytes() == b"new bootstrap"
     assert (retired / (metadata + "-wal")).read_bytes() == b"new sidecar"
     assert not (profile / (metadata + "-wal")).exists()
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    (None, None),
+    ("schema", "proof mode"),
+    ("profile", "profile identity"),
+    ("overrides", "settings overrides"),
+    ("bootstrap", "active bootstrap"),
+    ("backup", "migration state"),
+    ("pending", "migration state"),
+])
+def test_stable_continuity_checks_exact_persisted_profile_and_absence_of_migration(tmp_path, fault, message):
+    schema, identity, overrides = 150, "fixture-profile", {"network": {"nickname": "Fixture"}}
+    settings = tmp_path / smoke.rust_client.RUST_PROFILE_SETTINGS_FILE
+    bootstrap = b'[rest]\r\napi_key = "fixture key"\r\n'
+    settings.write_bytes(b"replaced bootstrap" if fault == "bootstrap" else bootstrap)
+    database = tmp_path / smoke.rust_metadata.RUST_PROFILE_METADATA_FILE
+    with closing(sqlite3.connect(database)) as disk, disk:
+        disk.executescript("CREATE TABLE metadata_schema (schema_version INTEGER); "
+                           "CREATE TABLE profile (uuid TEXT); CREATE TABLE app_settings (overrides_json TEXT);")
+        disk.execute("INSERT INTO metadata_schema VALUES (?)", (151 if fault == "schema" else schema,))
+        disk.execute("INSERT INTO profile VALUES (?)", ("wrong-profile" if fault == "profile" else identity,))
+        disk.execute("INSERT INTO app_settings VALUES (?)", (json.dumps({} if fault == "overrides" else overrides),))
+    if fault == "backup":
+        (tmp_path / ".emulebb-upgrade-fixture" / "backup").mkdir(parents=True)
+    if fault == "pending":
+        (tmp_path / ".emulebb-profile-upgrade.json").write_text("{}", encoding="utf-8")
+
+    before = (schema, identity, overrides)
+    if fault:
+        with pytest.raises(RuntimeError, match=message):
+            smoke._verify_portable_profile_transition(tmp_path, bootstrap, before, continuity=True)
+    else:
+        assert smoke._verify_portable_profile_transition(tmp_path, bootstrap, before, continuity=True) == (150, None)
+        with pytest.raises(RuntimeError, match="exactly one backup"):
+            smoke._verify_portable_profile_transition(tmp_path, bootstrap, before, continuity=False)
 
 
 def test_upgrade_checks_the_seeded_verified_part_after_sidecar_refresh(tmp_path, monkeypatch):
@@ -102,7 +139,10 @@ def test_windows_zip_upgrade_requires_the_kept_partial_job(monkeypatch):
 
 @pytest.mark.parametrize("wrong_baseline", [False, True])
 @pytest.mark.parametrize("os_name", ["windows", "linux"])
-def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, monkeypatch, wrong_baseline, os_name):
+@pytest.mark.parametrize("stable_baseline", [False, True])
+def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(
+    tmp_path, monkeypatch, wrong_baseline, os_name, stable_baseline,
+):
     from emule_test_harness import paths
 
     source, old_source = tmp_path / "source", tmp_path / "old-source"
@@ -112,8 +152,9 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, mon
     old_zip.write_bytes(b"baseline package")
     old_digest = smoke.file_sha256(old_zip)
     windows = os_name == "windows"
-    target = tmp_path / ("emulebb-rust-v0.1.0-windows-x64.zip" if windows else
-                         "emulebb-rust-v0.1.0-linux-amd64-musl.tar.zst")
+    release_version = "0.1.1" if stable_baseline else "0.1.0"
+    suffix = "windows-x64.zip" if windows else "linux-amd64-musl.tar.zst"
+    target = tmp_path / f"emulebb-rust-v{release_version}-{suffix}"
     target.write_bytes(b"target package")
     target_manifest = target.with_name(target.name + ".manifest.json")
     target_manifest.write_text("manifest", encoding="utf-8")
@@ -129,27 +170,29 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, mon
 
     def verify(asset, source_sha, version, target_triple):
         triple = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-musl"
-        assert (asset, source_sha, version, target_triple) == (target, current_revision, "0.1.0", triple)
+        assert (asset, source_sha, version, target_triple) == (target, current_revision, release_version, triple)
         return {"sha256": smoke.file_sha256(asset), "sbomSha256": "d" * 64}
 
     def run(asset, scratch, **inputs):
         assert asset == target and scratch.is_relative_to(tmp_path)
         assert (inputs["old_package"], inputs["old_sha256"], inputs["old_revision"]) == (old_zip, old_digest, old_revision)
         assert inputs["replace_program"] is (smoke._replace_windows_program if windows else smoke._replace_linux_program)
-        return {"status": "passed", "appVersion": "0.1.0", "appBuild": "release", "appPlatform": "x64",
+        assert inputs["stable_baseline_version"] == ("0.1.0" if stable_baseline else None)
+        return {"status": "passed", "appVersion": release_version, "appBuild": "release", "appPlatform": "x64",
                 "appChannel": "stable", "appSourceRevision": current_revision}
 
     monkeypatch.setattr(smoke, "_verify_package_manifest", verify)
     monkeypatch.setattr(smoke, "_smoke_portable_upgrade", run)
     report = tmp_path / "upgrade.json"
     monkeypatch.setattr(smoke.sys, "argv", [
-        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", "0.1.0",
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", release_version,
         "--target-os", os_name, "--platform", "x64", "--expected-channel", "stable",
         "--expected-source-sha", current_revision, "--rust-repo", str(source), "--report-path", str(report),
         "--expected-harness-sha", harness,
         "--upgrade-from-windows-zip" if windows else "--upgrade-from-linux-archive", str(old_zip),
         "--upgrade-from-rust-repo", str(old_source),
         "--upgrade-from-sha256", "e" * 64 if wrong_baseline else old_digest,
+        *(["--upgrade-from-stable-version", "0.1.0"] if stable_baseline else []),
         *([] if windows else ["--linux-libc", "musl"]),
     ])
     if wrong_baseline:
@@ -160,7 +203,8 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, mon
         return
     assert smoke.main() == 0
     evidence = json.loads(report.read_text(encoding="utf-8"))
-    assert evidence["schema"] == f"emulebb.rust.{os_name}-profile-upgrade/1"
+    proof = "continuity" if stable_baseline else "upgrade"
+    assert evidence["schema"] == f"emulebb.rust.{os_name}-profile-{proof}/1"
     assert evidence["guestClass"] == f"{os_name}-x64"
     assert evidence["harnessSha"] == harness and evidence["runtimeExecution"] == "native"
     assert evidence["results"][0]["assetSha256"] == smoke.file_sha256(target)

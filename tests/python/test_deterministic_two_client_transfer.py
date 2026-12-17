@@ -1466,6 +1466,7 @@ def test_prepare_ed2k_server_binary_centralizes_resolution_and_build(
         "workspace_root": workspace,
         "repo_override": "repo-override",
         "exe_override": str(server_exe),
+        "allow_historical": False,
     }
 
 

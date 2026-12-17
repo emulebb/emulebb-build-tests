@@ -147,6 +147,75 @@ def test_openbsd_foreground_build_relays_only_samples_and_keeps_status(tmp_path,
     assert private_log.endswith("EMULEBB_BSD_CARGO_SAMPLE 16 0 1 1")
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_netbsd_cargo_observer_reports_only_closed_samples_inside_compile(capsys, enabled):
+    observer = openbsd_installer._NativeStageObserver("NetBSD", at_line_start=True, netbsd_cargo=enabled)
+    observer(b"EMULEBB_NETBSD_CARGO_SAMPLE 9 3\nEMULEBB_NETBSD_RUST_STAGE compile\n")
+    observer(b"EMULEBB_NETBSD_CARGO_SAMPLE 8 0 /private/log\n"
+             b"\x1b[31mEMULEBB_NETBSD_CARGO_SAMPLE 8 0\n"
+             b"EMULEBB_NETBSD_CARGO_SAMPLE 08 1\n"
+             b"EMULEBB_NETBSD_CARGO_SAMPLE 100000 1\nEMULEBB_NETBSD_CARGO_SAMPLE 17")
+    observer(b" 299\r\nEMULEBB_NETBSD_RUST_STAGE package\nEMULEBB_NETBSD_CARGO_SAMPLE 99 4\n")
+    wanted = ["NetBSD guest: compile"]
+    if enabled:
+        wanted.append("NetBSD Cargo: 17 compiler artifacts, 299s since Cargo output")
+    wanted.append("NetBSD guest: package")
+    assert capsys.readouterr().out.splitlines() == wanted
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NetBSD guest wrapper requires native POSIX file flags")
+@pytest.mark.parametrize(("architecture", "fixture", "status", "relays"), [
+    ("arm64", "valid", 0, True),
+    ("arm64", "valid", 23, True),
+    ("arm64", "ambiguous", 23, False),
+    ("arm64", "symlink", 23, False),
+    ("arm64", "missing", 23, False),
+    ("x64", "valid", 23, False),
+])
+def test_netbsd_foreground_build_samples_only_private_complete_artifacts(tmp_path, architecture, fixture, status, relays):
+    guest = Path(__file__).resolve().parents[2] / "scripts/netbsd-build-guest.sh"
+    wrapper = guest.read_text().split("native_build() {", 1)[1].split("\n}\n", 1)[0]
+    wrapper = wrapper.replace("stop.wait(300)", "stop.wait(0.02)")
+    python = Path(sys.executable).as_posix()
+    script = ('set -eu\nnative_build() {' + wrapper + '\n}\n'
+              'architecture=$1; work=$2; python=$3; shift 3\n'
+              'if TMPDIR="$work/scratch" native_build "$@"; then status=0; else status=$?; fi\n'
+              'printf "build exit %s\\n" "$status"\nexit "$status"\n')
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    sample = (
+        "from pathlib import Path\n"
+        "import os, sys, time\n"
+        "assert sys.stdin.read() == 'owned-stdin\\n'\n"
+        "print('private build output', flush=True)\n"
+        "scratch, mode, status = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])\n"
+        "assert Path(os.environ['TMPDIR']) == scratch\n"
+        "stage = scratch / '.bsd-native-source-fixture'\n"
+        "stage.mkdir()\n"
+        "entry = b'{\"reason\":\"compiler-artifact\",\"file\":\"/private/guest\"}'\n"
+        "payload = entry + b'\\n' + b'other line\\n' + entry\n"
+        "if mode == 'symlink':\n"
+        "    private = scratch / 'elsewhere'\n"
+        "    private.write_bytes(payload)\n"
+        "    (stage / 'cargo-build.log').symlink_to(private)\n"
+        "elif mode != 'missing':\n"
+        "    if mode == 'ambiguous':\n"
+        "        (scratch / '.bsd-native-source-duplicate').mkdir()\n"
+        "    (stage / 'cargo-build.log').write_bytes(payload)\n"
+        "time.sleep(0.45)\n"
+        "raise SystemExit(status)\n"
+    )
+    result = subprocess.run(["sh", "-c", script, "guest", architecture, str(tmp_path), python,
+                             python, "-B", "-c", sample, str(scratch), fixture, str(status)],
+                            input="owned-stdin\n", text=True, capture_output=True, timeout=8)
+    assert result.returncode == status and not result.stderr
+    *progress, end = result.stdout.splitlines()
+    assert end == f"build exit {status}"
+    assert bool(progress) == relays
+    assert all(re.fullmatch(r"EMULEBB_NETBSD_CARGO_SAMPLE 1 [0-9]{1,5}", row) for row in progress)
+    assert (tmp_path / "build.log").read_text() == "private build output\n"
+
+
 @pytest.mark.parametrize(("guest", "marker", "proof_pattern", "proof"), [
     ("OpenBSD", b"EMULEBB_OPENBSD_BUILD_STARTED\nEMULEBB_OPENBSD_COMPILE_OK " + b"1" * 64 + b" " + b"2" * 64 + b"\n",
      openbsd_installer._BUILD_RESULT, b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"),
@@ -243,13 +312,15 @@ def test_netbsd_toolchain_only_reaches_boot_without_source_identity(tmp_path, mo
 
     monkeypatch.setattr(netbsd_guest_boot, "_start_guest", capture_guest)
     args = SimpleNamespace(architecture="x64", source_inputs=None, probe_scratch=False, probe_build_scratch_only=False,
+                           probe_build_scratch_with_toolchain=False,
                            qemu_img=Input(tmp_path / "qemu-img", "a" * 64), qemu=None, accelerator="tcg",
                            rust_input_dir=tmp_path, pkgsrc=None, deadline_seconds=30)
     with pytest.raises(OSError, match="captured NetBSD toolchain boot"):
         netbsd_guest_boot._boot(args, tmp_path, tmp_path, tmp_path, {"sha256": hashlib.sha256(compressed).hexdigest()})
 
 
-def test_netbsd_build_scratch_only_has_arm64_build_resources_without_compiler_media(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("build_scratch", "with_toolchain"), [(True, False), (True, True), (False, True)])
+def test_netbsd_arm64_probe_selects_resources_without_release_source(tmp_path, monkeypatch, build_scratch, with_toolchain):
     disk = tmp_path / "bsd-release-media" / "netbsd-arm64-boot" / "disk.img.gz"
     disk.parent.mkdir(parents=True)
     compressed = gzip.compress(bytes(512))
@@ -261,22 +332,38 @@ def test_netbsd_build_scratch_only_has_arm64_build_resources_without_compiler_me
     disk_commands = []
     monkeypatch.setattr(netbsd_guest_boot.subprocess, "run", lambda cmd, **kwargs: disk_commands.append(cmd))
 
+    toolchain = Input(tmp_path / "toolchain.iso", "b" * 64)
+    pkgsrc = Input(tmp_path / "pkgsrc.json", "c" * 64)
+    media_requests = []
+
+    def stage_media(rust, scratch, architecture, selected_pkgsrc, source):
+        media_requests.append((rust, scratch, architecture, selected_pkgsrc, source))
+        return toolchain, "d" * 64
+
+    monkeypatch.setattr(netbsd_guest_boot, "_rust_disc", stage_media)
+
     def capture_guest(*args, **kwargs):
         assert kwargs["accelerator"] == "tcg"
-        assert kwargs["cpu_count"] == 3 and kwargs["memory_mib"] == 8192
+        assert (kwargs["cpu_count"], kwargs["memory_mib"]) == ((3, 8192) if build_scratch else (1, 4096))
         assert kwargs["virtio_block"] and kwargs["data_disk"] == tmp_path / "netbsd-data.qcow2"
-        assert kwargs["input_cd"] is None and kwargs["return_disk"] is None
-        assert disk_commands[-1][-2:] == [str(kwargs["data_disk"]), str(32 * 1024**3)]
+        assert kwargs["input_cd"] == (toolchain if with_toolchain else None)
+        assert kwargs["return_disk"] is None
+        expected_bytes = (32 if build_scratch else 16) * 1024**3
+        assert disk_commands[-1][-2:] == [str(kwargs["data_disk"]), str(expected_bytes)]
         assert not kwargs["isolated_ethernet"]
-        raise OSError("captured NetBSD scratch-only boot")
+        raise OSError("captured NetBSD build scratch boot")
 
     monkeypatch.setattr(netbsd_guest_boot, "_start_guest", capture_guest)
-    args = SimpleNamespace(architecture="arm64", source_inputs=None, probe_scratch=False, probe_build_scratch_only=True,
+    args = SimpleNamespace(architecture="arm64", source_inputs=None, probe_scratch=False,
+                           probe_build_scratch_only=build_scratch and not with_toolchain,
+                           probe_build_scratch_with_toolchain=build_scratch and with_toolchain,
                            qemu_img=Input(tmp_path / "qemu-img", "a" * 64), qemu=None, accelerator="tcg",
-                           rust_input_dir=None, firmware_code=None, firmware_vars=SimpleNamespace(path=firmware_vars),
+                           rust_input_dir=tmp_path if with_toolchain else None, pkgsrc=pkgsrc if with_toolchain else None,
+                           firmware_code=None, firmware_vars=SimpleNamespace(path=firmware_vars),
                            deadline_seconds=900)
-    with pytest.raises(OSError, match="captured NetBSD scratch-only boot"):
+    with pytest.raises(OSError, match="captured NetBSD build scratch boot"):
         netbsd_guest_boot._boot(args, tmp_path, tmp_path, tmp_path, {"sha256": hashlib.sha256(compressed).hexdigest()})
+    assert media_requests == ([(tmp_path, tmp_path, "arm64", pkgsrc, None)] if with_toolchain else [])
 
 
 def test_netbsd_pkgsrc_readback_uses_selected_cpu_and_sha512(tmp_path):
@@ -895,6 +982,24 @@ def test_netbsd_build_scratch_only_rejects_other_cpu_acceleration_and_compiler_i
     with pytest.raises(SystemExit):
         netbsd_guest_boot.main()
     assert "requires NetBSD ARM64 TCG without compiler or source inputs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("toolchain", "flags"), [
+    ([], []),
+    (["--rust-input-dir", "."], []),
+    (["--pkgsrc", "fixture", "fixture"], []),
+    (["--rust-input-dir", ".", "--pkgsrc", "fixture", "fixture"], ["--architecture", "x64"]),
+    (["--rust-input-dir", ".", "--pkgsrc", "fixture", "fixture"], ["--accelerator", "kvm"]),
+    (["--rust-input-dir", ".", "--pkgsrc", "fixture", "fixture"], ["--source-bundle", "fixture", "fixture"]),
+    (["--rust-input-dir", ".", "--pkgsrc", "fixture", "fixture"], ["--upgrade-inputs", "fixture", "fixture"]),
+])
+def test_netbsd_build_scratch_toolchain_rejects_unqualified_media_mode(monkeypatch, capsys, toolchain, flags):
+    monkeypatch.setattr(sys, "argv", ["netbsd_guest_boot", "--probe-build-scratch-with-toolchain",
+        "--qemu", "fixture", "fixture", "--qemu-img", "fixture", "fixture",
+        "--media", "fixture", "fixture", "--report-dir", "fixture", *toolchain, *flags])
+    with pytest.raises(SystemExit):
+        netbsd_guest_boot.main()
+    assert "requires NetBSD ARM64 TCG and pinned Rust and pkgsrc media" in capsys.readouterr().err
 
 
 def test_netbsd_scratch_uses_reported_disk_and_complete_capacity_line():

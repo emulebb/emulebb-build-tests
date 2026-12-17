@@ -62,6 +62,7 @@ FIXTURE_SCHEMA = fixture.FIXTURE_SCHEMA
 API_KEY = "rust-shared-library-io-local-only-key"
 COUPLED_P2P_IP = "127.0.0.1"
 COUPLED_KAD_PORT = 20020
+COUPLED_SCAN_POLL_SECONDS = 0.25
 PERSISTENCE_POLICY_ENV = "EMULEBB_PERSISTENCE_QUALIFICATION"
 PERSISTENCE_POLICIES = ("adaptive", "fixed", "scaled-bytes", "candidate-eight")
 PERSISTENCE_TRACE_TARGET = "transfer_persistence"
@@ -426,6 +427,7 @@ def prepare_fixture(
     *,
     allow_non_ssd: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC,
+    observe_progress: Callable[[int], object] | None = None,
 ) -> dict[str, object]:
     """Create or resume the owned synthetic library; never removes user data."""
 
@@ -501,6 +503,8 @@ def prepare_fixture(
             print(
                 f"prepared {created + reused:,}/{spec.file_count:,} files", flush=True
             )
+            if observe_progress is not None:
+                observe_progress(created + reused)
     validation = validate_fixture(paths.fixture_root, spec)
     if not validation["ok"]:
         raise RuntimeError(f"fixture validation failed: {validation}")
@@ -1428,8 +1432,11 @@ def run_coupled_reload(
     upload_poller = None
     read_attempts: list[dict] = []
     start_attempts: list[dict] = []
+    # A warm, small mutation can hash between the normal scan polls.
+    coupled_poll_seconds = min(float(reload_args["poll_seconds"]), COUPLED_SCAN_POLL_SECONDS)
     evidence.update(status="running", readAttempts=read_attempts, startAttempts=start_attempts,
-                    observations=[], overlapObservations=0)
+                    observations=[], overlapObservations=0, activeHashObservations=0,
+                    scanPollSeconds=coupled_poll_seconds)
 
     def remaining() -> float:
         value = deadline - time.monotonic()
@@ -1579,6 +1586,7 @@ def run_coupled_reload(
                         if traversed_pages:
                             evidence["libraryPaging"]["duringHashing"] += 1
             if observed["activeHashCount"] > 0:
+                evidence["activeHashObservations"] += 1
                 if previous_hashing_bytes is not None and observed["presentBytes"] > previous_hashing_bytes:
                     evidence["overlapObservations"] += 1
                 previous_hashing_bytes = observed["presentBytes"]
@@ -1606,7 +1614,8 @@ def run_coupled_reload(
             reload_args = {**reload_args, "completion_logs": (profile_dir, reload_log_offsets(profile_dir))}
         client.request("POST", "/library/scan", {})
         changed = wait_for_reload(client=client, process=process, sampler=sampler,
-                                  **{**reload_args, "timeout_seconds": remaining()}, observe=observe)
+                                  **{**reload_args, "timeout_seconds": remaining(),
+                                     "poll_seconds": coupled_poll_seconds}, observe=observe)
         evidence["mutationScan"] = changed
         rust_local_ed2k.wait_for(
             lambda: True if observe({})["state"] == "completed" else None,
@@ -4858,8 +4867,22 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         # this campaign qualifies resource limits and correctness, not SSD speed.
         controller = _load_psutil().Process(os.getpid())
         result["controllerMemory"] = {"beforePreparationWorkingSetBytes": int(controller.memory_info().rss)}
-        result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
+
+        def record_preparation_memory(phase: str, count: int) -> dict:
+            counters = rust_cgroup_budget.sample_memory_pressure()
+            if counters:
+                evidence = {"phase": phase, "preparedFiles": count, "counters": counters}
+                print("fixtureMemory: " + json.dumps(evidence, sort_keys=True), flush=True)
+            return counters
+
+        result["preparation"] = prepare_fixture(
+            paths, allow_non_ssd=True, spec=spec,
+            observe_progress=lambda count: record_preparation_memory("writing", count),
+        )
         result["controllerMemory"]["afterPreparationWorkingSetBytes"] = int(controller.memory_info().rss)
+        checkpoint = record_preparation_memory("before-campaign", spec.file_count)
+        if checkpoint:
+            result["controllerMemory"]["cgroupBeforeCampaign"] = checkpoint
         campaign_args = build_parser().parse_args(["run", "--allow-non-ssd"])
         report_path, report = run_campaign(
             paths, campaign_args, spec=spec, memory_bytes=memory_bytes,

@@ -64,6 +64,7 @@ WEBUI_TITLE = "eMuleBB WebUI"
 TRANSFER_FILE_NAME = "eMuleBB.Native.Package.Transfer.bin"
 TRANSFER_SIZE_BYTES = 12 * 1024 * 1024
 PARTIAL_DOWNLOAD_LIMIT_BYTES_PER_SECOND = 512 * 1024
+STABLE_CONTINUITY_SCHEMAS = {"0.1.0": 150}
 PARALLEL_DOWNLOAD_COUNT = 16
 PARALLEL_PAYLOAD_BYTES = 4 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT_BYTES_PER_SECOND = 64 * 1024
@@ -1623,14 +1624,44 @@ def _restore_upgrade_profile(profile: Path, backup: Path, retired: Path) -> None
     rust_client.write_private_text(profile / settings, (backup / settings).read_bytes().decode("utf-8"))
 
 
+def _verify_portable_profile_transition(
+    profile: Path, bootstrap_bytes: bytes, before: tuple[int, str, dict], *, continuity: bool,
+) -> tuple[int, Path | None]:
+    """Read the candidate's persisted profile and require the selected backup policy."""
+    settings = rust_client.RUST_PROFILE_SETTINGS_FILE
+    if (profile / settings).read_bytes() != bootstrap_bytes:
+        raise RuntimeError("The active bootstrap differs from the old profile")
+    backups = list(profile.glob(".emulebb-upgrade-*/backup"))
+    backup = None
+    if continuity:
+        if backups or (profile / ".emulebb-profile-upgrade.json").exists():
+            raise RuntimeError("Same-schema continuity unexpectedly created migration state")
+    else:
+        if len(backups) != 1:
+            raise RuntimeError("The profile upgrade did not leave exactly one backup")
+        backup, = backups
+        if _upgrade_database_state(backup) != before or (backup / settings).read_bytes() != bootstrap_bytes:
+            raise RuntimeError("The migration backup differs from the old profile")
+    schema, identity, overrides = _upgrade_database_state(profile)
+    source_schema, source_identity, source_overrides = before
+    if (schema != source_schema if continuity else schema <= source_schema):
+        raise RuntimeError("The target profile schema does not match the selected proof mode")
+    if (identity, overrides) != (source_identity, source_overrides):
+        raise RuntimeError("The candidate did not preserve profile identity and settings overrides")
+    return schema, backup
+
+
 def _smoke_portable_upgrade(
     asset: Path, temp_root: Path, *, rust_repo: Path, expected_identity: dict[str, str],
     old_package: Path, old_sha256: str, old_source: Path, old_revision: str,
     replace_program: Callable[[Path, Path], Path],
     record_stage: Callable[[str], None] = lambda _: None,
     p2p_ip: str | None = None,
+    stable_baseline_version: str | None = None,
 ) -> dict:
-    """Upgrade and roll back one portable installation with a real partial download."""
+    """Verify migration recovery or same-schema continuity with a real partial download."""
+    continuity = stable_baseline_version is not None
+    expected_source_schema = STABLE_CONTINUITY_SCHEMAS[stable_baseline_version] if continuity else 147
     reserved: set[int] = set()
     p2p_ip = p2p_ip or _local_p2p_ip()
     endpoint = _reserve_runtime_server_endpoint(reserved, p2p_ip)
@@ -1693,8 +1724,9 @@ def _smoke_portable_upgrade(
         record_stage("baseline-start")
         old_process, raw_baseline = launch(binary, receiver, dst, readiness_stage="baseline-readiness")
         record_stage("baseline-identity")
-        baseline = {"version": raw_baseline.get("version"), "build": "release", "platform": "x64",
-                    "channel": "nightly", "sourceRevision": old_revision}
+        baseline = {"version": stable_baseline_version if continuity else raw_baseline.get("version"),
+                    "build": "release", "platform": "x64",
+                    "channel": "stable" if continuity else "nightly", "sourceRevision": old_revision}
         _app_metadata(raw_baseline, baseline)
         _verify_cli_identity(binary, baseline)
         record_stage("candidate-seeder-connect")
@@ -1719,8 +1751,8 @@ def _smoke_portable_upgrade(
         record_stage("baseline-profile")
         _graceful_shutdown(dst, old_process)
         source_schema, profile_id, source_overrides = _upgrade_database_state(receiver)
-        if source_schema != 147 or source_overrides["network"]["nickname"] != nickname:
-            raise RuntimeError("The baseline package did not leave the required schema-147 user profile")
+        if source_schema != expected_source_schema or source_overrides["network"]["nickname"] != nickname:
+            raise RuntimeError(f"The baseline package did not leave the required schema-{expected_source_schema} user profile")
         record_stage("baseline-stored-payload")
         partial_storage = _verify_stored_partial(transfer_temp, job, partial, before)
         if list(receiver.glob(".emulebb-upgrade-*/backup")):
@@ -1731,23 +1763,14 @@ def _smoke_portable_upgrade(
         record_stage("candidate-start")
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
-        record_stage("candidate-backup")
-        upgrades = list(receiver.glob(".emulebb-upgrade-*/backup"))
-        if len(upgrades) != 1:
-            raise RuntimeError("The profile upgrade did not leave exactly one backup")
-        backup, = upgrades
-        if (_upgrade_database_state(backup) != (source_schema, profile_id, source_overrides)
-                or (backup / bootstrap.name).read_bytes() != bootstrap_bytes
-                or bootstrap.read_bytes() != bootstrap_bytes):
-            raise RuntimeError("The migration backup or active bootstrap differs from the old profile")
-        target_schema, target_profile, target_overrides = _upgrade_database_state(receiver)
-        if (target_schema <= source_schema or target_profile != profile_id
-                or target_overrides != source_overrides):
-            raise RuntimeError("Migration did not preserve profile identity and settings overrides")
+        record_stage("candidate-continuity" if continuity else "candidate-backup")
+        target_schema, backup = _verify_portable_profile_transition(
+            receiver, bootstrap_bytes, (source_schema, profile_id, source_overrides), continuity=continuity,
+        )
         record_stage("candidate-partial")
         after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
         if _verify_stored_partial(transfer_temp, job, partial, after) != partial_storage:
-            raise RuntimeError("Migration changed the selected partial payload path")
+            raise RuntimeError("The candidate changed the selected partial payload path")
         record_stage("candidate-history")
         deliver(history_job, history_hash, history)
         record_stage("candidate-defaults")
@@ -1758,60 +1781,64 @@ def _smoke_portable_upgrade(
             saved = settings["saved"]["transfers"][name]
             if (saved["mode"] != "default" or saved != defaults["saved"]["transfers"][name]
                     or settings["effective"]["transfers"][name] != defaults["effective"]["transfers"][name]):
-                raise RuntimeError(f"Migration did not use the target default for transfers.{name}")
+                raise RuntimeError(f"The candidate did not use the target default for transfers.{name}")
         automatic = request_json(dst, "GET", "/api/v1/status", API_KEY)["stats"]["downloadResources"]["concurrency"]
         if (automatic["mode"] != "automatic" or automatic["configuredLimit"] is not None
                 or type(automatic["target"]) is not int or automatic["target"] < 1):
-            raise RuntimeError("Migration did not retain computed download concurrency")
+            raise RuntimeError("The candidate did not retain computed download concurrency")
         record_stage("candidate-ownership")
         ownership = _reject_offline_profile_writers(binary, receiver, dst, temp_root)
-        _graceful_shutdown(dst, new_process)
 
-        # Restore before resuming so the old database still refers to the
-        # original, intact piece directory and its recorded physical identity.
-        record_stage("prepare-rollback")
-        _restore_upgrade_profile(receiver, backup, temp_root / "upgraded-profile-files")
-        record_stage("rollback-package")
-        binary = replace_program(old_package, receiver)
-        record_stage("rollback-start")
-        try:
-            restored_process, restored_app = launch(binary, receiver, dst)
-        except (OSError, RuntimeError, TimeoutError) as error:
-            message = str(error).lower().rsplit(DAEMON_START_MARKER, 1)[-1]
-            for phrase, stage in (
-                ("address already in use", "rollback-bind"),
-                ("profile is already in use", "rollback-lock"),
-                ("database is locked", "rollback-sqlite"),
-                ("failed to open metadata", "rollback-sqlite"),
-                ("unable to open database file", "rollback-sqlite"),
-                ("packaged daemon exited", "rollback-exit"),
-                ("rest readiness", "rollback-readiness"),
-            ):
-                if phrase in message:
-                    record_stage(stage)
-                    break
-            raise
-        record_stage("rollback-identity")
-        _app_metadata(restored_app, baseline)
-        record_stage("rollback-state")
-        if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
-            raise RuntimeError("The old package did not open the restored database and settings")
-        record_stage("rollback-payload")
-        _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
-            raise RuntimeError("Rollback changed the selected partial payload path")
-        record_stage("rollback-history")
-        deliver(history_job, history_hash, history)
-        record_stage("rollback-shutdown")
-        _graceful_shutdown(dst, restored_process)
+        if backup is not None:
+            _graceful_shutdown(dst, new_process)
 
-        record_stage("candidate-resume")
-        binary = replace_program(asset, receiver)
-        new_process, new_app = launch(binary, receiver, dst)
-        _app_metadata(new_app, expected_identity)
-        _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
-            raise RuntimeError("Candidate reinstall changed the selected partial payload path")
+            # Restore before resuming so the old database still refers to the
+            # original, intact piece directory and its recorded physical identity.
+            record_stage("prepare-rollback")
+            _restore_upgrade_profile(receiver, backup, temp_root / "upgraded-profile-files")
+            record_stage("rollback-package")
+            binary = replace_program(old_package, receiver)
+            record_stage("rollback-start")
+            try:
+                restored_process, restored_app = launch(binary, receiver, dst)
+            except (OSError, RuntimeError, TimeoutError) as error:
+                message = str(error).lower().rsplit(DAEMON_START_MARKER, 1)[-1]
+                for phrase, stage in (
+                    ("address already in use", "rollback-bind"),
+                    ("profile is already in use", "rollback-lock"),
+                    ("database is locked", "rollback-sqlite"),
+                    ("failed to open metadata", "rollback-sqlite"),
+                    ("unable to open database file", "rollback-sqlite"),
+                    ("packaged daemon exited", "rollback-exit"),
+                    ("rest readiness", "rollback-readiness"),
+                ):
+                    if phrase in message:
+                        record_stage(stage)
+                        break
+                raise
+            record_stage("rollback-identity")
+            _app_metadata(restored_app, baseline)
+            record_stage("rollback-state")
+            if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
+                raise RuntimeError("The old package did not open the restored database and settings")
+            record_stage("rollback-payload")
+            _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+            if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
+                raise RuntimeError("Rollback changed the selected partial payload path")
+            record_stage("rollback-history")
+            deliver(history_job, history_hash, history)
+            record_stage("rollback-shutdown")
+            _graceful_shutdown(dst, restored_process)
+
+            record_stage("candidate-resume")
+            binary = replace_program(asset, receiver)
+            new_process, new_app = launch(binary, receiver, dst)
+            _app_metadata(new_app, expected_identity)
+            _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+            if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
+                raise RuntimeError("Candidate reinstall changed the selected partial payload path")
+        else:
+            record_stage("candidate-resume")
         request_json(dst, "POST", "/api/v1/servers/operations/connect", API_KEY)
         settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)
         request_document(dst, "PATCH", "/api/v1/settings", API_KEY,
@@ -1822,13 +1849,17 @@ def _smoke_portable_upgrade(
         _graceful_shutdown(dst, new_process)
         _graceful_shutdown(src, source_process)
     record_stage("complete")
-    return {**app, "status": "passed", "upgrade": {
+    proof_name = "continuity" if continuity else "upgrade"
+    mode_evidence = {"migrationBackupAbsent": True} if continuity else {
+        "backupBeforeMigration": True, "manualRestore": True,
+    }
+    return {**app, "status": "passed", proof_name: {
         "baseline": {**baseline, "assetSha256": old_sha256, "schema": source_schema},
-        "targetSchema": target_schema, "sameProfile": True, "backupBeforeMigration": True,
+        "targetSchema": target_schema, "sameProfile": True, **mode_evidence,
         "bootstrapBytesPreserved": True, "savedOverridesPreserved": True, "profileOwnership": ownership,
         "targetDefaults": [f"transfers.{name}" for name in default_names],
         "automaticConcurrency": automatic,
-        "manualRestore": True, "gracefulShutdown": True, "completedHistory": history_delivery,
+        "gracefulShutdown": True, "completedHistory": history_delivery,
         "partialDownload": {"before": before, "after": after, "payloadBytesPreserved": True, "delivery": delivery},
     }}
 
@@ -2367,6 +2398,8 @@ def main() -> int:
                         help="Run the Linux x64 musl upgrade witness with the published schema-147 archive.")
     parser.add_argument("--upgrade-from-sha256", help="Independently pinned SHA-256 of the baseline package.")
     parser.add_argument("--upgrade-from-rust-repo", type=Path, help="Clean Rust checkout from the baseline package.")
+    parser.add_argument("--upgrade-from-stable-version", choices=STABLE_CONTINUITY_SCHEMAS,
+                        help="Prove same-schema continuity from this published Stable version.")
     parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
@@ -2394,7 +2427,8 @@ def main() -> int:
     old_package = args.upgrade_from_windows_zip or args.upgrade_from_linux_archive
     old_source = args.upgrade_from_rust_repo
     old_sha256 = args.upgrade_from_sha256
-    upgrade = any(value is not None for value in (old_package, old_source, old_sha256))
+    stable_baseline_version = args.upgrade_from_stable_version
+    upgrade = any(value is not None for value in (old_package, old_source, old_sha256, stable_baseline_version))
     if upgrade:
         expected_target_os = "windows" if windows_upgrade else "linux"
         if (windows_upgrade == linux_upgrade or platform.machine().lower() not in {"x86_64", "amd64"}
@@ -2409,6 +2443,9 @@ def main() -> int:
         if not old_package.is_file() or file_sha256(old_package) != old_sha256:
             parser.error("The baseline package differs from its pinned SHA-256")
         old_revision = require_clean_git_source(old_source, label="Upgrade baseline source").revision
+        if stable_baseline_version and (args.expected_channel != "stable" or old_revision == args.expected_source_sha
+                                        or stable_baseline_version == args.release_version):
+            parser.error("Stable continuity requires a distinct Stable candidate build and version")
     portable_port = PORTABLE_PORTS.get((args.target_os, arch))
     if portable_port is None and (args.target_os == "freebsd" or arch in linux_ports):
         parser.error("Select a supported portable OS and CPU combination")
@@ -2585,6 +2622,7 @@ def main() -> int:
                         asset, child, rust_repo=args.rust_repo.resolve(), expected_identity=expected_identity,
                         old_package=old_package, old_sha256=old_sha256, old_source=old_source, old_revision=old_revision,
                         replace_program=_replace_windows_program if windows_upgrade else _replace_linux_program,
+                        stable_baseline_version=stable_baseline_version,
                     )
                 elif universal2:
                     result = smoke(asset, child, expected_identity=expected_identity)
@@ -2654,8 +2692,9 @@ def main() -> int:
               or (_native_windows_10_x86(windows_host) if windows_x86
                   else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    proof_name = "continuity" if stable_baseline_version else "upgrade"
     report = {
-        "schema": f"emulebb.rust.{args.target_os}-profile-upgrade/1" if upgrade else "emulebb.rust.package-smoke/3",
+        "schema": f"emulebb.rust.{args.target_os}-profile-{proof_name}/1" if upgrade else "emulebb.rust.package-smoke/3",
         "status": "passed", "sourceSha": args.expected_source_sha,
         "harnessSha": harness_before.revision,
         "origin": "github-actions" if hosted else "local-development",
