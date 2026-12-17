@@ -407,6 +407,71 @@ def test_low_resource_profiles_pin_fixture_and_budget(profile, mib, files, unfin
                         "incompleteJobs": unfinished, "observationSeconds": seconds}
 
 
+@pytest.mark.parametrize(("phase", "fault", "status"), [
+    ("archive", RuntimeError, "failed"),
+    ("fixture", RuntimeError, "failed"),
+    ("startup", OSError, "failed"),
+    ("startup", RuntimeError, "advisoryFailed"),
+    ("sustained-rest", TimeoutError, "advisoryFailed"),
+    ("kernel-resource-accounting", None, "failed"),
+])
+def test_low_resource_admission_is_durable_and_infrastructure_stays_failed(
+    tmp_path, monkeypatch, phase, fault, status,
+):
+    from emule_test_harness import build_provenance
+
+    output = tmp_path / "output"
+    native, reports, archive = (output / name for name in ("native", "reports", "archive"))
+    (native / "tmp").mkdir(parents=True)
+    archive.touch()
+    args = SimpleNamespace(
+        resource_profile="advisory-128", larger_host=False, persistence_policy=None, hosted_disk_preflight=False,
+        native_root=native, report_root=reports, archive=archive, rust_repo=tmp_path / "rust",
+        source_sha="a" * 40, version="0.1.0",
+    )
+    root, membership = cgroup_files(tmp_path)
+    (root / "memory.max").write_text(str(128 * 1024 ** 2), encoding="ascii")
+    (root / "cpu.stat").write_text("nr_periods 1\nnr_throttled 0\nthrottled_usec 0\n", encoding="ascii")
+    probe = cgroup_budget.sample_budget
+    monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: probe(root=root, membership=membership))
+    monkeypatch.setattr(subject.sys, "platform", "linux")
+    monkeypatch.setattr(subject, "get_workspace_output_root", lambda: output)
+    monkeypatch.setattr(subject, "get_required_emule_workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(build_provenance, "require_clean_git_source", lambda *_, **__: SimpleNamespace(revision=args.source_sha))
+    monkeypatch.setattr(subject, "extract_container_archive", lambda _archive, unpacked: unpacked / "emulebb-rust")
+    checkpoint = reports / "container-admission.json"
+
+    def verify(*_, **__):
+        if phase == "archive":
+            raise fault("bad archive")
+        return {"sha256": "b" * 64}
+
+    def campaign(_paths, _spec, profile, capacity, result):
+        admitted = json.loads(checkpoint.read_text())
+        assert admitted == {"schema": "emulebb.rust-low-resource-admission.v1", "profile": profile,
+                            "capacityTarget": capacity, "sourceSha": args.source_sha, "archiveSha256": "b" * 64,
+                            "kernelBudget": probe(root=root, membership=membership)}
+        assert not (reports / "container-result.json").exists()
+        if fault is not None:
+            result["firstBlocker"] = phase
+            raise fault("test phase failure")
+        (root / "cpu.stat").unlink()
+        result.update(status="passed", firstBlocker=None, acceptance={"ok": True})
+
+    monkeypatch.setattr(subject, "load_script_module", lambda *args: SimpleNamespace(
+        RELEASE_PACKAGE_SCHEMA="release", _verify_package_manifest=verify,
+    ))
+    monkeypatch.setattr(subject, "run_low_resource_campaign", campaign)
+    if fault is not None and status == "failed":
+        with pytest.raises(fault):
+            subject.run_container_campaign(args)
+    else:
+        assert subject.run_container_campaign(args)["status"] == status
+    assert checkpoint.exists() is (phase != "archive")
+    result = json.loads((reports / "container-result.json").read_text())
+    assert result["status"] == status and result["firstBlocker"] == phase
+
+
 @pytest.mark.parametrize("wrong_failure", [False, True])
 def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch, wrong_failure):
     mount = tmp_path / "mount"

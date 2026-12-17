@@ -5178,6 +5178,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False, "usage": None}
         result["persistencePolicy"] = policy_evidence
     before = None
+    advisory_workload_failure = False
     try:
         before = rust_cgroup_budget.sample_budget()
         if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes, cpus=cpus):
@@ -5217,6 +5218,14 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         )
         if profile:
             result.update(sourceSha=args.source_sha, archiveSha256=manifest["sha256"])
+            # The controller can disappear with the process tree during OOM.
+            # Retain admission outside the disposable native volume before any
+            # campaign phase can allocate additional workload memory.
+            write_json(reports / "container-admission.json", {
+                "schema": "emulebb.rust-low-resource-admission.v1", "profile": profile,
+                "capacityTarget": capacity, "sourceSha": args.source_sha, "archiveSha256": manifest["sha256"],
+                "kernelBudget": before,
+            })
             run_low_resource_campaign(paths, spec, profile, capacity, result)
             return result
         result["coupledPreflight"] = {}
@@ -5253,20 +5262,30 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
                       acceptance={"ok": report.get("acceptance", {}).get("ok") is True})
     except BaseException as error:
         result.update(status="failed", error=type(error).__name__)
-        if profile != "advisory-128" or not isinstance(error, Exception) or "archiveSha256" not in result:
+        advisory_workload_failure = (
+            profile == "advisory-128" and isinstance(error, (RuntimeError, TimeoutError))
+            and result["firstBlocker"] not in {"kernel-budget", "archive", "fixture"}
+        )
+        if not advisory_workload_failure:
             raise
         result["failureMessage"] = str(error)
     finally:
         # Cover extraction and fixture preparation as well as all daemon phases.
+        workload_completed = result["status"] == "passed"
         rust_cgroup_budget.finish_report(result, before, memory_bytes=memory_bytes, cpus=cpus)
         if profile and before is not None:
-            counters = result["kernelResourceBudget"].get("cpuThrottlingDelta", {})
-            if set(counters) != set(rust_cgroup_budget.CPU_THROTTLE_COUNTERS) or any(n < 0 for n in counters.values()):
+            kernel = result["kernelResourceBudget"]
+            counters = kernel.get("cpuThrottlingDelta", {})
+            accounting_available = (set(counters) == set(rust_cgroup_budget.CPU_THROTTLE_COUNTERS)
+                                    and all(n >= 0 for n in counters.values()))
+            if not accounting_available:
                 result.update(status="failed", acceptance={"ok": False})
             if result["status"] == "failed" and result["firstBlocker"] is None:
                 result["firstBlocker"] = "kernel-resource-accounting"
-            if (profile == "advisory-128" and result["status"] == "failed"
-                    and result["qualificationScope"]["containerLimitsEnforced"] and "archiveSha256" in result):
+            oom_seen = kernel.get("checks", {}).get("noOomEvents") is False
+            if (profile == "advisory-128" and result["status"] == "failed" and accounting_available
+                    and result["qualificationScope"]["containerLimitsEnforced"]
+                    and (advisory_workload_failure or (workload_completed and oom_seen))):
                 result["status"] = "advisoryFailed"
         write_json(reports / "container-result.json", result)
     return result
