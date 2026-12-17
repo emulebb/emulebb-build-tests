@@ -203,7 +203,7 @@ def detect_name_capabilities(root: Path) -> dict[str, object]:
         remove_tree(probe)
 
 
-def _windows_volume_identity(path: Path) -> tuple[str, str, int | None]:
+def _windows_volume_identity(path: Path, *, require_single_disk: bool = False) -> tuple[str, str, int | None]:
     """Return the containing mount point, GUID volume, and physical disk number."""
 
     if os.name != "nt":
@@ -277,7 +277,9 @@ def _windows_volume_identity(path: Path) -> tuple[str, str, int | None]:
         )
         disk_number = (
             int.from_bytes(buffer.raw[8:12], "little")
-            if ok and returned.value >= 12
+            if ok and returned.value >= 12 and (
+                not require_single_disk or int.from_bytes(buffer.raw[:4], "little") == 1
+            )
             else None
         )
     finally:
