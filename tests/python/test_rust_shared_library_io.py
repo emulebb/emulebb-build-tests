@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
 import sqlite3
@@ -404,6 +405,101 @@ def test_low_resource_profiles_pin_fixture_and_budget(profile, mib, files, unfin
     assert args.library_files is None and spec.file_count == files
     assert capacity == {"libraryFiles": files, "memoryBytes": mib * 1024 ** 2, "retainedJobs": files,
                         "incompleteJobs": unfinished, "observationSeconds": seconds}
+
+
+@pytest.mark.parametrize("wrong_failure", [False, True])
+def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch, wrong_failure):
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    original_touch = Path.touch
+    sha256 = "a" * 64
+    file_hash = "b" * 32
+    attempts = []
+    states = {"removed": False, "reserve": 0}
+    setting = "minFreeIncomingBytes"
+
+    def capacity(_root):
+        available = 3 - len(list((mount / "pressure").glob("*"))) if (mount / "pressure").is_dir() else 6
+        return {"totalBytes": 4 * 1024 ** 2, "availableBytes": 4 * 1024 ** 2,
+                "totalInodes": 64, "availableInodes": available}
+
+    def touch(path, *args, **kwargs):
+        if path.parent == mount / "pressure" and capacity(mount)["availableInodes"] <= 0:
+            raise OSError(errno.ENOSPC, "no space")
+        return original_touch(path, *args, **kwargs)
+
+    def json_request(_url, method, path, _key, body=None, **_kwargs):
+        if path == "/api/v1/categories":
+            assert body == {"name": "Low Resource Disk Probe", "destinationDir": str(mount / "incoming")}
+            return {"name": body["name"]}
+        if path == "/api/v1/downloads":
+            assert body["category"] == "Low Resource Disk Probe" and body["intent"] == "stopped"
+            return {"id": "1002", "hash": file_hash}
+        assert method == "GET" and path == "/api/v1/downloads/1002"
+        if states["removed"]:
+            raise subject.rust_local_ed2k.RustRestFailure(
+                "not found", status=404, detail='{"error":{"code":"NOT_FOUND"}}',
+            )
+        return {"id": "1002", "hash": file_hash, "state": "failed", "payloadVerified": True,
+                "failure": {"code": "DELIVERY_FAILED",
+                            "message": "Some other I/O error" if wrong_failure else "No space (os error 28)"}}
+
+    def document_request(_url, method, path, _key, body=None, **_kwargs):
+        if path == "/api/v1/downloads/remove":
+            assert body == {"ids": ["1002"], "deleteData": True}
+            states["removed"] = True
+            return {"data": [{"id": "1002", "status": "accepted", "httpStatus": 202}]}
+        assert path == "/api/v1/settings"
+        if method == "PATCH":
+            assert body["expectedRevision"] == "1"
+            if "reset" in body:
+                assert body["reset"] == [f"storage.{setting}"]
+                states["reserve"] = 0
+            else:
+                states["reserve"] = body["set"]["storage"][setting]
+                assert states["reserve"] == 1024 ** 2
+        value = states["reserve"]
+        return {"meta": {"settingsRevision": "1"}, "data": {
+            "saved": {"storage": {setting: {"mode": "custom" if value else "default", "value": value}}},
+            "effective": {"storage": {setting: value}},
+        }}
+
+    def start(_url, job_id, start_attempts, *, api_key):
+        assert api_key == subject.API_KEY and job_id == "1002"
+        attempts.append(capacity(mount)["availableInodes"])
+        start_attempts.append({"id": job_id})
+
+    def deliver(_url, _key, job_id, **proof):
+        assert job_id == "1002" and proof["expected_hash"] == file_hash and proof["expected_sha256"] == sha256
+        assert proof["expected_size"] == 128 * 1024 and proof["expected_delivery_path"].parent == mount / "incoming"
+        assert attempts == [0, 3]
+        return {"deliveryOwnership": "owned"}
+
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == mount)
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(subject, "low_disk_capacity", capacity)
+    monkeypatch.setattr(subject, "_native_transfer_harness", lambda: SimpleNamespace(
+        request_document=document_request, request_json=json_request, _start_parallel_job=start,
+        _write_transfer_payload=lambda *_args, **_kwargs: {"sha256": sha256},
+    ))
+    monkeypatch.setattr(subject.rust_local_ed2k, "publish_shared_tree", lambda *_args, **_kwargs: {
+        "sharedFiles": {"matched": {"hash": file_hash, "ed2kLink": f"ed2k://|file|sample|131072|{file_hash}|/"}},
+    })
+    monkeypatch.setattr(subject.rust_local_ed2k, "wait_for_download_completed", deliver)
+    result = {}
+    inputs = {"run_root": tmp_path, "receiver_url": "http://127.0.0.1:1010",
+              "source_url": "http://127.0.0.1:1011", "source_port": 1012}
+    if wrong_failure:
+        with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
+            subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["recovered"] is False and attempts == [0]
+    else:
+        subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["daemonFailure"] == {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
+                                           "payloadVerified": True, "jobId": "1002", "hash": file_hash}
+        assert result["delivery"] == {"jobId": "1002", "hash": file_hash, "sha256": sha256, "reusedJob": True}
+        assert result["recovered"] is True and states == {"removed": True, "reserve": 0}
+    assert not list((mount / "pressure").iterdir())
 
 
 def test_cgroup_budget_reports_cpu_throttle_delta(tmp_path, monkeypatch):

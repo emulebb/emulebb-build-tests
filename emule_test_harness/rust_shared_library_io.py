@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from functools import cache
 from itertools import islice
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypedDict
 
 from . import (
     diagnostic_logs,
@@ -1428,6 +1428,7 @@ def run_coupled_reload(
     watch_root: Path | None = None,
     low_resource_restart: Callable[..., tuple] | None = None,
     retained_expected: dict[str, int] | None = None,
+    low_disk_transfer: Callable[[str, int], None] | None = None,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1688,6 +1689,8 @@ def run_coupled_reload(
         if low_resource_restart is not None and watch_root is not None:
             if evidence["libraryPaging"]["completedTraversals"] == 0:
                 raise RuntimeError("low-resource transfer had no overlapping paged read")
+        if low_disk_transfer is not None and evidence["baselineRestored"]["ok"]:
+            low_disk_transfer(source_client.base_url.removesuffix("/api/v1"), source_tcp)
         evidence["ok"] = (not require_hashing_overlap or evidence["overlapObservations"] > 0) and evidence["baselineRestored"]["ok"]
         evidence["status"] = "passed" if evidence["ok"] else "failed"
     except Exception as error:
@@ -4837,38 +4840,146 @@ def low_resource_capacity(profile: str) -> tuple[FixtureSpec, dict[str, int]]:
                   "retainedJobs": files, "incompleteJobs": unfinished, "observationSeconds": seconds}
 
 
-def low_resource_disk_recovery(root: Path, evidence: dict) -> None:
-    """Prove ENOSPC and write/readback recovery on the isolated bounded mount."""
-    free = shutil.disk_usage(root).free
-    if root.is_symlink() or not root.is_mount() or not 0 < free <= 4 * 1024 * 1024:
-        raise RuntimeError("Low-disk probe requires the owned bounded tmpfs")
-    filler = root / "fill.bin"
-    payload = root / "recovery.bin"
-    block = b"e" * 4096
-    evidence["freeBytesBefore"] = free
-    with filler.open("xb", buffering=0) as handle:
-        while shutil.disk_usage(root).free >= len(block) and handle.tell() < free:
-            handle.write(block)
+class LowDiskCapacity(TypedDict):
+    totalBytes: int
+    availableBytes: int
+    totalInodes: int
+    availableInodes: int
+
+
+def low_disk_capacity(root: Path) -> LowDiskCapacity:
+    stat = os.statvfs(root)
+    return {
+        "totalBytes": stat.f_blocks * stat.f_frsize,
+        "availableBytes": stat.f_bavail * stat.f_frsize,
+        "totalInodes": stat.f_files,
+        "availableInodes": stat.f_favail,
+    }
+
+
+def low_resource_disk_recovery(
+    root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
+) -> None:
+    """Drive real delivery through ENOSPC and recover the same verified job."""
+    floor = 1024 * 1024
+    payload_bytes = 128 * 1024
+    before = low_disk_capacity(root)
+    if (root.is_symlink() or not root.is_mount() or before["totalBytes"] != 4 * 1024 * 1024
+            or before["totalInodes"] != 64 or before["availableBytes"] < floor + payload_bytes
+            or not 2 < before["availableInodes"] <= 64):
+        raise RuntimeError("Low-disk delivery requires a fresh bounded tmpfs with a 64-inode budget")
+    evidence.update(schema="emulebb.rust-low-disk-delivery.v1", before=before, recovered=False)
+    incoming, pressure = root / "incoming", root / "pressure"
+    incoming.mkdir()
+    pressure.mkdir()
+    native = _native_transfer_harness()
+    key = "minFreeIncomingBytes"
+    setting = f"storage.{key}"
+    category = "Low Resource Disk Probe"
+    settings_path = "/api/v1/settings"
+    snapshot = native.request_document(receiver_url, "GET", settings_path, API_KEY)
+    saved = snapshot["data"]["saved"]["storage"][key]
+    changed = native.request_document(receiver_url, "PATCH", settings_path, API_KEY,
+                                      rust_rest_contract.settings_patch(snapshot, set_values={"storage": {key: floor}}))
+    if changed["data"]["effective"]["storage"][key] != floor:
+        raise RuntimeError("Low-disk delivery requires the fixed incoming reserve to take effect live")
+    evidence["incomingReserveBytes"] = floor
+    native.request_json(receiver_url, "POST", "/api/v1/categories", API_KEY,
+                        {"name": category, "destinationDir": str(incoming)})
+    payload_path = run_root / "low-disk-seed" / "Foundation.Low.Disk.Payload.bin"
+    payload = native._write_transfer_payload(payload_path, payload_bytes, identity=b"low-resource-disk")
+    published = rust_local_ed2k.publish_shared_tree(
+        source_url, API_KEY, root=payload_path.parent, file_name=payload_path.name,
+    )["sharedFiles"]["matched"]
+    file_hash = published["hash"]
+    link = rust_local_ed2k.ed2k_link_with_source(published["ed2kLink"], COUPLED_P2P_IP, source_port)
+    admission = native.request_json(
+        receiver_url, "POST", "/api/v1/downloads", API_KEY,
+        {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped", "category": category},
+        expected_statuses=(201,),
+    )
+    job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
+    job_path = f"/api/v1/downloads/{job_id}"
+    start_attempts: list[dict] = []
+    evidence.update(jobId=job_id, hash=file_hash, expectedSha256=payload["sha256"], startAttempts=start_attempts)
+    filler_paths = []
     try:
-        with payload.open("xb", buffering=0) as handle:
-            handle.write(block)
-    except OSError as failure:
-        if failure.errno != errno.ENOSPC:
-            raise
-        evidence["observedEnospc"] = True
+        # Exhaust only inode capacity so the daemon sees enough available bytes
+        # to transfer into profile storage. The category output then fails at
+        # the real filesystem create call without a timing race.
+        for index in range(low_disk_capacity(root)["availableInodes"] + 1):
+            filler = pressure / f"{index:03d}.pressure"
+            try:
+                filler.touch(exist_ok=False)
+            except OSError as failure:
+                if failure.errno != errno.ENOSPC:
+                    raise
+                evidence["pressureErrno"] = failure.errno
+                break
+            filler_paths.append(filler)
+        exhausted = low_disk_capacity(root)
+        evidence["exhausted"] = exhausted
+        if (evidence.get("pressureErrno") != errno.ENOSPC or exhausted["availableInodes"] != 0
+                or exhausted["availableBytes"] < floor + payload_bytes):
+            raise RuntimeError("Bounded volume did not isolate inode exhaustion from transfer admission")
+        native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+
+        def failed_delivery() -> dict | None:
+            row = native.request_json(receiver_url, "GET", job_path, API_KEY)
+            if row["state"] == "completed":
+                raise RuntimeError("The low-disk transfer unexpectedly completed while inodes were exhausted")
+            if row["state"] != "failed":
+                return None
+            fault = row.get("failure") or {}
+            if (row.get("id") != job_id or row.get("hash") != file_hash or row.get("payloadVerified") is not True
+                    or fault.get("code") != "DELIVERY_FAILED"
+                    or "os error 28" not in fault.get("message", "").lower()):
+                raise RuntimeError("Daemon failure did not prove ENOSPC delivering the verified job")
+            return {"code": fault["code"], "errno": errno.ENOSPC, "payloadVerified": True,
+                    "jobId": job_id, "hash": file_hash}
+
+        evidence["daemonFailure"] = rust_local_ed2k.wait_for(
+            failed_delivery, timeout_seconds=90, interval_seconds=0.5,
+            description="verified payload delivery rejected with ENOSPC", retry_exceptions=(),
+        )
     finally:
-        payload.unlink(missing_ok=True)
-        filler.unlink()
-    if not evidence.get("observedEnospc"):
-        raise RuntimeError("Bounded volume allowed writes after filling")
-    try:
-        with payload.open("xb") as handle:
-            handle.write(block)
-        evidence["recovered"] = payload.read_bytes() == block
-        if not evidence["recovered"]:
-            raise RuntimeError("Bounded volume recovery readback failed")
-    finally:
-        payload.unlink(missing_ok=True)
+        for filler in filler_paths:
+            filler.unlink()
+    evidence["afterPressureRelease"] = low_disk_capacity(root)
+    native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+    delivered_path = incoming / payload_path.name
+    delivered = rust_local_ed2k.wait_for_download_completed(
+        receiver_url, API_KEY, job_id, expected_hash=file_hash, expected_size=payload_bytes,
+        expected_sha256=payload["sha256"], expected_delivery_path=delivered_path, timeout_seconds=90,
+    )
+    if delivered["deliveryOwnership"] != "owned":
+        raise RuntimeError("Low-disk delivery output does not belong to the scenario job")
+    evidence["delivery"] = {"jobId": job_id, "hash": file_hash, "sha256": payload["sha256"], "reusedJob": True}
+    removed = native.request_document(
+        receiver_url, "POST", "/api/v1/downloads/remove", API_KEY,
+        {"ids": [job_id], "deleteData": True}, expected_statuses=(207,),
+    )
+    if rust_local_ed2k.require_download_batch(removed, job_id).get("status") != "accepted":
+        raise RuntimeError("Low-disk transfer could not retire its copied output")
+
+    def retired() -> bool | None:
+        try:
+            native.request_json(receiver_url, "GET", job_path, API_KEY)
+        except rust_local_ed2k.RustRestFailure as error:
+            if error.status != 404 or error.response_error.get("code") != "NOT_FOUND":
+                raise
+            return True if not delivered_path.exists() else None
+        return None
+
+    rust_local_ed2k.wait_for(retired, timeout_seconds=60, interval_seconds=0.5,
+                            description="low-disk fixture retirement", retry_exceptions=())
+    snapshot = native.request_document(receiver_url, "GET", settings_path, API_KEY)
+    restored = native.request_document(
+        receiver_url, "PATCH", settings_path, API_KEY, rust_rest_contract.restore_settings_patch(snapshot, {setting: saved}),
+    )
+    if restored["data"]["saved"]["storage"][key] != saved:
+        raise RuntimeError("Low-disk delivery did not restore the receiver's original free-space reserve")
+    evidence["recovered"] = True
 
 
 def run_low_resource_campaign(
@@ -4958,6 +5069,17 @@ def run_low_resource_campaign(
         native._start_parallel_job(base_url, job_id, transfer["startAttempts"], api_key=API_KEY)
         return client, sampler
 
+    def prove_low_disk(source_url: str, source_port: int) -> None:
+        stage("low-disk-recovery")
+        result["boundedFilesystem"] = {}
+        low_resource_disk_recovery(
+            Path("/emulebb-low-disk"), result["boundedFilesystem"], run_root=run_root,
+            receiver_url=client.base_url.removesuffix("/api/v1"), source_url=source_url, source_port=source_port,
+        )
+        result["retainedAfterLowDisk"] = retained_download_observation(client, expected)
+        if not result["retainedAfterLowDisk"]["ok"]:
+            raise RuntimeError("The low-disk transfer did not restore the exact retained cohort")
+
     try:
         stage("startup")
         process, client, sampler = start_daemon(
@@ -4986,11 +5108,8 @@ def run_low_resource_campaign(
             reload_args={"timeout_seconds": 480, "poll_seconds": 0.5},
             require_hashing_overlap=False, watch_root=paths.fixture_root if result["gate"] else None,
             low_resource_restart=restart, retained_expected=expected,
+            low_disk_transfer=prove_low_disk if result["gate"] else None,
         )
-        if result["gate"]:
-            stage("low-disk-recovery")
-            result["boundedFilesystem"] = {}
-            low_resource_disk_recovery(Path("/emulebb-low-disk"), result["boundedFilesystem"])
         stage("sustained-rest")
         while True:
             client.request("GET", "/stats", timeout_seconds=15)
