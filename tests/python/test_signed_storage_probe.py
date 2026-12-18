@@ -34,6 +34,8 @@ def test_signed_storage_modules_keep_requested_order_and_check_machine(monkeypat
      b"EMULEBB_GUEST_TEST_EXIT=0\r\n"),
     ("ppc64le", b"EMULEBB_PPC64LE_STORAGE ppc64le 6.12.117+deb13-powerpc64le ext4 lo\r\n",
      b"EMULEBB_PPC64LE_TEST_EXIT=0\r\n"),
+    ("i686", b"EMULEBB_I686_STORAGE i686 6.1.0-50-686-pae ext4 lo\r\n",
+     b"EMULEBB_I686_ARTIFACT_PROBE_EXIT=0\r\n"),
 ])
 def test_storage_proof_requires_both_exact_witness_and_shutdown(tmp_path, target, witness, exit_ok):
     console = tmp_path / "guest-console.log"

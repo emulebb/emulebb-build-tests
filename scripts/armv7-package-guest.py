@@ -170,8 +170,8 @@ def _main():
             raise RuntimeError(f"{target} package witness does not match the booted guest ABI")
         bootstrap = runpy.run_path(str(MEDIA / "armv7_boot_init.py"))
         checked = bootstrap["checked"]
-        for filesystem, target in ((b"proc", b"/proc"), (b"sysfs", b"/sys"), (b"devtmpfs", b"/dev")):
-            checked(libc.mount, filesystem, target, filesystem, ctypes.c_ulong(0), None)
+        for filesystem, mountpoint in ((b"proc", b"/proc"), (b"sysfs", b"/sys"), (b"devtmpfs", b"/dev")):
+            checked(libc.mount, filesystem, mountpoint, filesystem, ctypes.c_ulong(0), None)
         bootstrap["storage_proof"](libc, Path("/emulebb-storage"), module_syscall=module_syscall)
         for arguments in (("link", "set", "lo", "up"), ("address", "add", _FIXTURE_IP + "/24", "dev", "lo")):
             subprocess.run(["/usr/bin/busybox", "ip", *arguments], check=True, timeout=10)

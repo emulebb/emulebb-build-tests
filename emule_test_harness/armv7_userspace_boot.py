@@ -137,21 +137,25 @@ def _storage_modules(receipt: Input, lock: Input, kernel: Input) -> dict[str, by
 
 
 def _extract_storage_modules(deb: Path, release: str, wanted: tuple[tuple[str, str], ...],
-                             *, elf_class: int, machine: int, max_bytes: int) -> dict[str, bytes]:
+                             *, elf_class: int, machine: int, max_bytes: int,
+                             module_root: str = "usr/lib/modules", compressed: bool = True) -> dict[str, bytes]:
     modules = {}
-    prefix = f"usr/lib/modules/{release}/kernel"
-    paths = {f"{prefix}/{directory}/{name}.ko.xz": name for name, directory in wanted}
+    prefix = f"{module_root}/{release}/kernel"
+    suffix = ".ko.xz" if compressed else ".ko"
+    paths = {f"{prefix}/{directory}/{name}{suffix}": name for name, directory in wanted}
     with tarfile.open(fileobj=BytesIO(_package_tar(deb)), mode="r|*") as archive:
         for member in archive:
             name = paths.get(member.name.removeprefix("./"))
             if name is None:
                 continue
-            if name in modules or not member.isfile() or member.size > 1024 * 1024:
+            if name in modules or not member.isfile() or member.size > (1024 * 1024 if compressed else max_bytes):
                 raise ValueError(f"Expected one regular signed module: {name}")
-            # Spool the bounded member because LZMAFile may seek while decoding it.
             with archive.extractfile(member) as stream:
-                with lzma.LZMAFile(BytesIO(stream.read())) as compressed:
-                    elf = compressed.read(max_bytes + 1)
+                elf = stream.read()
+            if compressed:
+                # Spool the bounded member because LZMAFile may seek while decoding it.
+                with lzma.LZMAFile(BytesIO(elf)) as decoded:
+                    elf = decoded.read(max_bytes + 1)
             if (not (52 if elf_class == 1 else 64) <= len(elf) <= max_bytes
                     or elf[:7] != b"\x7fELF" + bytes((elf_class, 1, 1))
                     or elf[16:20] != b"\x01\x00" + machine.to_bytes(2, "little")):

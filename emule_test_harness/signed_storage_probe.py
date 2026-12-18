@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -45,6 +46,11 @@ _PORTS = {
     "riscv64": Port("riscv64", "riscv64", "6.12.117+deb13-riscv64", 243,
                     (("virtio_mmio", "drivers/virtio"), *_FILESYSTEM_MODULES)),
     "ppc64le": Port("ppc64el", "ppc64le", "6.12.117+deb13-powerpc64le", 21, _FILESYSTEM_MODULES),
+    "i686": Port("i386", "i686", "6.1.0-50-686-pae", 3, (
+        ("virtio", "drivers/virtio"), ("virtio_ring", "drivers/virtio"),
+        ("virtio_pci_modern_dev", "drivers/virtio"), ("virtio_pci_legacy_dev", "drivers/virtio"),
+        ("virtio_pci", "drivers/virtio"), *_FILESYSTEM_MODULES,
+    )),
 }
 
 
@@ -56,6 +62,35 @@ def _package(receipt: Input, row: object, expected: str, port: Port) -> Input:
     if path.resolve(strict=True) != path or path.stat().st_size != row.get("bytes"):
         raise ValueError(f"Staged {port.architecture} input differs from its receipt: {expected}")
     return Input.read([str(path), row["sha256"]])
+
+
+def _i686_storage_inputs(pins: dict[str, Input]) -> tuple[Input, Input, dict[str, bytes]]:
+    storage = pins["storage"]
+    port = _PORTS["i686"]
+    receipt = _pinned_document(storage)
+    kernel = pins["kernel"]
+    expected = {
+        "schema": "emulebb.i686.signed-storage-inputs/1", "scope": "signed-bookworm-storage-and-static-busybox-inputs",
+        "origin": "local-development", "status": "passed", "guestArchitecture": "i386", "kernelRelease": port.release,
+        "runtimeExecuted": False, "guestExecuted": False, "packageSmokeExecuted": False, "publicationEligible": False,
+    }
+    if (any(receipt.get(key) != value for key, value in expected.items())
+            or receipt.get("kernel", {}).get("sha256") != kernel.digest
+            or receipt.get("kernel", {}).get("bytes") != kernel.path.stat().st_size
+            or pins["firmware"].path.name.lower() != "bios-256k.bin"):
+        raise ValueError("Select the verified i686 signed storage receipt and pinned SeaBIOS")
+    deb = _package(storage, receipt.get("kernelPackage"), f"debs/linux-image-{port.release}_6.1.176-1_i386.deb", port)
+    shell = _package(storage, receipt.get("busyboxPackage"), "debs/busybox-static_1.35.0-4+deb12u1+b1_i386.deb", port)
+    modules = _extract_storage_modules(deb.path, port.release, port.modules, elf_class=1, machine=port.elf_machine,
+                                       max_bytes=2 * 1024 * 1024, module_root="lib/modules", compressed=False)
+    rows = receipt.get("storageModuleOrder")
+    if not isinstance(rows, list) or [row.get("name") for row in rows] != list(modules):
+        raise ValueError("The i686 module order differs from the signed stage")
+    for row in rows:
+        raw = modules[row["name"]]
+        if row.get("bytes") != len(raw) or row.get("sha256") != hashlib.sha256(raw).hexdigest():
+            raise ValueError(f"The signed i686 module differs from its receipt: {row['name']}")
+    return deb, shell, modules
 
 
 def _storage_inputs(target: str, pins: dict[str, Input]) -> tuple[Input, Input]:
@@ -113,20 +148,53 @@ def _storage_command(target: str, pins: dict[str, Input], overlay: Path, console
     if target == "riscv64":
         return _qemu_command(target, pins, overlay, console)
     guest = GUESTS[target]
+    console_device = "hvc0" if target == "ppc64le" else "ttyS0"
     return [
         str(pins["qemu"].path), "-machine", guest.machine, "-cpu", guest.cpu, "-accel", "tcg,thread=multi",
         "-smp", "2", "-m", str(guest.memory), "-display", "none", "-monitor", "none", "-serial", f"file:{console}",
         "-no-reboot", "-nic", "none", "-bios", str(pins["firmware"].path), "-kernel", str(pins["kernel"].path),
-        "-initrd", str(pins["initrd"].path), "-append", "console=hvc0 rdinit=/guest-proof panic=-1",
+        "-initrd", str(pins["initrd"].path), "-append", f"console={console_device} rdinit=/guest-proof panic=-1",
         *_disk(overlay, "guest", guest.bus, boot=False),
     ]
+
+
+class _StorageWitnessRejected(RuntimeError):
+    """The guest exited and the cold storage checks passed."""
+
+
+def _storage_initrd(target: str, initrd: Path, shell: Input, modules: dict[str, bytes]) -> Input:
+    init = _GUEST_INIT.read_bytes().replace(b"\r\n", b"\n")
+    if target == "i686":
+        init = init.replace(b"#!/usr/bin/busybox sh\n", b"#!/bin/busybox sh\n", 1)
+    _assemble(initrd, [(shell.path, shell.digest, shell.path.stat().st_size)], init, modules)
+    return Input(initrd, file_sha256(initrd))
+
+
+def _run_storage_probe(target: str, pins: dict[str, Input], work: Path, output: Path) -> dict:
+    image, base = pins["qemu_img"].path, pins["base"]
+    overlay, console = work / "storage.qcow2", output / "guest-console.log"
+    with (output / "qemu.log").open("xb") as log:
+        subprocess.run([str(image), "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
+                       check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=90)
+        subprocess.run(_storage_command(target, pins, overlay, console), check=True, stdin=subprocess.DEVNULL,
+                       stdout=log, stderr=subprocess.STDOUT)
+    cold = _cold_check(image, overlay)
+    if cold.get("commandExit") != 0 or cold.get("check-errors") != 0:
+        raise RuntimeError(f"{target} storage overlay failed its cold check")
+    for key in ("kernel", "firmware", "base", "initrd"):
+        pins[key].verify()
+    try:
+        proof = _serial_proof(target, console)
+    except (RuntimeError, ValueError) as error:
+        raise _StorageWitnessRejected(str(error)) from error
+    return {"coldCheck": cold, **proof}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=_PORTS)
     for key in ("boot", "storage", "busybox", "kernel", "firmware", "base", "qemu", "qemu-img"):
-        parser.add_argument(f"--{key}", nargs=2, required=key != "boot", metavar=("PATH", "SHA256"))
+        parser.add_argument(f"--{key}", nargs=2, required=key not in {"boot", "busybox"}, metavar=("PATH", "SHA256"))
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -136,7 +204,11 @@ def main() -> None:
     target = args.target
     if bool(args.boot) != (target == "riscv64"):
         parser.error("The hosted signed boot receipt applies to RISC-V64")
-    report_keys = ("storage", "busybox", "qemu", "qemu_img")
+    if bool(args.busybox) != (target != "i686"):
+        parser.error("The i686 storage receipt already includes its signed BusyBox")
+    report_keys = ("storage", "qemu", "qemu_img")
+    if args.busybox:
+        report_keys += ("busybox",)
     if target == "riscv64":
         media_keys = ("base", "kernel", "firmware")
         report_keys += ("boot",)
@@ -158,10 +230,13 @@ def main() -> None:
     with mechanical_volume_lease(volume):
         try:
             pins.update({key: Input.read(getattr(args, key)) for key in media_keys})
-            kernel_deb, shell_deb = _storage_inputs(target, pins)
-            port = _PORTS[target]
-            modules = _extract_storage_modules(kernel_deb.path, port.release, port.modules,
-                                               elf_class=2, machine=port.elf_machine, max_bytes=8 * 1024 * 1024)
+            if target == "i686":
+                kernel_deb, shell_deb, modules = _i686_storage_inputs(pins)
+            else:
+                kernel_deb, shell_deb = _storage_inputs(target, pins)
+                port = _PORTS[target]
+                modules = _extract_storage_modules(kernel_deb.path, port.release, port.modules,
+                                                   elf_class=2, machine=port.elf_machine, max_bytes=8 * 1024 * 1024)
             base = pins["base"]
             if not _readonly_image(base.path):
                 raise ValueError("The guest base image must be read-only")
@@ -169,41 +244,27 @@ def main() -> None:
             _require_idle_windows_qemu()
             work.mkdir()
             output.mkdir()
-            if target == "ppc64le":
+            if target != "riscv64":
                 for key in ("kernel", "firmware"):
                     source = pins[key]
                     path = work / source.path.name
                     with source.path.open("rb") as src, path.open("xb") as dest:
                         shutil.copyfileobj(src, dest)
                     pins[key] = Input.read([str(path), source.digest])
-            initrd = work / "storage.cpio"
-            _assemble(initrd, [(shell_deb.path, shell_deb.digest, shell_deb.path.stat().st_size)],
-                      _GUEST_INIT.read_bytes().replace(b"\r\n", b"\n"), modules)
+            pins["initrd"] = _storage_initrd(target, work / "storage.cpio", shell_deb, modules)
         except Exception as error:
             # No guest has started. Release the disk before reporting admission failure.
             admission_error = error
         else:
-            pins["initrd"] = Input(initrd, file_sha256(initrd))
-            overlay, console = work / "storage.qcow2", output / "guest-console.log"
-            with (output / "qemu.log").open("xb") as log:
-                subprocess.run([str(image), "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
-                               check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=90)
-                subprocess.run(_storage_command(target, pins, overlay, console), check=True, stdin=subprocess.DEVNULL,
-                               stdout=log, stderr=subprocess.STDOUT)
-            cold = _cold_check(image, overlay)
-            if cold.get("commandExit") != 0 or cold.get("check-errors") != 0:
-                raise RuntimeError(f"{target} storage overlay failed its cold check")
-            for key in ("kernel", "firmware", "base", "initrd"):
-                pins[key].verify()
             try:
-                proof = _serial_proof(target, console)
-            except (RuntimeError, ValueError) as error:
+                proof = _run_storage_probe(target, pins, work, output)
+            except _StorageWitnessRejected as error:
                 admission_error = error
             else:
                 _write_json(output / f"{target}-storage-boot.json", {
                     "schema": f"emulebb.{target}.storage-boot/1", "status": "passed", "scope": "local-storage-boot",
                     "runtimeExecuted": True, "packageSmokeExecuted": False, "publicationEligible": False,
-                    "inputsSha256": {key: pin.digest for key, pin in pins.items()}, "coldCheck": cold,
+                    "inputsSha256": {key: pin.digest for key, pin in pins.items()},
                     "kernelPackageSha256": kernel_deb.digest, "busyboxPackageSha256": shell_deb.digest,
                     "storageModules": list(modules), **proof,
                 })

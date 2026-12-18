@@ -1,10 +1,14 @@
 #!/usr/bin/busybox sh
 set -eu
 bb=/usr/bin/busybox
+if ! test -x "$bb"; then
+    bb=/bin/busybox
+fi
 machine=$("$bb" uname -m)
 case "$machine" in
     riscv64) port=RISCV64; exit_marker=EMULEBB_GUEST_TEST_EXIT ;;
     ppc64le) port=PPC64LE; exit_marker=EMULEBB_PPC64LE_TEST_EXIT ;;
+    i686) port=I686; exit_marker=EMULEBB_I686_ARTIFACT_PROBE_EXIT ;;
     *) "$bb" poweroff -f; exit 1 ;;
 esac
 
