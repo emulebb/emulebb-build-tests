@@ -5186,6 +5186,7 @@ def _low_disk_rest_requests(openapi: dict, incoming: Path) -> dict[str, dict]:
 def low_resource_disk_recovery(
     root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
     openapi: dict, requests: dict[str, dict], persistence_backpressure: bool = False,
+    settle_receiver_catalog: Callable[[], None] | None = None,
 ) -> None:
     """Drive real delivery through ENOSPC and recover the same verified job."""
     floor = 1024 * 1024
@@ -5242,6 +5243,10 @@ def low_resource_disk_recovery(
 
     start_attempts: list[dict] = []
     evidence.update(jobId=job_id, hash=file_hash, expectedSha256=payload["sha256"], startAttempts=start_attempts)
+    if settle_receiver_catalog is not None:
+        # WHY: The preceding mixed workload already proves concurrent updates.
+        # Drain its catalog work before injecting the separate delivery fault.
+        settle_receiver_catalog()
     filler_paths = []
     try:
         # Exhaust only inode capacity so the daemon sees enough available bytes
@@ -5263,15 +5268,31 @@ def low_resource_disk_recovery(
                 or exhausted["availableBytes"] < floor + payload_bytes):
             raise RuntimeError("Bounded volume did not isolate inode exhaustion from transfer admission")
         native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
-        failure_deadline = time.monotonic() + 90
+        failure_started = time.monotonic()
+        failure_deadline = failure_started + 90
+        last_sample = failure_started - 15
 
         def failed_delivery() -> dict | None:
+            nonlocal last_sample
             row = read_job("expectedEnospc", failure_deadline)
+            if (row.get("id"), row.get("hash")) != (job_id, file_hash):
+                raise RuntimeError("Low-disk readback must identify the exact pressure job")
+            fault = row.get("failure") or {}
+            if persistence_backpressure:
+                latest = {key: row.get(key) for key in ("state", "intent", "waitingReason", "progress",
+                                                       "payloadVerified", "observedSourceCounts")}
+                latest["failureCode"] = fault.get("code")
+                now = time.monotonic()
+                if latest != evidence.get("latestJob") or now - last_sample >= 15:
+                    sample = {"elapsedSeconds": round(now - failure_started, 3), **latest}
+                    evidence["jobSamples"] = (evidence.get("jobSamples", []) + [sample])[-12:]
+                    print("regression-256 low-disk job: " + json.dumps(sample, sort_keys=True), file=sys.stderr, flush=True)
+                    last_sample = now
+                evidence["latestJob"] = latest
             if row["state"] == "completed":
                 raise RuntimeError("The low-disk transfer unexpectedly completed while inodes were exhausted")
             if row["state"] != "failed":
                 return None
-            fault = row.get("failure") or {}
             fault_schema = rust_openapi_responses.openapi_schema_component(openapi, "DownloadFailure")
             rust_openapi_responses.validate_openapi_schema(openapi, fault_schema, fault)
             if (row.get("id") != job_id or row.get("hash") != file_hash or row.get("payloadVerified") is not True
@@ -5288,7 +5309,7 @@ def low_resource_disk_recovery(
     finally:
         for filler in filler_paths:
             filler.unlink()
-    evidence["afterPressureRelease"] = low_disk_capacity(root)
+        evidence["afterPressureRelease"] = low_disk_capacity(root)
     native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
     delivered_path = incoming / payload_path.name
     retry_deadline = time.monotonic() + 90
@@ -5452,11 +5473,32 @@ def run_low_resource_campaign(
         result["boundedFilesystem"] = {}
         assert disk_contract is not None
         openapi, requests = disk_contract
+
+        def settle_catalog() -> None:
+            stage("low-disk-catalog")
+            offsets = reload_log_offsets(profile_dir)
+            budget = InitialScanBudget(time.monotonic(), files, spec.total_bytes)
+            client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+            settled = wait_for_reload(
+                label="lowDiskCatalog", client=client, process=process, sampler=sampler, disk_counter_key=None,
+                expected_scanned=files, completion_logs=(profile_dir, offsets),
+                timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, poll_seconds=0.5, initial_budget=budget,
+            )
+            if settled["sharedFilesTotal"] != files:
+                raise RuntimeError("Low-disk setup requires the full settled receiver catalog")
+            result["boundedFilesystem"]["receiverCatalog"] = {
+                "sharedFilesTotal": settled["sharedFilesTotal"], "elapsedSeconds": settled["elapsedSeconds"],
+                "completionSource": settled["completionSource"], "running": settled["settledProgress"]["running"],
+                "pending": settled["settledProgress"]["pending"],
+            }
+            stage("low-disk-recovery")
+
         low_resource_disk_recovery(
             low_disk_root, result["boundedFilesystem"], run_root=run_root,
             receiver_url=client.base_url.removesuffix("/api/v1"), source_url=source_url, source_port=source_port,
             openapi=openapi, requests=requests,
-            **({"persistence_backpressure": True} if guest_fixture_target is not None else {}),
+            **({"persistence_backpressure": True, "settle_receiver_catalog": settle_catalog}
+               if guest_fixture_target is not None else {}),
         )
         result["retainedAfterLowDisk"] = retained_download_observation(client, expected)
         if not result["retainedAfterLowDisk"]["ok"]:

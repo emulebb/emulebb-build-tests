@@ -736,14 +736,14 @@ def test_arm64_resource_campaign_requires_the_native_regression_target(monkeypat
         subject.run_container_campaign(args)
 
 
-@pytest.mark.parametrize("wrong_failure", [False, True])
-def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch, wrong_failure):
+@pytest.mark.parametrize("fault", [None, "wrong-failure", "catalog"])
+def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch, fault):
     mount = tmp_path / "mount"
     mount.mkdir()
     original_touch = Path.touch
     sha256 = "a" * 64
     file_hash = "b" * 32
-    attempts = []
+    attempts, catalog_checks = [], []
     states = {"removed": False, "reserve": 0}
     setting = "minFreeIncomingBytes"
 
@@ -776,7 +776,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
             )
         return {"id": "1002", "hash": file_hash, "state": "failed", "payloadVerified": True,
                 "failure": {"code": "DELIVERY_FAILED", "failedAt": 1,
-                            "message": "Some other I/O error" if wrong_failure else "No space (os error 28)"}}
+                            "message": "Some other I/O error" if fault == "wrong-failure" else "No space (os error 28)"}}
 
     def document_request(_url, method, path, _key, body=None, **_kwargs):
         if path == "/api/v1/downloads/remove":
@@ -801,8 +801,16 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
 
     def start(_url, job_id, start_attempts, *, api_key):
         assert api_key == subject.API_KEY and job_id == "1002"
+        assert catalog_checks == [3]
         attempts.append(capacity(mount)["availableInodes"])
         start_attempts.append({"id": job_id})
+
+    def settle_catalog():
+        assert result["jobId"] == "1002"
+        assert not attempts
+        catalog_checks.append(capacity(mount)["availableInodes"])
+        if fault == "catalog":
+            raise RuntimeError("catalog did not quiesce")
 
     def deliver(_url, _key, job_id, **proof):
         assert job_id == "1002" and proof["expected_hash"] == file_hash and proof["expected_sha256"] == sha256
@@ -825,11 +833,16 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     openapi = subject.rust_openapi_responses.load_openapi_document()
     inputs = {"run_root": tmp_path, "receiver_url": "http://127.0.0.1:1010",
               "source_url": "http://127.0.0.1:1011", "source_port": 1012,
-              "openapi": openapi, "requests": subject._low_disk_rest_requests(openapi, mount / "incoming")}
-    if wrong_failure:
+              "openapi": openapi, "requests": subject._low_disk_rest_requests(openapi, mount / "incoming"),
+              "settle_receiver_catalog": settle_catalog}
+    if fault == "wrong-failure":
         with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
         assert result["recovered"] is False and attempts == [0]
+    elif fault == "catalog":
+        with pytest.raises(RuntimeError, match="catalog did not quiesce"):
+            subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["recovered"] is False and attempts == [] and "pressureErrno" not in result
     else:
         subject.low_resource_disk_recovery(mount, result, **inputs)
         assert result["daemonFailure"] == {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,

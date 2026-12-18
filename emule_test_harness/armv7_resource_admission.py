@@ -219,6 +219,7 @@ def require_regression(report: dict | None, media: dict) -> None:
         transfer = campaign["transfer"]
         watcher = transfer["watcherDuringPayload"]
         disk = campaign["boundedFilesystem"]
+        catalog = disk["receiverCatalog"]
         if (campaign["status"] != "passed" or campaign["acceptance"]["ok"] is not True
                 or campaign["firstBlocker"] is not None or campaign["profile"] != REGRESSION_MODE
                 or campaign["target"] != "armv7-unknown-linux-gnueabihf"
@@ -247,6 +248,8 @@ def require_regression(report: dict | None, media: dict) -> None:
                 or transfer["delivery"] != {"state": "completed", "ownership": "owned",
                                             "verifiedSha256": transfer["payloadSha256"]}
                 or transfer["retirement"] != {"jobAbsent": True, "libraryPresent": False, "outputExists": False}
+                or catalog["sharedFilesTotal"] != 1000 or catalog["completionSource"] != "structuredLog"
+                or catalog["running"] is not False or catalog["pending"] is not False
                 or disk["before"]["totalBytes"] != LOW_DISK_BYTES or disk["before"]["totalInodes"] != LOW_DISK_INODES
                 or disk["pressureErrno"] != errno.ENOSPC or disk["exhausted"]["availableInodes"] != 0
                 or disk["daemonFailure"] != {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,

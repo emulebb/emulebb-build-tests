@@ -138,7 +138,9 @@ def test_worker_joins_leaf_before_private_namespace_and_drops_privileges(monkeyp
     ]
 
 
-@pytest.mark.parametrize("fault", [None, "short", "scope", "oom", "watcher", "archive", "same-job", "retirement-busy"])
+@pytest.mark.parametrize("fault", [
+    None, "short", "scope", "oom", "watcher", "archive", "same-job", "retirement-busy", "catalog-busy",
+])
 def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_report, fault):
     media = {"sourceSha": "a" * 40, "harnessSha": "b" * 40, "packageSha256": "c" * 64,
              "manifestSha256": "d" * 64, "sbomSha256": "e" * 64}
@@ -167,6 +169,8 @@ def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_
             "transfer": transfer,
             "boundedFilesystem": {"before": {"totalBytes": 4194304, "totalInodes": 64}, "pressureErrno": errno.ENOSPC,
                                   "exhausted": {"availableInodes": 0}, "recovered": True,
+                                  "receiverCatalog": {"sharedFilesTotal": 1000, "completionSource": "structuredLog",
+                                                      "running": False, "pending": False},
                                   "daemonFailure": {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
                                                     "payloadVerified": True, "jobId": "1", "hash": "2" * 32},
                                   "delivery": {"reusedJob": True, "sha256": "1" * 64, "jobId": "1", "hash": "2" * 32},
@@ -188,6 +192,8 @@ def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_
         campaign["boundedFilesystem"]["delivery"]["reusedJob"] = False
     elif fault == "retirement-busy":
         transfer["retirement"]["libraryPresent"] = None
+    elif fault == "catalog-busy":
+        campaign["boundedFilesystem"]["receiverCatalog"]["pending"] = True
     if fault:
         with pytest.raises(ValueError, match="ARMv7"):
             admission.require_regression(report, media)
