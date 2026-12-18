@@ -353,7 +353,7 @@ def _disk(path: Path, key: str, bus: str, *, boot: bool, format_name: str = "qco
     ]
 
 
-def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: Path,
+def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, console: Path,
                   profile_overlay: Path | None = None, return_disk: Path | None = None,
                   *, freebsd_accelerator: str = "kvm", armv7_admission: bool = False) -> list[str]:
     guest = GUESTS[target]
@@ -376,7 +376,10 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: P
     ]
     if cpu:
         command.extend(["-cpu", cpu])
-    command.extend(_disk(overlay, "guest", guest.bus, boot=guest.boot != "kernel"))
+    if overlay is not None:
+        command.extend(_disk(overlay, "guest", guest.bus, boot=guest.boot != "kernel"))
+    elif target != "armv7":
+        raise ValueError("Diskless boot is only supported for the ARMv7 guest")
     if guest.boot == "kernel":
         console_device = "ttyAMA0" if target == "armv7" else "ttyS0"
         entrypoint = ("/qualification-inputs/" + armv7_resource_admission.GUEST_ENTRYPOINT
@@ -641,6 +644,13 @@ def _run(
         run_once(argparse.Namespace(**(vars(args) | {"work_dir": retry_work})))
 
 
+def _require_idle_windows_qemu() -> None:
+    if os.name == "nt":
+        running = subprocess.check_output(["tasklist.exe", "/fo", "csv", "/nh"], text=True, timeout=20)
+        if re.search(r'^"qemu-system-', running, re.I | re.M):
+            raise RuntimeError("Wait for the running QEMU guest to release the disk")
+
+
 def _run_once(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
     *, before_mutation: Callable[[], None], native_media: dict | None = None, freebsd_accelerator: str = "kvm",
@@ -654,10 +664,7 @@ def _run_once(
     if args.preflight:
         print(f"{args.target} replay inputs verified")
         return
-    if os.name == "nt":
-        running = subprocess.check_output(["tasklist.exe", "/fo", "csv", "/nh"], text=True, timeout=20)
-        if re.search(r'^"qemu-system-', running, re.I | re.M):
-            raise RuntimeError("Wait for the running QEMU guest to release the disk")
+    _require_idle_windows_qemu()
     before_mutation()
     args.work_dir.mkdir()
     args.output_dir.mkdir()
