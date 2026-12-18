@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import shlex
 import socket
 import sqlite3
@@ -84,6 +85,12 @@ STATUS_LATENCY_LIMIT_SECONDS = 10.0
 LOW_RESOURCE_PROFILES = {
     "regression-256": (256, 1_000, 20, 30 * 60),
     "advisory-128": (128, 100, 2, 10 * 60),
+}
+LIBRARY_CONTAINER_AMD64_TARGET = "x86_64-unknown-linux-gnu"
+LIBRARY_CONTAINER_ARM64_TARGET = "aarch64-unknown-linux-gnu"
+LIBRARY_CONTAINER_TARGETS = {
+    LIBRARY_CONTAINER_AMD64_TARGET: ("x86_64", "amd64"),
+    LIBRARY_CONTAINER_ARM64_TARGET: ("aarch64", "arm64"),
 }
 LIBRARY_FILES_PROBE_PATH = "/library/files?view=shared&limit=1&countTotal=true"
 LIBRARY_FILE_SORTS = (
@@ -5367,9 +5374,16 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
     from .build_provenance import require_clean_git_source
 
     profile = getattr(args, "resource_profile", None)
+    target = getattr(args, "target", LIBRARY_CONTAINER_AMD64_TARGET)
+    if target not in LIBRARY_CONTAINER_TARGETS:
+        raise ValueError("Unsupported Linux library campaign target")
+    arm64 = target == LIBRARY_CONTAINER_ARM64_TARGET
+    if arm64 and profile != "regression-256":
+        raise ValueError("ARM64 library campaigns require --resource-profile regression-256")
     if profile:
-        if args.larger_host or args.persistence_policy is not None or args.hosted_disk_preflight:
-            raise ValueError("Low-resource profiles are for local packages without a persistence override")
+        if args.larger_host or args.persistence_policy is not None or (args.hosted_disk_preflight and not arm64):
+            raise ValueError("Low-resource profiles require a standard package without a persistence override. "
+                             "These profiles support hosted disk preflight for ARM64 regression.")
         spec, capacity = low_resource_capacity(profile)
         memory_bytes, cpus = capacity["memoryBytes"], 1
     else:
@@ -5380,6 +5394,9 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
                     "retainedJobs": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"]}
     if sys.platform != "linux":
         raise RuntimeError("Container campaign requires native Linux execution")
+    machine = platform.machine().lower()
+    if machine not in LIBRARY_CONTAINER_TARGETS[target]:
+        raise RuntimeError(f"Container campaign target {target} does not match the native Linux machine {machine}")
     output = get_workspace_output_root().resolve()
     native, reports = args.native_root.resolve(), args.report_root.resolve()
     archive, rust_repo = args.archive.resolve(), args.rust_repo.resolve()
@@ -5393,7 +5410,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         raise RuntimeError("Container Rust source differs from the admitted archive")
     reports.mkdir(parents=True, exist_ok=True)
     result = {"schema": "emulebb.rust-container-campaign.v1", "status": "running",
-              "capacityTarget": capacity,
+              "capacityTarget": capacity, "target": target,
               "qualificationScope": {"containerLimitsEnforced": False}, "acceptance": {"ok": False}}
     if profile:
         result.update(profile=profile, gate=profile == "regression-256", firstBlocker="kernel-budget")
@@ -5411,6 +5428,8 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         if profile and set(before.get("cpuThrottling", {})) != set(rust_cgroup_budget.CPU_THROTTLE_COUNTERS):
             raise RuntimeError("Low-resource campaign requires kernel CPU throttling counters")
         if args.hosted_disk_preflight:
+            if profile:
+                result["firstBlocker"] = "hosted-disk-preflight"
             # WHY: the runner's advertised SSD does not describe the free space
             # on the Docker volume after the archive and runtime image arrive.
             reserve = HOSTED_LIBRARY_DISK_RESERVE_BYTES
@@ -5424,7 +5443,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
                 writeback = storage.FixtureWriteback()
                 result["fixtureWriteback"] = writeback.evidence()
             admission = {"schema": "emulebb.rust-hosted-library-disk-admission.v1",
-                         "sourceSha": args.source_sha, "capacityTarget": capacity, "kernelBudget": before,
+                         "sourceSha": args.source_sha, "target": target, "capacityTarget": capacity, "kernelBudget": before,
                          "hostedDiskPreflight": disk, "persistencePolicy": args.persistence_policy}
             if writeback is not None:
                 admission["fixtureWriteback"] = result["fixtureWriteback"]
@@ -5435,7 +5454,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             result["firstBlocker"] = "archive"
         package = load_script_module("shared_library_portable_package", "smoke-rust-release-package.py")
         manifest = package._verify_package_manifest(
-            archive, args.source_sha, args.version, "x86_64-unknown-linux-gnu",
+            archive, args.source_sha, args.version, target,
             expected_schema=(package.PERSISTENCE_QUALIFICATION_PACKAGE_SCHEMA if policy_evidence is not None
                              else package.RELEASE_PACKAGE_SCHEMA),
         )
@@ -5457,7 +5476,8 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             # campaign phase can allocate additional workload memory.
             write_json(reports / "container-admission.json", {
                 "schema": "emulebb.rust-low-resource-admission.v1", "profile": profile,
-                "capacityTarget": capacity, "sourceSha": args.source_sha, "archiveSha256": manifest["sha256"],
+                "capacityTarget": capacity, "target": target, "sourceSha": args.source_sha,
+                "archiveSha256": manifest["sha256"],
                 "kernelBudget": before,
             })
             run_low_resource_campaign(paths, spec, profile, capacity, result)
@@ -5562,6 +5582,8 @@ def build_parser() -> argparse.ArgumentParser:
     container.add_argument("--archive", type=Path, required=True)
     container.add_argument("--source-sha", required=True)
     container.add_argument("--version", required=True)
+    container.add_argument("--target", choices=LIBRARY_CONTAINER_TARGETS, default=LIBRARY_CONTAINER_AMD64_TARGET,
+                           help="Require a native runtime and archive for this GNU target")
     container.add_argument("--native-root", type=Path, required=True)
     container.add_argument("--report-root", type=Path, required=True)
     capacity = container.add_mutually_exclusive_group(required=True)
