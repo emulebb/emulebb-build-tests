@@ -97,17 +97,32 @@ def test_rejects_fabricated_or_cross_attempt_hosted_authority(monkeypatch, tmp_p
 
 
 def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(monkeypatch, tmp_path):
+    from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root
+
     guest = runpy.run_path(str(media._PACKAGE_INIT))["_worker"]
     args = guest.__globals__
     work = tmp_path / "profile-disk"
     work.mkdir()
-    report = work / "smoke.json"
-    monkeypatch.setitem(args, "WORK", work)
-    monkeypatch.setitem(args, "_REPORT", report)
-    monkeypatch.setitem(args, "os", SimpleNamespace(getuid=lambda: 1234, getgid=lambda: 1235, getgroups=list))
-    monkeypatch.setitem(args, "_checkout", lambda label, revision: Path(work / label))
+    workspace, output = work / "workspace", work / "output"
+    scratch = output / "scratch"
+    for key, path in {"_WORKSPACE": workspace, "_OUTPUT": output, "_SCRATCH": scratch,
+                      "_REPORT": output / "smoke.json", "_FAILURE_REPORT": output / "smoke-failure.json"}.items():
+        monkeypatch.setitem(args, key, path)
+    ownership = []
+    monkeypatch.setitem(args, "os", SimpleNamespace(getuid=lambda: 1234, getgid=lambda: 1235, getgroups=list,
+                                                   chown=lambda *values: ownership.append(values)))
+    monkeypatch.setitem(args, "_checkout", lambda label, revision: workspace / "repos" / label)
     monkeypatch.setitem(args, "_inputs", lambda: {"sourceSha": SOURCE, "harnessSha": HARNESS, "mode": "full-smoke",
                                                   "version": VERSION, "channel": "nightly", "packageSha256": "a" * 64})
+    env = args["_provision_worker_environment"]()
+    for key in ("EMULEBB_WORKSPACE_ROOT", "EMULEBB_WORKSPACE_OUTPUT_ROOT"):
+        monkeypatch.setenv(key, env[key])
+    assert ownership == [(path, 1234, 1235) for path in (workspace, output, scratch)]
+    assert all(path.is_dir() for path in (workspace, output, scratch))
+    assert get_required_emule_workspace_root() == workspace.resolve()
+    assert get_workspace_output_root() == output.resolve()
+    assert workspace.parent == output.parent
+    assert Path(env["TMPDIR"]) == scratch
 
     def run(command, *, check):
         assert check is True and command[2].endswith("smoke-rust-release-package.py")
@@ -117,7 +132,12 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
             assert command[command.index(flag) + 1] == value
         assert "--local-portable-single-transfer" not in command
         assert "--armv7-delivery-diagnostics" in command
-        assert command[command.index("--failure-report-path") + 1].endswith("smoke-failure.json")
+        reports = {Path(command[command.index(flag) + 1]).resolve()
+                   for flag in ("--report-path", "--failure-report-path")}
+        assert reports == {output.resolve() / name for name in ("smoke.json", "smoke-failure.json")}
+        assert all(path.is_relative_to(get_workspace_output_root()) and not path.exists() for path in reports)
+        assert Path(command[2]).is_relative_to(get_required_emule_workspace_root())
+        assert Path(command[command.index("--rust-repo") + 1]).is_relative_to(get_required_emule_workspace_root())
 
     monkeypatch.setitem(args, "subprocess", SimpleNamespace(run=run))
     guest()

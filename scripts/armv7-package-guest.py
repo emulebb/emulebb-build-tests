@@ -19,8 +19,11 @@ import tarfile
 
 MEDIA = Path("/qualification-inputs")
 WORK = Path("/run/emulebb-package")
-_REPORT = WORK / "smoke.json"
-_FAILURE_REPORT = WORK / "smoke-failure.json"
+_WORKSPACE = WORK / "workspace"
+_OUTPUT = WORK / "output"
+_SCRATCH = _OUTPUT / "scratch"
+_REPORT = _OUTPUT / "smoke.json"
+_FAILURE_REPORT = _OUTPUT / "smoke-failure.json"
 _GID, _UID = 1235, 1234
 _FIXTURE_IP = "192.0.2.2"
 
@@ -40,7 +43,8 @@ def _inputs():
 
 
 def _checkout(label, revision):
-    repo = WORK / label
+    name = {"rust": "emulebb-rust", "harness": "emulebb-build-tests"}[label]
+    repo = _WORKSPACE / "repos" / name
     git_dir = repo / ".git"
     git_dir.mkdir(parents=True)
     with tarfile.open(MEDIA / f"{label}-git.tar.gz") as archive:
@@ -109,10 +113,9 @@ def _worker():
     pins = _inputs()
     rust = _checkout("rust", pins["sourceSha"])
     harness = _checkout("harness", pins["harnessSha"])
-    scratch = WORK / "scratch"
     smoke = harness / "scripts/smoke-rust-release-package.py"
     if pins["mode"] == "profile-preflight":
-        _profile_preflight(smoke, rust, scratch, pins)
+        _profile_preflight(smoke, rust, _SCRATCH, pins)
     else:
         command = [
             sys.executable, "-B", str(smoke), "--target-os", "linux", "--platform", "armv7", "--linux-libc", "gnu",
@@ -129,6 +132,18 @@ def _drop_worker_privileges():
     os.setgroups([])
     os.setgid(_GID)
     os.setuid(_UID)
+
+
+def _provision_worker_environment():
+    for directory in (_WORKSPACE, _OUTPUT, _SCRATCH):
+        directory.mkdir(mode=0o700)
+        os.chown(directory, _UID, _GID)
+    return {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "NO_PROXY": "*", "LC_ALL": "C.UTF-8",
+        "HOME": str(_SCRATCH), "TMPDIR": str(_SCRATCH), "PYTHONDONTWRITEBYTECODE": "1",
+        "EMULEBB_WORKSPACE_ROOT": str(_WORKSPACE), "EMULEBB_WORKSPACE_OUTPUT_ROOT": str(_OUTPUT),
+        "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(MEDIA / "contract.yaml"),
+    }
 
 
 def _main():
@@ -152,18 +167,9 @@ def _main():
         # The packaged executable and SQLite live on this owned ext4 disk.
         checked(libc.mount, b"/dev/vda", mountpoint, b"ext4", ctypes.c_ulong(2 | 4), None)  # nosuid,nodev
         try:
-            owner = WORK / "scratch"
-            owner.mkdir(mode=0o700)
-            for path in (WORK, owner):
-                os.chown(path, _UID, _GID)
-            env = {
-                "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "NO_PROXY": "*", "LC_ALL": "C.UTF-8",
-                "HOME": str(WORK), "TMPDIR": str(owner), "PYTHONDONTWRITEBYTECODE": "1",
-                "EMULEBB_WORKSPACE_OUTPUT_ROOT": str(WORK),
-                "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(MEDIA / "contract.yaml"),
-            }
+            env = _provision_worker_environment()
             try:
-                subprocess.run([sys.executable, "-B", __file__, "--worker"], cwd=WORK, env=env,
+                subprocess.run([sys.executable, "-B", __file__, "--worker"], cwd=_WORKSPACE, env=env,
                                preexec_fn=_drop_worker_privileges, check=True)
             except subprocess.CalledProcessError:
                 if _FAILURE_REPORT.is_file():
