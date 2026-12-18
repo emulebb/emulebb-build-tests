@@ -5,7 +5,7 @@ import tarfile
 
 import pytest
 
-from emule_test_harness import armv7_userspace_boot, riscv64_storage_probe
+from emule_test_harness import armv7_userspace_boot, signed_storage_probe
 
 
 def test_signed_storage_modules_keep_requested_order_and_check_machine(monkeypatch):
@@ -29,16 +29,20 @@ def test_signed_storage_modules_keep_requested_order_and_check_machine(monkeypat
         extract(package, "version", requested, elf_class=2, machine=21, max_bytes=128)
 
 
-def test_storage_proof_requires_both_exact_witness_and_shutdown(tmp_path):
+@pytest.mark.parametrize(("target", "witness", "exit_ok"), [
+    ("riscv64", b"EMULEBB_RISCV64_STORAGE riscv64 6.12.117+deb13-riscv64 ext4 lo\r\n",
+     b"EMULEBB_GUEST_TEST_EXIT=0\r\n"),
+    ("ppc64le", b"EMULEBB_PPC64LE_STORAGE ppc64le 6.12.117+deb13-powerpc64le ext4 lo\r\n",
+     b"EMULEBB_PPC64LE_TEST_EXIT=0\r\n"),
+])
+def test_storage_proof_requires_both_exact_witness_and_shutdown(tmp_path, target, witness, exit_ok):
     console = tmp_path / "guest-console.log"
-    witness = b"EMULEBB_RISCV64_STORAGE riscv64 6.12.117+deb13-riscv64 ext4 lo\r\n"
-    exit_ok = b"EMULEBB_GUEST_TEST_EXIT=0\r\n"
     shutdown = b"[    3.253413] reboot: Power down\r\n"
     console.write_bytes(witness + exit_ok)
     with pytest.raises(RuntimeError, match="clean shutdown"):
-        riscv64_storage_probe._serial_proof(console)
+        signed_storage_probe._serial_proof(target, console)
     console.write_bytes(witness + witness + exit_ok + shutdown)
     with pytest.raises(RuntimeError, match="clean shutdown"):
-        riscv64_storage_probe._serial_proof(console)
+        signed_storage_probe._serial_proof(target, console)
     console.write_bytes(witness + exit_ok + shutdown)
-    assert riscv64_storage_probe._serial_proof(console)["persistedAcrossRemount"] is True
+    assert signed_storage_probe._serial_proof(target, console)["persistedAcrossRemount"] is True
