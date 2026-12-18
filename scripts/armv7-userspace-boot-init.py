@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -50,6 +51,33 @@ def storage_proof(libc, modules):
     return {"modules": loaded, "filesystem": "ext4", "persistedAcrossRemount": True}
 
 
+def smoke_dependencies():
+    from jsonschema import Draft202012Validator
+    import psutil
+    import yaml
+
+    if os.getuid() != 1234 or os.getgid() != 1235 or os.getgroups():
+        raise RuntimeError("Smoke dependency probe must run as the unprivileged guest user")
+    Draft202012Validator({"type": "object", "required": ["local"]}).validate(yaml.safe_load("local: true"))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        address = probe.getsockname()[0]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        probe.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_BINDTOIFINDEX", 62), socket.if_nametoindex("lo"))
+    database = sqlite3.connect(":memory:")
+    try:
+        with database:
+            database.execute("CREATE TABLE proof (value INTEGER)")
+            database.execute("INSERT INTO proof VALUES (1)")
+        written = database.execute("SELECT value FROM proof").fetchone() == (1,)
+    finally:
+        database.close()
+    print(json.dumps({"uid": os.getuid(), "gid": os.getgid(), "sourceIpv4": address, "loopbackBinding": True,
+                      "jsonSchema": True, "nativeProcessStats": psutil.Process().memory_info().rss > 0,
+                      "sqlite": written}))
+
+
 def main():
     if os.getpid() != 1 or os.getuid() != 0 or platform.machine() != "armv7l":
         raise RuntimeError("ARMv7 witness must boot as Linux ARMv7 init")
@@ -70,6 +98,13 @@ def main():
         }
         if storage:
             observations["storage"] = storage
+        if (modules / "smoke-dependencies").is_file():
+            commands = (("link", "set", "lo", "up"), ("address", "add", "192.0.2.2/24", "dev", "lo"))
+            for command in commands:
+                subprocess.run(["/usr/bin/busybox", "ip", *command], check=True)
+            observations["smokeDependencies"] = json.loads(subprocess.check_output(
+                [sys.executable, "-B", __file__, "--smoke-dependencies"], user=1234, group=1235, extra_groups=[],
+            ))
         print("EMULEBB_ARMV7_USERSPACE " + json.dumps(observations, sort_keys=True), flush=True)
         result = 0
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, IndexError) as error:
@@ -81,4 +116,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--smoke-dependencies"]:
+        smoke_dependencies()
+    else:
+        main()

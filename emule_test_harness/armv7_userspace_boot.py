@@ -26,6 +26,7 @@ LOCK_SHA256 = "3a5a99c3c1accf44d851ae64359f0557ea27c58040047ae0d4fa44e9e7f5e132"
 KERNEL_SHA256 = "1a5b58e752f586291644154ac97cfab4b9aa8236721b68c7fc675d15f746a66d"
 _KERNEL_RELEASE = "6.12.117+deb13-armmp"
 _STORAGE_PACKAGE_SHA256 = "5eaa6e3941a84c91e9327fa28c63ce39b18834481d1247295e2715ad60fe70ea"
+_SMOKE_DEPENDENCY_LOCK_SHA256 = "3267df061d8460775971f1ec8405323e9709a3f97d98bb280e7666eb44c4f1c1"
 _STORAGE_MODULES = (
     ("virtio_mmio", "drivers/virtio"),
     ("virtio_blk", "drivers/block"),
@@ -57,6 +58,10 @@ def _package_pins(receipt: Input, lock: Input, signed_boot: Input, kernel: Input
                    for key in ("snapshot", "inReleaseSha256"))
             or staged.get("packageIndexSha256") != authority["indexSha256"]):
         raise ValueError("The package stage and kernel must share the signed Debian snapshot")
+    return _staged_package_files(receipt, staged, authority)
+
+
+def _staged_package_files(receipt: Input, staged: dict, authority: dict) -> list[tuple[Path, str, int]]:
     rows = staged.get("packages")
     if not isinstance(rows, list) or len(rows) != len(authority["packages"]):
         raise ValueError("The staged ARMv7 package inventory is incomplete")
@@ -74,6 +79,22 @@ def _package_pins(receipt: Input, lock: Input, signed_boot: Input, kernel: Input
     if {path.name for path in root.iterdir()} != expected:
         raise ValueError("The ARMv7 package directory differs from its receipt inventory")
     return packages
+
+
+def _smoke_dependency_pins(receipt: Input, lock: Input, base_lock: Input) -> list[tuple[Path, str, int]]:
+    staged, authority, base = (_pinned_document(item) for item in (receipt, lock, base_lock))
+    keys = {"snapshot": base["snapshot"], "inReleaseSha256": base["inReleaseSha256"]}
+    if (lock.digest != _SMOKE_DEPENDENCY_LOCK_SHA256
+            or staged.get("packageLockSha256") != lock.digest or staged.get("basePackageLockSha256") != base_lock.digest
+            or any(authority.get(key) != value or staged.get(key) != value for key, value in keys.items())
+            or authority.get("indexSha256") != base["indexSha256"]
+            or staged.get("packageIndexSha256") != base["indexSha256"]
+            or staged.get("schema") != "emulebb.armv7.smoke-dependencies/1"
+            or staged.get("scope") != "signed-smoke-dependencies" or staged.get("status") != "passed"
+            or staged.get("runtimeExecuted") is not False or staged.get("publicationEligible") is not False
+            or staged.get("packageCount") != 9 or len(authority["packages"]) != 9):
+        raise ValueError("Select the reviewed ARMv7 smoke dependencies from the same signed index")
+    return _staged_package_files(receipt, staged, authority)
 
 
 def _package_tar(path: Path) -> bytes:
@@ -132,7 +153,7 @@ def _storage_modules(receipt: Input, lock: Input, kernel: Input) -> dict[str, by
 
 
 def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
-              storage_modules: dict[str, bytes] | None = None) -> None:
+              storage_modules: dict[str, bytes] | None = None, *, smoke_dependencies: bool = False) -> None:
     with output.open("xb") as archive:
         modes: dict[str, int] = {}
 
@@ -193,11 +214,13 @@ def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
         write("dev/null", stat.S_IFCHR | 0o666, device=(1, 3))
         for order, (name, module) in enumerate((storage_modules or {}).items()):
             write(f"emulebb-storage/{order:02d}-{name}.ko", stat.S_IFREG | 0o400, module)
+        if smoke_dependencies:
+            write("emulebb-storage/smoke-dependencies", stat.S_IFREG | 0o400)
         write("guest-proof", stat.S_IFREG | 0o755, init)
         _new_header(archive, len(modes) + 1, TRAILER, 0, 0)
 
 
-def _boot_evidence(console: bytes, *, storage: bool = False) -> dict:
+def _boot_evidence(console: bytes, *, storage: bool = False, smoke_dependencies: bool = False) -> dict:
     lifecycle = read_serial_evidence("armv7", console)
     found = re.findall(rb"^EMULEBB_ARMV7_USERSPACE ([^\r\n]{1,2048})\r?$", console, re.M)
     if lifecycle["guestExit"] != 0 or not lifecycle["shutdownMarker"] or len(found) != 1:
@@ -216,19 +239,28 @@ def _boot_evidence(console: bytes, *, storage: bool = False) -> dict:
                         "persistedAcrossRemount": True}
     if (storage and observation.get("storage") != expected_storage) or (not storage and "storage" in observation):
         raise RuntimeError("ARMv7 boot did not prove its requested storage mode")
+    expected_smoke = {"uid": 1234, "gid": 1235, "sourceIpv4": "192.0.2.2", "loopbackBinding": True,
+                      "jsonSchema": True, "nativeProcessStats": True, "sqlite": True}
+    if ((smoke_dependencies and observation.get("smokeDependencies") != expected_smoke)
+            or (not smoke_dependencies and "smokeDependencies" in observation)):
+        raise RuntimeError("ARMv7 boot did not prove its requested smoke prerequisites")
     return {"serialSha256": lifecycle["serialSha256"], "guestShutdown": True, "userspace": observation}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("staged-packages", "lock", "signed-boot", "kernel", "qemu", "storage-kernel", "mke2fs"):
-        parser.add_argument(f"--{key}", nargs=2, required=key not in {"storage-kernel", "mke2fs"},
-                            metavar=("PATH", "SHA256"))
+    for key in ("staged-packages", "lock", "signed-boot", "kernel", "qemu"):
+        parser.add_argument(f"--{key}", nargs=2, required=True, metavar=("PATH", "SHA256"))
+    for key in ("storage-kernel", "mke2fs", "smoke-dependencies", "smoke-dependency-lock"):
+        parser.add_argument(f"--{key}", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if (args.storage_kernel is None) != (args.mke2fs is None):
         parser.error("Supply both the signed storage-kernel receipt and the pinned mke2fs formatter")
+    if ((args.smoke_dependencies is None) != (args.smoke_dependency_lock is None)
+            or args.smoke_dependencies and not args.storage_kernel):
+        parser.error("Smoke prerequisite proof requires its signed packages, lock, and writable storage mode")
     work, output = args.work_dir.resolve(), args.output_dir.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
     managed = get_workspace_output_root().resolve(strict=True)
@@ -250,6 +282,10 @@ def main() -> None:
     formatter = Input.read(args.mke2fs) if args.mke2fs else None
     if storage and (not storage.path.is_relative_to(managed) or formatter.path.stem != "mke2fs"):
         parser.error("Select a managed storage receipt and the pinned mke2fs executable")
+    smoke = Input.read(args.smoke_dependencies) if args.smoke_dependencies else None
+    smoke_lock = Input.read(args.smoke_dependency_lock) if args.smoke_dependency_lock else None
+    if smoke and not smoke.path.is_relative_to(managed):
+        parser.error("Select a staged smoke dependency receipt in managed output")
     admission_error = None
     with mechanical_volume_lease(volume):
         try:
@@ -258,6 +294,8 @@ def main() -> None:
             kernel = Input.read(args.kernel)
             packages = _package_pins(receipt, lock, signed_boot, kernel)
             modules = _storage_modules(storage, lock, kernel) if storage else None
+            if smoke:
+                packages.extend(_smoke_dependency_pins(smoke, smoke_lock, lock))
             _require_idle_windows_qemu()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             admission_error = error
@@ -266,7 +304,7 @@ def main() -> None:
             output.mkdir()
             initrd_path = work / "userspace.cpio"
             init = _GUEST_INIT.read_bytes()
-            _assemble(initrd_path, packages, init, modules)
+            _assemble(initrd_path, packages, init, modules, smoke_dependencies=smoke is not None)
             initrd = Input(initrd_path, file_sha256(initrd_path))
             console = output / "guest-console.log"
             pins = {"qemu": qemu, "kernel": kernel, "initrd": initrd}
@@ -283,7 +321,8 @@ def main() -> None:
                 subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
                                stdout=log, stderr=subprocess.STDOUT, timeout=GUESTS["armv7"].deadline)
             with console.open("rb") as stream:
-                proof = _boot_evidence(stream.read(MAX_CONSOLE_BYTES + 1), storage=storage is not None)
+                proof = _boot_evidence(stream.read(MAX_CONSOLE_BYTES + 1), storage=storage is not None,
+                                       smoke_dependencies=smoke is not None)
             kernel.verify()
             initrd.verify()
             _write_json(output / "armv7-userspace-boot.json", {
@@ -292,6 +331,8 @@ def main() -> None:
                 "guestDiskAttached": storage is not None, "kernelModulesLoaded": storage is not None,
                 **({"storageKernelReceiptSha256": storage.digest, "storageFormatterSha256": formatter.digest}
                    if storage else {}),
+                **({"smokeDependenciesReceiptSha256": smoke.digest, "smokeDependencyLockSha256": smoke_lock.digest}
+                   if smoke else {}),
                 "qemuSha256": qemu.digest,
                 "kernelSha256": kernel.digest, "initramfsSha256": initrd.digest,
                 "guestInitSha256": hashlib.sha256(init).hexdigest(),

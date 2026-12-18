@@ -82,10 +82,11 @@ def test_refuses_staged_deb_with_changed_bytes(monkeypatch, tmp_path):
 
 def test_storage_modules_are_numbered_in_load_order(tmp_path):
     path = tmp_path / "profile.cpio"
-    boot._assemble(path, [], b"", {"virtio": b"driver", "ext4": b"filesystem"})
+    boot._assemble(path, [], b"", {"virtio": b"driver", "ext4": b"filesystem"}, smoke_dependencies=True)
     entries = dict(_entries(path))
     assert entries["emulebb-storage/00-virtio.ko"][1] == b"driver"
     assert entries["emulebb-storage/01-ext4.ko"][1] == b"filesystem"
+    assert entries["emulebb-storage/smoke-dependencies"][0][1] == stat.S_IFREG | 0o400
 
 
 def test_diskless_command_and_clean_boot_require_native_offline_runtime(tmp_path):
@@ -113,3 +114,14 @@ def test_diskless_command_and_clean_boot_require_native_offline_runtime(tmp_path
     assert boot._boot_evidence(storage_record, storage=True)["userspace"] == observation
     with pytest.raises(RuntimeError, match="requested storage mode"):
         boot._boot_evidence(storage_record)
+    with pytest.raises(RuntimeError, match="requested smoke prerequisites"):
+        boot._boot_evidence(storage_record, storage=True, smoke_dependencies=True)
+    observation["smokeDependencies"] = {
+        "uid": 1234, "gid": 1235, "sourceIpv4": "192.0.2.2", "loopbackBinding": True,
+        "jsonSchema": True, "nativeProcessStats": True, "sqlite": True,
+    }
+    prerequisite_record = (b"EMULEBB_ARMV7_USERSPACE " + json.dumps(observation).encode()
+                           + b"\nEMULEBB_GUEST_TEST_EXIT=0\n" + poweroff)
+    assert boot._boot_evidence(prerequisite_record, storage=True, smoke_dependencies=True)["userspace"] == observation
+    with pytest.raises(RuntimeError, match="requested smoke prerequisites"):
+        boot._boot_evidence(prerequisite_record, storage=True)
