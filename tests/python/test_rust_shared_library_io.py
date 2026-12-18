@@ -1248,6 +1248,52 @@ def harness_paths(tmp_path: Path) -> subject.HarnessPaths:
     )
 
 
+def test_get_latency_summary_uses_nearest_rank_across_receivers():
+    first = subject.RestClient("http://receiver", subject.API_KEY)
+    second = subject.RestClient("http://receiver", subject.API_KEY)
+    second.samples.append({"method": "POST", "latencySeconds": 100.0})
+    assert subject._get_latency_summary([first, second]) == {"getCount": 0, "getP95Seconds": None}
+    for client, values in ((first, range(20, 0, -2)), (second, range(1, 20, 2))):
+        client.samples.extend({"method": "GET", "latencySeconds": value} for value in values)
+    assert subject._get_latency_summary([first, second]) == {"getCount": 20, "getP95Seconds": 19.0}
+
+
+def test_large_campaign_retains_measured_startup_and_get_latency_on_failure(tmp_path, monkeypatch):
+    spec = tiny_spec()
+    paths = harness_paths(tmp_path)
+    paths.staged_executable.parent.mkdir(parents=True)
+    paths.staged_executable.touch()
+    monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: None)
+    monkeypatch.setattr(subject, "load_prepared_manifest", lambda _paths: {
+        "fileCount": spec.file_count, "totalBytes": spec.total_bytes, "contentGeneration": "base-v2",
+    })
+    monkeypatch.setattr(subject, "validate_fixture", lambda *_args: {"ok": True})
+    monkeypatch.setattr(subject, "physical_disk_inventory", lambda: [])
+    monkeypatch.setattr(subject, "target_disk", lambda *_args: {"mediaType": "SSD"})
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 20017)
+    client = subject.RestClient("http://receiver", subject.API_KEY)
+    client.startup_seconds = 1.125
+    sampler = SimpleNamespace(summary=lambda: {})
+    monkeypatch.setattr(subject, "start_daemon", lambda *args, **kwargs: (object(), client, sampler))
+    monkeypatch.setattr(subject, "stop_daemon", lambda *_args: {"method": "rest", "exitCode": 0})
+
+    def failed_observation(receiver):
+        assert receiver is client
+        receiver.samples.append({"method": "GET", "path": "/downloads", "latencySeconds": 0.75})
+        raise RuntimeError("observation failed")
+
+    monkeypatch.setattr(subject, "retained_download_observation", failed_observation)
+    args = subject.build_parser().parse_args(["run"])
+    with pytest.raises(RuntimeError, match="observation failed"):
+        subject.run_campaign(paths, args, spec=spec)
+    report_path, = paths.reports_root.glob("rust-shared-library-io-*.json")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "failed"
+    assert report["receiverStartupSeconds"] == {"initial": 1.125}
+    assert report["rest"]["getCount"] == 1
+    assert report["rest"]["getP95Seconds"] == 0.75
+
+
 @pytest.mark.parametrize("runtime", [False, True])
 def test_registered_paths_isolate_profiles_and_require_owned_runtime(tmp_path, monkeypatch, runtime):
     root, output = tmp_path / "workspace", tmp_path / "output"

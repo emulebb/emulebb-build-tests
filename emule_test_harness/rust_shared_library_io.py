@@ -3298,6 +3298,14 @@ def rest_summary(clients: list[RestClient]) -> dict[str, object]:
     }
 
 
+def _get_latency_summary(clients: list[RestClient]) -> dict[str, int | float | None]:
+    """Report the nearest-rank p95 of recorded GET attempts across receivers."""
+    samples = sorted(float(row["latencySeconds"]) for client in clients for row in client.samples
+                     if row["method"] == "GET")
+    return {"getCount": len(samples),
+            "getP95Seconds": samples[math.ceil(len(samples) * 0.95) - 1] if samples else None}
+
+
 def _normalized_path_key(path: str | Path) -> str:
     logical = storage.logical_path(path)
     normalized = os.path.normpath(os.path.abspath(os.fspath(logical)))
@@ -3989,6 +3997,7 @@ def run_campaign(
             expected_bytes=spec.total_bytes,
         )
     ]
+    receiver_startup_seconds: dict[str, float] = {}
     report: dict[str, object] = {
         "schema": REPORT_SCHEMA,
         "status": "running",
@@ -4020,6 +4029,7 @@ def run_campaign(
         "phases": [],
         "watcherLifecycle": [],
         "downloadSnapshots": [],
+        "receiverStartupSeconds": receiver_startup_seconds,
     }
     if persistence_policy_evidence is not None:
         report["persistencePolicy"] = persistence_policy_evidence
@@ -4057,6 +4067,7 @@ def run_campaign(
             trace_metadata=replay,
             heap_profile_dir=heap_profile_dir,
         )
+        receiver_startup_seconds["initial"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         report["downloadSnapshots"].append(retained_download_observation(client))
@@ -4252,6 +4263,7 @@ def run_campaign(
         process, client, sampler = start_daemon(
             paths, profile_dir, restart_log, choose_loopback_port()
         )
+        receiver_startup_seconds["warmRestart"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         report["downloadSnapshots"].append(retained_download_observation(client))
@@ -4335,6 +4347,7 @@ def run_campaign(
             p2p_bind_ip=COUPLED_P2P_IP, coupled_kad=kad_publications is not None,
             persistence_policy=policy,
         )
+        receiver_startup_seconds["mutationRestart"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         if persistence_policy_evidence is not None:
@@ -4401,6 +4414,7 @@ def run_campaign(
         process, client, sampler = start_daemon(
             paths, profile_dir, final_log, choose_loopback_port()
         )
+        receiver_startup_seconds["finalRestart"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         report["downloadSnapshots"].append(retained_download_observation(client))
@@ -4565,7 +4579,7 @@ def run_campaign(
             report["emergencyShutdown"] = stop_daemon(process, client)
         storage.remove_tree(staging_root)
         storage.remove_tree(watch_root / "_watcher-probe-v2")
-        report["rest"] = rest_summary(clients)
+        report["rest"] = {**rest_summary(clients), **_get_latency_summary(clients)}
         report["watcherLogs"] = watcher_log_summary(log_paths)
         report["processes"] = [sampler.summary() for sampler in samplers]
         rust_cgroup_budget.finish_report(report, resource_budget_before, memory_bytes=memory_bytes, cpus=cpus)
@@ -5344,10 +5358,7 @@ def run_low_resource_campaign(
             result["receiverShutdown"] = stop_daemon(process, client)
         if sampler is not None:
             result["receiverProcess"] = sampler.summary()
-        requests = sorted(float(row["latencySeconds"]) for source in clients for row in source.samples
-                          if row["method"] == "GET")
-        result["rest"] = {"getCount": len(requests),
-                          "getP95Seconds": requests[math.ceil(len(requests) * 0.95) - 1] if requests else None,
+        result["rest"] = {**_get_latency_summary(clients),
                           "errorCount": sum(len(source.errors) for source in clients)}
 
 
