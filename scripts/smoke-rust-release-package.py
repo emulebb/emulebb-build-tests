@@ -266,8 +266,12 @@ def _write_profile(
     )
 
 
-def _start_daemon(binary: Path, profile: Path, log_path: Path) -> tuple[subprocess.Popen[str], TextIO]:
+def _start_daemon(binary: Path, profile: Path, log_path: Path, *,
+                  log_delivery: bool = False) -> tuple[subprocess.Popen[str], TextIO]:
     log = log_path.open("a", encoding="utf-8")
+    log_filter = "warn,emulebb_core::network_api=info,emulebb_core::download_preparation=trace,transfer_persistence=info"
+    if log_delivery:
+        log_filter += ",emulebb_ed2k::ed2k_transfer::deliver=debug"
     try:
         log.write(DAEMON_START_MARKER + "\n")
         log.flush()
@@ -277,8 +281,7 @@ def _start_daemon(binary: Path, profile: Path, log_path: Path) -> tuple[subproce
             stderr=subprocess.STDOUT,
             # Keep network startup stages and the local admission details needed
             # to explain a source that stays remembered throughout the transfer.
-            env={**os.environ, "RUST_LOG": "warn,emulebb_core::network_api=info,"
-                 "emulebb_core::download_preparation=trace,transfer_persistence=info"},
+            env={**os.environ, "RUST_LOG": log_filter},
             text=True,
         )
     except Exception:
@@ -722,7 +725,7 @@ def _parallel_download_proof(
     temp_root: Path, *, seeder_base_url: str, leecher_base_url: str,
     p2p_ip: str, seeder_ed2k_port: int, incoming: Path,
     seeder_process: subprocess.Popen[str], leecher_process: subprocess.Popen[str],
-    binary: Path, rust_repo: Path, reserved_ports: set[int],
+    binary: Path, rust_repo: Path, reserved_ports: set[int], measure_fixture_stages: bool = False,
 ) -> dict[str, object]:
     """Run distinct jobs against independent packaged peers."""
     with _parallel_sources(binary, temp_root, rust_repo=rust_repo, p2p_ip=p2p_ip,
@@ -730,7 +733,8 @@ def _parallel_download_proof(
                            first_port=seeder_ed2k_port, first_process=seeder_process) as sources:
         try:
             result = _parallel_download_jobs(temp_root, sources=sources, leecher_base_url=leecher_base_url,
-                                             p2p_ip=p2p_ip, incoming=incoming, leecher_process=leecher_process)
+                                             p2p_ip=p2p_ip, incoming=incoming, leecher_process=leecher_process,
+                                             **({"measure_fixture_stages": True} if measure_fixture_stages else {}))
         except Exception as error:
             for index, source in enumerate(sources):
                 _attach_failure_diagnostics(error, f"parallel-source-{index:02d}", source["url"], source["logPath"])
@@ -860,7 +864,8 @@ def _parallel_source_inventory(base_url: str, unfinished: set[str], fixtures: li
 
 
 def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_base_url: str,
-                            p2p_ip: str, incoming: Path, leecher_process: subprocess.Popen[str]) -> dict:
+                            p2p_ip: str, incoming: Path, leecher_process: subprocess.Popen[str],
+                            measure_fixture_stages: bool = False) -> dict:
     """Observe admission and verify every delivered byte across independent peers."""
     from emule_test_harness.rust_shared_library_io import ProcessSampler
 
@@ -875,13 +880,18 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     jobs, hashes = {}, set()
     fixtures: list[dict[str, object]] = []
     create_attempts: list[dict] = []
+    stage_seconds = dict.fromkeys(("write", "digests", "publish", "configureAndCreate"), 0.0)
     for index, source in enumerate(sources):
         name = f"Parallel-{index:02d}.bin"
         path = temp_root / "parallel-shared" / f"source-{index:02d}" / name
+        start = time.monotonic()
         payload = _write_transfer_payload(path, PARALLEL_PAYLOAD_BYTES, identity=name.encode("ascii"))
+        written = time.monotonic()
         size, expected_hash, expected_sha256 = file_digests(path)
+        hashed = time.monotonic()
         published = publish_shared_tree(source["url"], API_KEY, root=path.parent,
                                         file_name=name, timeout_seconds=60.0)
+        shared = time.monotonic()
         detail = published["sharedFiles"]["matched"]
         file_hash = normalize_ed2k_hash(detail["hash"])
         fixture = {"sourceIndex": index, "name": name, "expectedEd2kHash": expected_hash,
@@ -906,12 +916,21 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             detail["ed2kLink"], p2p_ip, source["port"])}, "intent": "stopped"}
         job_id = _create_download_job(leecher_base_url, body, file_hash=file_hash,
                                       attempts=create_attempts)
+        if measure_fixture_stages:
+            stage_seconds["write"] += written - start
+            stage_seconds["digests"] += hashed - written
+            stage_seconds["publish"] += shared - hashed
+            stage_seconds["configureAndCreate"] += time.monotonic() - shared
         jobs[job_id] = (file_hash, payload)
         fixtures.append({**fixture, "jobId": job_id})
         prepared = len(fixtures)
         if prepared % 4 == 0 or prepared == PARALLEL_DOWNLOAD_COUNT:
             print(f"packageLifecycle: {prepared}/{PARALLEL_DOWNLOAD_COUNT} parallel fixtures published and jobs created",
                   file=sys.stderr, flush=True)
+            if measure_fixture_stages:
+                print("parallelFixturePreparation: " + json.dumps({
+                    "fixtures": prepared, **{key: round(value, 3) for key, value in stage_seconds.items()},
+                }, sort_keys=True), file=sys.stderr, flush=True)
     if len(jobs) != PARALLEL_DOWNLOAD_COUNT or len(hashes) != PARALLEL_DOWNLOAD_COUNT:
         raise RuntimeError("Parallel admission did not produce distinct jobs and hashes")
     samplers = {f"seeder-{index:02d}": ProcessSampler(source["process"], 0.5)
@@ -1059,6 +1078,8 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "readRetries": sum("retryDelaySeconds" in attempt for attempt in read_attempts),
             "completionTimeoutSeconds": completion_timeout,
             "deliveries": deliveries, "resourceSamples": samples,
+            **({"fixturePreparationSeconds": {key: round(value, 3) for key, value in stage_seconds.items()}}
+               if measure_fixture_stages else {}),
             "admissionResourceSamples": admission_samples, "sampledPeaks": peaks,
             "processes": {name: sampler.summary() for name, sampler in samplers.items()},
             "snapshotCounts": counts, "qualificationScope": {"realPayload": True,
@@ -1075,6 +1096,62 @@ def _verify_unauthenticated_status(base_url: str) -> None:
         raise RuntimeError("Packaged status route granted unauthenticated access.")
 
 
+def _require_armv7_delivery_ownership(direct: dict, parallel: dict, *, profile: Path,
+                                      incoming: Path, log: Path, redactions: tuple[str, ...]) -> None:
+    cases = [(TRANSFER_FILE_NAME, direct)]
+    cases.extend((f"Parallel-{index:02d}.bin", row) for index, row in enumerate(parallel["deliveries"]))
+    failures = [
+        {"fixture": name, **{key: row[key] for key in
+                            ("id", "hash", "deliveredSha256", "deliveryOwnership", "observations")}}
+        for name, row in cases if row["deliveryOwnership"] != "owned"
+    ]
+    if not failures:
+        return
+    error = RuntimeError("ARMv7 package delivered verified files without ownership")
+    proof = {"phase": "delivery-ownership", "affectedDeliveries": failures,
+             "ownedDeliveries": len(cases) - len(failures), "verifiedDeliveries": len(cases),
+             "fixturePreparationSeconds": parallel.get("fixturePreparationSeconds", {})}
+    error.package_smoke_diagnostics = proof
+    for row in failures:
+        try:
+            info = (incoming / row["fixture"]).stat()
+            row["nativeFile"] = {"device": info.st_dev, "inode": info.st_ino, "links": info.st_nlink,
+                                 "bytes": info.st_size, "mtimeNs": info.st_mtime_ns, "ctimeNs": info.st_ctime_ns}
+        except OSError as fault:
+            row["nativeFileError"] = type(fault).__name__
+    try:
+        path = profile / rust_client.RUST_PROFILE_METADATA_FILE
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            db.row_factory = sqlite3.Row
+            for row in failures:
+                record = db.execute(
+                    "SELECT j.delivery_state, j.delivery_ownership, j.execution_generation, j.payload_complete, "
+                    "j.finalized_at_s, j.internal_storage_retired, j.storage_failure_code, "
+                    "hex(j.source_fingerprint) AS fingerprint, a.phase AS attempt_phase, "
+                    "hex(a.staging_fingerprint) AS staging_fingerprint, "
+                    "hex(a.published_fingerprint) AS published_fingerprint FROM download_jobs j "
+                    "LEFT JOIN download_delivery_attempts a ON a.job_id = j.id WHERE j.id = ?",
+                    (int(row["id"]),),
+                ).fetchone()
+                row["durableDelivery"] = dict(record) if record is not None else None
+    except (OSError, sqlite3.Error) as fault:
+        proof["durableDeliveryError"] = type(fault).__name__
+    try:
+        with log.open("rb") as stream:
+            offset = max(0, stream.seek(0, os.SEEK_END) - 64 * 1024)
+            stream.seek(offset)
+            text = stream.read(64 * 1024)
+        if offset:
+            text = text.partition(b"\n")[2]
+        markers = ("delivery remains pending", "delivery payload", "published delivery", "delivery target")
+        lines = [line for line in text.decode("utf-8", errors="replace").splitlines()
+                 if any(marker in line for marker in markers)]
+        proof["publicationLogs"] = [sanitize_report_text(line, (API_KEY, *redactions))[:500] for line in lines[-32:]]
+    except OSError as fault:
+        proof["publicationLogsError"] = type(fault).__name__
+    raise error
+
+
 def _smoke_binary(
     binary: Path,
     webui: Path,
@@ -1087,6 +1164,7 @@ def _smoke_binary(
     public_capture_path: Path | None = None,
     transfer_checkpoint: Callable[[dict[str, object]], None] | None = None,
     local_single_transfer: bool = False,
+    armv7_delivery_diagnostics: bool = False,
 ) -> dict[str, object]:
     if not binary.is_file() or not (webui / "index.html").is_file():
         raise RuntimeError("package is missing its daemon or embedded WebUI")
@@ -1144,7 +1222,10 @@ def _smoke_binary(
     failure = None
     try:
         seeder_process, seeder_log = _start_daemon(binary, seeder_profile, seeder_log_path)
-        leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path)
+        leecher_process, leecher_log = _start_daemon(
+            binary, leecher_profile, leecher_log_path,
+            **({"log_delivery": True} if armv7_delivery_diagnostics else {}),
+        )
         log_handles.extend((seeder_log, leecher_log))
         app = _app_metadata(_wait_for_rest(seeder_base_url, seeder_process, seeder_log_path), expected_identity)
         if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
@@ -1230,7 +1311,10 @@ def _smoke_binary(
         _graceful_shutdown(leecher_base_url, leecher_process)
         leecher_process = None
         leecher_log.close()
-        leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path)
+        leecher_process, leecher_log = _start_daemon(
+            binary, leecher_profile, leecher_log_path,
+            **({"log_delivery": True} if armv7_delivery_diagnostics else {}),
+        )
         log_handles.append(leecher_log)
         if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
             raise RuntimeError("Restarted packaged daemon has a different release identity")
@@ -1298,7 +1382,14 @@ def _smoke_binary(
                 temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
                 p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
                 seeder_process=seeder_process, leecher_process=leecher_process,
-                binary=binary, rust_repo=rust_repo, reserved_ports=reserved_ports)}
+                binary=binary, rust_repo=rust_repo, reserved_ports=reserved_ports,
+                **({"measure_fixture_stages": True} if armv7_delivery_diagnostics else {}))}
+        if armv7_delivery_diagnostics:
+            _require_armv7_delivery_ownership(
+                local_download["delivery"], parallel_evidence["parallelDownloads"],
+                profile=leecher_profile, incoming=leecher_incoming, log=leecher_log_path,
+                redactions=(str(temp_root), p2p_ip, seeder_base_url, leecher_base_url),
+            )
         _graceful_shutdown(leecher_base_url, leecher_process)
         _graceful_shutdown(seeder_base_url, seeder_process)
         ownership = {}
@@ -1340,7 +1431,11 @@ def _smoke_binary(
             ("seeder", seeder_base_url, seeder_log_path),
             ("leecher", leecher_base_url, leecher_log_path),
         ):
-            _attach_failure_diagnostics(error, name, base_url, log_path)
+            _attach_failure_diagnostics(
+                error, name, base_url, log_path,
+                **({"log_tail_redactions": (str(temp_root), p2p_ip, seeder_base_url, leecher_base_url)}
+                   if armv7_delivery_diagnostics else {}),
+            )
         raise
     finally:
         _shutdown_or_stop(leecher_base_url, leecher_process)
@@ -2007,7 +2102,7 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
                             expected_identity: dict[str, str] | None = None,
                             public_capture_path: Path | None = None,
                             portable_port: tuple[PortablePort, dict] | None = None,
-                            local_single_transfer: bool = False) -> dict[str, object]:
+                            local_single_transfer: bool = False, armv7_delivery_diagnostics: bool = False) -> dict[str, object]:
     _unpack_portable_archive(asset, temp_root)
     root = temp_root / "emulebb-rust"
     evidence = None
@@ -2019,7 +2114,8 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
     result = _smoke_binary(root / "emulebb-rust", root / "webui", temp_root,
                            rust_repo=rust_repo, render_webui=render_webui,
                            verify_profile_ownership=verify_profile_ownership, expected_identity=expected_identity,
-                           public_capture_path=public_capture_path, local_single_transfer=local_single_transfer)
+                           public_capture_path=public_capture_path, local_single_transfer=local_single_transfer,
+                           **({"armv7_delivery_diagnostics": True} if armv7_delivery_diagnostics else {}))
     if evidence is not None:
         result["portableAbi"] = evidence
     return result
@@ -2387,6 +2483,8 @@ def main() -> int:
     parser.add_argument("--rust-repo", type=Path, help="Rust source for the full transfer fixture.")
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
+    parser.add_argument("--armv7-delivery-diagnostics", action="store_true",
+                        help="Retain delivery ownership evidence from a full native ARMv7 GNU replay.")
     parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos", "freebsd"))
     linux_ports = tuple(arch for os_name, arch in PORTABLE_PORTS if os_name == "linux")
     parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86", *linux_ports))
@@ -2459,6 +2557,11 @@ def main() -> int:
                                         or stable_baseline_version == args.release_version):
             parser.error("Stable continuity requires a distinct Stable candidate build and version")
     portable_port = PORTABLE_PORTS.get((args.target_os, arch))
+    if args.armv7_delivery_diagnostics and (
+        (args.target_os, arch, args.linux_libc) != ("linux", "armv7", "gnu")
+        or args.local_portable_single_transfer or args.failure_report_path is None
+    ):
+        parser.error("ARMv7 delivery diagnostics require full native ARMv7 GNU smoke and a failure report path")
     if args.local_portable_single_transfer and (
         portable_port is None or args.target_os != "linux" or args.linux_libc != "gnu"
         or args.expected_channel != "development" or os.environ.get("GITHUB_ACTIONS") == "true"
@@ -2659,6 +2762,7 @@ def main() -> int:
                         **({"verify_x86": True} if windows_x86 else {}),
                         **({"portable_port": (portable_port, manifest)} if portable_port is not None else {}),
                         **({"local_single_transfer": True} if args.local_portable_single_transfer else {}),
+                        **({"armv7_delivery_diagnostics": True} if args.armv7_delivery_diagnostics else {}),
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )

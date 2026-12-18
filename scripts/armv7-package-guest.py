@@ -20,6 +20,7 @@ import tarfile
 MEDIA = Path("/qualification-inputs")
 WORK = Path("/run/emulebb-package")
 _REPORT = WORK / "smoke.json"
+_FAILURE_REPORT = WORK / "smoke-failure.json"
 _GID, _UID = 1235, 1234
 _FIXTURE_IP = "192.0.2.2"
 
@@ -119,6 +120,7 @@ def _worker():
             "--expected-source-sha", pins["sourceSha"], "--expected-harness-sha", pins["harnessSha"],
             "--expected-channel", pins["channel"], "--retained-package-sha256", pins["packageSha256"],
             "--portable-http-timeout-seconds", "20", "--report-path", str(_REPORT),
+            "--armv7-delivery-diagnostics", "--failure-report-path", str(_FAILURE_REPORT),
         ]
         subprocess.run(command, check=True)
 
@@ -160,9 +162,15 @@ def _main():
                 "EMULEBB_WORKSPACE_OUTPUT_ROOT": str(WORK),
                 "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(MEDIA / "contract.yaml"),
             }
-            subprocess.run([sys.executable, "-B", __file__, "--worker"], cwd=WORK, env=env,
-                           preexec_fn=_drop_worker_privileges, check=True)
-            _emit(_REPORT)
+            try:
+                subprocess.run([sys.executable, "-B", __file__, "--worker"], cwd=WORK, env=env,
+                               preexec_fn=_drop_worker_privileges, check=True)
+            except subprocess.CalledProcessError:
+                if _FAILURE_REPORT.is_file():
+                    _emit(_FAILURE_REPORT)
+                raise
+            else:
+                _emit(_REPORT)
         finally:
             checked(libc.umount, mountpoint)
         result = 0

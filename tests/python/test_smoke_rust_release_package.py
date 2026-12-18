@@ -22,6 +22,42 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+def test_armv7_ownership_failure_keeps_only_bounded_durable_and_publication_evidence(tmp_path):
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    payload = incoming / "Parallel-00.bin"
+    payload.write_bytes(b"verified")
+    log = tmp_path / "leecher.log"
+    log.write_text(f"publishing delivery payload {smoke.API_KEY} {payload}\n"
+                   "unrelated chatter\n", encoding="utf-8")
+    db_path = tmp_path / smoke.rust_client.RUST_PROFILE_METADATA_FILE
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            "CREATE TABLE download_jobs (id, delivery_state, delivery_ownership, execution_generation, payload_complete, "
+            "finalized_at_s, internal_storage_retired, storage_failure_code, source_fingerprint); "
+            "CREATE TABLE download_delivery_attempts (job_id, phase, staging_fingerprint, published_fingerprint); "
+            "INSERT INTO download_jobs VALUES (2, 'delivered', 'unowned', 1, 1, 7, 1, NULL, X'1020'); "
+        )
+    direct = {"id": "1", "hash": "a" * 32, "deliveredSha256": "b" * 64, "deliveryOwnership": "owned",
+              "observations": [{"deliveredLocationPresent": True}]}
+    parallel = {"deliveries": [{**direct, "id": "2", "deliveryOwnership": "unowned"}]}
+    with pytest.raises(RuntimeError, match="without ownership") as rejected:
+        smoke._require_armv7_delivery_ownership(direct, parallel, profile=tmp_path, incoming=incoming,
+                                                log=log, redactions=(str(tmp_path),))
+    receipt = tmp_path / "diagnostic.json"
+    smoke._write_smoke_failure(receipt, error=rejected.value, asset="known-armv7.tar.zst", digest="d" * 64,
+                               source_sha="a" * 40, harness_sha="b" * 40)
+    raw = receipt.read_text()
+    assert smoke.API_KEY not in raw and "unrelated chatter" not in raw and str(tmp_path) not in raw
+    doc = json.loads(raw)
+    assert doc["phase"] == "delivery-ownership" and doc["ownedDeliveries"] == 1
+    item, = doc["affectedDeliveries"]
+    assert (item["id"], item["fixture"], item["nativeFile"]["bytes"]) == ("2", "Parallel-00.bin", 8)
+    assert item["durableDelivery"]["delivery_ownership"] == "unowned"
+    assert item["durableDelivery"]["fingerprint"] == "1020"
+    assert item["durableDelivery"]["attempt_phase"] is None
+
+
 def test_upgrade_rollback_restores_exact_private_bootstrap(tmp_path):
     profile, backup, retired = (tmp_path / name for name in ("profile", "backup", "retired"))
     profile.mkdir()

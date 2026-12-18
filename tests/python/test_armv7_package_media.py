@@ -116,19 +116,24 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
                             ("--retained-package-sha256", "a" * 64), ("--portable-http-timeout-seconds", "20")):
             assert command[command.index(flag) + 1] == value
         assert "--local-portable-single-transfer" not in command
+        assert "--armv7-delivery-diagnostics" in command
+        assert command[command.index("--failure-report-path") + 1].endswith("smoke-failure.json")
 
     monkeypatch.setitem(args, "subprocess", SimpleNamespace(run=run))
     guest()
 
 
-def test_guest_frames_the_raw_shared_report_without_rewriting_it(tmp_path, capsys):
+@pytest.mark.parametrize("failed", [False, True])
+def test_guest_frames_the_raw_shared_report_without_rewriting_it(tmp_path, capsys, failed):
     emit = runpy.run_path(str(media._PACKAGE_INIT))["_emit"]
-    report = {"schema": "emulebb.rust.package-smoke/3", "sourceSha": SOURCE, "harnessSha": HARNESS}
+    schema = "emulebb.rust.package-smoke-failure/1" if failed else "emulebb.rust.package-smoke/3"
+    report = {"schema": schema, "sourceSha": SOURCE, "harnessSha": HARNESS}
     path = tmp_path / "smoke.json"
     path.write_bytes(json.dumps(report, indent=3).encode())
     emit(path)
-    raw = capsys.readouterr().out.encode("ascii") + b"EMULEBB_GUEST_TEST_EXIT=0\nreboot: Power down\n"
-    assert read_serial_evidence("armv7", raw)["guestReport"] == report
+    raw = capsys.readouterr().out.encode("ascii") + f"EMULEBB_GUEST_TEST_EXIT={int(failed)}\nreboot: Power down\n".encode()
+    evidence = read_serial_evidence("armv7", raw)
+    assert evidence["guestReport"] == report and evidence["guestExit"] == int(failed)
 
 
 @pytest.mark.parametrize("failure", [None, "bad-path", "partial-capsule"])

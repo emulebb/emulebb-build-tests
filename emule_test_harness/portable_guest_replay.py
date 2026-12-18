@@ -784,7 +784,14 @@ def _run_once(
             evidence_error = str(error)
     report = evidence.pop("guestReport")
     if report is not None and authority is None and native_media is None and not armv7_admission:
-        _write_json(args.output_dir / "package-smoke.json", report)
+        failed_armv7 = (args.target == "armv7" and report.get("schema") == "emulebb.rust.package-smoke-failure/1")
+        if failed_armv7:
+            if (type(evidence["guestExit"]) is int and evidence["guestExit"] > 0 and report.get("status") == "failed"
+                    and (report.get("sourceSha"), report.get("harnessSha"), report.get("assetSha256"))
+                    == (args.source, args.harness, args.package)):
+                _write_json(args.output_dir / "package-smoke-failure.json", report)
+        else:
+            _write_json(args.output_dir / "package-smoke.json", report)
     cold = [_cold_check(image, overlay) for overlay in overlays]
     base_unchanged = all(file_sha256(pin.path) == pin.digest for pin in [*bases, *backing])
     host_clean = (not timed_out and process.returncode == 0 and base_unchanged
