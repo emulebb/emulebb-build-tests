@@ -27,6 +27,7 @@ import json
 import os
 import re
 import struct
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -566,6 +567,62 @@ def _windows_md4_digest(payload: bytes) -> bytes:
         api.CryptReleaseContext(provider, 0)
 
 
+def _linux_md4_digest(payload: bytes) -> bytes | None:
+    """Use OpenSSL 3's legacy provider only inside a private library context."""
+
+    import ctypes
+
+    pointer = ctypes.c_void_p
+    try:
+        lib = ctypes.CDLL("libcrypto.so.3")
+        new_context = lib.OSSL_LIB_CTX_new
+        free_context = lib.OSSL_LIB_CTX_free
+        load_provider = lib.OSSL_PROVIDER_load
+        unload_provider = lib.OSSL_PROVIDER_unload
+        quick_digest = lib.EVP_Q_digest
+        mark_errors, restore_errors, clear_errors = lib.ERR_set_mark, lib.ERR_pop_to_mark, lib.ERR_clear_error
+    except (OSError, AttributeError):
+        return None
+    new_context.argtypes, new_context.restype = (), pointer
+    free_context.argtypes, free_context.restype = (pointer,), None
+    load_provider.argtypes, load_provider.restype = (pointer, ctypes.c_char_p), pointer
+    unload_provider.argtypes, unload_provider.restype = (pointer,), ctypes.c_int
+    quick_digest.argtypes = (
+        pointer, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+        pointer, ctypes.POINTER(ctypes.c_size_t),
+    )
+    quick_digest.restype = ctypes.c_int
+    mark_errors.argtypes, mark_errors.restype = (), ctypes.c_int
+    restore_errors.argtypes, restore_errors.restype = (), ctypes.c_int
+    clear_errors.argtypes, clear_errors.restype = (), None
+
+    marked = mark_errors()
+    context = provider = None
+    try:
+        context = new_context()
+        if not context:
+            return None
+        provider = load_provider(context, b"legacy")
+        if not provider:
+            return None
+        digest = (ctypes.c_ubyte * 64)()  # OpenSSL EVP_MAX_MD_SIZE
+        size = ctypes.c_size_t()
+        if (quick_digest(context, b"MD4", b"provider=legacy", payload, len(payload), digest, ctypes.byref(size))
+                and size.value == 16):
+            return bytes(digest[:16])
+        return None
+    finally:
+        if provider:
+            unload_provider(provider)
+        if context:
+            free_context(context)
+        # Preserve errors already on the calling thread's OpenSSL queue.
+        if marked:
+            restore_errors()
+        else:
+            clear_errors()
+
+
 def _portable_md4_digest(payload: bytes) -> bytes:
     """Small dependency-free fallback used where ``hashlib`` has no MD4."""
 
@@ -637,6 +694,10 @@ def _md4_digest(payload: bytes) -> bytes:
     except ValueError:
         if os.name == "nt":
             return _windows_md4_digest(payload)
+        if sys.platform == "linux":
+            native = _linux_md4_digest(payload)
+            if native is not None:
+                return native
         return _portable_md4_digest(payload)
     digest.update(payload)
     return digest.digest()
