@@ -1,6 +1,8 @@
 import hashlib
 import json
 import stat
+from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 
@@ -142,6 +144,39 @@ def test_local_diagnostic_rebinds_the_verified_runner_and_contract(prepared, tmp
     assert b'"--local-portable-single-transfer"' not in original[media.PREFIX + runner][1]
     assert emitted[media.PREFIX + "contract.yaml"][1] == contract.path.read_bytes()
     assert receipt["members"][runner] == digest(emitted[media.PREFIX + runner][1])
+
+
+def test_resource_admission_seals_executable_without_changing_the_package_smoke(prepared, tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    target, template, *_ = prepared
+    output = tmp_path / "admission.cpio"
+    options = {"source_sha": SOURCE, "harness_sha": HARNESS, "output": output, "armv7_admission": True}
+    if target != "armv7":
+        with pytest.raises(ValueError, match="requires a local ARMv7 boot"):
+            media.seal_initramfs(*prepared, **options)
+        return
+    for hosted in (True, False):
+        monkeypatch.setenv("GITHUB_ACTIONS", "true" if hosted else "false")
+        if hosted:
+            with pytest.raises(ValueError, match="requires a local ARMv7 boot"):
+                media.seal_initramfs(*prepared, **options)
+        else:
+            receipt = media.seal_initramfs(*prepared, **options)
+    emitted, original = read_newc(output), read_newc(template.path)
+    runner = media.PREFIX + f"run-{target}-portable-guest.py"
+    name = media.armv7_resource_admission.GUEST_ENTRYPOINT
+    mode, raw = emitted[media.PREFIX + name]
+    assert emitted[runner] == original[runner]
+    assert receipt["smokeScope"] == media.armv7_resource_admission.MEDIA_SCOPE
+    assert receipt["publicationEligible"] is receipt["runtimeExecuted"] is False
+    assert receipt["members"][name] == digest(raw) and mode == stat.S_IFREG | 0o755
+    assert raw.startswith(b"#!/usr/bin/python3.13\n")
+    with ZipFile(BytesIO(raw)) as app:
+        assert set(app.namelist()) == {
+            "__main__.py", "emule_test_harness/__init__.py",
+            "emule_test_harness/armv7_resource_admission.py", "emule_test_harness/rust_cgroup_budget.py",
+        }
+        assert app.testzip() is None
 
 
 @pytest.mark.parametrize("fault", ("", "missing-profile-pin", "wrong-kernel", "used-disk"))

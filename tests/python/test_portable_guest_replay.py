@@ -246,6 +246,8 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
 @pytest.mark.parametrize(("target", "fault"), [
     ("armv7", None), ("armv7", "profile"), ("armv7", "size"), ("armv7", "backing"),
     ("riscv64", None), ("riscv64", "firmware"), ("riscv64", "signed-boot"),
+    ("armv7", "admission"), ("armv7", "admission-entrypoint"), ("armv7", "admission-scope"),
+    ("riscv64", "admission-target"),
 ])
 def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypatch, tmp_path, target, fault):
     workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
@@ -267,6 +269,11 @@ def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypa
     }
     if fault == "signed-boot":
         del document["signedBootReceiptSha256"]
+    admission = bool(fault and fault.startswith("admission"))
+    if admission and fault != "admission-scope":
+        document["smokeScope"] = replay.armv7_resource_admission.MEDIA_SCOPE
+        if fault != "admission-entrypoint":
+            document["members"] = {replay.armv7_resource_admission.GUEST_ENTRYPOINT: "a" * 64}
     if firmware:
         document["firmwareSha256"] = "e" * 64 if fault == "firmware" else firmware.digest
     receipt = _pin(output / "media.json", json.dumps(document).encode())
@@ -274,17 +281,25 @@ def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypa
         target=target, base=(base.path, base.digest), kernel=(kernel.path, kernel.digest),
         firmware=(firmware.path, firmware.digest) if firmware else None, initrd=(initrd.path, initrd.digest),
         work_dir=volume / "work", source=source, harness=harness, package=package, manifest=manifest,
-        local_single_transfer_receipt=(receipt.path, receipt.digest), iso=None,
+        local_single_transfer_receipt=None if admission else (receipt.path, receipt.digest), iso=None,
+        local_armv7_resource_admission_receipt=(receipt.path, receipt.digest) if admission else None,
         backing_file=[(base.path, base.digest)] if fault == "backing" else [],
     )
     monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     try:
-        if fault:
-            with pytest.raises(ValueError, match="profile disk|OpenSBI"):
-                replay._local_single_transfer_volume(args, workspace, output)
+        if fault and fault != "admission":
+            with pytest.raises(ValueError, match="profile disk|OpenSBI|entrypoint|scope|local ARMv7"):
+                replay._local_replay_volume(args, workspace, output)
         else:
-            assert replay._local_single_transfer_volume(args, workspace, output) == volume
+            assert replay._local_replay_volume(args, workspace, output) == volume
+            if admission:
+                pins = {"qemu": initrd, "initrd": initrd, "kernel": kernel}
+                normal = replay._qemu_command(target, pins, volume / "overlay", output / "serial")
+                capability = replay._qemu_command(target, pins, volume / "overlay", output / "serial",
+                                                  armv7_admission=True)
+                assert "rdinit=/guest-proof" in normal[-1]
+                assert "rdinit=/qualification-inputs/armv7-resource-admission.pyz" in capability[-1]
     finally:
         base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
 

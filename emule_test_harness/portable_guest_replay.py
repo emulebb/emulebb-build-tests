@@ -19,6 +19,7 @@ import sys
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
+from . import armv7_resource_admission
 from .arm64_compose_receipt import MAC, PLATFORM, _pins, verify_arm64_compose_serial
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
@@ -111,31 +112,38 @@ def _readonly_image(path: Path) -> bool:
     return not bool(info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
 
 
-def _local_single_transfer_volume(args: argparse.Namespace, workspace: Path, output: Path) -> Path:
+def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path) -> Path:
     """Admit same-volume local media before performing any guest disk reads."""
+    admission = getattr(args, "local_armv7_resource_admission_receipt", None)
+    if admission and args.target != "armv7":
+        raise ValueError("Resource admission requires the local ARMv7 guest")
     if args.target not in LOCAL_SINGLE_TRANSFER_TARGETS or os.environ.get("GITHUB_ACTIONS") == "true":
-        raise ValueError("The single-transfer replay requires a local portable GNU guest")
+        raise ValueError("Local replay requires a portable GNU guest")
     volume = configured_volume(required=True)
     assert volume is not None
     if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume)
             or not args.work_dir.is_relative_to(volume)):
         raise ValueError("Put the local guest work directory on the selected mechanical volume outside sources")
-    receipt_path, receipt_digest = args.local_single_transfer_receipt
+    receipt_path, receipt_digest = admission or args.local_single_transfer_receipt
     receipt = Path(receipt_path).resolve(strict=True)
     if not receipt.is_relative_to(output):
         raise ValueError("The local replay media receipt must be under the workspace output root")
     media = _pinned_document(Input(receipt, receipt_digest))
     boot_key = "initrd" if GUESTS[args.target].boot == "kernel" else "iso"
     media_key = "initramfsSha256" if boot_key == "initrd" else "isoSha256"
+    scope = armv7_resource_admission.MEDIA_SCOPE if admission else "single-transfer"
     expected = {"schema": "emulebb.rust.portable-replay-media/1", "target": args.target,
-                "status": "verified", "smokeScope": "single-transfer", "runtimeExecuted": False,
+                "status": "verified", "smokeScope": scope, "runtimeExecuted": False,
                 "publicationEligible": False, "sourceSha": args.source, "harnessSha": args.harness,
                 "packageSha256": args.package, "manifestSha256": args.manifest,
                 media_key: getattr(args, boot_key)[1]}
     if any(media.get(key) != value for key, value in expected.items()) or (
         media.get("runtimeExecuted") is not False or media.get("publicationEligible") is not False
     ):
-        raise ValueError("Local replay media receipt differs from the exact single-transfer inputs")
+        raise ValueError("Local replay media receipt differs from the exact replay scope or inputs")
+    if admission and (not isinstance(media.get("members"), dict) or re.fullmatch(
+            r"[a-f0-9]{64}", str(media["members"].get(armv7_resource_admission.GUEST_ENTRYPOINT))) is None):
+        raise ValueError("The resource admission media receipt must pin the probe entrypoint")
     if boot_key == "initrd" and media.get("bootImageSha256") != args.kernel[1]:
         raise ValueError("The local replay must use the pinned kernel for this initramfs")
     if boot_key == "initrd" and (
@@ -347,7 +355,7 @@ def _disk(path: Path, key: str, bus: str, *, boot: bool, format_name: str = "qco
 
 def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: Path,
                   profile_overlay: Path | None = None, return_disk: Path | None = None,
-                  *, freebsd_accelerator: str = "kvm") -> list[str]:
+                  *, freebsd_accelerator: str = "kvm", armv7_admission: bool = False) -> list[str]:
     guest = GUESTS[target]
     machine, cpu, cpus = guest.machine, guest.cpu, "2"
     accelerator = {"armv7": "tcg"}.get(target, "tcg,thread=multi")
@@ -371,9 +379,11 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path, console: P
     command.extend(_disk(overlay, "guest", guest.bus, boot=guest.boot != "kernel"))
     if guest.boot == "kernel":
         console_device = "ttyAMA0" if target == "armv7" else "ttyS0"
+        entrypoint = ("/qualification-inputs/" + armv7_resource_admission.GUEST_ENTRYPOINT
+                      if armv7_admission else "/guest-proof")
         command.extend([
             "-nic", "none", "-kernel", str(pins["kernel"].path), "-initrd", str(pins["initrd"].path),
-            "-append", f"console={console_device} rdinit=/guest-proof panic=-1",
+            "-append", f"console={console_device} rdinit={entrypoint} panic=-1",
         ])
         if target == "riscv64":
             command.extend(["-bios", str(pins["firmware"].path)])
@@ -673,8 +683,9 @@ def _run_once(
         with return_disk.open("xb") as stream:
             stream.truncate(FREEBSD_RETURN_BYTES)
     console = args.output_dir / "guest-console.log"
+    armv7_admission = bool(getattr(args, "local_armv7_resource_admission_receipt", None))
     command = _qemu_command(args.target, pins, overlays[0], console, overlays[1] if len(overlays) == 2 else None,
-                            return_disk, freebsd_accelerator=freebsd_accelerator)
+                            return_disk, freebsd_accelerator=freebsd_accelerator, armv7_admission=armv7_admission)
     if native_media is not None:
         identity = {key: native_media[key] for key in (
             "sourceSha", "harnessSha", "builderSha", "toolingSha", "stageSha256", "daemonSha256", "pkgToolSha256",
@@ -689,6 +700,7 @@ def _run_once(
         )}
     _write_json(args.output_dir / "runtime-inputs.json", {
         "target": args.target, **identity,
+        **({"smokeScope": armv7_resource_admission.MEDIA_SCOPE} if armv7_admission else {}),
         "mediaSha256": {key: pin.digest for key, pin in pins.items()},
         "backingSha256": [pin.digest for pin in backing],
     })
@@ -722,14 +734,14 @@ def _run_once(
         except ValueError as error:
             evidence_error = str(error)
     report = evidence.pop("guestReport")
-    if report is not None and authority is None and native_media is None:
+    if report is not None and authority is None and native_media is None and not armv7_admission:
         _write_json(args.output_dir / "package-smoke.json", report)
     cold = [_cold_check(image, overlay) for overlay in overlays]
     base_unchanged = all(file_sha256(pin.path) == pin.digest for pin in [*bases, *backing])
     host_clean = (not timed_out and process.returncode == 0 and base_unchanged
                   and all(row["commandExit"] == 0 and row.get("check-errors") == 0 for row in cold))
     completed = host_clean and evidence["guestExit"] == 0 and evidence["shutdownMarker"]
-    clean_local_failure = (getattr(args, "local_single_transfer_receipt", None) and host_clean
+    clean_local_failure = ((armv7_admission or getattr(args, "local_single_transfer_receipt", None)) and host_clean
                            and evidence_error is None and evidence["shutdownMarker"]
                            and type(evidence["guestExit"]) is int and evidence["guestExit"] > 0)
     early_boot_panic = (args.target == "s390x" and not backing and host_clean and evidence_error is None
@@ -759,6 +771,14 @@ def _run_once(
         _write_json(args.output_dir / "package-smoke.json", {**report, "hostLifecycleVerified": True,
                                                             "publicationEligible": False,
                                                             "qemuAccelerator": freebsd_accelerator})
+    elif armv7_admission:
+        try:
+            armv7_resource_admission.require_admission(report, source=args.source, harness=args.harness,
+                                                       package=args.package, manifest=args.manifest)
+        except ValueError as error:
+            raise _CleanLocalGuestFailure(str(error)) from error
+        assert report is not None
+        _write_json(args.output_dir / "resource-admission.json", {**report, "hostLifecycleVerified": True})
     elif authority is None:
         _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest,
                                   local_single_transfer=bool(getattr(args, "local_single_transfer_receipt", None)))
@@ -787,8 +807,11 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--preflight", action="store_true", help="Verify pinned inputs only")
-    parser.add_argument("--local-single-transfer-receipt", nargs=2, metavar=("PATH", "SHA256"),
-                        help="Require a verified diagnostic receipt and the selected local mechanical volume lease")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--local-single-transfer-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Require a verified diagnostic receipt and the selected local mechanical volume lease")
+    scope.add_argument("--local-armv7-resource-admission-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Replay the sealed ARMv7 capability probe without executing the mixed workload")
     parser.add_argument("--freebsd-accelerator", choices=("kvm", "tcg"),
                         help="FreeBSD ARM64 native package replay accelerator (default: kvm).")
     args = parser.parse_args()
@@ -823,9 +846,9 @@ def main() -> None:
             or args.work_dir.is_relative_to(args.output_dir) or args.output_dir.is_relative_to(args.work_dir)):
         parser.error("Use distinct fresh directories outside sources, with reports under the workspace output root")
     volume = None
-    if args.local_single_transfer_receipt:
+    if args.local_single_transfer_receipt or args.local_armv7_resource_admission_receipt:
         try:
-            volume = _local_single_transfer_volume(args, workspace, output)
+            volume = _local_replay_volume(args, workspace, output)
         except (OSError, ValueError) as error:
             parser.error(str(error))
     mutation_started = False

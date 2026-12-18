@@ -1,0 +1,137 @@
+from copy import deepcopy
+from pathlib import Path
+from runpy import run_path
+from types import SimpleNamespace
+
+import pytest
+
+from emule_test_harness import armv7_resource_admission as admission
+from emule_test_harness.portable_guest_receipt import read_serial_evidence
+
+
+@pytest.fixture
+def worker_report():
+    return {
+        "uid": 65534, "gid": 65534, "supplementaryGroups": [],
+        "noNewPrivileges": True, "cgroupMountReadOnly": True,
+        "kernelBudget": {
+            "scope": "campaign-process-tree", "scopeIdentity": [1, 2],
+            "memoryMaxBytes": 268435456, "swapMaxBytes": 0,
+            "cpuQuotaMicros": 100000, "cpuPeriodMicros": 100000,
+            "cpuThrottling": {"nr_periods": 0, "nr_throttled": 0, "throttled_usec": 0},
+            "oom": 0, "oomKill": 0, "oomGroupKill": 0,
+        },
+        "lowDisk": {
+            "mount": True, "writable": True, "restricted": True, "totalBytes": 4194304, "availableBytes": 4194304,
+            "totalInodes": 64, "availableInodes": 63,
+        },
+    }
+
+
+def test_requires_disposable_guest_init(monkeypatch):
+    monkeypatch.setattr(admission, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(admission.platform, "machine", lambda: "aarch64")
+    with pytest.raises(RuntimeError, match="disposable Linux guest init process"):
+        admission.run_admission()
+
+
+@pytest.mark.parametrize("controllers", ["cpu", "memory", "io cpu"])
+def test_refuses_missing_kernel_controller(tmp_path, controllers):
+    (tmp_path / "cgroup.controllers").write_text(controllers, encoding="ascii")
+    with pytest.raises(RuntimeError, match="CPU or memory controller"):
+        admission._configure_leaf(tmp_path)
+    assert not (tmp_path / "emulebb-admission").exists()
+
+
+def test_configures_exact_cgroup_before_worker_starts(tmp_path):
+    (tmp_path / "cgroup.controllers").write_text("io memory cpu", encoding="ascii")
+    leaf = admission._configure_leaf(tmp_path)
+    assert (tmp_path / "cgroup.subtree_control").read_text(encoding="ascii") == "+cpu +memory"
+    assert (leaf / "cpu.max").read_text(encoding="ascii") == "100000 100000"
+    assert (leaf / "memory.max").read_text(encoding="ascii") == "268435456"
+    assert (leaf / "memory.swap.max").read_text(encoding="ascii") == "0"
+
+
+@pytest.mark.parametrize(("section", "key", "value"), [
+    (None, "gid", 0),
+    (None, "supplementaryGroups", [0]),
+    (None, "cgroupMountReadOnly", False),
+    (None, "noNewPrivileges", False),
+    (None, "kernelBudget", None),
+    ("kernelBudget", "scope", "root"),
+    ("kernelBudget", "scopeIdentity", [True, 2]),
+    ("kernelBudget", "memoryMaxBytes", 268435455),
+    ("kernelBudget", "swapMaxBytes", None),
+    ("kernelBudget", "cpuQuotaMicros", 200000),
+    ("kernelBudget", "cpuPeriodMicros", 0),
+    ("kernelBudget", "cpuThrottling", {"nr_throttled": 0}),
+    ("kernelBudget", "oomGroupKill", 1),
+    ("lowDisk", "mount", False),
+    ("lowDisk", "writable", False),
+    ("lowDisk", "restricted", False),
+    ("lowDisk", "totalBytes", 8388608),
+    ("lowDisk", "totalInodes", 128),
+    ("lowDisk", "availableInodes", 62),
+])
+def test_rejects_unqualified_observations(worker_report, section, key, value):
+    bad_report = deepcopy(worker_report)
+    if section is None:
+        bad_report[key] = value
+    else:
+        bad_report[section][key] = value
+    admission._check_worker_report(worker_report)
+    with pytest.raises(RuntimeError, match="did not observe"):
+        admission._check_worker_report(bad_report)
+
+
+def test_armv7_capability_receipt_round_trips_through_the_existing_serial_reader(worker_report, capsys):
+    entrypoint = Path(__file__).resolve().parents[2] / "scripts" / "armv7-resource-admission-init.py"
+    emit = run_path(str(entrypoint))["_emit"]
+    selected = {"sourceSha": "a" * 40, "harnessSha": "b" * 40, "packageSha256": "c" * 64, "manifestSha256": "d" * 64}
+    report = {"schema": admission.SCHEMA, "status": "passed", "guestMachine": "armv7l", "publicationEligible": False,
+              "mixedWorkloadExecuted": False, "worker": worker_report, **selected}
+    emit(report)
+    console = capsys.readouterr().out.encode("ascii") + b"EMULEBB_GUEST_TEST_EXIT=0\nreboot: Power down\n"
+    facts = read_serial_evidence("armv7", console)
+    assert facts["guestExit"] == 0 and facts["shutdownMarker"] and facts["guestReport"] == report
+    arguments = {"source": selected["sourceSha"], "harness": selected["harnessSha"],
+                 "package": selected["packageSha256"], "manifest": selected["manifestSha256"]}
+    admission.require_admission(facts["guestReport"], **arguments)
+    for bad in ({"mixedWorkloadExecuted": True}, {"packageSha256": "e" * 64}, {"publicationEligible": True}):
+        with pytest.raises(ValueError, match="selected package or probe scope"):
+            admission.require_admission({**facts["guestReport"], **bad}, **arguments)
+
+
+def test_worker_joins_leaf_before_private_namespace_and_drops_privileges(monkeypatch, tmp_path, worker_report):
+    calls = []
+    low_disk = tmp_path / "low-disk"
+    monkeypatch.setattr(admission, "_LOW_DISK", low_disk)
+    libc = SimpleNamespace(unshare="unshare", umount="umount", prctl="prctl")
+    uid = admission.WORKER_ID
+
+    def checked(operation, *args):
+        assert (tmp_path / "cgroup.procs").read_text(encoding="ascii") == "0"
+        calls.append((operation, *args))
+
+    def mount(_libc, kind, path, *, flags=0, options=None):
+        calls.append((kind, path.name, flags, options))
+
+    monkeypatch.setattr(admission, "_checked", checked)
+    monkeypatch.setattr(admission, "_mount", mount)
+    monkeypatch.setattr(admission, "os", SimpleNamespace(
+        fsencode=lambda path: path.as_posix().encode("ascii"),
+        setgroups=lambda groups: calls.append(("groups", groups)),
+        setgid=lambda gid: calls.append(("gid", gid)),
+        setuid=lambda user: calls.append(("uid", user)),
+    ))
+    monkeypatch.setattr(admission, "_observe_worker", lambda: worker_report)
+    assert admission._worker(libc, tmp_path) == worker_report
+    assert calls == [
+        ("unshare", admission._CLONE_NEWNS | admission._CLONE_NEWCGROUP),
+        (None, "", admission._MS_REC | admission._MS_PRIVATE, None),
+        ("umount", admission._CGROUP.as_posix().encode("ascii")),
+        (b"cgroup2", "cgroup", 15, None),
+        (b"tmpfs", "low-disk", 14, b"size=4m,nr_inodes=64,mode=1777"),
+        ("groups", []), ("gid", uid), ("uid", uid),
+        ("prctl", admission._PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+    ]

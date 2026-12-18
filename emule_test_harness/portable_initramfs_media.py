@@ -13,7 +13,9 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
+from zipfile import ZipFile, ZipInfo
 
+from . import armv7_resource_admission, rust_cgroup_budget
 from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _archive, local_single_transfer_runner
@@ -87,6 +89,22 @@ def _new_header(output: BinaryIO, inode: int, name: str, size: int, mode: int, *
     fields = (inode, mode, 0, 0, links, 0, size, 0, 0, 0, 0, len(raw_name), 0)
     header = MAGIC + b"".join(f"{field:08x}".encode("ascii") for field in fields)
     output.write(header + raw_name + b"\0" * _pad(len(header) + len(raw_name)))
+
+
+def _armv7_admission_entrypoint(output: Path) -> Input:
+    """Bundle the maintained ARMv7 guest entrypoint and its two runtime modules."""
+    entrypoint = Path(__file__).resolve().parents[1] / "scripts" / "armv7-resource-admission-init.py"
+    with output.open("xb") as stream:
+        # WHY: The signed Debian guest closure pins Python 3.13. A zipapp keeps
+        # the capability probe in one executable member of the verified CPIO.
+        stream.write(b"#!/usr/bin/python3.13\n")
+        with ZipFile(stream, "w") as app:
+            app.writestr(ZipInfo("__main__.py"), entrypoint.read_bytes())
+            app.writestr(ZipInfo("emule_test_harness/__init__.py"), b"")
+            for module in (armv7_resource_admission, rust_cgroup_budget):
+                source = Path(module.__file__)
+                app.writestr(ZipInfo("emule_test_harness/" + source.name), source.read_bytes())
+    return Input(output, file_sha256(output))
 
 
 def _layout(target: str, fixture: dict) -> set[str]:
@@ -185,10 +203,14 @@ def _copy_template(
 def seal_initramfs(
     target: str, template: Input, fixture_pin: Input, package: Input, manifest_sha: str, rust_git: Input,
     harness_git: Input, *, source_sha: str, harness_sha: str, output: Path, local_contract: Input | None = None,
+    armv7_admission: bool = False,
 ) -> dict:
     """Replace the archive payload without rebuilding or extracting the native guest closure."""
     if output.exists():
         raise FileExistsError(output)
+    if armv7_admission and (target != "armv7" or local_contract is not None
+                            or os.environ.get("GITHUB_ACTIONS") == "true"):
+        raise ValueError("Resource admission requires a local ARMv7 boot with no single-transfer override")
     if any(re.fullmatch(GIT_SHA, sha) is None for sha in (source_sha, harness_sha)):
         raise ValueError("Provide the exact Rust and Harness source commits")
     if fixture_pin.path.stat().st_size > MAX_INPUTS_BYTES:
@@ -219,6 +241,9 @@ def seal_initramfs(
         replaced.update({"contract.yaml", runner_name})
         new_files["contract.yaml"] = local_contract
     with TemporaryDirectory(dir=output.parent, prefix="portable-initramfs-") as scratch:
+        entrypoint = armv7_resource_admission.GUEST_ENTRYPOINT
+        if armv7_admission:
+            new_files[entrypoint] = _armv7_admission_entrypoint(Path(scratch) / entrypoint)
         staged = Path(scratch) / "fixture.cpio"
         with template.path.open("rb") as prior, staged.open("xb") as result:
             pins, inode = _copy_template(prior, result, template, target, fixture, replaced, runner=runner)
@@ -237,7 +262,8 @@ def seal_initramfs(
             for name, item in sorted(new_files.items()):
                 inode += 1
                 size = item.path.stat().st_size
-                _new_header(result, inode, PREFIX + name, size, stat.S_IFREG | 0o644)
+                mode = 0o755 if armv7_admission and name == entrypoint else 0o644
+                _new_header(result, inode, PREFIX + name, size, stat.S_IFREG | mode)
                 digest = hashlib.sha256()
                 with item.path.open("rb") as member:
                     _transfer(member, size, output=result, digest=digest)
@@ -257,19 +283,20 @@ def seal_initramfs(
         "templateSha256": template.digest, "templateFixtureSha256": fixture_pin.digest,
         "initramfsSha256": initrd_sha, "members": pins["files"], "runtimeExecuted": False, "publicationEligible": False,
         **({"smokeScope": "single-transfer", "openApiSha256": local_contract.digest} if local_contract else {}),
+        **({"smokeScope": armv7_resource_admission.MEDIA_SCOPE} if armv7_admission else {}),
     }
 
 
 def _seal_local_media(
     target: str, pins: list[Input], manifest_sha: str, source_sha: str, harness_sha: str,
-    output: Path, profile: Path, contract: Input, image: Input, signed_boot: Input,
-    workspace: Path, reports: Path,
+    output: Path, profile: Path, contract: Input | None, image: Input, signed_boot: Input,
+    workspace: Path, reports: Path, *, armv7_admission: bool = False,
 ) -> dict:
     package = pins[2].path
     sidecars = [package.with_name(package.name + ".manifest.json"),
                 package.with_name(package.name.removesuffix(".tar.zst") + ".sbom.spdx.json")]
     volume = local_media_volume(output, workspace, reports, [
-        *(pin.path for pin in (*pins, contract, image, signed_boot)), *sidecars,
+        *(pin.path for pin in (*pins, contract, image, signed_boot) if pin is not None), *sidecars,
     ])
     if not profile.is_relative_to(volume) or profile.suffix != ".qcow2" or not profile.parent.is_dir():
         raise ValueError("Put the fresh .qcow2 profile disk on the selected mechanical volume")
@@ -307,7 +334,7 @@ def _seal_local_media(
                 raise ValueError("Generated profile disk differs from the independently pinned pristine disk")
             media = seal_initramfs(
                 target, *pins[:3], manifest_sha, *pins[3:], source_sha=source_sha, harness_sha=harness_sha,
-                output=staged_initrd, local_contract=contract,
+                output=staged_initrd, local_contract=contract, armv7_admission=armv7_admission,
             )
             os.link(staged_profile, profile)
             staged_profile.unlink()
@@ -327,8 +354,11 @@ def main() -> None:
         parser.add_argument(f"--{flag}", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
-    parser.add_argument("--local-single-transfer-contract", nargs=2, metavar=("PATH", "SHA256"),
-                        help="Select a nonpublishing single-transfer replay with this exact OpenAPI contract")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--local-single-transfer-contract", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Select a nonpublishing single-transfer replay with this exact OpenAPI contract")
+    scope.add_argument("--local-armv7-resource-admission", action="store_true",
+                       help="Seal a short local capability probe without running the mixed workload")
     parser.add_argument("--local-qemu-img", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--local-profile-disk", type=Path)
     parser.add_argument("--local-signed-boot-receipt", nargs=2, metavar=("PATH", "SHA256"))
@@ -339,12 +369,13 @@ def main() -> None:
     if (output.suffix != ".cpio" or output.is_relative_to(workspace) or not receipt.is_relative_to(reports)
             or output == receipt or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))):
         parser.error("Use a fresh .cpio outside sources and a fresh receipt under the workspace output root")
-    local_fields = (args.local_single_transfer_contract, args.local_qemu_img, args.local_profile_disk,
-                    args.local_signed_boot_receipt)
+    local_fields = (args.local_single_transfer_contract or args.local_armv7_resource_admission,
+                    args.local_qemu_img, args.local_profile_disk, args.local_signed_boot_receipt)
     if any(local_fields) and not all(local_fields):
-        parser.error("Local replay requires the contract, qemu-img, profile disk path, and signed boot receipt")
-    if any(local_fields) and os.environ.get("GITHUB_ACTIONS") == "true":
-        parser.error("The single-transfer diagnostic is local-only")
+        parser.error("Local replay requires the replay scope, qemu-img, profile disk path, and signed boot receipt")
+    if (args.local_armv7_resource_admission and args.target != "armv7"
+            or any(local_fields) and os.environ.get("GITHUB_ACTIONS") == "true"):
+        parser.error("Local replay requires a local guest and resource admission requires ARMv7")
     profile = args.local_profile_disk.resolve() if args.local_profile_disk else None
     if profile in {output, receipt}:
         parser.error("Use distinct paths for the initramfs, profile disk, and receipt")
@@ -353,14 +384,17 @@ def main() -> None:
             args.template, args.template_fixture, args.package, args.rust_git, args.harness_git,
         )]
         if all(local_fields):
-            contract, image, signed_boot = (
+            image, signed_boot = (
                 Input(Path(path).resolve(strict=True), digest)
-                for path, digest in (args.local_single_transfer_contract, args.local_qemu_img,
-                                     args.local_signed_boot_receipt)
+                for path, digest in (args.local_qemu_img, args.local_signed_boot_receipt)
             )
+            contract = None
+            if args.local_single_transfer_contract:
+                path, digest = args.local_single_transfer_contract
+                contract = Input(Path(path).resolve(strict=True), digest)
             result = _seal_local_media(
                 args.target, pins, args.manifest_sha256, args.source_sha, args.harness_sha, output,
-                profile, contract, image, signed_boot, workspace, reports,
+                profile, contract, image, signed_boot, workspace, reports, armv7_admission=args.local_armv7_resource_admission,
             )
         else:
             result = seal_initramfs(
