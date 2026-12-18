@@ -46,6 +46,9 @@ _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_OPENBSD_BUILD_(?:OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([1-9][0-9]{0,8}) ([a-f0-9]{64})"
     rb"|FAILED ([a-z]{1,24}))\r?\n", re.M,
 )
+_REPLAY_RESULT = re.compile(
+    rb"^\r?EMULEBB_OPENBSD_REPLAY_(?:OK ([1-9][0-9]{0,8}) ([a-f0-9]{64})|FAILED ([a-z]{1,24}))\r?\n", re.M,
+)
 _RETURN_BYTES = 128 * 1024**2
 _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([a-f0-9]{64})\r?\n", re.M)
 _CARGO_SAMPLE = re.compile(
@@ -414,7 +417,7 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
 
 
 def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, byte_count: int, digest: str,
-                        *, family: str = "openbsd") -> dict:
+                        *, family: str = "openbsd", replay: dict | None = None) -> dict:
     """Read a cold, exact-length package return and check its source and binary identity."""
     if (not 0 < byte_count <= _RETURN_BYTES or byte_count % 512 or disk.is_symlink()
             or not disk.is_file() or disk.stat().st_size != _RETURN_BYTES):
@@ -475,6 +478,11 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
             binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if binary_digest != build["daemonSha256"] or manifest["files"].get(daemon) != binary_digest:
         raise ValueError("BSD package daemon differs from its authenticated build")
+    if replay is not None:
+        if (pkg_digest, hashlib.sha256(files[name + ".manifest.json"]).hexdigest(), built.get("channel")) != (
+                replay["packageSha256"], replay["manifestSha256"], "development"):
+            raise ValueError("OpenBSD replay returned a different development package")
+        _verify_replay_transfer(runtime)
     upgrade_result = {}
     if baseline is not None:
         upgrade = _object(files["native-upgrade.json"])
@@ -497,8 +505,30 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
             output.write(data)
     return {"asset": name, "sha256": pkg_digest, "returnArchiveSha256": digest,
             "packageInstalled": True, "installedVersionVerified": True, "packageRemoved": True,
-            "profileSentinelRetained": True, "runtimeProfileRetained": True,
+            **({"profileSentinelRetained": True} if replay is None else {"transferAndRestartVerified": True}),
+            "runtimeProfileRetained": True,
             "nativeRuntimeSha256": hashlib.sha256(files["native-runtime.json"]).hexdigest(), **upgrade_result}
+
+
+def _verify_replay_transfer(runtime: dict) -> None:
+    """Require final bytes and durable progress in the same profile and binary."""
+    transfer = runtime.get("localDownload", {})
+    payload, delivery, restart = (transfer.get(key, {}) for key in ("payload", "delivery", "partialRestart"))
+    before, after = (restart.get(key, {}) for key in ("before", "after"))
+    size, sha = payload.get("sizeBytes"), payload.get("sha256")
+    before_bytes, after_bytes = before.get("verifiedBytes"), after.get("verifiedBytes")
+    if (type(size) is not int or re.fullmatch(r"[a-f0-9]{64}", str(sha)) is None
+            or (delivery.get("completedBytes"), delivery.get("deliveredSha256"), delivery.get("state")) != (
+                size, sha, "completed")
+            or not transfer.get("jobId") or delivery.get("id") != transfer["jobId"]
+            or any(delivery.get(key) is not True for key in ("sharedFileRegistered", "deliveredPathWithinIncoming"))
+            or any(transfer.get(key) is not True for key in ("retainedCompletedJob", "publicDiscoveryDisabled"))
+            or (transfer.get("sourceDiscovery"), transfer.get("gracefulShutdowns")) != ("ed2k-link-direct-source", 3)
+            or any(restart.get(key) is not True for key in (
+                "sameProfile", "sameBinary", "downloadLimitRestored", "startRequested"))
+            or type(before_bytes) is not int or type(after_bytes) is not int or not 0 < before_bytes <= after_bytes < size
+            or after.get("intent") != "stopped" or after.get("state") != "stopped"):
+        raise ValueError("OpenBSD replay did not prove the retained transfer and same-profile restart")
 
 
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
@@ -509,6 +539,9 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
+    replay = input_receipt.get("replayPackage") if input_receipt is not None else None
+    if replay is not None and (source_digest or architecture != "arm64" or os.environ.get("GITHUB_ACTIONS") == "true"):
+        raise ValueError("Retained OpenBSD package replay requires local ARM64 execution without a source build")
     if local_compile_progress:
         if (os.environ.get("GITHUB_ACTIONS") == "true" or architecture != "arm64"
                 or not source_digest or compile_probe is not None):
@@ -523,7 +556,9 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         host_cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
         if not 3 <= package_cpus <= min(8, host_cpus):
             raise ValueError("Select three to eight package CPUs within the available host CPUs")
-    if not source_digest:
+    if replay is not None:
+        maximum_seconds = 1800
+    elif not source_digest:
         maximum_seconds = 1_200 if toolchain is not None else 240
     elif architecture == "arm64":
         maximum_seconds = 20_700 if compile_probe is None else 20_100
@@ -532,7 +567,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
     if not 10 <= deadline_seconds <= maximum_seconds:
         raise ValueError("Select a bounded OpenBSD first boot")
     overlay = scratch / "openbsd-first-boot.qcow2"
-    return_disk = scratch / "openbsd-package-return.raw" if source_digest else None
+    return_disk = scratch / "openbsd-package-return.raw" if source_digest or replay is not None else None
     cleanup_failed = False
     try:
         subprocess.run([str(image.path), "create", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
@@ -547,9 +582,11 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         if arm_package:
             cpus = package_cpus or compile_probe or 4
             resources = {"memory_mib": 10240 + max(0, cpus - 4) * 2048, "cpu_count": cpus}
+        if replay is not None:
+            resources = {"memory_mib": 4096, "cpu_count": 2}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk,
-                          isolated_ethernet=bool(input_receipt and input_receipt.get("upgradeBaseline")),
+                          isolated_ethernet=replay is not None or bool(input_receipt and input_receipt.get("upgradeBaseline")),
                           **resources) as console:
             console.wait_for_serial(_LOADER, deadline)
             console.serial.sendall(b"boot -s\r")
@@ -607,6 +644,15 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                              "daemonSha256": compiled[2].decode("ascii")}
                     if arm_package:
                         build.update(kernel="GENERIC.MP", onlineCpus=int(online[1]))
+                if replay is not None:
+                    after = len(console.raw)
+                    fields = ("inputsSha256", "packageSha256", "nativeBuildReceiptSha256", "daemonSha256", "version")
+                    arguments = " ".join(replay[key] for key in fields)
+                    console.serial.sendall(f"/bin/sh /mnt/emulebb-input/replay.sh {arguments}\r".encode("ascii"))
+                    trace = console.wait_for_serial(_REPLAY_RESULT, deadline, after=after)
+                    replay_match = _REPLAY_RESULT.search(trace)
+                    if replay_match[3] is not None:
+                        raise RuntimeError(f"OpenBSD retained package replay failed during {replay_match[3].decode('ascii')}")
             console.serial.sendall(b"halt -p\r")
             console.wait_for_serial(re.compile(rb"syncing disks.*done|The operating system has halted", re.I), deadline)
             if console.process.wait(timeout=20) != 0:
@@ -626,15 +672,22 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                                          "inputsSha256": digest, "mediaSha256": input_cd.digest}
             if input_receipt.get("buildPackages"):
                 result["nativeToolchain"]["buildPackages"] = input_receipt["buildPackages"]
-        if build is not None:
-            result["nativeBuild"] = build
+        if build is not None or replay is not None:
             cold = subprocess.check_output([str(image.path), "check", "-f", "qcow2", "--output=json", str(overlay)],
                                            timeout=90)
             if json.loads(cold).get("check-errors") != 0:
-                raise RuntimeError("OpenBSD native build overlay did not pass the cold qcow2 check")
+                raise RuntimeError("OpenBSD package overlay did not pass the cold qcow2 check")
             try:
-                result["nativePackage"] = _read_native_return(return_disk, directory, input_receipt, build,
-                                                             int(compiled[3]), compiled[4].decode("ascii"))
+                if replay is not None:
+                    media = {**replay, "platform": input_receipt["platform"]}
+                    result["nativePackageReplay"] = _read_native_return(
+                        return_disk, directory, media, replay, int(replay_match[1]), replay_match[2].decode("ascii"),
+                        replay=replay,
+                    )
+                else:
+                    result["nativeBuild"] = build
+                    result["nativePackage"] = _read_native_return(return_disk, directory, input_receipt, build,
+                                                                 int(compiled[3]), compiled[4].decode("ascii"))
             except (tarfile.TarError, EOFError, KeyError, TypeError, AttributeError) as error:
                 raise ValueError("OpenBSD package return contains invalid archive or receipt data") from error
         return result
@@ -678,6 +731,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     build = _BUILD_RESULT.search(trace)
     if build is not None:
         known["build"] = "passed" if build[5] is None else build[5].decode("ascii")
+    replay = _REPLAY_RESULT.search(trace)
+    if replay is not None:
+        known["packageReplay"] = "passed" if replay[3] is None else replay[3].decode("ascii")
     compiled = _COMPILE_RESULT.search(trace)
     if compiled is not None:
         known["nativeBuildReceiptSha256"] = compiled[1].decode("ascii")
@@ -738,6 +794,16 @@ def _admit_toolchain_media(input_cd: Input, receipt: dict, architecture: str) ->
         raise ValueError("OpenBSD toolchain media requires its independent input identity")
     build_fields = {"sourceInputsSha256": r"[a-f0-9]{64}", "sourceBundleSha256": r"[a-f0-9]{64}",
                     "sourceSha": r"[a-f0-9]{40}", "version": r"[0-9][a-zA-Z0-9.-]{1,95}"}
+    if "replayPackage" in receipt:
+        replay = receipt["replayPackage"]
+        patterns = {**dict.fromkeys(("inputsSha256", "packageSha256", "nativeBuildReceiptSha256", "daemonSha256",
+                                    "manifestSha256", "sourceBundleSha256"), r"[a-f0-9]{64}"),
+                    "sourceSha": r"[a-f0-9]{40}", "version": r"[0-9]+\.[0-9]+\.[0-9]+"}
+        if (architecture != "arm64" or build_fields.keys() & receipt.keys() or "upgradeBaseline" in receipt
+                or not isinstance(replay, dict) or set(replay) != set(patterns)
+                or any(not isinstance(replay[key], str) or re.fullmatch(pattern, replay[key]) is None
+                       for key, pattern in patterns.items())):
+            raise ValueError("OpenBSD replay media requires exact local ARM64 package identities")
     if build_fields.keys() & receipt.keys() and (
             not receipt.get("buildPackages") or any(
                 not isinstance(value := receipt.get(key), str) or re.fullmatch(pattern, value) is None

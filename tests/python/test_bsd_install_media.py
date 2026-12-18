@@ -473,6 +473,69 @@ def test_openbsd_arm64_source_build_allocates_the_selected_cpus(tmp_path, monkey
                                              package_cpus=package_cpus)
 
 
+def test_openbsd_prebuilt_replay_skips_source_build_on_isolated_guest(tmp_path, monkeypatch):
+    import contextlib
+
+    names = ("inputsSha256", "packageSha256", "nativeBuildReceiptSha256", "daemonSha256", "manifestSha256",
+             "sourceBundleSha256", "sourceSha", "version")
+    replay = dict(zip(names, ["a" * 64] * 6 + ["b" * 40, "0.1.1"]))
+    base = tmp_path / "base"
+    base.write_bytes(b"immutable base")
+    pin = Input(base, hashlib.sha256(base.read_bytes()).hexdigest())
+    receipt = {"schema": "emulebb.openbsd.toolchain-media/1", "status": "sealed", "platform": "openbsd-arm64",
+               "isoSha256": pin.digest, "inputsSha256": "c" * 64, "replayPackage": replay}
+    _admit_toolchain_media(pin, receipt, "arm64")
+    with pytest.raises(ValueError, match="exact local ARM64"):
+        _admit_toolchain_media(pin, dict(receipt, sourceSha="b" * 40), "arm64")
+
+    sent = []
+    states = iter([b"boot>", b"single user", b"#", b"OpenBSD 8.0 arm64\n/dev/sd0a on / type ffs\n",
+                   b"EMULEBB_OPENBSD_TOOLCHAIN_OK 1.98.1 aarch64-unknown-openbsd 3.14.7\n",
+                   b"EMULEBB_OPENBSD_REPLAY_OK 512 " + b"a" * 64 + b"\n", b"halted"])
+
+    @contextlib.contextmanager
+    def guest(*_args, **kwargs):
+        assert kwargs["isolated_ethernet"] and kwargs["return_disk"].is_file()
+        yield SimpleNamespace(raw=b"", serial=SimpleNamespace(sendall=sent.append),
+                              process=SimpleNamespace(wait=lambda **_: 0), wait_for_serial=lambda *_, **__: next(states))
+
+    def returned(_disk, _directory, media, build, size, digest, **options):
+        assert media == {**replay, "platform": "openbsd-arm64"}
+        assert (build, size, digest, options) == (replay, 512, "a" * 64, {"replay": replay})
+        return {"sha256": replay["packageSha256"], "transferAndRestartVerified": True}
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(openbsd_installer, "_start_guest", guest)
+    monkeypatch.setattr(openbsd_installer, "_read_native_return", returned)
+    monkeypatch.setattr(openbsd_installer, "_RETURN_BYTES", 512)
+    monkeypatch.setattr(openbsd_installer.subprocess, "run", lambda *_, **__: None)
+    monkeypatch.setattr(openbsd_installer.subprocess, "check_output", lambda *_, **__: b'{"check-errors": 0}')
+    result = openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, architecture="arm64",
+                                                 deadline_seconds=900, toolchain=(pin, receipt))
+    assert result["guestPowerDown"] and result["nativePackageReplay"]["transferAndRestartVerified"]
+    assert "nativeBuild" not in result and result["publicationEligible"] is False
+    assert any(b"/replay.sh " in command for command in sent)
+    assert all(b"/build.sh " not in command for command in sent)
+    assert list(tmp_path.iterdir()) == [base]
+
+
+def test_openbsd_replay_requires_transfer_bytes_and_durable_progress():
+    payload = {"sizeBytes": 12 * 1024**2, "sha256": "a" * 64}
+    progress = {"verifiedBytes": 9_728_000, "intent": "stopped", "state": "stopped"}
+    transfer = {"jobId": "1", "payload": payload, "gracefulShutdowns": 3, "retainedCompletedJob": True,
+                "publicDiscoveryDisabled": True, "sourceDiscovery": "ed2k-link-direct-source",
+                "delivery": {"id": "1", "state": "completed", "sharedFileRegistered": True,
+                             "deliveredPathWithinIncoming": True, "completedBytes": payload["sizeBytes"],
+                             "deliveredSha256": payload["sha256"]},
+                "partialRestart": {"before": progress, "after": progress.copy(), "sameProfile": True,
+                                   "sameBinary": True, "startRequested": True, "downloadLimitRestored": True}}
+    openbsd_installer._verify_replay_transfer({"localDownload": transfer})
+    for fault in ({}, {**transfer, "delivery": dict(transfer["delivery"], deliveredSha256="b" * 64)},
+                  {**transfer, "partialRestart": dict(transfer["partialRestart"], after=dict(progress, verifiedBytes=0))}):
+        with pytest.raises(ValueError, match="same-profile restart"):
+            openbsd_installer._verify_replay_transfer({"localDownload": fault})
+
+
 def test_openbsd_arm64_rejects_a_package_cpu_override_above_host_capacity(tmp_path, monkeypatch):
     monkeypatch.setattr(openbsd_installer.os, "process_cpu_count", lambda: 4, raising=False)
     image = Input(tmp_path / "disk", "a" * 64)
