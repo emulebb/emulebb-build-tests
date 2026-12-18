@@ -42,10 +42,11 @@ def local_media_volume(destination: Path, workspace: Path, output: Path, inputs:
 
 
 @contextmanager
-def mechanical_volume_lease(volume: Path) -> Iterator[Path]:
-    """Hold the disk until the scope exits normally.
+def mechanical_volume_lease(volume: Path, *, read_only: bool = False) -> Iterator[Path]:
+    """Hold the disk for a guest operation or read-only preflight.
 
-    The owner must raise if any guest may still be active or scratch cleanup failed.
+    Use read_only only when the holder cannot launch a guest or write scratch data.
+    Otherwise the owner must raise if a guest may still be active or cleanup failed.
     """
     lease = volume / LEASE_NAME
     try:
@@ -54,10 +55,14 @@ def mechanical_volume_lease(volume: Path) -> Iterator[Path]:
         lease.mkdir()
     except FileExistsError:
         raise RuntimeError("The mechanical guest volume is already leased or awaiting recovery") from None
-    yield lease
-    # An exception or interrupted holder leaves the lease in place. An operator
-    # must confirm every disk user is idle before removing an abandoned lease.
-    lease.rmdir()
+    try:
+        yield lease
+    except BaseException:
+        if read_only:
+            lease.rmdir()
+        raise
+    else:
+        lease.rmdir()
 
 
 @contextmanager

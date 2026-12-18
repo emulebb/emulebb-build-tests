@@ -827,7 +827,7 @@ def main() -> None:
     clean_failure = None
     with ExitStack() as owned:
         if volume is not None:
-            owned.enter_context(mechanical_volume_lease(volume))
+            owned.enter_context(mechanical_volume_lease(volume, read_only=args.preflight))
         documents = {"media_receipt", "authority"} if compose else {"native_media_receipt"} if native else set()
         pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys - documents))}
         for key in documents:

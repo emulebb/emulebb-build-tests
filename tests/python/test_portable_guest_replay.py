@@ -71,7 +71,7 @@ def _pin(path, raw):
     return replay.Input(path, hashlib.sha256(raw).hexdigest())
 
 
-@pytest.mark.parametrize("fault", [None, "hosted", "writable", "other-volume", "wrong-package"])
+@pytest.mark.parametrize("fault", [None, "hosted", "writable", "other-volume", "wrong-package", "preflight-check"])
 def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(monkeypatch, tmp_path, fault):
     workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
     for directory in (workspace, output, volume):
@@ -109,6 +109,8 @@ def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(
 
     def report_preflight(args, *_args, **_options):
         assert args.preflight and (volume / LEASE_NAME).is_dir()
+        if fault == "preflight-check":
+            raise ValueError("Unreadable cold base")
         calls.append(args.target)
 
     monkeypatch.setattr(replay.Input, "verify", verify_under_lease)
@@ -117,6 +119,10 @@ def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(
         if fault is None:
             replay.main()
             assert calls == ["ppc64le"]
+        elif fault == "preflight-check":
+            with pytest.raises(ValueError, match="Unreadable cold base"):
+                replay.main()
+            assert calls == []
         else:
             with pytest.raises(SystemExit):
                 replay.main()
