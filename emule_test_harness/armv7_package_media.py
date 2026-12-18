@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 
 from .armv7_userspace_boot import _GUEST_INIT, _assemble, _package_pins, _smoke_dependency_pins, _storage_modules
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
@@ -149,21 +150,33 @@ def main() -> None:
                 or not args.local_profile_base):
             parser.error("Place local ARMv7 media on the selected mechanical volume outside sources")
         lease = mechanical_volume_lease(volume)
-    with lease:
-        pins = {}
-        for key in (flag.replace("-", "_") for flag in inputs):
-            selected = getattr(args, key)
-            if not args.hosted_scratch and selected and not any(
-                Path(selected[0]).resolve(strict=True).is_relative_to(root)
-                for root in ((volume,) if key in {"kernel", "local_profile_base"} else (volume, managed))
-            ):
-                raise ValueError("Put local ARMv7 capsule inputs on the selected volume or managed output")
-            pins[key] = Input.read(selected) if selected else None
-        proof = seal_capsule(
-            **pins, mode=args.mode, output=output, manifest_sha=args.manifest_sha256,
-            source=args.source_sha, harness=args.harness_sha, hosted=args.hosted_scratch,
-        )
-        _write_json(receipt, proof)
+    failure = None
+    with lease as leased_path:
+        try:
+            pins = {}
+            for key in (flag.replace("-", "_") for flag in inputs):
+                selected = getattr(args, key)
+                if not args.hosted_scratch and selected and not any(
+                    Path(selected[0]).resolve(strict=True).is_relative_to(root)
+                    for root in ((volume,) if key in {"kernel", "local_profile_base"} else (volume, managed))
+                ):
+                    raise ValueError("Put local ARMv7 capsule inputs on the selected volume or managed output")
+                pins[key] = Input.read(selected) if selected else None
+            with TemporaryDirectory(prefix="armv7-capsule-", dir=leased_path or output.parent) as directory:
+                staged = Path(directory) / output.name
+                proof = seal_capsule(
+                    **pins, mode=args.mode, output=staged, manifest_sha=args.manifest_sha256,
+                    source=args.source_sha, harness=args.harness_sha, hosted=args.hosted_scratch,
+                )
+                os.link(staged, output)
+            _write_json(receipt, proof)
+        except (OSError, RuntimeError, ValueError) as error:
+            # WHY: A rejected input or discarded private capsule leaves no guest or published disk artifact.
+            if output.exists():
+                raise
+            failure = error
+    if failure is not None:
+        raise failure
 
 
 if __name__ == "__main__":

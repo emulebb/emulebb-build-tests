@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -128,3 +129,48 @@ def test_guest_frames_the_raw_shared_report_without_rewriting_it(tmp_path, capsy
     emit(path)
     raw = capsys.readouterr().out.encode("ascii") + b"EMULEBB_GUEST_TEST_EXIT=0\nreboot: Power down\n"
     assert read_serial_evidence("armv7", raw)["guestReport"] == report
+
+
+@pytest.mark.parametrize("failure", [None, "bad-path", "partial-capsule"])
+def test_local_cli_publishes_complete_media_and_releases_rejected_lease(monkeypatch, tmp_path, failure):
+    workspace, managed, volume = (tmp_path / name for name in ("workspace", "managed", "volume"))
+    for directory in (workspace, managed, volume):
+        directory.mkdir()
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(media, "configured_volume", lambda **_: volume)
+    monkeypatch.setattr(media, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(media, "get_workspace_output_root", lambda: managed)
+    normal = _pin(managed / "input", b"verified")
+    disk = _pin(volume / "disk-input", b"verified disk input")
+    outside = _pin(workspace / "outside", b"unmanaged")
+    output, receipt = volume / "output.cpio", managed / "receipt.json"
+    args = ["armv7_package_media", "--mode", "full-smoke", "--source-sha", SOURCE, "--harness-sha", HARNESS,
+            "--manifest-sha256", "9" * 64, "--output", str(output), "--receipt", str(receipt)]
+    for flag in ("staged-packages", "lock", "signed-boot", "kernel", "storage-kernel", "smoke-dependencies",
+                 "smoke-dependency-lock", "package", "rust-git", "harness-git", "contract", "local-profile-base"):
+        pin = disk if flag in {"kernel", "local-profile-base"} else normal
+        if failure == "bad-path" and flag == "lock":
+            pin = outside
+        args.extend((f"--{flag}", str(pin.path), pin.digest))
+    monkeypatch.setattr(sys, "argv", args)
+    lease = volume / ".emulebb-guest-volume.lease"
+
+    def seal(**inputs):
+        assert failure != "bad-path"
+        staged = inputs["output"]
+        assert staged.is_relative_to(lease) and not output.exists()
+        staged.write_bytes(b"capsule")
+        if failure == "partial-capsule":
+            raise ValueError("broken fixture after capsule creation")
+        return {"status": "verified"}
+
+    monkeypatch.setattr(media, "seal_capsule", seal)
+    if failure:
+        with pytest.raises(ValueError, match="capsule inputs" if failure == "bad-path" else "broken fixture"):
+            media.main()
+        assert not output.exists() and not receipt.exists()
+    else:
+        media.main()
+        assert output.read_bytes() == b"capsule"
+        assert json.loads(receipt.read_bytes()) == {"status": "verified"}
+    assert not lease.exists()
