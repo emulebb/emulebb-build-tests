@@ -1,11 +1,13 @@
 """Check that standalone shutdown evidence requires the selected real request."""
 
+import hashlib
 import json
 import os
 import subprocess
 
 import pytest
 
+from emule_test_harness import rust_client, workspace_layout
 from emule_test_harness.script_modules import load_script_module
 
 
@@ -54,6 +56,37 @@ def test_running_settings_must_confirm_that_public_peer_services_are_disabled(mo
     network["ed2kEnabled"] = True
     with pytest.raises(RuntimeError, match="must keep automatic peer connections"):
         smoke.verify_network_profile("http://127.0.0.1", "synthetic")
+
+
+def test_explicit_contract_must_match_workspace_and_digest(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    contract = workspace / "openapi.yaml"
+    contract.write_bytes(b"openapi: 3.1.0\n")
+    digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+    assert smoke.verify_contract(contract, digest, workspace) == contract
+    with pytest.raises(ValueError, match="match its SHA-256 pin"):
+        smoke.verify_contract(contract, "0" * 64, workspace)
+    outside = tmp_path / "openapi.yaml"
+    outside.write_bytes(contract.read_bytes())
+    with pytest.raises(ValueError, match="match its SHA-256 pin"):
+        smoke.verify_contract(outside, digest, workspace)
+
+
+def test_verified_contract_does_not_resolve_companion_workspace(tmp_path, monkeypatch):
+    contract = tmp_path / "openapi.yaml"
+    contract.write_text("components:\n  schemas:\n    SettingsPartial:\n      type: object\n", encoding="utf-8")
+
+    def reject_layout_resolution():
+        pytest.fail("An explicit pinned schema should bypass companion workspace selection")
+
+    monkeypatch.setattr(workspace_layout, "resolve_rust_openapi_contract", reject_layout_resolution)
+    monkeypatch.setattr(rust_client.rust_metadata, "create_metadata_db", lambda source, database: database.touch())
+    monkeypatch.setattr(rust_client.rust_metadata, "edit_app_settings", lambda *args, **kwargs: None)
+    profile = tmp_path / "profile"
+    rust_client.write_rust_profile(profile, rust_repo=tmp_path, rest_addr="127.0.0.1", rest_port=0,
+                                   api_key="synthetic", openapi_contract=contract)
+    assert 'bind_addr = "127.0.0.1:0"' in (profile / rust_client.RUST_PROFILE_SETTINGS_FILE).read_text(encoding="utf-8")
 
 
 def test_launch_disjoins_the_session_and_all_three_terminal_streams(tmp_path, monkeypatch):

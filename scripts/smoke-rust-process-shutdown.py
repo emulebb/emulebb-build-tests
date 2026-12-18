@@ -107,12 +107,20 @@ def verify_shutdown_log(profile: Path, route: str) -> None:
         raise RuntimeError("The daemon must record teardown start and completion after shutdown") from error
 
 
-def run_case(executable: Path, source: Path, profile: Path, route: str) -> dict:
+def verify_contract(path: Path, digest: str, workspace: Path) -> Path:
+    contract = path.resolve(strict=True)
+    if (not contract.is_file() or not contract.is_relative_to(workspace)
+            or not re.fullmatch(r"[a-f0-9]{64}", digest) or file_sha256(contract) != digest):
+        raise ValueError("The explicit workspace OpenAPI contract must match its SHA-256 pin")
+    return contract
+
+
+def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_contract: Path | None) -> dict:
     key = secrets.token_hex(24)
     write_rust_profile(
         profile, rust_repo=source, rest_addr="127.0.0.1", rest_port=0, api_key=key,
         settings={"network.ed2kEnabled": False, "sharing.scanOnStartup": False},
-        local_only_discovery=True, replace_servers=True, kad_bootstrap_nodes=[],
+        local_only_discovery=True, replace_servers=True, kad_bootstrap_nodes=[], openapi_contract=openapi_contract,
     )
     listener = profile / LISTENER_RECEIPT
     if listener.exists() or (profile / "logs").exists():
@@ -158,6 +166,8 @@ def main() -> None:
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--rust-repo", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--openapi-contract", nargs=2, metavar=("PATH", "SHA256"),
+                        help="Use a pinned workspace OpenAPI source in a provisioned standalone session")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     workspace = get_required_emule_workspace_root().resolve(strict=True)
@@ -169,16 +179,27 @@ def main() -> None:
         parser.error("The selected daemon binary must match its explicit SHA-256")
     if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
         parser.error("Standalone shutdown smoke requires direct loopback REST access")
+    contract = contract_pin = None
+    if args.openapi_contract:
+        contract_path, contract_pin = args.openapi_contract
+        try:
+            contract = verify_contract(Path(contract_path), contract_pin, workspace)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     output.mkdir()
     routes = ("REST",) if os.name == "nt" else ("SIGTERM", "SIGINT")
     report = output / "result.json"
     result = {"schema": "emulebb.standalone-shutdown-smoke.v1", "status": "failed",
               "binarySha256": args.sha256, "cases": []}
+    if contract_pin is not None:
+        result["openapiContractSha256"] = contract_pin
     try:
         for route in routes:
-            result["cases"].append(run_case(binary, source, output / route, route))
+            result["cases"].append(run_case(binary, source, output / route, route, contract))
         if file_sha256(binary) != args.sha256:
             raise RuntimeError("Pinned daemon bytes changed during the standalone smoke")
+        if contract is not None and file_sha256(contract) != contract_pin:
+            raise RuntimeError("Pinned OpenAPI contract bytes changed during the standalone smoke")
         result["status"] = "passed"
     finally:
         with report.open("x", encoding="utf-8", newline="\n") as stream:

@@ -142,11 +142,13 @@ def write_rust_profile(
     kad_bootstrap_nodes: list[str] | None = None, local_only_discovery: bool = False,
     local_kad_seed: kad_nodes.BootstrapContact | None = None,
     use_system_route: bool = False,
+    openapi_contract: Path | None = None,
 ) -> None:
     """Prepare current canonical settings and separately owned discovery resources.
 
     Test profiles default to manual connection and disabled NAT. Explicit resets
     select product defaults. All supplied settings use current dotted product keys.
+    Standalone callers can supply a verified OpenAPI file without workspace selection.
     """
     from .rust_openapi_responses import validate_openapi_schema_component_payload
     from .workspace_layout import resolve_rust_openapi_contract
@@ -190,7 +192,7 @@ def write_rust_profile(
         for group in groups:
             branch = branch.setdefault(group, {})
         branch[leaf] = value
-    contract = resolve_rust_openapi_contract()
+    contract = openapi_contract if openapi_contract is not None else resolve_rust_openapi_contract()
     try:
         validate_openapi_schema_component_payload("SettingsPartial", partial, contract)
     except jsonschema.ValidationError as error:
