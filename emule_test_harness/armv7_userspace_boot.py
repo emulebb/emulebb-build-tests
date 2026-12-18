@@ -1,10 +1,11 @@
-"""Assemble and boot the signed Debian ARMv7 userspace without a disk or app."""
+"""Boot the signed Debian ARMv7 userspace and optionally prove writable storage."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 from io import BytesIO
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -16,13 +17,25 @@ import tarfile
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import MAX_CONSOLE_BYTES, _object, read_serial_evidence
-from .portable_guest_replay import GUESTS, Input, _pinned_document, _qemu_command, _require_idle_windows_qemu, _write_json
+from .portable_guest_replay import GUESTS, Input, _disk, _pinned_document, _qemu_command, _require_idle_windows_qemu, _write_json
 from .portable_initramfs_media import MAX_ENTRIES, MAX_NAME_BYTES, TRAILER, _new_header, _pad
 from .rust_local_ed2k import file_sha256
 
 
 LOCK_SHA256 = "3a5a99c3c1accf44d851ae64359f0557ea27c58040047ae0d4fa44e9e7f5e132"
 KERNEL_SHA256 = "1a5b58e752f586291644154ac97cfab4b9aa8236721b68c7fc675d15f746a66d"
+_KERNEL_RELEASE = "6.12.117+deb13-armmp"
+_STORAGE_PACKAGE_SHA256 = "5eaa6e3941a84c91e9327fa28c63ce39b18834481d1247295e2715ad60fe70ea"
+_STORAGE_MODULES = (
+    ("virtio_mmio", "drivers/virtio"),
+    ("virtio_blk", "drivers/block"),
+    ("dummy", "drivers/net"),
+    ("crc32c_generic", "crypto"),
+    ("crc16", "lib"),
+    ("mbcache", "fs"),
+    ("jbd2", "fs/jbd2"),
+    ("ext4", "fs/ext4"),
+)
 _GUEST_INIT = Path(__file__).resolve().parents[1] / "scripts" / "armv7-userspace-boot-init.py"
 
 
@@ -80,7 +93,46 @@ def _member_name(value: str) -> str:
     return name
 
 
-def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes) -> None:
+def _storage_modules(receipt: Input, lock: Input, kernel: Input) -> dict[str, bytes]:
+    staged, authority = (_pinned_document(item) for item in (receipt, lock))
+    package = staged.get("kernelPackage")
+    expected = {
+        "schema": "emulebb.armv7.storage-kernel/1", "scope": "signed-storage-kernel",
+        "status": "passed", "runtimeExecuted": False, "publicationEligible": False,
+        "kernelRelease": _KERNEL_RELEASE, "kernelSha256": kernel.digest,
+        "kernelBytes": kernel.path.stat().st_size, "packageIndexSha256": authority["indexSha256"],
+        "snapshot": authority["snapshot"], "inReleaseSha256": authority["inReleaseSha256"],
+    }
+    filename = f"debs/linux-image-{_KERNEL_RELEASE}_6.12.117-1_armhf.deb"
+    if (any(staged.get(key) != value for key, value in expected.items()) or not isinstance(package, dict)
+            or package.get("sha256") != _STORAGE_PACKAGE_SHA256
+            or package.get("bytes") != 56_780_732 or package.get("localFile") != filename):
+        raise ValueError("Select the matching signed ARMv7 storage kernel receipt")
+    deb = receipt.path.parent / filename
+    if deb.resolve(strict=True) != deb or deb.stat().st_size != package["bytes"] or file_sha256(deb) != package["sha256"]:
+        raise ValueError("Storage kernel package differs from the signed ARMv7 pin")
+
+    modules = {}
+    prefix = f"usr/lib/modules/{_KERNEL_RELEASE}/kernel"
+    with tarfile.open(fileobj=BytesIO(_package_tar(deb)), mode="r:*") as archive:
+        members = archive.getmembers()
+        for name, directory in _STORAGE_MODULES:
+            path = f"{prefix}/{directory}/{name}.ko.xz"
+            matches = [member for member in members if member.name.removeprefix("./") == path]
+            if len(matches) != 1 or not matches[0].isfile() or matches[0].size > 1024 * 1024:
+                raise ValueError(f"Expected one regular signed ARMv7 module: {name}")
+            with archive.extractfile(matches[0]) as stream:
+                with lzma.LZMAFile(stream) as compressed:
+                    elf = compressed.read(4 * 1024 * 1024 + 1)
+            if (len(elf) < 52 or len(elf) > 4 * 1024 * 1024 or elf[:7] != b"\x7fELF\x01\x01\x01"
+                    or elf[16:20] != b"\x01\x00\x28\x00"):
+                raise ValueError(f"Expected a signed ARM ELF32 kernel module: {name}")
+            modules[name] = elf
+    return modules
+
+
+def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
+              storage_modules: dict[str, bytes] | None = None) -> None:
     with output.open("xb") as archive:
         modes: dict[str, int] = {}
 
@@ -139,11 +191,13 @@ def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes) 
                 write(directory, stat.S_IFDIR | 0o755)
         write("dev/console", stat.S_IFCHR | 0o600, device=(5, 1))
         write("dev/null", stat.S_IFCHR | 0o666, device=(1, 3))
+        for order, (name, module) in enumerate((storage_modules or {}).items()):
+            write(f"emulebb-storage/{order:02d}-{name}.ko", stat.S_IFREG | 0o400, module)
         write("guest-proof", stat.S_IFREG | 0o755, init)
         _new_header(archive, len(modes) + 1, TRAILER, 0, 0)
 
 
-def _boot_evidence(console: bytes) -> dict:
+def _boot_evidence(console: bytes, *, storage: bool = False) -> dict:
     lifecycle = read_serial_evidence("armv7", console)
     found = re.findall(rb"^EMULEBB_ARMV7_USERSPACE ([^\r\n]{1,2048})\r?$", console, re.M)
     if lifecycle["guestExit"] != 0 or not lifecycle["shutdownMarker"] or len(found) != 1:
@@ -151,23 +205,30 @@ def _boot_evidence(console: bytes) -> dict:
     observation = _object(found[0])
     if (observation.get("machine") != "armv7l" or observation.get("pointerBits") != 32
             or observation.get("byteOrder") != "little" or observation.get("interfaces") != ["lo"]
-            or not re.fullmatch(r"6\.12\.117\+deb13-armmp", str(observation.get("kernel")))
+            or observation.get("kernel") != _KERNEL_RELEASE
             or not re.fullmatch(r"glibc 2\.41", str(observation.get("libc")))
             or not re.fullmatch(r"3\.13\.\d+", str(observation.get("python")))
             or not str(observation.get("git", "")).startswith("git version ")
             or not str(observation.get("readelf", "")).startswith("GNU readelf ")
             or "Zstandard CLI (32-bit)" not in str(observation.get("zstd", ""))):
         raise RuntimeError("ARMv7 boot did not prove the expected native Debian userspace")
+    expected_storage = {"modules": [name for name, _ in _STORAGE_MODULES], "filesystem": "ext4",
+                        "persistedAcrossRemount": True}
+    if (storage and observation.get("storage") != expected_storage) or (not storage and "storage" in observation):
+        raise RuntimeError("ARMv7 boot did not prove its requested storage mode")
     return {"serialSha256": lifecycle["serialSha256"], "guestShutdown": True, "userspace": observation}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("staged-packages", "lock", "signed-boot", "kernel", "qemu"):
-        parser.add_argument(f"--{key}", nargs=2, required=True, metavar=("PATH", "SHA256"))
+    for key in ("staged-packages", "lock", "signed-boot", "kernel", "qemu", "storage-kernel", "mke2fs"):
+        parser.add_argument(f"--{key}", nargs=2, required=key not in {"storage-kernel", "mke2fs"},
+                            metavar=("PATH", "SHA256"))
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
+    if (args.storage_kernel is None) != (args.mke2fs is None):
+        parser.error("Supply both the signed storage-kernel receipt and the pinned mke2fs formatter")
     work, output = args.work_dir.resolve(), args.output_dir.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
     managed = get_workspace_output_root().resolve(strict=True)
@@ -185,6 +246,10 @@ def main() -> None:
     qemu = Input.read(args.qemu)
     if qemu.path.stem != "qemu-system-arm":
         parser.error("Select the pinned ARM QEMU executable")
+    storage = Input.read(args.storage_kernel) if args.storage_kernel else None
+    formatter = Input.read(args.mke2fs) if args.mke2fs else None
+    if storage and (not storage.path.is_relative_to(managed) or formatter.path.stem != "mke2fs"):
+        parser.error("Select a managed storage receipt and the pinned mke2fs executable")
     admission_error = None
     with mechanical_volume_lease(volume):
         try:
@@ -192,6 +257,7 @@ def main() -> None:
                 raise ValueError("Place the ARMv7 kernel on the selected guest disk")
             kernel = Input.read(args.kernel)
             packages = _package_pins(receipt, lock, signed_boot, kernel)
+            modules = _storage_modules(storage, lock, kernel) if storage else None
             _require_idle_windows_qemu()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             admission_error = error
@@ -200,21 +266,33 @@ def main() -> None:
             output.mkdir()
             initrd_path = work / "userspace.cpio"
             init = _GUEST_INIT.read_bytes()
-            _assemble(initrd_path, packages, init)
+            _assemble(initrd_path, packages, init, modules)
             initrd = Input(initrd_path, file_sha256(initrd_path))
             console = output / "guest-console.log"
             pins = {"qemu": qemu, "kernel": kernel, "initrd": initrd}
+            command = _qemu_command("armv7", pins, None, console)
+            if formatter:
+                profile = work / "profile.raw"
+                with profile.open("xb") as disk:
+                    disk.truncate(64 * 1024 * 1024)
+                with (output / "mke2fs.log").open("xb") as log:
+                    subprocess.run([str(formatter.path), "-q", "-t", "ext4", "-F", "-L", "emulebb-armv7", str(profile)],
+                                   check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                command.extend(_disk(profile, "profile", GUESTS["armv7"].bus, boot=False, format_name="raw"))
             with (output / "qemu.log").open("xb") as log:
-                subprocess.run(_qemu_command("armv7", pins, None, console), check=True, stdin=subprocess.DEVNULL,
+                subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
                                stdout=log, stderr=subprocess.STDOUT, timeout=GUESTS["armv7"].deadline)
             with console.open("rb") as stream:
-                proof = _boot_evidence(stream.read(MAX_CONSOLE_BYTES + 1))
+                proof = _boot_evidence(stream.read(MAX_CONSOLE_BYTES + 1), storage=storage is not None)
             kernel.verify()
             initrd.verify()
             _write_json(output / "armv7-userspace-boot.json", {
                 "schema": "emulebb.armv7-userspace-boot/1", "status": "passed", "scope": "userspace-boot",
                 "publicationEligible": False, "runtimeExecuted": True, "packageSmokeExecuted": False,
-                "guestDiskAttached": False, "kernelModulesLoaded": False, "qemuSha256": qemu.digest,
+                "guestDiskAttached": storage is not None, "kernelModulesLoaded": storage is not None,
+                **({"storageKernelReceiptSha256": storage.digest, "storageFormatterSha256": formatter.digest}
+                   if storage else {}),
+                "qemuSha256": qemu.digest,
                 "kernelSha256": kernel.digest, "initramfsSha256": initrd.digest,
                 "guestInitSha256": hashlib.sha256(init).hexdigest(),
                 "packageLockSha256": lock.digest, "stagedPackagesReceiptSha256": receipt.digest,

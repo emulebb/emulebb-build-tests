@@ -4,6 +4,7 @@
 import ctypes
 import json
 import os
+from pathlib import Path
 import platform
 import socket
 import struct
@@ -17,6 +18,38 @@ def checked(operation, *arguments):
         raise OSError(code, os.strerror(code), operation.__name__)
 
 
+def storage_proof(libc, modules):
+    loaded = []
+    for module in sorted(modules.glob("*.ko")):
+        name = module.stem.split("-", 1)[1]
+        parameters = b"numdummies=0" if name == "dummy" else b""
+        with module.open("rb") as stream:
+            # Linux ARM EABI uses syscall 379 for finit_module.
+            checked(libc.syscall, ctypes.c_long(379), stream.fileno(), parameters, 0)
+        loaded.append(name)
+    mountpoint = Path("/run/emulebb-profile")
+    mountpoint.mkdir()
+    target = os.fsencode(mountpoint)
+    flags = 2 | 4 | 8  # nosuid, nodev, noexec
+    marker = mountpoint / "storage-probe"
+    payload = b"eMuleBB ARMv7 profile write proof\n"
+    checked(libc.mount, b"/dev/vda", target, b"ext4", ctypes.c_ulong(flags), None)
+    try:
+        with marker.open("xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        checked(libc.umount, target)
+    checked(libc.mount, b"/dev/vda", target, b"ext4", ctypes.c_ulong(flags | 1), None)
+    try:
+        if marker.read_bytes() != payload:
+            raise RuntimeError("ARMv7 storage write did not survive remount")
+    finally:
+        checked(libc.umount, target)
+    return {"modules": loaded, "filesystem": "ext4", "persistedAcrossRemount": True}
+
+
 def main():
     if os.getpid() != 1 or os.getuid() != 0 or platform.machine() != "armv7l":
         raise RuntimeError("ARMv7 witness must boot as Linux ARMv7 init")
@@ -25,6 +58,8 @@ def main():
     try:
         for filesystem, target in ((b"proc", b"/proc"), (b"sysfs", b"/sys"), (b"devtmpfs", b"/dev")):
             checked(libc.mount, filesystem, target, filesystem, ctypes.c_ulong(0), None)
+        modules = Path("/emulebb-storage")
+        storage = storage_proof(libc, modules) if modules.is_dir() else None
         observations = {
             "machine": platform.machine(), "kernel": platform.release(), "pointerBits": struct.calcsize("P") * 8,
             "byteOrder": sys.byteorder, "libc": os.confstr("CS_GNU_LIBC_VERSION"), "python": platform.python_version(),
@@ -33,6 +68,8 @@ def main():
             "readelf": subprocess.check_output(["/usr/bin/readelf", "--version"], text=True).splitlines()[0],
             "zstd": subprocess.check_output(["/usr/bin/zstd", "--version"], text=True).splitlines()[0],
         }
+        if storage:
+            observations["storage"] = storage
         print("EMULEBB_ARMV7_USERSPACE " + json.dumps(observations, sort_keys=True), flush=True)
         result = 0
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, IndexError) as error:

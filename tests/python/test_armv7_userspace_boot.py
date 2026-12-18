@@ -80,6 +80,14 @@ def test_refuses_staged_deb_with_changed_bytes(monkeypatch, tmp_path):
         boot._assemble(tmp_path / "guest.cpio", [(path, digest, size)], b"")
 
 
+def test_storage_modules_are_numbered_in_load_order(tmp_path):
+    path = tmp_path / "profile.cpio"
+    boot._assemble(path, [], b"", {"virtio": b"driver", "ext4": b"filesystem"})
+    entries = dict(_entries(path))
+    assert entries["emulebb-storage/00-virtio.ko"][1] == b"driver"
+    assert entries["emulebb-storage/01-ext4.ko"][1] == b"filesystem"
+
+
 def test_diskless_command_and_clean_boot_require_native_offline_runtime(tmp_path):
     pins = {key: boot.Input(tmp_path / key, "a" * 64) for key in ("qemu", "kernel", "initrd")}
     command = boot._qemu_command("armv7", pins, None, tmp_path / "serial")
@@ -96,3 +104,12 @@ def test_diskless_command_and_clean_boot_require_native_offline_runtime(tmp_path
         boot._boot_evidence(record)
     with pytest.raises(RuntimeError, match="expected native Debian userspace"):
         boot._boot_evidence(record.replace(b'["lo"]', b'["eth0", "lo"]') + poweroff)
+    with pytest.raises(RuntimeError, match="requested storage mode"):
+        boot._boot_evidence(record + poweroff, storage=True)
+    observation["storage"] = {"modules": [name for name, _ in boot._STORAGE_MODULES],
+                              "filesystem": "ext4", "persistedAcrossRemount": True}
+    storage_record = (b"EMULEBB_ARMV7_USERSPACE " + json.dumps(observation).encode()
+                      + b"\nEMULEBB_GUEST_TEST_EXIT=0\n" + poweroff)
+    assert boot._boot_evidence(storage_record, storage=True)["userspace"] == observation
+    with pytest.raises(RuntimeError, match="requested storage mode"):
+        boot._boot_evidence(storage_record)
