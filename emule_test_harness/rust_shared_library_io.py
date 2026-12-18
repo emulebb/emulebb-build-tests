@@ -1455,9 +1455,30 @@ def _read_post_restart_detail(native, base_url: str, path: str, deadline: float,
     return native._parallel_read(fetch, read_attempts, path=path)
 
 
+@dataclass
+class PayloadProgress:
+    """Credit only new present or verified bytes from the admitted payload."""
+
+    size: int
+    started: float = field(default_factory=lambda: time.monotonic())
+    last_progress: float | None = None
+    high_water: dict[str, int] = field(default_factory=dict)
+
+    def observe(self, observed: dict[str, object]) -> None:
+        for key in ("presentBytes", "verifiedBytes"):
+            value = observed.get(key)
+            if type(value) is int and self.high_water.get(key, 0) < value <= self.size:
+                self.high_water[key] = value
+                self.last_progress = time.monotonic()
+
+    def credited_seconds(self) -> float:
+        return 0.0 if self.last_progress is None else self.last_progress - self.started
+
+
 def verify_coupled_watcher(
     *, run_root: Path, watch_root: Path, profile_dir: Path,
     observe: Callable[[], dict[str, object]], timeout_seconds: float,
+    payload_progress: PayloadProgress | None = None,
 ) -> dict[str, object]:
     """Witness a watched file's durable admission and removal during the transfer."""
     deadline = time.monotonic() + timeout_seconds
@@ -1470,11 +1491,15 @@ def verify_coupled_watcher(
     key = _normalized_path_key(probe)
     staged.write_bytes(b"foundation coupled watcher evidence\n" * 1024)
     before = observe()
+    if payload_progress is not None:
+        payload_progress.observe(before)
     staged.replace(probe)
     try:
         def admitted_with_progress() -> dict[str, object] | None:
             row = _watcher_database_rows(profile_dir).get(key)
             progress = observe()
+            if payload_progress is not None:
+                payload_progress.observe(progress)
             if (row and row["completed"] == 1 and row["md4Acquired"] == 1
                     and row["aichAcquired"] == 1
                     and progress["verifiedBytes"] > before["verifiedBytes"]):
@@ -1485,12 +1510,14 @@ def verify_coupled_watcher(
             admitted_with_progress, timeout_seconds=max(0, deadline - time.monotonic()),
             interval_seconds=0.5, description="watched-file admission during verified transfer progress",
             retry_exceptions=(sqlite3.OperationalError,),
+            **({"extend_seconds": payload_progress.credited_seconds} if payload_progress is not None else {}),
         )
     finally:
         probe.unlink(missing_ok=True)
     rust_local_ed2k.wait_for(
         lambda: True if key not in _watcher_database_rows(profile_dir) else None,
-        timeout_seconds=max(0, deadline - time.monotonic()), interval_seconds=0.5,
+        timeout_seconds=(timeout_seconds if payload_progress is not None else max(0, deadline - time.monotonic())),
+        interval_seconds=0.5,
         description="watched-file removal without an explicit scan",
         retry_exceptions=(sqlite3.OperationalError,),
     )
@@ -1511,6 +1538,7 @@ def run_coupled_reload(
     low_resource_restart: Callable[..., tuple] | None = None,
     retained_expected: dict[str, int] | None = None,
     low_disk_transfer: Callable[[str, int], None] | None = None,
+    productive_guest: bool = False,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1518,9 +1546,13 @@ def run_coupled_reload(
     remains known after explicit removal; baseline jobs and library copies do not
     change. Failure evidence is updated in the caller-owned report throughout.
     """
+    if productive_guest and (low_resource_restart is None or watch_root is None):
+        raise ValueError("Guest progress credit requires the bounded watcher and partial restart workload")
     native = _native_transfer_harness()
     base_url = client.base_url.removesuffix("/api/v1")
-    deadline = time.monotonic() + float(reload_args["timeout_seconds"])
+    # The native guest's phases have their own I/O and progress bounds.
+    # A preceding productive phase must not consume the next phase's allowance.
+    deadline = math.inf if productive_guest else time.monotonic() + float(reload_args["timeout_seconds"])
     source_process = source_client = source_sampler = None
     upload_poller = None
     read_attempts: list[dict] = []
@@ -1614,9 +1646,20 @@ def run_coupled_reload(
         if kad_publications is not None:
             client.request("POST", "/kad/operations/start", {})
             evidence["kadReadiness"] = kad_publications.prove_ready()
+        source_scan = InitialScanBudget(time.monotonic(), 1, payload["sizeBytes"]) if productive_guest else None
+
+        def credit_source_scan() -> float:
+            assert source_scan is not None
+            scan = source_client.request("GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+            source_scan.observe(compact_progress(scan), time.monotonic())
+            return source_scan.credited_seconds
+
+        if source_scan is not None:
+            evidence["sourceScanHighWater"] = source_scan.high_water
         published = rust_local_ed2k.publish_shared_tree(
             source_client.base_url.removesuffix("/api/v1"), API_KEY,
             root=payload_path.parent, file_name=payload_path.name, timeout_seconds=min(120, remaining()),
+            **({"observe_pending": credit_source_scan} if source_scan is not None else {}),
         )["sharedFiles"]["matched"]
         file_hash = published["hash"]
         admission = native.request_json(base_url, "POST", "/api/v1/downloads", API_KEY,
@@ -1728,9 +1771,13 @@ def run_coupled_reload(
             description="coupled payload byte progress before scan", retry_exceptions=(),
         )
         if watch_root is not None:
+            watch_progress = PayloadProgress(payload["sizeBytes"]) if productive_guest else None
+            if watch_progress is not None:
+                evidence["watcherPayloadHighWater"] = watch_progress.high_water
             evidence["watcherDuringPayload"] = verify_coupled_watcher(
                 run_root=run_root, watch_root=watch_root, profile_dir=profile_dir,
                 observe=lambda: observe({}), timeout_seconds=min(40, remaining()),
+                **({"payload_progress": watch_progress} if watch_progress is not None else {}),
             )
         changed = {}
         if low_resource_restart is not None:
@@ -1748,6 +1795,9 @@ def run_coupled_reload(
                                          "poll_seconds": coupled_poll_seconds}, observe=observe)
             evidence["mutationScan"] = changed
         completion_deadline = min(deadline, time.monotonic() + 300)
+        completion_progress = PayloadProgress(payload["sizeBytes"]) if productive_guest else None
+        if completion_progress is not None:
+            evidence["completionPayloadHighWater"] = completion_progress.high_water
         completion_poll_seconds = 0.5
         detail_observation = None
         path = f"/downloads/{job_id}"
@@ -1758,22 +1808,27 @@ def run_coupled_reload(
         def completion_probe() -> bool | None:
             detail = None
             if detail_observation is not None:
+                request_deadline = completion_deadline + (completion_progress.credited_seconds() if completion_progress else 0)
                 try:
-                    detail = _read_post_restart_detail(native, base_url, path, completion_deadline,
+                    detail = _read_post_restart_detail(native, base_url, path, request_deadline,
                                                        read_attempts, detail_observation)
                 except TimeoutError as error:
                     # This one read can time out while delivery is still committing.
-                    if completion_deadline - time.monotonic() <= completion_poll_seconds:
+                    if request_deadline - time.monotonic() <= completion_poll_seconds:
                         raise rust_local_ed2k.WaitDeadlineExceeded(
                             "Post-restart download detail deadline expired after a transport timeout"
                         ) from error
                     return None
-            return True if observe({}, detail=detail)["state"] == "completed" else None
+            observed = observe({}, detail=detail)
+            if completion_progress is not None:
+                completion_progress.observe(observed)
+            return True if observed["state"] == "completed" else None
 
         rust_local_ed2k.wait_for(
             completion_probe,
             timeout_seconds=min(300, remaining()), interval_seconds=completion_poll_seconds,
             description="coupled payload completion after scan", retry_exceptions=(),
+            **({"extend_seconds": completion_progress.credited_seconds} if completion_progress is not None else {}),
         )
         delivered = rust_local_ed2k.wait_for_download_completed(
             base_url, API_KEY, job_id, expected_hash=file_hash, expected_size=payload["sizeBytes"],
@@ -5323,10 +5378,19 @@ def run_low_resource_campaign(
         if not result["retainedDownloadFixture"]["ok"]:
             raise RuntimeError("Low-resource retained fixture differed from its profile")
         client.request("POST", "/library/roots", {"path": str(paths.fixture_root), "watchEnabled": True})
-        initial = wait_for_reload(
-            label="lowResourceInitial", client=client, process=process, sampler=sampler,
-            disk_counter_key=None, expected_scanned=files, timeout_seconds=180, poll_seconds=0.5,
-        )
+        guest_scan = InitialScanBudget(time.monotonic(), files, spec.total_bytes) if guest_fixture_target else None
+        try:
+            initial = wait_for_reload(
+                label="lowResourceInitial", client=client, process=process, sampler=sampler,
+                disk_counter_key=None, expected_scanned=files, poll_seconds=0.5,
+                timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS if guest_scan else 180, initial_budget=guest_scan,
+            )
+        finally:
+            if guest_scan is not None:
+                result["initialScanProgress"] = {
+                    "idleLimitSeconds": INITIAL_SCAN_NO_PROGRESS_SECONDS, "highWater": guest_scan.high_water,
+                    "creditedSeconds": round(guest_scan.credited_seconds, 3),
+                }
         result["initialCatalog"] = initial["sharedFilesTotal"]
         if initial["sharedFilesTotal"] != files:
             raise RuntimeError("Low-resource shared catalog differed from its profile")
@@ -5339,6 +5403,7 @@ def run_low_resource_campaign(
             require_hashing_overlap=False, watch_root=paths.fixture_root if result["gate"] else None,
             low_resource_restart=restart, retained_expected=expected,
             low_disk_transfer=prove_low_disk if result["gate"] else None,
+            **({"productive_guest": True} if guest_fixture_target else {}),
         )
         stage("sustained-rest")
         while True:
@@ -5347,10 +5412,10 @@ def run_low_resource_campaign(
             sampler.maybe_sample()
             sustained_samples += 1
             elapsed = time.monotonic() - started
-            if elapsed >= duration:
+            if elapsed >= duration and (guest_fixture_target is None or sustained_samples >= 2):
                 break
             print(f"{profile}: {elapsed:.0f}/{duration}s, REST and library paging responding", file=sys.stderr, flush=True)
-            time.sleep(min(15, duration - elapsed))
+            time.sleep(min(15, duration - elapsed) if elapsed < duration else 15)
         stage("shutdown")
         result["observationSeconds"] = elapsed
         result["sustainedRestSamples"] = sustained_samples

@@ -531,6 +531,50 @@ def test_coupled_watcher_requires_durable_admission_and_cleans_up(
     assert not probe.exists()
 
 
+@pytest.mark.parametrize("mode", ["productive", "stalled", "invalid-bytes", "rest-error"])
+def test_armv7_watcher_only_credits_admitted_payload_progress(tmp_path, monkeypatch, mode):
+    now = 0.0
+    watch = tmp_path / "watched"
+    watch.mkdir()
+    probe = watch / "_watcher-probe-v2" / "watch-probe-coupled.bin"
+    key = subject._normalized_path_key(probe)
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def observe():
+        if mode == "rest-error" and now >= 1:
+            raise ConnectionError("REST unavailable")
+        present = int(now * 10)
+        if mode == "stalled":
+            present = min(5, present)
+        elif mode == "invalid-bytes":
+            present += 1000
+        return {"presentBytes": present, "verifiedBytes": 1 if now >= 4 else 0}
+
+    def rows(_profile):
+        return {key: {"completed": 1, "md4Acquired": 1, "aichAcquired": 1}} if probe.exists() and now >= 4 else {}
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    monkeypatch.setattr(subject, "_watcher_database_rows", rows)
+    progress = subject.PayloadProgress(100)
+    args = dict(run_root=tmp_path, watch_root=watch, profile_dir=tmp_path, observe=observe,
+                timeout_seconds=2, payload_progress=progress)
+    if mode == "productive":
+        assert subject.verify_coupled_watcher(**args)["verifiedBytesAfter"] == 1
+        assert now == 4
+    elif mode == "rest-error":
+        with pytest.raises(ConnectionError, match="REST unavailable"):
+            subject.verify_coupled_watcher(**args)
+    else:
+        with pytest.raises(subject.rust_local_ed2k.WaitDeadlineExceeded, match="watched-file admission"):
+            subject.verify_coupled_watcher(**args)
+        assert now < 4
+    assert not probe.exists()
+
+
 def cgroup_files(tmp_path):
     import os
 
