@@ -31,6 +31,8 @@ def test_replay_uses_machine_specific_devices_and_offline_network(target, argume
     assert expected_devices <= set(command)
     assert any("fresh,,overlay" in argument for argument in command)
     assert "-no-reboot" in command
+    assert command[command.index("-display") + 1] == "none"
+    assert command[command.index("-vga") + 1] == "none"
 
 
 def test_compose_attaches_two_read_only_discs_with_restricted_uefi_boot(tmp_path):
@@ -42,6 +44,8 @@ def test_compose_attaches_two_read_only_discs_with_restricted_uefi_boot(tmp_path
     assert "scsi-cd,drive=runtime,bus=fixture-scsi.0,scsi-id=1" in command
     drives = [argument for argument in command if "media=cdrom" in argument]
     assert len(drives) == 2 and all("readonly=on" in drive and ",,image" in drive for drive in drives)
+    assert command[command.index("-display") + 1] == "none"
+    assert command[command.index("-vga") + 1] == "none"
     assert command[command.index("-nic") + 1] == f"user,restrict=on,model=virtio-net-pci,mac={replay.MAC},ipv6=off"
     assert not any("hostfwd" in option or "drive=profile" in option for option in command)
 
@@ -59,6 +63,8 @@ def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_d
     assert command[command.index("-accel") + 1] == expected_accelerator
     assert command[command.index("-cpu") + 1] == cpu
     assert command[command.index("-machine") + 1] == machine
+    assert command[command.index("-display") + 1] == "none"
+    assert command[command.index("-vga") + 1] == "none"
     assert "virtio-blk-pci,drive=profile,serial=emulebb-profile" in command
     assert "virtio-blk-pci,drive=package-return,serial=emulebb-pkg-return" in command
     assert "user,id=guest-net,restrict=on" in command

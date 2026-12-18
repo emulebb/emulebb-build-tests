@@ -1,4 +1,5 @@
 from copy import deepcopy
+import errno
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
@@ -135,3 +136,54 @@ def test_worker_joins_leaf_before_private_namespace_and_drops_privileges(monkeyp
         ("groups", []), ("gid", uid), ("uid", uid),
         ("prctl", admission._PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
     ]
+
+
+@pytest.mark.parametrize("fault", [None, "short", "scope", "oom", "watcher", "archive", "same-job"])
+def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_report, fault):
+    media = {"sourceSha": "a" * 40, "harnessSha": "b" * 40, "packageSha256": "c" * 64,
+             "manifestSha256": "d" * 64, "sbomSha256": "e" * 64}
+    worker = worker_report["kernelBudget"]
+    transfer = {
+        "ok": True, "libraryPaging": {"completedTraversals": 2},
+        "watcherDuringPayload": {"watcherRemovalVerified": True, "verifiedBytesBefore": 1, "verifiedBytesAfter": 2},
+        "partialBeforeRestart": {"downloadId": "fixture"}, "partialAfterRestart": {"downloadId": "fixture"},
+        "payloadSha256": "f" * 64, "delivery": {"state": "completed", "ownership": "owned", "verifiedSha256": "f" * 64},
+    }
+    report = {
+        **media, "schema": admission.REGRESSION_SCHEMA, "status": "passed", "guestMachine": "armv7l",
+        "profile": admission.REGRESSION_MODE, "publicationEligible": False, "packageSmokeExecuted": False,
+        "mixedWorkloadExecuted": True, "workerExit": 0, "supervisorOomEvents": {"oom": 0, "oom_kill": 0, "oom_group_kill": 0},
+        "campaign": {
+            "status": "passed", "acceptance": {"ok": True}, "firstBlocker": None, "profile": admission.REGRESSION_MODE,
+            "target": "armv7-unknown-linux-gnueabihf", "sourceSha": media["sourceSha"], "archiveSha256": media["packageSha256"],
+            "capacityTarget": {"libraryFiles": 1000, "memoryBytes": 268435456, "retainedJobs": 1000, "incompleteJobs": 20,
+                               "observationSeconds": 1800},
+            "initialCatalog": 1000, "retainedDownloadFixture": {"ok": True}, "retainedAfterLowDisk": {"ok": True},
+            "observationSeconds": 1800.01, "sustainedRestSamples": 100, "receiverShutdown": {"method": "rest", "exitCode": 0},
+            "kernelResourceBudget": {"before": worker, "after": deepcopy(worker), "ok": True,
+                                     "checks": {"sameScope": True, "limitsUnchanged": True, "noOomEvents": True},
+                                     "cpuThrottlingDelta": worker["cpuThrottling"]},
+            "transfer": transfer,
+            "boundedFilesystem": {"before": {"totalBytes": 4194304, "totalInodes": 64}, "pressureErrno": errno.ENOSPC,
+                                  "exhausted": {"availableInodes": 0}, "recovered": True,
+                                  "delivery": {"reusedJob": True, "sha256": "1" * 64}, "expectedSha256": "1" * 64},
+        },
+    }
+    campaign = report["campaign"]
+    if fault == "short":
+        campaign["observationSeconds"] = 1799.9
+    elif fault == "scope":
+        campaign["kernelResourceBudget"]["after"]["scopeIdentity"] = [2, 3]
+    elif fault == "oom":
+        report["supervisorOomEvents"]["oom_kill"] = 1
+    elif fault == "watcher":
+        transfer["watcherDuringPayload"]["verifiedBytesAfter"] = 1
+    elif fault == "archive":
+        report["packageSha256"] = "2" * 64
+    elif fault == "same-job":
+        campaign["boundedFilesystem"]["delivery"]["reusedJob"] = False
+    if fault:
+        with pytest.raises(ValueError, match="ARMv7"):
+            admission.require_regression(report, media)
+    else:
+        admission.require_regression(report, media)

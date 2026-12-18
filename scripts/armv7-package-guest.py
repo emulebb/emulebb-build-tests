@@ -1,6 +1,7 @@
 #!/usr/bin/python3.13
 """Run native package smoke from a sealed signed Debian guest."""
 
+import argparse
 import base64
 import ctypes
 import gzip
@@ -11,6 +12,7 @@ from pathlib import Path
 import platform
 import runpy
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -24,6 +26,8 @@ _OUTPUT = WORK / "output"
 _SCRATCH = _OUTPUT / "scratch"
 _REPORT = _OUTPUT / "smoke.json"
 _FAILURE_REPORT = _OUTPUT / "smoke-failure.json"
+_REGRESSION = "regression-256"
+_REGRESSION_REPORTS = _OUTPUT / "regression"
 _GID, _UID = 1235, 1234
 _FIXTURE_IP = "192.0.2.2"
 _PORTS = {
@@ -38,7 +42,7 @@ _EXIT_MARKERS = {"i686": "EMULEBB_I686_ARTIFACT_PROBE_EXIT", "ppc64le": "EMULEBB
 def _inputs():
     pins = json.loads((MEDIA / "inputs.json").read_bytes())
     target = pins.get("target", "armv7")
-    if (target not in _PORTS or pins["mode"] not in {"profile-preflight", "full-smoke"}
+    if (target not in _PORTS or pins["mode"] not in {"profile-preflight", "full-smoke", _REGRESSION}
             or (target != "armv7" and pins["mode"] != "full-smoke")):
         raise ValueError("Unexpected native package fixture scope")
     for name, digest in pins["files"].items():
@@ -139,6 +143,8 @@ def _worker():
     smoke = harness / "scripts/smoke-rust-release-package.py"
     if pins["mode"] == "profile-preflight":
         _profile_preflight(smoke, rust, _SCRATCH, pins)
+    elif pins["mode"] == _REGRESSION:
+        _run_regression(pins, rust, harness)
     else:
         command = [
             sys.executable, "-B", str(smoke), "--target-os", "linux", "--platform", target, "--linux-libc", "gnu",
@@ -151,6 +157,62 @@ def _worker():
         if target == "armv7":
             command.append("--armv7-delivery-diagnostics")
         subprocess.run(command, check=True)
+
+
+def _run_regression(pins, rust, harness):
+    sys.path.insert(0, str(harness))
+    from emule_test_harness.armv7_resource_admission import REGRESSION_BUDGET
+    from emule_test_harness.rust_shared_library_io import run_container_campaign
+
+    if (pins["resourceBudget"] != REGRESSION_BUDGET or [name for _, name in socket.if_nameindex()] != ["lo"]
+            or not os.statvfs("/sys/fs/cgroup").f_flag & os.ST_RDONLY
+            or "NoNewPrivs:\t1" not in Path("/proc/self/status").read_text(encoding="ascii").splitlines()):
+        raise RuntimeError("ARMv7 regression requires the isolated private nonroot resource environment")
+    archive, = (MEDIA / "release").glob("*.tar.zst")
+    native = _OUTPUT / "regression-native"
+    native.mkdir()
+    result = run_container_campaign(argparse.Namespace(
+        resource_profile=_REGRESSION, target="armv7-unknown-linux-gnueabihf",
+        larger_host=False, hosted_disk_preflight=False, persistence_policy=None,
+        native_root=native, report_root=_REGRESSION_REPORTS, archive=archive, rust_repo=rust,
+        source_sha=pins["sourceSha"], version=pins["version"],
+    ), armv7_guest=True)
+    if result["status"] != "passed":
+        raise RuntimeError(f"ARMv7 regression failed at {result['firstBlocker']}")
+
+
+def _supervise_regression(command, env, libc, pins):
+    sys.path.insert(0, str(MEDIA / "budget"))
+    from emule_test_harness import armv7_resource_admission as budget
+
+    leaf = budget.prepare_guest_budget(libc)
+    worker = subprocess.run(command, cwd=_WORKSPACE, env=env, check=False,
+                            preexec_fn=lambda: budget.enter_guest_budget(libc, leaf, uid=_UID, gid=_GID))
+    observed = _REGRESSION_REPORTS / "container-result.json"
+    campaign = {}
+    if observed.exists() and stat.S_ISREG(observed.lstat().st_mode):
+        with observed.open("rb") as stream:
+            raw = stream.read(1024**2 + 1)
+        if 0 < len(raw) <= 1024**2:
+            campaign = json.loads(raw)
+    events = budget.guest_oom_events(leaf)
+    passed = worker.returncode == 0 and not any(events.values()) and campaign.get("status") == "passed"
+    report = {key: pins[key] for key in ("sourceSha", "harnessSha", "packageSha256", "manifestSha256", "sbomSha256")}
+    report.update(schema=budget.REGRESSION_SCHEMA, status="passed" if passed else "failed", guestMachine="armv7l",
+                  profile=_REGRESSION, publicationEligible=False, packageSmokeExecuted=False,
+                  mixedWorkloadExecuted=passed, campaign=campaign, supervisorOomEvents=events,
+                  workerExit=worker.returncode)
+    if passed:
+        try:
+            budget.require_regression(report, pins)
+        except ValueError:
+            report.update(status="failed", mixedWorkloadExecuted=False, failure="incomplete-evidence")
+            passed = False
+    with _REPORT.open("x", encoding="ascii") as stream:
+        json.dump(report, stream, sort_keys=True)
+    _emit(_REPORT)
+    if not passed:
+        raise RuntimeError(f"ARMv7 regression worker did not qualify, exit={worker.returncode}, oom={events}")
 
 
 def _drop_worker_privileges():
@@ -181,7 +243,8 @@ def _main():
     result = 1
     exit_marker = _EXIT_MARKERS.get(machine, "EMULEBB_GUEST_TEST_EXIT")
     try:
-        target = _inputs().get("target", "armv7")
+        pins = _inputs()
+        target = pins.get("target", "armv7")
         expected_machine, expected_pointer_bytes, module_syscall = _PORTS[target]
         if (machine, pointer_bytes) != (expected_machine, expected_pointer_bytes):
             raise RuntimeError(f"{target} package witness does not match the booted guest ABI")
@@ -199,15 +262,18 @@ def _main():
         checked(libc.mount, b"/dev/vda", mountpoint, b"ext4", ctypes.c_ulong(2 | 4), None)  # nosuid,nodev
         try:
             env = _provision_worker_environment()
-            try:
-                subprocess.run([sys.executable, "-B", __file__, "--worker"], cwd=_WORKSPACE, env=env,
-                               preexec_fn=_drop_worker_privileges, check=True)
-            except subprocess.CalledProcessError:
-                if _FAILURE_REPORT.is_file():
-                    _emit(_FAILURE_REPORT, target)
-                raise
+            command = [sys.executable, "-B", __file__, "--worker"]
+            if pins["mode"] == _REGRESSION:
+                _supervise_regression(command, env, libc, pins)
             else:
-                _emit(_REPORT, target)
+                try:
+                    subprocess.run(command, cwd=_WORKSPACE, env=env, preexec_fn=_drop_worker_privileges, check=True)
+                except subprocess.CalledProcessError:
+                    if _FAILURE_REPORT.is_file():
+                        _emit(_FAILURE_REPORT, target)
+                    raise
+                else:
+                    _emit(_REPORT, target)
         finally:
             checked(libc.umount, mountpoint)
         result = 0

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import platform
@@ -16,10 +18,15 @@ from .rust_cgroup_budget import CPU_THROTTLE_COUNTERS, matches_target, sample_bu
 SCHEMA = "emulebb.armv7-resource-admission/1"
 MEDIA_SCOPE = "armv7-resource-admission"
 GUEST_ENTRYPOINT = "armv7-resource-admission.pyz"
+REGRESSION_MODE = "regression-256"
+REGRESSION_SCHEMA = "emulebb.armv7-resource-regression/1"
+REGRESSION_SECONDS = 1800
 MEMORY_BYTES = 256 * 1024**2
 CPU_PERIOD_MICROS = 100_000
 LOW_DISK_BYTES = 4 * 1024**2
 LOW_DISK_INODES = 64
+REGRESSION_BUDGET = {"memoryMaxBytes": MEMORY_BYTES, "swapMaxBytes": 0, "cpuQuotaMicros": CPU_PERIOD_MICROS,
+                     "cpuPeriodMicros": CPU_PERIOD_MICROS, "observationSeconds": REGRESSION_SECONDS}
 WORKER_ID = 65534
 _CGROUP = Path("/sys/fs/cgroup")
 _LOW_DISK = Path("/emulebb-low-disk")
@@ -101,7 +108,8 @@ def _observe_worker() -> dict:
     return report
 
 
-def _worker(libc, leaf: Path) -> dict:
+def enter_guest_budget(libc, leaf: Path, *, uid: int, gid: int) -> None:
+    """Put the calling process and its descendants in the private guest budget."""
     # WHY: A cgroup namespace root is fixed at unshare time. Join the leaf first,
     # then remount cgroup2 so the shared sampler sees that root and its own PID.
     (leaf / "cgroup.procs").write_text("0", encoding="ascii")
@@ -113,10 +121,27 @@ def _worker(libc, leaf: Path) -> dict:
     _mount(libc, b"tmpfs", _LOW_DISK, flags=_MS_NOSUID | _MS_NODEV | _MS_NOEXEC,
            options=b"size=4m,nr_inodes=64,mode=1777")
     os.setgroups([])
-    os.setgid(WORKER_ID)
-    os.setuid(WORKER_ID)
+    os.setgid(gid)
+    os.setuid(uid)
     _checked(libc.prctl, _PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+
+
+def _worker(libc, leaf: Path) -> dict:
+    enter_guest_budget(libc, leaf, uid=WORKER_ID, gid=WORKER_ID)
     return _observe_worker()
+
+
+def prepare_guest_budget(libc) -> Path:
+    """Mount a clean cgroup hierarchy in the disposable ARMv7 guest."""
+    if not Path("/proc/self/cgroup").is_file() or not _CGROUP.is_dir() or _CGROUP.is_mount():
+        raise RuntimeError("ARMv7 resource proof needs procfs and a fresh cgroup2 mountpoint")
+    _mount(libc, b"cgroup2", _CGROUP, flags=_MS_NOSUID | _MS_NODEV | _MS_NOEXEC)
+    return _configure_leaf(_CGROUP)
+
+
+def guest_oom_events(leaf: Path) -> dict[str, int]:
+    events = dict(line.split() for line in (leaf / "memory.events").read_text(encoding="ascii").splitlines())
+    return {key: int(events[key]) for key in ("oom", "oom_kill", "oom_group_kill")}
 
 
 def run_admission() -> dict:
@@ -127,11 +152,8 @@ def run_admission() -> dict:
     """
     if sys.platform != "linux" or platform.machine() != "armv7l" or os.getpid() != 1 or os.getuid() != 0:
         raise RuntimeError("ARMv7 admission requires the disposable Linux guest init process")
-    if not Path("/proc/self/cgroup").is_file() or not _CGROUP.is_dir() or _CGROUP.is_mount():
-        raise RuntimeError("ARMv7 admission needs procfs and a fresh cgroup2 mountpoint")
     libc = ctypes.CDLL(None, use_errno=True)
-    _mount(libc, b"cgroup2", _CGROUP, flags=_MS_NOSUID | _MS_NODEV | _MS_NOEXEC)
-    leaf = _configure_leaf(_CGROUP)
+    leaf = prepare_guest_budget(libc)
     with TemporaryFile() as output:
         worker = os.fork()
         if worker == 0:
@@ -154,8 +176,7 @@ def run_admission() -> dict:
     report = json.loads(raw)
     _check_worker_report(report)
     # WHY: The uncapped supervisor can still see a killed child's counters.
-    events = dict(line.split() for line in (leaf / "memory.events").read_text(encoding="ascii").splitlines())
-    if any(int(events[key]) for key in ("oom", "oom_kill", "oom_group_kill")):
+    if any(guest_oom_events(leaf).values()):
         raise RuntimeError("ARMv7 admission cgroup recorded an OOM")
     return {"schema": SCHEMA, "status": "passed", "guestMachine": "armv7l", "publicationEligible": False,
             "mixedWorkloadExecuted": False, "worker": report}
@@ -174,3 +195,61 @@ def require_admission(report: dict | None, *, source: str, harness: str, package
         _check_worker_report(report["worker"])
     except (KeyError, TypeError, RuntimeError, ValueError) as error:
         raise ValueError("Invalid ARMv7 worker capability evidence") from error
+
+
+def require_regression(report: dict | None, media: dict) -> None:
+    """Require the distinct 30-minute workload proof, independent of boot success."""
+    if not isinstance(report, dict) or not all(report.get(key) == media[key] for key in (
+        "sourceSha", "harnessSha", "packageSha256", "manifestSha256", "sbomSha256",
+    )):
+        raise ValueError("ARMv7 regression receipt differs from the selected sealed archive")
+    expected = {
+        "schema": REGRESSION_SCHEMA, "status": "passed", "guestMachine": "armv7l",
+        "profile": REGRESSION_MODE, "workerExit": 0,
+        "supervisorOomEvents": {"oom": 0, "oom_kill": 0, "oom_group_kill": 0},
+    }
+    if (any(report.get(key) != value for key, value in expected.items())
+            or report.get("publicationEligible") is not False or report.get("packageSmokeExecuted") is not False
+            or report.get("mixedWorkloadExecuted") is not True):
+        raise ValueError("ARMv7 regression did not complete within the selected resource profile")
+    try:
+        campaign = report["campaign"]
+        kernel = campaign["kernelResourceBudget"]
+        before, after = kernel["before"], kernel["after"]
+        transfer = campaign["transfer"]
+        watcher = transfer["watcherDuringPayload"]
+        disk = campaign["boundedFilesystem"]
+        if (campaign["status"] != "passed" or campaign["acceptance"]["ok"] is not True
+                or campaign["firstBlocker"] is not None or campaign["profile"] != REGRESSION_MODE
+                or campaign["target"] != "armv7-unknown-linux-gnueabihf"
+                or (campaign["sourceSha"], campaign["archiveSha256"]) != (media["sourceSha"], media["packageSha256"])
+                or campaign["capacityTarget"] != {"libraryFiles": 1000, "memoryBytes": MEMORY_BYTES,
+                                                  "retainedJobs": 1000, "incompleteJobs": 20,
+                                                  "observationSeconds": REGRESSION_SECONDS}
+                or campaign["initialCatalog"] != 1000 or campaign["retainedDownloadFixture"]["ok"] is not True
+                or campaign["retainedAfterLowDisk"]["ok"] is not True
+                or not isfinite(campaign["observationSeconds"]) or campaign["observationSeconds"] < REGRESSION_SECONDS
+                or type(campaign["sustainedRestSamples"]) is not int or campaign["sustainedRestSamples"] < 2
+                or campaign["receiverShutdown"]["method"] != "rest" or campaign["receiverShutdown"]["exitCode"] != 0
+                or kernel["ok"] is not True or kernel["checks"] != {"sameScope": True, "limitsUnchanged": True,
+                                                                  "noOomEvents": True}
+                or before["scopeIdentity"] != after["scopeIdentity"]
+                or any(sample["scope"] != "campaign-process-tree" or any(sample[key] != REGRESSION_BUDGET[key]
+                       for key in ("memoryMaxBytes", "swapMaxBytes", "cpuQuotaMicros", "cpuPeriodMicros"))
+                       or any(sample[count] != 0 for count in ("oom", "oomKill", "oomGroupKill"))
+                       for sample in (before, after))
+                or set(kernel["cpuThrottlingDelta"]) != set(CPU_THROTTLE_COUNTERS)
+                or any(type(value) is not int or value < 0 for value in kernel["cpuThrottlingDelta"].values())
+                or transfer["ok"] is not True or transfer["libraryPaging"]["completedTraversals"] < 1
+                or watcher["watcherRemovalVerified"] is not True
+                or watcher["verifiedBytesAfter"] <= watcher["verifiedBytesBefore"]
+                or not transfer["partialBeforeRestart"] or transfer["partialBeforeRestart"] != transfer["partialAfterRestart"]
+                or transfer["delivery"] != {"state": "completed", "ownership": "owned",
+                                            "verifiedSha256": transfer["payloadSha256"]}
+                or disk["before"]["totalBytes"] != LOW_DISK_BYTES or disk["before"]["totalInodes"] != LOW_DISK_INODES
+                or disk["pressureErrno"] != errno.ENOSPC or disk["exhausted"]["availableInodes"] != 0
+                or disk["recovered"] is not True or disk["delivery"]["reusedJob"] is not True
+                or disk["expectedSha256"] != disk["delivery"]["sha256"]):
+            raise ValueError("Incomplete ARMv7 mixed workload evidence")
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("Invalid ARMv7 mixed workload evidence") from error

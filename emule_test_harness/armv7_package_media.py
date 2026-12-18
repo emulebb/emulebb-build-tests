@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
+from . import armv7_resource_admission, rust_cgroup_budget
 from .armv7_userspace_boot import _GUEST_INIT, _assemble, _package_pins, _smoke_dependency_pins, _storage_modules
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
@@ -22,7 +23,7 @@ from .rust_local_ed2k import file_sha256
 
 _PACKAGE_INIT = _GUEST_INIT.with_name("armv7-package-guest.py")
 _AUTHORITY_SCHEMA = "emulebb.armv7-gnu-package-authority/1"
-_MODES = ("profile-preflight", "full-smoke")
+_MODES = ("profile-preflight", "full-smoke", armv7_resource_admission.REGRESSION_MODE)
 _DIGEST = r"[a-f0-9]{64}"
 
 
@@ -67,6 +68,12 @@ def _assemble_package_capsule(output: Path, packages: list[tuple[Path, str, int]
                "armv7_boot_init.py": hashlib.sha256(boot_init).hexdigest()}
     payload = {name: _read_member(pin) for name, pin in materials.items()}
     payload["armv7_boot_init.py"] = boot_init
+    if pins["mode"] == armv7_resource_admission.REGRESSION_MODE:
+        for module in (armv7_resource_admission, rust_cgroup_budget):
+            path = Path(module.__file__)
+            name = f"budget/emule_test_harness/{path.name}"
+            payload[name] = path.read_bytes()
+            members[name] = hashlib.sha256(payload[name]).hexdigest()
     payload["inputs.json"] = (json.dumps({**pins, "files": members}, sort_keys=True, indent=2) + "\n").encode("ascii")
     init = _PACKAGE_INIT.read_bytes()
     if pins.get("target") == "i686":
@@ -84,6 +91,9 @@ def seal_capsule(
 ) -> dict:
     if mode not in _MODES or any(re.fullmatch(GIT_SHA, sha) is None for sha in (source, harness)):
         raise ValueError("Select an exact ARMv7 diagnostic scope, Rust revision and Harness revision")
+    regression = mode == armv7_resource_admission.REGRESSION_MODE
+    if regression and (hosted or local_profile_base is None):
+        raise ValueError("ARMv7 resource regression requires a local sealed profile base")
     expected = _authority(authority, source, package, manifest_sha, hosted=hosted)
     origin = expected["workflow"] if expected else None
     channel = expected["channel"] if expected else "development"
@@ -107,6 +117,8 @@ def seal_capsule(
     pins = {"sourceSha": source, "harnessSha": harness, "packageSha256": package.digest,
             "manifestSha256": manifest.digest, "sbomSha256": sbom.digest,
             "version": metadata["version"], "channel": channel, "mode": mode}
+    if regression:
+        pins["resourceBudget"] = armv7_resource_admission.REGRESSION_BUDGET
     members = _assemble_package_capsule(output, [*packages, *runtime_dependencies], modules, pins, materials)
     return {
         **pins, "members": members, "openApiSha256": contract.digest,
@@ -117,6 +129,7 @@ def seal_capsule(
         "artifactId": expected["artifactId"] if expected else None,
         "artifactSha256": expected["artifactSha256"] if expected else None,
         "runtimeExecuted": False, "packageSmokeExecuted": False, "publicationEligible": False,
+        **({"mixedWorkloadExecuted": False} if regression else {}),
         "stagedPackageReceiptSha256": staged_packages.digest, "rootfsLockSha256": lock.digest,
         "signedBootReceiptSha256": signed_boot.digest, "storageKernelReceiptSha256": storage_kernel.digest,
         "smokeDependenciesReceiptSha256": smoke_dependencies.digest, "smokeDependencyLockSha256": smoke_dependency_lock.digest,

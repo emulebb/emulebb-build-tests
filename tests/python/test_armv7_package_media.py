@@ -40,8 +40,10 @@ def selections(tmp_path):
     return package, manifest, sbom, authority
 
 
-@pytest.mark.parametrize("mode", ["profile-preflight", "full-smoke"])
-@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize(("mode", "hosted"), [
+    ("profile-preflight", False), ("profile-preflight", True), ("full-smoke", False),
+    ("full-smoke", True), ("regression-256", False),
+])
 def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(monkeypatch, tmp_path, selections, mode, hosted):
     package, manifest, sbom, authority = selections
     authority = _pin(tmp_path / "authority.json", json.dumps(authority).encode())
@@ -69,17 +71,26 @@ def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(mo
     source = _pin(tmp_path / "rust-git.tar.gz", b"rust")
     harness = _pin(tmp_path / "harness-git.tar.gz", b"harness")
     contract = _pin(tmp_path / "contract.yaml", b"contract")
+    base_image = None
+    if mode == "regression-256":
+        base_image = _pin(tmp_path / "profile.qcow2", b"base")
+        base_image.path.chmod(0o444)
     output = tmp_path / "sealed.cpio"
     receipt = media.seal_capsule(
         mode=mode, output=output, staged_packages=authority, lock=authority, signed_boot=authority, kernel=authority,
         storage_kernel=authority, smoke_dependencies=authority, smoke_dependency_lock=authority, package=package,
         manifest_sha=manifest.digest, source=SOURCE, harness=HARNESS, rust_git=source, harness_git=harness,
-        contract=contract, authority=authority, hosted=hosted,
+        contract=contract, authority=authority, hosted=hosted, local_profile_base=base_image,
     )
     assert bool(authenticated) is hosted
     assert receipt["initramfsSha256"] == hashlib.sha256(b"sealed").hexdigest()
     assert receipt["packageWorkflow"] == WORKFLOW and receipt["packageOrigin"] == "github-actions"
     assert receipt["runtimeExecuted"] is receipt["packageSmokeExecuted"] is receipt["publicationEligible"] is False
+    if mode == "regression-256":
+        assert receipt["mixedWorkloadExecuted"] is False
+        assert receipt["resourceBudget"]["observationSeconds"] == 1800
+        assert "budget/emule_test_harness/armv7_resource_admission.py" in receipt["members"]
+        assert "budget/emule_test_harness/rust_cgroup_budget.py" in receipt["members"]
 
 
 @pytest.mark.parametrize(("change", "error"), [

@@ -115,7 +115,8 @@ def _readonly_image(path: Path) -> bool:
 def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path) -> Path:
     """Admit same-volume local media before performing any guest disk reads."""
     admission = getattr(args, "local_armv7_resource_admission_receipt", None)
-    armv7_diagnostic = getattr(args, "local_armv7_diagnostic_receipt", None)
+    regression = getattr(args, "local_armv7_regression_receipt", None)
+    armv7_diagnostic = getattr(args, "local_armv7_diagnostic_receipt", None) or regression
     riscv64_diagnostic = getattr(args, "local_riscv64_diagnostic_receipt", None)
     i686_diagnostic = getattr(args, "local_i686_diagnostic_receipt", None)
     power_diagnostic = getattr(args, "local_ppc64le_diagnostic_receipt", None)
@@ -149,7 +150,8 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
                 "publicationEligible": False, "sourceSha": args.source, "harnessSha": args.harness,
                 "packageSha256": args.package, "manifestSha256": args.manifest,
                 media_key: getattr(args, boot_key)[1],
-                **({"mode": "full-smoke"} if diagnostic else {"smokeScope": scope})}
+                **({"mode": armv7_resource_admission.REGRESSION_MODE if regression else "full-smoke"}
+                   if diagnostic else {"smokeScope": scope})}
     if any(media.get(key) != value for key, value in expected.items()) or (
         media.get("runtimeExecuted") is not False or media.get("publicationEligible") is not False
     ):
@@ -157,6 +159,11 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
     if admission and (not isinstance(media.get("members"), dict) or re.fullmatch(
             r"[a-f0-9]{64}", str(media["members"].get(armv7_resource_admission.GUEST_ENTRYPOINT))) is None):
         raise ValueError("The resource admission media receipt must pin the probe entrypoint")
+    if regression and (
+        media.get("resourceBudget") != armv7_resource_admission.REGRESSION_BUDGET
+        or media.get("mixedWorkloadExecuted") is not False
+    ):
+        raise ValueError("ARMv7 regression media must pin the exact unexecuted workload and kernel budget")
     if diagnostic and (
         media.get("packageSmokeExecuted") is not False or any(
             re.fullmatch(r"[a-f0-9]{64}", str(media.get(key))) is None
@@ -436,7 +443,7 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, con
     command = [
         str(pins["qemu"].path), "-machine", machine, "-accel", accelerator,
         "-smp", cpus, "-m", str(guest.memory),
-        "-display", "none", "-monitor", "none", "-serial", f"file:{console}", "-no-reboot",
+        "-display", "none", "-vga", "none", "-monitor", "none", "-serial", f"file:{console}", "-no-reboot",
     ]
     if cpu:
         command.extend(["-cpu", cpu])
@@ -454,9 +461,6 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, con
         ])
         if target in {"riscv64", "i686", "ppc64le"}:
             command.extend(["-bios", str(pins["firmware"].path)])
-        if target in {"i686", "ppc64le"}:
-            # Display suppression alone still instantiates a VGA device and loads its option ROM.
-            command.extend(["-vga", "none"])
     else:
         command.extend([
             "-drive", f"if=none,id=fixture,format=raw,media=cdrom,readonly=on,file={_qemu_path(pins['iso'].path)}",
@@ -782,7 +786,9 @@ def _run_once(
             stream.truncate(FREEBSD_RETURN_BYTES)
     console = args.output_dir / "guest-console.log"
     armv7_admission = bool(getattr(args, "local_armv7_resource_admission_receipt", None))
+    regression = getattr(args, "local_armv7_regression_receipt", None)
     diagnostic = (getattr(args, "local_armv7_diagnostic_receipt", None)
+                  or regression
                   or getattr(args, "local_riscv64_diagnostic_receipt", None)
                   or getattr(args, "local_i686_diagnostic_receipt", None)
                   or getattr(args, "local_ppc64le_diagnostic_receipt", None))
@@ -804,6 +810,7 @@ def _run_once(
     _write_json(args.output_dir / "runtime-inputs.json", {
         "target": args.target, **identity,
         **({"smokeScope": armv7_resource_admission.MEDIA_SCOPE} if armv7_admission else {}),
+        **({"resourceProfile": armv7_resource_admission.REGRESSION_MODE} if regression else {}),
         **({"executionOrigin": "local-development", "mediaReceiptSha256": diagnostic[1]} if diagnostic else {}),
         **({"executionOrigin": "github-actions", "mediaReceiptSha256": hosted_diagnostic[1]} if hosted_diagnostic else {}),
         "mediaSha256": {key: pin.digest for key, pin in pins.items()},
@@ -829,7 +836,11 @@ def _run_once(
                     custody = None
                 if custody is None:
                     print(f"{args.target} exact QEMU custody unavailable", flush=True)
-            process.wait(timeout=guest.deadline + (900 if native_media is not None and "upgradeBaseline" in native_media else 0))
+            if regression:
+                # The sealed campaign defines its own observation interval and reports phase progress.
+                process.wait()
+            else:
+                process.wait(timeout=guest.deadline + (900 if native_media is not None and "upgradeBaseline" in native_media else 0))
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
@@ -852,7 +863,9 @@ def _run_once(
         except ValueError as error:
             evidence_error = str(error)
     report = evidence.pop("guestReport")
-    if report is not None and authority is None and native_media is None and not armv7_admission:
+    if report is not None and regression:
+        _write_json(args.output_dir / "resource-regression-guest.json", report)
+    elif report is not None and authority is None and native_media is None and not armv7_admission:
         if report.get("schema") == "emulebb.rust.package-smoke-failure/1":
             if (type(evidence["guestExit"]) is int and evidence["guestExit"] > 0 and report.get("status") == "failed"
                     and (report.get("sourceSha"), report.get("harnessSha"), report.get("assetSha256"))
@@ -908,6 +921,19 @@ def _run_once(
             raise _CleanLocalGuestFailure(str(error)) from error
         assert report is not None
         _write_json(args.output_dir / "resource-admission.json", {**report, "hostLifecycleVerified": True})
+    elif regression:
+        try:
+            media = _pinned_document(Input.read(regression))
+            armv7_resource_admission.require_regression(report, media)
+        except ValueError as error:
+            if custody is not None:
+                custody.unlink()
+            raise _CleanLocalGuestFailure(str(error)) from error
+        assert report is not None
+        _write_json(args.output_dir / "resource-regression.json", {
+            **report, "hostLifecycleVerified": True, "mediaReceiptSha256": regression[1],
+            "serialSha256": evidence["serialSha256"], "publicationEligible": False,
+        })
     elif authority is None:
         try:
             _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest,
@@ -963,6 +989,8 @@ def main() -> None:
                        help="Require a verified diagnostic receipt and the selected local mechanical volume lease")
     scope.add_argument("--local-armv7-resource-admission-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Replay the sealed ARMv7 capability probe without executing the mixed workload")
+    scope.add_argument("--local-armv7-regression-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Run the sealed ARMv7 30-minute mixed workload under the local disk lease")
     scope.add_argument("--local-armv7-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Validate a sealed ARMv7 full-smoke capsule under the local physical disk lease")
     scope.add_argument("--local-riscv64-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
@@ -1021,6 +1049,7 @@ def main() -> None:
         except (OSError, ValueError) as error:
             parser.error(str(error))
     if (args.local_single_transfer_receipt or args.local_armv7_resource_admission_receipt
+            or args.local_armv7_regression_receipt
             or args.local_armv7_diagnostic_receipt or args.local_riscv64_diagnostic_receipt
             or args.local_i686_diagnostic_receipt or args.local_ppc64le_diagnostic_receipt):
         try:

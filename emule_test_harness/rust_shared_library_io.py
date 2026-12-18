@@ -5237,6 +5237,7 @@ def run_low_resource_campaign(
     result["transfer"] = transfer
     duration = capacity["observationSeconds"]
     started = time.monotonic()
+    sustained_samples = 0
 
     def library_pages() -> None:
         rows = rust_rest_contract.iter_library_files(
@@ -5349,6 +5350,7 @@ def run_low_resource_campaign(
             client.request("GET", "/stats", timeout_seconds=15)
             library_pages()
             sampler.maybe_sample()
+            sustained_samples += 1
             elapsed = time.monotonic() - started
             if elapsed >= duration:
                 break
@@ -5356,6 +5358,7 @@ def run_low_resource_campaign(
             time.sleep(min(15, duration - elapsed))
         stage("shutdown")
         result["observationSeconds"] = elapsed
+        result["sustainedRestSamples"] = sustained_samples
         result["receiverShutdown"] = stop_daemon(process, client)
         if result["receiverShutdown"].get("method") != "rest" or result["receiverShutdown"].get("exitCode") != 0:
             raise RuntimeError("Final receiver shutdown was not graceful")
@@ -5369,14 +5372,18 @@ def run_low_resource_campaign(
                           "errorCount": sum(len(source.errors) for source in clients)}
 
 
-def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
+def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = False) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
     profile = getattr(args, "resource_profile", None)
     target = getattr(args, "target", LIBRARY_CONTAINER_AMD64_TARGET)
-    if target not in LIBRARY_CONTAINER_TARGETS:
+    platforms = ({"armv7-unknown-linux-gnueabihf": ("armv7l",)}
+                 if armv7_guest else LIBRARY_CONTAINER_TARGETS)
+    if target not in platforms:
         raise ValueError("Unsupported Linux library campaign target")
+    if armv7_guest and (profile != "regression-256" or args.hosted_disk_preflight):
+        raise ValueError("The native ARMv7 guest only supports the local 256 MiB regression")
     arm64 = target == LIBRARY_CONTAINER_ARM64_TARGET
     if arm64 and profile != "regression-256":
         raise ValueError("ARM64 library campaigns require --resource-profile regression-256")
@@ -5395,14 +5402,15 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
     if sys.platform != "linux":
         raise RuntimeError("Container campaign requires native Linux execution")
     machine = platform.machine().lower()
-    if machine not in LIBRARY_CONTAINER_TARGETS[target]:
+    if machine not in platforms[target]:
         raise RuntimeError(f"Container campaign target {target} does not match the native Linux machine {machine}")
     output = get_workspace_output_root().resolve()
     native, reports = args.native_root.resolve(), args.report_root.resolve()
     archive, rust_repo = args.archive.resolve(), args.rust_repo.resolve()
+    archive_root = Path("/qualification-inputs/release") if armv7_guest else output
     if (not native.is_relative_to(output) or native == output
             or not reports.is_relative_to(output) or reports.is_relative_to(native)
-            or not archive.is_relative_to(output) or not archive.is_file()):
+            or not archive.is_relative_to(archive_root) or not archive.is_file()):
         raise RuntimeError("Container campaign paths must stay in their owned output boundaries")
     if not native.is_dir() or any(item.name != "tmp" for item in native.iterdir()):
         raise RuntimeError("Container campaign requires a fresh native volume")
@@ -5460,6 +5468,8 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         )
         unpacked = native / "runtime"
         executable = extract_container_archive(archive, unpacked)
+        if armv7_guest:
+            package._verify_portable_port(executable.parent, manifest, package.PORTABLE_PORTS["linux", "armv7"])
         scenario = native / "scenario"
         paths = HarnessPaths(
             workspace_root=get_required_emule_workspace_root(), output_root=output, rust_repo=rust_repo,

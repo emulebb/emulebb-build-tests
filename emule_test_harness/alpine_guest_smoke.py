@@ -48,7 +48,7 @@ def _qemu_command(machine: str, accel: str) -> list[str]:
     return [
         f"qemu-system-{machine}", "-machine", f"{board},accel={accel}",
         "-cpu", "host" if accel == "kvm" else "max", "-smp", "2", "-m", "2048",
-        "-nic", "none", "-no-reboot", "-display", "none", "-monitor", "none",
+        "-nic", "none", "-no-reboot", "-display", "none", "-vga", "none", "-monitor", "none",
         "-serial", "file:../alpine-console.log", "-kernel", "vmlinuz-virt",
         "-initrd", "initramfs-virt", "-append", cmdline,
         "-device", "virtio-scsi-pci,id=boot-scsi",
