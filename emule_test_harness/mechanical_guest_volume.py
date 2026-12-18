@@ -16,6 +16,7 @@ from .rust_shared_library_storage import _windows_volume_identity
 VOLUME_ROOT_ENV = "EMULEBB_MECHANICAL_VOLUME_ROOT"
 LEASE_NAME = ".emulebb-guest-volume.lease"
 QEMU_CUSTODY_NAME = "qemu-custody.json"
+QEMU_CUSTODY_SCHEMA = "emulebb.windows-qemu-disk-custody/1"
 
 
 def configured_volume(*, required: bool = False) -> Path | None:
@@ -91,6 +92,10 @@ def _windows_qemu_identity(pid: int, command: list[str]) -> tuple[float, float] 
     return created, owner_started
 
 
+def qemu_command_sha256(command: list[str]) -> str:
+    return hashlib.sha256(json.dumps(command, ensure_ascii=True).encode("ascii")).hexdigest()
+
+
 def record_windows_qemu_custody(lease: Path, pid: int, command: list[str], media_paths: list[Path]) -> Path | None:
     """Record an exactly attributed child and its full declared media set under the owned lease."""
     if os.name != "nt":
@@ -109,11 +114,10 @@ def record_windows_qemu_custody(lease: Path, pid: int, command: list[str], media
     process = _windows_qemu_identity(pid, command)
     if process is None:
         return None
-    command_digest = hashlib.sha256(json.dumps(command, ensure_ascii=True).encode("ascii")).hexdigest()
     receipt = {
-        "schema": "emulebb.windows-qemu-disk-custody/1", "pid": pid, "processCreatedAt": process[0],
+        "schema": QEMU_CUSTODY_SCHEMA, "pid": pid, "processCreatedAt": process[0],
         "ownerPid": os.getpid(), "ownerCreatedAt": process[1], "executable": command[0],
-        "commandSha256": command_digest, "volumeRoot": str(volume), "volumeId": volume_id,
+        "commandSha256": qemu_command_sha256(command), "volumeRoot": str(volume), "volumeId": volume_id,
         "diskNumber": disk_number, "mediaPaths": [str(path) for path in paths],
     }
     destination = lease / QEMU_CUSTODY_NAME

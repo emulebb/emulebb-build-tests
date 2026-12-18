@@ -23,7 +23,7 @@ _BLOCK_BYTES = 1024**2
 _INVENTORY_BYTES = 64 * 1024
 
 
-def _approved_roots(inventory: Path) -> set[Path]:
+def _inventory_volumes(inventory: Path) -> dict[Path, object]:
     with inventory.open("rb") as stream:
         raw = stream.read(_INVENTORY_BYTES + 1)
     if len(raw) > _INVENTORY_BYTES:
@@ -34,7 +34,7 @@ def _approved_roots(inventory: Path) -> set[Path]:
             or record.get("maxIoHeavyOperationsPerPhysicalDisk") != 1
             or not isinstance(record.get("volumes"), list)):
         raise ValueError("Select the operator's mechanical-volume inventory with both-disk reservation")
-    roots = set()
+    roots = {}
     for row in record["volumes"]:
         if not isinstance(row, dict) or not isinstance(row.get("root"), str):
             raise ValueError("The inventory must name each exact absolute lease root")
@@ -42,7 +42,7 @@ def _approved_roots(inventory: Path) -> set[Path]:
         if not root.is_absolute():
             raise ValueError("The inventory must name each exact absolute lease root")
         # A separate inventory member can be absent without affecting these two disks.
-        roots.add(root.resolve())
+        roots[root.resolve()] = row.get("preferredWorkload")
     if len(roots) != len(record["volumes"]):
         raise ValueError("The inventory must not name one lease root twice")
     return roots
@@ -110,7 +110,7 @@ def copy_guest_input(
         raise ValueError("Select explicit absolute input and output paths")
     if re.fullmatch(r"[a-f0-9]{64}", expected) is None:
         raise ValueError("Provide the independently selected lowercase source SHA-256")
-    roots = _approved_roots(inventory)
+    roots = _inventory_volumes(inventory)
     source_root, destination_root = [path.resolve(strict=True) for path in (source_root, destination_root)]
     if (source_root not in roots or destination_root not in roots or source_root.is_relative_to(destination_root)
             or destination_root.is_relative_to(source_root)
