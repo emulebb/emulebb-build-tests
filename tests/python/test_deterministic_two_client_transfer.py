@@ -22,7 +22,8 @@ def test_rust_wire_identity_checks_stock_exchange_and_distinct_login(mode: str) 
     version = "0.1.0-beta.2.nightly.20261129.gabcdef12"
     mod = f"emulebb-rust-{version}" if mode == "emulebbRust" else None
     server, peer = "192.0.2.2:4661", "192.0.2.2:4663"
-    tag_bytes = module.build_old_ed2k_string_tag(0x01, module.WIRE_IDENTITY_NICKNAME)
+    nickname = "https://emulebb.org"
+    tag_bytes = module.build_old_ed2k_string_tag(0x01, nickname)
     tag_bytes += module.build_old_ed2k_u32_tag(0xFB, 0x00012000)
     prefix = bytes(range(16)) + struct.pack("<IH", 0, 4662)
     login = prefix + struct.pack("<I", 2) + tag_bytes
@@ -40,7 +41,7 @@ def test_rust_wire_identity_checks_stock_exchange_and_distinct_login(mode: str) 
     ]
     evidence = module.require_wire_identity(packets, peer=peer, server=server, mode=mode, build_version=version)
     assert evidence["peerModVersion"] == mod
-    assert evidence["nickname"] == module.WIRE_IDENTITY_NICKNAME
+    assert evidence["nickname"] == nickname
     wrong_mode = "stockEmule072a" if mode == "emulebbRust" else "emulebbRust"
     with pytest.raises(RuntimeError, match="HELLO mod tag"):
         module.require_wire_identity(packets, peer=peer, server=server, mode=wrong_mode, build_version=version)
