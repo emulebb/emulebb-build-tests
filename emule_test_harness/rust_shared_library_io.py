@@ -5245,13 +5245,15 @@ def _stage_catalog_overlap_copies(root: Path, spec: FixtureSpec) -> Path:
 def low_resource_disk_recovery(
     root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
     openapi: dict, requests: dict[str, dict], persistence_backpressure: bool = False,
-    settle_receiver_catalog: Callable[[], None] | None = None,
+    settle_receiver_catalog: Callable[[], Callable[[], None] | None] | None = None,
     catalog_window: tuple[Callable[[], int], Callable[[str, str], None]] | None = None,
     controlled_peer: native_slot_recycle.HeldFilenamePeer | None = None,
 ) -> None:
     """Drive real delivery through ENOSPC and recover the same verified job."""
     if (catalog_window is None) != (controlled_peer is None):
         raise ValueError("Catalog overlap requires a controlled loopback peer")
+    if controlled_peer is not None and settle_receiver_catalog is None:
+        raise ValueError("Catalog overlap requires settled pre-admission membership preparation")
     floor = 1024 * 1024
     payload_bytes = native_slot_recycle.PRESSURE_PAYLOAD_BYTES
     before = low_disk_capacity(root)
@@ -5274,8 +5276,19 @@ def low_resource_disk_recovery(
     if changed["data"]["effective"]["storage"][key] != floor:
         raise RuntimeError("Low-disk delivery requires the fixed incoming reserve to take effect live")
     evidence["incomingReserveBytes"] = floor
-    native.request_json(receiver_url, "POST", "/api/v1/categories", API_KEY,
-                        requests["/api/v1/categories"], expected_statuses=(200,))
+    category_request = requests["/api/v1/categories"]
+    category = native.request_json(receiver_url, "POST", "/api/v1/categories", API_KEY,
+                                   category_request, expected_statuses=(200,))
+    after_admission = None
+    if controlled_peer is not None:
+        if (category.get("name"), category.get("destinationDir")) != (category_request["name"], str(incoming)):
+            raise RuntimeError("The controlled pressure category did not retain its exact tmpfs destination")
+        assert settle_receiver_catalog is not None
+        # Finish the previous publication work before reserving the stopped
+        # job response. The staged copies move only after successful admission.
+        after_admission = settle_receiver_catalog()
+        if after_admission is None:
+            raise RuntimeError("Controlled overlap must prepare its membership move before admission")
     payload_path = run_root / "low-disk-seed" / "Foundation.Low.Disk.Payload.bin"
     payload = native._write_transfer_payload(payload_path, payload_bytes, identity=b"low-resource-disk")
     if controlled_peer is None:
@@ -5290,10 +5303,17 @@ def low_resource_disk_recovery(
     download = requests["/api/v1/downloads"]
     download["source"]["link"] = link
     _validate_low_disk_post(openapi, "/api/v1/downloads", download)
-    admission = native.request_json(
-        receiver_url, "POST", "/api/v1/downloads", API_KEY, download, expected_statuses=(201,),
-    )
-    job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
+    if controlled_peer is not None:
+        attempts: list[dict] = []
+        evidence["admissionAttempts"] = attempts
+        job_id = native._create_download_job(
+            receiver_url, download, file_hash=file_hash, attempts=attempts, require_new_stopped=True,
+        )
+    else:
+        admission = native.request_json(
+            receiver_url, "POST", "/api/v1/downloads", API_KEY, download, expected_statuses=(201,),
+        )
+        job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
     job_path = f"/api/v1/downloads/{job_id}"
     read_pressure: dict = {}
     if persistence_backpressure:
@@ -5310,7 +5330,9 @@ def low_resource_disk_recovery(
 
     start_attempts: list[dict] = []
     evidence.update(jobId=job_id, hash=file_hash, expectedSha256=payload["sha256"], startAttempts=start_attempts)
-    if settle_receiver_catalog is not None:
+    if after_admission is not None:
+        after_admission()
+    elif settle_receiver_catalog is not None:
         # WHY: The preceding mixed workload already proves concurrent updates.
         # Drain its catalog work before injecting the separate delivery fault.
         settle_receiver_catalog()
@@ -5564,12 +5586,20 @@ def run_low_resource_campaign(
         overlap_budget: InitialScanBudget | None = None
         physical_files = files * 2 if catalog_overlap else files
 
-        def completed_catalog(offsets: dict[Path, int], budget: InitialScanBudget, *, read_request=None) -> dict:
+        def completed_catalog(offsets: dict[Path, int], budget: InitialScanBudget, *,
+                              read_pressure: dict | None = None) -> dict:
+            def read_catalog(method: str, path: str, *, timeout_seconds: float) -> dict:
+                assert read_pressure is not None
+                return _persistence_read(
+                    lambda timeout: client.request(method, path, timeout_seconds=timeout),
+                    read_pressure.setdefault(path.split("?", 1)[0], {}), deadline=time.monotonic() + timeout_seconds,
+                )
+
             settled = wait_for_reload(
                 label="lowDiskCatalog", client=client, process=process, sampler=sampler, disk_counter_key=None,
                 expected_scanned=physical_files, completion_logs=(profile_dir, offsets),
                 timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, poll_seconds=0.5, initial_budget=budget,
-                read_request=read_request,
+                read_request=read_catalog if read_pressure is not None else None,
             )
             if settled["sharedFilesTotal"] != files:
                 raise RuntimeError("Low-disk setup requires the full settled receiver catalog")
@@ -5580,7 +5610,7 @@ def run_low_resource_campaign(
                 **({"physicalFilesScanned": settled["progress"]["scannedCount"]} if catalog_overlap else {}),
             }
 
-        def settle_catalog() -> None:
+        def settle_catalog() -> Callable[[], None] | None:
             stage("low-disk-catalog")
             if catalog_overlap:
                 load_prepared_manifest(paths)
@@ -5603,20 +5633,26 @@ def run_low_resource_campaign(
             offsets = reload_log_offsets(profile_dir)
             budget = InitialScanBudget(time.monotonic(), physical_files, spec.total_bytes * (2 if catalog_overlap else 1))
             client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
-            disk_evidence["receiverCatalog"] = completed_catalog(offsets, budget)
+            preparation_pressure = disk_evidence.setdefault("preparationReadPressure", {}) if catalog_overlap else None
+            disk_evidence["receiverCatalog"] = completed_catalog(offsets, budget, read_pressure=preparation_pressure)
             if catalog_overlap and not any(
                 cut.get("acquired") is True and cut.get("settledRootEpoch") == epoch + 1
                 for epoch, cut in diagnostic_logs.catalog_root_fences(logs, offsets).items()
             ):
                 raise RuntimeError("The patched daemon must report a complete catalog fence before overlap admission")
-            if catalog_overlap:
+            stage("low-disk-recovery")
+            if not catalog_overlap:
+                return None
+
+            def move_copies() -> None:
                 moved = copies.with_name("_overlap-memberships-after")
                 if moved.exists():
                     raise RuntimeError("Select a fresh synthetic catalog membership target")
                 # Rename the owned directory without changing the bytes or its files' native fingerprints.
                 copies.rename(moved)
                 disk_evidence["membershipFixture"]["aliasesMoved"] = files
-            stage("low-disk-recovery")
+
+            return move_copies
 
         def begin_overlap() -> int:
             nonlocal overlap_offsets, overlap_budget
@@ -5635,16 +5671,8 @@ def run_low_resource_campaign(
             stage("low-disk-verifying-catalog-overlap")
             assert overlap_budget is not None
             witness = disk_evidence["catalogOverlap"]
-            read_pressure: dict = {}
-            witness["readPressure"] = read_pressure
-
-            def read_catalog(method: str, path: str, *, timeout_seconds: float) -> dict:
-                return _persistence_read(
-                    lambda timeout: client.request(method, path, timeout_seconds=timeout),
-                    read_pressure.setdefault(path.split("?", 1)[0], {}), deadline=time.monotonic() + timeout_seconds,
-                )
-
-            witness["catalog"] = completed_catalog(overlap_offsets, overlap_budget, read_request=read_catalog)
+            witness["readPressure"] = {}
+            witness["catalog"] = completed_catalog(overlap_offsets, overlap_budget, read_pressure=witness["readPressure"])
             epoch = witness["armedRootEpoch"]
             cuts = diagnostic_logs.catalog_root_fences(logs, overlap_offsets)
             witness["settledRootEpoch"] = cuts.get(epoch, {}).get("settledRootEpoch")

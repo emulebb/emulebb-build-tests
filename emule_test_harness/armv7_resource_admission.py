@@ -300,6 +300,14 @@ def require_regression(report: dict | None, media: dict) -> None:
             if (disk["jobId"], disk["hash"]) != (disk["delivery"]["jobId"], disk["delivery"]["hash"]):
                 raise ValueError("ARMv7 overlap and disk recovery must use the same admitted job")
             witness, peer = disk["catalogOverlap"], disk["controlledPeer"]
+            admission = disk["admissionAttempts"]
+            created = {"attempt": len(admission), "hash": disk["hash"], "id": disk["jobId"], "httpStatus": 201,
+                       "state": "stopped", "category": "Low-Resource-Disk-Probe"}
+            if (not 1 <= len(admission) <= 5 or admission[-1] != created
+                    or any(attempt.get("hash") != disk["hash"] or attempt.get("attempt") != number
+                           or attempt.get("httpStatus") != 503 or attempt.get("errorCode") != "PERSISTENCE_BUSY"
+                           or "id" in attempt for number, attempt in enumerate(admission[:-1], 1))):
+                raise ValueError("ARMv7 overlap requires one new stopped admission after typed precommit pressure only")
             if (campaign["overlapPeerAllowanceSeconds"] != OVERLAP_PEER_ALLOWANCE_SECONDS
                     or disk["membershipFixture"] != {"watcherDisabled": True, "aliasFiles": 1000, "aliasesMoved": 1000}
                     or disk["receiverCatalog"]["physicalFilesScanned"] != 2000

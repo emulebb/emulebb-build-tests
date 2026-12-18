@@ -840,21 +840,29 @@ def _parallel_read(fetch: Callable[[], Any], attempts: list[dict], *, path: str)
             return value
 
 
-def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts: list[dict]) -> str:
+def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts: list[dict],
+                         require_new_stopped: bool = False) -> str:
     """Retry only explicit persistence pressure for the same download identity."""
     for attempt in range(1, PARALLEL_START_ATTEMPTS + 1):
         receipt = {"hash": file_hash, "attempt": attempt}
         attempts.append(receipt)
         try:
-            # A busy response during projection can follow durable admission.
-            # Only a retry can observe the existing job for this same request.
+            # Existing smoke may read back the same job on a retry. The
+            # controlled fixture requires a new admission and refuses 200.
             created = request_json(base_url, "POST", "/api/v1/downloads", API_KEY, body,
-                                   expected_statuses=(201,) if attempt == 1 else (200, 201))
+                                   expected_statuses=(201,) if attempt == 1 or require_new_stopped else (200, 201))
             job_id = require_download_id(created, expected_hash=file_hash)
+            if require_new_stopped and (
+                created.get("intent") != "stopped" or created.get("state") != "stopped"
+                or created.get("category") != body["category"]
+            ):
+                raise RuntimeError("The new pressure job did not preserve its stopped category admission")
         except RustRestFailure as error:
             code = error.response_error.get("code")
             receipt.update(httpStatus=error.status, errorCode=code[:128] if isinstance(code, str) else None)
-            if error.status != 503 or code != "PERSISTENCE_BUSY" or attempt == PARALLEL_START_ATTEMPTS:
+            details = error.response_error.get("details", {})
+            if (error.status != 503 or code != "PERSISTENCE_BUSY" or attempt == PARALLEL_START_ATTEMPTS
+                    or (require_new_stopped and (not isinstance(details, dict) or details.get("committed") is True))):
                 error.add_note(f"Download create attempts: {json.dumps(attempts)}")
                 raise
             delay = 0.25 * 2 ** (attempt - 1)
@@ -862,6 +870,8 @@ def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts:
             time.sleep(delay)
         else:
             receipt["id"] = job_id
+            if require_new_stopped:
+                receipt.update(httpStatus=201, state="stopped", category=body["category"])
             return job_id
 
 

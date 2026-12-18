@@ -874,6 +874,41 @@ def test_download_create_retries_only_busy_for_the_same_download(monkeypatch, ou
     assert delays == [0.25 * 2 ** index for index in range(expected_calls - 1)]
 
 
+@pytest.mark.parametrize("outcome", ["busy", "commit", "unknown", "contradictory-busy", "ok-200", "wrong-state"])
+def test_controlled_stopped_download_retries_only_precommit_busy(monkeypatch, outcome):
+    file_hash = "a" * 32
+    body = {"intent": "stopped", "category": "Low-Resource-Disk-Probe"}
+    posts, waits, attempts = [], [], []
+
+    def request(_url, method, path, _key, request_body, *, expected_statuses):
+        assert (method, path, expected_statuses, request_body) == ("POST", "/api/v1/downloads", (201,), body)
+        posts.append(request_body)
+        if len(posts) == 1 and outcome in ("busy", "commit", "unknown", "contradictory-busy"):
+            code = {"commit": "PERSISTENCE_COMMITTED", "unknown": "PERSISTENCE_UNAVAILABLE"}.get(outcome, "PERSISTENCE_BUSY")
+            details = {"committed": True} if outcome == "contradictory-busy" else {}
+            raise smoke.RustRestFailure("pressure", status=503,
+                                        detail=json.dumps({"error": {"code": code, "details": details}}))
+        if outcome == "ok-200":
+            raise RuntimeError("unexpected HTTP 200")
+        return {"id": "17", "hash": file_hash, "state": "downloading" if outcome == "wrong-state" else "stopped", **body}
+
+    monkeypatch.setattr(smoke, "request_json", request)
+    monkeypatch.setattr(smoke.time, "sleep", waits.append)
+    def create():
+        return smoke._create_download_job("http://127.0.0.1", body, file_hash=file_hash,
+                                          attempts=attempts, require_new_stopped=True)
+
+    if outcome == "busy":
+        assert create() == "17"
+        assert [row["httpStatus"] for row in attempts] == [503, 201]
+        assert attempts[-1]["state"] == "stopped"
+        assert len(posts) == 2 and waits == [0.25]
+    else:
+        with pytest.raises(RuntimeError):
+            create()
+        assert len(posts) == 1 and not waits
+
+
 @pytest.mark.parametrize("field", [None, "version", "build", "platform", "channel", "sourceRevision"])
 @pytest.mark.parametrize("cpu", ["x64", "riscv64", "x86", "arm", "powerpc64", "s390x", "loongarch64"])
 def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field, cpu):

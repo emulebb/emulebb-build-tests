@@ -856,8 +856,9 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         if path == "/api/v1/categories":
             assert method == "POST" and kwargs["expected_statuses"] == (200,)
             assert body == {"name": "Low-Resource-Disk-Probe", "destinationDir": str(mount / "incoming")}
-            return {"name": body["name"]}
+            return {"name": body["name"], "destinationDir": body["destinationDir"]}
         if path == "/api/v1/downloads":
+            assert catalog_checks == [3] and overlap == []
             assert method == "POST" and kwargs["expected_statuses"] == (201,)
             assert body == {"category": "Low-Resource-Disk-Probe", "intent": "stopped", "source": {
                 "type": "ed2k-link", "link": subject.rust_local_ed2k.ed2k_link_with_source(
@@ -897,26 +898,32 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     def start(_url, job_id, start_attempts, *, api_key):
         assert api_key == subject.API_KEY and job_id == "1002"
         assert catalog_checks == [3]
-        assert overlap == ([] if not attempts else ["ready", "armed", "released", "served", "proved"])
+        assert overlap == (["moved"] if not attempts else ["moved", "ready", "armed", "released", "served", "proved"])
         attempts.append(capacity(mount)["availableInodes"])
         start_attempts.append({"id": job_id})
 
     def settle_catalog():
-        assert result["jobId"] == "1002"
+        assert "jobId" not in result and "admissionAttempts" not in result
         assert not attempts
         catalog_checks.append(capacity(mount)["availableInodes"])
         if fault == "catalog":
             raise RuntimeError("catalog did not quiesce")
 
+        def move():
+            assert not attempts and result["jobId"] == "1002"
+            overlap.append("moved")
+
+        return move
+
     def begin_overlap():
-        assert capacity(mount)["availableInodes"] == 0 and attempts == [0] and overlap == ["ready"]
+        assert capacity(mount)["availableInodes"] == 0 and attempts == [0] and overlap == ["moved", "ready"]
         overlap.append("armed")
         return 33
 
     def finish_overlap(job_id, observed_hash):
         assert (job_id, observed_hash) == ("1002", file_hash)
         assert result["daemonFailure"]["payloadVerified"] is True and attempts == [0]
-        assert capacity(mount)["availableInodes"] == 0 and overlap == ["ready", "armed", "released", "served"]
+        assert capacity(mount)["availableInodes"] == 0 and overlap == ["moved", "ready", "armed", "released", "served"]
         overlap.append("proved")
 
     def write_payload(path, size, *, identity):
@@ -926,17 +933,24 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         return {"sha256": sha256}
 
     def ready(_deadline):
-        assert attempts == [0] and overlap == []
+        assert attempts == [0] and overlap == ["moved"]
         overlap.append("ready")
 
     def release(_deadline):
-        assert overlap == ["ready", "armed"]
+        assert overlap == ["moved", "ready", "armed"]
         overlap.append("released")
 
     def serve(_deadline):
-        assert overlap == ["ready", "armed", "released"]
+        assert overlap == ["moved", "ready", "armed", "released"]
         overlap.append("served")
         return 128 * 1024
+
+    def create(url, body, *, file_hash, attempts, require_new_stopped):
+        assert require_new_stopped is True
+        row = json_request(url, "POST", "/api/v1/downloads", subject.API_KEY, body, expected_statuses=(201,))
+        assert row["hash"] == file_hash
+        attempts.append({"httpStatus": 201, "id": row["id"]})
+        return row["id"]
 
     def deliver(_url, _key, job_id, **proof):
         assert job_id == "1002" and proof["expected_hash"] == file_hash and proof["expected_sha256"] == sha256
@@ -949,7 +963,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     monkeypatch.setattr(subject, "low_disk_capacity", capacity)
     monkeypatch.setattr(subject, "_native_transfer_harness", lambda: SimpleNamespace(
         request_document=document_request, request_json=json_request, _start_parallel_job=start,
-        _write_transfer_payload=write_payload,
+        _write_transfer_payload=write_payload, _create_download_job=create,
     ))
     monkeypatch.setattr(subject.rust_local_ed2k, "publish_shared_tree", lambda *_args, **_kwargs: {
         "sharedFiles": {"matched": {"hash": file_hash, "ed2kLink": f"ed2k://|file|sample|131072|{file_hash}|/"}},
@@ -966,7 +980,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     if fault == "wrong-failure":
         with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
-        assert result["recovered"] is False and attempts == [0] and overlap == ["ready", "armed", "released", "served"]
+        assert result["recovered"] is False and attempts == [0] and overlap == ["moved", "ready", "armed", "released", "served"]
     elif fault == "catalog":
         with pytest.raises(RuntimeError, match="catalog did not quiesce"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
