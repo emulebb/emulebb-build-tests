@@ -199,3 +199,39 @@ def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_
             admission.require_regression(report, media)
     else:
         admission.require_regression(report, media)
+        media["mode"] = admission.OVERLAP_REGRESSION_MODE
+        with pytest.raises(ValueError, match="selected workload mode"):
+            admission.require_regression(report, media)
+        report["mode"] = admission.OVERLAP_REGRESSION_MODE
+        with pytest.raises(ValueError, match="Invalid ARMv7 mixed workload evidence"):
+            admission.require_regression(report, media)
+
+
+@pytest.mark.parametrize("fault", [None, "generation", "different-cut", "unsettled-cut", "busy", "missing-commit"])
+def test_catalog_overlap_requires_exact_odd_wait_even_publish_and_read_recovery(fault):
+    waiting = {"jobId": "1002", "fileHash": "a" * 32, "rootEpoch": 13, "generation": 4}
+    witness = {
+        "armedRootEpoch": 13, "settledRootEpoch": 14, "wait": waiting,
+        "publication": {**waiting, "publishedRootEpoch": 14},
+        "catalog": {"sharedFilesTotal": 1000, "completionSource": "structuredLog", "running": False, "pending": False},
+        "readPressure": {
+            "/library/scan": {"successfulReads": 4},
+            "/library/files": {"busyResponses": 20, "recoveredReads": 1, "successfulReads": 1,
+                               "httpStatus": 503, "errorCode": "PERSISTENCE_BUSY", "maxBusySeconds": 9.9},
+        },
+    }
+    if fault == "generation":
+        witness["publication"]["generation"] += 1
+    elif fault == "different-cut":
+        waiting["rootEpoch"] -= 2
+    elif fault == "unsettled-cut":
+        witness["settledRootEpoch"] = None
+    elif fault == "busy":
+        witness["readPressure"]["/library/files"]["unrecoveredBusySeconds"] = 10
+    elif fault == "missing-commit":
+        del witness["publication"]
+    if fault:
+        with pytest.raises(ValueError, match="Invalid ARMv7 MD4/catalog overlap"):
+            admission.require_catalog_overlap(witness, job_id="1002", file_hash="a" * 32)
+    else:
+        admission.require_catalog_overlap(witness, job_id="1002", file_hash="a" * 32)

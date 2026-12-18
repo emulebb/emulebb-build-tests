@@ -42,7 +42,7 @@ def selections(tmp_path):
 
 @pytest.mark.parametrize(("mode", "hosted"), [
     ("profile-preflight", False), ("profile-preflight", True), ("full-smoke", False),
-    ("full-smoke", True), ("regression-256", False),
+    ("full-smoke", True), ("regression-256", False), ("regression-256-overlap", False),
 ])
 def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(monkeypatch, tmp_path, selections, mode, hosted):
     package, manifest, sbom, authority = selections
@@ -72,7 +72,7 @@ def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(mo
     harness = _pin(tmp_path / "harness-git.tar.gz", b"harness")
     contract = _pin(tmp_path / "contract.yaml", b"contract")
     base_image = None
-    if mode == "regression-256":
+    if mode in media.armv7_resource_admission.REGRESSION_MODES:
         base_image = _pin(tmp_path / "profile.qcow2", b"base")
         base_image.path.chmod(0o444)
     output = tmp_path / "sealed.cpio"
@@ -86,7 +86,7 @@ def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(mo
     assert receipt["initramfsSha256"] == hashlib.sha256(b"sealed").hexdigest()
     assert receipt["packageWorkflow"] == WORKFLOW and receipt["packageOrigin"] == "github-actions"
     assert receipt["runtimeExecuted"] is receipt["packageSmokeExecuted"] is receipt["publicationEligible"] is False
-    if mode == "regression-256":
+    if mode in media.armv7_resource_admission.REGRESSION_MODES:
         assert receipt["mixedWorkloadExecuted"] is False
         assert receipt["resourceBudget"]["observationSeconds"] == 1800
         assert "budget/emule_test_harness/armv7_resource_admission.py" in receipt["members"]

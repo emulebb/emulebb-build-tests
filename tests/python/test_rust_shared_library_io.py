@@ -743,7 +743,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     original_touch = Path.touch
     sha256 = "a" * 64
     file_hash = "b" * 32
-    attempts, catalog_checks = [], []
+    attempts, catalog_checks, overlap = [], [], []
     states = {"removed": False, "reserve": 0}
     setting = "minFreeIncomingBytes"
 
@@ -802,6 +802,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     def start(_url, job_id, start_attempts, *, api_key):
         assert api_key == subject.API_KEY and job_id == "1002"
         assert catalog_checks == [3]
+        assert overlap == (["armed"] if not attempts else ["armed", "proved"])
         attempts.append(capacity(mount)["availableInodes"])
         start_attempts.append({"id": job_id})
 
@@ -811,6 +812,16 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         catalog_checks.append(capacity(mount)["availableInodes"])
         if fault == "catalog":
             raise RuntimeError("catalog did not quiesce")
+
+    def begin_overlap():
+        assert capacity(mount)["availableInodes"] == 0 and attempts == []
+        overlap.append("armed")
+
+    def finish_overlap(job_id, observed_hash):
+        assert (job_id, observed_hash) == ("1002", file_hash)
+        assert result["daemonFailure"]["payloadVerified"] is True and attempts == [0]
+        assert capacity(mount)["availableInodes"] == 0
+        overlap.append("proved")
 
     def deliver(_url, _key, job_id, **proof):
         assert job_id == "1002" and proof["expected_hash"] == file_hash and proof["expected_sha256"] == sha256
@@ -834,15 +845,15 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     inputs = {"run_root": tmp_path, "receiver_url": "http://127.0.0.1:1010",
               "source_url": "http://127.0.0.1:1011", "source_port": 1012,
               "openapi": openapi, "requests": subject._low_disk_rest_requests(openapi, mount / "incoming"),
-              "settle_receiver_catalog": settle_catalog}
+              "settle_receiver_catalog": settle_catalog, "catalog_window": (begin_overlap, finish_overlap)}
     if fault == "wrong-failure":
         with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
-        assert result["recovered"] is False and attempts == [0]
+        assert result["recovered"] is False and attempts == [0] and overlap == ["armed"]
     elif fault == "catalog":
         with pytest.raises(RuntimeError, match="catalog did not quiesce"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
-        assert result["recovered"] is False and attempts == [] and "pressureErrno" not in result
+        assert result["recovered"] is False and attempts == [] and overlap == [] and "pressureErrno" not in result
     else:
         subject.low_resource_disk_recovery(mount, result, **inputs)
         assert result["daemonFailure"] == {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,

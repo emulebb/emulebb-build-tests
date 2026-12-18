@@ -112,10 +112,17 @@ def _readonly_image(path: Path) -> bool:
     return not bool(info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
 
 
+def _armv7_regression_selection(args: argparse.Namespace):
+    overlap = getattr(args, "local_armv7_overlap_regression_receipt", None)
+    if overlap:
+        return overlap, armv7_resource_admission.OVERLAP_REGRESSION_MODE
+    return getattr(args, "local_armv7_regression_receipt", None), armv7_resource_admission.REGRESSION_MODE
+
+
 def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path) -> Path:
     """Admit same-volume local media before performing any guest disk reads."""
     admission = getattr(args, "local_armv7_resource_admission_receipt", None)
-    regression = getattr(args, "local_armv7_regression_receipt", None)
+    regression, regression_mode = _armv7_regression_selection(args)
     armv7_diagnostic = getattr(args, "local_armv7_diagnostic_receipt", None) or regression
     riscv64_diagnostic = getattr(args, "local_riscv64_diagnostic_receipt", None)
     i686_diagnostic = getattr(args, "local_i686_diagnostic_receipt", None)
@@ -150,7 +157,7 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
                 "publicationEligible": False, "sourceSha": args.source, "harnessSha": args.harness,
                 "packageSha256": args.package, "manifestSha256": args.manifest,
                 media_key: getattr(args, boot_key)[1],
-                **({"mode": armv7_resource_admission.REGRESSION_MODE if regression else "full-smoke"}
+                **({"mode": regression_mode if regression else "full-smoke"}
                    if diagnostic else {"smokeScope": scope})}
     if any(media.get(key) != value for key, value in expected.items()) or (
         media.get("runtimeExecuted") is not False or media.get("publicationEligible") is not False
@@ -786,7 +793,7 @@ def _run_once(
             stream.truncate(FREEBSD_RETURN_BYTES)
     console = args.output_dir / "guest-console.log"
     armv7_admission = bool(getattr(args, "local_armv7_resource_admission_receipt", None))
-    regression = getattr(args, "local_armv7_regression_receipt", None)
+    regression, regression_mode = _armv7_regression_selection(args)
     diagnostic = (getattr(args, "local_armv7_diagnostic_receipt", None)
                   or regression
                   or getattr(args, "local_riscv64_diagnostic_receipt", None)
@@ -810,7 +817,7 @@ def _run_once(
     _write_json(args.output_dir / "runtime-inputs.json", {
         "target": args.target, **identity,
         **({"smokeScope": armv7_resource_admission.MEDIA_SCOPE} if armv7_admission else {}),
-        **({"resourceProfile": armv7_resource_admission.REGRESSION_MODE} if regression else {}),
+        **({"resourceProfile": regression_mode} if regression else {}),
         **({"executionOrigin": "local-development", "mediaReceiptSha256": diagnostic[1]} if diagnostic else {}),
         **({"executionOrigin": "github-actions", "mediaReceiptSha256": hosted_diagnostic[1]} if hosted_diagnostic else {}),
         "mediaSha256": {key: pin.digest for key, pin in pins.items()},
@@ -991,6 +998,8 @@ def main() -> None:
                        help="Replay the sealed ARMv7 capability probe without executing the mixed workload")
     scope.add_argument("--local-armv7-regression-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Run the sealed ARMv7 30-minute mixed workload under the local disk lease")
+    scope.add_argument("--local-armv7-overlap-regression-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Run the sealed ARMv7 mixed workload with a verified MD4/catalog publication overlap")
     scope.add_argument("--local-armv7-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Validate a sealed ARMv7 full-smoke capsule under the local physical disk lease")
     scope.add_argument("--local-riscv64-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
@@ -1050,6 +1059,7 @@ def main() -> None:
             parser.error(str(error))
     if (args.local_single_transfer_receipt or args.local_armv7_resource_admission_receipt
             or args.local_armv7_regression_receipt
+            or args.local_armv7_overlap_regression_receipt
             or args.local_armv7_diagnostic_receipt or args.local_riscv64_diagnostic_receipt
             or args.local_i686_diagnostic_receipt or args.local_ppc64le_diagnostic_receipt):
         try:

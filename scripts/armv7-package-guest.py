@@ -27,6 +27,8 @@ _SCRATCH = _OUTPUT / "scratch"
 _REPORT = _OUTPUT / "smoke.json"
 _FAILURE_REPORT = _OUTPUT / "smoke-failure.json"
 _REGRESSION = "regression-256"
+_OVERLAP_REGRESSION = "regression-256-overlap"
+_REGRESSIONS = (_REGRESSION, _OVERLAP_REGRESSION)
 _REGRESSION_REPORTS = _OUTPUT / "regression"
 _GID, _UID = 1235, 1234
 _FIXTURE_IP = "192.0.2.2"
@@ -42,7 +44,7 @@ _EXIT_MARKERS = {"i686": "EMULEBB_I686_ARTIFACT_PROBE_EXIT", "ppc64le": "EMULEBB
 def _inputs():
     pins = json.loads((MEDIA / "inputs.json").read_bytes())
     target = pins.get("target", "armv7")
-    if (target not in _PORTS or pins["mode"] not in {"profile-preflight", "full-smoke", _REGRESSION}
+    if (target not in _PORTS or pins["mode"] not in {"profile-preflight", "full-smoke", *_REGRESSIONS}
             or (target != "armv7" and pins["mode"] != "full-smoke")):
         raise ValueError("Unexpected native package fixture scope")
     for name, digest in pins["files"].items():
@@ -143,7 +145,7 @@ def _worker():
     smoke = harness / "scripts/smoke-rust-release-package.py"
     if pins["mode"] == "profile-preflight":
         _profile_preflight(smoke, rust, _SCRATCH, pins)
-    elif pins["mode"] == _REGRESSION:
+    elif pins["mode"] in _REGRESSIONS:
         _run_regression(pins, rust, harness)
     else:
         command = [
@@ -176,7 +178,7 @@ def _run_regression(pins, rust, harness):
         larger_host=False, hosted_disk_preflight=False, persistence_policy=None,
         native_root=native, report_root=_REGRESSION_REPORTS, archive=archive, rust_repo=rust,
         source_sha=pins["sourceSha"], version=pins["version"],
-    ), armv7_guest=True)
+    ), armv7_guest=True, catalog_overlap=pins["mode"] == _OVERLAP_REGRESSION)
     if result["status"] != "passed":
         raise RuntimeError(f"ARMv7 regression failed at {result['firstBlocker']}")
 
@@ -202,6 +204,8 @@ def _supervise_regression(command, env, libc, pins):
                   profile=_REGRESSION, publicationEligible=False, packageSmokeExecuted=False,
                   mixedWorkloadExecuted=passed, campaign=campaign, supervisorOomEvents=events,
                   workerExit=worker.returncode)
+    if pins["mode"] == _OVERLAP_REGRESSION:
+        report["mode"] = _OVERLAP_REGRESSION
     if passed:
         try:
             budget.require_regression(report, pins)
@@ -263,7 +267,7 @@ def _main():
         try:
             env = _provision_worker_environment()
             command = [sys.executable, "-B", __file__, "--worker"]
-            if pins["mode"] == _REGRESSION:
+            if pins["mode"] in _REGRESSIONS:
                 _supervise_regression(command, env, libc, pins)
             else:
                 try:

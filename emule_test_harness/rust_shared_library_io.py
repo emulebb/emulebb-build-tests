@@ -988,6 +988,7 @@ def wait_for_reload(
     completion_logs: tuple[Path, dict[Path, int]] | None = None,
     observe: Callable[[dict[str, object]], None] | None = None,
     initial_budget: InitialScanBudget | None = None,
+    read_request: Callable[..., dict] | None = None,
 ) -> dict[str, object]:
     """Poll one reload to completion while retaining only sanitized counters."""
 
@@ -997,6 +998,7 @@ def wait_for_reload(
     disk_before = disk_io_snapshot(disk_counter_key)
     max_active = 0
     max_disk_active = 0
+    read = read_request or client.request
     observations: list[dict[str, object]] = []
     final: dict[str, object] | None = None
     completed_reload: dict[str, object] | None = None
@@ -1008,7 +1010,7 @@ def wait_for_reload(
         if initial_budget is not None:
             initial_budget.check_idle(time.monotonic())
         sampler.maybe_sample()
-        data = client.request(
+        data = read(
             "GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
         )
         progress = compact_progress(data)
@@ -1050,7 +1052,7 @@ def wait_for_reload(
     sampler.maybe_sample(force=True)
     disk_after = disk_io_snapshot(disk_counter_key)
     shared_started = time.monotonic()
-    shared = client.request(
+    shared = read(
         "GET",
         LIBRARY_FILES_PROBE_PATH,
         timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS,
@@ -5187,6 +5189,7 @@ def low_resource_disk_recovery(
     root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
     openapi: dict, requests: dict[str, dict], persistence_backpressure: bool = False,
     settle_receiver_catalog: Callable[[], None] | None = None,
+    catalog_window: tuple[Callable[[], None], Callable[[str, str], None]] | None = None,
 ) -> None:
     """Drive real delivery through ENOSPC and recover the same verified job."""
     floor = 1024 * 1024
@@ -5267,6 +5270,8 @@ def low_resource_disk_recovery(
         if (evidence.get("pressureErrno") != errno.ENOSPC or exhausted["availableInodes"] != 0
                 or exhausted["availableBytes"] < floor + payload_bytes):
             raise RuntimeError("Bounded volume did not isolate inode exhaustion from transfer admission")
+        if catalog_window is not None:
+            catalog_window[0]()
         native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
         failure_started = time.monotonic()
         failure_deadline = failure_started + 90
@@ -5306,6 +5311,8 @@ def low_resource_disk_recovery(
             failed_delivery, timeout_seconds=90, interval_seconds=0.5,
             description="verified payload delivery rejected with ENOSPC", retry_exceptions=(),
         )
+        if catalog_window is not None:
+            catalog_window[1](job_id, file_hash)
     finally:
         for filler in filler_paths:
             filler.unlink()
@@ -5360,7 +5367,7 @@ def low_resource_disk_recovery(
 
 def run_low_resource_campaign(
     paths: HarnessPaths, spec: FixtureSpec, profile: str, capacity: dict[str, int], result: dict,
-    *, guest_fixture_target: dict[str, object] | None = None,
+    *, guest_fixture_target: dict[str, object] | None = None, catalog_overlap: bool = False,
 ) -> None:
     """Exercise the small fixture and a same-profile transfer restart inside one cap."""
     files, jobs, unfinished = (capacity[key] for key in ("libraryFiles", "retainedJobs", "incompleteJobs"))
@@ -5470,35 +5477,100 @@ def run_low_resource_campaign(
 
     def prove_low_disk(source_url: str, source_port: int) -> None:
         stage("low-disk-recovery")
-        result["boundedFilesystem"] = {}
+        disk_evidence: dict = {}
+        result["boundedFilesystem"] = disk_evidence
         assert disk_contract is not None
         openapi, requests = disk_contract
+        logs = profile_dir / "logs"
+        overlap_offsets: dict[Path, int] = {}
+        overlap_budget: InitialScanBudget | None = None
+
+        def completed_catalog(offsets: dict[Path, int], budget: InitialScanBudget, *, read_request=None) -> dict:
+            settled = wait_for_reload(
+                label="lowDiskCatalog", client=client, process=process, sampler=sampler, disk_counter_key=None,
+                expected_scanned=files, completion_logs=(profile_dir, offsets),
+                timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, poll_seconds=0.5, initial_budget=budget,
+                read_request=read_request,
+            )
+            if settled["sharedFilesTotal"] != files:
+                raise RuntimeError("Low-disk setup requires the full settled receiver catalog")
+            return {
+                "sharedFilesTotal": settled["sharedFilesTotal"], "elapsedSeconds": settled["elapsedSeconds"],
+                "completionSource": settled["completionSource"], "running": settled["settledProgress"]["running"],
+                "pending": settled["settledProgress"]["pending"],
+            }
 
         def settle_catalog() -> None:
             stage("low-disk-catalog")
             offsets = reload_log_offsets(profile_dir)
             budget = InitialScanBudget(time.monotonic(), files, spec.total_bytes)
             client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
-            settled = wait_for_reload(
-                label="lowDiskCatalog", client=client, process=process, sampler=sampler, disk_counter_key=None,
-                expected_scanned=files, completion_logs=(profile_dir, offsets),
-                timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, poll_seconds=0.5, initial_budget=budget,
+            disk_evidence["receiverCatalog"] = completed_catalog(offsets, budget)
+            if catalog_overlap and not any(
+                cut.get("acquired") is True and cut.get("settledRootEpoch") == epoch + 1
+                for epoch, cut in diagnostic_logs.catalog_root_fences(logs, offsets).items()
+            ):
+                raise RuntimeError("The patched daemon must report a complete catalog fence before overlap admission")
+            stage("low-disk-recovery")
+
+        def begin_overlap() -> None:
+            nonlocal overlap_offsets, overlap_budget
+            stage("low-disk-arming-catalog-overlap")
+            overlap_offsets = reload_log_offsets(profile_dir)
+            overlap_budget = InitialScanBudget(time.monotonic(), files, spec.total_bytes)
+            disk_evidence["catalogOverlap"] = {}
+            client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+
+            def open_cut() -> int | None:
+                if process.poll() is not None:
+                    raise RuntimeError("The receiver exited before opening the catalog publication fence")
+                cuts = diagnostic_logs.catalog_root_fences(logs, overlap_offsets)
+                current = [epoch for epoch, cut in cuts.items()
+                           if cut.get("acquired") is True and "settledRootEpoch" not in cut]
+                if len(current) > 1:
+                    raise RuntimeError("More than one root catalog publication fence is active")
+                if not current and any(cut.get("acquired") is True for cut in cuts.values()):
+                    raise RuntimeError("The fresh catalog publication fence closed before the fixture could start")
+                return current[0] if current else None
+
+            epoch = rust_local_ed2k.wait_for(
+                open_cut, timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS,
+                interval_seconds=0.1, description="a fresh open catalog publication fence", retry_exceptions=(),
             )
-            if settled["sharedFilesTotal"] != files:
-                raise RuntimeError("Low-disk setup requires the full settled receiver catalog")
-            result["boundedFilesystem"]["receiverCatalog"] = {
-                "sharedFilesTotal": settled["sharedFilesTotal"], "elapsedSeconds": settled["elapsedSeconds"],
-                "completionSource": settled["completionSource"], "running": settled["settledProgress"]["running"],
-                "pending": settled["settledProgress"]["pending"],
-            }
+            disk_evidence["catalogOverlap"]["armedRootEpoch"] = epoch
+            stage("low-disk-recovery")
+
+        def finish_overlap(job_id: str, file_hash: str) -> None:
+            stage("low-disk-verifying-catalog-overlap")
+            assert overlap_budget is not None
+            witness = disk_evidence["catalogOverlap"]
+            read_pressure: dict = {}
+            witness["readPressure"] = read_pressure
+
+            def read_catalog(method: str, path: str, *, timeout_seconds: float) -> dict:
+                return _persistence_read(
+                    lambda timeout: client.request(method, path, timeout_seconds=timeout),
+                    read_pressure.setdefault(path.split("?", 1)[0], {}), deadline=time.monotonic() + timeout_seconds,
+                )
+
+            witness["catalog"] = completed_catalog(overlap_offsets, overlap_budget, read_request=read_catalog)
+            epoch = witness["armedRootEpoch"]
+            cuts = diagnostic_logs.catalog_root_fences(logs, overlap_offsets)
+            witness["settledRootEpoch"] = cuts.get(epoch, {}).get("settledRootEpoch")
+            witness.update(diagnostic_logs.md4_catalog_publication(
+                logs, overlap_offsets, job_id=job_id, file_hash=file_hash, epoch=epoch,
+            ))
+            from .armv7_resource_admission import require_catalog_overlap
+            require_catalog_overlap(witness, job_id=job_id, file_hash=file_hash)
             stage("low-disk-recovery")
 
         low_resource_disk_recovery(
-            low_disk_root, result["boundedFilesystem"], run_root=run_root,
+            low_disk_root, disk_evidence, run_root=run_root,
             receiver_url=client.base_url.removesuffix("/api/v1"), source_url=source_url, source_port=source_port,
             openapi=openapi, requests=requests,
             **({"persistence_backpressure": True, "settle_receiver_catalog": settle_catalog}
                if guest_fixture_target is not None else {}),
+            **({"catalog_window": (begin_overlap, finish_overlap)} if catalog_overlap else {}),
         )
         result["retainedAfterLowDisk"] = retained_download_observation(client, expected)
         if not result["retainedAfterLowDisk"]["ok"]:
@@ -5571,7 +5643,8 @@ def run_low_resource_campaign(
                           "errorCount": sum(len(source.errors) for source in clients)}
 
 
-def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = False) -> dict[str, object]:
+def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = False,
+                           catalog_overlap: bool = False) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
@@ -5583,6 +5656,8 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
         raise ValueError("Unsupported Linux library campaign target")
     if armv7_guest and (profile != "regression-256" or args.hosted_disk_preflight):
         raise ValueError("The native ARMv7 guest only supports the local 256 MiB regression")
+    if catalog_overlap and not armv7_guest:
+        raise ValueError("Catalog overlap requires the sealed ARMv7 regression")
     arm64 = target == LIBRARY_CONTAINER_ARM64_TARGET
     if arm64 and profile != "regression-256":
         raise ValueError("ARM64 library campaigns require --resource-profile regression-256")
@@ -5692,7 +5767,8 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
             if armv7_guest:
                 result["firstBlocker"] = "guest-profile-mount"
                 guest_fixture_target = _armv7_guest_fixture_target(native)
-                run_low_resource_campaign(paths, spec, profile, capacity, result, guest_fixture_target=guest_fixture_target)
+                run_low_resource_campaign(paths, spec, profile, capacity, result,
+                                          guest_fixture_target=guest_fixture_target, catalog_overlap=catalog_overlap)
             else:
                 run_low_resource_campaign(paths, spec, profile, capacity, result)
             return result

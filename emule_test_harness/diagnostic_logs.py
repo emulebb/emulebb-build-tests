@@ -21,6 +21,12 @@ DOWNLOAD_PREPARATION_MESSAGES = (
     "download preparation admitted", "Kad source supplement started",
     "Kad source supplement finished", "remembered direct source probe started",
 )
+CATALOG_ROOT_TARGET = "emulebb_ed2k::ed2k_transfer::shared_catalog"
+MD4_PUBLICATION_TARGET = "emulebb_ed2k::ed2k_transfer::local_mutation::job_hash"
+_CATALOG_ACQUIRED = "catalog root publication fence acquired"
+_CATALOG_SETTLED = "catalog root publication fence settled"
+_MD4_WAIT = "MD4 activation waiting for catalog root publication"
+_MD4_PUBLISHED = "MD4 activation publication completed after root overlap"
 
 
 def rust_log_fields(
@@ -43,6 +49,54 @@ def rust_log_fields(
                 fields = record.get("fields")
                 if isinstance(fields, dict) and fields.get("message") in messages:
                     yield fields
+
+
+def catalog_root_fences(logs_dir: Path, offsets: dict[Path, int]) -> dict[int, dict[str, int | bool]]:
+    """Read the odd root cuts and their corresponding settlement from one log window."""
+    cuts: dict[int, dict[str, int | bool]] = {}
+    for event in rust_log_fields(logs_dir, offsets, target=CATALOG_ROOT_TARGET,
+                                 messages=(_CATALOG_ACQUIRED, _CATALOG_SETTLED)):
+        epoch = event.get("root_epoch")
+        if type(epoch) is not int or epoch < 1 or epoch % 2 != 1:
+            raise RuntimeError("Catalog fence evidence has an invalid odd root epoch")
+        cut = cuts.setdefault(epoch, {})
+        if event["message"] == _CATALOG_ACQUIRED:
+            if event.get("event") != "catalog_root_publication_started" or "acquired" in cut:
+                raise RuntimeError("Catalog fence acquired evidence is invalid or repeated")
+            cut["acquired"] = True
+        else:
+            if (event.get("event") != "catalog_root_publication_settled"
+                    or event.get("settled_root_epoch") != epoch + 1 or "settledRootEpoch" in cut):
+                raise RuntimeError("Catalog fence settlement evidence is invalid or repeated")
+            cut["settledRootEpoch"] = epoch + 1
+    return cuts
+
+
+def md4_catalog_publication(
+    logs_dir: Path, offsets: dict[Path, int], *, job_id: str, file_hash: str, epoch: int,
+) -> dict[str, dict]:
+    """Project only the admitted job's matching MD4 overlap and successful publication."""
+    found = {}
+    for event in rust_log_fields(logs_dir, offsets, target=MD4_PUBLICATION_TARGET,
+                                 messages=(_MD4_WAIT, _MD4_PUBLISHED)):
+        if str(event.get("job_id")) != job_id or event.get("file_hash") != file_hash:
+            continue
+        waiting = event["message"] == _MD4_WAIT
+        label = "wait" if waiting else "publication"
+        if event.get("root_epoch" if waiting else "overlap_root_epoch") != epoch:
+            continue
+        expected_event = "md4_activation_catalog_overlap" if waiting else "md4_activation_publication_completed"
+        generation = event.get("generation")
+        if event.get("event") != expected_event or type(generation) is not int or generation < 0 or label in found:
+            raise RuntimeError("MD4 overlap evidence is invalid or repeated")
+        record = {"jobId": job_id, "fileHash": file_hash, "generation": generation, "rootEpoch": epoch}
+        if not waiting:
+            published = event.get("published_root_epoch")
+            if type(published) is not int or published <= epoch or published % 2 != 0:
+                raise RuntimeError("MD4 durable publication did not use a stable catalog epoch")
+            record["publishedRootEpoch"] = published
+        found[label] = record
+    return found
 
 
 def summarize_rust_delivery_io(logs_dir: Path, offsets: dict[Path, int]) -> dict[str, Any]:

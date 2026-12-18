@@ -19,6 +19,8 @@ SCHEMA = "emulebb.armv7-resource-admission/1"
 MEDIA_SCOPE = "armv7-resource-admission"
 GUEST_ENTRYPOINT = "armv7-resource-admission.pyz"
 REGRESSION_MODE = "regression-256"
+OVERLAP_REGRESSION_MODE = "regression-256-overlap"
+REGRESSION_MODES = (REGRESSION_MODE, OVERLAP_REGRESSION_MODE)
 REGRESSION_SCHEMA = "emulebb.armv7-resource-regression/1"
 REGRESSION_SECONDS = 1800
 MEMORY_BYTES = 256 * 1024**2
@@ -197,6 +199,37 @@ def require_admission(report: dict | None, *, source: str, harness: str, package
         raise ValueError("Invalid ARMv7 worker capability evidence") from error
 
 
+def require_catalog_overlap(witness: dict, *, job_id: str, file_hash: str) -> None:
+    """Require the admitted job to wait on and publish after the same odd catalog cut."""
+    try:
+        epoch = witness["armedRootEpoch"]
+        waiting, published = witness["wait"], witness["publication"]
+        settled = witness["settledRootEpoch"]
+        publish_epoch = published["publishedRootEpoch"]
+        catalog = witness["catalog"]
+        reads = witness["readPressure"]
+        expected = {"jobId": job_id, "fileHash": file_hash, "rootEpoch": epoch, "generation": waiting["generation"]}
+        if (type(epoch) is not int or epoch < 1 or epoch % 2 != 1 or type(settled) is not int or settled != epoch + 1
+                or type(waiting["generation"]) is not int or waiting["generation"] < 0
+                or waiting != expected or published != {**expected, "publishedRootEpoch": publish_epoch}
+                or type(publish_epoch) is not int or publish_epoch < settled or publish_epoch % 2 != 0
+                or catalog["sharedFilesTotal"] != 1000 or catalog["completionSource"] != "structuredLog"
+                or catalog["running"] is not False or catalog["pending"] is not False
+                or set(reads) != {"/library/scan", "/library/files"}):
+            raise ValueError("Incomplete causal MD4/catalog overlap evidence")
+        for item in reads.values():
+            busy, recovered = item.get("busyResponses", 0), item.get("recoveredReads", 0)
+            successes = item["successfulReads"]
+            if (type(successes) is not int or successes < 1 or type(busy) is not int or type(recovered) is not int
+                    or not 0 <= recovered <= min(busy, successes) or "unrecoveredBusySeconds" in item
+                    or (busy and (recovered < 1 or item.get("httpStatus") != 503
+                                  or item.get("errorCode") != "PERSISTENCE_BUSY"
+                                  or not 0 <= item["maxBusySeconds"] <= 10))):
+                raise ValueError("Catalog persistence readback did not settle")
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("Invalid ARMv7 MD4/catalog overlap evidence") from error
+
+
 def require_regression(report: dict | None, media: dict) -> None:
     """Require the distinct 30-minute workload proof, independent of boot success."""
     if not isinstance(report, dict) or not all(report.get(key) == media[key] for key in (
@@ -212,6 +245,9 @@ def require_regression(report: dict | None, media: dict) -> None:
             or report.get("publicationEligible") is not False or report.get("packageSmokeExecuted") is not False
             or report.get("mixedWorkloadExecuted") is not True):
         raise ValueError("ARMv7 regression did not complete within the selected resource profile")
+    mode = media.get("mode", REGRESSION_MODE)
+    if mode not in REGRESSION_MODES or report.get("mode", REGRESSION_MODE) != mode:
+        raise ValueError("ARMv7 regression evidence does not match the selected workload mode")
     try:
         campaign = report["campaign"]
         kernel = campaign["kernelResourceBudget"]
@@ -258,5 +294,9 @@ def require_regression(report: dict | None, media: dict) -> None:
                 or disk["recovered"] is not True or disk["delivery"]["reusedJob"] is not True
                 or disk["expectedSha256"] != disk["delivery"]["sha256"]):
             raise ValueError("Incomplete ARMv7 mixed workload evidence")
+        if mode == OVERLAP_REGRESSION_MODE:
+            if (disk["jobId"], disk["hash"]) != (disk["delivery"]["jobId"], disk["delivery"]["hash"]):
+                raise ValueError("ARMv7 overlap and disk recovery must use the same admitted job")
+            require_catalog_overlap(disk["catalogOverlap"], job_id=disk["jobId"], file_hash=disk["hash"])
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid ARMv7 mixed workload evidence") from error

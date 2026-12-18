@@ -272,6 +272,7 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
     ("riscv64", "admission-target"),
     ("armv7", "diagnostic"), ("armv7", "diagnostic-profile"), ("armv7", "diagnostic-scope"),
     ("armv7", "diagnostic-storage"), ("armv7", "diagnostic-origin"), ("riscv64", "diagnostic-target"),
+    ("armv7", "overlap"), ("armv7", "overlap-scope"),
 ])
 def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypatch, tmp_path, target, fault):
     workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
@@ -295,11 +296,12 @@ def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypa
         del document["signedBootReceiptSha256"]
     admission = bool(fault and fault.startswith("admission"))
     diagnostic = bool(fault and fault.startswith("diagnostic"))
+    overlap = bool(fault and fault.startswith("overlap"))
     if admission and fault != "admission-scope":
         document["smokeScope"] = replay.armv7_resource_admission.MEDIA_SCOPE
         if fault != "admission-entrypoint":
             document["members"] = {replay.armv7_resource_admission.GUEST_ENTRYPOINT: "a" * 64}
-    if diagnostic:
+    if diagnostic or overlap:
         document.update(
             mode="profile-preflight" if fault == "diagnostic-scope" else "full-smoke",
             packageSmokeExecuted=False, kernelSha256=kernel.digest, smokeDependenciesReceiptSha256="f" * 64,
@@ -308,6 +310,10 @@ def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypa
             storageKernelReceiptSha256="invalid" if fault == "diagnostic-storage" else "d" * 64,
             profileDiskSha256="a" * 64 if fault == "diagnostic-profile" else base.digest,
         )
+    if overlap:
+        admission_module = replay.armv7_resource_admission
+        document.update(mode=admission_module.OVERLAP_REGRESSION_MODE if fault == "overlap" else admission_module.REGRESSION_MODE,
+                        resourceBudget=admission_module.REGRESSION_BUDGET, mixedWorkloadExecuted=False)
     if firmware:
         document["firmwareSha256"] = "e" * 64 if fault == "firmware" else firmware.digest
     receipt = _pin(output / "media.json", json.dumps(document).encode())
@@ -315,15 +321,16 @@ def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypa
         target=target, base=(base.path, base.digest), kernel=(kernel.path, kernel.digest),
         firmware=(firmware.path, firmware.digest) if firmware else None, initrd=(initrd.path, initrd.digest),
         work_dir=volume / "work", source=source, harness=harness, package=package, manifest=manifest,
-        local_single_transfer_receipt=None if (admission or diagnostic) else (receipt.path, receipt.digest), iso=None,
+        local_single_transfer_receipt=None if (admission or diagnostic or overlap) else (receipt.path, receipt.digest), iso=None,
         local_armv7_resource_admission_receipt=(receipt.path, receipt.digest) if admission else None,
         local_armv7_diagnostic_receipt=(receipt.path, receipt.digest) if diagnostic else None,
+        local_armv7_overlap_regression_receipt=(receipt.path, receipt.digest) if overlap else None,
         backing_file=[(base.path, base.digest)] if fault == "backing" else [],
     )
     monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     try:
-        if fault and fault not in {"admission", "diagnostic"}:
+        if fault and fault not in {"admission", "diagnostic", "overlap"}:
             with pytest.raises(ValueError, match="profile disk|OpenSBI|entrypoint|scope|local ARMv7|prepared storage"):
                 replay._local_replay_volume(args, workspace, output)
         else:

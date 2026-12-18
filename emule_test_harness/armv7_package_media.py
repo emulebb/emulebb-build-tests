@@ -23,7 +23,7 @@ from .rust_local_ed2k import file_sha256
 
 _PACKAGE_INIT = _GUEST_INIT.with_name("armv7-package-guest.py")
 _AUTHORITY_SCHEMA = "emulebb.armv7-gnu-package-authority/1"
-_MODES = ("profile-preflight", "full-smoke", armv7_resource_admission.REGRESSION_MODE)
+_MODES = ("profile-preflight", "full-smoke", *armv7_resource_admission.REGRESSION_MODES)
 _DIGEST = r"[a-f0-9]{64}"
 
 
@@ -68,7 +68,7 @@ def _assemble_package_capsule(output: Path, packages: list[tuple[Path, str, int]
                "armv7_boot_init.py": hashlib.sha256(boot_init).hexdigest()}
     payload = {name: _read_member(pin) for name, pin in materials.items()}
     payload["armv7_boot_init.py"] = boot_init
-    if pins["mode"] == armv7_resource_admission.REGRESSION_MODE:
+    if pins["mode"] in armv7_resource_admission.REGRESSION_MODES:
         for module in (armv7_resource_admission, rust_cgroup_budget):
             path = Path(module.__file__)
             name = f"budget/emule_test_harness/{path.name}"
@@ -91,7 +91,7 @@ def seal_capsule(
 ) -> dict:
     if mode not in _MODES or any(re.fullmatch(GIT_SHA, sha) is None for sha in (source, harness)):
         raise ValueError("Select an exact ARMv7 diagnostic scope, Rust revision and Harness revision")
-    regression = mode == armv7_resource_admission.REGRESSION_MODE
+    regression = mode in armv7_resource_admission.REGRESSION_MODES
     if regression and (hosted or local_profile_base is None):
         raise ValueError("ARMv7 resource regression requires a local sealed profile base")
     expected = _authority(authority, source, package, manifest_sha, hosted=hosted)
