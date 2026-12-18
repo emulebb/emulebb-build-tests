@@ -514,6 +514,7 @@ def _request(
     method: str = "GET",
     json_body: dict[str, object] | None = None,
     expected_statuses: tuple[int, ...] | None = None,
+    timeout_seconds: float | None = None,
 ) -> bytes:
     headers = {"X-API-Key": api_key} if api_key else {}
     body = None
@@ -522,7 +523,8 @@ def _request(
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS.get()) as response:
+        timeout = HTTP_TIMEOUT_SECONDS.get() if timeout_seconds is None else timeout_seconds
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             accepted = expected_statuses or ((200,) if method == "GET" else (200, 201, 202))
             if response.status not in accepted:
                 raise RuntimeError(f"unexpected HTTP {response.status} from {url}")
@@ -536,10 +538,11 @@ def _request(
 
 
 def request_document(base_url: str, method: str, path: str, api_key: str, body: dict | None = None,
-                     *, expected_statuses: tuple[int, ...] | None = None) -> dict:
+                     *, expected_statuses: tuple[int, ...] | None = None,
+                     timeout_seconds: float | None = None) -> dict:
     """Use this smoke's HTTP transport and require the current REST envelope."""
     document = json.loads(_request(base_url + path, method=method, api_key=api_key, json_body=body,
-                                   expected_statuses=expected_statuses))
+                                   expected_statuses=expected_statuses, timeout_seconds=timeout_seconds))
     if (not isinstance(document, dict) or not isinstance(document.get("data"), (dict, list))
             or not isinstance(document.get("meta"), dict) or document["meta"].get("apiVersion") != "v1"):
         raise RuntimeError("Packaged REST must return the current v1 data/meta envelope")

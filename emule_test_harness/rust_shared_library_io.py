@@ -1546,10 +1546,9 @@ def run_coupled_reload(
             raise TimeoutError("coupled scan/transfer exceeded the campaign deadline")
         return value
 
-    def read(path: str, *, collection: bool = False) -> dict:
-        request = native.request_document if collection else native.request_json
+    def read(path: str) -> dict:
         return native._parallel_read(
-            lambda: request(base_url, "GET", "/api/v1" + path, API_KEY),
+            lambda: native.request_json(base_url, "GET", "/api/v1" + path, API_KEY),
             read_attempts, path=path,
         )
 
@@ -1648,6 +1647,27 @@ def run_coupled_reload(
         if kad_publications is not None:
             evidence["kadSamplesDuringHashing"] = 0
 
+        def read_library_page(path: str) -> dict:
+            paging = evidence["libraryPaging"]
+
+            def fetch() -> dict:
+                timeout = min(STATUS_LATENCY_LIMIT_SECONDS, remaining())
+                started = time.monotonic()
+                try:
+                    document = native.request_document(
+                        base_url, "GET", "/api/v1" + path, API_KEY, timeout_seconds=timeout,
+                    )
+                finally:
+                    elapsed = time.monotonic() - started
+                    paging["pageAttempts"] = paging.get("pageAttempts", 0) + 1
+                    paging["lastPageLatencySeconds"] = elapsed
+                    paging["maxPageLatencySeconds"] = max(paging.get("maxPageLatencySeconds", 0), elapsed)
+                if elapsed > timeout:
+                    raise TimeoutError("coupled library page exceeded its observation budget")
+                return document
+
+            return native._parallel_read(fetch, read_attempts, path=path)
+
         def observe(progress: dict[str, object], *, detail: dict | None = None) -> dict[str, object]:
             nonlocal previous_hashing_bytes, last_print, last_library_probe
             source_sampler.maybe_sample()
@@ -1682,7 +1702,7 @@ def run_coupled_reload(
                     started = time.monotonic()
                     # Require an actual continuation page through the canonical cursor helper.
                     rows = rust_rest_contract.iter_library_files(
-                        lambda path: read(path, collection=True), view="shared", limit=50,
+                        read_library_page, view="shared", limit=50,
                     )
                     if len(list(islice(rows, 51))) != 51:
                         raise RuntimeError("coupled library traversal did not reach page two")

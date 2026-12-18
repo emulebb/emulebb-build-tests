@@ -125,25 +125,25 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
 @pytest.mark.unit
 @pytest.mark.parametrize(("fault", "low_resource"), [
     (fault, False) for fault in (None, "activation", "no-hashing", "no-byte-growth", "budget", "scan",
-                                 "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown")
+                                 "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown",
+                                 "page-timeout", "page-overrun", "page-http-failure", "page-deadline")
 ] + [(fault, True) for fault in (None, "disabled-after-restart", "restart-detail-timeout",
                                   "restart-detail-deadline", "restart-detail-rest-error", "restart-parts-timeout")])
 def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(
     monkeypatch, tmp_path, fault, low_resource,
 ):
     native_owner = subject._native_transfer_harness()
-    state = {"parts": 0, "removed": False}
+    state = {"parts": 0, "removed": False, "hashing": False}
     file_hash, job_id = "31" * 16, "100001"
     profile = tmp_path / "receiver"
     incoming = profile / "incoming" / "Foundation.Coupled.Payload.bin"
     started, stopped, scans, source_settings, mutations = [], [], [], [], []
     paging_cursors = []
+    page_timeouts = []
+    clock = 100.0
     source_process = object()
     sample = SimpleNamespace(maybe_sample=lambda **kwargs: None, summary=lambda: {"sampleCount": 4})
     source_client = SimpleNamespace(base_url="http://source/api/v1")
-    now = 100.0
-    if fault in {"restart-detail-timeout", "restart-detail-deadline"}:
-        monkeypatch.setattr(subject.time, "monotonic", lambda: now)
     (tmp_path / "receiver.log").write_text(
         "initial shared-directory reload disabled by daemon settings\n", encoding="utf-8")
     receiver = SimpleNamespace(base_url="http://receiver/api/v1",
@@ -163,7 +163,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
                                     "softTargetBytes": 64 * 1024 * 1024, "limitBytes": 128 * 1024 * 1024}}
 
     def request(url, method, path, key, body=None, **kwargs):
-        nonlocal now
+        nonlocal clock
         assert key == subject.API_KEY
         if method == "POST":
             if path == "/api/v1/servers":
@@ -190,14 +190,15 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
                 if fault in {"restart-detail-timeout", "restart-detail-deadline"}:
                     timeout = native_owner.HTTP_TIMEOUT_SECONDS.get()
                     assert timeout == (0.25 if fault == "restart-detail-deadline" else 3)
-                    now += timeout
+                    clock += timeout
                     raise TimeoutError("observed socket timeout")
                 if fault == "restart-detail-rest-error":
                     raise subject.rust_local_ed2k.RustRestFailure("typed error", status=409,
                         detail=json.dumps({"error": {"code": "CONFLICT"}}))
             return {"id": job_id, "hash": file_hash, "state": "completed" if state["parts"] >= 3 else "downloading"}
         if path == "/api/v1/library/scan":
-            return {"reloadProgress": {"running": False, "pending": False}, "hashingCount": 0}
+            return {"reloadProgress": {"running": state["hashing"], "pending": False,
+                                       "activeHashCount": int(state["hashing"])}, "hashingCount": 0}
         if path == "/api/v1/stats":
             return {"downloadResources": resources}
         assert path == f"/api/v1/library/files/{file_hash}"
@@ -211,23 +212,42 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
                 return {"data": [{"id": "1", "address": "127.0.0.1", "port": 53003, "static": True,
                                   "enabled": fault != "disabled-after-restart" or len(server_reads) == 1}],
                         "meta": {"hasMore": False, "nextCursor": None}}
-            parsed = urlsplit(path)
-            assert parsed.path == "/api/v1/library/files"
-            query = parse_qs(parsed.query)
-            assert query["view"] == ["shared"] and query["limit"] == ["50"]
-            cursor = query.get("cursor", [None])[0]
-            paging_cursors.append(cursor)
-            assert cursor in (None, "next")
-            values = range(50) if cursor is None else range(50, 51)
-            return {"data": [{"hash": f"{i:032x}", "displayName": str(i)} for i in values],
-                    "meta": {"apiVersion": "v1", "hasMore": cursor is None,
-                             "nextCursor": "next" if cursor is None else None}}
+            return native_owner.request_document(url, method, path, key, body, **kwargs)
         assert method == "POST" and path == "/api/v1/downloads/remove"
         assert key == subject.API_KEY and body == {"ids": [job_id], "deleteData": True}
         state["removed"] = True
         if fault != "cleanup":
             incoming.unlink()
         return {"data": [{"id": job_id, "status": "accepted", "httpStatus": 202}]}
+
+    def library_page(request, *, timeout):
+        nonlocal clock
+        parsed = urlsplit(request.full_url)
+        assert parsed.path == "/api/v1/library/files"
+        assert request.get_method() == "GET" and request.get_header("X-api-key") == subject.API_KEY
+        query = parse_qs(parsed.query)
+        assert query["view"] == ["shared"] and query["limit"] == ["50"]
+        cursor = query.get("cursor", [None])[0]
+        assert cursor in (None, "next")
+        paging_cursors.append(cursor)
+        page_timeouts.append(timeout)
+        if fault == "page-http-failure":
+            raise HTTPError(request.full_url, 500, "error", {}, io.BytesIO(b'{"error":{"code":"INTERNAL"}}'))
+        latency = 11 if fault in {"page-timeout", "page-overrun"} else 4 if cursor is None else 0.25
+        if latency > timeout and fault != "page-overrun":
+            clock += timeout
+            raise TimeoutError("timed out")
+        clock += latency
+        values = range(50) if cursor is None else range(50, 51)
+        document = {"data": [{"hash": f"{i:032x}", "displayName": str(i)} for i in values],
+                    "meta": {"apiVersion": "v1", "hasMore": cursor is None,
+                             "nextCursor": "next" if cursor is None else None}}
+        response = io.BytesIO(json.dumps(document).encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(native_owner.urllib.request, "urlopen", library_page)
+    monkeypatch.setattr(subject, "time", SimpleNamespace(monotonic=lambda: clock))
 
     def start(url, identity, attempts, *, api_key):
         assert identity == job_id and api_key == subject.API_KEY
@@ -258,15 +278,15 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
 
     monkeypatch.setattr(subject.rust_local_ed2k, "download_part_totals", parts)
     def wait(probe, **kwargs):
-        nonlocal now
+        nonlocal clock
         assert kwargs["retry_exceptions"] == ()
         completion = kwargs["description"] == "coupled payload completion after scan"
         if completion and fault == "restart-detail-deadline":
-            now += kwargs["timeout_seconds"] - 0.25
+            clock += kwargs["timeout_seconds"] - 0.25
         value = probe()
         if completion and fault == "restart-detail-timeout":
             assert value is None
-            now += kwargs["interval_seconds"]
+            clock += kwargs["interval_seconds"]
             value = probe()
         if value is None:
             raise RuntimeError("synthetic fixture did not settle")
@@ -274,12 +294,16 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     monkeypatch.setattr(subject.rust_local_ed2k, "wait_for", wait)
 
     def reload(**kwargs):
+        nonlocal clock
         assert mutations == ["after-payload-progress"]
         assert kwargs["poll_seconds"] == subject.COUPLED_SCAN_POLL_SECONDS
         if fault == "scan":
             raise RuntimeError("scan failure")
+        clock += 2
+        state["hashing"] = fault != "no-hashing"
         for _ in range(2):
             kwargs["observe"]({"activeHashCount": 0 if fault == "no-hashing" else 1})
+        state["hashing"] = False
         return {"label": "onePercentMutation", "maxActiveHashCount": 1}
     monkeypatch.setattr(subject, "wait_for_reload", reload)
     monkeypatch.setattr(subject, "verify_coupled_watcher", lambda **kwargs: {"ok": True})
@@ -311,13 +335,15 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             client=receiver, process=object(), sampler=sample, evidence=evidence,
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
-            watch_root=tmp_path if fault is None and not low_resource else None,
-            reload_args={"label": "onePercentMutation", "timeout_seconds": 60.0, "poll_seconds": 2.0},
+            watch_root=tmp_path if not low_resource and (fault is None or fault.startswith("page-")) else None,
+            reload_args={"label": "onePercentMutation", "timeout_seconds": 2.0 if fault == "page-deadline" else 60.0,
+                         "poll_seconds": 2.0},
             require_hashing_overlap=not low_resource, low_resource_restart=restart if low_resource else None,
         )
     if fault and fault != "restart-detail-timeout":
-        expected_error = (jsonschema.ValidationError if fault == "activation" else
-                          TimeoutError if fault == "restart-parts-timeout" else
+        expected_error = (subject.rust_local_ed2k.RustRestFailure if fault == "page-http-failure" else
+                          TimeoutError if fault.startswith("page-") or fault == "restart-parts-timeout" else
+                          jsonschema.ValidationError if fault == "activation" else
                           subject._MissingHashingOverlap if fault in {"no-hashing", "no-byte-growth"} else RuntimeError)
         with pytest.raises(expected_error) as failure:
             run()
@@ -334,6 +360,19 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         if fault == "restart-parts-timeout":
             assert evidence["postRestartCompletionDetail"]["attemptCount"] == 1
             assert evidence["postRestartCompletionDetail"]["timeoutCount"] == 0
+        if fault.startswith("page-"):
+            assert paging_cursors == [None] and page_timeouts == [2 if fault == "page-deadline" else 10]
+            paging = evidence["libraryPaging"]
+            assert paging["completedTraversals"] == paging["duringHashing"] == 0
+            assert paging["pageAttempts"] == 1
+            assert paging["lastPageLatencySeconds"] == {
+                "page-timeout": 10, "page-overrun": 11, "page-http-failure": 0, "page-deadline": 2,
+            }[fault]
+            attempt = evidence["readAttempts"][-1]
+            if fault == "page-http-failure":
+                assert attempt["httpStatus"] == 500 and attempt["errorCode"] == "INTERNAL"
+            else:
+                assert attempt["errorType"] == "TimeoutError"
         if fault == "disabled-after-restart":
             assert len(server_reads) == 2 and connect_calls == ["http://source", "http://receiver"]
             assert "networkActivationAfterRestart" not in evidence
@@ -364,8 +403,12 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert evidence["status"] == "passed" and evidence["ok"]
         assert evidence["overlapObservations"] == 1
         assert evidence["activeHashObservations"] == 2
-        assert evidence["libraryPaging"]["completedTraversals"] >= 1
+        assert evidence["libraryPaging"]["completedTraversals"] == 2
+        assert evidence["libraryPaging"]["duringHashing"] == 1
         assert paging_cursors[:2] == [None, "next"]
+        assert page_timeouts[:2] == [10, 10]
+        assert evidence["libraryPaging"]["pageAttempts"] >= 2
+        assert evidence["libraryPaging"]["maxPageLatencySeconds"] == 4
         assert evidence["delivery"]["verifiedSha256"] == "a" * 64
         assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": False, "outputExists": False}
         assert state["removed"] and not incoming.exists()
