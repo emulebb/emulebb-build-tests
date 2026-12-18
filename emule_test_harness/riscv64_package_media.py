@@ -24,22 +24,22 @@ from .signed_storage_probe import _PORTS, _package, _run_storage_probe, _storage
 _LOCK_SHA256 = "7a34740d241c0f869c678ae54d18629e2f5cbe72252437042bf9d1375b2c176b"
 
 
-def _diagnostic_workflow() -> dict[str, str]:
+def _diagnostic_workflow(target: str = "riscv64") -> dict[str, str]:
     workflow = _hosted_workflow()
     branch = os.environ.get("GITHUB_REF_NAME")
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     if not event_path:
-        raise ValueError("Hosted RISC-V64 scratch requires the Builder workflow dispatch input")
+        raise ValueError("Hosted GNU scratch requires the Builder workflow dispatch input")
     event = json.loads(Path(event_path).read_bytes())
     default_branch = event.get("repository", {}).get("default_branch")
     if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or os.environ.get("GITHUB_REF_TYPE") != "branch"
             or not branch or not default_branch or branch in {"main", default_branch}
-            or event.get("inputs", {}).get("gnu_port_preflight") != "riscv64-runtime"
+            or event.get("inputs", {}).get("gnu_port_preflight") != f"{target}-runtime"
             or workflow["repository"] != "emulebb/emulebb-build"
             or os.environ.get("GITHUB_WORKFLOW_REF")
             != f"emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@refs/heads/{branch}"
             or os.environ.get("GITHUB_SHA") != workflow["workflowSha"]):
-        raise ValueError("Hosted RISC-V64 scratch is limited to the exact noncanonical Builder diagnostic")
+        raise ValueError("Hosted GNU scratch is limited to the exact noncanonical Builder diagnostic")
     return workflow
 
 
@@ -119,22 +119,26 @@ def _hosted_storage_inputs(pins: dict[str, Input], workflow: dict) -> Input:
 
 
 def _prove_hosted_storage(pins: dict[str, Input], modules: dict[str, bytes], packages: list[tuple[Path, str, int]],
-                          workflow: dict, work: Path, evidence: Path) -> Input:
-    candidates = [(path, digest) for path, digest, _ in packages if path.name == "busybox-static_1.37.0-6+b9_riscv64.deb"]
+                          workflow: dict, work: Path, evidence: Path, *, target: str = "riscv64") -> Input:
+    candidates = [(path, digest) for path, digest, _ in packages if path.name.startswith("busybox-static_")]
     if len(candidates) != 1:
-        raise ValueError("The exact signed RISC-V64 closure must include the reviewed static BusyBox")
+        raise ValueError(f"The exact signed {target} closure must include the reviewed static BusyBox")
     shell = Input(*candidates[0])
-    _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS["riscv64"])
+    _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[target])
     base = pins["base"]
     _checked_chain(pins["qemu_img"].path, [base], [base.path])
     work.mkdir()
     evidence.mkdir()
-    probe = {key: pins[key] for key in ("base", "boot", "storage", "staged_packages", "firmware", "kernel", "qemu", "qemu_img")}
-    probe["initrd"] = _storage_initrd("riscv64", work / "storage.cpio", shell, modules)
-    observed = _run_storage_probe("riscv64", probe, work, evidence)
-    receipt = evidence / "riscv64-storage-boot.json"
+    probe = {key: pins[key] for key in ("base", "storage", "staged_packages", "firmware", "kernel", "qemu", "qemu_img")}
+    if target == "riscv64":
+        probe["boot"] = pins["boot"]
+    else:
+        probe["firmware_receipt"] = pins["firmware_receipt"]
+    probe["initrd"] = _storage_initrd(target, work / "storage.cpio", shell, modules)
+    observed = _run_storage_probe(target, probe, work, evidence)
+    receipt = evidence / f"{target}-storage-boot.json"
     _write_json(receipt, {
-        "schema": "emulebb.riscv64.storage-boot/1", "scope": "hosted-storage-boot", "status": "passed",
+        "schema": f"emulebb.{target}.storage-boot/1", "scope": "hosted-storage-boot", "status": "passed",
         "origin": "github-actions", "workflow": workflow, "inputsSha256": {key: pin.digest for key, pin in probe.items()},
         "busyboxPackageSha256": shell.digest, "storageModules": list(modules),
         "runtimeExecuted": True, "packageSmokeExecuted": False, "publicationEligible": False, **observed,

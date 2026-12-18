@@ -64,14 +64,15 @@ def _package(receipt: Input, row: object, expected: str, port: Port) -> Input:
     return Input.read([str(path), row["sha256"]])
 
 
-def _i686_storage_inputs(pins: dict[str, Input]) -> tuple[Input, Input, dict[str, bytes]]:
+def _i686_storage_inputs(pins: dict[str, Input], workflow: dict[str, str] | None = None) -> tuple[Input, Input, dict[str, bytes]]:
     storage = pins["storage"]
     port = _PORTS["i686"]
     receipt = _pinned_document(storage)
     kernel = pins["kernel"]
     expected = {
         "schema": "emulebb.i686.signed-storage-inputs/1", "scope": "signed-bookworm-storage-and-static-busybox-inputs",
-        "origin": "local-development", "status": "passed", "guestArchitecture": "i386", "kernelRelease": port.release,
+        "origin": "github-actions" if workflow else "local-development", "workflow": workflow,
+        "status": "passed", "guestArchitecture": "i386", "kernelRelease": port.release,
         "runtimeExecuted": False, "guestExecuted": False, "packageSmokeExecuted": False, "publicationEligible": False,
     }
     if (any(receipt.get(key) != value for key, value in expected.items())

@@ -146,9 +146,10 @@ def _worker():
             "--expected-source-sha", pins["sourceSha"], "--expected-harness-sha", pins["harnessSha"],
             "--expected-channel", pins["channel"], "--retained-package-sha256", pins["packageSha256"],
             "--portable-http-timeout-seconds", "20", "--report-path", str(_REPORT),
+            "--failure-report-path", str(_FAILURE_REPORT),
         ]
         if target == "armv7":
-            command.extend(["--armv7-delivery-diagnostics", "--failure-report-path", str(_FAILURE_REPORT)])
+            command.append("--armv7-delivery-diagnostics")
         subprocess.run(command, check=True)
 
 

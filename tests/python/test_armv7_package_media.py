@@ -139,12 +139,8 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
             assert command[command.index(flag) + 1] == value
         assert "--local-portable-single-transfer" not in command
         assert ("--armv7-delivery-diagnostics" in command) == (target == "armv7")
-        assert ("--failure-report-path" in command) == (target == "armv7")
-        reports = {Path(command[command.index("--report-path") + 1]).resolve()}
-        if target == "armv7":
-            reports.add(Path(command[command.index("--failure-report-path") + 1]).resolve())
-        assert reports == ({output.resolve() / "smoke.json", output.resolve() / "smoke-failure.json"}
-                           if target == "armv7" else {output.resolve() / "smoke.json"})
+        reports = {Path(command[command.index(flag) + 1]).resolve() for flag in ("--report-path", "--failure-report-path")}
+        assert reports == {output.resolve() / "smoke.json", output.resolve() / "smoke-failure.json"}
         assert all(path.is_relative_to(get_workspace_output_root()) and not path.exists() for path in reports)
         assert Path(command[2]).is_relative_to(get_required_emule_workspace_root())
         assert Path(command[command.index("--rust-repo") + 1]).is_relative_to(get_required_emule_workspace_root())

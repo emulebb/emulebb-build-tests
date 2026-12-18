@@ -199,6 +199,37 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
     return volume
 
 
+def _admit_hosted_direct_media(args: argparse.Namespace, output: Path) -> None:
+    from .riscv64_package_media import _diagnostic_workflow
+
+    workflow = _diagnostic_workflow(args.target)
+    receipt = Input.read(args.hosted_signed_gnu_receipt)
+    if not receipt.path.is_relative_to(output) or args.backing_file or not args.work_dir.is_relative_to(output):
+        raise ValueError("Hosted native GNU replay requires managed scratch and one pristine base")
+    media = _pinned_document(receipt)
+    expected = {
+        "schema": "emulebb.rust.portable-replay-media/1", "target": args.target, "status": "verified",
+        "mode": "full-smoke", "runtimeExecuted": False, "publicationEligible": False, "packageSmokeExecuted": False,
+        "sourceSha": args.source, "harnessSha": args.harness, "packageSha256": args.package, "manifestSha256": args.manifest,
+        "packageOrigin": "github-actions", "channel": "nightly", "packageWorkflow": workflow,
+        "initramfsSha256": args.initrd[1], "kernelSha256": args.kernel[1],
+        "firmwareSha256": args.firmware[1], "profileDiskSha256": args.base[1],
+    }
+    if (any(media.get(key) != value for key, value in expected.items())
+            or media.get("publicationEligible") is not False or media.get("runtimeExecuted") is not False
+            or media.get("packageSmokeExecuted") is not False or any(
+                re.fullmatch(r"[a-f0-9]{64}", str(media.get(key))) is None
+                for key in ("storageProofSha256", "firmwareReceiptSha256", "packageAuthoritySha256", "sbomSha256")
+            )):
+        raise ValueError("Hosted native GNU media must match the exact Builder attempt and signed inputs")
+    for part in (args.base, args.initrd, args.kernel, args.firmware):
+        if not Path(part[0]).resolve(strict=True).is_relative_to(output):
+            raise ValueError("Hosted native GNU boot files must remain in managed scratch")
+    base = Path(args.base[0]).resolve(strict=True)
+    if not _readonly_image(base) or base.stat().st_size != media.get("profileDiskBytes"):
+        raise ValueError("Hosted native GNU replay must use its verified read-only profile base")
+
+
 def _download_ppc64le_base(staged: Path) -> str:
     """Read back exactly the disk bytes already pinned by the historical guest."""
     digest, sha256 = hashlib.sha512(), hashlib.sha256()
@@ -752,6 +783,7 @@ def _run_once(
                   or getattr(args, "local_riscv64_diagnostic_receipt", None)
                   or getattr(args, "local_i686_diagnostic_receipt", None)
                   or getattr(args, "local_ppc64le_diagnostic_receipt", None))
+    hosted_diagnostic = getattr(args, "hosted_signed_gnu_receipt", None)
     command = _qemu_command(args.target, pins, overlays[0], console, overlays[1] if len(overlays) == 2 else None,
                             return_disk, freebsd_accelerator=freebsd_accelerator, armv7_admission=armv7_admission)
     if native_media is not None:
@@ -770,6 +802,7 @@ def _run_once(
         "target": args.target, **identity,
         **({"smokeScope": armv7_resource_admission.MEDIA_SCOPE} if armv7_admission else {}),
         **({"executionOrigin": "local-development", "mediaReceiptSha256": diagnostic[1]} if diagnostic else {}),
+        **({"executionOrigin": "github-actions", "mediaReceiptSha256": hosted_diagnostic[1]} if hosted_diagnostic else {}),
         "mediaSha256": {key: pin.digest for key, pin in pins.items()},
         "backingSha256": [pin.digest for pin in backing],
     })
@@ -817,8 +850,7 @@ def _run_once(
             evidence_error = str(error)
     report = evidence.pop("guestReport")
     if report is not None and authority is None and native_media is None and not armv7_admission:
-        failed_armv7 = (args.target == "armv7" and report.get("schema") == "emulebb.rust.package-smoke-failure/1")
-        if failed_armv7:
+        if report.get("schema") == "emulebb.rust.package-smoke-failure/1":
             if (type(evidence["guestExit"]) is int and evidence["guestExit"] > 0 and report.get("status") == "failed"
                     and (report.get("sourceSha"), report.get("harnessSha"), report.get("assetSha256"))
                     == (args.source, args.harness, args.package)):
@@ -936,6 +968,8 @@ def main() -> None:
                        help="Replay a verified Builder i686 archive with the signed Bookworm kernel")
     scope.add_argument("--local-ppc64le-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Replay a verified Builder POWER64LE archive with the signed pseries kernel")
+    scope.add_argument("--hosted-signed-gnu-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Replay the i686 or POWER64LE package from this exact hosted Builder attempt")
     parser.add_argument("--freebsd-accelerator", choices=("kvm", "tcg"),
                         help="FreeBSD ARM64 native package replay accelerator (default: kvm).")
     args = parser.parse_args()
@@ -961,6 +995,10 @@ def main() -> None:
         good["i686"] = {"kernel", "initrd", "firmware"}
     if args.local_ppc64le_diagnostic_receipt:
         good["ppc64le"] = {"kernel", "initrd", "firmware"}
+    if args.hosted_signed_gnu_receipt:
+        if args.target not in {"i686", "ppc64le"}:
+            parser.error("Hosted signed GNU replay supports the i686 and POWER64LE diagnostic routes")
+        good[args.target] = {"kernel", "initrd", "firmware"}
     boot_keys = {key for key in ("kernel", "initrd", "iso", "firmware", "firmware_vars",
                                 "runtime_iso", "media_receipt", "authority", "native_media_receipt") if getattr(args, key)}
     if boot_keys != good.get(args.target, {"iso"}):
@@ -974,6 +1012,11 @@ def main() -> None:
             or args.work_dir.is_relative_to(args.output_dir) or args.output_dir.is_relative_to(args.work_dir)):
         parser.error("Use distinct fresh directories outside sources, with reports under the workspace output root")
     volume = None
+    if args.hosted_signed_gnu_receipt:
+        try:
+            _admit_hosted_direct_media(args, output)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if (args.local_single_transfer_receipt or args.local_armv7_resource_admission_receipt
             or args.local_armv7_diagnostic_receipt or args.local_riscv64_diagnostic_receipt
             or args.local_i686_diagnostic_receipt or args.local_ppc64le_diagnostic_receipt):
