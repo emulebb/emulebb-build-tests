@@ -142,7 +142,7 @@ def _hosted_workflow() -> dict[str, str]:
 def _archive(target: str, package: Input, manifest_sha: str, source: str,
              hosted_workflow: dict[str, str] | None = None, channel: str = "nightly",
              *, armv7_builder_diagnostic: bool = False, riscv64_builder_diagnostic: bool = False,
-             local_i686_archive: bool = False) -> tuple[dict, Input, Input]:
+             local_signed_gnu_archive: bool = False) -> tuple[dict, Input, Input]:
     manifest = Input.read([str(package.path) + ".manifest.json", manifest_sha])
     data = json.loads(manifest.path.read_bytes())
     version = data["version"]
@@ -165,10 +165,10 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str,
         riscv64_diagnostic = (riscv64_builder_diagnostic and target == "riscv64" and channel == "nightly"
                               and hosted_workflow.get("repository") == "emulebb/emulebb-build"
                               and (os.environ.get("GITHUB_ACTIONS") != "true" or hosted_workflow == _hosted_workflow()))
-        i686_diagnostic = (local_i686_archive and target == "i686" and channel == "nightly"
-                            and hosted_workflow.get("repository") == "emulebb/emulebb-build"
-                            and os.environ.get("GITHUB_ACTIONS") != "true")
-        if ((target not in {"s390x", "loong64"} and not armv7_diagnostic and not riscv64_diagnostic and not i686_diagnostic)
+        local_gnu_diagnostic = (local_signed_gnu_archive and target in {"i686", "ppc64le"} and channel == "nightly"
+                                 and hosted_workflow.get("repository") == "emulebb/emulebb-build"
+                                 and os.environ.get("GITHUB_ACTIONS") != "true")
+        if ((target not in {"s390x", "loong64"} and not armv7_diagnostic and not riscv64_diagnostic and not local_gnu_diagnostic)
                 or data.get("origin") != "github-actions" or data.get("channel") != channel
                 or data.get("workflow") != hosted_workflow
                 or not hosted_release_version(version, channel, source, hosted_workflow)):

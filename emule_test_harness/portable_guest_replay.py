@@ -118,13 +118,17 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
     armv7_diagnostic = getattr(args, "local_armv7_diagnostic_receipt", None)
     riscv64_diagnostic = getattr(args, "local_riscv64_diagnostic_receipt", None)
     i686_diagnostic = getattr(args, "local_i686_diagnostic_receipt", None)
-    diagnostic = armv7_diagnostic or riscv64_diagnostic or i686_diagnostic
+    power_diagnostic = getattr(args, "local_ppc64le_diagnostic_receipt", None)
+    direct_diagnostic = i686_diagnostic or power_diagnostic
+    diagnostic = armv7_diagnostic or riscv64_diagnostic or direct_diagnostic
     if (admission or armv7_diagnostic) and args.target != "armv7":
         raise ValueError("Resource admission and full diagnostics require the local ARMv7 guest")
     if riscv64_diagnostic and args.target != "riscv64":
         raise ValueError("The RISC-V64 diagnostic requires the local RISC-V64 guest")
     if i686_diagnostic and args.target != "i686":
         raise ValueError("The signed i686 diagnostic requires the local i686 guest")
+    if power_diagnostic and args.target != "ppc64le":
+        raise ValueError("The signed POWER64LE diagnostic requires the local pseries guest")
     if args.target not in LOCAL_SINGLE_TRANSFER_TARGETS or os.environ.get("GITHUB_ACTIONS") == "true":
         raise ValueError("Local replay requires a portable GNU guest")
     volume = configured_volume(required=True)
@@ -137,7 +141,7 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
     if not receipt.is_relative_to(output):
         raise ValueError("The local replay media receipt must be under the workspace output root")
     media = _pinned_document(Input(receipt, receipt_digest))
-    boot_key = "initrd" if GUESTS[args.target].boot == "kernel" or i686_diagnostic else "iso"
+    boot_key = "initrd" if GUESTS[args.target].boot == "kernel" or direct_diagnostic else "iso"
     media_key = "initramfsSha256" if boot_key == "initrd" else "isoSha256"
     scope = armv7_resource_admission.MEDIA_SCOPE if admission else "single-transfer"
     expected = {"schema": "emulebb.rust.portable-replay-media/1", "target": args.target,
@@ -163,7 +167,7 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
         }
     ):
         raise ValueError("The full diagnostic requires exact prepared storage, smoke dependencies, and SBOM")
-    if (riscv64_diagnostic or i686_diagnostic) and (
+    if (riscv64_diagnostic or direct_diagnostic) and (
         (media.get("packageOrigin"), media.get("channel")) != ("github-actions", "nightly")
         or re.fullmatch(r"[a-f0-9]{64}", str(media.get("storageProofSha256"))) is None
         or re.fullmatch(r"[a-f0-9]{64}", str(media.get("packageAuthoritySha256"))) is None
@@ -179,8 +183,8 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
         or re.fullmatch(r"[a-f0-9]{64}", str(media.get("signedBootReceiptSha256"))) is None
     ):
         raise ValueError("The local replay must use its pinned pristine profile disk and signed boot media")
-    if (args.target == "riscv64" or i686_diagnostic) and media.get("firmwareSha256") != args.firmware[1]:
-        raise ValueError("The local replay must use its pinned OpenSBI or SeaBIOS firmware")
+    if (args.target == "riscv64" or direct_diagnostic) and media.get("firmwareSha256") != args.firmware[1]:
+        raise ValueError("The local replay must use its pinned OpenSBI or platform BIOS firmware")
     disk_inputs = [args.base, *args.backing_file]
     boot_inputs = [part for part in (args.iso, args.initrd, args.kernel, args.firmware) if part]
     for selected in [*disk_inputs, *boot_inputs]:
@@ -385,7 +389,7 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, con
                   profile_overlay: Path | None = None, return_disk: Path | None = None,
                   *, freebsd_accelerator: str = "kvm", armv7_admission: bool = False) -> list[str]:
     guest = GUESTS[target]
-    kernel_boot = guest.boot == "kernel" or (target == "i686" and "kernel" in pins)
+    kernel_boot = guest.boot == "kernel" or (target in {"i686", "ppc64le"} and "kernel" in pins)
     machine, cpu, cpus = guest.machine, guest.cpu, "2"
     accelerator = {"armv7": "tcg"}.get(target, "tcg,thread=multi")
     if target in FREEBSD_NATIVE_TARGETS:
@@ -410,14 +414,14 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, con
     elif target != "armv7":
         raise ValueError("Diskless boot is only supported for the ARMv7 guest")
     if kernel_boot:
-        console_device = "ttyAMA0" if target == "armv7" else "ttyS0"
+        console_device = {"armv7": "ttyAMA0", "ppc64le": "hvc0"}.get(target, "ttyS0")
         entrypoint = ("/qualification-inputs/" + armv7_resource_admission.GUEST_ENTRYPOINT
                       if armv7_admission else "/guest-proof")
         command.extend([
             "-nic", "none", "-kernel", str(pins["kernel"].path), "-initrd", str(pins["initrd"].path),
             "-append", f"console={console_device} rdinit={entrypoint} panic=-1",
         ])
-        if target in {"riscv64", "i686"}:
+        if target in {"riscv64", "i686", "ppc64le"}:
             command.extend(["-bios", str(pins["firmware"].path)])
     else:
         command.extend([
@@ -746,7 +750,8 @@ def _run_once(
     armv7_admission = bool(getattr(args, "local_armv7_resource_admission_receipt", None))
     diagnostic = (getattr(args, "local_armv7_diagnostic_receipt", None)
                   or getattr(args, "local_riscv64_diagnostic_receipt", None)
-                  or getattr(args, "local_i686_diagnostic_receipt", None))
+                  or getattr(args, "local_i686_diagnostic_receipt", None)
+                  or getattr(args, "local_ppc64le_diagnostic_receipt", None))
     command = _qemu_command(args.target, pins, overlays[0], console, overlays[1] if len(overlays) == 2 else None,
                             return_disk, freebsd_accelerator=freebsd_accelerator, armv7_admission=armv7_admission)
     if native_media is not None:
@@ -929,6 +934,8 @@ def main() -> None:
                        help="Replay a verified Builder RISC-V64 archive locally without release admission")
     scope.add_argument("--local-i686-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Replay a verified Builder i686 archive with the signed Bookworm kernel")
+    scope.add_argument("--local-ppc64le-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Replay a verified Builder POWER64LE archive with the signed pseries kernel")
     parser.add_argument("--freebsd-accelerator", choices=("kvm", "tcg"),
                         help="FreeBSD ARM64 native package replay accelerator (default: kvm).")
     args = parser.parse_args()
@@ -952,6 +959,8 @@ def main() -> None:
             "arm64-compose": {"iso", "runtime_iso", "firmware", "firmware_vars", "media_receipt", "authority"}}
     if args.local_i686_diagnostic_receipt:
         good["i686"] = {"kernel", "initrd", "firmware"}
+    if args.local_ppc64le_diagnostic_receipt:
+        good["ppc64le"] = {"kernel", "initrd", "firmware"}
     boot_keys = {key for key in ("kernel", "initrd", "iso", "firmware", "firmware_vars",
                                 "runtime_iso", "media_receipt", "authority", "native_media_receipt") if getattr(args, key)}
     if boot_keys != good.get(args.target, {"iso"}):
@@ -967,7 +976,7 @@ def main() -> None:
     volume = None
     if (args.local_single_transfer_receipt or args.local_armv7_resource_admission_receipt
             or args.local_armv7_diagnostic_receipt or args.local_riscv64_diagnostic_receipt
-            or args.local_i686_diagnostic_receipt):
+            or args.local_i686_diagnostic_receipt or args.local_ppc64le_diagnostic_receipt):
         try:
             volume = _local_replay_volume(args, workspace, output)
         except (OSError, ValueError) as error:

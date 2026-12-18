@@ -30,7 +30,9 @@ _PORTS = {
     "armv7": ("armv7l", 4, 379),  # Linux ARM EABI finit_module
     "riscv64": ("riscv64", 8, 273),  # Linux asm-generic finit_module
     "i686": ("i686", 4, 350),
+    "ppc64le": ("ppc64le", 8, 353),
 }
+_EXIT_MARKERS = {"i686": "EMULEBB_I686_ARTIFACT_PROBE_EXIT", "ppc64le": "EMULEBB_PPC64LE_TEST_EXIT"}
 
 
 def _inputs():
@@ -131,8 +133,9 @@ def _worker():
         raise RuntimeError("Package smoke must execute with only its guest user credentials")
     pins = _inputs()
     target = pins.get("target", "armv7")
-    rust = _checkout("rust", pins["sourceSha"], use_pack=target == "i686")
-    harness = _checkout("harness", pins["harnessSha"], use_pack=target == "i686")
+    use_pack = target in {"i686", "ppc64le"}
+    rust = _checkout("rust", pins["sourceSha"], use_pack=use_pack)
+    harness = _checkout("harness", pins["harnessSha"], use_pack=use_pack)
     smoke = harness / "scripts/smoke-rust-release-package.py"
     if pins["mode"] == "profile-preflight":
         _profile_preflight(smoke, rust, _SCRATCH, pins)
@@ -175,7 +178,7 @@ def _main():
         raise RuntimeError("Package witness must be the native two-CPU guest init")
     libc = ctypes.CDLL(None, use_errno=True)
     result = 1
-    exit_marker = "EMULEBB_I686_ARTIFACT_PROBE_EXIT" if machine == "i686" else "EMULEBB_GUEST_TEST_EXIT"
+    exit_marker = _EXIT_MARKERS.get(machine, "EMULEBB_GUEST_TEST_EXIT")
     try:
         target = _inputs().get("target", "armv7")
         expected_machine, expected_pointer_bytes, module_syscall = _PORTS[target]

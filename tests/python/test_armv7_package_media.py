@@ -96,7 +96,7 @@ def test_rejects_fabricated_or_cross_attempt_hosted_authority(monkeypatch, tmp_p
         media._authority(authority, SOURCE, package, manifest.digest, hosted=True)
 
 
-@pytest.mark.parametrize("target", ["armv7", "riscv64", "i686"])
+@pytest.mark.parametrize("target", ["armv7", "riscv64", "i686", "ppc64le"])
 def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(monkeypatch, tmp_path, target):
     from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root
 
@@ -151,13 +151,15 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
 
     monkeypatch.setitem(args, "subprocess", SimpleNamespace(run=run))
     guest()
-    assert source_packs == [("rust", SOURCE, target == "i686"), ("harness", HARNESS, target == "i686")]
+    uses_pack = target in {"i686", "ppc64le"}
+    assert source_packs == [("rust", SOURCE, uses_pack), ("harness", HARNESS, uses_pack)]
 
 
 @pytest.mark.parametrize("failed", [False, True])
 @pytest.mark.parametrize(("target", "exit_marker"), [
     ("armv7", "EMULEBB_GUEST_TEST_EXIT"),
     ("i686", "EMULEBB_I686_ARTIFACT_PROBE_EXIT"),
+    ("ppc64le", "EMULEBB_PPC64LE_TEST_EXIT"),
 ])
 def test_guest_frames_the_raw_shared_report_without_rewriting_it(tmp_path, capsys, failed, target, exit_marker):
     emit = runpy.run_path(str(media._PACKAGE_INIT))["_emit"]
