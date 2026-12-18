@@ -96,7 +96,8 @@ def test_rejects_fabricated_or_cross_attempt_hosted_authority(monkeypatch, tmp_p
         media._authority(authority, SOURCE, package, manifest.digest, hosted=True)
 
 
-def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(monkeypatch, tmp_path):
+@pytest.mark.parametrize("target", ["armv7", "riscv64"])
+def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(monkeypatch, tmp_path, target):
     from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root
 
     guest = runpy.run_path(str(media._PACKAGE_INIT))["_worker"]
@@ -112,7 +113,7 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
     monkeypatch.setitem(args, "os", SimpleNamespace(getuid=lambda: 1234, getgid=lambda: 1235, getgroups=list,
                                                    chown=lambda *values: ownership.append(values)))
     monkeypatch.setitem(args, "_checkout", lambda label, revision: workspace / "repos" / label)
-    monkeypatch.setitem(args, "_inputs", lambda: {"sourceSha": SOURCE, "harnessSha": HARNESS, "mode": "full-smoke",
+    monkeypatch.setitem(args, "_inputs", lambda: {"sourceSha": SOURCE, "harnessSha": HARNESS, "mode": "full-smoke", "target": target,
                                                   "version": VERSION, "channel": "nightly", "packageSha256": "a" * 64})
     env = args["_provision_worker_environment"]()
     for key in ("EMULEBB_WORKSPACE_ROOT", "EMULEBB_WORKSPACE_OUTPUT_ROOT"):
@@ -126,15 +127,18 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
 
     def run(command, *, check):
         assert check is True and command[2].endswith("smoke-rust-release-package.py")
-        for flag, value in (("--platform", "armv7"), ("--expected-channel", "nightly"),
+        for flag, value in (("--platform", target), ("--expected-channel", "nightly"),
                             ("--expected-source-sha", SOURCE), ("--expected-harness-sha", HARNESS),
                             ("--retained-package-sha256", "a" * 64), ("--portable-http-timeout-seconds", "20")):
             assert command[command.index(flag) + 1] == value
         assert "--local-portable-single-transfer" not in command
-        assert "--armv7-delivery-diagnostics" in command
-        reports = {Path(command[command.index(flag) + 1]).resolve()
-                   for flag in ("--report-path", "--failure-report-path")}
-        assert reports == {output.resolve() / name for name in ("smoke.json", "smoke-failure.json")}
+        assert ("--armv7-delivery-diagnostics" in command) == (target == "armv7")
+        assert ("--failure-report-path" in command) == (target == "armv7")
+        reports = {Path(command[command.index("--report-path") + 1]).resolve()}
+        if target == "armv7":
+            reports.add(Path(command[command.index("--failure-report-path") + 1]).resolve())
+        assert reports == ({output.resolve() / "smoke.json", output.resolve() / "smoke-failure.json"}
+                           if target == "armv7" else {output.resolve() / "smoke.json"})
         assert all(path.is_relative_to(get_workspace_output_root()) and not path.exists() for path in reports)
         assert Path(command[2]).is_relative_to(get_required_emule_workspace_root())
         assert Path(command[command.index("--rust-repo") + 1]).is_relative_to(get_required_emule_workspace_root())

@@ -19,21 +19,20 @@ def checked(operation, *arguments):
         raise OSError(code, os.strerror(code), operation.__name__)
 
 
-def storage_proof(libc, modules):
+def storage_proof(libc, modules, *, module_syscall=379):
     loaded = []
     for module in sorted(modules.glob("*.ko")):
         name = module.stem.split("-", 1)[1]
         parameters = b"numdummies=0" if name == "dummy" else b""
         with module.open("rb") as stream:
-            # Linux ARM EABI uses syscall 379 for finit_module.
-            checked(libc.syscall, ctypes.c_long(379), stream.fileno(), parameters, 0)
+            checked(libc.syscall, ctypes.c_long(module_syscall), stream.fileno(), parameters, 0)
         loaded.append(name)
     mountpoint = Path("/run/emulebb-profile")
     mountpoint.mkdir()
     target = os.fsencode(mountpoint)
     flags = 2 | 4 | 8  # nosuid, nodev, noexec
     marker = mountpoint / "storage-probe"
-    payload = b"eMuleBB ARMv7 profile write proof\n"
+    payload = b"eMuleBB guest profile write proof\n"
     checked(libc.mount, b"/dev/vda", target, b"ext4", ctypes.c_ulong(flags), None)
     try:
         with marker.open("xb") as stream:
@@ -45,7 +44,7 @@ def storage_proof(libc, modules):
     checked(libc.mount, b"/dev/vda", target, b"ext4", ctypes.c_ulong(flags | 1), None)
     try:
         if marker.read_bytes() != payload:
-            raise RuntimeError("ARMv7 storage write did not survive remount")
+            raise RuntimeError("Guest storage write did not survive remount")
     finally:
         checked(libc.umount, target)
     return {"modules": loaded, "filesystem": "ext4", "persistedAcrossRemount": True}

@@ -52,11 +52,23 @@ def _authority(pin: Input | None, source: str, package: Input, manifest_sha: str
 
 def _read_member(pin: Input) -> bytes:
     if not 0 < pin.path.stat().st_size <= MAX_ARCHIVE_BYTES:
-        raise ValueError(f"ARMv7 capsule member exceeds its size limit: {pin.path.name}")
+        raise ValueError(f"Guest capsule member exceeds its size limit: {pin.path.name}")
     raw = pin.path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != pin.digest:
-        raise ValueError(f"ARMv7 capsule member differs from the selected pin: {pin.path.name}")
+        raise ValueError(f"Guest capsule member differs from the selected pin: {pin.path.name}")
     return raw
+
+
+def _assemble_package_capsule(output: Path, packages: list[tuple[Path, str, int]], modules: dict[str, bytes],
+                              pins: dict, materials: dict[str, Input]) -> dict[str, str]:
+    boot_init = _GUEST_INIT.read_bytes()
+    members = {**{name: pin.digest for name, pin in materials.items()},
+               "armv7_boot_init.py": hashlib.sha256(boot_init).hexdigest()}
+    payload = {name: _read_member(pin) for name, pin in materials.items()}
+    payload["armv7_boot_init.py"] = boot_init
+    payload["inputs.json"] = (json.dumps({**pins, "files": members}, sort_keys=True, indent=2) + "\n").encode("ascii")
+    _assemble(output, packages, _PACKAGE_INIT.read_bytes(), modules, qualification_files=payload)
+    return members
 
 
 def seal_capsule(
@@ -87,20 +99,12 @@ def seal_capsule(
         "rust-git.tar.gz": rust_git, "harness-git.tar.gz": harness_git, "contract.yaml": contract,
         **{f"release/{pin.path.name}": pin for pin in (package, manifest, sbom)},
     }
-    boot_init = _GUEST_INIT.read_bytes()
     pins = {"sourceSha": source, "harnessSha": harness, "packageSha256": package.digest,
             "manifestSha256": manifest.digest, "sbomSha256": sbom.digest,
             "version": metadata["version"], "channel": channel, "mode": mode}
-    pins["files"] = {**{name: pin.digest for name, pin in materials.items()},
-                     "armv7_boot_init.py": hashlib.sha256(boot_init).hexdigest()}
-    payload = {name: _read_member(pin) for name, pin in materials.items()}
-    payload["armv7_boot_init.py"] = boot_init
-    payload["inputs.json"] = (json.dumps(pins, sort_keys=True, indent=2) + "\n").encode("ascii")
-    _assemble(output, [*packages, *runtime_dependencies], _PACKAGE_INIT.read_bytes(), modules,
-              qualification_files=payload)
+    members = _assemble_package_capsule(output, [*packages, *runtime_dependencies], modules, pins, materials)
     return {
-        **{key: value for key, value in pins.items() if key != "files"},
-        "members": pins["files"], "openApiSha256": contract.digest,
+        **pins, "members": members, "openApiSha256": contract.digest,
         "schema": "emulebb.rust.portable-replay-media/1", "target": "armv7",
         "status": "verified", "initramfsSha256": file_sha256(output), "kernelSha256": kernel.digest,
         "packageOrigin": metadata["origin"], "packageWorkflow": origin,

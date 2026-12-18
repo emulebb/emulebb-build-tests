@@ -1,5 +1,5 @@
 #!/usr/bin/python3.13
-"""Run the ARMv7 native package smoke or its prerequisite check from sealed media."""
+"""Run native package smoke from a sealed signed Debian guest."""
 
 import base64
 import ctypes
@@ -26,12 +26,18 @@ _REPORT = _OUTPUT / "smoke.json"
 _FAILURE_REPORT = _OUTPUT / "smoke-failure.json"
 _GID, _UID = 1235, 1234
 _FIXTURE_IP = "192.0.2.2"
+_PORTS = {
+    "armv7": ("armv7l", 4, 379),  # Linux ARM EABI finit_module
+    "riscv64": ("riscv64", 8, 273),  # Linux asm-generic finit_module
+}
 
 
 def _inputs():
     pins = json.loads((MEDIA / "inputs.json").read_bytes())
-    if pins["mode"] not in {"profile-preflight", "full-smoke"}:
-        raise ValueError("Unexpected ARMv7 package fixture scope")
+    target = pins.get("target", "armv7")
+    if (target not in _PORTS or pins["mode"] not in {"profile-preflight", "full-smoke"}
+            or (target != "armv7" and pins["mode"] != "full-smoke")):
+        raise ValueError("Unexpected native package fixture scope")
     for name, digest in pins["files"].items():
         member = MEDIA / name
         if member.is_symlink() or not member.is_file() or not member.resolve().is_relative_to(MEDIA):
@@ -64,17 +70,18 @@ def _checkout(label, revision):
     return repo
 
 
-def _emit(report):
+def _emit(report, target="armv7"):
     with report.open("rb") as stream:
         raw = stream.read(4 * 1024**2 + 1)
     if not 0 < len(raw) <= 4 * 1024**2:
-        raise RuntimeError("ARMv7 smoke report exceeds the serial receipt bound")
+        raise RuntimeError("Native smoke report exceeds the serial receipt bound")
     encoded = base64.b64encode(gzip.compress(raw, mtime=0)).decode("ascii")
     chunks = [encoded[offset:offset + 192] for offset in range(0, len(encoded), 192)]
-    print(f"EMULEBB_ARMV7_RECEIPT_BEGIN {len(chunks)} {hashlib.sha256(raw).hexdigest()}")
+    prefix = f"EMULEBB_{target.upper()}_RECEIPT"
+    print(f"{prefix}_BEGIN {len(chunks)} {hashlib.sha256(raw).hexdigest()}")
     for index, chunk in enumerate(chunks):
-        print(f"EMULEBB_ARMV7_RECEIPT_CHUNK {index} {chunk}")
-    print("EMULEBB_ARMV7_RECEIPT_END", flush=True)
+        print(f"{prefix}_CHUNK {index} {chunk}")
+    print(f"{prefix}_END", flush=True)
 
 
 def _profile_preflight(smoke_path, rust, scratch, pins):
@@ -109,8 +116,9 @@ def _profile_preflight(smoke_path, rust, scratch, pins):
 
 def _worker():
     if (os.getuid(), os.getgid(), os.getgroups()) != (_UID, _GID, []):
-        raise RuntimeError("ARMv7 package test must execute with only its guest user credentials")
+        raise RuntimeError("Package smoke must execute with only its guest user credentials")
     pins = _inputs()
+    target = pins.get("target", "armv7")
     rust = _checkout("rust", pins["sourceSha"])
     harness = _checkout("harness", pins["harnessSha"])
     smoke = harness / "scripts/smoke-rust-release-package.py"
@@ -118,13 +126,14 @@ def _worker():
         _profile_preflight(smoke, rust, _SCRATCH, pins)
     else:
         command = [
-            sys.executable, "-B", str(smoke), "--target-os", "linux", "--platform", "armv7", "--linux-libc", "gnu",
+            sys.executable, "-B", str(smoke), "--target-os", "linux", "--platform", target, "--linux-libc", "gnu",
             "--release-dir", str(MEDIA / "release"), "--release-version", pins["version"], "--rust-repo", str(rust),
             "--expected-source-sha", pins["sourceSha"], "--expected-harness-sha", pins["harnessSha"],
             "--expected-channel", pins["channel"], "--retained-package-sha256", pins["packageSha256"],
             "--portable-http-timeout-seconds", "20", "--report-path", str(_REPORT),
-            "--armv7-delivery-diagnostics", "--failure-report-path", str(_FAILURE_REPORT),
         ]
+        if target == "armv7":
+            command.extend(["--armv7-delivery-diagnostics", "--failure-report-path", str(_FAILURE_REPORT)])
         subprocess.run(command, check=True)
 
 
@@ -147,19 +156,23 @@ def _provision_worker_environment():
 
 
 def _main():
-    if (os.getpid(), os.getuid(), platform.machine(), struct.calcsize("P"), sys.byteorder, os.cpu_count()) != (
-        1, 0, "armv7l", 4, "little", 2,
-    ):
-        raise RuntimeError("ARMv7 package witness must be the native two-CPU guest init")
+    machine = platform.machine()
+    pointer_bytes = struct.calcsize("P")
+    if ((os.getpid(), os.getuid(), sys.byteorder, os.cpu_count()) != (1, 0, "little", 2)
+            or (machine, pointer_bytes) not in {p[:2] for p in _PORTS.values()}):
+        raise RuntimeError("Package witness must be the native two-CPU guest init")
     libc = ctypes.CDLL(None, use_errno=True)
     result = 1
     try:
-        _inputs()
+        target = _inputs().get("target", "armv7")
+        expected_machine, expected_pointer_bytes, module_syscall = _PORTS[target]
+        if (machine, pointer_bytes) != (expected_machine, expected_pointer_bytes):
+            raise RuntimeError(f"{target} package witness does not match the booted guest ABI")
         bootstrap = runpy.run_path(str(MEDIA / "armv7_boot_init.py"))
         checked = bootstrap["checked"]
         for filesystem, target in ((b"proc", b"/proc"), (b"sysfs", b"/sys"), (b"devtmpfs", b"/dev")):
             checked(libc.mount, filesystem, target, filesystem, ctypes.c_ulong(0), None)
-        bootstrap["storage_proof"](libc, Path("/emulebb-storage"))
+        bootstrap["storage_proof"](libc, Path("/emulebb-storage"), module_syscall=module_syscall)
         for arguments in (("link", "set", "lo", "up"), ("address", "add", _FIXTURE_IP + "/24", "dev", "lo")):
             subprocess.run(["/usr/bin/busybox", "ip", *arguments], check=True, timeout=10)
         WORK.mkdir()
@@ -173,20 +186,20 @@ def _main():
                                preexec_fn=_drop_worker_privileges, check=True)
             except subprocess.CalledProcessError:
                 if _FAILURE_REPORT.is_file():
-                    _emit(_FAILURE_REPORT)
+                    _emit(_FAILURE_REPORT, target)
                 raise
             else:
-                _emit(_REPORT)
+                _emit(_REPORT, target)
         finally:
             checked(libc.umount, mountpoint)
         result = 0
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        print(f"ARMv7 package guest: {error}", file=sys.stderr, flush=True)
+        print(f"Native package guest: {error}", file=sys.stderr, flush=True)
     finally:
         print(f"EMULEBB_GUEST_TEST_EXIT={result}", flush=True)
         os.sync()
         if libc.reboot(0x4321FEDC) != 0:
-            raise OSError(ctypes.get_errno(), "ARMv7 guest poweroff failed")
+            raise OSError(ctypes.get_errno(), "Native package guest poweroff failed")
 
 
 if __name__ == "__main__":

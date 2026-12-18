@@ -141,7 +141,7 @@ def _hosted_workflow() -> dict[str, str]:
 
 def _archive(target: str, package: Input, manifest_sha: str, source: str,
              hosted_workflow: dict[str, str] | None = None, channel: str = "nightly",
-             *, armv7_builder_diagnostic: bool = False) -> tuple[dict, Input, Input]:
+             *, armv7_builder_diagnostic: bool = False, local_riscv64_archive: bool = False) -> tuple[dict, Input, Input]:
     manifest = Input.read([str(package.path) + ".manifest.json", manifest_sha])
     data = json.loads(manifest.path.read_bytes())
     version = data["version"]
@@ -161,7 +161,10 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str,
     else:
         armv7_diagnostic = (armv7_builder_diagnostic and target == "armv7" and channel == "nightly"
                             and hosted_workflow.get("repository") == "emulebb/emulebb-build")
-        if ((target not in {"s390x", "loong64"} and not armv7_diagnostic)
+        riscv64_diagnostic = (local_riscv64_archive and target == "riscv64" and channel == "nightly"
+                              and hosted_workflow.get("repository") == "emulebb/emulebb-build"
+                              and os.environ.get("GITHUB_ACTIONS") != "true")
+        if ((target not in {"s390x", "loong64"} and not armv7_diagnostic and not riscv64_diagnostic)
                 or data.get("origin") != "github-actions" or data.get("channel") != channel
                 or data.get("workflow") != hosted_workflow
                 or not hosted_release_version(version, channel, source, hosted_workflow)):

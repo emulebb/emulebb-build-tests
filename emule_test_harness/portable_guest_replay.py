@@ -115,9 +115,13 @@ def _readonly_image(path: Path) -> bool:
 def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path) -> Path:
     """Admit same-volume local media before performing any guest disk reads."""
     admission = getattr(args, "local_armv7_resource_admission_receipt", None)
-    diagnostic = getattr(args, "local_armv7_diagnostic_receipt", None)
-    if (admission or diagnostic) and args.target != "armv7":
+    armv7_diagnostic = getattr(args, "local_armv7_diagnostic_receipt", None)
+    riscv64_diagnostic = getattr(args, "local_riscv64_diagnostic_receipt", None)
+    diagnostic = armv7_diagnostic or riscv64_diagnostic
+    if (admission or armv7_diagnostic) and args.target != "armv7":
         raise ValueError("Resource admission and full diagnostics require the local ARMv7 guest")
+    if riscv64_diagnostic and args.target != "riscv64":
+        raise ValueError("The RISC-V64 diagnostic requires the local RISC-V64 guest")
     if args.target not in LOCAL_SINGLE_TRANSFER_TARGETS or os.environ.get("GITHUB_ACTIONS") == "true":
         raise ValueError("Local replay requires a portable GNU guest")
     volume = configured_volume(required=True)
@@ -155,7 +159,15 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
             ("github-actions", "nightly"), ("local-development", "development"),
         }
     ):
-        raise ValueError("The ARMv7 diagnostic requires exact prepared storage, smoke dependencies, and SBOM")
+        raise ValueError("The full diagnostic requires exact prepared storage, smoke dependencies, and SBOM")
+    if riscv64_diagnostic and (
+        (media.get("packageOrigin"), media.get("channel")) != ("github-actions", "nightly")
+        or re.fullmatch(r"[a-f0-9]{64}", str(media.get("storageProofSha256"))) is None
+        or re.fullmatch(r"[a-f0-9]{64}", str(media.get("packageAuthoritySha256"))) is None
+        or not isinstance(media.get("packageWorkflow"), dict)
+        or media["packageWorkflow"].get("repository") != "emulebb/emulebb-build"
+    ):
+        raise ValueError("The RISC-V64 diagnostic requires verified local storage and the exact Builder archive")
     kernel_field = "kernelSha256" if diagnostic else "bootImageSha256"
     if boot_key == "initrd" and media.get(kernel_field) != args.kernel[1]:
         raise ValueError("The local replay must use the pinned kernel for this initramfs")
@@ -508,6 +520,15 @@ def _require_local_armv7_report(report: dict, media: dict) -> None:
         raise ValueError("ARMv7 local diagnostic failed exact artifact, native sparse-file, or delivery ownership checks")
 
 
+def _require_local_riscv64_report(report: dict, media: dict) -> None:
+    item, = report["results"]
+    if (report.get("schema") != "emulebb.rust.package-smoke/3" or report.get("origin") != "local-development"
+            or report.get("workflow") is not None or item.get("appChannel") != media.get("channel")
+            or item.get("sbomSha256") != media["sbomSha256"] or item.get("unauthenticatedStatus") != 401
+            or not item.get("webuiAssets")):
+        raise ValueError("RISC-V64 local diagnostic failed archive identity or authenticated service checks")
+
+
 def _cold_check(image: Path, overlay: Path) -> dict:
     check = subprocess.run(
         [str(image), "check", "-f", "qcow2", "--output=json", str(overlay)],
@@ -717,7 +738,8 @@ def _run_once(
             stream.truncate(FREEBSD_RETURN_BYTES)
     console = args.output_dir / "guest-console.log"
     armv7_admission = bool(getattr(args, "local_armv7_resource_admission_receipt", None))
-    armv7_diagnostic = getattr(args, "local_armv7_diagnostic_receipt", None)
+    diagnostic = (getattr(args, "local_armv7_diagnostic_receipt", None)
+                  or getattr(args, "local_riscv64_diagnostic_receipt", None))
     command = _qemu_command(args.target, pins, overlays[0], console, overlays[1] if len(overlays) == 2 else None,
                             return_disk, freebsd_accelerator=freebsd_accelerator, armv7_admission=armv7_admission)
     if native_media is not None:
@@ -735,8 +757,7 @@ def _run_once(
     _write_json(args.output_dir / "runtime-inputs.json", {
         "target": args.target, **identity,
         **({"smokeScope": armv7_resource_admission.MEDIA_SCOPE} if armv7_admission else {}),
-        **({"executionOrigin": "local-development", "mediaReceiptSha256": armv7_diagnostic[1]}
-           if armv7_diagnostic else {}),
+        **({"executionOrigin": "local-development", "mediaReceiptSha256": diagnostic[1]} if diagnostic else {}),
         "mediaSha256": {key: pin.digest for key, pin in pins.items()},
         "backingSha256": [pin.digest for pin in backing],
     })
@@ -797,7 +818,7 @@ def _run_once(
     host_clean = (not timed_out and process.returncode == 0 and base_unchanged
                   and all(row["commandExit"] == 0 and row.get("check-errors") == 0 for row in cold))
     completed = host_clean and evidence["guestExit"] == 0 and evidence["shutdownMarker"]
-    clean_local_failure = ((armv7_admission or armv7_diagnostic or getattr(args, "local_single_transfer_receipt", None)) and host_clean
+    clean_local_failure = ((armv7_admission or diagnostic or getattr(args, "local_single_transfer_receipt", None)) and host_clean
                            and evidence_error is None and evidence["shutdownMarker"]
                            and type(evidence["guestExit"]) is int and evidence["guestExit"] > 0)
     early_boot_panic = (args.target == "s390x" and not backing and host_clean and evidence_error is None
@@ -844,19 +865,20 @@ def _run_once(
         try:
             _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest,
                                       local_single_transfer=bool(getattr(args, "local_single_transfer_receipt", None)))
-            if armv7_diagnostic:
-                media = _pinned_document(Input.read(armv7_diagnostic))
-                _require_local_armv7_report(report, media)
+            if diagnostic:
+                media = _pinned_document(Input.read(diagnostic))
+                verifier = _require_local_armv7_report if args.target == "armv7" else _require_local_riscv64_report
+                verifier(report, media)
         except ValueError as error:
-            if not armv7_diagnostic:
+            if not diagnostic:
                 raise
             if custody is not None:
                 custody.unlink()
             raise _CleanLocalGuestFailure(str(error)) from error
-        if armv7_diagnostic:
-            _write_json(args.output_dir / "armv7-local-diagnostic.json", {
-                "schema": "emulebb.armv7-local-diagnostic/1", "status": "passed", "origin": "local-development",
-                "publicationEligible": False, "packageSmokeExecuted": True, "mediaReceiptSha256": armv7_diagnostic[1],
+        if diagnostic:
+            _write_json(args.output_dir / f"{args.target}-local-diagnostic.json", {
+                "schema": f"emulebb.{args.target}-local-diagnostic/1", "status": "passed", "origin": "local-development",
+                "publicationEligible": False, "packageSmokeExecuted": True, "mediaReceiptSha256": diagnostic[1],
                 "packageOrigin": media["packageOrigin"], "packageWorkflow": media["packageWorkflow"],
                 "serialSha256": evidence["serialSha256"], **identity,
             })
@@ -894,6 +916,8 @@ def main() -> None:
                        help="Replay the sealed ARMv7 capability probe without executing the mixed workload")
     scope.add_argument("--local-armv7-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Validate a sealed ARMv7 full-smoke capsule under the local physical disk lease")
+    scope.add_argument("--local-riscv64-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
+                       help="Replay a verified Builder RISC-V64 archive locally without release admission")
     parser.add_argument("--freebsd-accelerator", choices=("kvm", "tcg"),
                         help="FreeBSD ARM64 native package replay accelerator (default: kvm).")
     args = parser.parse_args()
@@ -928,7 +952,8 @@ def main() -> None:
             or args.work_dir.is_relative_to(args.output_dir) or args.output_dir.is_relative_to(args.work_dir)):
         parser.error("Use distinct fresh directories outside sources, with reports under the workspace output root")
     volume = None
-    if args.local_single_transfer_receipt or args.local_armv7_resource_admission_receipt or args.local_armv7_diagnostic_receipt:
+    if (args.local_single_transfer_receipt or args.local_armv7_resource_admission_receipt
+            or args.local_armv7_diagnostic_receipt or args.local_riscv64_diagnostic_receipt):
         try:
             volume = _local_replay_volume(args, workspace, output)
         except (OSError, ValueError) as error:
