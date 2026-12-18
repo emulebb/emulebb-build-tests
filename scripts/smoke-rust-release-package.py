@@ -318,7 +318,9 @@ def _graceful_shutdown(base_url: str, process: subprocess.Popen[str]) -> None:
     )
     process.wait(timeout=30)
     if process.returncode != 0:
-        raise RuntimeError(f"packaged daemon exited {process.returncode} after REST shutdown")
+        error = RuntimeError(f"packaged daemon exited {process.returncode} after REST shutdown")
+        error.shutdown_stage = "process-exit"
+        raise error
 
 
 def _stop_process(process: subprocess.Popen[str] | None) -> None:
@@ -327,13 +329,28 @@ def _stop_process(process: subprocess.Popen[str] | None) -> None:
     rust_client.stop_process_tree(process)
 
 
-def _shutdown_or_stop(base_url: str, process: subprocess.Popen[str] | None) -> None:
-    if process is None or process.poll() is not None:
+def _shutdown_or_stop(base_url: str, process: subprocess.Popen[str] | None, *,
+                      on_failure: Callable[[str, int | None, Exception | None], None] | None = None) -> None:
+    if process is None:
+        return
+    code = process.poll()
+    if code is not None:
+        if code != 0 and on_failure is not None:
+            on_failure("already-exited", code, None)
         return
     try:
         _graceful_shutdown(base_url, process)
-    except Exception:
-        _stop_process(process)
+    except Exception as error:
+        try:
+            if on_failure is not None:
+                stage = getattr(error, "shutdown_stage", "graceful-shutdown")
+                if isinstance(error, subprocess.TimeoutExpired):
+                    stage = "wait-for-exit"
+                elif isinstance(error, RustRestFailure):
+                    stage = "rest-shutdown"
+                on_failure(stage, process.poll(), error)
+        finally:
+            _stop_process(process)
 
 
 def _write_transfer_payload(path: Path, size_bytes: int = TRANSFER_SIZE_BYTES, *, identity: bytes = b"") -> dict[str, object]:
@@ -665,6 +682,22 @@ def _record_download_resources(resources: dict, peaks: dict[str, int]) -> dict[s
     return values
 
 
+def _shutdown_parallel_source(source: dict, ordinal: int, redactions: tuple[str, ...]) -> None:
+    def capture(stage: str, code: int | None, cause: Exception | None) -> None:
+        record = {"peerOrdinal": ordinal, "stage": stage, "exitCodeBeforeCleanup": code,
+                  "errorType": type(cause).__name__ if cause is not None else None}
+        if isinstance(cause, RustRestFailure):
+            record["httpStatus"] = cause.status
+        # The generic cleanup can replace the process exit code and append to its log.
+        notes = RuntimeError()
+        peer = f"parallel-source-{ordinal:02d}"
+        _attach_failure_diagnostics(notes, peer, source["url"], source["logPath"],
+                                    log_tail_redactions=(source["url"], *redactions))
+        source["shutdownFailure"] = (record, notes.__notes__)
+
+    _shutdown_or_stop(source["url"], source["process"], on_failure=capture)
+
+
 @contextmanager
 def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip: str,
                       reserved_ports: set[int], first_url: str, first_port: int,
@@ -674,6 +707,9 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
                 "logPath": temp_root / "seeder.log"}]
     cleanup = ExitStack()
     failed_startup = None
+    local_paths = tuple(value for path in (temp_root, rust_repo, binary)
+                        if path.is_absolute() for value in (str(path), path.as_posix()))
+    redactions = (p2p_ip, *local_paths)
     try:
         for index in range(1, PARALLEL_DOWNLOAD_COUNT):
             root = temp_root / f"parallel-source-{index:02d}"
@@ -690,8 +726,9 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
             stage = "daemon-start"
             try:
                 process, log = _start_daemon(binary, root / "profile", log_path)
+                source = {"url": url, "port": tcp_port, "process": process, "logPath": log_path}
                 cleanup.callback(log.close)
-                cleanup.callback(_shutdown_or_stop, url, process)
+                cleanup.callback(_shutdown_parallel_source, source, index, redactions)
                 stage = "rest-readiness"
                 _wait_for_rest(url, process, log_path)
                 stage = "ed2k-connect"
@@ -703,12 +740,10 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
                 }
                 peer = f"parallel-source-{index:02d}"
                 error.add_note(f"{peer} startup stage: {stage}")
-                local_paths = tuple(value for path in (temp_root, rust_repo, binary)
-                                    if path.is_absolute() for value in (str(path), path.as_posix()))
                 _attach_failure_diagnostics(error, peer, url, log_path,
-                                            log_tail_redactions=(url, p2p_ip, *local_paths))
+                                            log_tail_redactions=(url, *redactions))
                 raise
-            sources.append({"url": url, "port": tcp_port, "process": process, "logPath": log_path})
+            sources.append(source)
             ready = len(sources)
             if ready % 4 == 0 or ready == PARALLEL_DOWNLOAD_COUNT:
                 print(f"packageLifecycle: {ready}/{PARALLEL_DOWNLOAD_COUNT} parallel sources ready",
@@ -741,7 +776,18 @@ def _parallel_download_proof(
             raise
     exits = [source["process"].poll() for source in sources[1:]]
     if any(code != 0 for code in exits):
-        raise RuntimeError(f"Parallel source shutdown failed: {exits}")
+        error = RuntimeError(f"Parallel source shutdown failed: {exits}")
+        failures = []
+        for ordinal, (source, code) in enumerate(zip(sources[1:], exits, strict=True), start=1):
+            if code == 0:
+                continue
+            details, notes = source.get("shutdownFailure", ({"peerOrdinal": ordinal, "stage": "after-cleanup"}, ()))
+            failures.append({**details, "exitCode": code})
+            for note in notes:
+                error.add_note(note)
+        error.package_smoke_diagnostics = {"phase": "parallel-source-shutdown", "failedSources": failures}
+        error.add_note(f"Parallel source shutdown diagnostics: {json.dumps(failures, sort_keys=True)}")
+        raise error
     result["auxiliarySourceExitCodes"] = exits
     return result
 

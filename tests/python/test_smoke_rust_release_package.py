@@ -1665,7 +1665,7 @@ def test_parallel_source_ownership_drains_every_started_peer(tmp_path, monkeypat
     def ready(url, process, path):
         if fault == "startup" and process.pid == 2:
             raise RuntimeError("seed setup failed")
-    def stop(url, process):
+    def stop(url, process, *, on_failure=None):
         stopped.append(process.pid)
         if fault == "shutdown" and process.pid == 2:
             raise RuntimeError("seed cleanup failed")
@@ -1719,7 +1719,7 @@ def test_parallel_source_failure_keeps_sanitized_tail_before_cleanup(tmp_path, m
         requests.append((method, path))
         raise failure
 
-    def stop(url, process):
+    def stop(url, process, *, on_failure=None):
         assert "late failure" in failure.__notes__[-1]
         stopped.append(process.pid)
 
@@ -1750,6 +1750,106 @@ def test_parallel_source_failure_keeps_sanitized_tail_before_cleanup(tmp_path, m
     evidence = json.loads(receipt.read_bytes())
     assert (evidence["phase"], evidence["peerOrdinal"], evidence["stage"]) == ("parallel-source-startup", 1, stage)
     assert "late failure" not in receipt.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("sixth_stage", ["already-exited", "rest-shutdown", "wait-for-exit"])
+def test_parallel_source_shutdown_preserves_first_failure_before_fallback(tmp_path, monkeypatch, sixth_stage):
+    monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 7)
+    ports = iter(range(24000, 24100))
+    logs = []
+    peers = {}
+    calls = []
+    stopped = []
+    p2p_ip = "192.0.2.51"
+
+    class Peer:
+        def __init__(self, ordinal, path):
+            self.ordinal = ordinal
+            self.log_path = path
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            assert timeout == 30
+            if self.ordinal == 6 and sixth_stage == "wait-for-exit":
+                raise subprocess.TimeoutExpired("daemon", timeout)
+            self.returncode = 1 if self.ordinal == 3 else 0
+            return self.returncode
+
+    def start(binary, profile, path):
+        peer = Peer(len(logs) + 1, path)
+        log = path.open("a", encoding="utf-8")
+        logs.append(log)
+        return peer, log
+
+    def ready(url, peer, path):
+        path.write_text(f"pre-cleanup source {peer.ordinal} {smoke.API_KEY} {url} {p2p_ip} {tmp_path.as_posix()}\n",
+                        encoding="utf-8")
+        peers[url] = peer
+
+    def request(url, method, path, api_key, body=None):
+        if path == "/api/v1/app/shutdown":
+            peer = peers[url]
+            calls.append(peer.ordinal)
+            if peer.ordinal == 6 and sixth_stage == "rest-shutdown":
+                raise smoke.RustRestFailure("private REST body", status=503,
+                                            detail='{"error":{"code":"PERSISTENCE_BUSY"}}')
+        else:
+            assert path == "/api/v1/servers/operations/connect"
+        return {}
+
+    def jobs(*args, sources, **kwargs):
+        if sixth_stage == "already-exited":
+            sources[6]["process"].returncode = 1
+        return {"status": "passed"}
+
+    def stop(peer):
+        if peer.poll() is None:
+            peer.log_path.write_text("fallback cleanup overwrote the process log", encoding="utf-8")
+            stopped.append(peer.ordinal)
+            peer.returncode = -15
+
+    monkeypatch.setattr(smoke, "_available_unique_port", lambda *_, **__: next(ports))
+    monkeypatch.setattr(smoke, "_write_profile", lambda *_, **__: None)
+    monkeypatch.setattr(smoke, "_start_daemon", start)
+    monkeypatch.setattr(smoke, "_wait_for_rest", ready)
+    monkeypatch.setattr(smoke, "request_json", request)
+    monkeypatch.setattr(smoke, "_parallel_download_jobs", jobs)
+    monkeypatch.setattr(smoke, "_stop_process", stop)
+    with pytest.raises(RuntimeError, match="Parallel source shutdown failed") as caught:
+        smoke._parallel_download_proof(
+            tmp_path, seeder_base_url="http://127.0.0.1:23000", leecher_base_url="http://127.0.0.1:23001",
+            p2p_ip=p2p_ip, seeder_ed2k_port=23002, incoming=tmp_path / "incoming",
+            seeder_process=SimpleNamespace(), leecher_process=SimpleNamespace(), binary=tmp_path / "daemon",
+            rust_repo=tmp_path / "rust", reserved_ports=set(),
+        )
+
+    assert calls == list(range(5 if sixth_stage == "already-exited" else 6, 0, -1))
+    assert stopped == ([] if sixth_stage == "already-exited" else [6])
+    assert all(log.closed for log in logs)
+    error = caught.value
+    assert any("parallel-source-03 process log tail: pre-cleanup source 3" in note for note in error.__notes__)
+    assert any("parallel-source-06 process log tail: pre-cleanup source 6" in note for note in error.__notes__)
+    assert not any(value in note for note in error.__notes__ for value in (
+        smoke.API_KEY, p2p_ip, tmp_path.as_posix(), "fallback cleanup", "private REST body",
+    ))
+    report_path = tmp_path / "failure.json"
+    smoke._write_smoke_failure(report_path, error=error, asset="package", digest="1" * 64,
+                               source_sha="2" * 40, harness_sha="3" * 40)
+    report = json.loads(report_path.read_bytes())
+    assert report["phase"] == "parallel-source-shutdown"
+    assert report["failedSources"] == [
+        {"peerOrdinal": 3, "stage": "process-exit", "exitCodeBeforeCleanup": 1, "exitCode": 1, "errorType": "RuntimeError"},
+        {"peerOrdinal": 6, "stage": sixth_stage,
+         **({"exitCodeBeforeCleanup": 1, "exitCode": 1, "errorType": None} if sixth_stage == "already-exited" else {
+             "exitCodeBeforeCleanup": None, "exitCode": -15,
+             **({"errorType": "RustRestFailure", "httpStatus": 503} if sixth_stage == "rest-shutdown"
+                else {"errorType": "TimeoutExpired"}),
+         })},
+    ]
+    assert "pre-cleanup source" not in report_path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash", "failed"])
