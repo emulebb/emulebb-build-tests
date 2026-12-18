@@ -9,6 +9,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import platform
+import re
 import sys
 from tempfile import TemporaryFile
 
@@ -22,6 +23,7 @@ REGRESSION_MODE = "regression-256"
 OVERLAP_REGRESSION_MODE = "regression-256-overlap"
 REGRESSION_MODES = (REGRESSION_MODE, OVERLAP_REGRESSION_MODE)
 OVERLAP_PEER_ALLOWANCE_SECONDS = 5 * 60
+OVERLAP_PAYLOAD_BYTES = 9_912_320
 REGRESSION_SCHEMA = "emulebb.armv7-resource-regression/1"
 REGRESSION_SECONDS = 1800
 MEMORY_BYTES = 256 * 1024**2
@@ -232,6 +234,38 @@ def require_catalog_overlap(witness: dict, *, job_id: str, file_hash: str) -> No
         raise ValueError("Invalid ARMv7 MD4/catalog overlap evidence") from error
 
 
+def require_multipart_overlap(witness: dict, *, separate_disk_job: str) -> None:
+    """Match the post-hydration wire and persisted MD4 evidence to owned delivery."""
+    job, file_hash = witness["jobId"], witness["fileHash"]
+    require_catalog_overlap(witness, job_id=job, file_hash=file_hash)
+    admitted = witness["admissionAttempts"]
+    created = {"attempt": len(admitted), "hash": file_hash, "id": job, "httpStatus": 201,
+               "state": "stopped", "category": None}
+    if (job == separate_disk_job or not 1 <= len(admitted) <= 5 or admitted[-1] != created
+            or any(row.get("hash") != file_hash or row.get("attempt") != index
+                   or row.get("httpStatus") != 503 or row.get("errorCode") != "PERSISTENCE_BUSY"
+                   or "id" in row for index, row in enumerate(admitted[:-1], 1))):
+        raise ValueError("The multipart overlap requires one new distinct stopped job")
+    part_hashes, before, sha256 = witness["partHashes"], witness["hydration"], witness["payloadSha256"]
+    if (re.fullmatch(r"[a-f0-9]{32}", file_hash) is None or re.fullmatch(r"[a-f0-9]{64}", sha256) is None
+            or not isinstance(part_hashes, list) or len(part_hashes) != 2
+            or any(re.fullmatch(r"[a-f0-9]{32}", part) is None for part in part_hashes)
+            or (before["jobId"], before["fileHash"], before["generation"]) != (job, file_hash, witness["wait"]["generation"])
+            or any(type(before[key]) is not int or before[key] <= 0 for key in ("storagePathId", "selectedTempPathId"))
+            or before["md4Acquired"] is not False or before["partHashes"] != []
+            or witness["persistedHashset"] != {**before, "md4Acquired": True, "partHashes": part_hashes}
+            or witness["hashsetRequestReady"] is not True or witness["hashsetReleased"] is not True
+            or witness["servedBytes"] != OVERLAP_PAYLOAD_BYTES or witness["payloadBytes"] != OVERLAP_PAYLOAD_BYTES
+            or witness["membershipFixture"] != {"watcherDisabled": True, "aliasFiles": 1000, "aliasesMoved": 1000}
+            or any(witness["preparedCatalog"].get(key) != witness["catalog"][key] for key in (
+                "sharedFilesTotal", "physicalFilesScanned", "running", "pending", "completionSource",
+            ))
+            or witness["delivery"] != {"jobId": job, "fileHash": file_hash, "ownership": "owned", "sha256": sha256}
+            or witness["jobRetired"] is not True or witness["watcherRestored"] is not True
+            or witness["baselineRestored"]["ok"] is not True):
+        raise ValueError("The multipart overlap must retain exact hydration, publication and delivery")
+
+
 def require_regression(report: dict | None, media: dict) -> None:
     """Require the distinct 30-minute workload proof, independent of boot success."""
     if not isinstance(report, dict) or not all(report.get(key) == media[key] for key in (
@@ -297,26 +331,8 @@ def require_regression(report: dict | None, media: dict) -> None:
                 or disk["expectedSha256"] != disk["delivery"]["sha256"]):
             raise ValueError("Incomplete ARMv7 mixed workload evidence")
         if mode == OVERLAP_REGRESSION_MODE:
-            if (disk["jobId"], disk["hash"]) != (disk["delivery"]["jobId"], disk["delivery"]["hash"]):
-                raise ValueError("ARMv7 overlap and disk recovery must use the same admitted job")
-            witness, peer = disk["catalogOverlap"], disk["controlledPeer"]
-            admission = disk["admissionAttempts"]
-            created = {"attempt": len(admission), "hash": disk["hash"], "id": disk["jobId"], "httpStatus": 201,
-                       "state": "stopped", "category": "Low-Resource-Disk-Probe"}
-            if (not 1 <= len(admission) <= 5 or admission[-1] != created
-                    or any(attempt.get("hash") != disk["hash"] or attempt.get("attempt") != number
-                           or attempt.get("httpStatus") != 503 or attempt.get("errorCode") != "PERSISTENCE_BUSY"
-                           or "id" in attempt for number, attempt in enumerate(admission[:-1], 1))):
-                raise ValueError("ARMv7 overlap requires one new stopped admission after typed precommit pressure only")
-            if (campaign["overlapPeerAllowanceSeconds"] != OVERLAP_PEER_ALLOWANCE_SECONDS
-                    or disk["membershipFixture"] != {"watcherDisabled": True, "aliasFiles": 1000, "aliasesMoved": 1000}
-                    or disk["receiverCatalog"]["physicalFilesScanned"] != 2000
-                    or (peer["jobId"], peer["fileHash"], peer["rootEpoch"]) != (
-                        disk["jobId"], disk["hash"], witness["armedRootEpoch"])
-                    or peer["filenameRequestReady"] is not True or peer["filenameReleased"] is not True
-                    or peer["servedBytes"] != 128 * 1024
-                    or any(not isfinite(peer[key]) or peer[key] < 0 for key in ("readyToArmSeconds", "armToReleaseSeconds"))):
-                raise ValueError("ARMv7 overlap requires the exact held peer and moved membership fixture")
-            require_catalog_overlap(witness, job_id=disk["jobId"], file_hash=disk["hash"])
+            if campaign["overlapPeerAllowanceSeconds"] != OVERLAP_PEER_ALLOWANCE_SECONDS:
+                raise ValueError("ARMv7 overlap requires its verified local peer allowance")
+            require_multipart_overlap(campaign["multipartOverlap"], separate_disk_job=disk["delivery"]["jobId"])
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid ARMv7 mixed workload evidence") from error

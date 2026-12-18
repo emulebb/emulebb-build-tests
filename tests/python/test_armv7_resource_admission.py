@@ -236,3 +236,41 @@ def test_catalog_overlap_requires_exact_odd_wait_even_publish_and_read_recovery(
             admission.require_catalog_overlap(witness, job_id="1002", file_hash="a" * 32)
     else:
         admission.require_catalog_overlap(witness, job_id="1002", file_hash="a" * 32)
+
+
+@pytest.mark.parametrize("fault", [None, "generation", "hashset", "delivery", "reuse-disk-job"])
+def test_multipart_overlap_requires_exact_persisted_hashset_before_owned_delivery(fault):
+    job, file_hash, sha256 = "1002", "a" * 32, "c" * 64
+    identity = {"jobId": job, "fileHash": file_hash, "generation": 4}
+    wait = {**identity, "rootEpoch": 13}
+    before = {**identity, "storagePathId": 1, "selectedTempPathId": 2, "md4Acquired": False, "partHashes": []}
+    hashes = ["a" * 32, "b" * 32]
+    catalog = {"sharedFilesTotal": 1000, "physicalFilesScanned": 2000, "completionSource": "structuredLog",
+               "running": False, "pending": False}
+    witness = {
+        **identity, "armedRootEpoch": 13, "settledRootEpoch": 14, "wait": wait,
+        "publication": {**wait, "publishedRootEpoch": 14}, "catalog": catalog,
+        "readPressure": {key: {"successfulReads": 1} for key in ("/library/scan", "/library/files")},
+        "admissionAttempts": [{"attempt": 1, "hash": file_hash, "id": job, "httpStatus": 201,
+                               "state": "stopped", "category": None}],
+        "partHashes": hashes, "hydration": before, "payloadSha256": sha256,
+        "persistedHashset": {**before, "md4Acquired": True, "partHashes": hashes.copy()},
+        "hashsetRequestReady": True, "hashsetReleased": True,
+        "servedBytes": admission.OVERLAP_PAYLOAD_BYTES, "payloadBytes": admission.OVERLAP_PAYLOAD_BYTES,
+        "membershipFixture": {"watcherDisabled": True, "aliasFiles": 1000, "aliasesMoved": 1000},
+        "preparedCatalog": catalog.copy(), "delivery": {"jobId": job, "fileHash": file_hash,
+                                                        "ownership": "owned", "sha256": sha256},
+        "jobRetired": True, "watcherRestored": True, "baselineRestored": {"ok": True},
+    }
+    separate_disk_job = job if fault == "reuse-disk-job" else "1001"
+    if fault == "generation":
+        witness["persistedHashset"]["generation"] += 1
+    elif fault == "hashset":
+        witness["persistedHashset"]["partHashes"].reverse()
+    elif fault == "delivery":
+        witness["delivery"]["ownership"] = "unowned"
+    if fault:
+        with pytest.raises(ValueError, match="The multipart overlap"):
+            admission.require_multipart_overlap(witness, separate_disk_job=separate_disk_job)
+    else:
+        admission.require_multipart_overlap(witness, separate_disk_job=separate_disk_job)

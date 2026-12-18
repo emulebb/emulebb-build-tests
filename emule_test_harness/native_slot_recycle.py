@@ -8,6 +8,7 @@ import struct
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
+from pathlib import Path
 
 from . import ed2k_wire as wire
 from .docker_ed2k_source_publisher import encode_hello_answer
@@ -23,6 +24,9 @@ from .native_partial_publisher import (
     OP_REQUESTFILENAME,
     OP_SETREQFILEID,
     OP_STARTUPLOADREQ,
+    PART_SIZE,
+    TAIL_SIZE,
+    _fixture_hashes,
 )
 from .scripted_actions import _md4_digest
 
@@ -32,6 +36,7 @@ PREFIX_LENGTH = 10_240
 OP_OUTOFPARTREQS = 0x57
 OP_QUEUERANK = 0x5C
 PRESSURE_PAYLOAD_BYTES = 128 * 1024
+OVERLAP_PAYLOAD_BYTES = PART_SIZE + TAIL_SIZE
 _LOOPBACK = "127.0.0.1"
 
 
@@ -65,8 +70,8 @@ def _answer_public_ip(stream: socket.socket, frame: wire.Ed2kFrame) -> bool:
     return True
 
 
-class HeldFilenamePeer(ExitStack):
-    """Serve one exact 128 KiB loopback fixture after the caller releases its filename reply."""
+class HeldHashsetPeer(ExitStack):
+    """Serve one bounded multipart fixture after a real post-hydration MD4 request."""
 
     def __init__(self):
         super().__init__()
@@ -75,19 +80,28 @@ class HeldFilenamePeer(ExitStack):
         self.ready = False
         self.released = False
 
-    def stage(self, payload: bytes, filename: str) -> tuple[str, int]:
-        if self.listener is not None or len(payload) != PRESSURE_PAYLOAD_BYTES:
-            raise ValueError("Stage the exact single-use low-disk peer fixture")
-        self.name = filename.encode("ascii")
+    def stage(self, path: Path) -> tuple[str, int]:
+        if self.listener is not None:
+            raise ValueError("Stage the multipart peer fixture once")
+        self.name = path.name.encode("ascii")
         if not self.name or len(self.name) > 255 or b"|" in self.name:
             raise ValueError("Invalid fixture filename")
-        self.payload = payload
-        self.file_hash = _md4_digest(payload)
+        path.parent.mkdir()
+        with path.open("xb") as output:
+            for byte, length in ((b"A", PART_SIZE), (b"B", TAIL_SIZE)):
+                block = byte * (64 * 1024)
+                for offset in range(0, length, len(block)):
+                    output.write(block[:min(len(block), length - offset)])
+        self.path = path
+        self.file_hash, self.hashset = _fixture_hashes()
+        self.part_hashes = [self.hashset[:16].hex(), self.hashset[16:].hex()]
+        with path.open("rb") as payload:
+            self.sha256 = hashlib.file_digest(payload, "sha256").hexdigest()
         self.listener = self.enter_context(socket.create_server((_LOOPBACK, 0)))
         self.port = self.listener.getsockname()[1]
         return self.file_hash.hex(), self.port
 
-    def wait_for_filename_request(self, deadline: float) -> None:
+    def wait_for_hashset_request(self, deadline: float) -> None:
         if self.listener is None or self.stream is not None:
             raise RuntimeError("The controlled peer accepts a single socket")
         remaining = deadline - time.monotonic()
@@ -98,31 +112,42 @@ class HeldFilenamePeer(ExitStack):
         self.stream = self.enter_context(stream)
         self.listener.close()
         _greet(stream, _receive(stream, deadline), _LOOPBACK, self.port)
+        metadata = {
+            OP_REQUESTFILENAME: (OP_REQFILENAMEANSWER, struct.pack("<H", len(self.name)) + self.name),
+            OP_SETREQFILEID: (OP_FILESTATUS, struct.pack("<HB", 2, 0b11)),
+        }
         while True:
             frame = _receive(stream, deadline)
             if _answer_public_ip(stream, frame):
                 continue
-            if (frame.marker, frame.opcode, frame.payload[:16]) != (wire.PROTO_EDONKEY, OP_REQUESTFILENAME, self.file_hash):
-                raise wire.Ed2kWireError("Expected the exact held filename request")
-            self.ready = True
-            return
+            if frame.marker != wire.PROTO_EDONKEY or frame.payload[:16] != self.file_hash:
+                raise wire.Ed2kWireError("Expected metadata for the exact multipart fixture")
+            if frame.opcode == OP_HASHSETREQUEST and not metadata and frame.payload == self.file_hash:
+                self.ready = True
+                return
+            reply = metadata.pop(frame.opcode, None)
+            if reply is None:
+                raise wire.Ed2kWireError("Expected filename and status before the held MD4 request")
+            opcode, value = reply
+            stream.sendall(wire.encode_frame(opcode, self.file_hash + value))
 
-    def release_filename(self, deadline: float) -> None:
+    def release_hashset(self, deadline: float) -> None:
         if self.stream is None or not self.ready or self.released:
-            raise RuntimeError("Release requires one ready, unreleased fixture filename request")
+            raise RuntimeError("Release requires one ready, unreleased fixture MD4 request")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("No time remains to send the fixture filename")
         self.released = True
         self.stream.settimeout(remaining)
         self.stream.sendall(wire.encode_frame(
-            OP_REQFILENAMEANSWER, self.file_hash + struct.pack("<H", len(self.name)) + self.name,
+            OP_HASHSETANSWER, self.file_hash + struct.pack("<H", 2) + self.hashset,
         ))
 
-    def serve_payload(self, deadline: float) -> int:
+    def serve_payload(self, idle_seconds: float) -> int:
         stream = self.stream
         if stream is None or not self.released:
-            raise RuntimeError("The filename reply must be released before serving bytes")
+            raise RuntimeError("The MD4 hashset must be released before granting upload")
+        deadline = time.monotonic() + idle_seconds
         while True:
             frame = _receive(stream, deadline)
             if _answer_public_ip(stream, frame):
@@ -131,14 +156,39 @@ class HeldFilenamePeer(ExitStack):
                 raise wire.Ed2kWireError("Expected an upload request for the exact controlled file")
             stream.sendall(wire.encode_frame(OP_ACCEPTUPLOADREQ, b""))
             break
-        frame = _receive(stream, deadline)
-        slots = wire.decode_requested_parts(frame, file_hash=self.file_hash, file_size=len(self.payload))
-        if len(slots) != 1 or (slots[0].start, slots[0].end) != (0, len(self.payload)):
-            raise wire.Ed2kWireError("The controlled peer must reserve the exact complete fixture")
-        stream.sendall(slots[0].sending_part(0, self.payload))
+        sent = covered = 0
+        ranges: list[tuple[int, int]] = []
+        with self.path.open("rb") as payload:
+            while covered < OVERLAP_PAYLOAD_BYTES:
+                frame = _receive(stream, deadline)
+                if _answer_public_ip(stream, frame):
+                    continue
+                slots = wire.decode_requested_parts(frame, file_hash=self.file_hash, file_size=OVERLAP_PAYLOAD_BYTES)
+                if not slots:
+                    raise wire.Ed2kWireError("Multipart fixture received an empty request")
+                for slot in slots:
+                    sent += slot.end - slot.start
+                    if sent > 2 * OVERLAP_PAYLOAD_BYTES or len(ranges) >= 256:
+                        raise wire.Ed2kWireError("Multipart fixture exceeded its bounded request allowance")
+                    payload.seek(slot.start)
+                    for offset in range(slot.start, slot.end, TAIL_SIZE):
+                        count = min(TAIL_SIZE, slot.end - offset)
+                        block = payload.read(count)
+                        if len(block) != count:
+                            raise wire.Ed2kWireError("Multipart fixture file changed size")
+                        stream.sendall(slot.sending_part(offset, block))
+                    ranges.append((slot.start, slot.end))
+                first_hole = 0
+                for start, end in sorted(ranges):
+                    if start > first_hole:
+                        break
+                    first_hole = max(first_hole, end)
+                if first_hole > covered:
+                    covered = first_hole
+                    deadline = time.monotonic() + idle_seconds
         stream.shutdown(socket.SHUT_WR)
         stream.close()
-        return len(self.payload)
+        return covered
 
 
 def observe(bind_address: str, variant: int, submit_link: Callable[[str, str], None]) -> dict[str, object]:

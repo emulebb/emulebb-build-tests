@@ -854,7 +854,7 @@ def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts:
             job_id = require_download_id(created, expected_hash=file_hash)
             if require_new_stopped and (
                 created.get("intent") != "stopped" or created.get("state") != "stopped"
-                or created.get("category") != body["category"]
+                or created.get("category") != body.get("category")
             ):
                 raise RuntimeError("The new pressure job did not preserve its stopped category admission")
         except RustRestFailure as error:
@@ -871,7 +871,7 @@ def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts:
         else:
             receipt["id"] = job_id
             if require_new_stopped:
-                receipt.update(httpStatus=201, state="stopped", category=body["category"])
+                receipt.update(httpStatus=201, state="stopped", category=body.get("category"))
             return job_id
 
 
