@@ -264,6 +264,8 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
     ("riscv64", None), ("riscv64", "firmware"), ("riscv64", "signed-boot"),
     ("armv7", "admission"), ("armv7", "admission-entrypoint"), ("armv7", "admission-scope"),
     ("riscv64", "admission-target"),
+    ("armv7", "diagnostic"), ("armv7", "diagnostic-profile"), ("armv7", "diagnostic-scope"),
+    ("armv7", "diagnostic-storage"), ("armv7", "diagnostic-origin"), ("riscv64", "diagnostic-target"),
 ])
 def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypatch, tmp_path, target, fault):
     workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
@@ -286,10 +288,20 @@ def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypa
     if fault == "signed-boot":
         del document["signedBootReceiptSha256"]
     admission = bool(fault and fault.startswith("admission"))
+    diagnostic = bool(fault and fault.startswith("diagnostic"))
     if admission and fault != "admission-scope":
         document["smokeScope"] = replay.armv7_resource_admission.MEDIA_SCOPE
         if fault != "admission-entrypoint":
             document["members"] = {replay.armv7_resource_admission.GUEST_ENTRYPOINT: "a" * 64}
+    if diagnostic:
+        document.update(
+            mode="profile-preflight" if fault == "diagnostic-scope" else "full-smoke",
+            packageSmokeExecuted=False, kernelSha256=kernel.digest, smokeDependenciesReceiptSha256="f" * 64,
+            sbomSha256="a" * 64, packageOrigin="github-actions",
+            channel="stable" if fault == "diagnostic-origin" else "nightly",
+            storageKernelReceiptSha256="invalid" if fault == "diagnostic-storage" else "d" * 64,
+            profileDiskSha256="a" * 64 if fault == "diagnostic-profile" else base.digest,
+        )
     if firmware:
         document["firmwareSha256"] = "e" * 64 if fault == "firmware" else firmware.digest
     receipt = _pin(output / "media.json", json.dumps(document).encode())
@@ -297,15 +309,16 @@ def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypa
         target=target, base=(base.path, base.digest), kernel=(kernel.path, kernel.digest),
         firmware=(firmware.path, firmware.digest) if firmware else None, initrd=(initrd.path, initrd.digest),
         work_dir=volume / "work", source=source, harness=harness, package=package, manifest=manifest,
-        local_single_transfer_receipt=None if admission else (receipt.path, receipt.digest), iso=None,
+        local_single_transfer_receipt=None if (admission or diagnostic) else (receipt.path, receipt.digest), iso=None,
         local_armv7_resource_admission_receipt=(receipt.path, receipt.digest) if admission else None,
+        local_armv7_diagnostic_receipt=(receipt.path, receipt.digest) if diagnostic else None,
         backing_file=[(base.path, base.digest)] if fault == "backing" else [],
     )
     monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     try:
-        if fault and fault != "admission":
-            with pytest.raises(ValueError, match="profile disk|OpenSBI|entrypoint|scope|local ARMv7"):
+        if fault and fault not in {"admission", "diagnostic"}:
+            with pytest.raises(ValueError, match="profile disk|OpenSBI|entrypoint|scope|local ARMv7|prepared storage"):
                 replay._local_replay_volume(args, workspace, output)
         else:
             assert replay._local_replay_volume(args, workspace, output) == volume
@@ -342,6 +355,32 @@ def test_local_replay_admits_only_its_exact_single_transfer_scope():
     with pytest.raises(ValueError, match="single-transfer and restart"):
         replay._require_package_identity("ppc64le", report, source, harness, package, manifest,
                                          local_single_transfer=True)
+
+
+@pytest.mark.parametrize("fault", [None, "hosted-execution", "sbom", "sparse", "direct-unowned", "parallel-unowned"])
+def test_armv7_local_diagnostic_keeps_hosted_package_and_local_runtime_separate(fault):
+    media = {"packageOrigin": "github-actions", "channel": "nightly", "sbomSha256": "a" * 64}
+    asset = {
+        "appChannel": "nightly",
+        "sbomSha256": "b" * 64 if fault == "sbom" else media["sbomSha256"],
+        "portableAbi": {"sparseLargeFile": {"offsetBytes": 4096 if fault == "sparse" else 2**32 + 4096}},
+        "localDownload": {"delivery": {"deliveryOwnership": "unowned" if fault == "direct-unowned" else "owned"}},
+        "parallelDownloads": {"deliveries": [
+            {"deliveryOwnership": "unowned" if fault == "parallel-unowned" and index == 1 else "owned"}
+            for index in range(16)
+        ]},
+    }
+    report = {
+        "schema": "emulebb.rust.package-smoke/3",
+        "origin": "github-actions" if fault == "hosted-execution" else "local-development",
+        "workflow": None,
+        "results": [asset],
+    }
+    if fault is None:
+        replay._require_local_armv7_report(report, media)
+    else:
+        with pytest.raises(ValueError, match="ARMv7 local diagnostic"):
+            replay._require_local_armv7_report(report, media)
 
 
 @pytest.mark.parametrize("fault", [None, "wrong-digest", "wrong-readback", "oversize", "insecure", "existing", "hosted"])

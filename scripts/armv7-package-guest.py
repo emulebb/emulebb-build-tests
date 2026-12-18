@@ -1,0 +1,182 @@
+#!/usr/bin/python3.13
+"""Run the ARMv7 native package smoke or its prerequisite check from sealed media."""
+
+import base64
+import ctypes
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import runpy
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+
+
+MEDIA = Path("/qualification-inputs")
+WORK = Path("/run/emulebb-package")
+_REPORT = WORK / "smoke.json"
+_GID, _UID = 1235, 1234
+_FIXTURE_IP = "192.0.2.2"
+
+
+def _inputs():
+    pins = json.loads((MEDIA / "inputs.json").read_bytes())
+    if pins["mode"] not in {"profile-preflight", "full-smoke"}:
+        raise ValueError("Unexpected ARMv7 package fixture scope")
+    for name, digest in pins["files"].items():
+        member = MEDIA / name
+        if member.is_symlink() or not member.is_file() or not member.resolve().is_relative_to(MEDIA):
+            raise ValueError(f"Expected regular sealed guest member: {name}")
+        with member.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"Sealed guest member differs from its pin: {name}")
+    return pins
+
+
+def _checkout(label, revision):
+    repo = WORK / label
+    git_dir = repo / ".git"
+    git_dir.mkdir(parents=True)
+    with tarfile.open(MEDIA / f"{label}-git.tar.gz") as archive:
+        archive.extractall(git_dir, filter="data")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
+            text=True, timeout=90,
+        ).strip()
+
+    git("config", "--local", "core.bare", "false")
+    git("config", "--local", "core.filemode", "true")
+    git("checkout", "--quiet", "--detach", revision)
+    if git("rev-parse", "HEAD") != revision or git("status", "--porcelain"):
+        raise RuntimeError(f"Unexpected exact {label} fixture checkout")
+    return repo
+
+
+def _emit(report):
+    with report.open("rb") as stream:
+        raw = stream.read(4 * 1024**2 + 1)
+    if not 0 < len(raw) <= 4 * 1024**2:
+        raise RuntimeError("ARMv7 smoke report exceeds the serial receipt bound")
+    encoded = base64.b64encode(gzip.compress(raw, mtime=0)).decode("ascii")
+    chunks = [encoded[offset:offset + 192] for offset in range(0, len(encoded), 192)]
+    print(f"EMULEBB_ARMV7_RECEIPT_BEGIN {len(chunks)} {hashlib.sha256(raw).hexdigest()}")
+    for index, chunk in enumerate(chunks):
+        print(f"EMULEBB_ARMV7_RECEIPT_CHUNK {index} {chunk}")
+    print("EMULEBB_ARMV7_RECEIPT_END", flush=True)
+
+
+def _profile_preflight(smoke_path, rust, scratch, pins):
+    proof = runpy.run_path(str(smoke_path))
+    proof["_probe_linux_interface_pinning"]()
+    address = proof["_local_p2p_ip"]()
+    if address != _FIXTURE_IP or sorted(name for _, name in socket.if_nameindex()) != ["lo"]:
+        raise RuntimeError("ARMv7 package smoke route did not stay on the private TEST-NET loopback")
+    ports = set()
+    rest = proof["_available_unique_port"](ports)
+    ed2k = proof["_available_unique_port"](ports, host=address)
+    kad = proof["_available_unique_port"](ports, host=address, socket_type=socket.SOCK_DGRAM)
+    endpoint = proof["_reserve_runtime_server_endpoint"](ports, address)
+    incoming = scratch / "incoming"
+    incoming.mkdir()
+    profile = scratch / "profile"
+    proof["_write_profile"](profile, rust_repo=rust, incoming=incoming, rest_port=rest, ed2k_port=ed2k,
+                            kad_port=kad, runtime_server_endpoint=endpoint, p2p_ip=address)
+    ownership = proof["rust_client"]
+    files = [profile / ownership.RUST_PROFILE_METADATA_FILE, profile / ownership.RUST_PROFILE_SETTINGS_FILE]
+    if any(not item.is_file() or item.stat().st_uid != _UID or item.stat().st_gid != _GID for item in files):
+        raise RuntimeError("ARMv7 profile preflight did not prove owned SQLite and settings files")
+    with _REPORT.open("x", encoding="ascii") as report:
+        json.dump({
+            "schema": "emulebb.armv7-package-prerequisites/1", "status": "passed", "publicationEligible": False,
+            "packageSmokeExecuted": False, "runtimeExecution": "native", "platform": "linux-armv7-gnu",
+            "nonrootUid": _UID, "nonrootGid": _GID, "privateRouteAddress": address,
+            "socketInterfacePinning": True, "profilePrepared": True,
+            **{key: pins[key] for key in ("sourceSha", "harnessSha", "packageSha256", "manifestSha256", "sbomSha256")},
+        }, report, sort_keys=True)
+
+
+def _worker():
+    if (os.getuid(), os.getgid(), os.getgroups()) != (_UID, _GID, []):
+        raise RuntimeError("ARMv7 package test must execute with only its guest user credentials")
+    pins = _inputs()
+    rust = _checkout("rust", pins["sourceSha"])
+    harness = _checkout("harness", pins["harnessSha"])
+    scratch = WORK / "scratch"
+    smoke = harness / "scripts/smoke-rust-release-package.py"
+    if pins["mode"] == "profile-preflight":
+        _profile_preflight(smoke, rust, scratch, pins)
+    else:
+        command = [
+            sys.executable, "-B", str(smoke), "--target-os", "linux", "--platform", "armv7", "--linux-libc", "gnu",
+            "--release-dir", str(MEDIA / "release"), "--release-version", pins["version"], "--rust-repo", str(rust),
+            "--expected-source-sha", pins["sourceSha"], "--expected-harness-sha", pins["harnessSha"],
+            "--expected-channel", pins["channel"], "--retained-package-sha256", pins["packageSha256"],
+            "--portable-http-timeout-seconds", "20", "--report-path", str(_REPORT),
+        ]
+        subprocess.run(command, check=True)
+
+
+def _drop_worker_privileges():
+    os.setgroups([])
+    os.setgid(_GID)
+    os.setuid(_UID)
+
+
+def _main():
+    if (os.getpid(), os.getuid(), platform.machine(), struct.calcsize("P"), sys.byteorder, os.cpu_count()) != (
+        1, 0, "armv7l", 4, "little", 2,
+    ):
+        raise RuntimeError("ARMv7 package witness must be the native two-CPU guest init")
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = 1
+    try:
+        _inputs()
+        bootstrap = runpy.run_path(str(MEDIA / "armv7_boot_init.py"))
+        checked = bootstrap["checked"]
+        for filesystem, target in ((b"proc", b"/proc"), (b"sysfs", b"/sys"), (b"devtmpfs", b"/dev")):
+            checked(libc.mount, filesystem, target, filesystem, ctypes.c_ulong(0), None)
+        bootstrap["storage_proof"](libc, Path("/emulebb-storage"))
+        for arguments in (("link", "set", "lo", "up"), ("address", "add", _FIXTURE_IP + "/24", "dev", "lo")):
+            subprocess.run(["/usr/bin/busybox", "ip", *arguments], check=True, timeout=10)
+        WORK.mkdir()
+        mountpoint = os.fsencode(WORK)
+        # The packaged executable and SQLite live on this owned ext4 disk.
+        checked(libc.mount, b"/dev/vda", mountpoint, b"ext4", ctypes.c_ulong(2 | 4), None)  # nosuid,nodev
+        try:
+            owner = WORK / "scratch"
+            owner.mkdir(mode=0o700)
+            for path in (WORK, owner):
+                os.chown(path, _UID, _GID)
+            env = {
+                "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "NO_PROXY": "*", "LC_ALL": "C.UTF-8",
+                "HOME": str(WORK), "TMPDIR": str(owner), "PYTHONDONTWRITEBYTECODE": "1",
+                "EMULEBB_WORKSPACE_OUTPUT_ROOT": str(WORK),
+                "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(MEDIA / "contract.yaml"),
+            }
+            subprocess.run([sys.executable, "-B", __file__, "--worker"], cwd=WORK, env=env,
+                           preexec_fn=_drop_worker_privileges, check=True)
+            _emit(_REPORT)
+        finally:
+            checked(libc.umount, mountpoint)
+        result = 0
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"ARMv7 package guest: {error}", file=sys.stderr, flush=True)
+    finally:
+        print(f"EMULEBB_GUEST_TEST_EXIT={result}", flush=True)
+        os.sync()
+        if libc.reboot(0x4321FEDC) != 0:
+            raise OSError(ctypes.get_errno(), "ARMv7 guest poweroff failed")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--worker"]:
+        _worker()
+    else:
+        _main()

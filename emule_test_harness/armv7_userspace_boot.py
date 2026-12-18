@@ -153,7 +153,8 @@ def _storage_modules(receipt: Input, lock: Input, kernel: Input) -> dict[str, by
 
 
 def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
-              storage_modules: dict[str, bytes] | None = None, *, smoke_dependencies: bool = False) -> None:
+              storage_modules: dict[str, bytes] | None = None, *, smoke_dependencies: bool = False,
+              qualification_files: dict[str, bytes] | None = None) -> None:
     with output.open("xb") as archive:
         modes: dict[str, int] = {}
 
@@ -216,6 +217,10 @@ def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
             write(f"emulebb-storage/{order:02d}-{name}.ko", stat.S_IFREG | 0o400, module)
         if smoke_dependencies:
             write("emulebb-storage/smoke-dependencies", stat.S_IFREG | 0o400)
+        for name, data in sorted((qualification_files or {}).items()):
+            if name != _member_name(name):
+                raise ValueError("Expected a canonical ARMv7 qualification member name")
+            write(f"qualification-inputs/{name}", stat.S_IFREG | 0o444, data)
         write("guest-proof", stat.S_IFREG | 0o755, init)
         _new_header(archive, len(modes) + 1, TRAILER, 0, 0)
 

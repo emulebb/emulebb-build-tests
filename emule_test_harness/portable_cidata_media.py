@@ -140,7 +140,8 @@ def _hosted_workflow() -> dict[str, str]:
 
 
 def _archive(target: str, package: Input, manifest_sha: str, source: str,
-             hosted_workflow: dict[str, str] | None = None, channel: str = "nightly") -> tuple[dict, Input, Input]:
+             hosted_workflow: dict[str, str] | None = None, channel: str = "nightly",
+             *, armv7_builder_diagnostic: bool = False) -> tuple[dict, Input, Input]:
     manifest = Input.read([str(package.path) + ".manifest.json", manifest_sha])
     data = json.loads(manifest.path.read_bytes())
     version = data["version"]
@@ -158,7 +159,10 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str,
         if (data.get("origin"), data.get("channel")) != ("local-development", "development"):
             raise ValueError("Replay package must have a local development origin and channel")
     else:
-        if (target not in {"s390x", "loong64"} or data.get("origin") != "github-actions" or data.get("channel") != channel
+        armv7_diagnostic = (armv7_builder_diagnostic and target == "armv7" and channel == "nightly"
+                            and hosted_workflow.get("repository") == "emulebb/emulebb-build")
+        if ((target not in {"s390x", "loong64"} and not armv7_diagnostic)
+                or data.get("origin") != "github-actions" or data.get("channel") != channel
                 or data.get("workflow") != hosted_workflow
                 or not hosted_release_version(version, channel, source, hosted_workflow)):
             raise ValueError("Hosted replay requires the exact release archive from this workflow run and attempt")
