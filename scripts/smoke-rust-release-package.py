@@ -841,7 +841,7 @@ def _parallel_read(fetch: Callable[[], Any], attempts: list[dict], *, path: str)
 
 
 def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts: list[dict],
-                         require_new_stopped: bool = False) -> str:
+                         require_new_stopped: bool = False, api_key: str = API_KEY) -> str:
     """Retry only explicit persistence pressure for the same download identity."""
     for attempt in range(1, PARALLEL_START_ATTEMPTS + 1):
         receipt = {"hash": file_hash, "attempt": attempt}
@@ -849,7 +849,7 @@ def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts:
         try:
             # Existing smoke may read back the same job on a retry. The
             # controlled fixture requires a new admission and refuses 200.
-            created = request_json(base_url, "POST", "/api/v1/downloads", API_KEY, body,
+            created = request_json(base_url, "POST", "/api/v1/downloads", api_key, body,
                                    expected_statuses=(201,) if attempt == 1 or require_new_stopped else (200, 201))
             job_id = require_download_id(created, expected_hash=file_hash)
             if require_new_stopped and (

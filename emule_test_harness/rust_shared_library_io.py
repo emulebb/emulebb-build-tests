@@ -5307,7 +5307,7 @@ def low_resource_disk_recovery(
         attempts: list[dict] = []
         evidence["admissionAttempts"] = attempts
         job_id = native._create_download_job(
-            receiver_url, download, file_hash=file_hash, attempts=attempts, require_new_stopped=True,
+            receiver_url, download, file_hash=file_hash, attempts=attempts, require_new_stopped=True, api_key=API_KEY,
         )
     else:
         admission = native.request_json(

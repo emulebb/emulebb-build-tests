@@ -877,11 +877,14 @@ def test_download_create_retries_only_busy_for_the_same_download(monkeypatch, ou
 @pytest.mark.parametrize("outcome", ["busy", "commit", "unknown", "contradictory-busy", "ok-200", "wrong-state"])
 def test_controlled_stopped_download_retries_only_precommit_busy(monkeypatch, outcome):
     file_hash = "a" * 32
+    fixture_key = "controlled-loopback-test-key"
     body = {"intent": "stopped", "category": "Low-Resource-Disk-Probe"}
     posts, waits, attempts = [], [], []
 
-    def request(_url, method, path, _key, request_body, *, expected_statuses):
-        assert (method, path, expected_statuses, request_body) == ("POST", "/api/v1/downloads", (201,), body)
+    def request(_url, method, path, key, request_body, *, expected_statuses):
+        assert (method, path, expected_statuses, request_body, key) == (
+            "POST", "/api/v1/downloads", (201,), body, fixture_key,
+        )
         posts.append(request_body)
         if len(posts) == 1 and outcome in ("busy", "commit", "unknown", "contradictory-busy"):
             code = {"commit": "PERSISTENCE_COMMITTED", "unknown": "PERSISTENCE_UNAVAILABLE"}.get(outcome, "PERSISTENCE_BUSY")
@@ -896,7 +899,7 @@ def test_controlled_stopped_download_retries_only_precommit_busy(monkeypatch, ou
     monkeypatch.setattr(smoke.time, "sleep", waits.append)
     def create():
         return smoke._create_download_job("http://127.0.0.1", body, file_hash=file_hash,
-                                          attempts=attempts, require_new_stopped=True)
+                                          attempts=attempts, require_new_stopped=True, api_key=fixture_key)
 
     if outcome == "busy":
         assert create() == "17"

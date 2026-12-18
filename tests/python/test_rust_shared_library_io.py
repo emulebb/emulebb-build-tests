@@ -945,9 +945,9 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         overlap.append("served")
         return 128 * 1024
 
-    def create(url, body, *, file_hash, attempts, require_new_stopped):
-        assert require_new_stopped is True
-        row = json_request(url, "POST", "/api/v1/downloads", subject.API_KEY, body, expected_statuses=(201,))
+    def create(url, body, *, file_hash, attempts, require_new_stopped, api_key):
+        assert require_new_stopped is True and api_key == subject.API_KEY
+        row = json_request(url, "POST", "/api/v1/downloads", api_key, body, expected_statuses=(201,))
         assert row["hash"] == file_hash
         attempts.append({"httpStatus": 201, "id": row["id"]})
         return row["id"]
