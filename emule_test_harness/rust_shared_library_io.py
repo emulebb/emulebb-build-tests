@@ -443,13 +443,19 @@ def prepare_fixture(
     spec: FixtureSpec = PRODUCTION_SPEC,
     observe_progress: Callable[[int], object] | None = None,
     writeback: storage.FixtureWriteback | None = None,
+    guest_fixture_target: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Create or resume the owned synthetic library; never removes user data."""
 
     spec.validate()
-    inventory = physical_disk_inventory()
-    target = target_disk(paths, inventory)
-    assert_ssd_target(target, allow_non_ssd=allow_non_ssd)
+    if guest_fixture_target is None:
+        target = target_disk(paths, physical_disk_inventory())
+        assert_ssd_target(target, allow_non_ssd=allow_non_ssd)
+    else:
+        target = guest_fixture_target
+    reported_target = {"role": "ssdBaseline" if guest_fixture_target is None else "guestExt4"} | {
+        key: target.get(key) for key in ("diskNumber", "counterKey", "mediaType", "busType", "friendlyName")
+    }
     if paths.scenario_root.exists() and not paths.owner_path.is_file():
         raise RuntimeError(
             f"refusing to use unowned scenario directory: {paths.scenario_root}"
@@ -477,19 +483,7 @@ def prepare_fixture(
                     "elapsedSeconds": 0.0,
                     "fixture": validation,
                     "contentGeneration": existing.get("contentGeneration"),
-                    "targetRoots": [
-                        {"role": "ssdBaseline"}
-                        | {
-                            key: target.get(key)
-                            for key in (
-                                "diskNumber",
-                                "counterKey",
-                                "mediaType",
-                                "busType",
-                                "friendlyName",
-                            )
-                        }
-                    ],
+                    "targetRoots": [reported_target],
                 }
     space = fixture_space_preflight(paths, spec, target)
     storage.make_directories(paths.scenario_root)
@@ -538,19 +532,7 @@ def prepare_fixture(
         "spacePreflight": space,
         "elapsedSeconds": round(time.monotonic() - started, 3),
         "fixture": validation,
-        "targetRoots": [
-            {"role": "ssdBaseline"}
-            | {
-                key: target.get(key)
-                for key in (
-                    "diskNumber",
-                    "counterKey",
-                    "mediaType",
-                    "busType",
-                    "friendlyName",
-                )
-            }
-        ],
+        "targetRoots": [reported_target],
     }
 
 
@@ -5027,6 +5009,18 @@ def low_resource_capacity(profile: str) -> tuple[FixtureSpec, dict[str, int]]:
                   "retainedJobs": files, "incompleteJobs": unfinished, "observationSeconds": seconds}
 
 
+def _armv7_guest_fixture_target(native_root: Path) -> dict[str, object]:
+    """Verify the writable fixture is on the sealed guest's mounted virtio ext4 disk."""
+    mount = Path("/run/emulebb-package")
+    device = Path("/dev/vda")
+    candidates = [entry for entry in _load_psutil().disk_partitions(all=True) if entry.mountpoint == str(mount)]
+    if (len(candidates) != 1 or candidates[0].device != str(device) or candidates[0].fstype != "ext4"
+            or "rw" not in candidates[0].opts.split(",") or not native_root.is_relative_to(mount)
+            or native_root.stat().st_dev != device.stat().st_rdev):
+        raise RuntimeError("ARMv7 fixture must use the exact writable virtio ext4 profile mount")
+    return {"mountPath": str(mount), "counterKey": "vda", "busType": "virtio", "friendlyName": "Guest profile disk"}
+
+
 class LowDiskCapacity(TypedDict):
     totalBytes: int
     availableBytes: int
@@ -5204,6 +5198,7 @@ def low_resource_disk_recovery(
 
 def run_low_resource_campaign(
     paths: HarnessPaths, spec: FixtureSpec, profile: str, capacity: dict[str, int], result: dict,
+    *, guest_fixture_target: dict[str, object] | None = None,
 ) -> None:
     """Exercise the small fixture and a same-profile transfer restart inside one cap."""
     files, jobs, unfinished = (capacity[key] for key in ("libraryFiles", "retainedJobs", "incompleteJobs"))
@@ -5225,7 +5220,7 @@ def run_low_resource_campaign(
         disk_contract = (openapi, _low_disk_rest_requests(openapi, low_disk_root / "incoming"))
 
     stage("fixture")
-    result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
+    result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec, guest_fixture_target=guest_fixture_target)
     run_root = paths.runs_root / "low-resource"
     run_root.mkdir(parents=True)
     profile_dir = run_root / "receiver"
@@ -5490,7 +5485,12 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
                 "archiveSha256": manifest["sha256"],
                 "kernelBudget": before,
             })
-            run_low_resource_campaign(paths, spec, profile, capacity, result)
+            if armv7_guest:
+                result["firstBlocker"] = "guest-profile-mount"
+                guest_fixture_target = _armv7_guest_fixture_target(native)
+                run_low_resource_campaign(paths, spec, profile, capacity, result, guest_fixture_target=guest_fixture_target)
+            else:
+                run_low_resource_campaign(paths, spec, profile, capacity, result)
             return result
         result["coupledPreflight"] = {}
         run_coupled_preflight(paths, native / "preflight", result["coupledPreflight"], prove_kad=True)

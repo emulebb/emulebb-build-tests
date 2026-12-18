@@ -19,6 +19,39 @@ from emule_test_harness import workspace_layout
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("fault", [None, "mount-missing", "read-only", "wrong-filesystem", "wrong-device"])
+def test_armv7_guest_fixture_resolves_its_kernel_mount_without_lsblk(monkeypatch, fault):
+    mount = Path("/run/emulebb-package")
+    native = SimpleNamespace(is_relative_to=lambda path: path == mount,
+                             stat=lambda: SimpleNamespace(st_dev=99 if fault == "wrong-device" else 42))
+    device = SimpleNamespace(stat=lambda: SimpleNamespace(st_rdev=42))
+
+    class BlockDevice:
+        def __str__(self):
+            return "/dev/vda"
+
+        def stat(self):
+            return device.stat()
+
+    partition = SimpleNamespace(mountpoint=str(mount), device="/dev/vda",
+                                fstype="tmpfs" if fault == "wrong-filesystem" else "ext4",
+                                opts="ro,nosuid,nodev" if fault == "read-only" else "rw,nosuid,nodev")
+    monkeypatch.setattr(subject, "Path", lambda name: BlockDevice() if name == "/dev/vda" else Path(name))
+    monkeypatch.setattr(subject, "_load_psutil", lambda: SimpleNamespace(
+        disk_partitions=lambda *, all: [] if fault == "mount-missing" else [partition],
+    ))
+    monkeypatch.setattr(subject, "physical_disk_inventory", lambda: pytest.fail("Guest must not need lsblk"))
+
+    if fault:
+        with pytest.raises(RuntimeError, match="exact writable virtio ext4 profile mount"):
+            subject._armv7_guest_fixture_target(native)
+    else:
+        assert subject._armv7_guest_fixture_target(native) == {
+            "mountPath": str(mount), "counterKey": "vda", "busType": "virtio", "friendlyName": "Guest profile disk",
+        }
+
+
+@pytest.mark.unit
 def test_upload_list_polling_reports_headers_separately_from_slow_body(monkeypatch):
     seconds = 0.0
     iteration = 0
