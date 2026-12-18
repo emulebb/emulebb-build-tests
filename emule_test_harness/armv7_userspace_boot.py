@@ -132,24 +132,34 @@ def _storage_modules(receipt: Input, lock: Input, kernel: Input) -> dict[str, by
     deb = receipt.path.parent / filename
     if deb.resolve(strict=True) != deb or deb.stat().st_size != package["bytes"] or file_sha256(deb) != package["sha256"]:
         raise ValueError("Storage kernel package differs from the signed ARMv7 pin")
+    return _extract_storage_modules(deb, _KERNEL_RELEASE, _STORAGE_MODULES,
+                                    elf_class=1, machine=40, max_bytes=4 * 1024 * 1024)
 
+
+def _extract_storage_modules(deb: Path, release: str, wanted: tuple[tuple[str, str], ...],
+                             *, elf_class: int, machine: int, max_bytes: int) -> dict[str, bytes]:
     modules = {}
-    prefix = f"usr/lib/modules/{_KERNEL_RELEASE}/kernel"
-    with tarfile.open(fileobj=BytesIO(_package_tar(deb)), mode="r:*") as archive:
-        members = archive.getmembers()
-        for name, directory in _STORAGE_MODULES:
-            path = f"{prefix}/{directory}/{name}.ko.xz"
-            matches = [member for member in members if member.name.removeprefix("./") == path]
-            if len(matches) != 1 or not matches[0].isfile() or matches[0].size > 1024 * 1024:
-                raise ValueError(f"Expected one regular signed ARMv7 module: {name}")
-            with archive.extractfile(matches[0]) as stream:
-                with lzma.LZMAFile(stream) as compressed:
-                    elf = compressed.read(4 * 1024 * 1024 + 1)
-            if (len(elf) < 52 or len(elf) > 4 * 1024 * 1024 or elf[:7] != b"\x7fELF\x01\x01\x01"
-                    or elf[16:20] != b"\x01\x00\x28\x00"):
-                raise ValueError(f"Expected a signed ARM ELF32 kernel module: {name}")
+    prefix = f"usr/lib/modules/{release}/kernel"
+    paths = {f"{prefix}/{directory}/{name}.ko.xz": name for name, directory in wanted}
+    with tarfile.open(fileobj=BytesIO(_package_tar(deb)), mode="r|*") as archive:
+        for member in archive:
+            name = paths.get(member.name.removeprefix("./"))
+            if name is None:
+                continue
+            if name in modules or not member.isfile() or member.size > 1024 * 1024:
+                raise ValueError(f"Expected one regular signed module: {name}")
+            # Spool the bounded member because LZMAFile may seek while decoding it.
+            with archive.extractfile(member) as stream:
+                with lzma.LZMAFile(BytesIO(stream.read())) as compressed:
+                    elf = compressed.read(max_bytes + 1)
+            if (not (52 if elf_class == 1 else 64) <= len(elf) <= max_bytes
+                    or elf[:7] != b"\x7fELF" + bytes((elf_class, 1, 1))
+                    or elf[16:20] != b"\x01\x00" + machine.to_bytes(2, "little")):
+                raise ValueError(f"Signed kernel module has the wrong ELF identity or size: {name}")
             modules[name] = elf
-    return modules
+    if len(modules) != len(wanted):
+        raise ValueError(f"Signed kernel package is missing modules: {sorted(set(paths.values()) - modules.keys())}")
+    return {name: modules[name] for name, _ in wanted}
 
 
 def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
