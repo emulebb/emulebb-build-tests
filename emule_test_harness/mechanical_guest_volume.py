@@ -1,15 +1,21 @@
 """Share one physical guest disk between local host launchers."""
 
 from contextlib import contextmanager
+import hashlib
+import json
+import math
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Iterator
 
 from .paths import exclusive_file_lock
+from .rust_shared_library_storage import _windows_volume_identity
 
 
 VOLUME_ROOT_ENV = "EMULEBB_MECHANICAL_VOLUME_ROOT"
 LEASE_NAME = ".emulebb-guest-volume.lease"
+QEMU_CUSTODY_NAME = "qemu-custody.json"
 
 
 def configured_volume(*, required: bool = False) -> Path | None:
@@ -63,6 +69,64 @@ def mechanical_volume_lease(volume: Path, *, read_only: bool = False) -> Iterato
         raise
     else:
         lease.rmdir()
+
+
+def _windows_qemu_identity(pid: int, command: list[str]) -> tuple[float, float] | None:
+    import psutil
+
+    try:
+        process = psutil.Process(pid)
+        with process.oneshot():
+            created = process.create_time()
+            if (process.ppid() != os.getpid() or Path(process.exe()).resolve(strict=True) != Path(command[0])
+                    or process.cmdline()[1:] != command[1:]):
+                return None
+        owner_started = psutil.Process(os.getpid()).create_time()
+        if not process.is_running():
+            return None
+    except (OSError, ValueError, psutil.Error):
+        return None
+    if not all(math.isfinite(start) and start > 0 for start in (created, owner_started)) or created < owner_started:
+        return None
+    return created, owner_started
+
+
+def record_windows_qemu_custody(lease: Path, pid: int, command: list[str], media_paths: list[Path]) -> Path | None:
+    """Record an exactly attributed child and its full declared media set under the owned lease."""
+    if os.name != "nt":
+        return None
+    if lease.name != LEASE_NAME or not lease.is_dir() or lease.resolve(strict=True) != lease:
+        raise ValueError("QEMU custody requires the owned physical-volume lease")
+    volume = lease.parent
+    paths = sorted({path.resolve(strict=True) for path in media_paths})
+    if not paths or any(not path.is_relative_to(volume) or not path.is_file() for path in paths):
+        return None
+    _, volume_id, disk_number = _windows_volume_identity(volume, require_single_disk=True)
+    if not volume_id or disk_number is None or any(
+        _windows_volume_identity(path, require_single_disk=True)[1:] != (volume_id, disk_number) for path in paths
+    ):
+        return None
+    process = _windows_qemu_identity(pid, command)
+    if process is None:
+        return None
+    command_digest = hashlib.sha256(json.dumps(command, ensure_ascii=True).encode("ascii")).hexdigest()
+    receipt = {
+        "schema": "emulebb.windows-qemu-disk-custody/1", "pid": pid, "processCreatedAt": process[0],
+        "ownerPid": os.getpid(), "ownerCreatedAt": process[1], "executable": command[0],
+        "commandSha256": command_digest, "volumeRoot": str(volume), "volumeId": volume_id,
+        "diskNumber": disk_number, "mediaPaths": [str(path) for path in paths],
+    }
+    destination = lease / QEMU_CUSTODY_NAME
+    with TemporaryDirectory(prefix="record-", dir=lease) as temporary:
+        staged = Path(temporary) / QEMU_CUSTODY_NAME
+        with staged.open("x", encoding="utf-8", newline="\n") as stream:
+            json.dump(receipt, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # WHY: Publish one complete record without overwriting prior custody.
+        os.link(staged, destination)
+    return destination
 
 
 @contextmanager

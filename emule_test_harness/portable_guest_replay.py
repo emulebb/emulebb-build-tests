@@ -21,7 +21,7 @@ from urllib.request import urlopen
 
 from . import armv7_resource_admission
 from .arm64_compose_receipt import MAC, PLATFORM, _pins, verify_arm64_compose_serial
-from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .mechanical_guest_volume import configured_volume, mechanical_volume_lease, record_windows_qemu_custody
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import (
     FREEBSD_NATIVE_TARGET, FREEBSD_NATIVE_TARGETS, FREEBSD_UPGRADE_BASELINE_SOURCE, FREEBSD_UPGRADE_BASELINE_VERSION,
@@ -623,10 +623,11 @@ def _run(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
     *, native_media: dict | None = None, freebsd_accelerator: str = "kvm",
     before_mutation: Callable[[], None] = lambda: None,
+    local_lease: Path | None = None,
 ) -> None:
     run_once = partial(_run_once, pins=pins, backing=backing, authority=authority,
                        native_media=native_media, freebsd_accelerator=freebsd_accelerator,
-                       before_mutation=before_mutation)
+                       before_mutation=before_mutation, local_lease=local_lease)
     try:
         run_once(args)
     except _EarlyS390xBootPanic:
@@ -653,7 +654,8 @@ def _require_idle_windows_qemu() -> None:
 
 def _run_once(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
-    *, before_mutation: Callable[[], None], native_media: dict | None = None, freebsd_accelerator: str = "kvm",
+    *, before_mutation: Callable[[], None], local_lease: Path | None, native_media: dict | None = None,
+    freebsd_accelerator: str = "kvm",
 ) -> None:
     guest = GUESTS[args.target]
     image = pins["qemu_img"].path
@@ -713,11 +715,24 @@ def _run_once(
     })
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     timed_out = False
+    custody = None
     with (args.output_dir / "qemu.log").open("xb") as log, subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=flags,
     ) as process:
         print(f"{args.target} replay guest PID {process.pid}", flush=True)
         try:
+            if local_lease is not None and os.name == "nt":
+                media_paths = [pin.path for key, pin in pins.items() if key not in {"qemu", "qemu_img"}]
+                try:
+                    custody = record_windows_qemu_custody(
+                        local_lease, process.pid, command, [*media_paths, *(pin.path for pin in backing), *overlays],
+                    )
+                except (OSError, ValueError, RuntimeError, ImportError):
+                    # WHY: Missing custody cannot authorize concurrency. Preserve
+                    # the serial run and its ordinary shutdown and disk checks.
+                    custody = None
+                if custody is None:
+                    print(f"{args.target} exact QEMU custody unavailable", flush=True)
             process.wait(timeout=guest.deadline + (900 if native_media is not None and "upgradeBaseline" in native_media else 0))
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -760,6 +775,7 @@ def _run_once(
     _write_json(args.output_dir / "runtime-exit.json", {
         **evidence, "qemuExit": process.returncode, "timeout": timed_out, "coldChecks": cold,
         "baseUnchanged": base_unchanged, "evidenceError": evidence_error, "publicationEligible": False,
+        **({"exactQemuCustodyRecorded": custody is not None} if local_lease is not None and os.name == "nt" else {}),
         **({"cleanGuestFailure": True} if clean_local_failure else {}),
         **({"earlyBootFailure": "s390x-udev-kernel-panic"} if early_boot_panic else {}),
         **({"qemuAccelerator": freebsd_accelerator} if native_media is not None else {}),
@@ -767,6 +783,8 @@ def _run_once(
     if early_boot_panic:
         raise _EarlyS390xBootPanic("IBM Z guest halted during early udev boot")
     if clean_local_failure:
+        if custody is not None:
+            custody.unlink()
         raise _CleanLocalGuestFailure(f"Local replay guest failed with exit {evidence['guestExit']} and shut down cleanly")
     if not completed:
         raise RuntimeError("Replay did not complete guest shutdown and cold overlay checks")
@@ -783,12 +801,16 @@ def _run_once(
             armv7_resource_admission.require_admission(report, source=args.source, harness=args.harness,
                                                        package=args.package, manifest=args.manifest)
         except ValueError as error:
+            if custody is not None:
+                custody.unlink()
             raise _CleanLocalGuestFailure(str(error)) from error
         assert report is not None
         _write_json(args.output_dir / "resource-admission.json", {**report, "hostLifecycleVerified": True})
     elif authority is None:
         _require_package_identity(args.target, report, args.source, args.harness, args.package, args.manifest,
                                   local_single_transfer=bool(getattr(args, "local_single_transfer_receipt", None)))
+    if custody is not None:
+        custody.unlink()
 
 
 def main() -> None:
@@ -866,8 +888,7 @@ def main() -> None:
         mutation_started = True
 
     with ExitStack() as owned:
-        if volume is not None:
-            owned.enter_context(mechanical_volume_lease(volume, read_only=args.preflight))
+        local_lease = owned.enter_context(mechanical_volume_lease(volume, read_only=args.preflight)) if volume else None
         try:
             documents = {"media_receipt", "authority"} if compose else {"native_media_receipt"} if native else set()
             pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys - documents))}
@@ -879,7 +900,8 @@ def main() -> None:
             backing = [Input.read(pair) for pair in args.backing_file]
             _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
             _run(args, pins, backing, authority, native_media=native_media,
-                 freebsd_accelerator=args.freebsd_accelerator or "kvm", before_mutation=mark_mutation)
+                 freebsd_accelerator=args.freebsd_accelerator or "kvm", before_mutation=mark_mutation,
+                 local_lease=local_lease)
         except _CleanLocalGuestFailure as error:
             clean_failure = error
         except BaseException as error:

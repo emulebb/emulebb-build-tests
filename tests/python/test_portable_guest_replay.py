@@ -10,7 +10,7 @@ import stat
 import pytest
 
 from emule_test_harness import portable_guest_replay as replay
-from emule_test_harness.mechanical_guest_volume import LEASE_NAME
+from emule_test_harness.mechanical_guest_volume import LEASE_NAME, QEMU_CUSTODY_NAME
 
 
 @pytest.mark.parametrize(
@@ -132,7 +132,7 @@ def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(
         base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
-@pytest.mark.parametrize("failure", ["tools", "chain", "active-guest", "create", "clean", "no-shutdown",
+@pytest.mark.parametrize("failure", ["tools", "chain", "active-guest", "create", "clean", "custody-unavailable", "no-shutdown",
                                      "no-exit", "bad-serial", "qemu", "cold", "base", "timeout"])
 def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_proved(monkeypatch, tmp_path, failure):
     if failure == "active-guest" and replay.os.name != "nt":
@@ -188,6 +188,18 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
     monkeypatch.setattr(replay.subprocess, "check_output", check_output)
     monkeypatch.setattr(replay.subprocess, "run", create_overlay)
 
+    def record_custody(owned_lease, pid, command, media):
+        assert owned_lease == lease and pid == 1234
+        assert media == [base.path, iso.path, volume / "work" / "guest.qcow2"]
+        assert "-drive" in command
+        if failure == "custody-unavailable":
+            raise RuntimeError("Cannot inspect QEMU process ownership")
+        path = lease / QEMU_CUSTODY_NAME
+        path.write_text("exact active custody", encoding="ascii")
+        return path
+
+    monkeypatch.setattr(replay, "record_windows_qemu_custody", record_custody)
+
     class FakeProcess:
         pid = 1234
         returncode = int(failure == "qemu")
@@ -232,12 +244,16 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
             assert (volume / "work").exists() is (failure == "create")
             assert not (report / "runtime-exit.json").exists()
             return
-        message = "guest failed with exit 1 and shut down cleanly" if failure == "clean" else "did not complete"
+        clean = failure in {"clean", "custody-unavailable"}
+        recorded = replay.os.name == "nt" and failure != "custody-unavailable"
+        message = "guest failed with exit 1 and shut down cleanly" if clean else "did not complete"
         with pytest.raises(RuntimeError, match=message):
             replay.main()
         outcome = json.loads((report / "runtime-exit.json").read_bytes())
-        assert outcome.get("cleanGuestFailure", False) is (failure == "clean")
-        assert lease.exists() is (failure != "clean")
+        assert outcome.get("cleanGuestFailure", False) is clean
+        assert lease.exists() is not clean
+        assert (lease / QEMU_CUSTODY_NAME).exists() is (not clean and recorded)
+        assert outcome.get("exactQemuCustodyRecorded", False) is recorded
         assert not (report / "package-smoke.json").exists()
     finally:
         base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
