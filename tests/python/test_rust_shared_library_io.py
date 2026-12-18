@@ -2571,6 +2571,7 @@ def test_dynamic_reload_checkpoints_running_progress(
     (50_000, False, None, False), (100_000, False, None, False),
     (50_000, False, "adaptive", False), (100_000, False, "adaptive", False),
     (100_000, True, "candidate-eight", False), (100_000, False, "adaptive", True),
+    (50_000, False, "fixed", True), (50_000, False, None, True),
 ])
 @pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight",
                                    "preparation-oom", "campaign-failure"])
@@ -2605,9 +2606,17 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     sample = cgroup_budget.sample_budget
     monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: None if fault == "missing-budget" else sample(root=root, membership=membership))
     stages = []
+    admission_path = args.report_root / "hosted-disk-admission.json"
+    expected_writeback = storage.FixtureWriteback().evidence() if hosted and persistence_policy is not None else None
     release_schema = "emulebb.rust.package/2"
     qualification_schema = "emulebb.rust-persistence-qualification-package.v1"
     def verify(*arguments, expected_schema):
+        if hosted:
+            admission = json.loads(admission_path.read_text())
+            assert admission["sourceSha"] == args.source_sha
+            assert admission["hostedDiskPreflight"]["admitted"] is True
+            assert admission["kernelBudget"]["memoryMaxBytes"] == expected_memory
+            assert admission.get("fixtureWriteback") == expected_writeback
         stages.append("verify")
         assert arguments[1:] == ("a" * 40, "0.1.0-beta.2", "x86_64-unknown-linux-gnu")
         assert expected_schema == (qualification_schema if persistence_policy is not None else release_schema)
@@ -2629,8 +2638,9 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         def communicate(self): return b"", b""
     monkeypatch.setattr(subject.subprocess, "Popen", lambda *a, **k: Process())
     monkeypatch.setattr(cgroup_budget, "sample_memory_pressure", lambda: {"memory.current": 200})
-    def prepare(paths, *, allow_non_ssd, spec, observe_progress):
+    def prepare(paths, *, allow_non_ssd, spec, observe_progress, writeback):
         assert spec == expected_spec
+        assert (writeback.evidence() if writeback is not None else None) == expected_writeback
         stages.append("prepare")
         assert allow_non_ssd and paths.staged_executable.is_file()
         assert paths.scenario_root.is_relative_to(native)
@@ -2641,6 +2651,9 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     expected_cpus = 8 if larger_host else 1
     work_units = 8 if larger_host else 4
     transient_bytes = expected_memory // 64
+    policy_source, policy_memory, policy_cpus = ("fixed", None, None) if persistence_policy == "fixed" else (
+        "linux_cgroup_and_process", expected_memory, expected_cpus,
+    )
 
     def campaign(paths, options, *, spec, memory_bytes, larger_host, persistence_policy_evidence,
                  productive_initial_scan):
@@ -2651,8 +2664,8 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
             assert persistence_policy_evidence["requested"] == persistence_policy
             log = tmp_path / "receiver.log"
             log.write_text('INFO transfer_persistence: resolved transfer persistence limits '
-                           f'policy="{persistence_policy}" source="linux_cgroup_and_process" '
-                           f'memory_bytes={memory_bytes} effective_cpus={expected_cpus} '
+                           f'policy="{persistence_policy}" source="{policy_source}" '
+                           f'memory_bytes={policy_memory} effective_cpus={policy_cpus} '
                            f'transient_bytes={transient_bytes} work_units={work_units}\n',
                            encoding="utf-8")
             subject.verify_persistence_policy(log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=expected_cpus)
@@ -2713,6 +2726,11 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     assert retained["capacityTarget"] == {"libraryFiles": library_files, "memoryBytes": expected_memory, "retainedJobs": 100_000}
     if fault == "disk":
         assert retained["hostedDiskPreflight"]["admitted"] is False
+        assert json.loads(admission_path.read_text())["hostedDiskPreflight"]["admitted"] is False
+    elif fault in {"missing-budget", "wrong-budget", "wrong-cpu"} or not hosted:
+        assert not admission_path.exists()
+    else:
+        assert retained.get("fixtureWriteback") == expected_writeback
     if persistence_policy is None:
         assert "persistencePolicy" not in retained
     else:
@@ -2721,8 +2739,8 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         assert policy["requested"] == persistence_policy
         assert policy["verified"] is observed
         if observed:
-            assert policy["observed"] == {"policy": persistence_policy, "source": "linux_cgroup_and_process",
-                                          "memoryBytes": expected_memory, "effectiveCpus": expected_cpus,
+            assert policy["observed"] == {"policy": persistence_policy, "source": policy_source,
+                                          "memoryBytes": policy_memory, "effectiveCpus": policy_cpus,
                                           "transientBytes": transient_bytes, "workUnits": work_units}
             assert policy["usage"]["peakOccupiedWorkers"] == 2
             assert policy["usage"]["totalRefusals"] == 0

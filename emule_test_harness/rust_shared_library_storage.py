@@ -5,10 +5,13 @@ from __future__ import annotations
 import ctypes
 import errno
 import json
+import mmap
 import os
 import shutil
 import subprocess
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator
 
@@ -79,6 +82,83 @@ def make_directories(path: Path) -> None:
 
 def open_binary(path: Path, mode: str) -> BinaryIO:
     return open(filesystem_path(path), mode)  # noqa: SIM115 - caller owns handle
+
+
+_SYNC_FILE_RANGE_WAIT_BEFORE = 1
+_SYNC_FILE_RANGE_WRITE = 2
+_SYNC_FILE_RANGE_WAIT_AFTER = 4
+_SYNC_FILE_RANGE_COMPLETE = _SYNC_FILE_RANGE_WAIT_BEFORE | _SYNC_FILE_RANGE_WRITE | _SYNC_FILE_RANGE_WAIT_AFTER
+
+
+@cache
+def _linux_sync_file_range():
+    operation = ctypes.CDLL(None, use_errno=True).sync_file_range
+    operation.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+    operation.restype = ctypes.c_int
+    return operation
+
+
+def _writeback_file_range(fd: int, size: int, flags: int) -> None:
+    if _linux_sync_file_range()(fd, 0, size, flags) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+class FixtureWriteback:
+    """Queue only newly written Linux fixture data and drain each bounded batch."""
+
+    def __init__(self, *, max_bytes: int = 32 * 1024**2, max_files: int = 128) -> None:
+        if max_bytes < mmap.PAGESIZE or max_files <= 0:
+            raise ValueError("fixture writeback needs at least one page and file per batch")
+        self.max_bytes = max_bytes
+        self.max_files = max_files
+        self._pending_bytes = 0
+        self._files: list[tuple[int, int]] = []
+        self._owned = ExitStack()
+
+    def evidence(self) -> dict[str, int | str]:
+        return {"mode": "owned-linux-range-writeback", "batchMaxBytes": self.max_bytes,
+                "batchMaxFiles": self.max_files}
+
+    def reserve(self, size: int) -> None:
+        page_bytes = self._page_bytes(size)
+        if not 0 < page_bytes <= self.max_bytes:
+            raise ValueError("fixture file exceeds the writeback batch byte limit")
+        if len(self._files) >= self.max_files or self._pending_bytes + page_bytes > self.max_bytes:
+            self.drain()
+
+    @staticmethod
+    def _page_bytes(size: int) -> int:
+        return (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+
+    def submit(self, handle: BinaryIO, size: int) -> None:
+        handle.flush()
+        fd = os.dup(handle.fileno())
+        self._owned.callback(os.close, fd)
+        _writeback_file_range(fd, size, _SYNC_FILE_RANGE_WRITE)
+        self._files.append((fd, size))
+        self._pending_bytes += self._page_bytes(size)
+
+    def drain(self) -> None:
+        try:
+            for fd, size in self._files:
+                _writeback_file_range(fd, size, _SYNC_FILE_RANGE_COMPLETE)
+        finally:
+            self._close()
+
+    def _close(self) -> None:
+        self._files.clear()
+        self._pending_bytes = 0
+        self._owned.close()
+
+    def __enter__(self) -> FixtureWriteback:
+        return self
+
+    def __exit__(self, exc_type, _exc, _traceback) -> None:
+        if exc_type is None:
+            self.drain()
+        else:
+            self._close()
 
 
 def is_file(path: Path) -> bool:

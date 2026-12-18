@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import mmap
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -67,3 +70,76 @@ def test_native_length_helpers_and_name_probe_are_explicit(tmp_path: Path) -> No
         "skipped-native-alias",
     }
     assert not (tmp_path / ".emulebb-capability-probe").exists()
+
+
+@pytest.mark.parametrize("limit", ["bytes", "files"])
+def test_fixture_writeback_drains_at_owned_byte_and_file_bounds(tmp_path, monkeypatch, limit):
+    page = mmap.PAGESIZE
+    sizes = [page + 1, 1, 2] if limit == "bytes" else [1, 2, 3]
+    submit, complete = storage._SYNC_FILE_RANGE_WRITE, storage._SYNC_FILE_RANGE_COMPLETE
+    expected = ([submit, complete, submit, submit, complete, complete] if limit == "bytes"
+                else [submit, submit, complete, complete, submit, complete])
+    operations = []
+    writeback = storage.FixtureWriteback(max_bytes=2 * page if limit == "bytes" else 8 * page,
+                                         max_files=2 if limit == "files" else 8)
+
+    def sync(fd, size, flags):
+        assert os.fstat(fd).st_size == size
+        operations.append((fd, size, flags))
+
+    monkeypatch.setattr(storage, "_writeback_file_range", sync)
+    with writeback:
+        for i, size in enumerate(sizes):
+            # The production atomic path retains open handles across rename on Linux.
+            fixture.write_payload(tmp_path / str(i), bytes([i]) * size, atomic=False, writeback=writeback)
+        assert operations[-1][2] == submit
+    assert [flags for _, _, flags in operations] == expected
+    assert [size for _, size, flags in operations if flags == complete] == sizes
+    for fd, _, _ in operations:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    for i, size in enumerate(sizes):
+        assert (tmp_path / str(i)).read_bytes() == bytes([i]) * size
+
+
+@pytest.mark.parametrize("failure", ["submit", "drain", "caller"])
+def test_fixture_writeback_closes_all_owned_handles_on_failure(tmp_path, monkeypatch, failure):
+    fds = []
+
+    def sync(fd, size, flags):
+        if flags == storage._SYNC_FILE_RANGE_WRITE:
+            fds.append(fd)
+            if failure == "submit" and size == 2:
+                raise OSError("submit failed")
+        elif failure == "drain":
+            raise OSError("drain failed")
+
+    monkeypatch.setattr(storage, "_writeback_file_range", sync)
+    writeback = storage.FixtureWriteback()
+    with pytest.raises(OSError, match=f"{failure} failed"), writeback:
+        for size in (1, 2):
+            fixture.write_payload(tmp_path / str(size), bytes(size), atomic=False, writeback=writeback)
+        if failure == "caller":
+            raise OSError("caller failed")
+    assert len(set(fds)) == 2
+    for fd in fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+def test_fixture_writeback_rejects_oversized_file_before_creating_it(tmp_path):
+    writeback = storage.FixtureWriteback(max_bytes=mmap.PAGESIZE)
+    path = tmp_path / "payload"
+    with pytest.raises(ValueError, match="batch byte limit"), writeback:
+        fixture.write_payload(path, bytes(mmap.PAGESIZE + 1), writeback=writeback)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux owned-file range writeback")
+def test_fixture_writeback_supports_real_atomic_linux_writes(tmp_path):
+    path = tmp_path / "payload"
+    payload = b"owned fixture sample"
+    with storage.FixtureWriteback() as writeback:
+        fixture.write_payload(path, payload, writeback=writeback)
+    assert path.read_bytes() == payload
+    assert list(tmp_path.iterdir()) == [path]

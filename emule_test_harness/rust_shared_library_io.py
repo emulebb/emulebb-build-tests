@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cache
@@ -435,6 +435,7 @@ def prepare_fixture(
     allow_non_ssd: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC,
     observe_progress: Callable[[int], object] | None = None,
+    writeback: storage.FixtureWriteback | None = None,
 ) -> dict[str, object]:
     """Create or resume the owned synthetic library; never removes user data."""
 
@@ -500,18 +501,19 @@ def prepare_fixture(
     reused = 0
     pruned = fixture.prune_superseded_fixture_paths(paths.fixture_root, spec)
     started = time.monotonic()
-    for index, path, size in iter_fixture_files(paths.fixture_root, spec):
-        if storage.is_file(path) and storage.stat(path).st_size == size:
-            reused += 1
-            continue
-        _write_payload(path, deterministic_payload(index, size))
-        created += 1
-        if (created + reused) % 1000 == 0:
-            print(
-                f"prepared {created + reused:,}/{spec.file_count:,} files", flush=True
-            )
-            if observe_progress is not None:
-                observe_progress(created + reused)
+    with writeback if writeback is not None else nullcontext():
+        for index, path, size in iter_fixture_files(paths.fixture_root, spec):
+            if storage.is_file(path) and storage.stat(path).st_size == size:
+                reused += 1
+                continue
+            _write_payload(path, deterministic_payload(index, size), writeback=writeback)
+            created += 1
+            if (created + reused) % 1000 == 0:
+                print(
+                    f"prepared {created + reused:,}/{spec.file_count:,} files", flush=True
+                )
+                if observe_progress is not None:
+                    observe_progress(created + reused)
     validation = validate_fixture(paths.fixture_root, spec)
     if not validation["ok"]:
         raise RuntimeError(f"fixture validation failed: {validation}")
@@ -5389,6 +5391,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False, "usage": None}
         result["persistencePolicy"] = policy_evidence
     before = None
+    writeback = None
     advisory_workload_failure = False
     try:
         before = rust_cgroup_budget.sample_budget()
@@ -5406,6 +5409,15 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             disk["admitted"] = (disk["nativeFreeBytes"] >= spec.total_bytes + reserve
                                 and disk["reportFreeBytes"] >= reserve)
             result["hostedDiskPreflight"] = disk
+            if policy_evidence is not None:
+                writeback = storage.FixtureWriteback()
+                result["fixtureWriteback"] = writeback.evidence()
+            admission = {"schema": "emulebb.rust-hosted-library-disk-admission.v1",
+                         "sourceSha": args.source_sha, "capacityTarget": capacity, "kernelBudget": before,
+                         "hostedDiskPreflight": disk, "persistencePolicy": args.persistence_policy}
+            if writeback is not None:
+                admission["fixtureWriteback"] = result["fixtureWriteback"]
+            write_json(reports / "hosted-disk-admission.json", admission)
             if not disk["admitted"]:
                 raise RuntimeError("Hosted runner does not have space for the fixture and working data")
         if profile:
@@ -5456,6 +5468,7 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         result["preparation"] = prepare_fixture(
             paths, allow_non_ssd=True, spec=spec,
             observe_progress=lambda count: record_preparation_memory("writing", count),
+            writeback=writeback,
         )
         result["controllerMemory"]["afterPreparationWorkingSetBytes"] = int(controller.memory_info().rss)
         checkpoint = record_preparation_memory("before-campaign", spec.file_count)

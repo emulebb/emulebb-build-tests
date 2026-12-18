@@ -268,16 +268,18 @@ def deterministic_payload(
     return hashlib.shake_256(seed).digest(size)
 
 
-def write_payload(path: Path, payload: bytes, *, atomic: bool = True) -> None:
+def write_payload(path: Path, payload: bytes, *, atomic: bool = True,
+                  writeback: storage.FixtureWriteback | None = None) -> None:
+    if writeback is not None:
+        writeback.reserve(len(payload))
     storage.make_directories(path.parent)
-    if not atomic:
-        with storage.open_binary(path, "wb") as handle:
-            handle.write(payload)
-        return
-    temporary = path.with_name(path.name + ".tmp")
-    with storage.open_binary(temporary, "wb") as handle:
+    destination = path.with_name(path.name + ".tmp") if atomic else path
+    with storage.open_binary(destination, "wb") as handle:
         handle.write(payload)
-    storage.replace(temporary, path)
+        if writeback is not None:
+            writeback.submit(handle, len(payload))
+    if atomic:
+        storage.replace(destination, path)
 
 
 def _fixture_path_index(relative: Path, spec: FixtureSpec, unicode_indices: dict[Path, int]) -> int | None:
