@@ -584,9 +584,8 @@ def ed2k_link_with_source(
         raise RuntimeError(f"ED2K source connect options must fit in one byte, got {connect_options}.")
     source = f"{source_ip}:{source_port}"
     if user_hash:
-        source = f"{source}:{user_hash}"
-    if connect_options is not None:
-        source = f"{source}:{connect_options}"
+        # aMule file links mark the following peer hash in the options byte.
+        source = f"{source}:{(connect_options or 0) | 0x80}:{user_hash}"
     return f"{link[:-2]}|sources,{source}|/"
 
 
