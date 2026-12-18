@@ -1,8 +1,10 @@
-"""Seal a prior hosted RISC-V64 archive for an isolated, nonpublishing local replay."""
+"""Seal an exact Builder RISC-V64 archive for isolated, nonpublishing replay."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+import json
 import os
 from pathlib import Path
 import re
@@ -12,14 +14,33 @@ from .armv7_package_media import _assemble_package_capsule
 from .armv7_userspace_boot import _extract_storage_modules, _staged_package_files
 from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
-from .portable_cidata_media import _archive
-from .portable_guest_replay import Input, _pinned_document, _readonly_image, _write_json
+from .portable_cidata_media import _archive, _hosted_workflow
+from .portable_guest_replay import GUESTS, Input, _checked_chain, _confirmed_tools, _pinned_document, _readonly_image, _write_json
 from .portable_initramfs_media import GIT_SHA
 from .rust_local_ed2k import file_sha256
-from .signed_storage_probe import _PORTS, _storage_inputs
+from .signed_storage_probe import _PORTS, _package, _run_storage_probe, _storage_initrd, _storage_inputs
 
 
 _LOCK_SHA256 = "7a34740d241c0f869c678ae54d18629e2f5cbe72252437042bf9d1375b2c176b"
+
+
+def _diagnostic_workflow() -> dict[str, str]:
+    workflow = _hosted_workflow()
+    branch = os.environ.get("GITHUB_REF_NAME")
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if not event_path:
+        raise ValueError("Hosted RISC-V64 scratch requires the Builder workflow dispatch input")
+    event = json.loads(Path(event_path).read_bytes())
+    default_branch = event.get("repository", {}).get("default_branch")
+    if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or os.environ.get("GITHUB_REF_TYPE") != "branch"
+            or not branch or not default_branch or branch in {"main", default_branch}
+            or event.get("inputs", {}).get("gnu_port_preflight") != "riscv64-runtime"
+            or workflow["repository"] != "emulebb/emulebb-build"
+            or os.environ.get("GITHUB_WORKFLOW_REF")
+            != f"emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@refs/heads/{branch}"
+            or os.environ.get("GITHUB_SHA") != workflow["workflowSha"]):
+        raise ValueError("Hosted RISC-V64 scratch is limited to the exact noncanonical Builder diagnostic")
+    return workflow
 
 
 def _verified_archive(authority: Input, package: Input, manifest_sha: str, source: str) -> dict:
@@ -74,23 +95,83 @@ def _verified_storage(pins: dict[str, Input]) -> None:
         raise ValueError("Select the exact signed inputs and read-only base that passed the RISC-V64 storage replay")
 
 
-def seal_capsule(pins: dict[str, Input], output: Path, source: str, harness: str, manifest_sha: str) -> dict:
-    if os.environ.get("GITHUB_ACTIONS") == "true" or any(re.fullmatch(GIT_SHA, sha) is None for sha in (source, harness)):
-        raise ValueError("Select local replay and exact Rust and Harness commits")
+def _hosted_storage_inputs(pins: dict[str, Input], workflow: dict) -> Input:
+    boot, stage, closure = (_pinned_document(pins[key]) for key in ("boot", "storage", "staged_packages"))
+    for document, schema in ((boot, "media-preflight"), (stage, "storage-kernel"), (closure, "runtime-packages")):
+        if (document.get("schema") != f"emulebb.riscv64.{schema}/1" or document.get("workflow") != workflow
+                or document.get("origin") != "github-actions" or document.get("status") != "passed"
+                or document.get("runtimeExecuted") is not False or document.get("publicationEligible") is not False
+                or any(not boot.get(key) or document.get(key) != boot[key] for key in (
+                    "snapshot", "signer", "inReleaseSha256", "packageIndexSha256", "archiveKeyringSha256",
+                ))):
+            raise ValueError(f"The RISC-V64 {schema} receipt must come from this hosted attempt")
+    port = _PORTS["riscv64"]
+    kernel = pins["kernel"]
+    if (stage.get("scope") != "signed-storage-kernel" or stage.get("kernelRelease") != port.release
+            or any(item.get("kernelSha256") != kernel.digest or item.get("kernelBytes") != kernel.path.stat().st_size
+                   for item in (boot, stage))
+            or stage.get("installerChecksumsSha256") != boot.get("installerChecksumsSha256")
+            or boot.get("firmwareSha256") != pins["firmware"].digest or not _readonly_image(pins["base"].path)):
+        raise ValueError("The hosted RISC-V64 replay requires its signed kernel and firmware and a read-only profile base")
+    filename = f"debs/linux-image-{port.release}_6.12.117-1_{port.architecture}.deb"
+    return _package(pins["storage"], stage.get("kernelPackage"), filename, port)
+
+
+def _prove_hosted_storage(pins: dict[str, Input], modules: dict[str, bytes], packages: list[tuple[Path, str, int]],
+                          workflow: dict, work: Path, evidence: Path) -> Input:
+    candidates = [(path, digest) for path, digest, _ in packages if path.name == "busybox-static_1.37.0-6+b9_riscv64.deb"]
+    if len(candidates) != 1:
+        raise ValueError("The exact signed RISC-V64 closure must include the reviewed static BusyBox")
+    shell = Input(*candidates[0])
+    _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS["riscv64"])
+    base = pins["base"]
+    _checked_chain(pins["qemu_img"].path, [base], [base.path])
+    work.mkdir()
+    evidence.mkdir()
+    probe = {key: pins[key] for key in ("base", "boot", "storage", "staged_packages", "firmware", "kernel", "qemu", "qemu_img")}
+    probe["initrd"] = _storage_initrd("riscv64", work / "storage.cpio", shell, modules)
+    observed = _run_storage_probe("riscv64", probe, work, evidence)
+    receipt = evidence / "riscv64-storage-boot.json"
+    _write_json(receipt, {
+        "schema": "emulebb.riscv64.storage-boot/1", "scope": "hosted-storage-boot", "status": "passed",
+        "origin": "github-actions", "workflow": workflow, "inputsSha256": {key: pin.digest for key, pin in probe.items()},
+        "busyboxPackageSha256": shell.digest, "storageModules": list(modules),
+        "runtimeExecuted": True, "packageSmokeExecuted": False, "publicationEligible": False, **observed,
+    })
+    return Input(receipt, file_sha256(receipt))
+
+
+def seal_capsule(pins: dict[str, Input], output: Path, source: str, harness: str, manifest_sha: str,
+                 *, hosted_evidence: Path | None = None) -> dict:
+    hosted = hosted_evidence is not None
+    if hosted != (os.environ.get("GITHUB_ACTIONS") == "true") or any(
+        re.fullmatch(GIT_SHA, sha) is None for sha in (source, harness)
+    ):
+        raise ValueError("Select the exact Rust and Harness commits and the matching replay environment")
     if output.exists():
         raise FileExistsError(output)
-    _verified_storage(pins)
     package = pins["package"]
     authority = _verified_archive(pins["authority"], package, manifest_sha, source)
+    if hosted:
+        workflow = _diagnostic_workflow()
+        if authority["workflow"] != workflow:
+            raise ValueError("Hosted replay requires the RISC-V64 package from this exact attempt")
+        kernel_deb = _hosted_storage_inputs(pins, workflow)
+    else:
+        _verified_storage(pins)
+        kernel_deb, _ = _storage_inputs("riscv64", pins)
     metadata, manifest, sbom = _archive("riscv64", package, manifest_sha, source, authority["workflow"], "nightly",
-                                       local_riscv64_archive=True)
+                                       riscv64_builder_diagnostic=True)
     if sbom.digest != authority["sbomSha256"]:
         raise ValueError("The RISC-V64 archive SBOM differs from its verified artifact")
-    kernel_deb, _ = _storage_inputs("riscv64", pins)
     port = _PORTS["riscv64"]
     modules = _extract_storage_modules(kernel_deb.path, port.release, port.modules, elf_class=2,
                                        machine=port.elf_machine, max_bytes=8 * 1024 * 1024)
     packages = _runtime_packages(pins)
+    if hosted_evidence is not None:
+        storage_proof = _prove_hosted_storage(pins, modules, packages, workflow, output.parent / "storage", hosted_evidence)
+    else:
+        storage_proof = pins["storage_proof"]
     materials = {"rust-git.tar.gz": pins["rust_git"], "harness-git.tar.gz": pins["harness_git"],
                  "contract.yaml": pins["contract"], **{f"release/{item.path.name}": item for item in (package, manifest, sbom)}}
     identity = {"target": "riscv64", "mode": "full-smoke", "sourceSha": source, "harnessSha": harness,
@@ -103,7 +184,7 @@ def seal_capsule(pins: dict[str, Input], output: Path, source: str, harness: str
         "initramfsSha256": file_sha256(output), "kernelSha256": pins["kernel"].digest,
         "firmwareSha256": pins["firmware"].digest, "profileDiskSha256": pins["base"].digest,
         "profileDiskBytes": pins["base"].path.stat().st_size, "signedBootReceiptSha256": pins["boot"].digest,
-        "storageKernelReceiptSha256": pins["storage"].digest, "storageProofSha256": pins["storage_proof"].digest,
+        "storageKernelReceiptSha256": pins["storage"].digest, "storageProofSha256": storage_proof.digest,
         "smokeDependenciesReceiptSha256": pins["staged_packages"].digest, "rootfsLockSha256": pins["lock"].digest,
         "packageOrigin": metadata["origin"], "packageWorkflow": authority["workflow"],
         "packageAuthoritySha256": pins["authority"].digest,
@@ -115,30 +196,50 @@ def seal_capsule(pins: dict[str, Input], output: Path, source: str, harness: str
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = ("boot", "storage", "busybox", "kernel", "firmware", "base", "storage-proof", "staged-packages", "lock",
-              "package", "authority", "rust-git", "harness-git", "contract")
+              "package", "authority", "rust-git", "harness-git", "contract", "qemu", "qemu-img")
     for key in inputs:
-        parser.add_argument(f"--{key}", nargs=2, metavar=("PATH", "SHA256"), required=True)
+        parser.add_argument(f"--{key}", nargs=2, metavar=("PATH", "SHA256"),
+                            required=key not in {"busybox", "storage-proof", "qemu", "qemu-img"})
     for key in ("source-sha", "harness-sha", "manifest-sha256"):
         parser.add_argument(f"--{key}", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--hosted-scratch", action="store_true")
+    parser.add_argument("--hosted-storage-evidence-dir", type=Path)
     args = parser.parse_args()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
     managed = get_workspace_output_root().resolve(strict=True)
     output, receipt = args.output.resolve(), args.receipt.resolve()
-    selected = {key: getattr(args, key) for key in (flag.replace("-", "_") for flag in inputs)}
-    volume = local_media_volume(output, workspace, managed, [Path(path) for path, _ in selected.values()])
-    if (os.environ.get("GITHUB_ACTIONS") == "true" or output.suffix != ".cpio" or output == receipt
-            or not receipt.is_relative_to(managed) or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))
-            or any(not Path(selected[key][0]).resolve().is_relative_to(volume) for key in ("base", "kernel", "firmware"))):
-        parser.error("Use fresh local paths and keep the RISC-V64 disks and boot files on the leased volume")
+    selected = {key: value for key in (flag.replace("-", "_") for flag in inputs) if (value := getattr(args, key))}
+    if (args.hosted_scratch != (os.environ.get("GITHUB_ACTIONS") == "true") or output.suffix != ".cpio" or output == receipt
+            or not receipt.is_relative_to(managed) or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))):
+        parser.error("Use fresh RISC-V64 media and receipt paths in the matching execution environment")
+    disk_keys = ("base", "kernel", "firmware")
+    hosted_evidence = None
+    if args.hosted_scratch:
+        if (args.busybox or args.storage_proof or not all((args.qemu, args.qemu_img, args.hosted_storage_evidence_dir))):
+            parser.error("Hosted RISC-V64 staging runs its own storage probe with the signed runtime BusyBox")
+        hosted_evidence = args.hosted_storage_evidence_dir.resolve()
+        if (not all(path.is_relative_to(managed) for path in (output, hosted_evidence))
+                or hosted_evidence.exists() or not hosted_evidence.parent.is_dir()
+                or any(not Path(selected[key][0]).resolve().is_relative_to(managed) for key in disk_keys)):
+            parser.error("Use managed hosted scratch for the RISC-V64 disk, boot media, and evidence")
+        lease = nullcontext()
+    else:
+        if args.qemu or args.qemu_img or args.hosted_storage_evidence_dir or not all((args.busybox, args.storage_proof)):
+            parser.error("Local RISC-V64 staging requires the retained signed BusyBox and local storage proof")
+        volume = local_media_volume(output, workspace, managed, [Path(path) for path, _ in selected.values()])
+        if any(not Path(selected[key][0]).resolve().is_relative_to(volume) for key in disk_keys):
+            parser.error("Put RISC-V64 disks and boot files on the selected local volume")
+        lease = mechanical_volume_lease(volume)
     failure = None
-    with mechanical_volume_lease(volume) as lease:
+    with lease as local_lease:
         try:
             pins = {key: Input.read(value) for key, value in selected.items()}
-            with TemporaryDirectory(prefix="riscv64-capsule-", dir=lease) as directory:
+            with TemporaryDirectory(prefix="riscv64-capsule-", dir=local_lease or output.parent) as directory:
                 staged = Path(directory) / output.name
-                proof = seal_capsule(pins, staged, args.source_sha, args.harness_sha, args.manifest_sha256)
+                proof = seal_capsule(pins, staged, args.source_sha, args.harness_sha, args.manifest_sha256,
+                                     hosted_evidence=hosted_evidence)
                 os.link(staged, output)
             _write_json(receipt, proof)
         except Exception as error:

@@ -37,13 +37,36 @@ def test_local_replay_preserves_exact_builder_archive_scope(tmp_path, monkeypatc
     receipt = _pin(tmp_path / "receipt.json", authority)
     assert riscv64_package_media._verified_archive(receipt, package, manifest.digest, source) == authority
     assert portable_cidata_media._archive(
-        "riscv64", package, manifest.digest, source, workflow, local_riscv64_archive=True,
+        "riscv64", package, manifest.digest, source, workflow, riscv64_builder_diagnostic=True,
     ) == (metadata, manifest, sbom)
     with pytest.raises(ValueError, match="exact release archive"):
         portable_cidata_media._archive("riscv64", package, manifest.digest, source, workflow)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(portable_cidata_media, "_hosted_workflow", lambda: {**workflow, "runAttempt": "3"})
     with pytest.raises(ValueError, match="exact release archive"):
-        portable_cidata_media._archive("riscv64", package, manifest.digest, source, workflow, local_riscv64_archive=True)
+        portable_cidata_media._archive("riscv64", package, manifest.digest, source, workflow, riscv64_builder_diagnostic=True)
+    monkeypatch.setattr(portable_cidata_media, "_hosted_workflow", lambda: workflow)
+    assert portable_cidata_media._archive(
+        "riscv64", package, manifest.digest, source, workflow, riscv64_builder_diagnostic=True,
+    ) == (metadata, manifest, sbom)
     with pytest.raises(ValueError, match="archive-only receipt"):
         invalid = _pin(tmp_path / "invalid.json", {**authority, "sameRunGuestExecuted": True})
         riscv64_package_media._verified_archive(invalid, package, manifest.digest, source)
+
+
+def test_hosted_storage_requires_the_scoped_builder_dispatch(tmp_path, monkeypatch):
+    workflow = {"repository": "emulebb/emulebb-build", "runId": "39", "runAttempt": "2", "workflowSha": "b" * 40}
+    dispatch = tmp_path / "event.json"
+    selected = {"repository": {"default_branch": "trunk"}, "inputs": {"gnu_port_preflight": "riscv64-runtime"}}
+    dispatch.write_text(json.dumps(selected), encoding="utf-8")
+    monkeypatch.setattr(riscv64_package_media, "_hosted_workflow", lambda: workflow)
+    for key, value in {
+        "GITHUB_EVENT_PATH": str(dispatch), "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF_TYPE": "branch", "GITHUB_REF_NAME": "feature/next-cycle", "GITHUB_SHA": workflow["workflowSha"],
+        "GITHUB_WORKFLOW_REF": "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@refs/heads/feature/next-cycle",
+    }.items():
+        monkeypatch.setenv(key, value)
+    assert riscv64_package_media._diagnostic_workflow() == workflow
+    dispatch.write_text(json.dumps({**selected, "inputs": {"gnu_port_preflight": "riscv64-package"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="exact noncanonical Builder diagnostic"):
+        riscv64_package_media._diagnostic_workflow()
