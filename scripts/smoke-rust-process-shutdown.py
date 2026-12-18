@@ -9,17 +9,19 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.request import getproxies, proxy_bypass
+from uuid import uuid4
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root
-from emule_test_harness.rust_client import write_rust_profile
+from emule_test_harness.rust_client import RUST_PROFILE_SETTINGS_FILE, write_rust_profile
 from emule_test_harness.rust_local_ed2k import file_sha256, request_json, wait_for
 
 
@@ -125,6 +127,8 @@ def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_
     listener = profile / LISTENER_RECEIPT
     if listener.exists() or (profile / "logs").exists():
         raise RuntimeError("A shutdown fixture cannot consume a previous run's listener or logs")
+    if os.name != "nt" and stat.S_IMODE((profile / RUST_PROFILE_SETTINGS_FILE).stat().st_mode) != 0o600:
+        raise RuntimeError("The fresh POSIX profile storage cannot preserve its required 0600 bootstrap mode")
     process, null_device = launch(executable, profile)
     address = None
     try:
@@ -160,6 +164,47 @@ def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_
     }
 
 
+def run_wsl(distribution: str, workspace: Path, output_root: Path, output: Path, binary: Path,
+            digest: str, source: Path, contract: Path, contract_pin: str) -> None:
+    """Use inherited WSL login roots and one owned metadata mount for profile permissions."""
+    from emule_test_harness.rust_upload_soak import (
+        mount_wsl_output_with_metadata, unmount_wsl_output, wsl_metadata_path,
+    )
+
+    wsl = ["wsl.exe", "-d", distribution, "--cd", "/", "--exec"]
+
+    def mapped(path: Path) -> str:
+        return subprocess.check_output([*wsl, "wslpath", "-a", str(path)], text=True).strip()
+
+    linux_workspace = mapped(workspace)
+    linux_output = mapped(output_root)
+    linux_script = mapped(Path(__file__).resolve())
+    linux_binary, linux_source, linux_contract = mapped(binary), mapped(source), mapped(contract)
+    login_roots = (
+        'set -eu; test "$(realpath -- "$EMULEBB_WORKSPACE_ROOT")" = "$1"; '
+        'test "$(realpath -- "$EMULEBB_WORKSPACE_OUTPUT_ROOT")" = "$2"; shift 2; '
+    )
+    subprocess.run([*wsl, "bash", "-lc", login_roots + 'command -v python3 >/dev/null', "smoke",
+                    linux_workspace, linux_output], check=True)
+    mount = mount_wsl_output_with_metadata(uuid4().hex, output_root, distribution=distribution,
+                                           mount_parent=PurePosixPath(linux_output) / "tmp")
+    try:
+        command = [
+            *wsl, "bash", "-lc", login_roots + 'exec python3 -B "$@"', "smoke", linux_workspace, linux_output,
+            linux_script, "--binary", linux_binary, "--sha256", digest,
+            "--rust-repo", linux_source, "--output-dir", wsl_metadata_path(mount, output),
+            "--openapi-contract", linux_contract, contract_pin,
+        ]
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    finally:
+        # A still-running child may pin the mount via its cwd; preserve that profile.
+        unmount_wsl_output(mount, distribution=distribution, lazy=False)
+    report = output / "result.json"
+    if not report.is_file():
+        raise RuntimeError("The WSL receipt was not retained at its managed Windows path")
+    print(report)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -168,6 +213,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--openapi-contract", nargs=2, metavar=("PATH", "SHA256"),
                         help="Use a pinned workspace OpenAPI source in a provisioned standalone session")
+    parser.add_argument("--wsl", metavar="DISTRO", help="Run the POSIX cases through a provisioned WSL distribution")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     workspace = get_required_emule_workspace_root().resolve(strict=True)
@@ -177,8 +223,6 @@ def main() -> None:
         parser.error("Select a workspace Rust checkout and a fresh directory below managed output")
     if not binary.is_file() or not re.fullmatch(r"[a-f0-9]{64}", args.sha256) or file_sha256(binary) != args.sha256:
         parser.error("The selected daemon binary must match its explicit SHA-256")
-    if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
-        parser.error("Standalone shutdown smoke requires direct loopback REST access")
     contract = contract_pin = None
     if args.openapi_contract:
         contract_path, contract_pin = args.openapi_contract
@@ -186,6 +230,14 @@ def main() -> None:
             contract = verify_contract(Path(contract_path), contract_pin, workspace)
         except (OSError, ValueError) as error:
             parser.error(str(error))
+    if args.wsl is not None:
+        if os.name != "nt" or contract is None or contract_pin is None:
+            parser.error("--wsl requires a Windows host and an exact --openapi-contract input")
+        run_wsl(args.wsl, workspace, get_workspace_output_root(), output, binary, args.sha256,
+                source, contract, contract_pin)
+        return
+    if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
+        parser.error("Standalone shutdown smoke requires direct loopback REST access")
     output.mkdir()
     routes = ("REST",) if os.name == "nt" else ("SIGTERM", "SIGINT")
     report = output / "result.json"

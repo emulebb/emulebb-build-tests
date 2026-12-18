@@ -204,10 +204,13 @@ def export_wsl_delivery(mountpoint: str, profile: Path, source: str, target: Pat
     return target
 
 
-def mount_wsl_output_with_metadata(run_id: str, output_path: Path, *, distribution: str | None = None) -> str:
+def mount_wsl_output_with_metadata(run_id: str, output_path: Path, *, distribution: str | None = None,
+                                   mount_parent: PurePosixPath = PurePosixPath("/mnt")) -> str:
     """Mounts the output drive with DrvFs metadata for Linux secret permissions."""
 
-    mountpoint = f"/mnt/emulebb-rust-output-{run_id}-{os.getpid()}"
+    if not mount_parent.is_absolute() or ".." in mount_parent.parts:
+        raise ValueError("The owned WSL metadata mount requires an absolute parent")
+    mountpoint = str(mount_parent / f"emulebb-rust-output-{run_id}-{os.getpid()}")
     wsl = ["wsl.exe"] + (["-d", distribution] if distribution else [])
     root = wsl + ["--user", "root", "--"]
     uid = subprocess.run(wsl + ["--", "id", "-u"], capture_output=True, text=True, check=True).stdout.strip()
@@ -225,16 +228,19 @@ def mount_wsl_output_with_metadata(run_id: str, output_path: Path, *, distributi
     return mountpoint
 
 
-def unmount_wsl_output(mountpoint: str | None, *, distribution: str | None = None) -> None:
+def unmount_wsl_output(mountpoint: str | None, *, distribution: str | None = None, lazy: bool = True) -> None:
     """Releases the alternate DrvFs view and its empty mountpoint."""
 
     if mountpoint is None:
         return
     wsl = ["wsl.exe"] + (["-d", distribution] if distribution else [])
+    if not lazy:
+        # Starting in the translated Windows cwd can pin the alternate drive itself.
+        wsl.extend(("--cd", "/"))
     root = wsl + ["--user", "root", "--"]
     mounted = subprocess.run(wsl + ["--", "mountpoint", "-q", mountpoint], check=False)
     if mounted.returncode == 0:
-        subprocess.run(root + ["umount", "-l", mountpoint], check=True)
+        subprocess.run(root + ["umount", *(["-l"] if lazy else []), mountpoint], check=True)
     subprocess.run(root + ["rmdir", mountpoint], check=True)
 
 
