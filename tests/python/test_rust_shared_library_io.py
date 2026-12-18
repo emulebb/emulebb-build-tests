@@ -19,6 +19,40 @@ from emule_test_harness import workspace_layout
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("phase", [0.0, 0.06, 0.25, 0.43])
+@pytest.mark.parametrize("has_productive_fence", [True, False])
+def test_catalog_fence_arming_skips_short_root_cuts(monkeypatch, tmp_path, phase, has_productive_fence):
+    now = phase
+    windows = [(27, 0.0, 0.114773), (29, 3.443324, 3.661145), (31, 3.665751, 3.995497)]
+    if has_productive_fence:
+        windows.append((33, 3.997141, 11.863406))
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def cuts(*_):
+        return {epoch: {"acquired": True, **({"settledRootEpoch": epoch + 1} if now >= end else {})}
+                for epoch, begin, end in windows if now >= begin}
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    monkeypatch.setattr(subject.diagnostic_logs, "catalog_root_fences", cuts)
+    monkeypatch.setattr(subject, "completed_reload_from_logs", lambda *_: {} if now >= windows[-1][2] else None)
+    evidence = {}
+    arguments = (tmp_path, {}, 1000, SimpleNamespace(poll=lambda: None), evidence)
+    if has_productive_fence:
+        assert subject._wait_for_open_catalog_fence(*arguments) == 33
+        assert evidence == {"settledFencesBeforeArming": 3, "armingOpenSeconds": 0.5}
+        assert now < 5.1
+    else:
+        with pytest.raises(RuntimeError, match="completed before a sustained open fence"):
+            subject._wait_for_open_catalog_fence(*arguments)
+        assert evidence == {"settledFencesBeforeArming": 3}
+        assert now < 4.6
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("mode", ["typed-recovery", "http-recovery", "permanent", "other-503", "forbidden"])
 def test_persistence_read_records_recovery_and_never_treats_busy_as_a_result(monkeypatch, mode):
     now = 0.0

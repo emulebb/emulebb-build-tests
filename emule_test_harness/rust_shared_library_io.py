@@ -74,6 +74,7 @@ LARGER_HOST_MEMORY_BYTES = 4 * 1024 ** 3
 LARGER_HOST_CPUS = 8
 DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60
 INITIAL_SCAN_NO_PROGRESS_SECONDS = 5 * 60
+CATALOG_FENCE_POLL_SECONDS = 0.5
 DEFAULT_WATCHER_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_WATCHER_POLL_SECONDS = 0.5
 STARTUP_SHARED_CATALOG_COHORT = 200
@@ -5185,6 +5186,42 @@ def _low_disk_rest_requests(openapi: dict, incoming: Path) -> dict[str, dict]:
     return requests
 
 
+def _wait_for_open_catalog_fence(profile: Path, offsets: dict[Path, int], expected_files: int,
+                                 process: subprocess.Popen[str], evidence: dict) -> int:
+    """Select a fresh cut that is still open at the next ordinary catalog poll."""
+    first: tuple[int, float] | None = None
+
+    def probe() -> int | None:
+        nonlocal first
+        if process.poll() is not None:
+            raise RuntimeError("The receiver exited before opening the catalog publication fence")
+        cuts = diagnostic_logs.catalog_root_fences(profile / "logs", offsets)
+        opened = [epoch for epoch, cut in cuts.items()
+                  if cut.get("acquired") is True and "settledRootEpoch" not in cut]
+        if len(opened) > 1:
+            raise RuntimeError("More than one root catalog publication fence is active")
+        evidence["settledFencesBeforeArming"] = sum(
+            cut.get("acquired") is True and "settledRootEpoch" in cut for cut in cuts.values()
+        )
+        if not opened:
+            first = None
+            if completed_reload_from_logs(profile, offsets, expected_files) is not None:
+                raise RuntimeError("The catalog scan completed before a sustained open fence could be armed")
+            return None
+        epoch, now = opened[0], time.monotonic()
+        if first is None or epoch != first[0]:
+            first = (epoch, now)
+        elif now >= first[1] + CATALOG_FENCE_POLL_SECONDS:
+            evidence["armingOpenSeconds"] = round(now - first[1], 3)
+            return epoch
+        return None
+
+    return rust_local_ed2k.wait_for(
+        probe, timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, interval_seconds=CATALOG_FENCE_POLL_SECONDS,
+        description="a fresh catalog publication fence open across consecutive polls", retry_exceptions=(),
+    )
+
+
 def low_resource_disk_recovery(
     root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
     openapi: dict, requests: dict[str, dict], persistence_backpressure: bool = False,
@@ -5518,26 +5555,10 @@ def run_low_resource_campaign(
             stage("low-disk-arming-catalog-overlap")
             overlap_offsets = reload_log_offsets(profile_dir)
             overlap_budget = InitialScanBudget(time.monotonic(), files, spec.total_bytes)
-            disk_evidence["catalogOverlap"] = {}
+            witness: dict = {}
+            disk_evidence["catalogOverlap"] = witness
             client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
-
-            def open_cut() -> int | None:
-                if process.poll() is not None:
-                    raise RuntimeError("The receiver exited before opening the catalog publication fence")
-                cuts = diagnostic_logs.catalog_root_fences(logs, overlap_offsets)
-                current = [epoch for epoch, cut in cuts.items()
-                           if cut.get("acquired") is True and "settledRootEpoch" not in cut]
-                if len(current) > 1:
-                    raise RuntimeError("More than one root catalog publication fence is active")
-                if not current and any(cut.get("acquired") is True for cut in cuts.values()):
-                    raise RuntimeError("The fresh catalog publication fence closed before the fixture could start")
-                return current[0] if current else None
-
-            epoch = rust_local_ed2k.wait_for(
-                open_cut, timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS,
-                interval_seconds=0.1, description="a fresh open catalog publication fence", retry_exceptions=(),
-            )
-            disk_evidence["catalogOverlap"]["armedRootEpoch"] = epoch
+            witness["armedRootEpoch"] = _wait_for_open_catalog_fence(profile_dir, overlap_offsets, files, process, witness)
             stage("low-disk-recovery")
 
         def finish_overlap(job_id: str, file_hash: str) -> None:
