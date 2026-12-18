@@ -652,6 +652,50 @@ class RestClient:
                 )
 
 
+def _persistence_read(fetch: Callable[[float], dict], evidence: dict, *, deadline: float) -> dict:
+    """Observe typed read pressure within the caller's existing monotonic window."""
+    started = time.monotonic()
+    busy_started = None
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            result = fetch(min(left, STATUS_LATENCY_LIMIT_SECONDS))
+        except (rust_local_ed2k.RustRestFailure, urllib.error.HTTPError) as error:
+            if isinstance(error, rust_local_ed2k.RustRestFailure):
+                busy = error.status == 503 and error.response_error.get("code") == "PERSISTENCE_BUSY"
+            else:
+                if error.code != 503:
+                    raise
+                try:
+                    busy = json.loads(error.read(8192))["error"]["code"] == "PERSISTENCE_BUSY"
+                except (ValueError, TypeError, KeyError):
+                    busy = False
+                finally:
+                    error.close()
+            if not busy:
+                raise
+            observed = time.monotonic()
+            if busy_started is None:
+                busy_started = observed
+            evidence.update(httpStatus=503, errorCode="PERSISTENCE_BUSY")
+            evidence["busyResponses"] = evidence.get("busyResponses", 0) + 1
+            evidence["lastBusyElapsedSeconds"] = round(observed - started, 3)
+            time.sleep(max(0.0, min(0.5, deadline - observed)))
+        else:
+            finished = time.monotonic()
+            if finished > deadline:
+                raise TimeoutError("Persistence read exceeded its observation window")
+            evidence["successfulReads"] = evidence.get("successfulReads", 0) + 1
+            if busy_started is not None:
+                evidence["recoveredReads"] = evidence.get("recoveredReads", 0) + 1
+                evidence["maxBusySeconds"] = max(evidence.get("maxBusySeconds", 0),
+                                                 round(finished - busy_started, 3))
+            return result
+    if busy_started is not None:
+        evidence["unrecoveredBusySeconds"] = round(time.monotonic() - busy_started, 3)
+        raise TimeoutError("PERSISTENCE_BUSY did not clear before the read observation ended")
+    raise TimeoutError("Persistence read has no time left in the observation window")
+
+
 def wait_for_rest(
     client: RestClient, process: subprocess.Popen[str], timeout_seconds: float
 ) -> None:
@@ -1854,23 +1898,44 @@ def run_coupled_reload(
         if outcome.get("status") != "accepted" or outcome.get("httpStatus") != 202:
             raise RuntimeError("coupled fixture removal was not accepted")
 
+        retirement_seconds = min(120, remaining())
+        retirement_deadline = time.monotonic() + retirement_seconds
+        retirement_pressure: dict = {}
+        if productive_guest:
+            evidence["retirementReadPressure"] = retirement_pressure
+            print("regression-256: observing exact fixture retirement", file=sys.stderr, flush=True)
+
+        def retirement_read(path: str) -> dict:
+            if not productive_guest:
+                return read(path)
+
+            def fetch(timeout: float) -> dict:
+                return native.request_document(base_url, "GET", "/api/v1" + path, API_KEY,
+                                               timeout_seconds=timeout)["data"]
+
+            route = "libraryDetail" if path.startswith("/library/") else "download"
+            return _persistence_read(fetch, retirement_pressure.setdefault(route, {}), deadline=retirement_deadline)
+
         def retired() -> bool | None:
             try:
-                read(f"/downloads/{job_id}")
+                retirement_read(f"/downloads/{job_id}")
             except rust_local_ed2k.RustRestFailure as error:
                 if error.status != 404 or error.response_error.get("code") != "NOT_FOUND":
                     raise
             else:
                 evidence["retirement"] = {"jobAbsent": False}
                 return None
-            file = read(f"/library/files/{file_hash}")
-            if type(file.get("present")) is not bool:
-                raise RuntimeError("coupled retirement requires a library presence boolean")
+            if productive_guest:
+                evidence["retirement"] = {"jobAbsent": True, "libraryPresent": None,
+                                          "outputExists": (profile_dir / "incoming" / payload_path.name).exists()}
+            file = retirement_read(f"/library/files/{file_hash}")
+            if type(file.get("present")) is not bool or (productive_guest and file.get("hash") != file_hash):
+                raise RuntimeError("coupled retirement requires the exact library presence readback")
             evidence["retirement"] = {"jobAbsent": True, "libraryPresent": file["present"],
                                       "outputExists": (profile_dir / "incoming" / payload_path.name).exists()}
             return True if not file["present"] and not evidence["retirement"]["outputExists"] else None
 
-        rust_local_ed2k.wait_for(retired, timeout_seconds=min(120, remaining()), interval_seconds=0.5,
+        rust_local_ed2k.wait_for(retired, timeout_seconds=retirement_seconds, interval_seconds=0.5,
                                 description="coupled fixture retirement", retry_exceptions=())
         evidence["baselineRestored"] = (
             retained_download_observation(client)
@@ -1885,6 +1950,9 @@ def run_coupled_reload(
         evidence["status"] = "passed" if evidence["ok"] else "failed"
     except Exception as error:
         evidence["status"] = "failed"
+        restarted_log = run_root / "receiver-restart.log"
+        if productive_guest and restarted_log.is_file():
+            receiver_log_path = restarted_log
         native._attach_failure_diagnostics(error, "coupled-receiver", base_url, receiver_log_path,
                                            api_key=API_KEY)
         if source_client is not None:
@@ -5117,7 +5185,7 @@ def _low_disk_rest_requests(openapi: dict, incoming: Path) -> dict[str, dict]:
 
 def low_resource_disk_recovery(
     root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
-    openapi: dict, requests: dict[str, dict],
+    openapi: dict, requests: dict[str, dict], persistence_backpressure: bool = False,
 ) -> None:
     """Drive real delivery through ENOSPC and recover the same verified job."""
     floor = 1024 * 1024
@@ -5159,6 +5227,19 @@ def low_resource_disk_recovery(
     )
     job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
     job_path = f"/api/v1/downloads/{job_id}"
+    read_pressure: dict = {}
+    if persistence_backpressure:
+        evidence["readPressure"] = read_pressure
+
+    def read_job(phase: str, deadline: float) -> dict:
+        if not persistence_backpressure:
+            return native.request_json(receiver_url, "GET", job_path, API_KEY)
+
+        def fetch(timeout: float) -> dict:
+            return native.request_document(receiver_url, "GET", job_path, API_KEY, timeout_seconds=timeout)["data"]
+
+        return _persistence_read(fetch, read_pressure.setdefault(phase, {}), deadline=deadline)
+
     start_attempts: list[dict] = []
     evidence.update(jobId=job_id, hash=file_hash, expectedSha256=payload["sha256"], startAttempts=start_attempts)
     filler_paths = []
@@ -5182,9 +5263,10 @@ def low_resource_disk_recovery(
                 or exhausted["availableBytes"] < floor + payload_bytes):
             raise RuntimeError("Bounded volume did not isolate inode exhaustion from transfer admission")
         native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+        failure_deadline = time.monotonic() + 90
 
         def failed_delivery() -> dict | None:
-            row = native.request_json(receiver_url, "GET", job_path, API_KEY)
+            row = read_job("expectedEnospc", failure_deadline)
             if row["state"] == "completed":
                 raise RuntimeError("The low-disk transfer unexpectedly completed while inodes were exhausted")
             if row["state"] != "failed":
@@ -5209,9 +5291,11 @@ def low_resource_disk_recovery(
     evidence["afterPressureRelease"] = low_disk_capacity(root)
     native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
     delivered_path = incoming / payload_path.name
+    retry_deadline = time.monotonic() + 90
     delivered = rust_local_ed2k.wait_for_download_completed(
         receiver_url, API_KEY, job_id, expected_hash=file_hash, expected_size=payload_bytes,
         expected_sha256=payload["sha256"], expected_delivery_path=delivered_path, timeout_seconds=90,
+        **({"request_detail": lambda: read_job("verifiedDelivery", retry_deadline)} if persistence_backpressure else {}),
     )
     if delivered["deliveryOwnership"] != "owned":
         raise RuntimeError("Low-disk delivery output does not belong to the scenario job")
@@ -5228,9 +5312,11 @@ def low_resource_disk_recovery(
     if rust_local_ed2k.require_download_batch(removed, job_id).get("status") != "accepted":
         raise RuntimeError("Low-disk transfer could not retire its copied output")
 
+    retirement_deadline = time.monotonic() + 60
+
     def retired() -> bool | None:
         try:
-            native.request_json(receiver_url, "GET", job_path, API_KEY)
+            read_job("retirement", retirement_deadline)
         except rust_local_ed2k.RustRestFailure as error:
             if error.status != 404 or error.response_error.get("code") != "NOT_FOUND":
                 raise
@@ -5288,10 +5374,20 @@ def run_low_resource_campaign(
     duration = capacity["observationSeconds"]
     started = time.monotonic()
     sustained_samples = 0
+    read_pressure: dict = {}
+    if guest_fixture_target is not None:
+        result["resourceReadPressure"] = read_pressure
+
+    def observe_read(path: str) -> dict:
+        if guest_fixture_target is None:
+            return client.request("GET", path, timeout_seconds=15)
+        route = path.split("?", 1)[0]
+        return _persistence_read(lambda timeout: client.request("GET", path, timeout_seconds=timeout),
+                                 read_pressure.setdefault(route, {}), deadline=time.monotonic() + 15)
 
     def library_pages() -> None:
         rows = rust_rest_contract.iter_library_files(
-            lambda path: client.request("GET", path, timeout_seconds=15), view="shared", limit=50,
+            observe_read, view="shared", limit=50,
         )
         if len(list(islice(rows, 51))) != 51:
             raise RuntimeError("Small library did not expose a continuation page")
@@ -5360,6 +5456,7 @@ def run_low_resource_campaign(
             low_disk_root, result["boundedFilesystem"], run_root=run_root,
             receiver_url=client.base_url.removesuffix("/api/v1"), source_url=source_url, source_port=source_port,
             openapi=openapi, requests=requests,
+            **({"persistence_backpressure": True} if guest_fixture_target is not None else {}),
         )
         result["retainedAfterLowDisk"] = retained_download_observation(client, expected)
         if not result["retainedAfterLowDisk"]["ok"]:
@@ -5407,7 +5504,7 @@ def run_low_resource_campaign(
         )
         stage("sustained-rest")
         while True:
-            client.request("GET", "/stats", timeout_seconds=15)
+            observe_read("/stats")
             library_pages()
             sampler.maybe_sample()
             sustained_samples += 1

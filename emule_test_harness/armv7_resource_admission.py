@@ -246,8 +246,12 @@ def require_regression(report: dict | None, media: dict) -> None:
                 or not transfer["partialBeforeRestart"] or transfer["partialBeforeRestart"] != transfer["partialAfterRestart"]
                 or transfer["delivery"] != {"state": "completed", "ownership": "owned",
                                             "verifiedSha256": transfer["payloadSha256"]}
+                or transfer["retirement"] != {"jobAbsent": True, "libraryPresent": False, "outputExists": False}
                 or disk["before"]["totalBytes"] != LOW_DISK_BYTES or disk["before"]["totalInodes"] != LOW_DISK_INODES
                 or disk["pressureErrno"] != errno.ENOSPC or disk["exhausted"]["availableInodes"] != 0
+                or disk["daemonFailure"] != {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
+                                             "payloadVerified": True, "jobId": disk["delivery"]["jobId"],
+                                             "hash": disk["delivery"]["hash"]}
                 or disk["recovered"] is not True or disk["delivery"]["reusedJob"] is not True
                 or disk["expectedSha256"] != disk["delivery"]["sha256"]):
             raise ValueError("Incomplete ARMv7 mixed workload evidence")

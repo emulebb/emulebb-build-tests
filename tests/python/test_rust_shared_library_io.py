@@ -19,6 +19,45 @@ from emule_test_harness import workspace_layout
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("mode", ["typed-recovery", "http-recovery", "permanent", "other-503", "forbidden"])
+def test_persistence_read_records_recovery_and_never_treats_busy_as_a_result(monkeypatch, mode):
+    now = 0.0
+    timeouts = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def fetch(timeout):
+        timeouts.append(timeout)
+        if mode.endswith("recovery") and len(timeouts) == 3:
+            return {"present": False}
+        status = 403 if mode == "forbidden" else 503
+        code = "DOWNLOAD_UNAVAILABLE" if mode == "other-503" else "PERSISTENCE_BUSY"
+        detail = json.dumps({"error": {"code": code}})
+        if mode == "http-recovery":
+            raise HTTPError("http://loopback", status, "pressure", {}, io.BytesIO(detail.encode()))
+        raise subject.rust_local_ed2k.RustRestFailure("pressure", status=status, detail=detail)
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    evidence = {}
+    if mode.endswith("recovery"):
+        assert subject._persistence_read(fetch, evidence, deadline=2) == {"present": False}
+        assert evidence["busyResponses"] == 2 and evidence["recoveredReads"] == 1
+        assert evidence["maxBusySeconds"] == 1
+    elif mode == "permanent":
+        with pytest.raises(TimeoutError, match="PERSISTENCE_BUSY did not clear"):
+            subject._persistence_read(fetch, evidence, deadline=2)
+        assert evidence["busyResponses"] == 4 and evidence["unrecoveredBusySeconds"] == 2
+    else:
+        with pytest.raises(subject.rust_local_ed2k.RustRestFailure):
+            subject._persistence_read(fetch, evidence, deadline=2)
+        assert len(timeouts) == 1 and not evidence
+    assert all(timeout <= 2 for timeout in timeouts)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("fault", [None, "mount-missing", "read-only", "wrong-filesystem", "wrong-device"])
 def test_armv7_guest_fixture_resolves_its_kernel_mount_without_lsblk(monkeypatch, fault):
     mount = Path("/run/emulebb-package")

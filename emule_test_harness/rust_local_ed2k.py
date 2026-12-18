@@ -600,13 +600,15 @@ def wait_for_download_completed(
     expected_sha256: str,
     expected_delivery_path: Path,
     timeout_seconds: float,
+    request_detail: Callable[[], dict] | None = None,
 ) -> dict[str, object]:
     """Require retained terminal completion and exact delivered bytes for one job."""
 
     observations: list[dict[str, object]] = []
 
     def probe() -> dict[str, object] | None:
-        data = request_json(base_url, "GET", f"/api/v1/downloads/{download_id}", api_key)
+        data = (request_json(base_url, "GET", f"/api/v1/downloads/{download_id}", api_key)
+                if request_detail is None else request_detail())
         row = dict(data)
         row["observed_at"] = round(time.time(), 3)
         delivery = data.get("delivery")
@@ -640,6 +642,7 @@ def wait_for_download_completed(
         timeout_seconds=timeout_seconds,
         interval_seconds=1.0,
         description=f"emulebb-rust download {download_id} completion",
+        **({"retry_exceptions": ()} if request_detail is not None else {}),
     )
 
 
