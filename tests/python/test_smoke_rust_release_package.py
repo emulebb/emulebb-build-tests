@@ -298,6 +298,90 @@ def test_portable_archive_rejects_duplicate_members(tmp_path):
         smoke._extract_portable_stream(archive_bytes, tmp_path)
 
 
+def test_portable_archive_copies_bytes_without_tarfile_extract_filter(tmp_path, monkeypatch):
+    def python311_extract(self, member, path="", set_attrs=True, *, numeric_owner=False):
+        pytest.fail("Portable packages must copy admitted file bytes directly")
+
+    monkeypatch.setattr(tarfile.TarFile, "extract", python311_extract)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, mode, data in (("emulebb-rust/webui/index.html", 0o2067, b"web"),
+                                 ("emulebb-rust/emulebb-rust", 0o4777, b"daemon")):
+            member = tarfile.TarInfo(name)
+            member.mode = mode
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+        for name in ("emulebb-rust", "emulebb-rust/webui"):
+            member = tarfile.TarInfo(name)
+            member.mode = 0o2777
+            member.type = tarfile.DIRTYPE
+            archive.addfile(member)
+    stream.seek(0)
+    smoke._extract_portable_stream(stream, tmp_path)
+
+    root = tmp_path / "emulebb-rust"
+    assert (root / "webui/index.html").read_bytes() == b"web"
+    assert (root / "emulebb-rust").read_bytes() == b"daemon"
+    if os.name != "nt":
+        assert stat.S_IMODE((root / "webui").stat().st_mode) == 0o700
+        assert stat.S_IMODE((root / "webui/index.html").stat().st_mode) == 0o644
+        assert stat.S_IMODE((root / "emulebb-rust").stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize("first,second", [
+    ("emulebb-rust/webui", "emulebb-rust/webui/index.html"),
+    ("emulebb-rust/webui/index.html", "emulebb-rust/webui"),
+])
+def test_portable_archive_rejects_file_and_implicit_directory_collisions(tmp_path, first, second):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        archive.addfile(tarfile.TarInfo(first))
+        archive.addfile(tarfile.TarInfo(second))
+    stream.seek(0)
+    with pytest.raises(RuntimeError, match="unsafe portable archive member collision"):
+        smoke._extract_portable_stream(stream, tmp_path)
+
+
+@pytest.mark.parametrize("linked_destination", [True, False])
+def test_portable_archive_rejects_preexisting_symlink_paths(tmp_path, linked_destination):
+    destination = tmp_path / "unpacked"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = destination if linked_destination else destination / "emulebb-rust"
+    if not linked_destination:
+        destination.mkdir()
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Host cannot create directory symlinks")
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        archive.addfile(tarfile.TarInfo("emulebb-rust/created"))
+    stream.seek(0)
+    with pytest.raises(RuntimeError, match="unsafe portable archive"):
+        smoke._extract_portable_stream(stream, destination)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("arch,sparse_expected", [("armv7", True), ("i686", True), ("riscv64", False)])
+def test_full_portable_smoke_probes_large_offsets_in_32_bit_guests(tmp_path, monkeypatch, arch, sparse_expected):
+    monkeypatch.setattr(smoke, "_unpack_portable_archive", lambda *_: None)
+    monkeypatch.setattr(smoke, "_verify_portable_port", lambda *_: {"target": arch})
+    monkeypatch.setattr(smoke, "_smoke_binary", lambda *_, **__: {"restStatus": True})
+    probes = []
+
+    def sparse(directory):
+        probes.append(directory)
+        return {"offsetBytes": 2**32 + 4096}
+
+    monkeypatch.setattr(smoke, "_verify_sparse_large_offset", sparse)
+    asset = tmp_path / "candidate.tar.zst"
+    result = smoke._smoke_portable_archive(asset, tmp_path, rust_repo=tmp_path, render_webui=False,
+                                         portable_port=(smoke.PORTABLE_PORTS["linux", arch], {}))
+    assert probes == ([tmp_path] if sparse_expected else [])
+    assert ("sparseLargeFile" in result["portableAbi"]) is sparse_expected
+
+
 @pytest.mark.parametrize("fault", [None, "abi", "loader", "inventory"])
 def test_portable_armv7_audit_binds_hashes_hard_float_abi_and_interpreter(tmp_path, monkeypatch, fault):
     root = tmp_path / "emulebb-rust"
@@ -817,7 +901,10 @@ def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch,
 
 @pytest.mark.parametrize("name,kind", [("../outside", tarfile.REGTYPE),
                                       ("emulebb-rust/../../outside", tarfile.REGTYPE),
-                                      ("emulebb-rust/link", tarfile.SYMTYPE)])
+                                      ("emulebb-rust/..\\outside", tarfile.REGTYPE),
+                                      ("emulebb-rust/README:payload", tarfile.REGTYPE),
+                                      ("emulebb-rust/link", tarfile.SYMTYPE),
+                                      ("emulebb-rust/link", tarfile.LNKTYPE)])
 def test_portable_archive_rejects_escape_paths_and_links(tmp_path, name, kind):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:

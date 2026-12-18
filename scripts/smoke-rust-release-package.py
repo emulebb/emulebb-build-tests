@@ -1968,18 +1968,60 @@ def _smoke_portable_upgrade(
     }}
 
 
+_WINDOWS_PORTABLE_DEVICE_NAME = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:[. ]|$)", re.IGNORECASE,
+)
+
+
+def _require_portable_directory(path: Path) -> None:
+    metadata = path.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode)
+            or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (os.name != "nt" and (metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022))):
+        raise RuntimeError(f"unsafe portable archive directory: {path}")
+
+
 def _extract_portable_stream(stream, destination: Path) -> None:
-    """Extract only regular files/directories within the portable package root."""
+    """Copy regular portable package members into an owned extraction directory."""
+    _require_portable_directory(destination)
+    destination = destination.resolve(strict=True)
     members: set[PurePosixPath] = set()
+    directories: set[PurePosixPath] = set()
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for member in archive:
             name = PurePosixPath(member.name)
             if (name.is_absolute() or ".." in name.parts or not name.parts
+                    or "\\" in member.name or ":" in member.name
                     or name.parts[0] != "emulebb-rust" or name in members
-                    or not (member.isfile() or member.isdir())):
+                    or member.type not in {tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE}
+                    or member.sparse is not None or (len(name.parts) == 1 and not member.isdir())
+                    or (os.name == "nt" and any(part.endswith((".", " ")) or _WINDOWS_PORTABLE_DEVICE_NAME.match(part)
+                                                for part in name.parts))):
                 raise RuntimeError(f"unsafe portable archive member: {member.name}")
+            if name in directories and not member.isdir():
+                raise RuntimeError(f"unsafe portable archive member collision: {member.name}")
             members.add(name)
-            archive.extract(member, destination, filter="data")
+            ancestor = name if member.isdir() else name.parent
+            try:
+                for directory in (*reversed(ancestor.parents[:-1]), ancestor):
+                    path = destination.joinpath(*directory.parts)
+                    if directory in directories:
+                        _require_portable_directory(path)
+                    else:
+                        path.mkdir(mode=0o700)
+                        directories.add(directory)
+                if member.isdir():
+                    continue
+                target = destination.joinpath(*name.parts)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise RuntimeError(f"unreadable portable archive member: {member.name}")
+                with source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                mode = (member.mode & 0o755) | 0o600
+                target.chmod(mode if mode & stat.S_IXUSR else mode & ~0o111)
+            except FileExistsError as error:
+                raise RuntimeError(f"unsafe portable archive member collision: {member.name}") from error
 
 
 RELEASE_PACKAGE_SCHEMA = "emulebb.rust.package/2"
@@ -2066,7 +2108,7 @@ def _verify_portable_port(root: Path, manifest: dict, port: PortablePort) -> dic
 
 
 def _verify_sparse_large_offset(directory: Path) -> dict[str, int]:
-    """Exercise 64-bit file offsets on the filesystem used by the ARMv7 guest proof."""
+    """Exercise 64-bit file offsets on the filesystem used by the 32-bit guest."""
     offset = 4 * 1024**3 + 4096
     token = b"eMuleBB portable offset fixture"
     with tempfile.TemporaryFile(dir=directory) as fixture:
@@ -2109,7 +2151,7 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
     if portable_port is not None:
         port, manifest = portable_port
         evidence = _verify_portable_port(root, manifest, port)
-        if port.application_arch == "arm" or (local_single_transfer and port.elf_bits == 32):
+        if port.elf_bits == 32:
             evidence["sparseLargeFile"] = _verify_sparse_large_offset(temp_root)
     result = _smoke_binary(root / "emulebb-rust", root / "webui", temp_root,
                            rust_repo=rust_repo, render_webui=render_webui,
