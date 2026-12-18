@@ -29,6 +29,7 @@ _FIXTURE_IP = "192.0.2.2"
 _PORTS = {
     "armv7": ("armv7l", 4, 379),  # Linux ARM EABI finit_module
     "riscv64": ("riscv64", 8, 273),  # Linux asm-generic finit_module
+    "i686": ("i686", 4, 350),
 }
 
 
@@ -48,20 +49,31 @@ def _inputs():
     return pins
 
 
-def _checkout(label, revision):
+def _checkout(label, revision, *, use_pack=False):
     name = {"rust": "emulebb-rust", "harness": "emulebb-build-tests"}[label]
     repo = _WORKSPACE / "repos" / name
     git_dir = repo / ".git"
-    git_dir.mkdir(parents=True)
-    with tarfile.open(MEDIA / f"{label}-git.tar.gz") as archive:
-        archive.extractall(git_dir, filter="data")
 
-    def git(*args):
+    def git(*args, payload=None):
         return subprocess.check_output(
             ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
-            text=True, timeout=90,
+            text=True, stdin=payload, timeout=90,
         ).strip()
 
+    if use_pack:
+        # Bookworm's Python has no tar data filter. Import a verified Git pack
+        # with the fixture's explicit one-commit shallow boundary instead.
+        repo.mkdir(parents=True)
+        git("init", "--quiet", "--template=", "--initial-branch=fixture")
+        (git_dir / "shallow").write_text(revision + "\n", encoding="ascii")
+        with (MEDIA / f"{label}.pack").open("rb") as pack:
+            git("index-pack", "--stdin", "--strict", payload=pack)
+        git("update-ref", "refs/heads/fixture", revision)
+        git("fsck", "--strict", "--no-reflogs")
+    else:
+        git_dir.mkdir(parents=True)
+        with tarfile.open(MEDIA / f"{label}-git.tar.gz") as archive:
+            archive.extractall(git_dir, filter="data")
     git("config", "--local", "core.bare", "false")
     git("config", "--local", "core.filemode", "true")
     git("checkout", "--quiet", "--detach", revision)
@@ -119,8 +131,8 @@ def _worker():
         raise RuntimeError("Package smoke must execute with only its guest user credentials")
     pins = _inputs()
     target = pins.get("target", "armv7")
-    rust = _checkout("rust", pins["sourceSha"])
-    harness = _checkout("harness", pins["harnessSha"])
+    rust = _checkout("rust", pins["sourceSha"], use_pack=target == "i686")
+    harness = _checkout("harness", pins["harnessSha"], use_pack=target == "i686")
     smoke = harness / "scripts/smoke-rust-release-package.py"
     if pins["mode"] == "profile-preflight":
         _profile_preflight(smoke, rust, _SCRATCH, pins)
@@ -163,6 +175,7 @@ def _main():
         raise RuntimeError("Package witness must be the native two-CPU guest init")
     libc = ctypes.CDLL(None, use_errno=True)
     result = 1
+    exit_marker = "EMULEBB_I686_ARTIFACT_PROBE_EXIT" if machine == "i686" else "EMULEBB_GUEST_TEST_EXIT"
     try:
         target = _inputs().get("target", "armv7")
         expected_machine, expected_pointer_bytes, module_syscall = _PORTS[target]
@@ -173,8 +186,9 @@ def _main():
         for filesystem, mountpoint in ((b"proc", b"/proc"), (b"sysfs", b"/sys"), (b"devtmpfs", b"/dev")):
             checked(libc.mount, filesystem, mountpoint, filesystem, ctypes.c_ulong(0), None)
         bootstrap["storage_proof"](libc, Path("/emulebb-storage"), module_syscall=module_syscall)
+        busybox = "/bin/busybox" if target == "i686" else "/usr/bin/busybox"
         for arguments in (("link", "set", "lo", "up"), ("address", "add", _FIXTURE_IP + "/24", "dev", "lo")):
-            subprocess.run(["/usr/bin/busybox", "ip", *arguments], check=True, timeout=10)
+            subprocess.run([busybox, "ip", *arguments], check=True, timeout=10)
         WORK.mkdir()
         mountpoint = os.fsencode(WORK)
         # The packaged executable and SQLite live on this owned ext4 disk.
@@ -196,7 +210,7 @@ def _main():
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Native package guest: {error}", file=sys.stderr, flush=True)
     finally:
-        print(f"EMULEBB_GUEST_TEST_EXIT={result}", flush=True)
+        print(f"{exit_marker}={result}", flush=True)
         os.sync()
         if libc.reboot(0x4321FEDC) != 0:
             raise OSError(ctypes.get_errno(), "Native package guest poweroff failed")

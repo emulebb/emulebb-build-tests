@@ -96,7 +96,7 @@ def test_rejects_fabricated_or_cross_attempt_hosted_authority(monkeypatch, tmp_p
         media._authority(authority, SOURCE, package, manifest.digest, hosted=True)
 
 
-@pytest.mark.parametrize("target", ["armv7", "riscv64"])
+@pytest.mark.parametrize("target", ["armv7", "riscv64", "i686"])
 def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(monkeypatch, tmp_path, target):
     from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root
 
@@ -112,7 +112,13 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
     ownership = []
     monkeypatch.setitem(args, "os", SimpleNamespace(getuid=lambda: 1234, getgid=lambda: 1235, getgroups=list,
                                                    chown=lambda *values: ownership.append(values)))
-    monkeypatch.setitem(args, "_checkout", lambda label, revision: workspace / "repos" / label)
+    source_packs = []
+
+    def checkout(label, revision, *, use_pack):
+        source_packs.append((label, revision, use_pack))
+        return workspace / "repos" / label
+
+    monkeypatch.setitem(args, "_checkout", checkout)
     monkeypatch.setitem(args, "_inputs", lambda: {"sourceSha": SOURCE, "harnessSha": HARNESS, "mode": "full-smoke", "target": target,
                                                   "version": VERSION, "channel": "nightly", "packageSha256": "a" * 64})
     env = args["_provision_worker_environment"]()
@@ -145,18 +151,23 @@ def test_full_guest_calls_shared_native_route_with_no_single_transfer_override(m
 
     monkeypatch.setitem(args, "subprocess", SimpleNamespace(run=run))
     guest()
+    assert source_packs == [("rust", SOURCE, target == "i686"), ("harness", HARNESS, target == "i686")]
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_guest_frames_the_raw_shared_report_without_rewriting_it(tmp_path, capsys, failed):
+@pytest.mark.parametrize(("target", "exit_marker"), [
+    ("armv7", "EMULEBB_GUEST_TEST_EXIT"),
+    ("i686", "EMULEBB_I686_ARTIFACT_PROBE_EXIT"),
+])
+def test_guest_frames_the_raw_shared_report_without_rewriting_it(tmp_path, capsys, failed, target, exit_marker):
     emit = runpy.run_path(str(media._PACKAGE_INIT))["_emit"]
     schema = "emulebb.rust.package-smoke-failure/1" if failed else "emulebb.rust.package-smoke/3"
     report = {"schema": schema, "sourceSha": SOURCE, "harnessSha": HARNESS}
     path = tmp_path / "smoke.json"
     path.write_bytes(json.dumps(report, indent=3).encode())
-    emit(path)
-    raw = capsys.readouterr().out.encode("ascii") + f"EMULEBB_GUEST_TEST_EXIT={int(failed)}\nreboot: Power down\n".encode()
-    evidence = read_serial_evidence("armv7", raw)
+    emit(path, target)
+    raw = capsys.readouterr().out.encode("ascii") + f"{exit_marker}={int(failed)}\nreboot: Power down\n".encode()
+    evidence = read_serial_evidence(target, raw)
     assert evidence["guestReport"] == report and evidence["guestExit"] == int(failed)
 
 

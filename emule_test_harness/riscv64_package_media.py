@@ -43,10 +43,11 @@ def _diagnostic_workflow() -> dict[str, str]:
     return workflow
 
 
-def _verified_archive(authority: Input, package: Input, manifest_sha: str, source: str) -> dict:
+def _verified_archive(authority: Input, package: Input, manifest_sha: str, source: str,
+                      *, target: str = "riscv64gc-unknown-linux-gnu") -> dict:
     proof = _pinned_document(authority)
     expected = {
-        "scope": "archive and hosted producer provenance", "target": "riscv64gc-unknown-linux-gnu",
+        "scope": "archive and hosted producer provenance", "target": target,
         "status": "passed", "archiveSha256": package.digest, "manifestSha256": manifest_sha,
         "rustSha": source, "sameRunGuestExecuted": False, "publicationEligible": False,
     }
@@ -59,7 +60,7 @@ def _verified_archive(authority: Input, package: Input, manifest_sha: str, sourc
             or workflow["repository"] != "emulebb/emulebb-build"
             or re.fullmatch(GIT_SHA, str(workflow["workflowSha"])) is None
             or any(re.fullmatch(r"[1-9][0-9]*", str(workflow[key])) is None for key in ("runId", "runAttempt"))):
-        raise ValueError("Select a verified archive-only receipt from the exact RISC-V64 Builder attempt")
+        raise ValueError(f"Select a verified archive-only receipt from the exact {target} Builder attempt")
     return proof
 
 

@@ -50,6 +50,7 @@ PROFILES = {
     "ppc64le": SerialProfile(b"EMULEBB_PPC64LE", b"EMULEBB_PPC64LE_TEST_EXIT="),
     "s390x": SerialProfile(b"EMULEBB_S390X", b"EMULEBB_S390X_TEST_EXIT="),
     "loong64": SerialProfile(b"EMULEBB_LOONG64", b"EMULEBB_LOONG64_FIXTURE_EXIT=", SYSTEMD_PREFIX),
+    "i686": SerialProfile(b"EMULEBB_I686", b"EMULEBB_I686_ARTIFACT_PROBE_EXIT="),
 }
 
 
@@ -142,7 +143,11 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
     clean = _clean_console(console)
     details = {}
     if target == "i686":
-        report = _read_i686_receipt(clean)
+        historical = _read_i686_receipt(clean)
+        sealed = read_framed_receipt(clean, PROFILES[target])
+        if historical is not None and sealed is not None:
+            raise ValueError("i686 guest emitted multiple receipt formats")
+        report = sealed if sealed is not None else historical
         guest_exit = _terminal_marker(clean, b"EMULEBB_I686_ARTIFACT_PROBE_EXIT=", I686_PREFIX)
     elif target == "freebsd-arm64" or target in FREEBSD_NATIVE_TARGETS:
         architecture = FREEBSD_NATIVE_TARGETS.get(target, ("arm64", "aarch64"))[0]

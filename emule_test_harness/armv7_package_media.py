@@ -60,14 +60,19 @@ def _read_member(pin: Input) -> bytes:
 
 
 def _assemble_package_capsule(output: Path, packages: list[tuple[Path, str, int]], modules: dict[str, bytes],
-                              pins: dict, materials: dict[str, Input]) -> dict[str, str]:
+                              pins: dict, materials: dict[str, Input], *,
+                              omit_package_directory: tuple[str, str, int, int, int] | None = None) -> dict[str, str]:
     boot_init = _GUEST_INIT.read_bytes()
     members = {**{name: pin.digest for name, pin in materials.items()},
                "armv7_boot_init.py": hashlib.sha256(boot_init).hexdigest()}
     payload = {name: _read_member(pin) for name, pin in materials.items()}
     payload["armv7_boot_init.py"] = boot_init
     payload["inputs.json"] = (json.dumps({**pins, "files": members}, sort_keys=True, indent=2) + "\n").encode("ascii")
-    _assemble(output, packages, _PACKAGE_INIT.read_bytes(), modules, qualification_files=payload)
+    init = _PACKAGE_INIT.read_bytes()
+    if pins.get("target") == "i686":
+        init = init.replace(b"#!/usr/bin/python3.13\n", b"#!/usr/bin/python3.11\n", 1)
+    _assemble(output, packages, init, modules, qualification_files=payload,
+              **({"omit_package_directory": omit_package_directory} if omit_package_directory is not None else {}))
     return members
 
 

@@ -168,9 +168,11 @@ def _extract_storage_modules(deb: Path, release: str, wanted: tuple[tuple[str, s
 
 def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
               storage_modules: dict[str, bytes] | None = None, *, smoke_dependencies: bool = False,
-              qualification_files: dict[str, bytes] | None = None) -> None:
+              qualification_files: dict[str, bytes] | None = None,
+              omit_package_directory: tuple[str, str, int, int, int] | None = None) -> None:
     with output.open("xb") as archive:
         modes: dict[str, int] = {}
+        omitted = False
 
         def write(name, mode, payload=b"", *, device=(0, 0)) -> None:
             for parent in reversed(PurePosixPath(name).parents):
@@ -200,6 +202,11 @@ def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
                     if member.name in {".", "./"} and member.isdir():
                         continue
                     name = _member_name(member.name)
+                    if (digest, name, member.uid, member.gid, member.mode) == omit_package_directory:
+                        if not member.isdir() or omitted:
+                            raise ValueError("Expected exactly one reviewed unused Debian directory")
+                        omitted = True
+                        continue
                     if member.uid != 0 or member.gid != 0 or member.mode & 0o6000:
                         raise ValueError(f"Unexpected Debian package ownership or privilege: {name}")
                     if member.isdir():
@@ -222,6 +229,8 @@ def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
                             write(name, stat.S_IFREG | member.mode, stream.read())
                     else:
                         raise ValueError(f"Unsupported Debian package member type: {name}")
+        if omit_package_directory is not None and not omitted:
+            raise ValueError("The Debian package did not contain the reviewed unused directory")
         for directory in ("proc", "sys", "dev", "run"):
             if directory not in modes:
                 write(directory, stat.S_IFDIR | 0o755)
