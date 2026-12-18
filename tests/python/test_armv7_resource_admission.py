@@ -213,7 +213,8 @@ def test_catalog_overlap_requires_exact_odd_wait_even_publish_and_read_recovery(
     witness = {
         "armedRootEpoch": 13, "settledRootEpoch": 14, "wait": waiting,
         "publication": {**waiting, "publishedRootEpoch": 14},
-        "catalog": {"sharedFilesTotal": 1000, "completionSource": "structuredLog", "running": False, "pending": False},
+        "catalog": {"sharedFilesTotal": 1000, "completionSource": "structuredLog", "running": False, "pending": False,
+                    "physicalFilesScanned": 2000},
         "readPressure": {
             "/library/scan": {"successfulReads": 4},
             "/library/files": {"busyResponses": 20, "recoveredReads": 1, "successfulReads": 1,

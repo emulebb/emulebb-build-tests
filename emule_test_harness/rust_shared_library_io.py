@@ -28,9 +28,11 @@ from pathlib import Path
 from typing import Callable, TypedDict
 
 from . import (
+    armv7_resource_admission,
     diagnostic_logs,
     ed2k_server as ed2k_harness,
     kad_nodes,
+    native_slot_recycle,
     rust_client,
     rust_cgroup_budget,
     rust_local_ed2k,
@@ -2072,6 +2074,7 @@ def start_daemon(
     trace_metadata: bool = False, heap_profile_dir: Path | None = None,
     p2p_bind_ip: str | None = None, coupled_kad: bool = False,
     persistence_policy: str | None = None, trace_source_preparation: bool = False,
+    peer_connect_timeout_seconds: int | None = None,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
     if coupled_kad and p2p_bind_ip != COUPLED_P2P_IP:
         raise ValueError("coupled Kad requires an IPv4 loopback receiver")
@@ -2091,6 +2094,8 @@ def start_daemon(
             'network.autoConnect': False,
             'network.nat.enabled': False,
             'sharing.scanOnStartup': False,
+            **({'network.connections.connectTimeoutSeconds': peer_connect_timeout_seconds}
+               if peer_connect_timeout_seconds is not None else {}),
             **({'network.p2p.bindIp': p2p_bind_ip} if p2p_bind_ip is not None else {}),
             **({'network.p2p.udpPort': COUPLED_KAD_PORT, 'security.obfuscationEnabled': False}
                if coupled_kad else {}),
@@ -5222,15 +5227,33 @@ def _wait_for_open_catalog_fence(profile: Path, offsets: dict[Path, int], expect
     )
 
 
+def _stage_catalog_overlap_copies(root: Path, spec: FixtureSpec) -> Path:
+    """Add one owned copy for each unique file without changing its content."""
+    copies = root / "_overlap-memberships-before"
+    copies.mkdir()
+    device = root.stat().st_dev
+    for _, original, size in iter_fixture_files(root, spec):
+        sample = original.stat()
+        if original.is_symlink() or not original.is_file() or sample.st_size != size or sample.st_dev != device:
+            raise RuntimeError("Catalog overlap requires the exact owned baseline fixture")
+        target = copies / original.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, target)
+    return copies
+
+
 def low_resource_disk_recovery(
     root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
     openapi: dict, requests: dict[str, dict], persistence_backpressure: bool = False,
     settle_receiver_catalog: Callable[[], None] | None = None,
-    catalog_window: tuple[Callable[[], None], Callable[[str, str], None]] | None = None,
+    catalog_window: tuple[Callable[[], int], Callable[[str, str], None]] | None = None,
+    controlled_peer: native_slot_recycle.HeldFilenamePeer | None = None,
 ) -> None:
     """Drive real delivery through ENOSPC and recover the same verified job."""
+    if (catalog_window is None) != (controlled_peer is None):
+        raise ValueError("Catalog overlap requires a controlled loopback peer")
     floor = 1024 * 1024
-    payload_bytes = 128 * 1024
+    payload_bytes = native_slot_recycle.PRESSURE_PAYLOAD_BYTES
     before = low_disk_capacity(root)
     if (root.is_symlink() or not root.is_mount() or before["totalBytes"] != 4 * 1024 * 1024
             or before["totalInodes"] != 64 or before["availableBytes"] < floor + payload_bytes
@@ -5255,11 +5278,15 @@ def low_resource_disk_recovery(
                         requests["/api/v1/categories"], expected_statuses=(200,))
     payload_path = run_root / "low-disk-seed" / "Foundation.Low.Disk.Payload.bin"
     payload = native._write_transfer_payload(payload_path, payload_bytes, identity=b"low-resource-disk")
-    published = rust_local_ed2k.publish_shared_tree(
-        source_url, API_KEY, root=payload_path.parent, file_name=payload_path.name,
-    )["sharedFiles"]["matched"]
-    file_hash = published["hash"]
-    link = rust_local_ed2k.ed2k_link_with_source(published["ed2kLink"], COUPLED_P2P_IP, source_port)
+    if controlled_peer is None:
+        published = rust_local_ed2k.publish_shared_tree(
+            source_url, API_KEY, root=payload_path.parent, file_name=payload_path.name,
+        )["sharedFiles"]["matched"]
+        file_hash, ed2k_link, peer_port = published["hash"], published["ed2kLink"], source_port
+    else:
+        file_hash, peer_port = controlled_peer.stage(payload_path.read_bytes(), payload_path.name)
+        ed2k_link = f"ed2k://|file|{payload_path.name}|{payload_bytes}|{file_hash}|/"
+    link = rust_local_ed2k.ed2k_link_with_source(ed2k_link, COUPLED_P2P_IP, peer_port)
     download = requests["/api/v1/downloads"]
     download["source"]["link"] = link
     _validate_low_disk_post(openapi, "/api/v1/downloads", download)
@@ -5307,11 +5334,25 @@ def low_resource_disk_recovery(
         if (evidence.get("pressureErrno") != errno.ENOSPC or exhausted["availableInodes"] != 0
                 or exhausted["availableBytes"] < floor + payload_bytes):
             raise RuntimeError("Bounded volume did not isolate inode exhaustion from transfer admission")
-        if catalog_window is not None:
-            catalog_window[0]()
         native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+        if controlled_peer is not None:
+            assert catalog_window is not None
+            controlled_peer.wait_for_filename_request(time.monotonic() + 120)
+            ready = time.monotonic()
+            witness = {"fileHash": file_hash, "jobId": job_id, "filenameRequestReady": True}
+            evidence["controlledPeer"] = witness
+            print("regression-256: exact loopback filename request held before scan", file=sys.stderr, flush=True)
+            epoch = catalog_window[0]()
+            armed = time.monotonic()
+            witness.update(rootEpoch=epoch, readyToArmSeconds=round(armed - ready, 6))
+            controlled_peer.release_filename(armed + STATUS_LATENCY_LIMIT_SECONDS)
+            witness["filenameReleased"] = True
+            witness["armToReleaseSeconds"] = round(time.monotonic() - armed, 6)
+            print(f"regression-256: matching filename response released at root epoch {epoch}", file=sys.stderr, flush=True)
         failure_started = time.monotonic()
         failure_deadline = failure_started + 90
+        if controlled_peer is not None:
+            witness["servedBytes"] = controlled_peer.serve_payload(failure_deadline)
         last_sample = failure_started - 15
 
         def failed_delivery() -> dict | None:
@@ -5345,7 +5386,7 @@ def low_resource_disk_recovery(
                     "jobId": job_id, "hash": file_hash}
 
         evidence["daemonFailure"] = rust_local_ed2k.wait_for(
-            failed_delivery, timeout_seconds=90, interval_seconds=0.5,
+            failed_delivery, timeout_seconds=max(0, failure_deadline - time.monotonic()), interval_seconds=0.5,
             description="verified payload delivery rejected with ENOSPC", retry_exceptions=(),
         )
         if catalog_window is not None:
@@ -5521,11 +5562,12 @@ def run_low_resource_campaign(
         logs = profile_dir / "logs"
         overlap_offsets: dict[Path, int] = {}
         overlap_budget: InitialScanBudget | None = None
+        physical_files = files * 2 if catalog_overlap else files
 
         def completed_catalog(offsets: dict[Path, int], budget: InitialScanBudget, *, read_request=None) -> dict:
             settled = wait_for_reload(
                 label="lowDiskCatalog", client=client, process=process, sampler=sampler, disk_counter_key=None,
-                expected_scanned=files, completion_logs=(profile_dir, offsets),
+                expected_scanned=physical_files, completion_logs=(profile_dir, offsets),
                 timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, poll_seconds=0.5, initial_budget=budget,
                 read_request=read_request,
             )
@@ -5535,12 +5577,31 @@ def run_low_resource_campaign(
                 "sharedFilesTotal": settled["sharedFilesTotal"], "elapsedSeconds": settled["elapsedSeconds"],
                 "completionSource": settled["completionSource"], "running": settled["settledProgress"]["running"],
                 "pending": settled["settledProgress"]["pending"],
+                **({"physicalFilesScanned": settled["progress"]["scannedCount"]} if catalog_overlap else {}),
             }
 
         def settle_catalog() -> None:
             stage("low-disk-catalog")
+            if catalog_overlap:
+                load_prepared_manifest(paths)
+                retained_timeout = observe_read("/settings")["effective"]["network"]["connections"]["connectTimeoutSeconds"]
+                if retained_timeout != result["overlapPeerAllowanceSeconds"]:
+                    raise RuntimeError("The restarted receiver lost the effective controlled-peer allowance")
+                roots = list(rust_rest_contract.iter_library_roots(observe_read))
+                matched = [row for row in roots if _normalized_path_key(row["path"]) == _normalized_path_key(paths.fixture_root)]
+                if len(matched) != 1 or matched[0]["watchEnabled"] is not True or matched[0]["managed"] is not False:
+                    raise RuntimeError("Catalog overlap requires the previously proven owned watcher")
+                root = matched[0]
+                updated = client.request("PATCH", f"/library/roots/{root['id']}", {"watchEnabled": False},
+                                         timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+                if (updated["id"] != root["id"] or updated["watchEnabled"] is not False
+                        or _normalized_path_key(updated["path"]) != _normalized_path_key(paths.fixture_root)):
+                    raise RuntimeError("The synthetic watcher could not be settled for the separate overlap phase")
+                print(f"regression-256: preparing {files} owned membership copies", file=sys.stderr, flush=True)
+                copies = _stage_catalog_overlap_copies(paths.fixture_root, spec)
+                disk_evidence["membershipFixture"] = {"watcherDisabled": True, "aliasFiles": files}
             offsets = reload_log_offsets(profile_dir)
-            budget = InitialScanBudget(time.monotonic(), files, spec.total_bytes)
+            budget = InitialScanBudget(time.monotonic(), physical_files, spec.total_bytes * (2 if catalog_overlap else 1))
             client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
             disk_evidence["receiverCatalog"] = completed_catalog(offsets, budget)
             if catalog_overlap and not any(
@@ -5548,18 +5609,27 @@ def run_low_resource_campaign(
                 for epoch, cut in diagnostic_logs.catalog_root_fences(logs, offsets).items()
             ):
                 raise RuntimeError("The patched daemon must report a complete catalog fence before overlap admission")
+            if catalog_overlap:
+                moved = copies.with_name("_overlap-memberships-after")
+                if moved.exists():
+                    raise RuntimeError("Select a fresh synthetic catalog membership target")
+                # Rename the owned directory without changing the bytes or its files' native fingerprints.
+                copies.rename(moved)
+                disk_evidence["membershipFixture"]["aliasesMoved"] = files
             stage("low-disk-recovery")
 
-        def begin_overlap() -> None:
+        def begin_overlap() -> int:
             nonlocal overlap_offsets, overlap_budget
             stage("low-disk-arming-catalog-overlap")
             overlap_offsets = reload_log_offsets(profile_dir)
-            overlap_budget = InitialScanBudget(time.monotonic(), files, spec.total_bytes)
+            overlap_budget = InitialScanBudget(time.monotonic(), physical_files, spec.total_bytes * 2)
             witness: dict = {}
             disk_evidence["catalogOverlap"] = witness
             client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
-            witness["armedRootEpoch"] = _wait_for_open_catalog_fence(profile_dir, overlap_offsets, files, process, witness)
+            epoch = _wait_for_open_catalog_fence(profile_dir, overlap_offsets, physical_files, process, witness)
+            witness["armedRootEpoch"] = epoch
             stage("low-disk-recovery")
+            return epoch
 
         def finish_overlap(job_id: str, file_hash: str) -> None:
             stage("low-disk-verifying-catalog-overlap")
@@ -5585,26 +5655,36 @@ def run_low_resource_campaign(
             require_catalog_overlap(witness, job_id=job_id, file_hash=file_hash)
             stage("low-disk-recovery")
 
-        low_resource_disk_recovery(
-            low_disk_root, disk_evidence, run_root=run_root,
-            receiver_url=client.base_url.removesuffix("/api/v1"), source_url=source_url, source_port=source_port,
-            openapi=openapi, requests=requests,
-            **({"persistence_backpressure": True, "settle_receiver_catalog": settle_catalog}
-               if guest_fixture_target is not None else {}),
-            **({"catalog_window": (begin_overlap, finish_overlap)} if catalog_overlap else {}),
-        )
+        with native_slot_recycle.HeldFilenamePeer() if catalog_overlap else nullcontext() as controlled_peer:
+            low_resource_disk_recovery(
+                low_disk_root, disk_evidence, run_root=run_root,
+                receiver_url=client.base_url.removesuffix("/api/v1"), source_url=source_url, source_port=source_port,
+                openapi=openapi, requests=requests,
+                **({"persistence_backpressure": True, "settle_receiver_catalog": settle_catalog}
+                   if guest_fixture_target is not None else {}),
+                **({"catalog_window": (begin_overlap, finish_overlap), "controlled_peer": controlled_peer}
+                   if catalog_overlap else {}),
+            )
         result["retainedAfterLowDisk"] = retained_download_observation(client, expected)
         if not result["retainedAfterLowDisk"]["ok"]:
             raise RuntimeError("The low-disk transfer did not restore the exact retained cohort")
 
     try:
         stage("startup")
+        peer_allowance = armv7_resource_admission.OVERLAP_PEER_ALLOWANCE_SECONDS
         process, client, sampler = start_daemon(
             paths, profile_dir, log_path, port, retained_downloads=jobs,
             unfinished_downloads=unfinished, p2p_bind_ip=COUPLED_P2P_IP,
+            **({"peer_connect_timeout_seconds": peer_allowance} if catalog_overlap else {}),
         )
         result["startupSeconds"] = client.startup_seconds
         clients.append(client)
+        if catalog_overlap:
+            settings = observe_read("/settings")
+            retained_timeout = settings["effective"]["network"]["connections"]["connectTimeoutSeconds"]
+            if retained_timeout != peer_allowance:
+                raise RuntimeError("The sealed overlap peer requires its effective connection observation allowance")
+            result["overlapPeerAllowanceSeconds"] = retained_timeout
         stage("library-and-history")
         result["retainedDownloadFixture"] = retained_download_observation(client, expected)
         if not result["retainedDownloadFixture"]["ok"]:

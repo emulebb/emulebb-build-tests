@@ -21,6 +21,7 @@ GUEST_ENTRYPOINT = "armv7-resource-admission.pyz"
 REGRESSION_MODE = "regression-256"
 OVERLAP_REGRESSION_MODE = "regression-256-overlap"
 REGRESSION_MODES = (REGRESSION_MODE, OVERLAP_REGRESSION_MODE)
+OVERLAP_PEER_ALLOWANCE_SECONDS = 5 * 60
 REGRESSION_SCHEMA = "emulebb.armv7-resource-regression/1"
 REGRESSION_SECONDS = 1800
 MEMORY_BYTES = 256 * 1024**2
@@ -214,6 +215,7 @@ def require_catalog_overlap(witness: dict, *, job_id: str, file_hash: str) -> No
                 or waiting != expected or published != {**expected, "publishedRootEpoch": publish_epoch}
                 or type(publish_epoch) is not int or publish_epoch < settled or publish_epoch % 2 != 0
                 or catalog["sharedFilesTotal"] != 1000 or catalog["completionSource"] != "structuredLog"
+                or catalog["physicalFilesScanned"] != 2000
                 or catalog["running"] is not False or catalog["pending"] is not False
                 or set(reads) != {"/library/scan", "/library/files"}):
             raise ValueError("Incomplete causal MD4/catalog overlap evidence")
@@ -297,6 +299,16 @@ def require_regression(report: dict | None, media: dict) -> None:
         if mode == OVERLAP_REGRESSION_MODE:
             if (disk["jobId"], disk["hash"]) != (disk["delivery"]["jobId"], disk["delivery"]["hash"]):
                 raise ValueError("ARMv7 overlap and disk recovery must use the same admitted job")
-            require_catalog_overlap(disk["catalogOverlap"], job_id=disk["jobId"], file_hash=disk["hash"])
+            witness, peer = disk["catalogOverlap"], disk["controlledPeer"]
+            if (campaign["overlapPeerAllowanceSeconds"] != OVERLAP_PEER_ALLOWANCE_SECONDS
+                    or disk["membershipFixture"] != {"watcherDisabled": True, "aliasFiles": 1000, "aliasesMoved": 1000}
+                    or disk["receiverCatalog"]["physicalFilesScanned"] != 2000
+                    or (peer["jobId"], peer["fileHash"], peer["rootEpoch"]) != (
+                        disk["jobId"], disk["hash"], witness["armedRootEpoch"])
+                    or peer["filenameRequestReady"] is not True or peer["filenameReleased"] is not True
+                    or peer["servedBytes"] != 128 * 1024
+                    or any(not isfinite(peer[key]) or peer[key] < 0 for key in ("readyToArmSeconds", "armToReleaseSeconds"))):
+                raise ValueError("ARMv7 overlap requires the exact held peer and moved membership fixture")
+            require_catalog_overlap(witness, job_id=disk["jobId"], file_hash=disk["hash"])
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid ARMv7 mixed workload evidence") from error

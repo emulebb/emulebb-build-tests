@@ -3,7 +3,11 @@ from __future__ import annotations
 import errno
 import io
 import json
+import socket
 import sqlite3
+import struct
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -16,6 +20,62 @@ from emule_test_harness import rust_shared_library_io as subject
 from emule_test_harness import rust_cgroup_budget as cgroup_budget
 from emule_test_harness import rust_shared_library_storage as storage
 from emule_test_harness import workspace_layout
+
+
+@pytest.mark.unit
+def test_controlled_peer_holds_one_exact_filename_response_and_closes():
+    peer_module = subject.native_slot_recycle
+    wire = peer_module.wire
+    payload = bytes(range(256)) * 512
+    with peer_module.HeldFilenamePeer() as peer:
+        digest, port = peer.stage(payload, "Fixture.bin")
+        file_hash = bytes.fromhex(digest)
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+            client.sendall(wire.encode_frame(peer_module.OP_HELLO, b"\x10" + bytes(32)))
+            client.sendall(wire.encode_frame(peer_module.OP_REQUESTFILENAME, file_hash))
+            with pytest.raises(RuntimeError, match="ready"):
+                peer.release_filename(time.monotonic() + 2)
+            peer.wait_for_filename_request(time.monotonic() + 2)
+            peer_module._receive(client, time.monotonic() + 2)  # The HELLO answer is allowed immediately.
+            client.settimeout(0.02)
+            with pytest.raises(TimeoutError):
+                client.recv(1)
+            peer.release_filename(time.monotonic() + 2)
+            with pytest.raises(RuntimeError, match="unreleased"):
+                peer.release_filename(time.monotonic() + 2)
+            answer = peer_module._receive(client, time.monotonic() + 2)
+            assert (answer.opcode, answer.payload) == (
+                peer_module.OP_REQFILENAMEANSWER, file_hash + struct.pack("<H", 11) + b"Fixture.bin",
+            )
+            client.sendall(wire.encode_frame(peer_module.OP_STARTUPLOADREQ, file_hash))
+            client.sendall(wire.encode_frame(wire.OP_REQUESTPARTS, file_hash + struct.pack("<6I", 0, 0, 0, len(payload), 0, 0)))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                served = pool.submit(peer.serve_payload, time.monotonic() + 2)
+                assert peer_module._receive(client, time.monotonic() + 2).opcode == peer_module.OP_ACCEPTUPLOADREQ
+                header = wire._recv_exact(client, 6)
+                raw_data = wire._recv_exact(client, int.from_bytes(header[1:5], "little") - 1)
+                assert raw_data == file_hash + struct.pack("<II", 0, len(payload)) + payload
+                assert served.result(timeout=2) == len(payload)
+                assert client.recv(1) == b""
+    assert peer.listener.fileno() == peer.stream.fileno() == -1
+
+
+@pytest.mark.unit
+def test_catalog_overlap_copies_have_exact_source_bytes_and_keep_identity_on_move(tmp_path):
+    spec = tiny_spec()
+    originals = list(subject.iter_fixture_files(tmp_path, spec))
+    for index, path, size in originals:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes([index]) * size)
+    old = subject._stage_catalog_overlap_copies(tmp_path, spec)
+    observed = {path.relative_to(old): path.stat().st_ino for path in old.rglob("*") if path.is_file()}
+    assert len(observed) == spec.file_count
+    moved = old.with_name("_overlap-memberships-after")
+    old.rename(moved)
+    for _, original, _ in originals:
+        alias = moved / original.relative_to(tmp_path)
+        assert alias.read_bytes() == original.read_bytes()
+        assert alias.stat().st_ino == observed[alias.relative_to(moved)]
 
 
 @pytest.mark.unit
@@ -777,6 +837,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     original_touch = Path.touch
     sha256 = "a" * 64
     file_hash = "b" * 32
+    fixture_name = "Foundation.Low.Disk.Payload.bin"
     attempts, catalog_checks, overlap = [], [], []
     states = {"removed": False, "reserve": 0}
     setting = "minFreeIncomingBytes"
@@ -800,7 +861,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
             assert method == "POST" and kwargs["expected_statuses"] == (201,)
             assert body == {"category": "Low-Resource-Disk-Probe", "intent": "stopped", "source": {
                 "type": "ed2k-link", "link": subject.rust_local_ed2k.ed2k_link_with_source(
-                    f"ed2k://|file|sample|131072|{file_hash}|/", subject.COUPLED_P2P_IP, 1012),
+                    f"ed2k://|file|{fixture_name}|131072|{file_hash}|/", subject.COUPLED_P2P_IP, 1012),
             }}
             return {"id": "1002", "hash": file_hash}
         assert method == "GET" and path == "/api/v1/downloads/1002"
@@ -836,7 +897,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     def start(_url, job_id, start_attempts, *, api_key):
         assert api_key == subject.API_KEY and job_id == "1002"
         assert catalog_checks == [3]
-        assert overlap == (["armed"] if not attempts else ["armed", "proved"])
+        assert overlap == ([] if not attempts else ["ready", "armed", "released", "served", "proved"])
         attempts.append(capacity(mount)["availableInodes"])
         start_attempts.append({"id": job_id})
 
@@ -848,14 +909,34 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
             raise RuntimeError("catalog did not quiesce")
 
     def begin_overlap():
-        assert capacity(mount)["availableInodes"] == 0 and attempts == []
+        assert capacity(mount)["availableInodes"] == 0 and attempts == [0] and overlap == ["ready"]
         overlap.append("armed")
+        return 33
 
     def finish_overlap(job_id, observed_hash):
         assert (job_id, observed_hash) == ("1002", file_hash)
         assert result["daemonFailure"]["payloadVerified"] is True and attempts == [0]
-        assert capacity(mount)["availableInodes"] == 0
+        assert capacity(mount)["availableInodes"] == 0 and overlap == ["ready", "armed", "released", "served"]
         overlap.append("proved")
+
+    def write_payload(path, size, *, identity):
+        assert path.name == fixture_name and identity == b"low-resource-disk"
+        path.parent.mkdir()
+        path.write_bytes(bytes(size))
+        return {"sha256": sha256}
+
+    def ready(_deadline):
+        assert attempts == [0] and overlap == []
+        overlap.append("ready")
+
+    def release(_deadline):
+        assert overlap == ["ready", "armed"]
+        overlap.append("released")
+
+    def serve(_deadline):
+        assert overlap == ["ready", "armed", "released"]
+        overlap.append("served")
+        return 128 * 1024
 
     def deliver(_url, _key, job_id, **proof):
         assert job_id == "1002" and proof["expected_hash"] == file_hash and proof["expected_sha256"] == sha256
@@ -868,7 +949,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     monkeypatch.setattr(subject, "low_disk_capacity", capacity)
     monkeypatch.setattr(subject, "_native_transfer_harness", lambda: SimpleNamespace(
         request_document=document_request, request_json=json_request, _start_parallel_job=start,
-        _write_transfer_payload=lambda *_args, **_kwargs: {"sha256": sha256},
+        _write_transfer_payload=write_payload,
     ))
     monkeypatch.setattr(subject.rust_local_ed2k, "publish_shared_tree", lambda *_args, **_kwargs: {
         "sharedFiles": {"matched": {"hash": file_hash, "ed2kLink": f"ed2k://|file|sample|131072|{file_hash}|/"}},
@@ -879,11 +960,13 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     inputs = {"run_root": tmp_path, "receiver_url": "http://127.0.0.1:1010",
               "source_url": "http://127.0.0.1:1011", "source_port": 1012,
               "openapi": openapi, "requests": subject._low_disk_rest_requests(openapi, mount / "incoming"),
-              "settle_receiver_catalog": settle_catalog, "catalog_window": (begin_overlap, finish_overlap)}
+              "settle_receiver_catalog": settle_catalog, "catalog_window": (begin_overlap, finish_overlap),
+              "controlled_peer": SimpleNamespace(stage=lambda *_: (file_hash, 1012), wait_for_filename_request=ready,
+                                                 release_filename=release, serve_payload=serve)}
     if fault == "wrong-failure":
         with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
-        assert result["recovered"] is False and attempts == [0] and overlap == ["armed"]
+        assert result["recovered"] is False and attempts == [0] and overlap == ["ready", "armed", "released", "served"]
     elif fault == "catalog":
         with pytest.raises(RuntimeError, match="catalog did not quiesce"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
