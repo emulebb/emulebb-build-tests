@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -608,9 +609,11 @@ def _s390x_early_boot_panic(console: bytes) -> bool:
 def _run(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
     *, native_media: dict | None = None, freebsd_accelerator: str = "kvm",
+    before_mutation: Callable[[], None] = lambda: None,
 ) -> None:
     run_once = partial(_run_once, pins=pins, backing=backing, authority=authority,
-                       native_media=native_media, freebsd_accelerator=freebsd_accelerator)
+                       native_media=native_media, freebsd_accelerator=freebsd_accelerator,
+                       before_mutation=before_mutation)
     try:
         run_once(args)
     except _EarlyS390xBootPanic:
@@ -630,7 +633,7 @@ def _run(
 
 def _run_once(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
-    *, native_media: dict | None = None, freebsd_accelerator: str = "kvm",
+    *, before_mutation: Callable[[], None], native_media: dict | None = None, freebsd_accelerator: str = "kvm",
 ) -> None:
     guest = GUESTS[args.target]
     image = pins["qemu_img"].path
@@ -645,6 +648,7 @@ def _run_once(
         running = subprocess.check_output(["tasklist.exe", "/fo", "csv", "/nh"], text=True, timeout=20)
         if re.search(r'^"qemu-system-', running, re.I | re.M):
             raise RuntimeError("Wait for the running QEMU guest to release the disk")
+    before_mutation()
     args.work_dir.mkdir()
     args.output_dir.mkdir()
     overlays = [args.work_dir / "guest.qcow2"]
@@ -824,25 +828,34 @@ def main() -> None:
             volume = _local_single_transfer_volume(args, workspace, output)
         except (OSError, ValueError) as error:
             parser.error(str(error))
+    mutation_started = False
     clean_failure = None
+
+    def mark_mutation() -> None:
+        nonlocal mutation_started
+        mutation_started = True
+
     with ExitStack() as owned:
         if volume is not None:
             owned.enter_context(mechanical_volume_lease(volume, read_only=args.preflight))
-        documents = {"media_receipt", "authority"} if compose else {"native_media_receipt"} if native else set()
-        pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys - documents))}
-        for key in documents:
-            path, digest = getattr(args, key)
-            pins[key] = Input(Path(path).resolve(strict=True), digest)
-        authority = _compose_authority(pins) if compose else None
-        native_media = _freebsd_native_media(pins, args.target) if native else None
-        backing = [Input.read(pair) for pair in args.backing_file]
-        _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
         try:
+            documents = {"media_receipt", "authority"} if compose else {"native_media_receipt"} if native else set()
+            pins = {key: Input.read(getattr(args, key)) for key in ("qemu", "qemu_img", "base", *sorted(boot_keys - documents))}
+            for key in documents:
+                path, digest = getattr(args, key)
+                pins[key] = Input(Path(path).resolve(strict=True), digest)
+            authority = _compose_authority(pins) if compose else None
+            native_media = _freebsd_native_media(pins, args.target) if native else None
+            backing = [Input.read(pair) for pair in args.backing_file]
+            _confirmed_tools(pins["qemu"], pins["qemu_img"], GUESTS[args.target])
             _run(args, pins, backing, authority, native_media=native_media,
-                 freebsd_accelerator=args.freebsd_accelerator or "kvm")
+                 freebsd_accelerator=args.freebsd_accelerator or "kvm", before_mutation=mark_mutation)
         except _CleanLocalGuestFailure as error:
-            # The lease normally survives exceptions for recovery. This run has
-            # retained its failure receipt and verified the stopped guest/disks.
+            clean_failure = error
+        except BaseException as error:
+            # WHY: Admission held the same atomic lease but created no guest or scratch to recover.
+            if volume is None or mutation_started:
+                raise
             clean_failure = error
     if clean_failure is not None:
         raise clean_failure

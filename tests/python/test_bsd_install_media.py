@@ -562,14 +562,21 @@ def test_openbsd_local_progress_requires_a_full_leased_local_arm64_build(tmp_pat
         )
 
 
-@pytest.mark.parametrize("mode", ["cpu", "artifact", "zero", "malformed", "no-stage", "closed", "default"])
+@pytest.mark.parametrize("mode", ["cpu", "artifact", "zero", "malformed", "no-stage", "closed", "default",
+                                  "stale", "repeated", "new-artifact", "old-log"])
 def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkeypatch, mode):
-    samples = {"cpu": b"0 4 1 1", "artifact": b"1 4 0 0", "zero": b"0 4 0 0", "malformed": b"1 4 1 2"}
+    samples = {"cpu": b"0 4 1 1", "artifact": b"1 4 0 0", "zero": b"0 4 0 0", "malformed": b"1 4 1 2",
+               "stale": b"1 4 0 0", "repeated": b"1 4 0 0", "new-artifact": b"1 4 0 0",
+               "old-log": b"1 900 0 0"}
     marker = b"" if mode == "no-stage" else b"EMULEBB_OPENBSD_BUILD_STARTED\n"
     proof = b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"
-    events = iter([(1, marker + b"EMULEBB_BSD_CARGO_"),
-                   (2, b"SAMPLE " + samples.get(mode, samples["cpu"]) + b"\r\n"),
-                   (11, None), (12, b"" if mode == "closed" else proof)])
+    records = [(1, marker + b"EMULEBB_BSD_CARGO_"),
+               (2, b"SAMPLE " + samples.get(mode, samples["cpu"]) + b"\r\n")]
+    if mode in {"repeated", "new-artifact"}:
+        count = b"1" if mode == "repeated" else b"2"
+        records.append((300, b"EMULEBB_BSD_CARGO_SAMPLE " + count + b" 4 0 0\n"))
+    timeout = 603 if mode in {"stale", "repeated", "new-artifact"} else 11
+    events = iter([*records, (timeout, None), (timeout + 1, b"" if mode == "closed" else proof)])
     now = 0
 
     def receive(_):
@@ -587,12 +594,12 @@ def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkey
     observe = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
 
     def wait():
-        return console.wait_for_serial(openbsd_installer._BUILD_RESULT, 10, observe=observe,
+        return console.wait_for_serial(openbsd_installer._BUILD_RESULT, timeout - 1, observe=observe,
                                        continue_after_deadline=None if mode == "default" else lambda: observe.compiler_progress)
 
-    if mode in {"cpu", "artifact"}:
+    if mode in {"cpu", "artifact", "new-artifact"}:
         assert openbsd_installer._BUILD_RESULT.search(wait())
-        assert now == 12
+        assert now == timeout + 1
     elif mode == "closed":
         with pytest.raises(RuntimeError, match="serial connection closed"):
             wait()

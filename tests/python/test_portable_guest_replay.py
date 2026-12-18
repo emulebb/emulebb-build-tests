@@ -132,8 +132,11 @@ def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(
         base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
-@pytest.mark.parametrize("failure", ["clean", "no-shutdown", "no-exit", "bad-serial", "qemu", "cold", "base", "timeout"])
+@pytest.mark.parametrize("failure", ["tools", "chain", "active-guest", "create", "clean", "no-shutdown",
+                                     "no-exit", "bad-serial", "qemu", "cold", "base", "timeout"])
 def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_proved(monkeypatch, tmp_path, failure):
+    if failure == "active-guest" and replay.os.name != "nt":
+        pytest.skip("The host-wide QEMU process guard only runs on Windows")
     workspace, output, volume = (tmp_path / name for name in ("workspace", "output", "disk"))
     for directory in (workspace, output, volume):
         directory.mkdir()
@@ -160,10 +163,30 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
     monkeypatch.setattr(replay.sys, "argv", args)
     monkeypatch.setattr(replay, "get_required_emule_workspace_root", lambda: workspace)
     monkeypatch.setattr(replay, "get_workspace_output_root", lambda: output)
-    monkeypatch.setattr(replay, "_checked_chain", lambda *_args: {})
+    def check_chain(*_args):
+        assert lease.is_dir()
+        if failure == "chain":
+            raise ValueError("Cold base rejected")
+        return {}
+
+    def check_tools(*_args):
+        assert lease.is_dir()
+        if failure == "tools":
+            raise ValueError("QEMU tool rejected")
+
+    def check_output(*_args, **_kwargs):
+        return '"qemu-system-i386.exe","4321"' if failure == "active-guest" else ""
+
+    def create_overlay(*_args, **_kwargs):
+        assert lease.is_dir()
+        if failure == "create":
+            raise RuntimeError("Overlay creation failed after mutation began")
+
+    monkeypatch.setattr(replay, "_checked_chain", check_chain)
+    monkeypatch.setattr(replay, "_confirmed_tools", check_tools)
     monkeypatch.setattr(replay, "_cold_check", lambda *_args: {"commandExit": 0, "check-errors": int(failure == "cold")})
-    monkeypatch.setattr(replay.subprocess, "check_output", lambda *_args, **_kwargs: "")
-    monkeypatch.setattr(replay.subprocess, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(replay.subprocess, "check_output", check_output)
+    monkeypatch.setattr(replay.subprocess, "run", create_overlay)
 
     class FakeProcess:
         pid = 1234
@@ -196,6 +219,19 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
 
     monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess())
     try:
+        if failure in {"tools", "chain", "active-guest", "create"}:
+            error, message = {
+                "tools": (ValueError, "QEMU tool rejected"),
+                "chain": (ValueError, "Cold base rejected"),
+                "active-guest": (RuntimeError, "Wait for the running QEMU guest"),
+                "create": (RuntimeError, "Overlay creation failed"),
+            }[failure]
+            with pytest.raises(error, match=message):
+                replay.main()
+            assert lease.exists() is (failure == "create")
+            assert (volume / "work").exists() is (failure == "create")
+            assert not (report / "runtime-exit.json").exists()
+            return
         message = "guest failed with exit 1 and shut down cleanly" if failure == "clean" else "did not complete"
         with pytest.raises(RuntimeError, match=message):
             replay.main()

@@ -54,6 +54,8 @@ _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([
 _CARGO_SAMPLE = re.compile(
     rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])\n"
 )
+# The guest samples every five minutes. Allow one delayed sample before expiring evidence.
+_LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS = 600
 _NETBSD_CARGO_SAMPLE = re.compile(rb"EMULEBB_NETBSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4})\n")
 _NATIVE_STAGE_MARKERS = {
     "OpenBSD": (
@@ -161,13 +163,23 @@ class _NativeStageObserver:
         self.partial = b""
         self.discard = not at_line_start
         self.reported: set[str] = set()
-        self.compiler_progress = False
+        self.compiler_artifacts = 0
+        self.last_compiler_progress: float | None = None
+
+    @property
+    def compiler_progress(self) -> bool:
+        return (self.last_compiler_progress is not None
+                and monotonic() - self.last_compiler_progress < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
 
     def _report(self, line: bytes) -> None:
         if self.guest == "OpenBSD" and (sample := _cargo_sample(line)):
             artifacts, idle_seconds, workers, with_cpu_advance = sample
-            if "compile" in self.reported and (artifacts > 0 or with_cpu_advance > 0):
-                self.compiler_progress = True
+            if "compile" in self.reported and "package" not in self.reported:
+                fresh_artifacts = (artifacts > self.compiler_artifacts
+                                   and idle_seconds < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
+                if with_cpu_advance > 0 or fresh_artifacts:
+                    self.last_compiler_progress = monotonic()
+                self.compiler_artifacts = max(self.compiler_artifacts, artifacts)
             print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
                   f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
         if self.netbsd_cargo and "compile" in self.reported and "package" not in self.reported:
@@ -177,6 +189,8 @@ class _NativeStageObserver:
         for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
             if label not in self.reported and pattern.fullmatch(line):
                 self.reported.add(label)
+                if self.guest == "OpenBSD" and label == "package":
+                    self.last_compiler_progress = monotonic()
                 print(f"{self.guest} guest: {label}", flush=True)
 
     def __call__(self, chunk: bytes) -> None:
