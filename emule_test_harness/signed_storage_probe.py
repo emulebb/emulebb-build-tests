@@ -16,7 +16,7 @@ from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import MAX_CONSOLE_BYTES, read_serial_evidence
 from .portable_guest_replay import (
-    GUESTS, Input, _checked_chain, _cold_check, _confirmed_tools, _disk, _pinned_document, _qemu_command,
+    GUESTS, Input, _checked_chain, _cold_check, _confirmed_tools, _pinned_document, _qemu_command,
     _readonly_image, _require_idle_windows_qemu, _write_json,
 )
 from .rust_local_ed2k import file_sha256
@@ -145,20 +145,6 @@ def _serial_proof(target: str, console: Path) -> dict:
             "interfaces": ["lo"], "persistedAcrossRemount": True}
 
 
-def _storage_command(target: str, pins: dict[str, Input], overlay: Path, console: Path) -> list[str]:
-    if target == "riscv64":
-        return _qemu_command(target, pins, overlay, console)
-    guest = GUESTS[target]
-    console_device = "hvc0" if target == "ppc64le" else "ttyS0"
-    return [
-        str(pins["qemu"].path), "-machine", guest.machine, "-cpu", guest.cpu, "-accel", "tcg,thread=multi",
-        "-smp", "2", "-m", str(guest.memory), "-display", "none", "-monitor", "none", "-serial", f"file:{console}",
-        "-no-reboot", "-nic", "none", "-bios", str(pins["firmware"].path), "-kernel", str(pins["kernel"].path),
-        "-initrd", str(pins["initrd"].path), "-append", f"console={console_device} rdinit=/guest-proof panic=-1",
-        *_disk(overlay, "guest", guest.bus, boot=False),
-    ]
-
-
 class _StorageWitnessRejected(RuntimeError):
     """The guest exited and the cold storage checks passed."""
 
@@ -174,11 +160,20 @@ def _storage_initrd(target: str, initrd: Path, shell: Input, modules: dict[str, 
 def _run_storage_probe(target: str, pins: dict[str, Input], work: Path, output: Path) -> dict:
     image, base = pins["qemu_img"].path, pins["base"]
     overlay, console = work / "storage.qcow2", output / "guest-console.log"
-    with (output / "qemu.log").open("xb") as log:
-        subprocess.run([str(image), "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
-                       check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=90)
-        subprocess.run(_storage_command(target, pins, overlay, console), check=True, stdin=subprocess.DEVNULL,
-                       stdout=log, stderr=subprocess.STDOUT)
+    log_path = output / "qemu.log"
+    try:
+        with log_path.open("xb") as log:
+            subprocess.run([str(image), "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
+                           check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=90)
+            subprocess.run(_qemu_command(target, pins, overlay, console), check=True, stdin=subprocess.DEVNULL,
+                           stdout=log, stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as error:
+        with log_path.open("rb") as log:
+            log.seek(max(0, log_path.stat().st_size - 2048))
+            detail = log.read(2048).decode("utf-8", "replace").strip()
+        if detail:
+            error.add_note(f"{target} storage probe QEMU output:\n{detail}")
+        raise
     cold = _cold_check(image, overlay)
     if cold.get("commandExit") != 0 or cold.get("check-errors") != 0:
         raise RuntimeError(f"{target} storage overlay failed its cold check")

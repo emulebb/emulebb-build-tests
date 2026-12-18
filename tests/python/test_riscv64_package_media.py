@@ -101,6 +101,7 @@ def test_hosted_gnu_replay_binds_attempt_firmware_and_direct_boot(tmp_path, monk
     assert command[command.index("-append") + 1] == f"console={console} rdinit=/guest-proof panic=-1"
     assert command[command.index("-bios") + 1] == str(parts["firmware"].path)
     assert command[command.index("-nic") + 1] == "none"
+    assert command[command.index("-vga") + 1] == "none"
     for change in ({"packageWorkflow": {**workflow, "runAttempt": "1"}}, {"firmwareSha256": "5" * 64}):
         bad = _pin(tmp_path / "bad.json", {**media, **change})
         args.hosted_signed_gnu_receipt = (str(bad.path), bad.digest)

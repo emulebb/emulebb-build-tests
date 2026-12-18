@@ -454,6 +454,9 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, con
         ])
         if target in {"riscv64", "i686", "ppc64le"}:
             command.extend(["-bios", str(pins["firmware"].path)])
+        if target in {"i686", "ppc64le"}:
+            # Display suppression alone still instantiates a VGA device and loads its option ROM.
+            command.extend(["-vga", "none"])
     else:
         command.extend([
             "-drive", f"if=none,id=fixture,format=raw,media=cdrom,readonly=on,file={_qemu_path(pins['iso'].path)}",
