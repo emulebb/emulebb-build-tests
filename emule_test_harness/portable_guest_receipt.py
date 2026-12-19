@@ -138,6 +138,19 @@ def _terminal_marker(console: bytes, marker: bytes, prefix: bytes = b"") -> int 
     return int(values[0]) if values else None
 
 
+def _freebsd_native_progress(console: bytes, marker: bytes) -> str | None:
+    """Expose only the last allowlisted phase in an ordered native replay."""
+    phases = (b"cidata", b"integrity", b"disks", b"materialize", b"toolchain", b"package",
+              b"network", b"transfer", b"upgrade", b"remove", b"return", b"complete")
+    previous = -1
+    for match in re.finditer(rb"^" + marker + rb"PROGRESS ([a-z]{1,16})\r?$", console, re.M):
+        phase = match[1]
+        if phase not in phases or phases.index(phase) <= previous:
+            return None
+        previous = phases.index(phase)
+    return phases[previous].decode("ascii") if previous >= 0 else None
+
+
 def read_serial_evidence(target: str, console: bytes) -> dict:
     """Report serial facts independently of the host's exit and cold disk checks."""
     clean = _clean_console(console)
@@ -157,6 +170,10 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
             raise ValueError("Invalid FreeBSD guest receipt")
         report = _object(receipts[0]) if receipts else None
         guest_exit = _terminal_marker(clean, marker + b"EXIT_")
+        if target in FREEBSD_NATIVE_TARGETS:
+            progress = _freebsd_native_progress(clean, marker)
+            if progress is not None:
+                details["guestProgressPhase"] = progress
         stage = re.findall(rb"^" + marker + rb"STAGE ([a-z]+)\r?$", clean, re.M)
         if len(stage) == 1 and stage[0] in {
             b"integrity", b"disks", b"materialize", b"toolchain", b"package", b"network", b"transfer",
