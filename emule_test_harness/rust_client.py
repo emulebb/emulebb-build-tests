@@ -96,9 +96,14 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
 
 
 def write_private_text(path: Path, contents: str) -> None:
-    """Write credential-bearing text with owner-only POSIX permissions."""
+    """Restrict access to the credential file before writing its contents."""
 
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    if os.name == "nt":
+        from .windows_private_file import open_private_windows_file
+
+        descriptor = open_private_windows_file(path)
+    else:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         if os.name == "posix":
             os.fchmod(descriptor, 0o600)
