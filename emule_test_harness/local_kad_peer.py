@@ -5,8 +5,9 @@ probe is allowed only if this witness has received no prior UDP from that IP;
 otherwise it reports the stock biased-test error. Its small in-memory source
 index is a rendezvous for the real clients' publish and search packets. It has
 no payload bytes and never initiates a download or peer transfer.
-The owning local scenario explicitly disables transport obfuscation; this
-fixture is product workflow evidence and makes no cross-client parity claim.
+Kad UDP accepts clear and keyed requests independently of eD2K transport
+obfuscation. This fixture is product workflow evidence and makes no cross-client
+parity claim.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from typing import Literal
 
 from .docker_ed2k_source_publisher import encode_hello_answer
 from .kad_nodes import BootstrapContact, encode_nodes_dat
-from .kad_fixture_envelope import encode_receiver_key_packet
+from .kad_fixture_envelope import decode_fixture_packet, encode_receiver_key_packet
 from . import ed2k_wire
 
 KAD_HEADER = 0xE4
@@ -95,6 +96,7 @@ class LocalKadPeer:
         self.node_id = hashlib.sha256(
             f"{self.bind_ip}:{self.udp_port}".encode("ascii")
         ).digest()[:16]
+        self._receiver_key = secrets.randbelow(0xFFFFFFFF) + 1
         self._sources: dict[bytes, dict[bytes, tuple[int, bytes]]] = {}
         self._last_source_reply: bytes | None = None
         self._known_udp_ips: set[str] = set()
@@ -225,8 +227,15 @@ class LocalKadPeer:
         self._known_udp_ips.add(peer[0])
         self._counts["priorUdpPackets"] += 1
         try:
-            reply = self._kad_reply(packet, peer)
+            plaintext, sender_key = decode_fixture_packet(packet, self.node_id, self._receiver_key)
+            if sender_key:
+                self._counts["keyedRequests"] += 1
+            reply = self._kad_reply(plaintext, peer)
             if reply is not None:
+                if sender_key:
+                    reply = encode_receiver_key_packet(
+                        reply, sender_key, secrets.randbits(16), sender_key=self._receiver_key,
+                    )
                 self._udp.sendto(reply, peer)
         except (ValueError, ed2k_wire.Ed2kWireError, struct.error):
             self._counts["malformedKadPackets"] += 1

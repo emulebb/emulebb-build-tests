@@ -454,7 +454,7 @@ def test_common_child_args_forward_lifecycle_and_explicit_p2p_interface(tmp_path
         ("emulebb.ed2k-server-managed-build/1", True, True),
         ("emulebb.ed2k-server-upstream-build/1", True, False),
         (None, True, False),
-        (None, False, True),
+        ("emulebb.ed2k-server-upstream-build/1", False, True),
     ],
 )
 def test_matrix_prepares_one_shared_ed2k_server_binary_for_child_scenarios(
@@ -499,6 +499,7 @@ def test_matrix_prepares_one_shared_ed2k_server_binary_for_child_scenarios(
         "kwargs": {
             "repo_override": str(tmp_path / "ed2k-server"),
             "exe_override": None,
+            "allow_historical": not require_managed,
         },
     }
 
@@ -667,8 +668,7 @@ def test_emulebb_rust_emulebb_bidirectional_scenario_uses_prepared_ed2k_server_e
     assert "--ed2k-server-repo" not in command
 
 
-@pytest.mark.parametrize("mfc_status", ["passed", "failed"])
-def test_matrix_main_requires_amule_and_cleans_up(monkeypatch, tmp_path: Path, mfc_status: str) -> None:
+def test_matrix_main_rejects_missing_amule_before_build_or_launch(monkeypatch, tmp_path: Path) -> None:
     module = load_suite_module()
     calls: list[str] = []
     reports = []
@@ -713,11 +713,11 @@ def test_matrix_main_requires_amule_and_cleans_up(monkeypatch, tmp_path: Path, m
 
     monkeypatch.setattr(module.harness_cli_common, "prepare_run_paths", lambda **_kwargs: paths)
     monkeypatch.setattr(module, "resolve_windows_client_inventory", lambda **_kwargs: inventory)
-    monkeypatch.setattr(module, "prepare_shared_ed2k_server_binary", lambda _paths, _args, **_kwargs: {"skipped": True})
+    monkeypatch.setattr(module, "prepare_shared_ed2k_server_binary", lambda *_args, **_kwargs: pytest.fail("server prepared"))
     monkeypatch.setattr(
         module,
         "run_deterministic_transfer_scenario",
-        lambda _paths, _args: {"id": module.MFC_ORACLE_TRANSFER_SCENARIO_ID, "status": mfc_status},
+        lambda *_args: pytest.fail("client launched"),
     )
     monkeypatch.setattr(module.ed2k_harness, "stop_server_processes", lambda: calls.append("stop_ed2k_server"))
     def record_report(_path, report):
@@ -742,9 +742,8 @@ def test_matrix_main_requires_amule_and_cleans_up(monkeypatch, tmp_path: Path, m
 
     assert exit_code == 1
     assert calls == ["write_report", "stop_ed2k_server", "publish_run", "publish_latest", "cleanup_artifacts"]
-    scenarios = {row["id"]: row["status"] for row in reports[0]["scenarios"]}
-    assert scenarios[module.MFC_ORACLE_TRANSFER_SCENARIO_ID] == mfc_status
-    assert scenarios[module.AMULE_TRANSFER_SCENARIO_ID] == "failed"
+    assert reports[0]["scenarios"] == []
+    assert reports[0]["error"]["clients"] == [multi_client.CLIENT_IDENTITIES["amule"].profile_id]
 
 
 def test_matrix_main_runs_only_requested_optional_scenario(monkeypatch, tmp_path: Path) -> None:

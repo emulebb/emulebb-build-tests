@@ -275,6 +275,24 @@ def prove_kad_import(*, request, rust_repo: Path, database: Path, url: str,
             "before": before, "after": after}
 
 
+class KadPersistenceError(RuntimeError):
+    """Carry bounded Kad failure evidence into the uploaded campaign report."""
+
+    def __init__(self, stage: str, error: Exception | None, *, graceful: bool) -> None:
+        self.evidence = {
+            "status": "failed",
+            "stage": stage,
+            "errorKind": (
+                "timeout" if isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+                else "io" if isinstance(error, OSError)
+                else "sqlite" if isinstance(error, sqlite3.Error)
+                else "contract"
+            ),
+            "gracefulTeardown": graceful,
+        }
+        super().__init__("Kad persistence proof failed")
+
+
 def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
                               openapi_contract: Path) -> dict[str, object]:
     """Import, roll back, retry and reopen one local-only Kad profile."""
@@ -291,6 +309,8 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
     database = profile / rust_metadata.RUST_PROFILE_METADATA_FILE
     process = handle = fixture = None
     base_url = ""
+    stage = "fixture-setup"
+    failure: Exception | None = None
 
     def remaining():
         value = deadline - time.monotonic()
@@ -337,8 +357,10 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
                 'network.servers.reconnectIntervalSeconds': 60,
             },
         )
+        stage = "initial-readiness"
         process, handle = package._start_daemon(executable, profile, root / "daemon.log")
         wait_until("Kad persistence REST readiness", remaining(), ready)
+        stage = "network-start"
         request("POST", "/api/v1/kad/operations/stop")
         if request("GET", "/api/v1/kad")["json"]["data"]["running"]:
             raise RuntimeError("Kad import rollback proof requires a stopped runtime")
@@ -346,6 +368,7 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
         # configured server and Kad bootstrap endpoint are loopback fixtures.
         request("POST", "/api/v1/servers/operations/connect")
         request("POST", "/api/v1/kad/operations/start")
+        stage = "explicit-bootstrap"
         request("POST", "/api/v1/kad/operations/bootstrap",
                 body={"address": REST_ADDR, "port": fixture.udp_port})
 
@@ -354,18 +377,22 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
             evidence = fixture.evidence()
             return evidence if status.get("running") and int(evidence.get("routingReplies", 0)) > 0 else None
 
+        stage = "routing-witness"
         report["localPeer"] = wait_until("real loopback Kad routing reply", remaining(), connected_local_peer)
         report["localPeer"]["nodeIdWireHex"] = fixture.node_id.hex()
         report["localPeer"]["nodeIdDisplay"] = kad_node_id_display(fixture.node_id.hex())
+        stage = "stopped-baseline"
         request("POST", "/api/v1/kad/operations/stop")
         if not kad_database_snapshot(rust_repo, database)["identity"]:
             raise RuntimeError("Kad fault baseline requires its established runtime identity")
+        stage = "import-and-rollback"
         report["import"] = prove_kad_import(
             request=request, rust_repo=rust_repo, database=database, url=fixture.nodes_url,
             expected_node_id_wire_hex=fixture.node_id.hex(), document=document)
         settled = kad_database_snapshot(rust_repo, database)
         if not settled["identity"] or not settled["contacts"]:
             raise RuntimeError("Kad stop did not retain its durable identity and local contact")
+        stage = "shutdown-reopen"
         request("POST", "/api/v1/app/shutdown", body={"confirmShutdown": True})
         process.wait(timeout=min(20.0, remaining()))
         if process.returncode != 0:
@@ -376,6 +403,7 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
         if (reopened["identity"] != settled["identity"] or reopened["initialization"] != settled["initialization"]
                 or [row[:4] for row in reopened["contacts"]] != [row[:4] for row in settled["contacts"]]):
             raise RuntimeError("Kad durable identity/contact membership changed after graceful daemon exit")
+        stage = "restart-retention"
         process, handle = package._start_daemon(executable, profile, root / "restart.log")
         wait_until("restarted Kad persistence REST readiness", remaining(), ready)
         restarted = kad_database_snapshot(rust_repo, database)
@@ -390,13 +418,16 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
             raise RuntimeError("Kad runtime created a profile cache file outside SQLite")
         report["reopen"] = {"identityStable": True, "contactsStable": True, "afterRestart": restarted}
         report["status"] = "passed"
+        stage = "cleanup"
     except Exception as error:
+        failure = error
         report["error"] = f"{type(error).__name__}: {error}"
     finally:
         try:
             if database.is_file():
                 kad_import_fault(database, enabled=False)
         except Exception as error:
+            failure = failure or error
             report["status"] = "failed"
             report["faultCleanupError"] = str(error)
         try:
@@ -408,6 +439,7 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
                 raise RuntimeError("Kad persistence daemon did not stop gracefully")
             report["teardown"] = "graceful"
         except Exception as error:
+            failure = failure or error
             report["status"] = "failed"
             report["teardown"] = f"forced: {error}"
             if process is not None:
@@ -419,11 +451,12 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
                 try:
                     fixture.close()
                 except Exception as error:
+                    failure = failure or error
                     report["status"] = "failed"
                     report["fixtureCleanupError"] = str(error)
         write_report(root / "report.json", report)
     if report["status"] != "passed":
-        raise RuntimeError(f"Kad persistence proof failed; evidence: {root / 'report.json'}")
+        raise KadPersistenceError(stage, failure, graceful=report["teardown"] == "graceful")
     return report
 
 
@@ -2096,6 +2129,9 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
         report["error"] = "live REST/OpenAPI response conformance failed"
     except CategoryPersistenceError as exc:
         report["categoryPersistencePhase"] = exc.evidence
+        report["error"] = str(exc)
+    except KadPersistenceError as exc:
+        report["kadPersistencePhase"] = exc.evidence
         report["error"] = str(exc)
     except Exception as exc:  # noqa: BLE001 - retain CI launch failures in the report
         report["error"] = f"{type(exc).__name__}: {exc}"

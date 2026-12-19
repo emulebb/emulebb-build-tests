@@ -171,7 +171,9 @@ def test_background_starter_describe_reports_effective_operator_contract(
     conformance_command = result["restOpenApiConformanceCommand"]
     assert "check-rust-rest-openapi-responses.py" in conformance_command[1]
     assert conformance_command[conformance_command.index("--base-url") + 1] == "http://192.0.2.10:4731"
-    assert conformance_command[conformance_command.index("--api-key") + 1] == "converged-soak"
+    assert conformance_command[conformance_command.index("--api-key") + 1] == "<active-profile-api-key>"
+    assert "rustApiKey" not in result
+    assert "converged-soak" not in json.dumps(result)
     assert conformance_command[conformance_command.index("--rest-coverage-budget") + 1] == "contract"
     assert conformance_command[conformance_command.index("--json-output") + 1] == str(
         output_root / "reports" / "rust-rest-openapi-conformance" / "rust-rest-openapi-conformance.latest.json"

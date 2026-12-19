@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from .ed2k_server import ManagedProcess, UnsupportedEd2kServerCapability
 from .multi_client import resolve_manifest_repo
 from .paths import get_workspace_output_root, reject_windows_temp_path
 from .script_modules import load_script_module
+from .workspace_layout import resolve_selected_workspace_repo
 
 
 live_common = load_script_module("emule_live_profile_common_rust_ed2k", "emule-live-profile-common.py")
@@ -121,7 +123,7 @@ def build_or_skip_server_binary(
             "Rust --ed2k-server-repo overrides require --ed2k-server-exe; canonical Rust builds are owned by emule_workspace."
         )
     resolve_server_repo(workspace_root, None)
-    build_repo = resolve_manifest_repo(workspace_root, "build")
+    build_repo = resolve_selected_workspace_repo(Path(__file__).resolve().parents[1], "emulebb-build")
     command = server_build_command()
     completed = subprocess.run(
         command,
@@ -151,6 +153,7 @@ def prepare_server_binary(
     *,
     repo_override: str | None = None,
     exe_override: str | None = None,
+    allow_historical: bool = False,
 ) -> RustEd2kServerBinary:
     """Resolves and stages the Linux Rust server binary."""
 
@@ -162,11 +165,30 @@ def prepare_server_binary(
         repo_override=repo_override,
         exe_override=effective_override,
     )
-    if server_exe.parent.name == "bin":
-        receipt_path = server_exe.parent.parent / "build-receipt.json"
-        if not effective_override or receipt_path.is_file():
-            build["source_build"] = verify_server_stage(server_exe, receipt_path)
+    receipt = verify_server_stage(server_exe, server_exe.parent.parent / "build-receipt.json")
+    if receipt["schema"] != MANAGED_SERVER_BUILD_SCHEMA:
+        if not allow_historical or not effective_override:
+            raise RuntimeError("Current eD2K tests require a managed server from current upstream.")
+    elif effective_override:
+        _verify_current_override(
+            workspace_root, server_exe, str(receipt["sourceRevision"]), str(receipt["upstreamTip"]), str(receipt["sha256"]),
+        )
+    build["source_build"] = receipt
     return RustEd2kServerBinary(server_exe=server_exe, build=build)
+
+
+@cache
+def _verify_current_override(
+    _workspace_root: Path, server_exe: Path, _source_revision: str, _upstream_tip: str, _digest: str,
+) -> None:
+    """Use Builder's shared source check once per exact server receipt in this process."""
+    build_repo = resolve_selected_workspace_repo(Path(__file__).resolve().parents[1], "emulebb-build")
+    completed = subprocess.run(
+        [sys.executable, "-B", "-m", "emule_workspace", "check-ed2k-server", "--server-exe", str(server_exe)],
+        cwd=build_repo, capture_output=True, text=True, check=False,
+    )
+    if completed.returncode:
+        raise RuntimeError(f"Current ed2k-server verification failed: {completed.stderr.strip()}")
 
 
 def verify_server_stage(server_exe: Path, receipt_path: Path) -> dict[str, object]:
@@ -824,6 +846,7 @@ def launch_server(
     fixture_files: list[dict[str, object]] | None = None,
     repo_override: str | None = None,
     exe_override: str | None = None,
+    allow_historical: bool = False,
     protocol_obfuscation: bool = True,
     offerfiles_v1: bool = False,
     soft_limit_files: int = 5000,
@@ -857,6 +880,7 @@ def launch_server(
         workspace_root,
         repo_override=repo_override,
         exe_override=exe_override,
+        allow_historical=allow_historical,
     )
     distribution = os.environ.get(RUST_ED2K_WSL_DISTRIBUTION_ENV, "").strip() or None
     windows_host = _is_windows_host()

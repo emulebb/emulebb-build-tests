@@ -294,6 +294,75 @@ def test_private_profile_settings_restrict_existing_file(tmp_path: Path) -> None
     assert settings_path.read_text(encoding="utf-8") == 'api_key = "new-key"\n'
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL contract")
+@pytest.mark.parametrize("existing", [False, True])
+def test_windows_credential_file_replaces_inherited_and_explicit_grants(tmp_path: Path, existing: bool) -> None:
+    import ntsecuritycon
+    import win32api
+    import win32security
+
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+    try:
+        user, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+    finally:
+        token.Close()
+    users = win32security.CreateWellKnownSid(win32security.WinBuiltinUsersSid)
+    acl = win32security.ACL()
+    inherit = win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+    acl.AddAccessAllowedAceEx(win32security.ACL_REVISION, inherit, ntsecuritycon.FILE_ALL_ACCESS, user)
+    acl.AddAccessAllowedAceEx(win32security.ACL_REVISION, inherit, ntsecuritycon.FILE_GENERIC_READ, users)
+    information = win32security.DACL_SECURITY_INFORMATION
+    protected_information = information | win32security.PROTECTED_DACL_SECURITY_INFORMATION
+    win32security.SetNamedSecurityInfo(str(tmp_path), win32security.SE_FILE_OBJECT,
+                                       protected_information, None, None, acl, None)
+
+    def inspect(path: Path):
+        return win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT,
+                                                  information | win32security.OWNER_SECURITY_INFORMATION)
+
+    control = tmp_path / "ordinary.txt"
+    control.touch()
+    inherited = inspect(control).GetSecurityDescriptorDacl()
+    assert any(inherited.GetAce(index)[2] == users for index in range(inherited.GetAceCount()))
+
+    settings = tmp_path / "credential.toml"
+    if existing:
+        settings.write_text("synthetic-old\n", encoding="utf-8")
+        acl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_GENERIC_READ, users)
+        win32security.SetNamedSecurityInfo(str(settings), win32security.SE_FILE_OBJECT,
+                                           information, None, None, acl, None)
+        previous = inspect(settings).GetSecurityDescriptorDacl()
+        assert any(previous.GetAce(index)[2] == users and previous.GetAce(index)[0][1] == 0
+                   for index in range(previous.GetAceCount()))
+
+    for secret in ("synthetic-new\n", "synthetic-replacement\n"):
+        rust_client.write_private_text(settings, secret)
+        descriptor = inspect(settings)
+        resulting_acl = descriptor.GetSecurityDescriptorDacl()
+        assert descriptor.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED
+        assert descriptor.GetSecurityDescriptorOwner() == user
+        assert resulting_acl.GetAceCount() == 1
+        (_, flags), mask, sid = resulting_acl.GetAce(0)
+        assert flags == 0 and mask == ntsecuritycon.FILE_ALL_ACCESS and sid == user
+        assert settings.read_text(encoding="utf-8") == secret
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL contract")
+def test_windows_credential_file_keeps_old_bytes_on_acl_failure(tmp_path: Path, monkeypatch) -> None:
+    from emule_test_harness import windows_private_file
+
+    settings = tmp_path / "credential.toml"
+    settings.write_text("synthetic-old\n", encoding="utf-8")
+
+    def fail(*_args):
+        raise PermissionError("synthetic DACL failure")
+
+    monkeypatch.setattr(windows_private_file, "_install_private_dacl", fail)
+    with pytest.raises(PermissionError, match="synthetic DACL failure"):
+        rust_client.write_private_text(settings, "synthetic-new\n")
+    assert settings.read_text(encoding="utf-8") == "synthetic-old\n"
+
+
 def test_write_rust_profile_can_preserve_consumer_auto_connect_default(tmp_path: Path) -> None:
     profile_dir = tmp_path / "profile"
 

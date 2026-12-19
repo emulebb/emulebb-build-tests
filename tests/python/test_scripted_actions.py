@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
+import sys
 import urllib.error
 from pathlib import Path
 
@@ -13,6 +15,60 @@ import pytest
 from emule_test_harness import scripted_actions as sa
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="OpenSSL 3 native MD4 path is Linux-only")
+def test_linux_md4_uses_an_isolated_legacy_provider() -> None:
+    def default_md4() -> bytes | None:
+        try:
+            return hashlib.new("md4", b"abc").digest()
+        except ValueError:
+            return None
+
+    before = default_md4()
+    sha256 = hashlib.new("sha256", b"abc").digest()
+    result = sa._linux_md4_digest(b"abc")
+    if result is None:
+        pytest.skip("System OpenSSL 3 legacy provider is unavailable")
+    assert result.hex() == "a448017aaf21d8525fc10ae87aa6729d"
+    assert sa._linux_md4_digest(b"").hex() == "31d6cfe0d16ae931b73c59d7e0c089c0"
+    for size in (55, 56, 63, 64, 65, 257):
+        payload = (bytes(range(256)) * 2)[:size]
+        assert sa._linux_md4_digest(payload) == sa._portable_md4_digest(payload)
+    assert default_md4() == before
+    assert hashlib.new("sha256", b"abc").digest() == sha256
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="OpenSSL 3 native MD4 path is Linux-only")
+def test_linux_md4_uses_python_fallback_when_openssl_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable_hash(_name):
+        raise ValueError("digest unavailable")
+
+    def unavailable_library(name):
+        assert name == "libcrypto.so.3"
+        raise OSError("library unavailable")
+
+    monkeypatch.setattr(hashlib, "new", unavailable_hash)
+    monkeypatch.setattr(ctypes, "CDLL", unavailable_library)
+    assert sa._md4_digest(b"abc").hex() == "a448017aaf21d8525fc10ae87aa6729d"
+
+
+@pytest.mark.parametrize(
+    ("length", "ed2k"),
+    [
+        (0, "31d6cfe0d16ae931b73c59d7e0c089c0"),
+        (63, "54ba4472fcd03e99cf28f90eed9f2ae0"),
+        (64, "7fc0bcb39b4dd83d7f3c8285c25e58df"),
+        (65, "18cd756704ba0d7b96ce1de99d40c7f4"),
+        (129, "85a0442c78a7b4eb58c61cd1947d5646"),
+    ],
+)
+def test_file_digests_preserve_ed2k_part_boundaries(tmp_path, monkeypatch, length, ed2k) -> None:
+    monkeypatch.setattr(sa, "ED2K_PART_SIZE", 64)
+    payload = bytes(range(length))
+    path = tmp_path / "digest-fixture"
+    path.write_bytes(payload)
+    assert sa.file_digests(path) == (length, ed2k, hashlib.sha256(payload).hexdigest())
 
 
 def test_build_ed2k_link_roundtrip() -> None:

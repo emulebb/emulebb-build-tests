@@ -123,7 +123,7 @@ def _qemu_command(accel: str, ports: tuple[int, int, int], target: Target = DEFA
     return [
         f"qemu-system-{target.cpu}", *machine, "-accel", accel,
         "-smp", "2", "-m", str(MEMORY_MIB), "-no-reboot",
-        "-display", "none", "-monitor", "none", "-serial", "stdio", *drives,
+        "-display", "none", "-vga", "none", "-monitor", "none", "-serial", "stdio", *drives,
         "-device", nic,
         "-netdev", f"user,id=lan,restrict=off,ipv6=off,net=192.0.2.0/24,host=192.0.2.2,{forwards}",
     ]

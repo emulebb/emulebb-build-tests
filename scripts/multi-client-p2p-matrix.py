@@ -196,6 +196,7 @@ def prepare_shared_ed2k_server_binary(
         paths.workspace_root,
         repo_override=args.ed2k_server_repo,
         exe_override=args.ed2k_server_exe,
+        allow_historical=not require_managed,
     )
     source_build = prepared.build.get("source_build")
     if require_managed and (
@@ -546,6 +547,9 @@ def main(argv: list[str] | None = None) -> int:
             for row in (inventory["emulebb"], inventory["mfc_oracle"])
             if needs_mfc and not row.available
         ]
+        amule = inventory["amule"]
+        if AMULE_TRANSFER_SCENARIO_ID in required_scenario_ids and not amule.available:
+            mandatory_missing.append(amule.identity.profile_id)
         if mandatory_missing:
             report["status"] = "failed"
             report["error"] = {
@@ -571,7 +575,6 @@ def main(argv: list[str] | None = None) -> int:
         ):
             scenarios.append(run_stock_emule_transfer_scenario(paths, args, stock_emule.executable))
             completed_optional_ids.add(STOCK_EMULE_TRANSFER_SCENARIO_ID)
-        amule = inventory["amule"]
         if (
             (run_all or AMULE_TRANSFER_SCENARIO_ID in selected_ids)
             and amule.available

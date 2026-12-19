@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import re
 import subprocess
 import time
@@ -186,12 +186,13 @@ def wait_for(
     interval_seconds: float,
     description: str,
     retry_exceptions: tuple[type[Exception], ...] = (Exception,),
+    extend_seconds: Callable[[], float] | None = None,
 ):
-    """Poll until non-None; callers can restrict which probe failures retry."""
+    """Poll until non-None, optionally crediting observed work against the deadline."""
 
     deadline = time.monotonic() + timeout_seconds
     last_error = None
-    while time.monotonic() <= deadline:
+    while time.monotonic() <= deadline + (extend_seconds() if extend_seconds is not None else 0):
         try:
             result = probe()
             if result is not None:
@@ -583,9 +584,8 @@ def ed2k_link_with_source(
         raise RuntimeError(f"ED2K source connect options must fit in one byte, got {connect_options}.")
     source = f"{source_ip}:{source_port}"
     if user_hash:
-        source = f"{source}:{user_hash}"
-    if connect_options is not None:
-        source = f"{source}:{connect_options}"
+        # aMule file links mark the following peer hash in the options byte.
+        source = f"{source}:{(connect_options or 0) | 0x80}:{user_hash}"
     return f"{link[:-2]}|sources,{source}|/"
 
 
@@ -599,13 +599,15 @@ def wait_for_download_completed(
     expected_sha256: str,
     expected_delivery_path: Path,
     timeout_seconds: float,
+    request_detail: Callable[[], dict] | None = None,
 ) -> dict[str, object]:
     """Require retained terminal completion and exact delivered bytes for one job."""
 
     observations: list[dict[str, object]] = []
 
     def probe() -> dict[str, object] | None:
-        data = request_json(base_url, "GET", f"/api/v1/downloads/{download_id}", api_key)
+        data = (request_json(base_url, "GET", f"/api/v1/downloads/{download_id}", api_key)
+                if request_detail is None else request_detail())
         row = dict(data)
         row["observed_at"] = round(time.time(), 3)
         delivery = data.get("delivery")
@@ -639,6 +641,7 @@ def wait_for_download_completed(
         timeout_seconds=timeout_seconds,
         interval_seconds=1.0,
         description=f"emulebb-rust download {download_id} completion",
+        **({"retry_exceptions": ()} if request_detail is not None else {}),
     )
 
 
@@ -657,6 +660,7 @@ def publish_shared_tree(
     root: Path | str,
     file_name: str,
     timeout_seconds: float = 60.0,
+    observe_pending: Callable[[], float] | None = None,
 ) -> dict[str, object]:
     """Configures one current Rust shared-directory root and returns the matched file row."""
 
@@ -676,8 +680,10 @@ def publish_shared_tree(
     from collections import deque
     from .rust_rest_contract import iter_library_files
     observations: deque[dict[str, object]] = deque(maxlen=20)
+    progress_credit = 0.0
 
     def resolve_shared_file() -> tuple[dict[str, object], dict[str, object]] | None:
+        nonlocal progress_credit
         last_page: dict[str, object] = {}
         def fetch(path: str) -> dict[str, object]:
             nonlocal last_page
@@ -695,6 +701,8 @@ def publish_shared_tree(
             if not str(detail.get("ed2kLink") or "").startswith("ed2k://|file|"):
                 raise RuntimeError(f"Rust library detail for {file_name} did not expose an ED2K link")
             return last_page, detail
+        if observe_pending is not None:
+            progress_credit = observe_pending()
         return None
 
     shared_files, shared_file = wait_for(
@@ -702,6 +710,7 @@ def publish_shared_tree(
         timeout_seconds=timeout_seconds,
         interval_seconds=1.0,
         description=f"Rust shared file {file_name}",
+        **({"extend_seconds": lambda: progress_credit, "retry_exceptions": ()} if observe_pending is not None else {}),
     )
     return {
         "directories": directories,

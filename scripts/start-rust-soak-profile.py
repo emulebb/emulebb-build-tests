@@ -161,7 +161,6 @@ def build_effective_profile(args: argparse.Namespace, env: dict[str, Path | str]
     output_root = Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"])
     lan_bind_addr = args.lan_bind_addr.strip() or str(env["X_LOCAL_IP"])
     rust_rest_base_url = f"http://{lan_bind_addr}:4731"
-    rust_api_key = "converged-soak"
     return {
         "schema": "emulebb.rust-soak-profile.describe.v1",
         "mode": "rust-diagnostics-live-profile" if args.diagnostics else "rust-regular-live-profile",
@@ -179,7 +178,6 @@ def build_effective_profile(args: argparse.Namespace, env: dict[str, Path | str]
         "rustExe": str(diagnostics_rust_exe(output_root) if args.diagnostics else regular_rust_exe(output_root)),
         "rustRest": f"{rust_rest_base_url}/api/v1",
         "rustRestBaseUrl": rust_rest_base_url,
-        "rustApiKey": rust_api_key,
         "p2pBindInterface": "hide.me",
         "p2pPorts": {"ed2kTcp": 42662, "kadUdp": 42672},
         "operatorServer": OPERATOR_SERVER,
@@ -205,7 +203,6 @@ def build_effective_profile(args: argparse.Namespace, env: dict[str, Path | str]
         ),
         "restOpenApiConformanceCommand": build_rest_conformance_command(
             rust_rest_base_url,
-            rust_api_key,
             output_root,
         ),
         "stopCommand": [
@@ -218,8 +215,8 @@ def build_effective_profile(args: argparse.Namespace, env: dict[str, Path | str]
     }
 
 
-def build_rest_conformance_command(base_url: str, api_key: str, output_root: Path) -> list[str]:
-    """Builds the already-running daemon REST/OpenAPI conformance command."""
+def build_rest_conformance_command(base_url: str, output_root: Path) -> list[str]:
+    """Describe the REST/OpenAPI command with an explicit credential placeholder."""
 
     report_path = (
         output_root
@@ -233,7 +230,7 @@ def build_rest_conformance_command(base_url: str, api_key: str, output_root: Pat
         "--base-url",
         base_url,
         "--api-key",
-        api_key,
+        "<active-profile-api-key>",
         "--rest-coverage-budget",
         "contract",
         "--json-output",

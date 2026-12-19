@@ -107,7 +107,8 @@ def _qemu_command(accel: str, *, handoff: str = "handoff.ext4", handoff_format: 
         root_drive += ",cache=unsafe"
     return [
         "qemu-system-aarch64", "-machine", f"virt,accel={accel},gic-version={gic}", "-cpu", cpu,
-        "-smp", str(cpus), "-m", "2048", "-nic", "none", "-no-reboot", "-display", "none", "-monitor", "none",
+        "-smp", str(cpus), "-m", "2048", "-nic", "none", "-no-reboot",
+        "-display", "none", "-vga", "none", "-monitor", "none",
         "-serial", "file:../arch-arm-console.log", "-kernel", "Image", "-append", append,
         "-drive", root_drive, "-device", "virtio-blk-pci,drive=root",
         "-drive", f"if=none,id=handoff,format={handoff_format},file={handoff}", "-device", "virtio-blk-pci,drive=handoff",

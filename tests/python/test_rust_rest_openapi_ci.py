@@ -695,9 +695,13 @@ def test_kad_launch_failure_retains_report_and_closes_local_peer(friend_fixture,
     monkeypatch.setattr(module.rust_rest_conformance, "load_rest_smoke_module", lambda *args: None)
     monkeypatch.setattr(module, "load_openapi_document", lambda *args: document)
     root = tmp_path / "kad-phase"
-    with pytest.raises(RuntimeError, match="Kad persistence proof failed"):
+    with pytest.raises(module.KadPersistenceError, match="Kad persistence proof failed") as failure:
         module.run_kad_persistence_phase(executable=tmp_path / "daemon", rust_repo=tmp_path / "rust",
                                          root=root, openapi_contract=tmp_path / "contract.yaml")
+    assert failure.value.evidence == {
+        "status": "failed", "stage": "initial-readiness", "errorKind": "contract",
+        "gracefulTeardown": True,
+    }
     report = json.loads((root / "report.json").read_text())
     assert report["status"] == "failed" and "Kad daemon launch failed" in report["error"]
     assert closed == [True]

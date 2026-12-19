@@ -2,12 +2,15 @@ import argparse
 import base64
 import gzip
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
+import stat
 
 import pytest
 
 from emule_test_harness import portable_guest_replay as replay
+from emule_test_harness.mechanical_guest_volume import LEASE_NAME, QEMU_CUSTODY_NAME
 
 
 @pytest.mark.parametrize(
@@ -28,6 +31,8 @@ def test_replay_uses_machine_specific_devices_and_offline_network(target, argume
     assert expected_devices <= set(command)
     assert any("fresh,,overlay" in argument for argument in command)
     assert "-no-reboot" in command
+    assert command[command.index("-display") + 1] == "none"
+    assert command[command.index("-vga") + 1] == "none"
 
 
 def test_compose_attaches_two_read_only_discs_with_restricted_uefi_boot(tmp_path):
@@ -39,6 +44,8 @@ def test_compose_attaches_two_read_only_discs_with_restricted_uefi_boot(tmp_path
     assert "scsi-cd,drive=runtime,bus=fixture-scsi.0,scsi-id=1" in command
     drives = [argument for argument in command if "media=cdrom" in argument]
     assert len(drives) == 2 and all("readonly=on" in drive and ",,image" in drive for drive in drives)
+    assert command[command.index("-display") + 1] == "none"
+    assert command[command.index("-vga") + 1] == "none"
     assert command[command.index("-nic") + 1] == f"user,restrict=on,model=virtio-net-pci,mac={replay.MAC},ipv6=off"
     assert not any("hostfwd" in option or "drive=profile" in option for option in command)
 
@@ -56,6 +63,8 @@ def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_d
     assert command[command.index("-accel") + 1] == expected_accelerator
     assert command[command.index("-cpu") + 1] == cpu
     assert command[command.index("-machine") + 1] == machine
+    assert command[command.index("-display") + 1] == "none"
+    assert command[command.index("-vga") + 1] == "none"
     assert "virtio-blk-pci,drive=profile,serial=emulebb-profile" in command
     assert "virtio-blk-pci,drive=package-return,serial=emulebb-pkg-return" in command
     assert "user,id=guest-net,restrict=on" in command
@@ -66,6 +75,380 @@ def test_freebsd_native_selects_accelerator_and_identifies_both_writable_guest_d
 def _pin(path, raw):
     path.write_bytes(raw)
     return replay.Input(path, hashlib.sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("fault", [None, "hosted", "writable", "other-volume", "wrong-package", "preflight-check"])
+def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(monkeypatch, tmp_path, fault):
+    workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    base = _pin(volume / "base.qcow2", b"base")
+    if fault != "writable":
+        base.path.chmod(stat.S_IREAD)
+    iso = _pin((tmp_path if fault == "other-volume" else volume) / "fixture.iso", b"iso")
+    qemu = _pin(output / "qemu-system-ppc64", b"qemu")
+    image = _pin(output / "qemu-img", b"qemu img")
+    source, harness = "a" * 40, "b" * 40
+    package, manifest = "c" * 64, "d" * 64
+    receipt = _pin(output / "receipt.json", json.dumps({
+        "schema": "emulebb.rust.portable-replay-media/1", "status": "verified", "target": "ppc64le",
+        "sourceSha": source, "harnessSha": harness, "packageSha256": "e" * 64 if fault == "wrong-package" else package,
+        "manifestSha256": manifest, "isoSha256": iso.digest, "smokeScope": "single-transfer",
+        "runtimeExecuted": False, "publicationEligible": False,
+    }).encode())
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true" if fault == "hosted" else "false")
+    monkeypatch.setattr(replay, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(replay, "get_workspace_output_root", lambda: output)
+    args = ["replay", "ppc64le", "--source", source, "--harness", harness, "--package", package, "--manifest", manifest,
+            "--work-dir", str(volume / "work"), "--output-dir", str(output / "run"), "--preflight"]
+    for flag, pin in (("base", base), ("iso", iso), ("qemu", qemu), ("qemu-img", image),
+                      ("local-single-transfer-receipt", receipt)):
+        args.extend((f"--{flag}", str(pin.path), pin.digest))
+    monkeypatch.setattr(replay.sys, "argv", args)
+    calls = []
+    verify = replay.Input.verify
+
+    def verify_under_lease(pin):
+        assert (volume / LEASE_NAME).is_dir()
+        return verify(pin)
+
+    def report_preflight(args, *_args, **_options):
+        assert args.preflight and (volume / LEASE_NAME).is_dir()
+        if fault == "preflight-check":
+            raise ValueError("Unreadable cold base")
+        calls.append(args.target)
+
+    monkeypatch.setattr(replay.Input, "verify", verify_under_lease)
+    monkeypatch.setattr(replay, "_run", report_preflight)
+    try:
+        if fault is None:
+            replay.main()
+            assert calls == ["ppc64le"]
+        elif fault == "preflight-check":
+            with pytest.raises(ValueError, match="Unreadable cold base"):
+                replay.main()
+            assert calls == []
+        else:
+            with pytest.raises(SystemExit):
+                replay.main()
+            assert calls == []
+        assert not (volume / LEASE_NAME).exists()
+    finally:
+        base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.parametrize("failure", ["tools", "chain", "active-guest", "create", "clean", "custody-unavailable", "no-shutdown",
+                                     "no-exit", "bad-serial", "qemu", "cold", "base", "timeout"])
+def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_proved(monkeypatch, tmp_path, failure):
+    if failure == "active-guest" and replay.os.name != "nt":
+        pytest.skip("The host-wide QEMU process guard only runs on Windows")
+    workspace, output, volume = (tmp_path / name for name in ("workspace", "output", "disk"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    base = _pin(volume / "base.qcow2", b"base")
+    base.path.chmod(stat.S_IREAD)
+    iso = _pin(volume / "fixture.iso", b"iso")
+    qemu = _pin(output / "qemu-system-i386", b"qemu")
+    image = _pin(output / "qemu-img", b"qemu img")
+    source, harness, package, manifest = "a" * 40, "b" * 40, "c" * 64, "d" * 64
+    receipt = _pin(output / "receipt.json", json.dumps({
+        "schema": "emulebb.rust.portable-replay-media/1", "status": "verified", "target": "i686",
+        "sourceSha": source, "harnessSha": harness, "packageSha256": package, "manifestSha256": manifest,
+        "isoSha256": iso.digest, "smokeScope": "single-transfer", "runtimeExecuted": False, "publicationEligible": False,
+    }).encode())
+    report = output / "runtime"
+    args = ["replay", "i686", "--source", source, "--harness", harness, "--package", package, "--manifest", manifest,
+            "--work-dir", str(volume / "work"), "--output-dir", str(report)]
+    for flag, pin in (("base", base), ("iso", iso), ("qemu", qemu), ("qemu-img", image),
+                      ("local-single-transfer-receipt", receipt)):
+        args.extend((f"--{flag}", str(pin.path), pin.digest))
+    lease = volume / LEASE_NAME
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(replay.sys, "argv", args)
+    monkeypatch.setattr(replay, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(replay, "get_workspace_output_root", lambda: output)
+    def check_chain(*_args):
+        assert lease.is_dir()
+        if failure == "chain":
+            raise ValueError("Cold base rejected")
+        return {}
+
+    def check_tools(*_args):
+        assert lease.is_dir()
+        if failure == "tools":
+            raise ValueError("QEMU tool rejected")
+
+    def check_output(*_args, **_kwargs):
+        return '"qemu-system-i386.exe","4321"' if failure == "active-guest" else ""
+
+    def create_overlay(*_args, **_kwargs):
+        assert lease.is_dir()
+        if failure == "create":
+            raise RuntimeError("Overlay creation failed after mutation began")
+
+    monkeypatch.setattr(replay, "_checked_chain", check_chain)
+    monkeypatch.setattr(replay, "_confirmed_tools", check_tools)
+    monkeypatch.setattr(replay, "_cold_check", lambda *_args: {"commandExit": 0, "check-errors": int(failure == "cold")})
+    monkeypatch.setattr(replay.subprocess, "check_output", check_output)
+    monkeypatch.setattr(replay.subprocess, "run", create_overlay)
+
+    def record_custody(owned_lease, pid, command, media):
+        assert owned_lease == lease and pid == 1234
+        assert media == [base.path, iso.path, volume / "work" / "guest.qcow2"]
+        assert "-drive" in command
+        if failure == "custody-unavailable":
+            raise RuntimeError("Cannot inspect QEMU process ownership")
+        path = lease / QEMU_CUSTODY_NAME
+        path.write_text("exact active custody", encoding="ascii")
+        return path
+
+    monkeypatch.setattr(replay, "record_windows_qemu_custody", record_custody)
+
+    class FakeProcess:
+        pid = 1234
+        returncode = int(failure == "qemu")
+
+        def __enter__(self):
+            assert lease.is_dir()
+            terminal = b"[   24.190231] emulebb-guest-probe[385]: EMULEBB_I686_ARTIFACT_PROBE_EXIT=1\n"
+            poweroff = b"[   26.804801] reboot: Power down\n"
+            (report / "guest-console.log").write_bytes(
+                (b"" if failure == "no-exit" else terminal)
+                + (terminal if failure == "bad-serial" else b"")
+                + (b"" if failure == "no-shutdown" else poweroff),
+            )
+            if failure == "base":
+                base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+                base.path.write_bytes(b"mutable base violation")
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def wait(self, timeout):
+            if failure == "timeout":
+                raise replay.subprocess.TimeoutExpired("qemu-system-i386", timeout)
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess())
+    try:
+        if failure in {"tools", "chain", "active-guest", "create"}:
+            error, message = {
+                "tools": (ValueError, "QEMU tool rejected"),
+                "chain": (ValueError, "Cold base rejected"),
+                "active-guest": (RuntimeError, "Wait for the running QEMU guest"),
+                "create": (RuntimeError, "Overlay creation failed"),
+            }[failure]
+            with pytest.raises(error, match=message):
+                replay.main()
+            assert lease.exists() is (failure == "create")
+            assert (volume / "work").exists() is (failure == "create")
+            assert not (report / "runtime-exit.json").exists()
+            return
+        clean = failure in {"clean", "custody-unavailable"}
+        recorded = replay.os.name == "nt" and failure != "custody-unavailable"
+        message = "guest failed with exit 1 and shut down cleanly" if clean else "did not complete"
+        with pytest.raises(RuntimeError, match=message):
+            replay.main()
+        outcome = json.loads((report / "runtime-exit.json").read_bytes())
+        assert outcome.get("cleanGuestFailure", False) is clean
+        assert lease.exists() is not clean
+        assert (lease / QEMU_CUSTODY_NAME).exists() is (not clean and recorded)
+        assert outcome.get("exactQemuCustodyRecorded", False) is recorded
+        assert not (report / "package-smoke.json").exists()
+    finally:
+        base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.parametrize(("target", "fault"), [
+    ("armv7", None), ("armv7", "profile"), ("armv7", "size"), ("armv7", "backing"),
+    ("riscv64", None), ("riscv64", "firmware"), ("riscv64", "signed-boot"),
+    ("armv7", "admission"), ("armv7", "admission-entrypoint"), ("armv7", "admission-scope"),
+    ("riscv64", "admission-target"),
+    ("armv7", "diagnostic"), ("armv7", "diagnostic-profile"), ("armv7", "diagnostic-scope"),
+    ("armv7", "diagnostic-storage"), ("armv7", "diagnostic-origin"), ("riscv64", "diagnostic-target"),
+    ("armv7", "overlap"), ("armv7", "overlap-scope"),
+])
+def test_local_initramfs_replay_requires_staged_profile_and_signed_boot(monkeypatch, tmp_path, target, fault):
+    workspace, output, volume = (tmp_path / name for name in ("source", "output", "disk"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    base = _pin(volume / "base.qcow2", b"base")
+    base.path.chmod(stat.S_IREAD)
+    kernel = _pin(volume / "kernel", b"kernel")
+    firmware = _pin(volume / "firmware", b"firmware") if target == "riscv64" else None
+    initrd = _pin(volume / "initrd", b"initrd")
+    source, harness, package, manifest = "a" * 40, "b" * 40, "c" * 64, "d" * 64
+    document = {
+        "schema": "emulebb.rust.portable-replay-media/1", "status": "verified", "target": target,
+        "sourceSha": source, "harnessSha": harness, "packageSha256": package, "manifestSha256": manifest,
+        "initramfsSha256": initrd.digest, "smokeScope": "single-transfer", "bootImageSha256": kernel.digest,
+        "profileDiskSha256": "e" * 64 if fault == "profile" else base.digest,
+        "profileDiskBytes": 5 if fault == "size" else 4, "signedBootReceiptSha256": "f" * 64,
+        "runtimeExecuted": False, "publicationEligible": False,
+    }
+    if fault == "signed-boot":
+        del document["signedBootReceiptSha256"]
+    admission = bool(fault and fault.startswith("admission"))
+    diagnostic = bool(fault and fault.startswith("diagnostic"))
+    overlap = bool(fault and fault.startswith("overlap"))
+    if admission and fault != "admission-scope":
+        document["smokeScope"] = replay.armv7_resource_admission.MEDIA_SCOPE
+        if fault != "admission-entrypoint":
+            document["members"] = {replay.armv7_resource_admission.GUEST_ENTRYPOINT: "a" * 64}
+    if diagnostic or overlap:
+        document.update(
+            mode="profile-preflight" if fault == "diagnostic-scope" else "full-smoke",
+            packageSmokeExecuted=False, kernelSha256=kernel.digest, smokeDependenciesReceiptSha256="f" * 64,
+            sbomSha256="a" * 64, packageOrigin="github-actions",
+            channel="stable" if fault == "diagnostic-origin" else "nightly",
+            storageKernelReceiptSha256="invalid" if fault == "diagnostic-storage" else "d" * 64,
+            profileDiskSha256="a" * 64 if fault == "diagnostic-profile" else base.digest,
+        )
+    if overlap:
+        admission_module = replay.armv7_resource_admission
+        document.update(mode=admission_module.OVERLAP_REGRESSION_MODE if fault == "overlap" else admission_module.REGRESSION_MODE,
+                        resourceBudget=admission_module.REGRESSION_BUDGET, mixedWorkloadExecuted=False)
+    if firmware:
+        document["firmwareSha256"] = "e" * 64 if fault == "firmware" else firmware.digest
+    receipt = _pin(output / "media.json", json.dumps(document).encode())
+    args = argparse.Namespace(
+        target=target, base=(base.path, base.digest), kernel=(kernel.path, kernel.digest),
+        firmware=(firmware.path, firmware.digest) if firmware else None, initrd=(initrd.path, initrd.digest),
+        work_dir=volume / "work", source=source, harness=harness, package=package, manifest=manifest,
+        local_single_transfer_receipt=None if (admission or diagnostic or overlap) else (receipt.path, receipt.digest), iso=None,
+        local_armv7_resource_admission_receipt=(receipt.path, receipt.digest) if admission else None,
+        local_armv7_diagnostic_receipt=(receipt.path, receipt.digest) if diagnostic else None,
+        local_armv7_overlap_regression_receipt=(receipt.path, receipt.digest) if overlap else None,
+        backing_file=[(base.path, base.digest)] if fault == "backing" else [],
+    )
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    try:
+        if fault and fault not in {"admission", "diagnostic", "overlap"}:
+            with pytest.raises(ValueError, match="profile disk|OpenSBI|entrypoint|scope|local ARMv7|prepared storage"):
+                replay._local_replay_volume(args, workspace, output)
+        else:
+            assert replay._local_replay_volume(args, workspace, output) == volume
+            if admission:
+                pins = {"qemu": initrd, "initrd": initrd, "kernel": kernel}
+                normal = replay._qemu_command(target, pins, volume / "overlay", output / "serial")
+                capability = replay._qemu_command(target, pins, volume / "overlay", output / "serial",
+                                                  armv7_admission=True)
+                assert "rdinit=/guest-proof" in normal[-1]
+                assert "rdinit=/qualification-inputs/armv7-resource-admission.pyz" in capability[-1]
+    finally:
+        base.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_local_replay_admits_only_its_exact_single_transfer_scope():
+    source, harness, package, manifest = "a" * 40, "b" * 40, "c" * 64, "d" * 64
+    partial = {"state": "stopped", "verifiedBytes": 9 * 1024**2}
+    asset = {"assetSha256": package, "packageManifestSha256": manifest, "appSourceRevision": source,
+             "restStatus": True, "unauthenticatedStatus": 401, "webuiAssets": 2, "gracefulShutdown": True,
+             "appChannel": "development", "localDownload": {
+                 "payload": {"sha256": "f" * 64, "sizeBytes": 12 * 1024**2},
+                 "delivery": {"state": "completed", "deliveredSha256": "f" * 64, "completedBytes": 12 * 1024**2},
+                 "retainedCompletedJob": True, "gracefulShutdowns": 3,
+                 "partialRestart": {"before": partial, "after": partial, "sameProfile": True, "sameBinary": True},
+             }}
+    report = {"sourceSha": source, "harnessSha": harness, "status": "passed", "runtimeExecution": "native",
+              "schema": "emulebb.rust.portable-single-transfer/1", "publicationEligible": False,
+              "origin": "local-development", "workflow": None, "platform": "linux-ppc64le-gnu", "results": [asset]}
+    replay._require_package_identity("ppc64le", {"harnessReport": report}, source, harness, package, manifest,
+                                     local_single_transfer=True)
+    with pytest.raises(ValueError, match="required lifecycle"):
+        replay._require_package_identity("ppc64le", report, source, harness, package, manifest)
+    asset["localDownload"]["delivery"]["deliveredSha256"] = "e" * 64
+    with pytest.raises(ValueError, match="single-transfer and restart"):
+        replay._require_package_identity("ppc64le", report, source, harness, package, manifest,
+                                         local_single_transfer=True)
+
+
+@pytest.mark.parametrize("fault", [None, "hosted-execution", "sbom", "sparse", "direct-unowned", "parallel-unowned"])
+def test_armv7_local_diagnostic_keeps_hosted_package_and_local_runtime_separate(fault):
+    media = {"packageOrigin": "github-actions", "channel": "nightly", "sbomSha256": "a" * 64}
+    asset = {
+        "appChannel": "nightly",
+        "sbomSha256": "b" * 64 if fault == "sbom" else media["sbomSha256"],
+        "portableAbi": {"sparseLargeFile": {"offsetBytes": 4096 if fault == "sparse" else 2**32 + 4096}},
+        "localDownload": {"delivery": {"deliveryOwnership": "unowned" if fault == "direct-unowned" else "owned"}},
+        "parallelDownloads": {"deliveries": [
+            {"deliveryOwnership": "unowned" if fault == "parallel-unowned" and index == 1 else "owned"}
+            for index in range(16)
+        ]},
+    }
+    report = {
+        "schema": "emulebb.rust.package-smoke/3",
+        "origin": "github-actions" if fault == "hosted-execution" else "local-development",
+        "workflow": None,
+        "results": [asset],
+    }
+    if fault is None:
+        replay._require_local_armv7_report(report, media)
+    else:
+        with pytest.raises(ValueError, match="ARMv7 local diagnostic"):
+            replay._require_local_armv7_report(report, media)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-digest", "wrong-readback", "oversize", "insecure", "existing", "hosted"])
+def test_ppc64le_base_intake_is_exact_readonly_and_does_not_overwrite(monkeypatch, tmp_path, fault):
+    workspace, output, volume = (tmp_path / name for name in ("workspace", "output", "volume"))
+    for directory in (workspace, output, volume):
+        directory.mkdir()
+    work_dir, reports = volume / "ppc64le", output / "report"
+    contents = b"pinned PPC64LE base image"
+    expected_sha = hashlib.sha512(contents).hexdigest()
+    monkeypatch.setattr(replay, "PPC64LE_BASE_SIZE", len(contents))
+    monkeypatch.setattr(replay, "PPC64LE_BASE_SHA512", expected_sha)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true" if fault == "hosted" else "false")
+    monkeypatch.setenv("EMULEBB_MECHANICAL_VOLUME_ROOT", str(volume))
+    if fault == "existing":
+        work_dir.mkdir()
+        (work_dir / replay.PPC64LE_BASE_NAME).write_bytes(b"preserved")
+    calls = []
+
+    class Response(BytesIO):
+        def geturl(self):
+            return "http://fixture.invalid/image" if fault == "insecure" else "https://fixture.invalid/image"
+
+    def open_response(url, *, timeout):
+        assert url == replay.PPC64LE_BASE_URL and timeout == 90
+        assert (volume / LEASE_NAME).is_dir()
+        calls.append(url)
+        if fault == "wrong-digest":
+            return Response(b"x" * len(contents))
+        return Response(contents + (b"x" if fault == "oversize" else b""))
+
+    monkeypatch.setattr(replay, "urlopen", open_response)
+    if fault == "wrong-readback":
+        monkeypatch.setattr(replay, "file_sha256", lambda _file: "0" * 64)
+    if fault is not None:
+        with pytest.raises(ValueError):
+            replay._intake_ppc64le_base(work_dir, reports, workspace)
+        assert not reports.exists()
+        if fault in {"existing", "hosted"}:
+            assert calls == []
+        if fault == "existing":
+            assert (work_dir / replay.PPC64LE_BASE_NAME).read_bytes() == b"preserved"
+        else:
+            assert not work_dir.exists()
+    else:
+        receipt = replay._intake_ppc64le_base(work_dir, reports, workspace)
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        archive = work_dir / data["file"]
+        try:
+            assert data["sha512"] == expected_sha and data["sha256"] == hashlib.sha256(contents).hexdigest()
+            assert data["status"] == "verified" and data["readOnly"] is True
+            assert archive.read_bytes() == contents and replay._readonly_image(archive)
+        finally:
+            archive.chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert not (volume / LEASE_NAME).exists()
 
 
 def _native_identity():

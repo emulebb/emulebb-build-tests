@@ -64,6 +64,17 @@ def test_ed2k_link_with_source_appends_plain_source_hint() -> None:
     )
 
 
+@pytest.mark.parametrize(("options", "wire_options"), [(None, 128), (0, 128), (3, 131), (7, 135)])
+def test_ed2k_link_with_identity_writes_options_before_hash(options, wire_options) -> None:
+    link = "ed2k://|file|payload.bin|4096|00112233445566778899aabbccddeeff|/"
+    peer_hash = "102132435465768798a9bacbdcedfe0f"
+
+    assert rust_local_ed2k.ed2k_link_with_source(link, "127.0.0.1", 41001, peer_hash, options) == (
+        "ed2k://|file|payload.bin|4096|00112233445566778899aabbccddeeff|"
+        f"sources,127.0.0.1:41001:{wire_options}:{peer_hash}|/"
+    )
+
+
 @pytest.mark.parametrize(
     "link",
     (

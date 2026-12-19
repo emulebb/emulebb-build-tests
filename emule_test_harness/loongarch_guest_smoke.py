@@ -63,7 +63,7 @@ def _qemu_command(args: argparse.Namespace, tools: dict[str, Input], overlay: Pa
                   nvram: Path, serial: Path) -> list[str]:
     return [
         str(tools["qemu"].path), "-machine", "virt", "-cpu", "la464", "-accel", "tcg,thread=multi", "-smp", "2", "-m", "1536",
-        "-display", "none", "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none", "-no-reboot",
+        "-display", "none", "-vga", "none", "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={_qemu_path(tools['firmware'].path)}",
         "-drive", f"if=pflash,format=raw,unit=1,file={_qemu_path(nvram)}",
         "-drive", f"file={_qemu_path(overlay)},if=none,format=qcow2,id=guest",

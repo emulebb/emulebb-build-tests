@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Literal
 
@@ -236,6 +237,16 @@ def git_head_revision(repo_root: Path) -> str | None:
     return revision if revision and re.fullmatch(r"[0-9a-f]{40}", revision) else None
 
 
+@cache
+def _official_amule_head(repo_root: Path) -> str:
+    """Resolve official aMule once for the lifetime of this test process."""
+    advertised = _git_repo_value(repo_root, "ls-remote", "--exit-code", AMULE_SOURCE_URL, "HEAD") or ""
+    revision, separator, ref = advertised.partition("\t")
+    if not separator or ref != "HEAD" or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValueError("Could not resolve official aMule upstream HEAD")
+    return revision
+
+
 def _git_repo_value(repo_root: Path, *args: str) -> str | None:
     try:
         completed = subprocess.run(
@@ -395,11 +406,9 @@ def resolve_amule_client(
             raise ValueError("aMule build receipt must identify official amule-org/amule")
         if _git_repo_value(root, "config", "--local", "--get", "remote.origin.url") != AMULE_SOURCE_URL:
             raise ValueError("aMule source checkout must use official amule-org/amule as origin")
-        selected_revision = expected_revision or _git_repo_value(
-            root, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}",
-        )
-        if not selected_revision or re.fullmatch(r"[0-9a-f]{40}", selected_revision) is None:
-            raise ValueError("aMule upstream revision is unavailable or invalid")
+        selected_revision = _official_amule_head(root)
+        if expected_revision is not None and expected_revision != selected_revision:
+            raise ValueError(f"Requested aMule revision does not match current official upstream {selected_revision}")
         # WHY: A current checkout does not prove the staged binaries were built from it.
         if receipt.get("revision") != selected_revision:
             raise ValueError(f"aMule build receipt revision does not match selected upstream {selected_revision}")

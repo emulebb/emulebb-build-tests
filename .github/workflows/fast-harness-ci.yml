@@ -2,7 +2,7 @@ name: Fast Harness CI
 
 on:
   push:
-    branches-ignore: ['stale/**']
+    branches-ignore: ['stale/**', '**-delivery']
     tags: ['**']
   pull_request:
   workflow_dispatch:

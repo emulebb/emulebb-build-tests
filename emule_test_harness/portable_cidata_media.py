@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import hashlib
+from importlib.util import find_spec
 from io import BytesIO
 import json
 import os
@@ -11,8 +13,10 @@ from pathlib import Path, PurePosixPath
 import re
 from tempfile import TemporaryDirectory
 
+from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_replay import Input
+from . import portable_i686_tools
 from .rust_local_ed2k import file_sha256
 
 
@@ -27,6 +31,17 @@ GNU_TARGETS = {
 CIDATA_TARGETS = ("ppc64le", "s390x", "i686")
 CLOUD_MEMBERS = {"meta-data", "network-config", "user-data"}
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def local_single_transfer_runner(script: bytes) -> bytes:
+    """Select the local diagnostic in an already verified guest runner."""
+    anchor = b'"--retained-package-sha256"'
+    flag = b'"--local-portable-single-transfer"'
+    if script.count(anchor) != 1 or flag in script:
+        raise ValueError("Guest runner does not have one unmodified portable package smoke invocation")
+    return script.replace(anchor, flag + b", " + anchor, 1)
+
+
 S390X_USER_DATA = """\
 #cloud-config
 users: []
@@ -62,6 +77,23 @@ I686_IDS = {
     "genericpath-module.txt": "GENERIC.TXT", "filter-proof.py": "FILTER.PY",
     "python-license.txt": "PYTHON.LIC", "inputs.json": "INPUTS.JSN",
 }
+I686_TOOL_TEMPLATE = "b11c32d6771392edcb7a011402d5ab503fc74560055191fe1b7a354642a3e1a9"
+I686_TOOL_INPUTS = "25c2630fb036c50542897f664c722c8a5bf26f77f8eb9ccf0090bbecd1cfe42a"
+
+
+def _i686_offline_tools(files: dict[str, Path], pins: dict, roots: list[Path]) -> None:
+    deps = portable_i686_tools.verified_debs(pins, *roots)
+    runner = files["runner.py"]
+    original = runner.read_bytes()
+    anchor = b"    prepare_guest(pins, work)\n"
+    preflight = (b"    from runpy import run_path\n"
+                 b'    require(sha(MEDIA / "offline-tools.py") == pins["mediaFiles"]["offline-tools.py"], "Offline tool setup changed")\n'
+                 b'    run_path(str(MEDIA / "offline-tools.py"))["prepare_offline_tools"](MEDIA, pins)\n')
+    if original.count(anchor) != 1 or preflight in original:
+        raise ValueError("The retained i686 launcher needs one unmodified tool setup call")
+    runner.write_bytes(original.replace(anchor, preflight + anchor, 1))
+    files.update({f"debs/{path.name}": path for path in deps.values()})
+    files["offline-tools.py"] = Path(portable_i686_tools.__file__)
 
 
 class _HashWriter:
@@ -108,7 +140,9 @@ def _hosted_workflow() -> dict[str, str]:
 
 
 def _archive(target: str, package: Input, manifest_sha: str, source: str,
-             hosted_workflow: dict[str, str] | None = None, channel: str = "nightly") -> tuple[dict, Input, Input]:
+             hosted_workflow: dict[str, str] | None = None, channel: str = "nightly",
+             *, armv7_builder_diagnostic: bool = False, riscv64_builder_diagnostic: bool = False,
+             signed_gnu_builder_diagnostic: bool = False) -> tuple[dict, Input, Input]:
     manifest = Input.read([str(package.path) + ".manifest.json", manifest_sha])
     data = json.loads(manifest.path.read_bytes())
     version = data["version"]
@@ -126,7 +160,16 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str,
         if (data.get("origin"), data.get("channel")) != ("local-development", "development"):
             raise ValueError("Replay package must have a local development origin and channel")
     else:
-        if (target not in {"s390x", "loong64"} or data.get("origin") != "github-actions" or data.get("channel") != channel
+        armv7_diagnostic = (armv7_builder_diagnostic and target == "armv7" and channel == "nightly"
+                            and hosted_workflow.get("repository") == "emulebb/emulebb-build")
+        riscv64_diagnostic = (riscv64_builder_diagnostic and target == "riscv64" and channel == "nightly"
+                              and hosted_workflow.get("repository") == "emulebb/emulebb-build"
+                              and (os.environ.get("GITHUB_ACTIONS") != "true" or hosted_workflow == _hosted_workflow()))
+        signed_gnu_diagnostic = (signed_gnu_builder_diagnostic and target in {"i686", "ppc64le"} and channel == "nightly"
+                                  and hosted_workflow.get("repository") == "emulebb/emulebb-build"
+                                  and (os.environ.get("GITHUB_ACTIONS") != "true" or hosted_workflow == _hosted_workflow()))
+        if ((target not in {"s390x", "loong64"} and not armv7_diagnostic and not riscv64_diagnostic and not signed_gnu_diagnostic)
+                or data.get("origin") != "github-actions" or data.get("channel") != channel
                 or data.get("workflow") != hosted_workflow
                 or not hosted_release_version(version, channel, source, hosted_workflow)):
             raise ValueError("Hosted replay requires the exact release archive from this workflow run and attempt")
@@ -217,6 +260,10 @@ def _rebind(
         meta.write_bytes(contents)
         inventory = "files"
     hashes = {name: file_sha256(path) for name, path in files.items()}
+    if target == "i686" and "offline-tools.py" in files and any(
+        hashes[f"debs/{row['file']}"] != row["sha256"] for row in pins["nativeTools"]
+    ):
+        raise ValueError("A retained i686 tool package changed during media staging")
     updated[inventory] = {name: digest for name, digest in hashes.items() if name not in CLOUD_MEMBERS}
     inputs_file = directory / "inputs.json"
     inputs_file.write_text(json.dumps(updated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -247,7 +294,15 @@ def _assemble(
             iso_directories[directory] = iso_path
         for index, (name, source) in enumerate(sorted(files.items())):
             relative = PurePosixPath(name)
-            primary = I686_IDS.get(name) if target == "i686" else f"F{index:07d}.BIN"
+            if target == "i686":
+                if name == "offline-tools.py":
+                    primary = "OFFLINE.PY"
+                elif relative.parent == PurePosixPath("debs"):
+                    primary = f"D{index:07d}.DEB"
+                else:
+                    primary = I686_IDS[name]
+            else:
+                primary = f"F{index:07d}.BIN"
             iso_path = f"{iso_directories[relative.parent]}/{primary};1"
             options = {"joliet_path": "/" + name} if use_joliet else {}
             disc.add_file(str(source), iso_path=iso_path, rr_name=relative.name, **options)
@@ -266,6 +321,19 @@ def _assemble(
         disc.close()
 
 
+def _local_cidata_volume(args: argparse.Namespace, output: Path, workspace: Path, reports: Path) -> Path:
+    """Keep a local diagnostic ISO and its staging on the selected leased disk."""
+    if find_spec("pycdlib") is None:
+        raise ValueError("Local CIDATA media requires the workspace's pinned pycdlib package")
+    package = Path(args.package[0]).resolve(strict=True)
+    sidecars = [package.with_name(package.name + ".manifest.json"),
+                package.with_name(package.name.removesuffix(".tar.zst") + ".sbom.spdx.json")]
+    inputs = [Path(item[0]) for item in (
+        args.package, args.rust_git, args.harness_git, args.template, args.template_inputs, args.contract,
+    )]
+    return local_media_volume(output, workspace, reports, [*inputs, *sidecars, *(args.i686_native_tools or ())])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=CIDATA_TARGETS)
@@ -274,7 +342,11 @@ def main() -> None:
     for flag in ("template", "template-inputs", "contract"):
         parser.add_argument(f"--{flag}", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--native-debs", type=Path, help="Pinned Ubuntu tool closure for the checked-in IBM Z template")
+    parser.add_argument("--i686-native-tools", type=Path, nargs=2, metavar=("ARCHIVES", "PERL_SUPPLEMENT"),
+                        help="Retained signed Bookworm i386 archives for a local single-transfer replay")
     parser.add_argument("--hosted-run", action="store_true", help="Require provenance from this exact GitHub Actions attempt")
+    parser.add_argument("--local-single-transfer", action="store_true",
+                        help="Select the nonpublishing restart diagnostic on PPC64LE or i686")
     parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly", help="Expected hosted release channel")
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--source-sha", required=True)
@@ -284,12 +356,20 @@ def main() -> None:
     args = parser.parse_args()
     if any(re.fullmatch(r"[a-f0-9]{40}", revision) is None for revision in (args.source_sha, args.harness_sha)):
         parser.error("Provide the exact Rust and Harness commits")
+    if args.local_single_transfer and (
+        args.target not in {"ppc64le", "i686"} or args.hosted_run or not args.contract
+        or os.environ.get("GITHUB_ACTIONS") == "true"
+    ):
+        parser.error("The single-transfer diagnostic requires local PPC64LE or i686 and the exact contract")
+    if args.i686_native_tools and (args.target != "i686" or not args.local_single_transfer or not args.template
+            or not args.template_inputs or args.template[1] != I686_TOOL_TEMPLATE or args.template_inputs[1] != I686_TOOL_INPUTS):
+        parser.error("Offline i686 tools require the local single-transfer replay and its exact retained tool template")
     fresh_s390x = args.target == "s390x" and args.native_debs is not None and args.contract is not None
     retained = args.template is not None and args.template_inputs is not None
     if fresh_s390x:
         if args.template or args.template_inputs:
             parser.error("Use either the checked-in IBM Z fixture or a retained template")
-    elif not retained or args.native_debs or args.contract or args.hosted_run:
+    elif not retained or args.native_debs or (args.contract and not args.local_single_transfer) or args.hosted_run:
         parser.error("Provide the pinned retained template and its inputs, or the IBM Z native DEBs and pinned contract")
     output, receipt = args.output.resolve(), args.receipt.resolve()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
@@ -297,10 +377,22 @@ def main() -> None:
     if (output.suffix != ".iso" or output.is_relative_to(workspace) or not receipt.is_relative_to(reports)
             or output == receipt or any(path.exists() or not path.parent.is_dir() for path in (output, receipt))):
         parser.error("Use a fresh ISO outside sources and a fresh receipt under the workspace output root")
-    package, rust_git, harness_git = Input.read(args.package), Input.read(args.rust_git), Input.read(args.harness_git)
-    workflow = _hosted_workflow() if args.hosted_run else None
     if args.channel == "stable" and not args.hosted_run:
         parser.error("Stable portable replay requires the exact hosted release workflow")
+    try:
+        volume = _local_cidata_volume(args, output, workspace, reports) if args.local_single_transfer else None
+        with mechanical_volume_lease(volume) if volume is not None else nullcontext():
+            _prepare_media(args, output, receipt, fresh_s390x)
+    except (OSError, RuntimeError, ValueError) as error:
+        if not args.local_single_transfer:
+            raise
+        parser.error(str(error))
+    print(receipt)
+
+
+def _prepare_media(args: argparse.Namespace, output: Path, receipt: Path, fresh_s390x: bool) -> None:
+    package, rust_git, harness_git = Input.read(args.package), Input.read(args.rust_git), Input.read(args.harness_git)
+    workflow = _hosted_workflow() if args.hosted_run else None
     archive, manifest, sbom = _archive(args.target, package, args.manifest_sha256, args.source_sha, workflow, args.channel)
     with TemporaryDirectory(dir=output.parent, prefix="portable-replay-") as scratch:
         directory = Path(scratch)
@@ -315,6 +407,16 @@ def main() -> None:
             pins = json.loads(inputs)
             files = _extract_template(template.path, args.target, pins, inputs, directory)
             template_identity = {"templateSha256": template.digest}
+        if args.local_single_transfer:
+            launcher = files["runner.py" if args.target == "i686" else "run-package.py"]
+            launcher.write_bytes(local_single_transfer_runner(launcher.read_bytes()))
+            contract = Input.read(args.contract)
+            files["contract.yaml"] = contract.path
+            pins.update(toolingSha=archive["source"]["emulebbTooling"]["commit"], openApiSha256=contract.digest)
+            template_identity.update(smokeScope="single-transfer", openApiSha256=contract.digest)
+        if args.i686_native_tools:
+            _i686_offline_tools(files, pins, args.i686_native_tools)
+            template_identity["offlineTools"] = "debian-bookworm-i386"
         hashes = _rebind(args.target, files, pins, package, manifest, sbom, rust_git, harness_git,
                          source=args.source_sha, harness=args.harness_sha, archive=archive, directory=directory)
         staged = directory / "fixture.iso"
@@ -328,7 +430,6 @@ def main() -> None:
                    "members": hashes, "runtimeExecuted": False, "publicationEligible": False},
                   stream, indent=2, sort_keys=True)
         stream.write("\n")
-    print(receipt)
 
 
 if __name__ == "__main__":

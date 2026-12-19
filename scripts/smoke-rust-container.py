@@ -56,6 +56,31 @@ def docker(*arguments: str, check: bool = True, input: str | None = None, env: d
     )
 
 
+def verify_daemon_shutdown(container: str, *, require_completion: bool) -> dict[str, object]:
+    """Check daemon tracing after the s6 wrapper has stopped."""
+    exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
+    if exit_code != "0":
+        raise RuntimeError(f"Image did not stop gracefully: exit {exit_code}")
+    logs = docker("logs", "--tail", "256", container)
+    lines = (logs.stdout + "\n" + logs.stderr).splitlines()
+    if any(message in line for line in lines for message in (
+        "graceful network teardown timed out", "graceful network teardown failed", "daemon terminated with an error",
+    )):
+        raise RuntimeError("The daemon reported a shutdown failure before the container stopped")
+    start = next((index for index, line in enumerate(lines) if line.endswith("running graceful network teardown")), None)
+    if start is None:
+        raise RuntimeError("The stopped container has no daemon teardown start marker")
+    completed = any(line.endswith("daemon shutdown completed") for line in lines[start + 1:])
+    sigterm = any(
+        line.endswith("shutdown requested via SIGTERM")
+        or ("shutdown requested via process signal" in line and re.search(r'\bsignal="?SIGTERM"?(?:\s|$)', line))
+        for line in lines[:start]
+    )
+    if require_completion and not (sigterm and completed):
+        raise RuntimeError("The stopped container must prove daemon SIGTERM handling and completed teardown")
+    return {"containerExit": 0, "teardownStarted": True, "teardownCompleted": completed, "sigtermObserved": sigterm}
+
+
 def verify_listener_health(container: str) -> dict[str, bool]:
     """Exercise the image's real health helper against missing and stale receipts."""
     helper = "/usr/local/bin/emulebb-rust-healthcheck"
@@ -257,7 +282,7 @@ def debian_runtime(container: str, architecture: str) -> dict:
 
 def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None,
                    expected_source: str | None = None, expected_channel: str | None = None,
-                   expected_version: str | None = None) -> dict[str, object]:
+                   expected_version: str | None = None, require_shutdown_completion: bool = False) -> dict[str, object]:
     architecture = platform.removeprefix("linux/")
     run_id = run_id or uuid4().hex
     container = f"emulebb-rust-image-smoke-{architecture}-{run_id}"
@@ -346,9 +371,7 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
         app = authenticated_app(container, architecture, expected_source=expected_source,
                                 expected_channel=expected_channel, expected_version=expected_version)
         docker("stop", "--time", "30", container)
-        exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
-        if exit_code != "0":
-            raise RuntimeError(f"Image did not stop gracefully: exit {exit_code}")
+        shutdown = verify_daemon_shutdown(container, require_completion=require_shutdown_completion)
         return {
             "platform": platform,
             "imageVariant": variant, "osPackageArchitecture": actual_architecture,
@@ -358,6 +381,7 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             "networkFixture": "saved-eth0-interface-before-s6",
             "imageManifestDigest": actual_manifest, "imageConfigDigest": expected_identity["configDigest"],
             "unauthenticatedStatus": 401, **app, "restAuthentication": True, "gracefulShutdown": True,
+            "daemonShutdown": shutdown,
             "networkIsolation": "internal-bridge", "dns": "loopback-only",
             "listenerReceiptHealth": listener_health, **runtime,
         }
@@ -683,7 +707,7 @@ def _nas_finish_transfer(runtime: dict, download_id: str, ed2k_hash: str, digest
 def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
                   version: str, scratch_root: Path, report: dict, *, plain: bool = False,
                   test_image: str | None = None, expected_source: str | None = None,
-                  expected_channel: str | None = None) -> None:
+                  expected_channel: str | None = None, require_shutdown_completion: bool = False) -> None:
     """Run the direct or NAS bundle through the same native Compose lifecycle fixture."""
     architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(host_platform.machine())
     if (host_platform.system() != "Linux" or platform != f"linux/{architecture}"
@@ -864,10 +888,9 @@ def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platf
             _nas_finish_transfer(replaced, download_id, ed2k_hash, seed_digest)
             report["transferResume"]["exactDeliveryVerified"] = True
             compose("stop", "--timeout", "30", NAS_SERVICE, NAS_SEEDER)
-            if docker("inspect", "--format", "{{.State.ExitCode}}", replaced["containerId"]).stdout.strip() != "0":
-                raise RuntimeError("NAS daemon did not shut down gracefully")
+            shutdown = verify_daemon_shutdown(replaced["containerId"], require_completion=require_shutdown_completion)
             report.update({"started": first, "restarted": restarted, "replaced": replaced, "mountOwnership": NAS_IDENTITY,
-                           "persistentProfileAndData": True, "gracefulShutdown": True})
+                           "persistentProfileAndData": True, "gracefulShutdown": True, "daemonShutdown": shutdown})
             if plain:
                 report["persistentNamedVolumes"] = True
         finally:
@@ -918,6 +941,8 @@ def main() -> int:
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
     parser.add_argument("--report-path", type=Path)
+    parser.add_argument("--require-daemon-shutdown-completion", action="store_true",
+                        help="Require exact-candidate SIGTERM and a successful daemon teardown marker")
     parser.add_argument("--run-id", default=uuid4().hex, help="Owner token for orchestration cleanup.")
     args = parser.parse_args()
     if not args.nas_compose and (args.nas_share or args.nas_test_image or args.nas_expected_source_sha):
@@ -942,7 +967,8 @@ def main() -> int:
         try:
             smoke_compose(args.plain_compose or args.nas_compose, args.nas_share, args.image, args.platform[0],
                           args.release_version, args.scratch_root, report, plain=plain, test_image=test_image,
-                          expected_source=expected_source, expected_channel=args.expected_channel)
+                          expected_source=expected_source, expected_channel=args.expected_channel,
+                          require_shutdown_completion=args.require_daemon_shutdown_completion)
             report["status"] = "passed"
         except Exception as error:
             report["error"] = str(error)
@@ -983,6 +1009,7 @@ def main() -> int:
             report["platforms"].append(smoke_platform(
                 args.image, platform, identities[platform], run_id=args.run_id, expected_version=args.release_version,
                 expected_channel=args.expected_channel, expected_source=args.expected_source_sha,
+                require_shutdown_completion=args.require_daemon_shutdown_completion,
             ))
         report["status"] = "passed"
     except Exception as error:

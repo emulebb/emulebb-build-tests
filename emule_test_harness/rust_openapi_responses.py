@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +14,23 @@ from jsonschema.validators import extend
 from emule_test_harness.rust_openapi_yaml import read_openapi_yaml
 from emule_test_harness.workspace_layout import resolve_rust_openapi_contract
 
-OPENAPI_CONTRACT_PATH = resolve_rust_openapi_contract()
 JSON_MEDIA_TYPE = "application/json"
+
+
+@cache
+def _default_contract_path() -> Path:
+    # A caller with an explicit contract need not resolve workspace companions.
+    return resolve_rust_openapi_contract()
+
+
+if os.environ.get("EMULEBB_REST_OPENAPI_CONTRACT_PATH"):
+    OPENAPI_CONTRACT_PATH = _default_contract_path()
+
+
+def __getattr__(name: str) -> object:
+    if name == "OPENAPI_CONTRACT_PATH":
+        return _default_contract_path()
+    raise AttributeError(name)
 
 
 def _max_utf8_bytes(_validator, maximum, value, _schema):
@@ -60,16 +77,17 @@ _NativeContractValidator = extend(jsonschema.Draft202012Validator, {
 })
 
 
-def load_openapi_document(openapi_path: Path = OPENAPI_CONTRACT_PATH) -> dict[str, Any]:
+def load_openapi_document(openapi_path: Path | None = None) -> dict[str, Any]:
     """Loads the OpenAPI document with the harness-pinned YAML parser."""
 
-    document = read_openapi_yaml(openapi_path)
+    path = openapi_path if openapi_path is not None else _default_contract_path()
+    document = read_openapi_yaml(path)
     if not isinstance(document, dict):
-        raise RuntimeError(f"OpenAPI document is not an object: {openapi_path}")
+        raise RuntimeError(f"OpenAPI document is not an object: {path}")
     return document
 
 
-def get_openapi_response_schema(response_name: str, openapi_path: Path = OPENAPI_CONTRACT_PATH) -> dict[str, Any]:
+def get_openapi_response_schema(response_name: str, openapi_path: Path | None = None) -> dict[str, Any]:
     """Returns the JSON schema for one named OpenAPI response component."""
 
     document = load_openapi_document(openapi_path)
@@ -81,7 +99,7 @@ def get_openapi_operation_response_schema(
     method: str,
     path: str,
     status: int | str,
-    openapi_path: Path = OPENAPI_CONTRACT_PATH,
+    openapi_path: Path | None = None,
 ) -> dict[str, Any]:
     """Returns the JSON schema for one operation/status response."""
 
@@ -93,7 +111,7 @@ def get_openapi_operation_response_schema(
 def validate_openapi_response_payload(
     response_name: str,
     payload: object,
-    openapi_path: Path = OPENAPI_CONTRACT_PATH,
+    openapi_path: Path | None = None,
 ) -> None:
     """Validates one REST response payload against its OpenAPI response schema."""
 
@@ -107,7 +125,7 @@ def validate_openapi_operation_response_payload(
     path: str,
     status: int | str,
     payload: object,
-    openapi_path: Path = OPENAPI_CONTRACT_PATH,
+    openapi_path: Path | None = None,
 ) -> None:
     """Validates one REST response payload against its operation/status OpenAPI schema."""
 
@@ -124,7 +142,7 @@ def validate_openapi_operation_response_payload(
 def validate_openapi_schema_component_payload(
     component_name: str,
     payload: object,
-    openapi_path: Path = OPENAPI_CONTRACT_PATH,
+    openapi_path: Path | None = None,
 ) -> None:
     """Validates a payload against one named OpenAPI schema component."""
 

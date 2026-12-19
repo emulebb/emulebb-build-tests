@@ -6,6 +6,46 @@ import os
 from pathlib import Path
 
 
+_MAX_MEMORY_SAMPLE_BYTES = 16 * 1024
+_MEMORY_COUNTERS = {
+    "memory.stat": {"anon", "file", "kernel", "file_dirty", "file_writeback", "slab", "slab_reclaimable"},
+    "memory.events": {"max", "oom", "oom_kill", "oom_group_kill"},
+}
+CPU_THROTTLE_COUNTERS = ("nr_periods", "nr_throttled", "throttled_usec")
+
+
+def _read_memory_sample(path: Path) -> str:
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(_MAX_MEMORY_SAMPLE_BYTES + 1)
+        if len(data) <= _MAX_MEMORY_SAMPLE_BYTES:
+            return data.decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def sample_memory_pressure(*, root: Path = Path("/sys/fs/cgroup")) -> dict[str, int | dict[str, int]]:
+    """Read only selected counters from an already admitted campaign cgroup."""
+    sample = {}
+    for filename in ("memory.current", "memory.peak"):
+        value = _read_memory_sample(root / filename)
+        if value.isdecimal() and len(value) <= 20 and int(value) < 2**64:
+            sample[filename] = int(value)
+    for filename, allowed in _MEMORY_COUNTERS.items():
+        counters = {}
+        for line in _read_memory_sample(root / filename).splitlines():
+            fields = line.split()
+            if len(fields) != 2 or fields[0] not in allowed:
+                continue
+            name, value = fields
+            if value.isdecimal() and len(value) <= 20 and int(value) < 2**64:
+                counters[name] = int(value)
+        if counters:
+            sample[filename] = counters
+    return sample
+
+
 def _number(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -40,7 +80,7 @@ def sample_budget(*, root: Path = Path("/sys/fs/cgroup"),
         raise ValueError("cgroup CPU period must be positive")
     identity = root.stat()
     events = _counters(root / "memory.events")
-    return {
+    sample = {
         "scope": "campaign-process-tree",
         "scopeIdentity": [identity.st_dev, identity.st_ino],
         "memoryMaxBytes": _limit((root / "memory.max").read_text(encoding="ascii").strip()),
@@ -50,6 +90,10 @@ def sample_budget(*, root: Path = Path("/sys/fs/cgroup"),
         "oom": events["oom"], "oomKill": events["oom_kill"],
         "oomGroupKill": events["oom_group_kill"],
     }
+    if (root / "cpu.stat").is_file():
+        cpu = _counters(root / "cpu.stat")
+        sample["cpuThrottling"] = {key: cpu[key] for key in CPU_THROTTLE_COUNTERS if key in cpu}
+    return sample
 
 
 def matches_target(value: dict, memory_bytes: int, *, cpus: int = 1) -> bool:
@@ -69,6 +113,12 @@ def finish_report(
     try:
         after = sample_budget()
         evidence["after"] = after
+        if after is not None and "cpuThrottling" in before and "cpuThrottling" in after:
+            evidence["cpuThrottlingDelta"] = {
+                key: after["cpuThrottling"][key] - before["cpuThrottling"][key]
+                for key in CPU_THROTTLE_COUNTERS
+                if key in before["cpuThrottling"] and key in after["cpuThrottling"]
+            }
         limit_fields = ("memoryMaxBytes", "swapMaxBytes", "cpuQuotaMicros", "cpuPeriodMicros")
         checks = {
             "sameScope": after is not None and before["scopeIdentity"] == after["scopeIdentity"],

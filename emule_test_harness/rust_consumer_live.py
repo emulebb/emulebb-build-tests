@@ -268,6 +268,7 @@ def _assert_port_available(port: int, *, udp: bool = False) -> None:
         if os.name == "nt":
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
+            # WHY: Detect conflicts on every interface before launch. This probe never listens or receives.
             probe.bind(("0.0.0.0", port))
         except OSError as exc:
             protocol = "UDP" if udp else "TCP"

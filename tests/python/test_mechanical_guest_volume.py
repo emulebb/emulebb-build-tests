@@ -1,5 +1,12 @@
+from contextlib import nullcontext
+import json
+import os
+import sys
+from types import SimpleNamespace
+
 import pytest
 
+from emule_test_harness import mechanical_guest_volume as guest_volume
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, VOLUME_ROOT_ENV, configured_volume
 from emule_test_harness.mechanical_guest_volume import local_or_hosted_disk_lease, mechanical_volume_lease
 
@@ -52,3 +59,59 @@ def test_local_loongarch_contends_with_windows_across_output_roots(monkeypatch, 
     with pytest.raises(ValueError, match="selected mechanical volume"):
         with local_or_hosted_disk_lease(output, workspace, output / "vm"):
             pytest.fail("Local guest bypassed the mechanical volume")
+
+
+@pytest.mark.parametrize("fault", (None, "foreign-root", "foreign-disk", "unknown-process"))
+def test_qemu_custody_requires_live_attribution_and_complete_same_disk_media(monkeypatch, tmp_path, fault):
+    volume = tmp_path / "disk-a"
+    volume.mkdir()
+    overlay = volume / "overlay.qcow2"
+    backing = (tmp_path if fault == "foreign-root" else volume) / "base.qcow2"
+    overlay.touch()
+    backing.touch()
+    monkeypatch.setattr(guest_volume, "os", SimpleNamespace(name="nt", getpid=lambda: 100,
+                                                           fsync=os.fsync, link=os.link))
+    monkeypatch.setattr(guest_volume, "_windows_volume_identity", lambda path, **options: (
+        "", "volume-a", 3 if fault == "foreign-disk" and path == backing else 2,
+    ))
+    command = [str(tmp_path / "qemu-system-arm.exe"), "-drive", str(overlay)]
+    monkeypatch.setattr(guest_volume, "_windows_qemu_identity",
+                        lambda pid, argv: None if fault == "unknown-process" else (2.0, 1.0))
+    with mechanical_volume_lease(volume) as lease:
+        path = guest_volume.record_windows_qemu_custody(lease, 200, command, [overlay, backing])
+        if fault:
+            assert path is None and list(lease.iterdir()) == []
+        else:
+            assert path == lease / guest_volume.QEMU_CUSTODY_NAME
+            saved = path.read_bytes()
+            receipt = json.loads(saved)
+            assert receipt["processCreatedAt"] == 2.0 and receipt["ownerCreatedAt"] == 1.0
+            assert receipt["pid"] == 200 and receipt["ownerPid"] == 100
+            assert receipt["diskNumber"] == 2 and receipt["volumeId"] == "volume-a"
+            assert receipt["mediaPaths"] == list(map(str, sorted([overlay, backing])))
+            with pytest.raises(FileExistsError):
+                guest_volume.record_windows_qemu_custody(lease, 201, command, [overlay])
+            assert path.read_bytes() == saved
+            path.unlink()
+    assert not lease.exists()
+
+
+@pytest.mark.parametrize("fault", (None, "executable", "argv", "parent", "reused"))
+def test_qemu_custody_authenticates_only_the_exact_live_child(monkeypatch, tmp_path, fault):
+    qemu = tmp_path / "qemu-system-arm.exe"
+    other = tmp_path / "qemu-system-i386.exe"
+    qemu.touch()
+    other.touch()
+    parent = os.getpid()
+    command = [str(qemu), "-nic", "none"]
+    child = SimpleNamespace(
+        oneshot=nullcontext, create_time=lambda: 2.0, ppid=lambda: parent - int(fault == "parent"),
+        exe=lambda: str(other if fault == "executable" else qemu),
+        cmdline=lambda: [str(qemu), "-nic", "user" if fault == "argv" else "none"],
+        is_running=lambda: fault != "reused",
+    )
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        Process=lambda pid: SimpleNamespace(create_time=lambda: 1.0) if pid == parent else child,
+        Error=RuntimeError,
+    ))
+    assert guest_volume._windows_qemu_identity(parent + 1, command) == (None if fault else (2.0, 1.0))

@@ -82,7 +82,7 @@ SUITE_NAME = "deterministic-two-client-transfer"
 API_KEY = "deterministic-two-client-transfer-key"
 DEFAULT_FIXTURE_SIZE_BYTES = 132 * 1024 * 1024
 DEFAULT_SERVER_PROTOCOL_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
-WIRE_IDENTITY_NICKNAME = "https://emulebb.github.io"
+WIRE_IDENTITY_NICKNAME = "https://emulebb.org"
 LEGACY_OFFER_CATALOG_COUNT = 1_000
 LEGACY_OFFER_BATCH_COUNTS = [200, 150]
 LEGACY_OFFER_SOFT_LIMIT = sum(LEGACY_OFFER_BATCH_COUNTS)
@@ -4422,6 +4422,17 @@ def main(argv: list[str] | None = None) -> int:
             observe_native_server_size_boundary(paths, args, profile_seed_dir, p2p_address, report["checks"])
             report["status"] = "passed"
             return 0
+        amule_availability = None
+        if args.client2_identity == "amule":
+            current_phase = "verify_amule_source"
+            amule_availability = resolve_client2_availability(
+                paths.workspace_root, args.configuration, args.client2_app_exe,
+                args.client2_identity, args.client2_control_exe,
+                amule_revision=args.amule_revision,
+                amule_require_gui=verify_amule_browse and verify_reverse_browse,
+            )
+            if not amule_availability.available:
+                raise RuntimeError(f"Could not verify the aMule reference client: {amule_availability.reason}")
         if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback:
             if args.p2p_bind_interface_name or args.p2p_bind_interface_address:
                 raise ValueError(
@@ -4531,6 +4542,7 @@ def main(argv: list[str] | None = None) -> int:
             windows_client_address=server_connect_address,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
+            allow_historical=args.client2_identity == "stock_emule",
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
@@ -5039,7 +5051,7 @@ def main(argv: list[str] | None = None) -> int:
                 [],
                 client2_identity.profile_id,
             )
-        client2_availability = resolve_client2_availability(
+        client2_availability = amule_availability or resolve_client2_availability(
             paths.workspace_root,
             args.configuration,
             args.client2_app_exe,
