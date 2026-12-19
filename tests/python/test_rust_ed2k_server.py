@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import uuid
+from contextlib import nullcontext
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -594,14 +595,19 @@ def test_stop_process_signals_wsl_pid_even_after_proxy_exit(monkeypatch, tmp_pat
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("windows_client_address", "expected_client_address"),
-    [(None, "172.20.0.2"), ("192.0.2.10", "192.0.2.10")],
+    ("windows_client_address", "expected_client_address", "tcp_reachable"),
+    [
+        (None, "172.20.0.2", True),
+        ("192.0.2.10", "192.0.2.10", True),
+        ("192.0.2.10", "192.0.2.10", False),
+    ],
 )
 def test_rust_server_launches_wsl_with_selected_connect_address(
     monkeypatch,
     tmp_path: Path,
     windows_client_address: str | None,
     expected_client_address: str,
+    tcp_reachable: bool,
 ) -> None:
     server_exe = tmp_path / "tools" / "ed2k-server"
     server_exe.parent.mkdir(parents=True)
@@ -628,17 +634,33 @@ def test_rust_server_launches_wsl_with_selected_connect_address(
         lambda base_url, _process, timeout: {"ok": True, "data": {"base_url": base_url, "timeout": timeout}},
     )
 
-    launch = rust_ed2k.launch_server(
-        workspace_root=tmp_path / "workspace",
-        server_dir=tmp_path / "run",
-        ed2k_port=4661,
-        admin_port=8080,
-        admin_secret="unused",
-        admin_address="192.0.2.10",
-        ed2k_address="192.0.2.10",
-        windows_client_address=windows_client_address,
-        unindexed_fixture_hashes=("00112233445566778899AABBCCDDEEFF",),
+    def check_tcp(address, *, timeout):
+        assert address == (expected_client_address, 4661)
+        assert timeout == 3
+        if not tcp_reachable:
+            raise ConnectionRefusedError("test peer endpoint is unreachable")
+        return nullcontext()
+
+    monkeypatch.setattr(rust_ed2k.socket, "create_connection", check_tcp)
+    readiness = nullcontext() if tcp_reachable else pytest.raises(
+        RuntimeError,
+        match=rf"Windows cannot reach the selected eD2K TCP endpoint {expected_client_address}:4661",
     )
+    with readiness:
+        launch = rust_ed2k.launch_server(
+            workspace_root=tmp_path / "workspace",
+            server_dir=tmp_path / "run",
+            ed2k_port=4661,
+            admin_port=8080,
+            admin_secret="unused",
+            admin_address="192.0.2.10",
+            ed2k_address="192.0.2.10",
+            windows_client_address=windows_client_address,
+            unindexed_fixture_hashes=("00112233445566778899AABBCCDDEEFF",),
+        )
+    if not tcp_reachable:
+        assert process.terminated
+        return
 
     assert launch.ed2k_host == expected_client_address
     assert launch.ed2k_port == 4661
@@ -670,6 +692,7 @@ def test_rust_server_launch_uses_explicit_advertised_hairpin_address(
         "wait_for_admin_health",
         lambda *_args, **_kwargs: {"ok": True},
     )
+    monkeypatch.setattr(rust_ed2k.socket, "create_connection", lambda *_args, **_kwargs: nullcontext())
 
     launch = rust_ed2k.launch_server(
         workspace_root=tmp_path / "workspace",
