@@ -425,6 +425,66 @@ def test_openbsd_first_boot_deadline_for_selected_mode(tmp_path, monkeypatch, ar
                                              toolchain=toolchain, compile_probe=probe)
 
 
+@pytest.fixture
+def stable_openbsd_release(monkeypatch):
+    for key, value in {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "RUNNER_ENVIRONMENT": "self-hosted",
+        "GITHUB_REPOSITORY": "emulebb/emulebb-rust", "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": "a" * 40,
+        "GITHUB_WORKFLOW_REF": "emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+
+@pytest.mark.parametrize("case", ["stable", "above-cap", "hosted", "topic", "other-caller", "schedule", "wrong-source",
+                                  "development", "manifest-pin", "inventory-pin", "probe", "replay", "local", "x64"])
+def test_openbsd_trusted_release_budget_requires_an_exact_stable_source(tmp_path, monkeypatch, stable_openbsd_release, case):
+    pytest.importorskip("pycdlib")
+    from emule_test_harness.portable_cidata_media import _assemble
+
+    if case == "hosted":
+        monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    if case == "topic":
+        monkeypatch.setenv("GITHUB_REF", "refs/heads/feature/test")
+    if case == "other-caller":
+        monkeypatch.setenv("GITHUB_WORKFLOW_REF", "emulebb/emulebb-rust/.github/workflows/nightly.yml@refs/heads/main")
+    if case == "schedule":
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    source_manifest = tmp_path / "source-bundle.json"
+    source_manifest.write_text(json.dumps({
+        "schema": "emulebb.rust.bsd-source-bundle/1", "status": "passed", "sourceDirty": False,
+        "channel": "development" if case == "development" else "stable", "version": "0.1.1",
+        "source": {"emulebbRust": {"commit": "b" * 40 if case == "wrong-source" else "a" * 40}},
+        "bundle": {"sha256": "c" * 64},
+    }), encoding="utf-8")
+    manifest_hash = hashlib.sha256(source_manifest.read_bytes()).hexdigest()
+    inventory = tmp_path / "build-inputs.sha256"
+    inventory.write_bytes(f"{'0' * 64 if case == 'manifest-pin' else manifest_hash}  source-bundle.json\n".encode())
+    files = {path.name: path for path in (source_manifest, inventory)}
+    hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
+    iso = tmp_path / "test.iso"
+    _assemble(iso, "openbsd-arm64", files, hashes, volume="EMULEBSD")
+    pin = Input(iso, hashlib.sha256(iso.read_bytes()).hexdigest())
+    receipt = {"schema": "emulebb.openbsd.toolchain-media/1", "status": "sealed", "platform": "openbsd-arm64",
+               "isoSha256": pin.digest, "inputsSha256": "d" * 64,
+               "sourceInputsSha256": "0" * 64 if case == "inventory-pin" else hashes[inventory.name],
+               "sourceBundleSha256": "c" * 64, "sourceSha": "a" * 40, "version": "0.1.1", "buildPackages": ["build-input"]}
+    if case == "replay":
+        receipt["replayPackage"] = {}
+    def stop_at_overlay(*args, **kwargs):
+        raise OSError("overlay creation reached")
+
+    monkeypatch.setattr(openbsd_installer.subprocess, "run", stop_at_overlay)
+    kwargs = dict(architecture="x64" if case == "x64" else "arm64", deadline_seconds=32_400 + (case == "above-cap"),
+                  toolchain=(pin, receipt), compile_probe=3 if case == "probe" else None, trusted_release_budget=True,
+                  local_compile_progress=case == "local")
+    if case == "stable":
+        with pytest.raises(OSError, match="overlay creation reached"):
+            openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, **kwargs)
+    else:
+        with pytest.raises(ValueError, match="Trusted|Local compile progress|bounded OpenBSD first boot|Retained OpenBSD"):
+            openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, **kwargs)
+
+
 def test_openbsd_media_releases_the_lease_when_its_iso_library_is_missing(tmp_path, monkeypatch, capsys):
     volume = tmp_path / "guest-volume"
     volume.mkdir()

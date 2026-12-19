@@ -545,11 +545,66 @@ def _verify_replay_transfer(runtime: dict) -> None:
         raise ValueError("OpenBSD replay did not prove the retained transfer and same-profile restart")
 
 
+def _admit_trusted_release_budget(input_cd: Input, receipt: dict) -> None:
+    """Prove the extra guest time belongs to the protected release and its sealed Stable source."""
+    expected = {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "RUNNER_ENVIRONMENT": "self-hosted",
+        "GITHUB_REPOSITORY": "emulebb/emulebb-rust", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_WORKFLOW_REF": "emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main",
+    }
+    source = os.environ.get("GITHUB_SHA", "")
+    if (any(os.environ.get(key) != value for key, value in expected.items())
+            or re.fullmatch(r"[a-f0-9]{40}", source) is None or receipt.get("sourceSha") != source):
+        raise ValueError("Trusted OpenBSD release budget requires the exact protected self-hosted Actions release")
+    _admit_toolchain_media(input_cd, receipt, "arm64")
+    version = receipt.get("version", "")
+    if re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) is None:
+        raise ValueError("Trusted OpenBSD release budget requires a numbered Stable release")
+
+    from pycdlib import PyCdlib
+    from pycdlib.pycdlibexception import PyCdlibException
+
+    # A numbered version alone can identify a development build. Bind the Stable
+    # channel to the source manifest sealed inside the already verified ISO.
+    disc = PyCdlib()
+
+    def read_member(name: str, limit: int) -> bytes:
+        record = disc.get_record(rr_path=name)
+        if record.is_dir() or not 0 < record.data_length <= limit:
+            raise ValueError("Trusted OpenBSD release requires bounded sealed source metadata")
+        data = BytesIO()
+        disc.get_file_from_iso_fp(data, rr_path=name)
+        return data.getvalue()
+
+    try:
+        disc.open(str(input_cd.path))
+        try:
+            inputs = read_member("/build-inputs.sha256", 16 * 1024)
+            manifest = read_member("/source-bundle.json", 32 * 1024**2)
+        finally:
+            disc.close()
+    except PyCdlibException as error:
+        raise ValueError("Trusted OpenBSD release ISO lacks its sealed source metadata") from error
+    manifest_digest = hashlib.sha256(manifest).hexdigest().encode("ascii")
+    manifest_pins = [line for line in inputs.splitlines() if line.endswith(b"  source-bundle.json")]
+    if (hashlib.sha256(inputs).hexdigest() != receipt["sourceInputsSha256"]
+            or manifest_pins != [manifest_digest + b"  source-bundle.json"]):
+        raise ValueError("Trusted OpenBSD release source manifest differs from its sealed pins")
+    selected = _object(manifest)
+    sources, bundle = selected.get("source"), selected.get("bundle")
+    rust = sources.get("emulebbRust") if isinstance(sources, dict) else None
+    if ((selected.get("schema"), selected.get("status"), selected.get("channel"), selected.get("version")) != (
+            "emulebb.rust.bsd-source-bundle/1", "passed", "stable", version)
+            or selected.get("sourceDirty") is not False or not isinstance(rust, dict) or rust.get("commit") != source
+            or not isinstance(bundle, dict) or bundle.get("sha256") != receipt["sourceBundleSha256"]):
+        raise ValueError("Trusted OpenBSD release requires the exact sealed Stable source bundle")
+
+
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
                         deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None,
                         architecture: str = "x64", firmware: tuple[Input, Path] | None = None,
                         compile_probe: int | None = None, package_cpus: int | None = None,
-                        local_compile_progress: bool = False) -> dict:
+                        local_compile_progress: bool = False, trusted_release_budget: bool = False) -> dict:
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
@@ -570,7 +625,13 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         host_cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
         if not 3 <= package_cpus <= min(8, host_cpus):
             raise ValueError("Select three to eight package CPUs within the available host CPUs")
-    if replay is not None:
+    if trusted_release_budget:
+        if (architecture != "arm64" or not source_digest or replay is not None or compile_probe is not None
+                or local_compile_progress or "upgradeBaseline" in input_receipt):
+            raise ValueError("Trusted OpenBSD release budget requires a full ARM64 source build")
+        _admit_trusted_release_budget(input_cd, input_receipt)
+        maximum_seconds = 32_400
+    elif replay is not None:
         maximum_seconds = 1800
     elif not source_digest:
         maximum_seconds = 1_200 if toolchain is not None else 240
@@ -849,6 +910,8 @@ def main() -> None:
                              help="Allocate more host CPUs to a full OpenBSD ARM64 package build.")
     parser.add_argument("--local-compile-progress", action="store_true",
                         help="Let an observed local ARM64 source build continue to a native result.")
+    parser.add_argument("--trusted-release-budget", action="store_true",
+                        help="Admit a bounded longer ARM64 build on the protected self-hosted Stable release lane.")
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -879,6 +942,8 @@ def main() -> None:
             raise ValueError("Selecting package CPUs requires an installed disk and source toolchain media")
         if args.local_compile_progress and not args.installed:
             raise ValueError("Local compile progress requires an installed OpenBSD disk")
+        if args.trusted_release_budget and (not args.installed or not args.with_toolchain):
+            raise ValueError("Trusted OpenBSD release budget requires an installed disk and source toolchain media")
         if args.install_capacity_gib != 32 and not args.install_disk:
             raise ValueError("The selected capacity applies to a fresh installation disk")
         toolchain = None
@@ -921,7 +986,8 @@ def main() -> None:
                                                  accelerator=args.accelerator, toolchain=toolchain,
                                                  architecture=architecture, firmware=firmware,
                                                  compile_probe=args.compile_probe, package_cpus=args.package_cpus,
-                                                 local_compile_progress=args.local_compile_progress)
+                                                 local_compile_progress=args.local_compile_progress,
+                                                 trusted_release_budget=args.trusted_release_budget)
                 else:
                     path = volume / f"bsd-release-media/openbsd-{architecture}/install80.iso"
                     if path.resolve() != path:

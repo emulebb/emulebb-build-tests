@@ -262,7 +262,7 @@ def expected_mutation_bytes(spec: FixtureSpec = PRODUCTION_SPEC) -> int:
 def deterministic_payload(
     index: int, size: int, *, generation: str = "base-v2"
 ) -> bytes:
-    """Generate reproducible, non-compressibility-dependent file content."""
+    """Generate reproducible file content from a public fixture generation and index."""
 
     seed = f"emulebb-rust-shared-library-io:{generation}:{index}".encode("ascii")
     return hashlib.shake_256(seed).digest(size)

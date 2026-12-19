@@ -45,12 +45,12 @@ from emule_test_harness.kad_nodes import DEFAULT_NODES_DAT_URL, fetch_bootstrap_
 from emule_test_harness.live_wire_inputs import LiveWireInputs, load_live_wire_inputs
 from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root
 from emule_test_harness.rust_client import request_ctrl_c, stop_process_tree
+from emule_test_harness.rust_webui_live_proof import sanitize_report_text
 from emule_test_harness.soak_build_refresh import refresh_diagnostics_build
 from emule_test_harness.soak_launch import (
     DEFAULT_MFC_SEED_CONFIG_DIR,
     DEFAULT_SERVER_MET_URL,
     MFC_ED2K_PORT,
-    MFC_API_KEY,
     MFC_KAD_PORT,
     MFC_REST_PORT,
     MFC_SERVER_UDP_PORT,
@@ -68,6 +68,11 @@ from emule_test_harness.vm_guest_profiles import retry_http_bytes, retry_http_js
 DEFAULT_PROFILE_SECONDS = 300.0
 DEFAULT_PROCESS_SAMPLE_INTERVAL_SECONDS = 2.0
 RUST_DIAGNOSTIC_BUNDLE_SCHEMA = "emulebb.diagnostic-bundle.v8"
+
+
+def _sanitize_failure_text(value: str) -> str:
+    """Remove campaign credentials before retaining errors or tracebacks."""
+    return sanitize_report_text(value, (RUST_API_KEY, soak_launch.MFC_API_KEY))
 
 
 @dataclass(frozen=True)
@@ -761,7 +766,7 @@ def graceful_teardown(
                 )
             summary["requestSucceeded"] = True
         except Exception as error:  # noqa: BLE001 - cleanup must continue to the bounded fallback
-            summary["requestError"] = f"{type(error).__name__}: {error}"
+            summary["requestError"] = _sanitize_failure_text(f"{type(error).__name__}: {error}")
     if mfc_handles is not None and mfc_handles.get("app") is not None:
         log("MFC: closing the diagnostics GUI cleanly...")
         try:
@@ -1110,9 +1115,9 @@ def main(argv: list[str] | None = None) -> int:
 
         log("=" * 70)
         log("SOAK ENVIRONMENT UP. Drive searches/downloads through REST automation:")
-        log(f"  emulebb-rust REST : {rust_base}   (X-API-Key: {RUST_API_KEY})")
+        log(f"  emulebb-rust REST : {rust_base}")
         if not args.no_mfc:
-            log(f"  MFC diagnostics   : {mfc_base}   (X-API-Key: {MFC_API_KEY}) + its GUI window")
+            log(f"  MFC diagnostics   : {mfc_base} + its GUI window")
         log(f"  operator server   : {OPERATOR_SERVER}")
         log(
             "Bounded event rings remain under the persistent profiles; "
@@ -1176,8 +1181,8 @@ def main(argv: list[str] | None = None) -> int:
         status = "failed"
         failure = {
             "type": type(exc).__name__,
-            "message": str(exc) or repr(exc),
-            "traceback": traceback.format_exc(),
+            "message": _sanitize_failure_text(str(exc) or repr(exc)),
+            "traceback": _sanitize_failure_text(traceback.format_exc()),
         }
         log(f"soak launch failed: {failure['type']}: {failure['message']}")
     finally:
@@ -1200,7 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
                 status = "failed"
                 bundle_failure = {
                     "type": type(exc).__name__,
-                    "message": f"Final Rust diagnostic bundle capture failed: {exc}",
+                    "message": _sanitize_failure_text(f"Final Rust diagnostic bundle capture failed: {exc}"),
                 }
                 if failure is None:
                     failure = bundle_failure
@@ -1234,8 +1239,8 @@ def main(argv: list[str] | None = None) -> int:
                 status = "failed"
                 failure = {
                     "type": type(exc).__name__,
-                    "message": f"MFC preferences restore failed: {exc}",
-                    "traceback": traceback.format_exc(),
+                    "message": _sanitize_failure_text(f"MFC preferences restore failed: {exc}"),
+                    "traceback": _sanitize_failure_text(traceback.format_exc()),
                 }
         if args.rust_shutdown_trigger == "ctrl-c" and not shutdown_report.get("clean"):
             status = "failed"
