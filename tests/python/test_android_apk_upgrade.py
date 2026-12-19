@@ -74,6 +74,12 @@ def packages():
     return baseline, candidate
 
 
+def test_upgrade_accepts_an_older_signed_stable_package():
+    baseline, candidate = packages()
+    baseline["buildIdentity"]["channel"] = "stable"
+    require_upgrade_pair(baseline, candidate)
+
+
 @pytest.mark.parametrize("changes", [
     {"signerSha256": "e" * 64}, {"versionCode": 100}, {"debug": True},
     {"buildIdentity": {"sourceRevision": "a" * 40, "channel": "stable"}}, {"apk": {"sha256": "1" * 64}},
