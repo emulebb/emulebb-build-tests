@@ -64,6 +64,7 @@ WEBUI_TITLE = "eMuleBB WebUI"
 TRANSFER_FILE_NAME = "eMuleBB.Native.Package.Transfer.bin"
 TRANSFER_SIZE_BYTES = 12 * 1024 * 1024
 PARTIAL_DOWNLOAD_LIMIT_BYTES_PER_SECOND = 512 * 1024
+STABLE_CONTINUITY_SCHEMAS = {"0.1.0": 150}
 PARALLEL_DOWNLOAD_COUNT = 16
 PARALLEL_PAYLOAD_BYTES = 4 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT_BYTES_PER_SECOND = 64 * 1024
@@ -265,8 +266,12 @@ def _write_profile(
     )
 
 
-def _start_daemon(binary: Path, profile: Path, log_path: Path) -> tuple[subprocess.Popen[str], TextIO]:
+def _start_daemon(binary: Path, profile: Path, log_path: Path, *,
+                  log_delivery: bool = False) -> tuple[subprocess.Popen[str], TextIO]:
     log = log_path.open("a", encoding="utf-8")
+    log_filter = "warn,emulebb_core::network_api=info,emulebb_core::download_preparation=trace,transfer_persistence=info"
+    if log_delivery:
+        log_filter += ",emulebb_ed2k::ed2k_transfer::deliver=debug"
     try:
         log.write(DAEMON_START_MARKER + "\n")
         log.flush()
@@ -276,8 +281,7 @@ def _start_daemon(binary: Path, profile: Path, log_path: Path) -> tuple[subproce
             stderr=subprocess.STDOUT,
             # Keep network startup stages and the local admission details needed
             # to explain a source that stays remembered throughout the transfer.
-            env={**os.environ, "RUST_LOG": "warn,emulebb_core::network_api=info,"
-                 "emulebb_core::download_preparation=trace,transfer_persistence=info"},
+            env={**os.environ, "RUST_LOG": log_filter},
             text=True,
         )
     except Exception:
@@ -314,7 +318,9 @@ def _graceful_shutdown(base_url: str, process: subprocess.Popen[str]) -> None:
     )
     process.wait(timeout=30)
     if process.returncode != 0:
-        raise RuntimeError(f"packaged daemon exited {process.returncode} after REST shutdown")
+        error = RuntimeError(f"packaged daemon exited {process.returncode} after REST shutdown")
+        error.shutdown_stage = "process-exit"
+        raise error
 
 
 def _stop_process(process: subprocess.Popen[str] | None) -> None:
@@ -323,13 +329,28 @@ def _stop_process(process: subprocess.Popen[str] | None) -> None:
     rust_client.stop_process_tree(process)
 
 
-def _shutdown_or_stop(base_url: str, process: subprocess.Popen[str] | None) -> None:
-    if process is None or process.poll() is not None:
+def _shutdown_or_stop(base_url: str, process: subprocess.Popen[str] | None, *,
+                      on_failure: Callable[[str, int | None, Exception | None], None] | None = None) -> None:
+    if process is None:
+        return
+    code = process.poll()
+    if code is not None:
+        if code != 0 and on_failure is not None:
+            on_failure("already-exited", code, None)
         return
     try:
         _graceful_shutdown(base_url, process)
-    except Exception:
-        _stop_process(process)
+    except Exception as error:
+        try:
+            if on_failure is not None:
+                stage = getattr(error, "shutdown_stage", "graceful-shutdown")
+                if isinstance(error, subprocess.TimeoutExpired):
+                    stage = "wait-for-exit"
+                elif isinstance(error, RustRestFailure):
+                    stage = "rest-shutdown"
+                on_failure(stage, process.poll(), error)
+        finally:
+            _stop_process(process)
 
 
 def _write_transfer_payload(path: Path, size_bytes: int = TRANSFER_SIZE_BYTES, *, identity: bytes = b"") -> dict[str, object]:
@@ -513,6 +534,7 @@ def _request(
     method: str = "GET",
     json_body: dict[str, object] | None = None,
     expected_statuses: tuple[int, ...] | None = None,
+    timeout_seconds: float | None = None,
 ) -> bytes:
     headers = {"X-API-Key": api_key} if api_key else {}
     body = None
@@ -521,7 +543,8 @@ def _request(
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS.get()) as response:
+        timeout = HTTP_TIMEOUT_SECONDS.get() if timeout_seconds is None else timeout_seconds
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             accepted = expected_statuses or ((200,) if method == "GET" else (200, 201, 202))
             if response.status not in accepted:
                 raise RuntimeError(f"unexpected HTTP {response.status} from {url}")
@@ -535,10 +558,11 @@ def _request(
 
 
 def request_document(base_url: str, method: str, path: str, api_key: str, body: dict | None = None,
-                     *, expected_statuses: tuple[int, ...] | None = None) -> dict:
+                     *, expected_statuses: tuple[int, ...] | None = None,
+                     timeout_seconds: float | None = None) -> dict:
     """Use this smoke's HTTP transport and require the current REST envelope."""
     document = json.loads(_request(base_url + path, method=method, api_key=api_key, json_body=body,
-                                   expected_statuses=expected_statuses))
+                                   expected_statuses=expected_statuses, timeout_seconds=timeout_seconds))
     if (not isinstance(document, dict) or not isinstance(document.get("data"), (dict, list))
             or not isinstance(document.get("meta"), dict) or document["meta"].get("apiVersion") != "v1"):
         raise RuntimeError("Packaged REST must return the current v1 data/meta envelope")
@@ -658,6 +682,22 @@ def _record_download_resources(resources: dict, peaks: dict[str, int]) -> dict[s
     return values
 
 
+def _shutdown_parallel_source(source: dict, ordinal: int, redactions: tuple[str, ...]) -> None:
+    def capture(stage: str, code: int | None, cause: Exception | None) -> None:
+        record = {"peerOrdinal": ordinal, "stage": stage, "exitCodeBeforeCleanup": code,
+                  "errorType": type(cause).__name__ if cause is not None else None}
+        if isinstance(cause, RustRestFailure):
+            record["httpStatus"] = cause.status
+        # The generic cleanup can replace the process exit code and append to its log.
+        notes = RuntimeError()
+        peer = f"parallel-source-{ordinal:02d}"
+        _attach_failure_diagnostics(notes, peer, source["url"], source["logPath"],
+                                    log_tail_redactions=(source["url"], *redactions))
+        source["shutdownFailure"] = (record, notes.__notes__)
+
+    _shutdown_or_stop(source["url"], source["process"], on_failure=capture)
+
+
 @contextmanager
 def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip: str,
                       reserved_ports: set[int], first_url: str, first_port: int,
@@ -667,6 +707,9 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
                 "logPath": temp_root / "seeder.log"}]
     cleanup = ExitStack()
     failed_startup = None
+    local_paths = tuple(value for path in (temp_root, rust_repo, binary)
+                        if path.is_absolute() for value in (str(path), path.as_posix()))
+    redactions = (p2p_ip, *local_paths)
     try:
         for index in range(1, PARALLEL_DOWNLOAD_COUNT):
             root = temp_root / f"parallel-source-{index:02d}"
@@ -683,8 +726,9 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
             stage = "daemon-start"
             try:
                 process, log = _start_daemon(binary, root / "profile", log_path)
+                source = {"url": url, "port": tcp_port, "process": process, "logPath": log_path}
                 cleanup.callback(log.close)
-                cleanup.callback(_shutdown_or_stop, url, process)
+                cleanup.callback(_shutdown_parallel_source, source, index, redactions)
                 stage = "rest-readiness"
                 _wait_for_rest(url, process, log_path)
                 stage = "ed2k-connect"
@@ -696,12 +740,10 @@ def _parallel_sources(binary: Path, temp_root: Path, *, rust_repo: Path, p2p_ip:
                 }
                 peer = f"parallel-source-{index:02d}"
                 error.add_note(f"{peer} startup stage: {stage}")
-                local_paths = tuple(value for path in (temp_root, rust_repo, binary)
-                                    if path.is_absolute() for value in (str(path), path.as_posix()))
                 _attach_failure_diagnostics(error, peer, url, log_path,
-                                            log_tail_redactions=(url, p2p_ip, *local_paths))
+                                            log_tail_redactions=(url, *redactions))
                 raise
-            sources.append({"url": url, "port": tcp_port, "process": process, "logPath": log_path})
+            sources.append(source)
             ready = len(sources)
             if ready % 4 == 0 or ready == PARALLEL_DOWNLOAD_COUNT:
                 print(f"packageLifecycle: {ready}/{PARALLEL_DOWNLOAD_COUNT} parallel sources ready",
@@ -718,7 +760,7 @@ def _parallel_download_proof(
     temp_root: Path, *, seeder_base_url: str, leecher_base_url: str,
     p2p_ip: str, seeder_ed2k_port: int, incoming: Path,
     seeder_process: subprocess.Popen[str], leecher_process: subprocess.Popen[str],
-    binary: Path, rust_repo: Path, reserved_ports: set[int],
+    binary: Path, rust_repo: Path, reserved_ports: set[int], measure_fixture_stages: bool = False,
 ) -> dict[str, object]:
     """Run distinct jobs against independent packaged peers."""
     with _parallel_sources(binary, temp_root, rust_repo=rust_repo, p2p_ip=p2p_ip,
@@ -726,14 +768,26 @@ def _parallel_download_proof(
                            first_port=seeder_ed2k_port, first_process=seeder_process) as sources:
         try:
             result = _parallel_download_jobs(temp_root, sources=sources, leecher_base_url=leecher_base_url,
-                                             p2p_ip=p2p_ip, incoming=incoming, leecher_process=leecher_process)
+                                             p2p_ip=p2p_ip, incoming=incoming, leecher_process=leecher_process,
+                                             **({"measure_fixture_stages": True} if measure_fixture_stages else {}))
         except Exception as error:
             for index, source in enumerate(sources):
                 _attach_failure_diagnostics(error, f"parallel-source-{index:02d}", source["url"], source["logPath"])
             raise
     exits = [source["process"].poll() for source in sources[1:]]
     if any(code != 0 for code in exits):
-        raise RuntimeError(f"Parallel source shutdown failed: {exits}")
+        error = RuntimeError(f"Parallel source shutdown failed: {exits}")
+        failures = []
+        for ordinal, (source, code) in enumerate(zip(sources[1:], exits, strict=True), start=1):
+            if code == 0:
+                continue
+            details, notes = source.get("shutdownFailure", ({"peerOrdinal": ordinal, "stage": "after-cleanup"}, ()))
+            failures.append({**details, "exitCode": code})
+            for note in notes:
+                error.add_note(note)
+        error.package_smoke_diagnostics = {"phase": "parallel-source-shutdown", "failedSources": failures}
+        error.add_note(f"Parallel source shutdown diagnostics: {json.dumps(failures, sort_keys=True)}")
+        raise error
     result["auxiliarySourceExitCodes"] = exits
     return result
 
@@ -786,21 +840,29 @@ def _parallel_read(fetch: Callable[[], Any], attempts: list[dict], *, path: str)
             return value
 
 
-def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts: list[dict]) -> str:
+def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts: list[dict],
+                         require_new_stopped: bool = False, api_key: str = API_KEY) -> str:
     """Retry only explicit persistence pressure for the same download identity."""
     for attempt in range(1, PARALLEL_START_ATTEMPTS + 1):
         receipt = {"hash": file_hash, "attempt": attempt}
         attempts.append(receipt)
         try:
-            # A busy response during projection can follow durable admission.
-            # Only a retry can observe the existing job for this same request.
-            created = request_json(base_url, "POST", "/api/v1/downloads", API_KEY, body,
-                                   expected_statuses=(201,) if attempt == 1 else (200, 201))
+            # Existing smoke may read back the same job on a retry. The
+            # controlled fixture requires a new admission and refuses 200.
+            created = request_json(base_url, "POST", "/api/v1/downloads", api_key, body,
+                                   expected_statuses=(201,) if attempt == 1 or require_new_stopped else (200, 201))
             job_id = require_download_id(created, expected_hash=file_hash)
+            if require_new_stopped and (
+                created.get("intent") != "stopped" or created.get("state") != "stopped"
+                or created.get("category") != body.get("category")
+            ):
+                raise RuntimeError("The new pressure job did not preserve its stopped category admission")
         except RustRestFailure as error:
             code = error.response_error.get("code")
             receipt.update(httpStatus=error.status, errorCode=code[:128] if isinstance(code, str) else None)
-            if error.status != 503 or code != "PERSISTENCE_BUSY" or attempt == PARALLEL_START_ATTEMPTS:
+            details = error.response_error.get("details", {})
+            if (error.status != 503 or code != "PERSISTENCE_BUSY" or attempt == PARALLEL_START_ATTEMPTS
+                    or (require_new_stopped and (not isinstance(details, dict) or details.get("committed") is True))):
                 error.add_note(f"Download create attempts: {json.dumps(attempts)}")
                 raise
             delay = 0.25 * 2 ** (attempt - 1)
@@ -808,6 +870,8 @@ def _create_download_job(base_url: str, body: dict, *, file_hash: str, attempts:
             time.sleep(delay)
         else:
             receipt["id"] = job_id
+            if require_new_stopped:
+                receipt.update(httpStatus=201, state="stopped", category=body.get("category"))
             return job_id
 
 
@@ -856,7 +920,8 @@ def _parallel_source_inventory(base_url: str, unfinished: set[str], fixtures: li
 
 
 def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_base_url: str,
-                            p2p_ip: str, incoming: Path, leecher_process: subprocess.Popen[str]) -> dict:
+                            p2p_ip: str, incoming: Path, leecher_process: subprocess.Popen[str],
+                            measure_fixture_stages: bool = False) -> dict:
     """Observe admission and verify every delivered byte across independent peers."""
     from emule_test_harness.rust_shared_library_io import ProcessSampler
 
@@ -871,13 +936,18 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
     jobs, hashes = {}, set()
     fixtures: list[dict[str, object]] = []
     create_attempts: list[dict] = []
+    stage_seconds = dict.fromkeys(("write", "digests", "publish", "configureAndCreate"), 0.0)
     for index, source in enumerate(sources):
         name = f"Parallel-{index:02d}.bin"
         path = temp_root / "parallel-shared" / f"source-{index:02d}" / name
+        start = time.monotonic()
         payload = _write_transfer_payload(path, PARALLEL_PAYLOAD_BYTES, identity=name.encode("ascii"))
+        written = time.monotonic()
         size, expected_hash, expected_sha256 = file_digests(path)
+        hashed = time.monotonic()
         published = publish_shared_tree(source["url"], API_KEY, root=path.parent,
                                         file_name=name, timeout_seconds=60.0)
+        shared = time.monotonic()
         detail = published["sharedFiles"]["matched"]
         file_hash = normalize_ed2k_hash(detail["hash"])
         fixture = {"sourceIndex": index, "name": name, "expectedEd2kHash": expected_hash,
@@ -902,12 +972,21 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             detail["ed2kLink"], p2p_ip, source["port"])}, "intent": "stopped"}
         job_id = _create_download_job(leecher_base_url, body, file_hash=file_hash,
                                       attempts=create_attempts)
+        if measure_fixture_stages:
+            stage_seconds["write"] += written - start
+            stage_seconds["digests"] += hashed - written
+            stage_seconds["publish"] += shared - hashed
+            stage_seconds["configureAndCreate"] += time.monotonic() - shared
         jobs[job_id] = (file_hash, payload)
         fixtures.append({**fixture, "jobId": job_id})
         prepared = len(fixtures)
         if prepared % 4 == 0 or prepared == PARALLEL_DOWNLOAD_COUNT:
             print(f"packageLifecycle: {prepared}/{PARALLEL_DOWNLOAD_COUNT} parallel fixtures published and jobs created",
                   file=sys.stderr, flush=True)
+            if measure_fixture_stages:
+                print("parallelFixturePreparation: " + json.dumps({
+                    "fixtures": prepared, **{key: round(value, 3) for key, value in stage_seconds.items()},
+                }, sort_keys=True), file=sys.stderr, flush=True)
     if len(jobs) != PARALLEL_DOWNLOAD_COUNT or len(hashes) != PARALLEL_DOWNLOAD_COUNT:
         raise RuntimeError("Parallel admission did not produce distinct jobs and hashes")
     samplers = {f"seeder-{index:02d}": ProcessSampler(source["process"], 0.5)
@@ -1055,6 +1134,8 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "readRetries": sum("retryDelaySeconds" in attempt for attempt in read_attempts),
             "completionTimeoutSeconds": completion_timeout,
             "deliveries": deliveries, "resourceSamples": samples,
+            **({"fixturePreparationSeconds": {key: round(value, 3) for key, value in stage_seconds.items()}}
+               if measure_fixture_stages else {}),
             "admissionResourceSamples": admission_samples, "sampledPeaks": peaks,
             "processes": {name: sampler.summary() for name, sampler in samplers.items()},
             "snapshotCounts": counts, "qualificationScope": {"realPayload": True,
@@ -1071,6 +1152,62 @@ def _verify_unauthenticated_status(base_url: str) -> None:
         raise RuntimeError("Packaged status route granted unauthenticated access.")
 
 
+def _require_armv7_delivery_ownership(direct: dict, parallel: dict, *, profile: Path,
+                                      incoming: Path, log: Path, redactions: tuple[str, ...]) -> None:
+    cases = [(TRANSFER_FILE_NAME, direct)]
+    cases.extend((f"Parallel-{index:02d}.bin", row) for index, row in enumerate(parallel["deliveries"]))
+    failures = [
+        {"fixture": name, **{key: row[key] for key in
+                            ("id", "hash", "deliveredSha256", "deliveryOwnership", "observations")}}
+        for name, row in cases if row["deliveryOwnership"] != "owned"
+    ]
+    if not failures:
+        return
+    error = RuntimeError("ARMv7 package delivered verified files without ownership")
+    proof = {"phase": "delivery-ownership", "affectedDeliveries": failures,
+             "ownedDeliveries": len(cases) - len(failures), "verifiedDeliveries": len(cases),
+             "fixturePreparationSeconds": parallel.get("fixturePreparationSeconds", {})}
+    error.package_smoke_diagnostics = proof
+    for row in failures:
+        try:
+            info = (incoming / row["fixture"]).stat()
+            row["nativeFile"] = {"device": info.st_dev, "inode": info.st_ino, "links": info.st_nlink,
+                                 "bytes": info.st_size, "mtimeNs": info.st_mtime_ns, "ctimeNs": info.st_ctime_ns}
+        except OSError as fault:
+            row["nativeFileError"] = type(fault).__name__
+    try:
+        path = profile / rust_client.RUST_PROFILE_METADATA_FILE
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            db.row_factory = sqlite3.Row
+            for row in failures:
+                record = db.execute(
+                    "SELECT j.delivery_state, j.delivery_ownership, j.execution_generation, j.payload_complete, "
+                    "j.finalized_at_s, j.internal_storage_retired, j.storage_failure_code, "
+                    "hex(j.source_fingerprint) AS fingerprint, a.phase AS attempt_phase, "
+                    "hex(a.staging_fingerprint) AS staging_fingerprint, "
+                    "hex(a.published_fingerprint) AS published_fingerprint FROM download_jobs j "
+                    "LEFT JOIN download_delivery_attempts a ON a.job_id = j.id WHERE j.id = ?",
+                    (int(row["id"]),),
+                ).fetchone()
+                row["durableDelivery"] = dict(record) if record is not None else None
+    except (OSError, sqlite3.Error) as fault:
+        proof["durableDeliveryError"] = type(fault).__name__
+    try:
+        with log.open("rb") as stream:
+            offset = max(0, stream.seek(0, os.SEEK_END) - 64 * 1024)
+            stream.seek(offset)
+            text = stream.read(64 * 1024)
+        if offset:
+            text = text.partition(b"\n")[2]
+        markers = ("delivery remains pending", "delivery payload", "published delivery", "delivery target")
+        lines = [line for line in text.decode("utf-8", errors="replace").splitlines()
+                 if any(marker in line for marker in markers)]
+        proof["publicationLogs"] = [sanitize_report_text(line, (API_KEY, *redactions))[:500] for line in lines[-32:]]
+    except OSError as fault:
+        proof["publicationLogsError"] = type(fault).__name__
+    raise error
+
+
 def _smoke_binary(
     binary: Path,
     webui: Path,
@@ -1082,6 +1219,8 @@ def _smoke_binary(
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
     transfer_checkpoint: Callable[[dict[str, object]], None] | None = None,
+    local_single_transfer: bool = False,
+    armv7_delivery_diagnostics: bool = False,
 ) -> dict[str, object]:
     if not binary.is_file() or not (webui / "index.html").is_file():
         raise RuntimeError("package is missing its daemon or embedded WebUI")
@@ -1139,7 +1278,10 @@ def _smoke_binary(
     failure = None
     try:
         seeder_process, seeder_log = _start_daemon(binary, seeder_profile, seeder_log_path)
-        leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path)
+        leecher_process, leecher_log = _start_daemon(
+            binary, leecher_profile, leecher_log_path,
+            **({"log_delivery": True} if armv7_delivery_diagnostics else {}),
+        )
         log_handles.extend((seeder_log, leecher_log))
         app = _app_metadata(_wait_for_rest(seeder_base_url, seeder_process, seeder_log_path), expected_identity)
         if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
@@ -1225,7 +1367,10 @@ def _smoke_binary(
         _graceful_shutdown(leecher_base_url, leecher_process)
         leecher_process = None
         leecher_log.close()
-        leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path)
+        leecher_process, leecher_log = _start_daemon(
+            binary, leecher_profile, leecher_log_path,
+            **({"log_delivery": True} if armv7_delivery_diagnostics else {}),
+        )
         log_handles.append(leecher_log)
         if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
             raise RuntimeError("Restarted packaged daemon has a different release identity")
@@ -1282,13 +1427,25 @@ def _smoke_binary(
         if transfer_checkpoint is not None:
             transfer_checkpoint(local_download)
 
-        print("packageLifecycle: retained direct transfer verified, starting parallel sources",
-              file=sys.stderr, flush=True)
-        parallel_downloads = _parallel_download_proof(
-            temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
-            p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
-            seeder_process=seeder_process, leecher_process=leecher_process,
-            binary=binary, rust_repo=rust_repo, reserved_ports=reserved_ports)
+        if local_single_transfer:
+            print("packageLifecycle: retained direct transfer verified, shutting down local diagnostic",
+                  file=sys.stderr, flush=True)
+            parallel_evidence = {}
+        else:
+            print("packageLifecycle: retained direct transfer verified, starting parallel sources",
+                  file=sys.stderr, flush=True)
+            parallel_evidence = {"parallelDownloads": _parallel_download_proof(
+                temp_root, seeder_base_url=seeder_base_url, leecher_base_url=leecher_base_url,
+                p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
+                seeder_process=seeder_process, leecher_process=leecher_process,
+                binary=binary, rust_repo=rust_repo, reserved_ports=reserved_ports,
+                **({"measure_fixture_stages": True} if armv7_delivery_diagnostics else {}))}
+        if armv7_delivery_diagnostics:
+            _require_armv7_delivery_ownership(
+                local_download["delivery"], parallel_evidence["parallelDownloads"],
+                profile=leecher_profile, incoming=leecher_incoming, log=leecher_log_path,
+                redactions=(str(temp_root), p2p_ip, seeder_base_url, leecher_base_url),
+            )
         _graceful_shutdown(leecher_base_url, leecher_process)
         _graceful_shutdown(seeder_base_url, seeder_process)
         ownership = {}
@@ -1313,8 +1470,8 @@ def _smoke_binary(
             "restStatus": True,
             "webuiPanelBackends": panel_routes,
             "gracefulShutdown": True,
-            "sharedRoots": PARALLEL_DOWNLOAD_COUNT + 1,
-            "parallelDownloads": parallel_downloads,
+            "sharedRoots": 1 if local_single_transfer else PARALLEL_DOWNLOAD_COUNT + 1,
+            **parallel_evidence,
             "profile": "fresh-local-only",
             "renderedWebui": bool(rendered_webui),
             **({"webuiSettings": rendered_webui["checks"]["settingsForm"]} if rendered_webui else {}),
@@ -1330,7 +1487,11 @@ def _smoke_binary(
             ("seeder", seeder_base_url, seeder_log_path),
             ("leecher", leecher_base_url, leecher_log_path),
         ):
-            _attach_failure_diagnostics(error, name, base_url, log_path)
+            _attach_failure_diagnostics(
+                error, name, base_url, log_path,
+                **({"log_tail_redactions": (str(temp_root), p2p_ip, seeder_base_url, leecher_base_url)}
+                   if armv7_delivery_diagnostics else {}),
+            )
         raise
     finally:
         _shutdown_or_stop(leecher_base_url, leecher_process)
@@ -1623,14 +1784,44 @@ def _restore_upgrade_profile(profile: Path, backup: Path, retired: Path) -> None
     rust_client.write_private_text(profile / settings, (backup / settings).read_bytes().decode("utf-8"))
 
 
+def _verify_portable_profile_transition(
+    profile: Path, bootstrap_bytes: bytes, before: tuple[int, str, dict], *, continuity: bool,
+) -> tuple[int, Path | None]:
+    """Read the candidate's persisted profile and require the selected backup policy."""
+    settings = rust_client.RUST_PROFILE_SETTINGS_FILE
+    if (profile / settings).read_bytes() != bootstrap_bytes:
+        raise RuntimeError("The active bootstrap differs from the old profile")
+    backups = list(profile.glob(".emulebb-upgrade-*/backup"))
+    backup = None
+    if continuity:
+        if backups or (profile / ".emulebb-profile-upgrade.json").exists():
+            raise RuntimeError("Same-schema continuity unexpectedly created migration state")
+    else:
+        if len(backups) != 1:
+            raise RuntimeError("The profile upgrade did not leave exactly one backup")
+        backup, = backups
+        if _upgrade_database_state(backup) != before or (backup / settings).read_bytes() != bootstrap_bytes:
+            raise RuntimeError("The migration backup differs from the old profile")
+    schema, identity, overrides = _upgrade_database_state(profile)
+    source_schema, source_identity, source_overrides = before
+    if (schema != source_schema if continuity else schema <= source_schema):
+        raise RuntimeError("The target profile schema does not match the selected proof mode")
+    if (identity, overrides) != (source_identity, source_overrides):
+        raise RuntimeError("The candidate did not preserve profile identity and settings overrides")
+    return schema, backup
+
+
 def _smoke_portable_upgrade(
     asset: Path, temp_root: Path, *, rust_repo: Path, expected_identity: dict[str, str],
     old_package: Path, old_sha256: str, old_source: Path, old_revision: str,
     replace_program: Callable[[Path, Path], Path],
     record_stage: Callable[[str], None] = lambda _: None,
     p2p_ip: str | None = None,
+    stable_baseline_version: str | None = None,
 ) -> dict:
-    """Upgrade and roll back one portable installation with a real partial download."""
+    """Verify migration recovery or same-schema continuity with a real partial download."""
+    continuity = stable_baseline_version is not None
+    expected_source_schema = STABLE_CONTINUITY_SCHEMAS[stable_baseline_version] if continuity else 147
     reserved: set[int] = set()
     p2p_ip = p2p_ip or _local_p2p_ip()
     endpoint = _reserve_runtime_server_endpoint(reserved, p2p_ip)
@@ -1693,8 +1884,9 @@ def _smoke_portable_upgrade(
         record_stage("baseline-start")
         old_process, raw_baseline = launch(binary, receiver, dst, readiness_stage="baseline-readiness")
         record_stage("baseline-identity")
-        baseline = {"version": raw_baseline.get("version"), "build": "release", "platform": "x64",
-                    "channel": "nightly", "sourceRevision": old_revision}
+        baseline = {"version": stable_baseline_version if continuity else raw_baseline.get("version"),
+                    "build": "release", "platform": "x64",
+                    "channel": "stable" if continuity else "nightly", "sourceRevision": old_revision}
         _app_metadata(raw_baseline, baseline)
         _verify_cli_identity(binary, baseline)
         record_stage("candidate-seeder-connect")
@@ -1719,8 +1911,8 @@ def _smoke_portable_upgrade(
         record_stage("baseline-profile")
         _graceful_shutdown(dst, old_process)
         source_schema, profile_id, source_overrides = _upgrade_database_state(receiver)
-        if source_schema != 147 or source_overrides["network"]["nickname"] != nickname:
-            raise RuntimeError("The baseline package did not leave the required schema-147 user profile")
+        if source_schema != expected_source_schema or source_overrides["network"]["nickname"] != nickname:
+            raise RuntimeError(f"The baseline package did not leave the required schema-{expected_source_schema} user profile")
         record_stage("baseline-stored-payload")
         partial_storage = _verify_stored_partial(transfer_temp, job, partial, before)
         if list(receiver.glob(".emulebb-upgrade-*/backup")):
@@ -1731,23 +1923,14 @@ def _smoke_portable_upgrade(
         record_stage("candidate-start")
         new_process, new_app = launch(binary, receiver, dst)
         _app_metadata(new_app, expected_identity)
-        record_stage("candidate-backup")
-        upgrades = list(receiver.glob(".emulebb-upgrade-*/backup"))
-        if len(upgrades) != 1:
-            raise RuntimeError("The profile upgrade did not leave exactly one backup")
-        backup, = upgrades
-        if (_upgrade_database_state(backup) != (source_schema, profile_id, source_overrides)
-                or (backup / bootstrap.name).read_bytes() != bootstrap_bytes
-                or bootstrap.read_bytes() != bootstrap_bytes):
-            raise RuntimeError("The migration backup or active bootstrap differs from the old profile")
-        target_schema, target_profile, target_overrides = _upgrade_database_state(receiver)
-        if (target_schema <= source_schema or target_profile != profile_id
-                or target_overrides != source_overrides):
-            raise RuntimeError("Migration did not preserve profile identity and settings overrides")
+        record_stage("candidate-continuity" if continuity else "candidate-backup")
+        target_schema, backup = _verify_portable_profile_transition(
+            receiver, bootstrap_bytes, (source_schema, profile_id, source_overrides), continuity=continuity,
+        )
         record_stage("candidate-partial")
         after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
         if _verify_stored_partial(transfer_temp, job, partial, after) != partial_storage:
-            raise RuntimeError("Migration changed the selected partial payload path")
+            raise RuntimeError("The candidate changed the selected partial payload path")
         record_stage("candidate-history")
         deliver(history_job, history_hash, history)
         record_stage("candidate-defaults")
@@ -1758,60 +1941,64 @@ def _smoke_portable_upgrade(
             saved = settings["saved"]["transfers"][name]
             if (saved["mode"] != "default" or saved != defaults["saved"]["transfers"][name]
                     or settings["effective"]["transfers"][name] != defaults["effective"]["transfers"][name]):
-                raise RuntimeError(f"Migration did not use the target default for transfers.{name}")
+                raise RuntimeError(f"The candidate did not use the target default for transfers.{name}")
         automatic = request_json(dst, "GET", "/api/v1/status", API_KEY)["stats"]["downloadResources"]["concurrency"]
         if (automatic["mode"] != "automatic" or automatic["configuredLimit"] is not None
                 or type(automatic["target"]) is not int or automatic["target"] < 1):
-            raise RuntimeError("Migration did not retain computed download concurrency")
+            raise RuntimeError("The candidate did not retain computed download concurrency")
         record_stage("candidate-ownership")
         ownership = _reject_offline_profile_writers(binary, receiver, dst, temp_root)
-        _graceful_shutdown(dst, new_process)
 
-        # Restore before resuming so the old database still refers to the
-        # original, intact piece directory and its recorded physical identity.
-        record_stage("prepare-rollback")
-        _restore_upgrade_profile(receiver, backup, temp_root / "upgraded-profile-files")
-        record_stage("rollback-package")
-        binary = replace_program(old_package, receiver)
-        record_stage("rollback-start")
-        try:
-            restored_process, restored_app = launch(binary, receiver, dst)
-        except (OSError, RuntimeError, TimeoutError) as error:
-            message = str(error).lower().rsplit(DAEMON_START_MARKER, 1)[-1]
-            for phrase, stage in (
-                ("address already in use", "rollback-bind"),
-                ("profile is already in use", "rollback-lock"),
-                ("database is locked", "rollback-sqlite"),
-                ("failed to open metadata", "rollback-sqlite"),
-                ("unable to open database file", "rollback-sqlite"),
-                ("packaged daemon exited", "rollback-exit"),
-                ("rest readiness", "rollback-readiness"),
-            ):
-                if phrase in message:
-                    record_stage(stage)
-                    break
-            raise
-        record_stage("rollback-identity")
-        _app_metadata(restored_app, baseline)
-        record_stage("rollback-state")
-        if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
-            raise RuntimeError("The old package did not open the restored database and settings")
-        record_stage("rollback-payload")
-        _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
-            raise RuntimeError("Rollback changed the selected partial payload path")
-        record_stage("rollback-history")
-        deliver(history_job, history_hash, history)
-        record_stage("rollback-shutdown")
-        _graceful_shutdown(dst, restored_process)
+        if backup is not None:
+            _graceful_shutdown(dst, new_process)
 
-        record_stage("candidate-resume")
-        binary = replace_program(asset, receiver)
-        new_process, new_app = launch(binary, receiver, dst)
-        _app_metadata(new_app, expected_identity)
-        _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
-        if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
-            raise RuntimeError("Candidate reinstall changed the selected partial payload path")
+            # Restore before resuming so the old database still refers to the
+            # original, intact piece directory and its recorded physical identity.
+            record_stage("prepare-rollback")
+            _restore_upgrade_profile(receiver, backup, temp_root / "upgraded-profile-files")
+            record_stage("rollback-package")
+            binary = replace_program(old_package, receiver)
+            record_stage("rollback-start")
+            try:
+                restored_process, restored_app = launch(binary, receiver, dst)
+            except (OSError, RuntimeError, TimeoutError) as error:
+                message = str(error).lower().rsplit(DAEMON_START_MARKER, 1)[-1]
+                for phrase, stage in (
+                    ("address already in use", "rollback-bind"),
+                    ("profile is already in use", "rollback-lock"),
+                    ("database is locked", "rollback-sqlite"),
+                    ("failed to open metadata", "rollback-sqlite"),
+                    ("unable to open database file", "rollback-sqlite"),
+                    ("packaged daemon exited", "rollback-exit"),
+                    ("rest readiness", "rollback-readiness"),
+                ):
+                    if phrase in message:
+                        record_stage(stage)
+                        break
+                raise
+            record_stage("rollback-identity")
+            _app_metadata(restored_app, baseline)
+            record_stage("rollback-state")
+            if _upgrade_database_state(receiver) != (source_schema, profile_id, source_overrides):
+                raise RuntimeError("The old package did not open the restored database and settings")
+            record_stage("rollback-payload")
+            _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+            if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
+                raise RuntimeError("Rollback changed the selected partial payload path")
+            record_stage("rollback-history")
+            deliver(history_job, history_hash, history)
+            record_stage("rollback-shutdown")
+            _graceful_shutdown(dst, restored_process)
+
+            record_stage("candidate-resume")
+            binary = replace_program(asset, receiver)
+            new_process, new_app = launch(binary, receiver, dst)
+            _app_metadata(new_app, expected_identity)
+            _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
+            if _verify_stored_partial(transfer_temp, job, partial, before) != partial_storage:
+                raise RuntimeError("Candidate reinstall changed the selected partial payload path")
+        else:
+            record_stage("candidate-resume")
         request_json(dst, "POST", "/api/v1/servers/operations/connect", API_KEY)
         settings = request_document(dst, "GET", "/api/v1/settings", API_KEY)
         request_document(dst, "PATCH", "/api/v1/settings", API_KEY,
@@ -1822,29 +2009,75 @@ def _smoke_portable_upgrade(
         _graceful_shutdown(dst, new_process)
         _graceful_shutdown(src, source_process)
     record_stage("complete")
-    return {**app, "status": "passed", "upgrade": {
+    proof_name = "continuity" if continuity else "upgrade"
+    mode_evidence = {"migrationBackupAbsent": True} if continuity else {
+        "backupBeforeMigration": True, "manualRestore": True,
+    }
+    return {**app, "status": "passed", proof_name: {
         "baseline": {**baseline, "assetSha256": old_sha256, "schema": source_schema},
-        "targetSchema": target_schema, "sameProfile": True, "backupBeforeMigration": True,
+        "targetSchema": target_schema, "sameProfile": True, **mode_evidence,
         "bootstrapBytesPreserved": True, "savedOverridesPreserved": True, "profileOwnership": ownership,
         "targetDefaults": [f"transfers.{name}" for name in default_names],
         "automaticConcurrency": automatic,
-        "manualRestore": True, "gracefulShutdown": True, "completedHistory": history_delivery,
+        "gracefulShutdown": True, "completedHistory": history_delivery,
         "partialDownload": {"before": before, "after": after, "payloadBytesPreserved": True, "delivery": delivery},
     }}
 
 
+_WINDOWS_PORTABLE_DEVICE_NAME = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:[. ]|$)", re.IGNORECASE,
+)
+
+
+def _require_portable_directory(path: Path) -> None:
+    metadata = path.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode)
+            or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (os.name != "nt" and (metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022))):
+        raise RuntimeError(f"unsafe portable archive directory: {path}")
+
+
 def _extract_portable_stream(stream, destination: Path) -> None:
-    """Extract only regular files/directories within the portable package root."""
+    """Copy regular portable package members into an owned extraction directory."""
+    _require_portable_directory(destination)
+    destination = destination.resolve(strict=True)
     members: set[PurePosixPath] = set()
+    directories: set[PurePosixPath] = set()
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for member in archive:
             name = PurePosixPath(member.name)
             if (name.is_absolute() or ".." in name.parts or not name.parts
+                    or "\\" in member.name or ":" in member.name
                     or name.parts[0] != "emulebb-rust" or name in members
-                    or not (member.isfile() or member.isdir())):
+                    or member.type not in {tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE}
+                    or member.sparse is not None or (len(name.parts) == 1 and not member.isdir())
+                    or (os.name == "nt" and any(part.endswith((".", " ")) or _WINDOWS_PORTABLE_DEVICE_NAME.match(part)
+                                                for part in name.parts))):
                 raise RuntimeError(f"unsafe portable archive member: {member.name}")
+            if name in directories and not member.isdir():
+                raise RuntimeError(f"unsafe portable archive member collision: {member.name}")
             members.add(name)
-            archive.extract(member, destination, filter="data")
+            ancestor = name if member.isdir() else name.parent
+            try:
+                for directory in (*reversed(ancestor.parents[:-1]), ancestor):
+                    path = destination.joinpath(*directory.parts)
+                    if directory in directories:
+                        _require_portable_directory(path)
+                    else:
+                        path.mkdir(mode=0o700)
+                        directories.add(directory)
+                if member.isdir():
+                    continue
+                target = destination.joinpath(*name.parts)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise RuntimeError(f"unreadable portable archive member: {member.name}")
+                with source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                mode = (member.mode & 0o755) | 0o600
+                target.chmod(mode if mode & stat.S_IXUSR else mode & ~0o111)
+            except FileExistsError as error:
+                raise RuntimeError(f"unsafe portable archive member collision: {member.name}") from error
 
 
 RELEASE_PACKAGE_SCHEMA = "emulebb.rust.package/2"
@@ -1931,7 +2164,7 @@ def _verify_portable_port(root: Path, manifest: dict, port: PortablePort) -> dic
 
 
 def _verify_sparse_large_offset(directory: Path) -> dict[str, int]:
-    """Exercise 64-bit file offsets on the filesystem used by the ARMv7 guest proof."""
+    """Exercise 64-bit file offsets on the filesystem used by the 32-bit guest."""
     offset = 4 * 1024**3 + 4096
     token = b"eMuleBB portable offset fixture"
     with tempfile.TemporaryFile(dir=directory) as fixture:
@@ -1944,7 +2177,7 @@ def _verify_sparse_large_offset(directory: Path) -> dict[str, int]:
         allocated = storage.st_blocks * 512
         if (storage.st_size != offset + len(token) or fixture.read(len(token)) != token
                 or allocated > 1024 * 1024):
-            raise RuntimeError("ARMv7 guest failed the sparse file check above 4 GiB")
+            raise RuntimeError("Portable guest failed the sparse file check above 4 GiB")
     return {"offsetBytes": offset, "logicalSizeBytes": storage.st_size, "allocatedBytes": allocated}
 
 
@@ -1966,19 +2199,21 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
                             render_webui: bool, verify_profile_ownership: bool = False,
                             expected_identity: dict[str, str] | None = None,
                             public_capture_path: Path | None = None,
-                            portable_port: tuple[PortablePort, dict] | None = None) -> dict[str, object]:
+                            portable_port: tuple[PortablePort, dict] | None = None,
+                            local_single_transfer: bool = False, armv7_delivery_diagnostics: bool = False) -> dict[str, object]:
     _unpack_portable_archive(asset, temp_root)
     root = temp_root / "emulebb-rust"
     evidence = None
     if portable_port is not None:
         port, manifest = portable_port
         evidence = _verify_portable_port(root, manifest, port)
-        if port.application_arch == "arm":
+        if port.elf_bits == 32:
             evidence["sparseLargeFile"] = _verify_sparse_large_offset(temp_root)
     result = _smoke_binary(root / "emulebb-rust", root / "webui", temp_root,
                            rust_repo=rust_repo, render_webui=render_webui,
                            verify_profile_ownership=verify_profile_ownership, expected_identity=expected_identity,
-                           public_capture_path=public_capture_path)
+                           public_capture_path=public_capture_path, local_single_transfer=local_single_transfer,
+                           **({"armv7_delivery_diagnostics": True} if armv7_delivery_diagnostics else {}))
     if evidence is not None:
         result["portableAbi"] = evidence
     return result
@@ -2346,6 +2581,8 @@ def main() -> int:
     parser.add_argument("--rust-repo", type=Path, help="Rust source for the full transfer fixture.")
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--failure-report-path", type=Path, help="Retain a separate sanitized failure receipt.")
+    parser.add_argument("--armv7-delivery-diagnostics", action="store_true",
+                        help="Retain delivery ownership evidence from a full native ARMv7 GNU replay.")
     parser.add_argument("--target-os", required=True, choices=("windows", "linux", "macos", "freebsd"))
     linux_ports = tuple(arch for os_name, arch in PORTABLE_PORTS if os_name == "linux")
     parser.add_argument("--platform", required=True, choices=("x64", "ARM64", "x86", *linux_ports))
@@ -2367,8 +2604,12 @@ def main() -> int:
                         help="Run the Linux x64 musl upgrade witness with the published schema-147 archive.")
     parser.add_argument("--upgrade-from-sha256", help="Independently pinned SHA-256 of the baseline package.")
     parser.add_argument("--upgrade-from-rust-repo", type=Path, help="Clean Rust checkout from the baseline package.")
+    parser.add_argument("--upgrade-from-stable-version", choices=STABLE_CONTINUITY_SCHEMAS,
+                        help="Prove same-schema continuity from this published Stable version.")
     parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
+    parser.add_argument("--local-portable-single-transfer", action="store_true",
+                        help="Run one verified transfer and restart for a local development GNU portable package.")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
     parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
@@ -2394,7 +2635,8 @@ def main() -> int:
     old_package = args.upgrade_from_windows_zip or args.upgrade_from_linux_archive
     old_source = args.upgrade_from_rust_repo
     old_sha256 = args.upgrade_from_sha256
-    upgrade = any(value is not None for value in (old_package, old_source, old_sha256))
+    stable_baseline_version = args.upgrade_from_stable_version
+    upgrade = any(value is not None for value in (old_package, old_source, old_sha256, stable_baseline_version))
     if upgrade:
         expected_target_os = "windows" if windows_upgrade else "linux"
         if (windows_upgrade == linux_upgrade or platform.machine().lower() not in {"x86_64", "amd64"}
@@ -2409,7 +2651,20 @@ def main() -> int:
         if not old_package.is_file() or file_sha256(old_package) != old_sha256:
             parser.error("The baseline package differs from its pinned SHA-256")
         old_revision = require_clean_git_source(old_source, label="Upgrade baseline source").revision
+        if stable_baseline_version and (args.expected_channel != "stable" or old_revision == args.expected_source_sha
+                                        or stable_baseline_version == args.release_version):
+            parser.error("Stable continuity requires a distinct Stable candidate build and version")
     portable_port = PORTABLE_PORTS.get((args.target_os, arch))
+    if args.armv7_delivery_diagnostics and (
+        (args.target_os, arch, args.linux_libc) != ("linux", "armv7", "gnu")
+        or args.local_portable_single_transfer or args.failure_report_path is None
+    ):
+        parser.error("ARMv7 delivery diagnostics require full native ARMv7 GNU smoke and a failure report path")
+    if args.local_portable_single_transfer and (
+        portable_port is None or args.target_os != "linux" or args.linux_libc != "gnu"
+        or args.expected_channel != "development" or os.environ.get("GITHUB_ACTIONS") == "true"
+    ):
+        parser.error("The single-transfer diagnostic requires a local development GNU portable package")
     if portable_port is None and (args.target_os == "freebsd" or arch in linux_ports):
         parser.error("Select a supported portable OS and CPU combination")
     if portable_port is not None:
@@ -2557,6 +2812,11 @@ def main() -> int:
                 provenance = {"candidateManifestSha256": candidate_digest}
             else:
                 manifest = _verify_package_manifest(asset, args.expected_source_sha, args.release_version, expected_target)
+                if args.local_portable_single_transfer and (
+                    manifest.get("origin") != "local-development" or manifest.get("channel") != "development"
+                    or manifest.get("workflow") is not None
+                ):
+                    raise RuntimeError("The single-transfer diagnostic requires a local development package manifest")
                 if args.retained_package_sha256 and manifest["sha256"] != args.retained_package_sha256:
                     raise RuntimeError("Package manifest differs from the independently selected SHA-256.")
                 if basic_deb and manifest["sha256"] != args.basic_deb_sha256:
@@ -2585,6 +2845,7 @@ def main() -> int:
                         asset, child, rust_repo=args.rust_repo.resolve(), expected_identity=expected_identity,
                         old_package=old_package, old_sha256=old_sha256, old_source=old_source, old_revision=old_revision,
                         replace_program=_replace_windows_program if windows_upgrade else _replace_linux_program,
+                        stable_baseline_version=stable_baseline_version,
                     )
                 elif universal2:
                     result = smoke(asset, child, expected_identity=expected_identity)
@@ -2598,6 +2859,8 @@ def main() -> int:
                         **({"basic_deb": True} if basic_deb else {}),
                         **({"verify_x86": True} if windows_x86 else {}),
                         **({"portable_port": (portable_port, manifest)} if portable_port is not None else {}),
+                        **({"local_single_transfer": True} if args.local_portable_single_transfer else {}),
+                        **({"armv7_delivery_diagnostics": True} if args.armv7_delivery_diagnostics else {}),
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
@@ -2654,8 +2917,12 @@ def main() -> int:
               or (_native_windows_10_x86(windows_host) if windows_x86
                   else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    proof_name = "continuity" if stable_baseline_version else "upgrade"
+    schema = f"emulebb.rust.{args.target_os}-profile-{proof_name}/1" if upgrade else "emulebb.rust.package-smoke/3"
+    if args.local_portable_single_transfer:
+        schema = "emulebb.rust.portable-single-transfer/1"
     report = {
-        "schema": f"emulebb.rust.{args.target_os}-profile-upgrade/1" if upgrade else "emulebb.rust.package-smoke/3",
+        "schema": schema,
         "status": "passed", "sourceSha": args.expected_source_sha,
         "harnessSha": harness_before.revision,
         "origin": "github-actions" if hosted else "local-development",
@@ -2666,6 +2933,7 @@ def main() -> int:
         **({"guestClass": f"{args.target_os}-x64",
             "job": os.environ.get("GITHUB_JOB") if hosted else None} if upgrade else {}),
         **({"windowsHost": windows_host} if windows_host is not None else {}),
+        **({"publicationEligible": False} if args.local_portable_single_transfer else {}),
         **({"httpSocketTimeoutSeconds": http_timeout} if http_timeout is not None else {}),
         **({"peerConnectionTimeout": "package-default"} if package_peer_timeout else {}),
         "platform": f"{args.target_os}-{arch}" + (f"-{args.linux_libc}" if args.linux_libc else ""),

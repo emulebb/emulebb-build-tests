@@ -121,6 +121,7 @@ def prepare_ed2k_server_binary(
     *,
     repo_override: str | None = None,
     exe_override: str | None = None,
+    allow_historical: bool = False,
 ) -> Ed2kServerBinary:
     """Prepares the managed Rust ED2K server binary."""
 
@@ -130,6 +131,7 @@ def prepare_ed2k_server_binary(
         workspace_root,
         repo_override=repo_override,
         exe_override=exe_override,
+        allow_historical=allow_historical,
     )
 
 
@@ -146,6 +148,7 @@ def launch_ed2k_server(
     catalog_files: list[dict[str, object]] | None = None,
     repo_override: str | None = None,
     exe_override: str | None = None,
+    allow_historical: bool = False,
     protocol_obfuscation: bool = True,
     offerfiles_v1: bool = False,
     soft_limit_files: int = 5000,
@@ -173,6 +176,7 @@ def launch_ed2k_server(
         fixture_files=catalog_files,
         repo_override=repo_override,
         exe_override=exe_override,
+        allow_historical=allow_historical,
         protocol_obfuscation=protocol_obfuscation,
         offerfiles_v1=offerfiles_v1,
         soft_limit_files=soft_limit_files,

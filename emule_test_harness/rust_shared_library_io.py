@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
+import math
 import os
+import platform
 import shlex
 import socket
 import sqlite3
@@ -16,18 +19,20 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing
-from dataclasses import dataclass
+from contextlib import closing, nullcontext
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cache
 from itertools import islice
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypedDict
 
 from . import (
+    armv7_resource_admission,
     diagnostic_logs,
     ed2k_server as ed2k_harness,
     kad_nodes,
+    native_slot_recycle,
     rust_client,
     rust_cgroup_budget,
     rust_local_ed2k,
@@ -62,6 +67,7 @@ FIXTURE_SCHEMA = fixture.FIXTURE_SCHEMA
 API_KEY = "rust-shared-library-io-local-only-key"
 COUPLED_P2P_IP = "127.0.0.1"
 COUPLED_KAD_PORT = 20020
+COUPLED_SCAN_POLL_SECONDS = 0.25
 PERSISTENCE_POLICY_ENV = "EMULEBB_PERSISTENCE_QUALIFICATION"
 PERSISTENCE_POLICIES = ("adaptive", "fixed", "scaled-bytes", "candidate-eight")
 PERSISTENCE_TRACE_TARGET = "transfer_persistence"
@@ -69,6 +75,8 @@ PERSISTENCE_SHUTDOWN_LOG_MAX_BYTES = 1024 * 1024
 LARGER_HOST_MEMORY_BYTES = 4 * 1024 ** 3
 LARGER_HOST_CPUS = 8
 DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60
+INITIAL_SCAN_NO_PROGRESS_SECONDS = 5 * 60
+CATALOG_FENCE_POLL_SECONDS = 0.5
 DEFAULT_WATCHER_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_WATCHER_POLL_SECONDS = 0.5
 STARTUP_SHARED_CATALOG_COHORT = 200
@@ -77,6 +85,16 @@ DEFAULT_LAN_STARTUP_TIMEOUT_SECONDS = 5 * 60
 DEFAULT_OFFERFILES_SCALE_TIMEOUT_SECONDS = 3 * 60 * 60
 HOSTED_LIBRARY_DISK_RESERVE_BYTES = 2 * 1024 ** 3
 STATUS_LATENCY_LIMIT_SECONDS = 10.0
+LOW_RESOURCE_PROFILES = {
+    "regression-256": (256, 1_000, 20, 30 * 60),
+    "advisory-128": (128, 100, 2, 10 * 60),
+}
+LIBRARY_CONTAINER_AMD64_TARGET = "x86_64-unknown-linux-gnu"
+LIBRARY_CONTAINER_ARM64_TARGET = "aarch64-unknown-linux-gnu"
+LIBRARY_CONTAINER_TARGETS = {
+    LIBRARY_CONTAINER_AMD64_TARGET: ("x86_64", "amd64"),
+    LIBRARY_CONTAINER_ARM64_TARGET: ("aarch64", "arm64"),
+}
 LIBRARY_FILES_PROBE_PATH = "/library/files?view=shared&limit=1&countTotal=true"
 LIBRARY_FILE_SORTS = (
     "displayName", "sizeBytes", "sessionUploadedBytes", "sessionUploadRequests",
@@ -426,13 +444,21 @@ def prepare_fixture(
     *,
     allow_non_ssd: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC,
+    observe_progress: Callable[[int], object] | None = None,
+    writeback: storage.FixtureWriteback | None = None,
+    guest_fixture_target: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Create or resume the owned synthetic library; never removes user data."""
 
     spec.validate()
-    inventory = physical_disk_inventory()
-    target = target_disk(paths, inventory)
-    assert_ssd_target(target, allow_non_ssd=allow_non_ssd)
+    if guest_fixture_target is None:
+        target = target_disk(paths, physical_disk_inventory())
+        assert_ssd_target(target, allow_non_ssd=allow_non_ssd)
+    else:
+        target = guest_fixture_target
+    reported_target = {"role": "ssdBaseline" if guest_fixture_target is None else "guestExt4"} | {
+        key: target.get(key) for key in ("diskNumber", "counterKey", "mediaType", "busType", "friendlyName")
+    }
     if paths.scenario_root.exists() and not paths.owner_path.is_file():
         raise RuntimeError(
             f"refusing to use unowned scenario directory: {paths.scenario_root}"
@@ -460,19 +486,7 @@ def prepare_fixture(
                     "elapsedSeconds": 0.0,
                     "fixture": validation,
                     "contentGeneration": existing.get("contentGeneration"),
-                    "targetRoots": [
-                        {"role": "ssdBaseline"}
-                        | {
-                            key: target.get(key)
-                            for key in (
-                                "diskNumber",
-                                "counterKey",
-                                "mediaType",
-                                "busType",
-                                "friendlyName",
-                            )
-                        }
-                    ],
+                    "targetRoots": [reported_target],
                 }
     space = fixture_space_preflight(paths, spec, target)
     storage.make_directories(paths.scenario_root)
@@ -491,16 +505,19 @@ def prepare_fixture(
     reused = 0
     pruned = fixture.prune_superseded_fixture_paths(paths.fixture_root, spec)
     started = time.monotonic()
-    for index, path, size in iter_fixture_files(paths.fixture_root, spec):
-        if storage.is_file(path) and storage.stat(path).st_size == size:
-            reused += 1
-            continue
-        _write_payload(path, deterministic_payload(index, size))
-        created += 1
-        if (created + reused) % 1000 == 0:
-            print(
-                f"prepared {created + reused:,}/{spec.file_count:,} files", flush=True
-            )
+    with writeback if writeback is not None else nullcontext():
+        for index, path, size in iter_fixture_files(paths.fixture_root, spec):
+            if storage.is_file(path) and storage.stat(path).st_size == size:
+                reused += 1
+                continue
+            _write_payload(path, deterministic_payload(index, size), writeback=writeback)
+            created += 1
+            if (created + reused) % 1000 == 0:
+                print(
+                    f"prepared {created + reused:,}/{spec.file_count:,} files", flush=True
+                )
+                if observe_progress is not None:
+                    observe_progress(created + reused)
     validation = validate_fixture(paths.fixture_root, spec)
     if not validation["ok"]:
         raise RuntimeError(f"fixture validation failed: {validation}")
@@ -518,19 +535,7 @@ def prepare_fixture(
         "spacePreflight": space,
         "elapsedSeconds": round(time.monotonic() - started, 3),
         "fixture": validation,
-        "targetRoots": [
-            {"role": "ssdBaseline"}
-            | {
-                key: target.get(key)
-                for key in (
-                    "diskNumber",
-                    "counterKey",
-                    "mediaType",
-                    "busType",
-                    "friendlyName",
-                )
-            }
-        ],
+        "targetRoots": [reported_target],
     }
 
 
@@ -648,6 +653,50 @@ class RestClient:
                         "latencySeconds": round(time.monotonic() - started, 6),
                     }
                 )
+
+
+def _persistence_read(fetch: Callable[[float], dict], evidence: dict, *, deadline: float) -> dict:
+    """Observe typed read pressure within the caller's existing monotonic window."""
+    started = time.monotonic()
+    busy_started = None
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            result = fetch(min(left, STATUS_LATENCY_LIMIT_SECONDS))
+        except (rust_local_ed2k.RustRestFailure, urllib.error.HTTPError) as error:
+            if isinstance(error, rust_local_ed2k.RustRestFailure):
+                busy = error.status == 503 and error.response_error.get("code") == "PERSISTENCE_BUSY"
+            else:
+                if error.code != 503:
+                    raise
+                try:
+                    busy = json.loads(error.read(8192))["error"]["code"] == "PERSISTENCE_BUSY"
+                except (ValueError, TypeError, KeyError):
+                    busy = False
+                finally:
+                    error.close()
+            if not busy:
+                raise
+            observed = time.monotonic()
+            if busy_started is None:
+                busy_started = observed
+            evidence.update(httpStatus=503, errorCode="PERSISTENCE_BUSY")
+            evidence["busyResponses"] = evidence.get("busyResponses", 0) + 1
+            evidence["lastBusyElapsedSeconds"] = round(observed - started, 3)
+            time.sleep(max(0.0, min(0.5, deadline - observed)))
+        else:
+            finished = time.monotonic()
+            if finished > deadline:
+                raise TimeoutError("Persistence read exceeded its observation window")
+            evidence["successfulReads"] = evidence.get("successfulReads", 0) + 1
+            if busy_started is not None:
+                evidence["recoveredReads"] = evidence.get("recoveredReads", 0) + 1
+                evidence["maxBusySeconds"] = max(evidence.get("maxBusySeconds", 0),
+                                                 round(finished - busy_started, 3))
+            return result
+    if busy_started is not None:
+        evidence["unrecoveredBusySeconds"] = round(time.monotonic() - busy_started, 3)
+        raise TimeoutError("PERSISTENCE_BUSY did not clear before the read observation ended")
+    raise TimeoutError("Persistence read has no time left in the observation window")
 
 
 def wait_for_rest(
@@ -893,6 +942,42 @@ def completed_reload_from_logs(
     return None
 
 
+class InitialScanStalled(TimeoutError):
+    """The initial scan stopped advancing its bounded workload counters."""
+
+
+@dataclass
+class InitialScanBudget:
+    """Credit elapsed scan time only through the last verified counter advance."""
+
+    started: float
+    expected_files: int
+    expected_bytes: int
+    last_progress: float | None = None
+    high_water: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def credited_seconds(self) -> float:
+        return 0.0 if self.last_progress is None else self.last_progress - self.started
+
+    def observe(self, progress: dict[str, object], now: float) -> None:
+        counters = {"scannedCount": self.expected_files, "hashedCount": self.expected_files,
+                    "completedReadBytes": self.expected_bytes}
+        advanced = False
+        for name, limit in counters.items():
+            value = progress.get(name)
+            if type(value) is int and self.high_water.get(name, 0) < value <= limit:
+                self.high_water[name] = value
+                advanced = True
+        if advanced:
+            self.last_progress = now
+
+    def check_idle(self, now: float) -> None:
+        last_progress = self.started if self.last_progress is None else self.last_progress
+        if now - last_progress >= INITIAL_SCAN_NO_PROGRESS_SECONDS:
+            raise InitialScanStalled("Initial scan counters stopped advancing")
+
+
 def wait_for_reload(
     *,
     label: str,
@@ -905,6 +990,8 @@ def wait_for_reload(
     poll_seconds: float,
     completion_logs: tuple[Path, dict[Path, int]] | None = None,
     observe: Callable[[dict[str, object]], None] | None = None,
+    initial_budget: InitialScanBudget | None = None,
+    read_request: Callable[..., dict] | None = None,
 ) -> dict[str, object]:
     """Poll one reload to completion while retaining only sanitized counters."""
 
@@ -914,19 +1001,24 @@ def wait_for_reload(
     disk_before = disk_io_snapshot(disk_counter_key)
     max_active = 0
     max_disk_active = 0
+    read = read_request or client.request
     observations: list[dict[str, object]] = []
     final: dict[str, object] | None = None
     completed_reload: dict[str, object] | None = None
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline + (initial_budget.credited_seconds if initial_budget else 0):
         if process.poll() is not None:
             raise RuntimeError(
                 f"emulebb-rust exited during {label} with code {process.returncode}"
             )
+        if initial_budget is not None:
+            initial_budget.check_idle(time.monotonic())
         sampler.maybe_sample()
-        data = client.request(
+        data = read(
             "GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
         )
         progress = compact_progress(data)
+        if initial_budget is not None:
+            initial_budget.observe(progress, time.monotonic())
         if observe is not None:
             observe(progress)
         max_active = max(max_active, int(progress.get("activeHashCount") or 0))
@@ -963,7 +1055,7 @@ def wait_for_reload(
     sampler.maybe_sample(force=True)
     disk_after = disk_io_snapshot(disk_counter_key)
     shared_started = time.monotonic()
-    shared = client.request(
+    shared = read(
         "GET",
         LIBRARY_FILES_PROBE_PATH,
         timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS,
@@ -1181,7 +1273,9 @@ def storage_acceptance(
     return checks
 
 
-def retained_download_observation(client: RestClient) -> dict[str, object]:
+def retained_download_observation(
+    client: RestClient, expected: dict[str, int] = RETAINED_DOWNLOAD_EXPECTED,
+) -> dict[str, object]:
     """Capture the combined workload's public counts without timing promises."""
     counts = client.request("GET", "/snapshot")["downloads"]
     stats = client.request("GET", "/stats")
@@ -1192,10 +1286,10 @@ def retained_download_observation(client: RestClient) -> dict[str, object]:
         "started": sum(resources.get(key, 0) for key in ("active", "preparing", "waiting")),
     }
     observed["ok"] = observed == {
-        "unfinished": RETAINED_DOWNLOAD_EXPECTED["unfinishedDownloads"],
-        "completed": RETAINED_DOWNLOAD_EXPECTED["completedDownloads"],
-        "total": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"],
-        "started": RETAINED_DOWNLOAD_EXPECTED["startedDownloads"],
+        "unfinished": expected["unfinishedDownloads"],
+        "completed": expected["completedDownloads"],
+        "total": expected["downloadJobs"],
+        "started": expected["startedDownloads"],
     }
     return observed
 
@@ -1361,9 +1455,79 @@ class _MissingHashingOverlap(RuntimeError):
     """The complete transfer lifecycle passed without concurrent hashing."""
 
 
+def require_low_resource_activation_server(native, base_url: str, expected: dict) -> dict:
+    """Require the same single enabled static loopback endpoint around restart."""
+    servers = rust_rest_contract.iter_servers(
+        lambda path: native.request_document(base_url, "GET", "/api/v1" + path, API_KEY),
+    )
+    rows = list(islice(servers, 2))
+    if (len(rows) != 1 or rows[0].get("address") != COUPLED_P2P_IP
+            or rows[0].get("static") is not True or rows[0].get("enabled") is not True
+            or any(rows[0].get(key) != expected.get(key) for key in ("id", "address", "port"))):
+        raise RuntimeError("Low-resource transport requires the same single enabled static loopback server")
+    return {key: rows[0][key] for key in ("id", "address", "port", "static", "enabled")}
+
+
+def reactivate_low_resource_receiver(native, base_url: str, evidence: dict) -> None:
+    """Restore public eD2K transport only after the local activation fixture checks out."""
+    evidence["activationServerAfterRestart"] = require_low_resource_activation_server(
+        native, base_url, evidence["activationServer"],
+    )
+    acknowledgement = native.request_json(base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
+    rust_openapi_responses.validate_openapi_schema_component_payload("ServerConnectAcknowledgement", acknowledgement)
+    evidence["networkActivationAfterRestart"] = acknowledgement
+
+
+def _read_post_restart_detail(native, base_url: str, path: str, deadline: float,
+                              read_attempts: list[dict], observation: dict) -> dict:
+    """Bound each completion GET by the existing poll deadline and retain its timing."""
+    def fetch() -> dict:
+        started = time.monotonic()
+        remaining = deadline - started
+        if remaining <= 0:
+            raise rust_local_ed2k.WaitDeadlineExceeded("Post-restart download detail deadline expired")
+        observation["attemptCount"] += 1
+        attempt = {"attempt": observation["attemptCount"]}
+        timeout = native.HTTP_TIMEOUT_SECONDS
+        token = timeout.set(min(timeout.get(), remaining))
+        try:
+            return native.request_json(base_url, "GET", "/api/v1" + path, API_KEY)
+        except TimeoutError:
+            observation["timeoutCount"] += 1
+            observation["timeoutAttempts"].append(attempt)
+            raise
+        finally:
+            timeout.reset(token)
+            attempt["latencySeconds"] = round(time.monotonic() - started, 6)
+            observation["lastAttempt"] = attempt
+
+    return native._parallel_read(fetch, read_attempts, path=path)
+
+
+@dataclass
+class PayloadProgress:
+    """Credit only new present or verified bytes from the admitted payload."""
+
+    size: int
+    started: float = field(default_factory=lambda: time.monotonic())
+    last_progress: float | None = None
+    high_water: dict[str, int] = field(default_factory=dict)
+
+    def observe(self, observed: dict[str, object]) -> None:
+        for key in ("presentBytes", "verifiedBytes"):
+            value = observed.get(key)
+            if type(value) is int and self.high_water.get(key, 0) < value <= self.size:
+                self.high_water[key] = value
+                self.last_progress = time.monotonic()
+
+    def credited_seconds(self) -> float:
+        return 0.0 if self.last_progress is None else self.last_progress - self.started
+
+
 def verify_coupled_watcher(
     *, run_root: Path, watch_root: Path, profile_dir: Path,
     observe: Callable[[], dict[str, object]], timeout_seconds: float,
+    payload_progress: PayloadProgress | None = None,
 ) -> dict[str, object]:
     """Witness a watched file's durable admission and removal during the transfer."""
     deadline = time.monotonic() + timeout_seconds
@@ -1376,11 +1540,15 @@ def verify_coupled_watcher(
     key = _normalized_path_key(probe)
     staged.write_bytes(b"foundation coupled watcher evidence\n" * 1024)
     before = observe()
+    if payload_progress is not None:
+        payload_progress.observe(before)
     staged.replace(probe)
     try:
         def admitted_with_progress() -> dict[str, object] | None:
             row = _watcher_database_rows(profile_dir).get(key)
             progress = observe()
+            if payload_progress is not None:
+                payload_progress.observe(progress)
             if (row and row["completed"] == 1 and row["md4Acquired"] == 1
                     and row["aichAcquired"] == 1
                     and progress["verifiedBytes"] > before["verifiedBytes"]):
@@ -1391,12 +1559,14 @@ def verify_coupled_watcher(
             admitted_with_progress, timeout_seconds=max(0, deadline - time.monotonic()),
             interval_seconds=0.5, description="watched-file admission during verified transfer progress",
             retry_exceptions=(sqlite3.OperationalError,),
+            **({"extend_seconds": payload_progress.credited_seconds} if payload_progress is not None else {}),
         )
     finally:
         probe.unlink(missing_ok=True)
     rust_local_ed2k.wait_for(
         lambda: True if key not in _watcher_database_rows(profile_dir) else None,
-        timeout_seconds=max(0, deadline - time.monotonic()), interval_seconds=0.5,
+        timeout_seconds=(timeout_seconds if payload_progress is not None else max(0, deadline - time.monotonic())),
+        interval_seconds=0.5,
         description="watched-file removal without an explicit scan",
         retry_exceptions=(sqlite3.OperationalError,),
     )
@@ -1414,6 +1584,10 @@ def run_coupled_reload(
     require_hashing_overlap: bool = True,
     kad_publications: CoupledKadPublications | None = None,
     watch_root: Path | None = None,
+    low_resource_restart: Callable[..., tuple] | None = None,
+    retained_expected: dict[str, int] | None = None,
+    low_disk_transfer: Callable[[str, int], None] | None = None,
+    productive_guest: bool = False,
 ) -> dict[str, object]:
     """Verify real payload progress during hashing, then restore the job cohort.
 
@@ -1421,15 +1595,22 @@ def run_coupled_reload(
     remains known after explicit removal; baseline jobs and library copies do not
     change. Failure evidence is updated in the caller-owned report throughout.
     """
+    if productive_guest and (low_resource_restart is None or watch_root is None):
+        raise ValueError("Guest progress credit requires the bounded watcher and partial restart workload")
     native = _native_transfer_harness()
     base_url = client.base_url.removesuffix("/api/v1")
-    deadline = time.monotonic() + float(reload_args["timeout_seconds"])
+    # The native guest's phases have their own I/O and progress bounds.
+    # A preceding productive phase must not consume the next phase's allowance.
+    deadline = math.inf if productive_guest else time.monotonic() + float(reload_args["timeout_seconds"])
     source_process = source_client = source_sampler = None
     upload_poller = None
     read_attempts: list[dict] = []
     start_attempts: list[dict] = []
+    # A warm, small mutation can hash between the normal scan polls.
+    coupled_poll_seconds = min(float(reload_args["poll_seconds"]), COUPLED_SCAN_POLL_SECONDS)
     evidence.update(status="running", readAttempts=read_attempts, startAttempts=start_attempts,
-                    observations=[], overlapObservations=0)
+                    observations=[], overlapObservations=0, activeHashObservations=0,
+                    scanPollSeconds=coupled_poll_seconds)
 
     def remaining() -> float:
         value = deadline - time.monotonic()
@@ -1437,10 +1618,9 @@ def run_coupled_reload(
             raise TimeoutError("coupled scan/transfer exceeded the campaign deadline")
         return value
 
-    def read(path: str, *, collection: bool = False) -> dict:
-        request = native.request_document if collection else native.request_json
+    def read(path: str) -> dict:
         return native._parallel_read(
-            lambda: request(base_url, "GET", "/api/v1" + path, API_KEY),
+            lambda: native.request_json(base_url, "GET", "/api/v1" + path, API_KEY),
             read_attempts, path=path,
         )
 
@@ -1467,7 +1647,8 @@ def run_coupled_reload(
         acknowledgement_schema = rust_openapi_responses.openapi_schema_component(
             openapi, "ServerConnectAcknowledgement")
         payload_path = run_root / "coupled-source-data" / "Foundation.Coupled.Payload.bin"
-        payload = native._write_transfer_payload(payload_path, 64 * 1024 * 1024,
+        payload_mib = 24 if low_resource_restart is not None else 64
+        payload = native._write_transfer_payload(payload_path, payload_mib * 1024 * 1024,
                                                  identity=b"foundation-coupled-scan")
         ip = COUPLED_P2P_IP
         ports: set[int] = {20019, COUPLED_KAD_PORT}
@@ -1494,19 +1675,40 @@ def run_coupled_reload(
         ports.add(source_rest)
         server_port = native._available_unique_port(ports, host=ip)
         evidence["networkActivation"] = {}
+        server_settings = {"address": ip, "port": server_port}
+        if low_resource_restart is not None:
+            # The loopback endpoint deliberately refuses connections. A static
+            # fixture survives the product's persisted non-static dead-server
+            # retirement so the receiver can explicitly reconnect after restart.
+            server_settings.update(static=True, enabled=True)
         for label, url in (("source", source_client.base_url.removesuffix("/api/v1")),
                            ("receiver", base_url)):
-            native.request_json(url, "POST", "/api/v1/servers", API_KEY,
-                                {"address": ip, "port": server_port}, expected_statuses=(201,))
+            created = native.request_json(url, "POST", "/api/v1/servers", API_KEY,
+                                          server_settings, expected_statuses=(201,))
+            if low_resource_restart is not None and label == "receiver":
+                evidence["activationServer"] = require_low_resource_activation_server(
+                    native, url, {**server_settings, "id": created.get("id")},
+                )
             activated = native.request_json(url, "POST", "/api/v1/servers/operations/connect", API_KEY)
             evidence["networkActivation"][label] = activated
             rust_openapi_responses.validate_openapi_schema(openapi, acknowledgement_schema, activated)
         if kad_publications is not None:
             client.request("POST", "/kad/operations/start", {})
             evidence["kadReadiness"] = kad_publications.prove_ready()
+        source_scan = InitialScanBudget(time.monotonic(), 1, payload["sizeBytes"]) if productive_guest else None
+
+        def credit_source_scan() -> float:
+            assert source_scan is not None
+            scan = source_client.request("GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+            source_scan.observe(compact_progress(scan), time.monotonic())
+            return source_scan.credited_seconds
+
+        if source_scan is not None:
+            evidence["sourceScanHighWater"] = source_scan.high_water
         published = rust_local_ed2k.publish_shared_tree(
             source_client.base_url.removesuffix("/api/v1"), API_KEY,
             root=payload_path.parent, file_name=payload_path.name, timeout_seconds=min(120, remaining()),
+            **({"observe_pending": credit_source_scan} if source_scan is not None else {}),
         )["sharedFiles"]["matched"]
         file_hash = published["hash"]
         admission = native.request_json(base_url, "POST", "/api/v1/downloads", API_KEY,
@@ -1528,11 +1730,32 @@ def run_coupled_reload(
         if kad_publications is not None:
             evidence["kadSamplesDuringHashing"] = 0
 
-        def observe(progress: dict[str, object]) -> dict[str, object]:
+        def read_library_page(path: str) -> dict:
+            paging = evidence["libraryPaging"]
+
+            def fetch() -> dict:
+                timeout = min(STATUS_LATENCY_LIMIT_SECONDS, remaining())
+                started = time.monotonic()
+                try:
+                    document = native.request_document(
+                        base_url, "GET", "/api/v1" + path, API_KEY, timeout_seconds=timeout,
+                    )
+                finally:
+                    elapsed = time.monotonic() - started
+                    paging["pageAttempts"] = paging.get("pageAttempts", 0) + 1
+                    paging["lastPageLatencySeconds"] = elapsed
+                    paging["maxPageLatencySeconds"] = max(paging.get("maxPageLatencySeconds", 0), elapsed)
+                if elapsed > timeout:
+                    raise TimeoutError("coupled library page exceeded its observation budget")
+                return document
+
+            return native._parallel_read(fetch, read_attempts, path=path)
+
+        def observe(progress: dict[str, object], *, detail: dict | None = None) -> dict[str, object]:
             nonlocal previous_hashing_bytes, last_print, last_library_probe
             source_sampler.maybe_sample()
             sampler.maybe_sample()
-            row = read(f"/downloads/{job_id}")
+            row = read(f"/downloads/{job_id}") if detail is None else detail
             totals = native._parallel_read(
                 lambda: rust_local_ed2k.download_part_totals(base_url, API_KEY, job_id),
                 read_attempts, path=f"/downloads/{job_id}/parts",
@@ -1562,7 +1785,7 @@ def run_coupled_reload(
                     started = time.monotonic()
                     # Require an actual continuation page through the canonical cursor helper.
                     rows = rust_rest_contract.iter_library_files(
-                        lambda path: read(path, collection=True), view="shared", limit=50,
+                        read_library_page, view="shared", limit=50,
                     )
                     if len(list(islice(rows, 51))) != 51:
                         raise RuntimeError("coupled library traversal did not reach page two")
@@ -1579,6 +1802,7 @@ def run_coupled_reload(
                         if traversed_pages:
                             evidence["libraryPaging"]["duringHashing"] += 1
             if observed["activeHashCount"] > 0:
+                evidence["activeHashObservations"] += 1
                 if previous_hashing_bytes is not None and observed["presentBytes"] > previous_hashing_bytes:
                     evidence["overlapObservations"] += 1
                 previous_hashing_bytes = observed["presentBytes"]
@@ -1596,22 +1820,64 @@ def run_coupled_reload(
             description="coupled payload byte progress before scan", retry_exceptions=(),
         )
         if watch_root is not None:
+            watch_progress = PayloadProgress(payload["sizeBytes"]) if productive_guest else None
+            if watch_progress is not None:
+                evidence["watcherPayloadHighWater"] = watch_progress.high_water
             evidence["watcherDuringPayload"] = verify_coupled_watcher(
                 run_root=run_root, watch_root=watch_root, profile_dir=profile_dir,
                 observe=lambda: observe({}), timeout_seconds=min(40, remaining()),
+                **({"payload_progress": watch_progress} if watch_progress is not None else {}),
             )
-        if before_scan is not None:
-            before_scan()
-        if "completion_logs" in reload_args:
-            reload_args = {**reload_args, "completion_logs": (profile_dir, reload_log_offsets(profile_dir))}
-        client.request("POST", "/library/scan", {})
-        changed = wait_for_reload(client=client, process=process, sampler=sampler,
-                                  **{**reload_args, "timeout_seconds": remaining()}, observe=observe)
-        evidence["mutationScan"] = changed
+        changed = {}
+        if low_resource_restart is not None:
+            client, sampler = low_resource_restart(
+                job_id=job_id, file_hash=file_hash, payload=payload, timeout_seconds=remaining(),
+            )
+        else:
+            if before_scan is not None:
+                before_scan()
+            if "completion_logs" in reload_args:
+                reload_args = {**reload_args, "completion_logs": (profile_dir, reload_log_offsets(profile_dir))}
+            client.request("POST", "/library/scan", {})
+            changed = wait_for_reload(client=client, process=process, sampler=sampler,
+                                      **{**reload_args, "timeout_seconds": remaining(),
+                                         "poll_seconds": coupled_poll_seconds}, observe=observe)
+            evidence["mutationScan"] = changed
+        completion_deadline = min(deadline, time.monotonic() + 300)
+        completion_progress = PayloadProgress(payload["sizeBytes"]) if productive_guest else None
+        if completion_progress is not None:
+            evidence["completionPayloadHighWater"] = completion_progress.high_water
+        completion_poll_seconds = 0.5
+        detail_observation = None
+        path = f"/downloads/{job_id}"
+        if low_resource_restart is not None:
+            detail_observation = {"path": "/api/v1" + path, "attemptCount": 0, "timeoutCount": 0, "timeoutAttempts": []}
+            evidence["postRestartCompletionDetail"] = detail_observation
+
+        def completion_probe() -> bool | None:
+            detail = None
+            if detail_observation is not None:
+                request_deadline = completion_deadline + (completion_progress.credited_seconds() if completion_progress else 0)
+                try:
+                    detail = _read_post_restart_detail(native, base_url, path, request_deadline,
+                                                       read_attempts, detail_observation)
+                except TimeoutError as error:
+                    # This one read can time out while delivery is still committing.
+                    if request_deadline - time.monotonic() <= completion_poll_seconds:
+                        raise rust_local_ed2k.WaitDeadlineExceeded(
+                            "Post-restart download detail deadline expired after a transport timeout"
+                        ) from error
+                    return None
+            observed = observe({}, detail=detail)
+            if completion_progress is not None:
+                completion_progress.observe(observed)
+            return True if observed["state"] == "completed" else None
+
         rust_local_ed2k.wait_for(
-            lambda: True if observe({})["state"] == "completed" else None,
-            timeout_seconds=min(300, remaining()), interval_seconds=0.5,
+            completion_probe,
+            timeout_seconds=min(300, remaining()), interval_seconds=completion_poll_seconds,
             description="coupled payload completion after scan", retry_exceptions=(),
+            **({"extend_seconds": completion_progress.credited_seconds} if completion_progress is not None else {}),
         )
         delivered = rust_local_ed2k.wait_for_download_completed(
             base_url, API_KEY, job_id, expected_hash=file_hash, expected_size=payload["sizeBytes"],
@@ -1637,29 +1903,61 @@ def run_coupled_reload(
         if outcome.get("status") != "accepted" or outcome.get("httpStatus") != 202:
             raise RuntimeError("coupled fixture removal was not accepted")
 
+        retirement_seconds = min(120, remaining())
+        retirement_deadline = time.monotonic() + retirement_seconds
+        retirement_pressure: dict = {}
+        if productive_guest:
+            evidence["retirementReadPressure"] = retirement_pressure
+            print("regression-256: observing exact fixture retirement", file=sys.stderr, flush=True)
+
+        def retirement_read(path: str) -> dict:
+            if not productive_guest:
+                return read(path)
+
+            def fetch(timeout: float) -> dict:
+                return native.request_document(base_url, "GET", "/api/v1" + path, API_KEY,
+                                               timeout_seconds=timeout)["data"]
+
+            route = "libraryDetail" if path.startswith("/library/") else "download"
+            return _persistence_read(fetch, retirement_pressure.setdefault(route, {}), deadline=retirement_deadline)
+
         def retired() -> bool | None:
             try:
-                read(f"/downloads/{job_id}")
+                retirement_read(f"/downloads/{job_id}")
             except rust_local_ed2k.RustRestFailure as error:
                 if error.status != 404 or error.response_error.get("code") != "NOT_FOUND":
                     raise
             else:
                 evidence["retirement"] = {"jobAbsent": False}
                 return None
-            file = read(f"/library/files/{file_hash}")
-            if type(file.get("present")) is not bool:
-                raise RuntimeError("coupled retirement requires a library presence boolean")
+            if productive_guest:
+                evidence["retirement"] = {"jobAbsent": True, "libraryPresent": None,
+                                          "outputExists": (profile_dir / "incoming" / payload_path.name).exists()}
+            file = retirement_read(f"/library/files/{file_hash}")
+            if type(file.get("present")) is not bool or (productive_guest and file.get("hash") != file_hash):
+                raise RuntimeError("coupled retirement requires the exact library presence readback")
             evidence["retirement"] = {"jobAbsent": True, "libraryPresent": file["present"],
                                       "outputExists": (profile_dir / "incoming" / payload_path.name).exists()}
             return True if not file["present"] and not evidence["retirement"]["outputExists"] else None
 
-        rust_local_ed2k.wait_for(retired, timeout_seconds=min(120, remaining()), interval_seconds=0.5,
+        rust_local_ed2k.wait_for(retired, timeout_seconds=retirement_seconds, interval_seconds=0.5,
                                 description="coupled fixture retirement", retry_exceptions=())
-        evidence["baselineRestored"] = retained_download_observation(client)
+        evidence["baselineRestored"] = (
+            retained_download_observation(client)
+            if retained_expected is None else retained_download_observation(client, retained_expected)
+        )
+        if low_resource_restart is not None and watch_root is not None:
+            if evidence["libraryPaging"]["completedTraversals"] == 0:
+                raise RuntimeError("low-resource transfer had no overlapping paged read")
+        if low_disk_transfer is not None and evidence["baselineRestored"]["ok"]:
+            low_disk_transfer(source_client.base_url.removesuffix("/api/v1"), source_tcp)
         evidence["ok"] = (not require_hashing_overlap or evidence["overlapObservations"] > 0) and evidence["baselineRestored"]["ok"]
         evidence["status"] = "passed" if evidence["ok"] else "failed"
     except Exception as error:
         evidence["status"] = "failed"
+        restarted_log = run_root / "receiver-restart.log"
+        if productive_guest and restarted_log.is_file():
+            receiver_log_path = restarted_log
         native._attach_failure_diagnostics(error, "coupled-receiver", base_url, receiver_log_path,
                                            api_key=API_KEY)
         if source_client is not None:
@@ -1772,9 +2070,11 @@ def run_mixed_transfer(paths: HarnessPaths) -> Path:
 
 def start_daemon(
     paths: HarnessPaths, profile_dir: Path, log_path: Path, port: int,
-    *, retained_downloads: int = 0, trace_metadata: bool = False, heap_profile_dir: Path | None = None,
+    *, retained_downloads: int = 0, unfinished_downloads: int | None = None,
+    trace_metadata: bool = False, heap_profile_dir: Path | None = None,
     p2p_bind_ip: str | None = None, coupled_kad: bool = False,
     persistence_policy: str | None = None, trace_source_preparation: bool = False,
+    peer_connect_timeout_seconds: int | None = None,
 ) -> tuple[subprocess.Popen[str], RestClient, ProcessSampler]:
     if coupled_kad and p2p_bind_ip != COUPLED_P2P_IP:
         raise ValueError("coupled Kad requires an IPv4 loopback receiver")
@@ -1794,6 +2094,8 @@ def start_daemon(
             'network.autoConnect': False,
             'network.nat.enabled': False,
             'sharing.scanOnStartup': False,
+            **({'network.connections.connectTimeoutSeconds': peer_connect_timeout_seconds}
+               if peer_connect_timeout_seconds is not None else {}),
             **({'network.p2p.bindIp': p2p_bind_ip} if p2p_bind_ip is not None else {}),
             **({'network.p2p.udpPort': COUPLED_KAD_PORT, 'security.obfuscationEnabled': False}
                if coupled_kad else {}),
@@ -1807,6 +2109,7 @@ def start_daemon(
     if retained_downloads:
         rust_metadata.seed_retained_download_scale(
             profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE, count=retained_downloads,
+            **({"unfinished_count": unfinished_downloads} if unfinished_downloads is not None else {}),
         )
     process_env = (
         os.environ.copy()
@@ -1854,6 +2157,7 @@ def start_configured_daemon(
         if persistence_policy is not None:
             process_env[PERSISTENCE_POLICY_ENV] = persistence_policy
             process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + f",{PERSISTENCE_TRACE_TARGET}=info"
+    started_at = time.monotonic()
     if heap_profile_dir is not None:
         heap_profile_dir.mkdir(parents=True, exist_ok=False)
         with log_path.open("w", encoding="utf-8") as output:
@@ -1867,6 +2171,7 @@ def start_configured_daemon(
     client = RestClient(f"http://{rest_address}:{rest_port}/api/v1", API_KEY)
     try:
         wait_for_rest(client, process, 300.0 if heap_profile_dir is not None else 60.0)
+        client.startup_seconds = time.monotonic() - started_at
         observed_pid = None
         if heap_profile_dir is not None:
             # Observe the daemon, not heaptrack's shell/interpreter processes.
@@ -3113,6 +3418,14 @@ def rest_summary(clients: list[RestClient]) -> dict[str, object]:
     }
 
 
+def _get_latency_summary(clients: list[RestClient]) -> dict[str, int | float | None]:
+    """Report the nearest-rank p95 of recorded GET attempts across receivers."""
+    samples = sorted(float(row["latencySeconds"]) for client in clients for row in client.samples
+                     if row["method"] == "GET")
+    return {"getCount": len(samples),
+            "getP95Seconds": samples[math.ceil(len(samples) * 0.95) - 1] if samples else None}
+
+
 def _normalized_path_key(path: str | Path) -> str:
     logical = storage.logical_path(path)
     normalized = os.path.normpath(os.path.abspath(os.fspath(logical)))
@@ -3734,6 +4047,7 @@ def run_campaign(
     heap_profile_dir: Path | None = None, stop_after_watcher_create: bool = False,
     spec: FixtureSpec = PRODUCTION_SPEC, memory_bytes: int | None = None,
     larger_host: bool = False, persistence_policy_evidence: dict | None = None,
+    productive_initial_scan: bool = False,
 ) -> tuple[Path, dict[str, object]]:
     """Run initial scan, watcher lifecycle, reload, and persistence phases."""
 
@@ -3741,6 +4055,8 @@ def run_campaign(
     cpus = 1
     if policy is not None and (memory_bytes is None or args.watcher_replay_from is not None):
         raise ValueError("persistence policy requires a full container campaign")
+    if productive_initial_scan and (policy is None or larger_host):
+        raise ValueError("Productive initial scan requires an explicit persistence policy at a standard capacity tier")
     if memory_bytes is not None:
         capacity_spec, capacity_memory, cpus = container_capacity(
             spec.file_count, larger_host=larger_host, persistence_policy=policy,
@@ -3801,6 +4117,7 @@ def run_campaign(
             expected_bytes=spec.total_bytes,
         )
     ]
+    receiver_startup_seconds: dict[str, float] = {}
     report: dict[str, object] = {
         "schema": REPORT_SCHEMA,
         "status": "running",
@@ -3832,6 +4149,7 @@ def run_campaign(
         "phases": [],
         "watcherLifecycle": [],
         "downloadSnapshots": [],
+        "receiverStartupSeconds": receiver_startup_seconds,
     }
     if persistence_policy_evidence is not None:
         report["persistencePolicy"] = persistence_policy_evidence
@@ -3842,12 +4160,14 @@ def run_campaign(
     log_paths: list[Path] = []
     overall_started = time.monotonic()
     overall_deadline = overall_started + args.timeout_seconds
+    credited_scan_seconds = 0.0
+    initial_budget = None
 
     def remaining_seconds() -> float:
         remaining = overall_deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(
-                f"campaign exceeded the {args.timeout_seconds:.0f}s overall timeout"
+                f"campaign exceeded the {overall_deadline - overall_started:.0f}s overall allowance"
             )
         return remaining
 
@@ -3867,6 +4187,7 @@ def run_campaign(
             trace_metadata=replay,
             heap_profile_dir=heap_profile_dir,
         )
+        receiver_startup_seconds["initial"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         report["downloadSnapshots"].append(retained_download_observation(client))
@@ -3878,6 +4199,8 @@ def run_campaign(
                 "POST", "/library/roots",
                 {"path": str(paths.fixture_root) + os.sep, "watchEnabled": False},
             )
+        if productive_initial_scan:
+            initial_budget = InitialScanBudget(time.monotonic(), spec.file_count, spec.total_bytes)
         initial = wait_for_reload(
             label="watcherReplayBaseline" if replay else "bestEffortInitial",
             client=client,
@@ -3888,7 +4211,11 @@ def run_campaign(
             timeout_seconds=remaining_seconds(),
             poll_seconds=args.poll_seconds,
             completion_logs=initial_completion_logs,
+            initial_budget=initial_budget,
         )
+        if initial_budget is not None:
+            credited_scan_seconds = initial_budget.credited_seconds
+            overall_deadline += credited_scan_seconds
         initial["storage"] = profile_storage_snapshot(profile_dir)
         initial["acceptance"] = phase_acceptance(
             initial,
@@ -4056,6 +4383,7 @@ def run_campaign(
         process, client, sampler = start_daemon(
             paths, profile_dir, restart_log, choose_loopback_port()
         )
+        receiver_startup_seconds["warmRestart"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         report["downloadSnapshots"].append(retained_download_observation(client))
@@ -4139,6 +4467,7 @@ def run_campaign(
             p2p_bind_ip=COUPLED_P2P_IP, coupled_kad=kad_publications is not None,
             persistence_policy=policy,
         )
+        receiver_startup_seconds["mutationRestart"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         if persistence_policy_evidence is not None:
@@ -4205,6 +4534,7 @@ def run_campaign(
         process, client, sampler = start_daemon(
             paths, profile_dir, final_log, choose_loopback_port()
         )
+        receiver_startup_seconds["finalRestart"] = client.startup_seconds
         clients.append(client)
         samplers.append(sampler)
         report["downloadSnapshots"].append(retained_download_observation(client))
@@ -4321,7 +4651,7 @@ def run_campaign(
             or functional_watcher_registration,
             "noWatcherErrors": int(logs["watcherErrors"]) == 0,
             "noRestErrors": rest["errorCount"] == 0,
-            "withinTimeout": time.monotonic() - overall_started <= args.timeout_seconds,
+            "withinTimeout": time.monotonic() <= overall_deadline,
         }
         if kad_publications is not None:
             coupled = report["coupledTransfer"]
@@ -4369,12 +4699,21 @@ def run_campaign(
             report["emergencyShutdown"] = stop_daemon(process, client)
         storage.remove_tree(staging_root)
         storage.remove_tree(watch_root / "_watcher-probe-v2")
-        report["rest"] = rest_summary(clients)
+        report["rest"] = {**rest_summary(clients), **_get_latency_summary(clients)}
         report["watcherLogs"] = watcher_log_summary(log_paths)
         report["processes"] = [sampler.summary() for sampler in samplers]
         rust_cgroup_budget.finish_report(report, resource_budget_before, memory_bytes=memory_bytes, cpus=cpus)
         report["finishedAtUtc"] = utc_now()
         report["elapsedSeconds"] = round(time.monotonic() - overall_started, 3)
+        if initial_budget is not None:
+            report["campaignTimeBudget"] = {
+                "baseAllowanceSeconds": args.timeout_seconds,
+                "initialScanNoProgressSeconds": INITIAL_SCAN_NO_PROGRESS_SECONDS,
+                "initialScanVerifiedProgressSeconds": round(initial_budget.credited_seconds, 3),
+                "initialScanCreditAppliedSeconds": round(credited_scan_seconds, 3),
+                "initialScanHighWater": initial_budget.high_water,
+                "effectiveAllowanceSeconds": round(overall_deadline - overall_started, 3),
+            }
         write_json(report_path, report)
     return report_path, report
 
@@ -4789,21 +5128,719 @@ def extract_container_archive(archive: Path, unpacked: Path) -> Path:
     return unpacked / "emulebb-rust/emulebb-rust"
 
 
-def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
+def low_resource_capacity(profile: str) -> tuple[FixtureSpec, dict[str, int]]:
+    """Resolve the fixed local workload and kernel budget."""
+    memory_mib, files, unfinished, seconds = LOW_RESOURCE_PROFILES[profile]
+    spec = FixtureSpec(
+        top_directories=files // 100, leaf_directories_per_top=10,
+        small_count=files * 8 // 10, medium_count=files * 15 // 100, large_count=files * 5 // 100,
+        small_size=4096, medium_size=16384, large_size=65536,
+    )
+    return spec, {"libraryFiles": files, "memoryBytes": memory_mib * 1024 * 1024,
+                  "retainedJobs": files, "incompleteJobs": unfinished, "observationSeconds": seconds}
+
+
+def _armv7_guest_fixture_target(native_root: Path) -> dict[str, object]:
+    """Verify the writable fixture is on the sealed guest's mounted virtio ext4 disk."""
+    mount = Path("/run/emulebb-package")
+    device = Path("/dev/vda")
+    candidates = [entry for entry in _load_psutil().disk_partitions(all=True) if entry.mountpoint == str(mount)]
+    if (len(candidates) != 1 or candidates[0].device != str(device) or candidates[0].fstype != "ext4"
+            or "rw" not in candidates[0].opts.split(",") or not native_root.is_relative_to(mount)
+            or native_root.stat().st_dev != device.stat().st_rdev):
+        raise RuntimeError("ARMv7 fixture must use the exact writable virtio ext4 profile mount")
+    return {"mountPath": str(mount), "counterKey": "vda", "busType": "virtio", "friendlyName": "Guest profile disk"}
+
+
+class LowDiskCapacity(TypedDict):
+    totalBytes: int
+    availableBytes: int
+    totalInodes: int
+    availableInodes: int
+
+
+def low_disk_capacity(root: Path) -> LowDiskCapacity:
+    stat = os.statvfs(root)
+    return {
+        "totalBytes": stat.f_blocks * stat.f_frsize,
+        "availableBytes": stat.f_bavail * stat.f_frsize,
+        "totalInodes": stat.f_files,
+        "availableInodes": stat.f_favail,
+    }
+
+
+def _validate_low_disk_post(openapi: dict, route: str, body: dict) -> None:
+    operation = openapi["paths"][route.removeprefix("/api/v1")]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    rust_openapi_responses.validate_openapi_schema(openapi, schema, body)
+
+
+def _low_disk_rest_requests(openapi: dict, incoming: Path) -> dict[str, dict]:
+    """Check the exact wire shape before running the resource gate."""
+    category = "Low-Resource-Disk-Probe"
+    # Only the published link and returned job ID are replaced during the run.
+    sample_link = f"ed2k://|file|Foundation.Low.Disk.Payload.bin|131072|{'a' * 32}|/"
+    requests = {
+        "/api/v1/categories": {"name": category, "destinationDir": str(incoming)},
+        "/api/v1/downloads": {"source": {"type": "ed2k-link", "link": sample_link},
+                              "intent": "stopped", "category": category},
+        "/api/v1/downloads/remove": {"ids": ["1"], "deleteData": True},
+    }
+    for route, body in requests.items():
+        _validate_low_disk_post(openapi, route, body)
+    return requests
+
+
+def _wait_for_open_catalog_fence(profile: Path, offsets: dict[Path, int], expected_files: int,
+                                 process: subprocess.Popen[str], evidence: dict) -> int:
+    """Select a fresh cut that is still open at the next ordinary catalog poll."""
+    first: tuple[int, float] | None = None
+
+    def probe() -> int | None:
+        nonlocal first
+        if process.poll() is not None:
+            raise RuntimeError("The receiver exited before opening the catalog publication fence")
+        cuts = diagnostic_logs.catalog_root_fences(profile / "logs", offsets)
+        opened = [epoch for epoch, cut in cuts.items()
+                  if cut.get("acquired") is True and "settledRootEpoch" not in cut]
+        if len(opened) > 1:
+            raise RuntimeError("More than one root catalog publication fence is active")
+        evidence["settledFencesBeforeArming"] = sum(
+            cut.get("acquired") is True and "settledRootEpoch" in cut for cut in cuts.values()
+        )
+        if not opened:
+            first = None
+            if completed_reload_from_logs(profile, offsets, expected_files) is not None:
+                raise RuntimeError("The catalog scan completed before a sustained open fence could be armed")
+            return None
+        epoch, now = opened[0], time.monotonic()
+        if first is None or epoch != first[0]:
+            first = (epoch, now)
+        elif now >= first[1] + CATALOG_FENCE_POLL_SECONDS:
+            evidence["armingOpenSeconds"] = round(now - first[1], 3)
+            return epoch
+        return None
+
+    return rust_local_ed2k.wait_for(
+        probe, timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, interval_seconds=CATALOG_FENCE_POLL_SECONDS,
+        description="a fresh catalog publication fence open across consecutive polls", retry_exceptions=(),
+    )
+
+
+def _stage_catalog_overlap_copies(root: Path, spec: FixtureSpec) -> Path:
+    """Add one owned copy for each unique file without changing its content."""
+    copies = root / "_overlap-memberships-before"
+    copies.mkdir()
+    device = root.stat().st_dev
+    for _, original, size in iter_fixture_files(root, spec):
+        sample = original.stat()
+        if original.is_symlink() or not original.is_file() or sample.st_size != size or sample.st_dev != device:
+            raise RuntimeError("Catalog overlap requires the exact owned baseline fixture")
+        target = copies / original.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, target)
+    return copies
+
+
+def low_resource_disk_recovery(
+    root: Path, evidence: dict, *, run_root: Path, receiver_url: str, source_url: str, source_port: int,
+    openapi: dict, requests: dict[str, dict], persistence_backpressure: bool = False,
+    settle_receiver_catalog: Callable[[], None] | None = None,
+) -> None:
+    """Drive real delivery through ENOSPC and recover the same verified job."""
+    floor = 1024 * 1024
+    payload_bytes = native_slot_recycle.PRESSURE_PAYLOAD_BYTES
+    before = low_disk_capacity(root)
+    if (root.is_symlink() or not root.is_mount() or before["totalBytes"] != 4 * 1024 * 1024
+            or before["totalInodes"] != 64 or before["availableBytes"] < floor + payload_bytes
+            or not 2 < before["availableInodes"] <= 64):
+        raise RuntimeError("Low-disk delivery requires a fresh bounded tmpfs with a 64-inode budget")
+    evidence.update(schema="emulebb.rust-low-disk-delivery.v1", before=before, recovered=False)
+    incoming, pressure = root / "incoming", root / "pressure"
+    incoming.mkdir()
+    pressure.mkdir()
+    native = _native_transfer_harness()
+    key = "minFreeIncomingBytes"
+    setting = f"storage.{key}"
+    settings_path = "/api/v1/settings"
+    snapshot = native.request_document(receiver_url, "GET", settings_path, API_KEY)
+    saved = snapshot["data"]["saved"]["storage"][key]
+    changed = native.request_document(receiver_url, "PATCH", settings_path, API_KEY,
+                                      rust_rest_contract.settings_patch(snapshot, set_values={"storage": {key: floor}}))
+    if changed["data"]["effective"]["storage"][key] != floor:
+        raise RuntimeError("Low-disk delivery requires the fixed incoming reserve to take effect live")
+    evidence["incomingReserveBytes"] = floor
+    category_request = requests["/api/v1/categories"]
+    native.request_json(receiver_url, "POST", "/api/v1/categories", API_KEY,
+                        category_request, expected_statuses=(200,))
+    payload_path = run_root / "low-disk-seed" / "Foundation.Low.Disk.Payload.bin"
+    payload = native._write_transfer_payload(payload_path, payload_bytes, identity=b"low-resource-disk")
+    published = rust_local_ed2k.publish_shared_tree(
+        source_url, API_KEY, root=payload_path.parent, file_name=payload_path.name,
+    )["sharedFiles"]["matched"]
+    file_hash = published["hash"]
+    link = rust_local_ed2k.ed2k_link_with_source(published["ed2kLink"], COUPLED_P2P_IP, source_port)
+    download = requests["/api/v1/downloads"]
+    download["source"]["link"] = link
+    _validate_low_disk_post(openapi, "/api/v1/downloads", download)
+    if settle_receiver_catalog is not None:
+        settle_receiver_catalog()
+        attempts: list[dict] = []
+        evidence["admissionAttempts"] = attempts
+        job_id = native._create_download_job(
+            receiver_url, download, file_hash=file_hash, attempts=attempts, require_new_stopped=True, api_key=API_KEY,
+        )
+    else:
+        admission = native.request_json(
+            receiver_url, "POST", "/api/v1/downloads", API_KEY, download, expected_statuses=(201,),
+        )
+        job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
+    job_path = f"/api/v1/downloads/{job_id}"
+    read_pressure: dict = {}
+    if persistence_backpressure:
+        evidence["readPressure"] = read_pressure
+
+    def read_job(phase: str, deadline: float) -> dict:
+        if not persistence_backpressure:
+            return native.request_json(receiver_url, "GET", job_path, API_KEY)
+
+        def fetch(timeout: float) -> dict:
+            return native.request_document(receiver_url, "GET", job_path, API_KEY, timeout_seconds=timeout)["data"]
+
+        return _persistence_read(fetch, read_pressure.setdefault(phase, {}), deadline=deadline)
+
+    start_attempts: list[dict] = []
+    evidence.update(jobId=job_id, hash=file_hash, expectedSha256=payload["sha256"], startAttempts=start_attempts)
+    filler_paths = []
+    try:
+        # Exhaust only inode capacity so the daemon sees enough available bytes
+        # to transfer into profile storage. The category output then fails at
+        # the real filesystem create call without a timing race.
+        for index in range(low_disk_capacity(root)["availableInodes"] + 1):
+            filler = pressure / f"{index:03d}.pressure"
+            try:
+                filler.touch(exist_ok=False)
+            except OSError as failure:
+                if failure.errno != errno.ENOSPC:
+                    raise
+                evidence["pressureErrno"] = failure.errno
+                break
+            filler_paths.append(filler)
+        exhausted = low_disk_capacity(root)
+        evidence["exhausted"] = exhausted
+        if (evidence.get("pressureErrno") != errno.ENOSPC or exhausted["availableInodes"] != 0
+                or exhausted["availableBytes"] < floor + payload_bytes):
+            raise RuntimeError("Bounded volume did not isolate inode exhaustion from transfer admission")
+        native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+        failure_started = time.monotonic()
+        failure_deadline = failure_started + 90
+        last_sample = failure_started - 15
+
+        def failed_delivery() -> dict | None:
+            nonlocal last_sample
+            row = read_job("expectedEnospc", failure_deadline)
+            if (row.get("id"), row.get("hash")) != (job_id, file_hash):
+                raise RuntimeError("Low-disk readback must identify the exact pressure job")
+            fault = row.get("failure") or {}
+            if persistence_backpressure:
+                latest = {key: row.get(key) for key in ("state", "intent", "waitingReason", "progress",
+                                                       "payloadVerified", "observedSourceCounts")}
+                latest["failureCode"] = fault.get("code")
+                now = time.monotonic()
+                if latest != evidence.get("latestJob") or now - last_sample >= 15:
+                    sample = {"elapsedSeconds": round(now - failure_started, 3), **latest}
+                    evidence["jobSamples"] = (evidence.get("jobSamples", []) + [sample])[-12:]
+                    print("regression-256 low-disk job: " + json.dumps(sample, sort_keys=True), file=sys.stderr, flush=True)
+                    last_sample = now
+                evidence["latestJob"] = latest
+            if row["state"] == "completed":
+                raise RuntimeError("The low-disk transfer unexpectedly completed while inodes were exhausted")
+            if row["state"] != "failed":
+                return None
+            fault_schema = rust_openapi_responses.openapi_schema_component(openapi, "DownloadFailure")
+            rust_openapi_responses.validate_openapi_schema(openapi, fault_schema, fault)
+            if (row.get("id") != job_id or row.get("hash") != file_hash or row.get("payloadVerified") is not True
+                    or fault.get("code") != "DELIVERY_FAILED"
+                    or "os error 28" not in fault.get("message", "").lower()):
+                raise RuntimeError("Daemon failure did not prove ENOSPC delivering the verified job")
+            return {"code": fault["code"], "errno": errno.ENOSPC, "payloadVerified": True,
+                    "jobId": job_id, "hash": file_hash}
+
+        evidence["daemonFailure"] = rust_local_ed2k.wait_for(
+            failed_delivery, timeout_seconds=max(0, failure_deadline - time.monotonic()), interval_seconds=0.5,
+            description="verified payload delivery rejected with ENOSPC", retry_exceptions=(),
+        )
+    finally:
+        for filler in filler_paths:
+            filler.unlink()
+        evidence["afterPressureRelease"] = low_disk_capacity(root)
+    native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+    delivered_path = incoming / payload_path.name
+    retry_deadline = time.monotonic() + 90
+    delivered = rust_local_ed2k.wait_for_download_completed(
+        receiver_url, API_KEY, job_id, expected_hash=file_hash, expected_size=payload_bytes,
+        expected_sha256=payload["sha256"], expected_delivery_path=delivered_path, timeout_seconds=90,
+        **({"request_detail": lambda: read_job("verifiedDelivery", retry_deadline)} if persistence_backpressure else {}),
+    )
+    if delivered["deliveryOwnership"] != "owned":
+        raise RuntimeError("Low-disk delivery output does not belong to the scenario job")
+    evidence["delivery"] = {"jobId": job_id, "hash": file_hash, "sha256": payload["sha256"], "reusedJob": True}
+    removal = requests["/api/v1/downloads/remove"]
+    removal["ids"] = [job_id]
+    _validate_low_disk_post(openapi, "/api/v1/downloads/remove", removal)
+    removed = native.request_document(
+        receiver_url, "POST", "/api/v1/downloads/remove", API_KEY, removal, expected_statuses=(207,),
+    )
+    response = rust_openapi_responses.openapi_operation_response(openapi, "POST", "/downloads/remove", 207)
+    schema = rust_openapi_responses.response_json_schema(response, "POST /downloads/remove 207")
+    rust_openapi_responses.validate_openapi_schema(openapi, schema, removed)
+    if rust_local_ed2k.require_download_batch(removed, job_id).get("status") != "accepted":
+        raise RuntimeError("Low-disk transfer could not retire its copied output")
+
+    retirement_deadline = time.monotonic() + 60
+
+    def retired() -> bool | None:
+        try:
+            read_job("retirement", retirement_deadline)
+        except rust_local_ed2k.RustRestFailure as error:
+            if error.status != 404 or error.response_error.get("code") != "NOT_FOUND":
+                raise
+            response = rust_openapi_responses.openapi_operation_response(openapi, "GET", "/downloads/{id}", 404)
+            schema = rust_openapi_responses.response_json_schema(response, "GET /downloads/{id} 404")
+            rust_openapi_responses.validate_openapi_schema(openapi, schema, {"error": error.response_error})
+            return True if not delivered_path.exists() else None
+        return None
+
+    rust_local_ed2k.wait_for(retired, timeout_seconds=60, interval_seconds=0.5,
+                            description="low-disk fixture retirement", retry_exceptions=())
+    snapshot = native.request_document(receiver_url, "GET", settings_path, API_KEY)
+    restored = native.request_document(
+        receiver_url, "PATCH", settings_path, API_KEY, rust_rest_contract.restore_settings_patch(snapshot, {setting: saved}),
+    )
+    if restored["data"]["saved"]["storage"][key] != saved:
+        raise RuntimeError("Low-disk delivery did not restore the receiver's original free-space reserve")
+    evidence["recovered"] = True
+
+
+def run_low_resource_campaign(
+    paths: HarnessPaths, spec: FixtureSpec, profile: str, capacity: dict[str, int], result: dict,
+    *, guest_fixture_target: dict[str, object] | None = None, catalog_overlap: bool = False,
+) -> None:
+    """Exercise the small fixture and a same-profile transfer restart inside one cap."""
+    files, jobs, unfinished = (capacity[key] for key in ("libraryFiles", "retainedJobs", "incompleteJobs"))
+    expected = {"downloadJobs": jobs, "unfinishedDownloads": unfinished,
+                "completedDownloads": jobs - unfinished, "startedDownloads": 0}
+    def stage(name: str) -> None:
+        result["firstBlocker"] = name
+        print(f"{profile}: {name}", file=sys.stderr, flush=True)
+
+    low_disk_root = Path("/emulebb-low-disk")
+    disk_contract = None
+    if result["gate"]:
+        stage("low-disk-contract")
+        contract = rust_openapi_responses.OPENAPI_CONTRACT_PATH
+        toolchain = json.loads((paths.rust_repo / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+        if hashlib.sha256(contract.read_bytes()).hexdigest() != toolchain["openapi_sha256"]:
+            raise RuntimeError("Low-disk proof requires the exact Rust source OpenAPI pin")
+        openapi = rust_openapi_responses.load_openapi_document(contract)
+        disk_contract = (openapi, _low_disk_rest_requests(openapi, low_disk_root / "incoming"))
+
+    stage("fixture")
+    result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec, guest_fixture_target=guest_fixture_target)
+    run_root = paths.runs_root / "low-resource"
+    run_root.mkdir(parents=True)
+    profile_dir = run_root / "receiver"
+    log_path = run_root / "receiver.log"
+    port = choose_loopback_port()
+    clients: list[RestClient] = []
+    process = client = sampler = None
+    transfer: dict = {}
+    result["transfer"] = transfer
+    duration = capacity["observationSeconds"]
+    started = time.monotonic()
+    sustained_samples = 0
+    read_pressure: dict = {}
+    if guest_fixture_target is not None:
+        result["resourceReadPressure"] = read_pressure
+
+    def observe_read(path: str) -> dict:
+        if guest_fixture_target is None:
+            return client.request("GET", path, timeout_seconds=15)
+        route = path.split("?", 1)[0]
+        return _persistence_read(lambda timeout: client.request("GET", path, timeout_seconds=timeout),
+                                 read_pressure.setdefault(route, {}), deadline=time.monotonic() + 15)
+
+    def library_pages() -> None:
+        rows = rust_rest_contract.iter_library_files(
+            observe_read, view="shared", limit=50,
+        )
+        if len(list(islice(rows, 51))) != 51:
+            raise RuntimeError("Small library did not expose a continuation page")
+
+    def restart(*, job_id: str, file_hash: str, payload: dict, timeout_seconds: float) -> tuple:
+        nonlocal process, client, sampler
+        stage("verified-partial")
+        native = _native_transfer_harness()
+        base_url = client.base_url.removesuffix("/api/v1")
+        size = int(payload["sizeBytes"])
+        path = f"/downloads/{job_id}/parts?limit=200"
+
+        def partial(stopped: bool) -> dict | None:
+            pages = client.request("GET", path)
+            if pages.get("meta", {}).get("hasMore") is not False:
+                raise RuntimeError("Partial verification requires all parts in the bounded page")
+            data = {"download": client.request("GET", f"/downloads/{job_id}"), "parts": pages.get("data")}
+            snapshot = rust_rest_contract.verified_partial_snapshot(
+                data, download_id=job_id, expected_hash=file_hash, expected_size=size,
+            )
+            if snapshot and (not stopped or (snapshot["intent"] == "stopped" and snapshot["state"] == "stopped")):
+                return snapshot
+            return None
+
+        def wait_partial(stopped: bool) -> dict:
+            return rust_local_ed2k.wait_for(
+                lambda: partial(stopped), timeout_seconds=min(90, timeout_seconds),
+                interval_seconds=0.5, description="low-resource verified partial checkpoint",
+                retry_exceptions=(),
+            )
+
+        wait_partial(False)
+        stopped = native.request_document(
+            base_url, "POST", "/api/v1/downloads/stop", API_KEY, {"ids": [job_id]}, expected_statuses=(207,),
+        )
+        if rust_local_ed2k.require_download_batch(stopped, job_id).get("status") != "accepted":
+            raise RuntimeError("Low-resource partial download did not stop")
+        before = wait_partial(True)
+        transfer["partialBeforeRestart"] = before
+        stage("restart")
+        shutdown = stop_daemon(process, client)
+        transfer["preRestartShutdown"] = shutdown
+        if shutdown.get("method") != "rest" or shutdown.get("exitCode") != 0:
+            raise RuntimeError("Receiver pre-restart shutdown was not graceful")
+        stored = native._verify_stored_partial(profile_dir / "temp", job_id, payload, before)
+        process, client, sampler = start_configured_daemon(
+            paths, profile_dir, run_root / "receiver-restart.log", rest_address="127.0.0.1", rest_port=port,
+        )
+        transfer["restartSeconds"] = client.startup_seconds
+        clients.append(client)
+        after = partial(True)
+        if after != before or native._verify_stored_partial(profile_dir / "temp", job_id, payload, after) != stored:
+            raise RuntimeError("Receiver restart changed the persisted verified partial")
+        transfer["partialAfterRestart"] = after
+        stage("transfer-resume")
+        reactivate_low_resource_receiver(native, base_url, transfer)
+        native._start_parallel_job(base_url, job_id, transfer["startAttempts"], api_key=API_KEY)
+        return client, sampler
+
+    def catalog_readback(offsets, budget, physical_files, *, read_pressure=None):
+        def fetch(method: str, path: str, *, timeout_seconds: float) -> dict:
+            return _persistence_read(
+                lambda timeout: client.request(method, path, timeout_seconds=timeout),
+                read_pressure.setdefault(path.split("?", 1)[0], {}), deadline=time.monotonic() + timeout_seconds,
+            )
+
+        settled = wait_for_reload(
+            label="lowResourceCatalog", client=client, process=process, sampler=sampler, disk_counter_key=None,
+            expected_scanned=physical_files, completion_logs=(profile_dir, offsets),
+            timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS, poll_seconds=0.5, initial_budget=budget,
+            read_request=fetch if read_pressure is not None else None,
+        )
+        if settled["sharedFilesTotal"] != files:
+            raise RuntimeError("The full settled receiver catalog differs from the expected logical count")
+        return {
+            "sharedFilesTotal": settled["sharedFilesTotal"], "elapsedSeconds": settled["elapsedSeconds"],
+            "completionSource": settled["completionSource"], "running": settled["settledProgress"]["running"],
+            "pending": settled["settledProgress"]["pending"], "physicalFilesScanned": settled["progress"]["scannedCount"],
+        }
+
+    def request_catalog() -> None:
+        client.request("POST", "/library/scan", {}, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+
+    def prove_low_disk(source_url: str, source_port: int) -> None:
+        stage("low-disk-recovery")
+        disk: dict = {}
+        result["boundedFilesystem"] = disk
+        assert disk_contract is not None
+        openapi, requests = disk_contract
+
+        def settle_catalog() -> None:
+            stage("low-disk-catalog")
+            offsets = reload_log_offsets(profile_dir)
+            budget = InitialScanBudget(time.monotonic(), files, spec.total_bytes)
+            request_catalog()
+            disk["receiverCatalog"] = catalog_readback(
+                offsets, budget, files, read_pressure=disk.setdefault("preparationReadPressure", {}),
+            )
+            stage("low-disk-recovery")
+
+        low_resource_disk_recovery(
+            low_disk_root, disk, run_root=run_root, receiver_url=client.base_url.removesuffix("/api/v1"),
+            source_url=source_url, source_port=source_port, openapi=openapi, requests=requests,
+            **({"persistence_backpressure": True, "settle_receiver_catalog": settle_catalog}
+               if guest_fixture_target is not None else {}),
+        )
+        result["retainedAfterLowDisk"] = retained_download_observation(client, expected)
+        if not result["retainedAfterLowDisk"]["ok"]:
+            raise RuntimeError("The low-disk transfer did not restore the exact retained cohort")
+
+    def prove_catalog_overlap() -> None:
+        stage("multipart-catalog-preparation")
+        witness: dict = {}
+        result["multipartOverlap"] = witness
+        logs = profile_dir / "logs"
+        database = profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE
+        native = _native_transfer_harness()
+        base = client.base_url.removesuffix("/api/v1")
+        physical_files = files * 2
+        physical_bytes = spec.total_bytes * 2
+        seed_file = run_root / "multipart-source" / "Foundation.Catalog.Overlap.Payload.bin"
+        retained_timeout = observe_read("/settings")["effective"]["network"]["connections"]["connectTimeoutSeconds"]
+        if retained_timeout != result["overlapPeerAllowanceSeconds"]:
+            raise RuntimeError("The restarted receiver lost the effective controlled-peer allowance")
+        roots = list(rust_rest_contract.iter_library_roots(observe_read))
+        matched = [row for row in roots if _normalized_path_key(row["path"]) == _normalized_path_key(paths.fixture_root)]
+        if len(matched) != 1 or matched[0]["watchEnabled"] is not True or matched[0]["managed"] is not False:
+            raise RuntimeError("Catalog overlap requires the previously proven owned watcher")
+        root = matched[0]
+
+        def set_watcher(enabled: bool) -> None:
+            updated = client.request("PATCH", f"/library/roots/{root['id']}", {"watchEnabled": enabled},
+                                     timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+            if (updated["id"] != root["id"] or updated["watchEnabled"] is not enabled
+                    or _normalized_path_key(updated["path"]) != _normalized_path_key(paths.fixture_root)):
+                raise RuntimeError("Catalog overlap changed the synthetic root identity or watcher setting")
+
+        load_prepared_manifest(paths)
+        set_watcher(False)
+        print(f"regression-256: preparing {files} owned membership copies", file=sys.stderr, flush=True)
+        copies = _stage_catalog_overlap_copies(paths.fixture_root, spec)
+        witness["membershipFixture"] = {"watcherDisabled": True, "aliasFiles": files}
+        offsets = reload_log_offsets(profile_dir)
+        budget = InitialScanBudget(time.monotonic(), physical_files, physical_bytes)
+        request_catalog()
+        witness["preparedCatalog"] = catalog_readback(
+            offsets, budget, physical_files, read_pressure=witness.setdefault("preparationReadPressure", {}),
+        )
+        if not any(cut.get("acquired") is True and cut.get("settledRootEpoch") == epoch + 1
+                   for epoch, cut in diagnostic_logs.catalog_root_fences(logs, offsets).items()):
+            raise RuntimeError("The patched daemon must report its complete catalog fence")
+
+        stage("multipart-hydration")
+        with native_slot_recycle.HeldHashsetPeer() as peer:
+            file_hash, port = peer.stage(seed_file)
+            size = native_slot_recycle.OVERLAP_PAYLOAD_BYTES
+            seed_link = f"ed2k://|file|{seed_file.name}|{size}|{file_hash}|/"
+            body = {"intent": "stopped", "source": {"type": "ed2k-link", "link":
+                    rust_local_ed2k.ed2k_link_with_source(seed_link, COUPLED_P2P_IP, port)}}
+            witness.update(fileHash=file_hash, payloadBytes=size, payloadSha256=peer.sha256, partHashes=peer.part_hashes,
+                           admissionAttempts=[], startAttempts=[])
+            job_id = native._create_download_job(base, body, file_hash=file_hash, attempts=witness["admissionAttempts"],
+                                                 require_new_stopped=True, api_key=API_KEY)
+            witness["jobId"] = job_id
+            native._start_parallel_job(base, job_id, witness["startAttempts"], api_key=API_KEY)
+            peer.wait_for_hashset_request(time.monotonic() + 120)
+
+            def read_manifest() -> dict:
+                row = rust_metadata.read_download_job_manifest(database, job_id)
+                if (row is None or (row["job_id"], row["file_hash"], row["file_size"]) != (job_id, file_hash, size)
+                        or row["storage_path_id"] is None or row["selected_temp_path_id"] is None or row["completed"]):
+                    raise RuntimeError("The prepared peer must belong to the exact hydrated unfinished job")
+                return {"jobId": job_id, "fileHash": file_hash, "generation": row["execution_generation"],
+                        "storagePathId": row["storage_path_id"], "selectedTempPathId": row["selected_temp_path_id"],
+                        "md4Acquired": row["md4_hashset_acquired"], "partHashes": row["md4_hashset"]}
+
+            before = read_manifest()
+            if before["md4Acquired"] is not False or before["partHashes"]:
+                raise RuntimeError("The hydrated job already owns MD4 before the controlled response")
+            witness["hydration"] = before
+            witness["hashsetRequestReady"] = True
+            print("regression-256: hydrated multipart MD4 request held before scan", file=sys.stderr, flush=True)
+            moved = copies.with_name("_overlap-memberships-after")
+            if moved.exists():
+                raise RuntimeError("Select a fresh synthetic catalog membership target")
+            copies.rename(moved)
+            witness["membershipFixture"]["aliasesMoved"] = files
+
+            stage("multipart-catalog-overlap")
+            offsets = reload_log_offsets(profile_dir)
+            budget = InitialScanBudget(time.monotonic(), physical_files, physical_bytes)
+            request_catalog()
+            epoch = _wait_for_open_catalog_fence(profile_dir, offsets, physical_files, process, witness)
+            witness["armedRootEpoch"] = epoch
+            peer.release_hashset(time.monotonic() + STATUS_LATENCY_LIMIT_SECONDS)
+            witness["hashsetReleased"] = True
+            print(f"regression-256: matching multipart MD4 response released at root epoch {epoch}", file=sys.stderr, flush=True)
+
+            witness["readPressure"] = {}
+            witness["catalog"] = catalog_readback(offsets, budget, physical_files, read_pressure=witness["readPressure"])
+            witness["settledRootEpoch"] = diagnostic_logs.catalog_root_fences(logs, offsets).get(epoch, {}).get("settledRootEpoch")
+            witness.update(diagnostic_logs.md4_catalog_publication(logs, offsets, job_id=job_id, file_hash=file_hash, epoch=epoch))
+            armv7_resource_admission.require_catalog_overlap(witness, job_id=job_id, file_hash=file_hash)
+            after = read_manifest()
+            witness["persistedHashset"] = after
+            if (before["generation"] != witness["wait"]["generation"]
+                    or after != {**before, "md4Acquired": True, "partHashes": peer.part_hashes}):
+                raise RuntimeError("The admitted generation did not persist the exact released MD4 hashset")
+
+            stage("multipart-delivery")
+            witness["servedBytes"] = peer.serve_payload(90)
+            delivered_path = profile_dir / "incoming" / seed_file.name
+            delivered = rust_local_ed2k.wait_for_download_completed(
+                base, API_KEY, job_id, expected_hash=file_hash, expected_size=size,
+                expected_sha256=peer.sha256, expected_delivery_path=delivered_path, timeout_seconds=90,
+            )
+            if delivered["deliveryOwnership"] != "owned":
+                raise RuntimeError("The overlap fixture delivery is not owned by its exact admitted job")
+            witness["delivery"] = {"jobId": job_id, "fileHash": file_hash, "ownership": "owned", "sha256": peer.sha256}
+        removed = native.request_document(base, "POST", "/api/v1/downloads/remove", API_KEY,
+                                           {"ids": [job_id], "deleteData": True}, expected_statuses=(207,))
+        outcome = rust_local_ed2k.require_download_batch(removed, job_id)
+        if outcome.get("status") != "accepted" or outcome.get("httpStatus") != 202:
+            raise RuntimeError("The overlap fixture retirement was not admitted")
+        deadline = time.monotonic() + 120
+
+        def retired() -> bool | None:
+            try:
+                _persistence_read(
+                    lambda timeout: native.request_document(base, "GET", f"/api/v1/downloads/{job_id}", API_KEY,
+                                                           timeout_seconds=timeout),
+                    witness.setdefault("retirementReadPressure", {}), deadline=deadline,
+                )
+            except rust_local_ed2k.RustRestFailure as error:
+                if error.status != 404 or error.response_error.get("code") != "NOT_FOUND":
+                    raise
+                return True if not delivered_path.exists() else None
+            return None
+
+        rust_local_ed2k.wait_for(retired, timeout_seconds=120, interval_seconds=0.5,
+                                description="exact multipart fixture retirement", retry_exceptions=())
+        witness["jobRetired"] = True
+        set_watcher(True)
+        witness["watcherRestored"] = True
+        witness["baselineRestored"] = retained_download_observation(client, expected)
+        if not witness["baselineRestored"]["ok"]:
+            raise RuntimeError("The multipart fixture did not restore the exact retained cohort")
+
+
+    try:
+        stage("startup")
+        peer_allowance = armv7_resource_admission.OVERLAP_PEER_ALLOWANCE_SECONDS
+        process, client, sampler = start_daemon(
+            paths, profile_dir, log_path, port, retained_downloads=jobs,
+            unfinished_downloads=unfinished, p2p_bind_ip=COUPLED_P2P_IP,
+            **({"peer_connect_timeout_seconds": peer_allowance} if catalog_overlap else {}),
+        )
+        result["startupSeconds"] = client.startup_seconds
+        clients.append(client)
+        if catalog_overlap:
+            settings = observe_read("/settings")
+            retained_timeout = settings["effective"]["network"]["connections"]["connectTimeoutSeconds"]
+            if retained_timeout != peer_allowance:
+                raise RuntimeError("The sealed overlap peer requires its effective connection observation allowance")
+            result["overlapPeerAllowanceSeconds"] = retained_timeout
+        stage("library-and-history")
+        result["retainedDownloadFixture"] = retained_download_observation(client, expected)
+        if not result["retainedDownloadFixture"]["ok"]:
+            raise RuntimeError("Low-resource retained fixture differed from its profile")
+        client.request("POST", "/library/roots", {"path": str(paths.fixture_root), "watchEnabled": True})
+        guest_scan = InitialScanBudget(time.monotonic(), files, spec.total_bytes) if guest_fixture_target else None
+        try:
+            initial = wait_for_reload(
+                label="lowResourceInitial", client=client, process=process, sampler=sampler,
+                disk_counter_key=None, expected_scanned=files, poll_seconds=0.5,
+                timeout_seconds=INITIAL_SCAN_NO_PROGRESS_SECONDS if guest_scan else 180, initial_budget=guest_scan,
+            )
+        finally:
+            if guest_scan is not None:
+                result["initialScanProgress"] = {
+                    "idleLimitSeconds": INITIAL_SCAN_NO_PROGRESS_SECONDS, "highWater": guest_scan.high_water,
+                    "creditedSeconds": round(guest_scan.credited_seconds, 3),
+                }
+        result["initialCatalog"] = initial["sharedFilesTotal"]
+        if initial["sharedFilesTotal"] != files:
+            raise RuntimeError("Low-resource shared catalog differed from its profile")
+        library_pages()
+        stage("transfer-and-watcher" if result["gate"] else "transfer")
+        run_coupled_reload(
+            paths=paths, run_root=run_root, client=client, process=process, sampler=sampler,
+            profile_dir=profile_dir, receiver_log_path=log_path, evidence=transfer,
+            reload_args={"timeout_seconds": 480, "poll_seconds": 0.5},
+            require_hashing_overlap=False, watch_root=paths.fixture_root if result["gate"] else None,
+            low_resource_restart=restart, retained_expected=expected,
+            low_disk_transfer=prove_low_disk if result["gate"] else None,
+            **({"productive_guest": True} if guest_fixture_target else {}),
+        )
+        if catalog_overlap:
+            prove_catalog_overlap()
+        stage("sustained-rest")
+        while True:
+            observe_read("/stats")
+            library_pages()
+            sampler.maybe_sample()
+            sustained_samples += 1
+            elapsed = time.monotonic() - started
+            if elapsed >= duration and (guest_fixture_target is None or sustained_samples >= 2):
+                break
+            print(f"{profile}: {elapsed:.0f}/{duration}s, REST and library paging responding", file=sys.stderr, flush=True)
+            time.sleep(min(15, duration - elapsed) if elapsed < duration else 15)
+        stage("shutdown")
+        result["observationSeconds"] = elapsed
+        result["sustainedRestSamples"] = sustained_samples
+        result["receiverShutdown"] = stop_daemon(process, client)
+        if result["receiverShutdown"].get("method") != "rest" or result["receiverShutdown"].get("exitCode") != 0:
+            raise RuntimeError("Final receiver shutdown was not graceful")
+        result.update(status="passed", acceptance={"ok": True}, firstBlocker=None)
+    finally:
+        if "receiverShutdown" not in result:
+            result["receiverShutdown"] = stop_daemon(process, client)
+        if sampler is not None:
+            result["receiverProcess"] = sampler.summary()
+        result["rest"] = {**_get_latency_summary(clients),
+                          "errorCount": sum(len(source.errors) for source in clients)}
+
+
+def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = False,
+                           catalog_overlap: bool = False) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
-    spec, memory_bytes, cpus = container_capacity(
-        args.library_files, larger_host=args.larger_host, persistence_policy=args.persistence_policy,
-    )
+    profile = getattr(args, "resource_profile", None)
+    target = getattr(args, "target", LIBRARY_CONTAINER_AMD64_TARGET)
+    platforms = ({"armv7-unknown-linux-gnueabihf": ("armv7l",)}
+                 if armv7_guest else LIBRARY_CONTAINER_TARGETS)
+    if target not in platforms:
+        raise ValueError("Unsupported Linux library campaign target")
+    if armv7_guest and (profile != "regression-256" or args.hosted_disk_preflight):
+        raise ValueError("The native ARMv7 guest only supports the local 256 MiB regression")
+    if catalog_overlap and not armv7_guest:
+        raise ValueError("Catalog overlap requires the sealed ARMv7 regression")
+    arm64 = target == LIBRARY_CONTAINER_ARM64_TARGET
+    if arm64 and profile != "regression-256":
+        raise ValueError("ARM64 library campaigns require --resource-profile regression-256")
+    if profile:
+        if args.larger_host or args.persistence_policy is not None or (args.hosted_disk_preflight and not arm64):
+            raise ValueError("Low-resource profiles require a standard package without a persistence override. "
+                             "These profiles support hosted disk preflight for ARM64 regression.")
+        spec, capacity = low_resource_capacity(profile)
+        memory_bytes, cpus = capacity["memoryBytes"], 1
+    else:
+        spec, memory_bytes, cpus = container_capacity(
+            args.library_files, larger_host=args.larger_host, persistence_policy=args.persistence_policy,
+        )
+        capacity = {"libraryFiles": spec.file_count, "memoryBytes": memory_bytes,
+                    "retainedJobs": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"]}
     if sys.platform != "linux":
         raise RuntimeError("Container campaign requires native Linux execution")
+    machine = platform.machine().lower()
+    if machine not in platforms[target]:
+        raise RuntimeError(f"Container campaign target {target} does not match the native Linux machine {machine}")
     output = get_workspace_output_root().resolve()
     native, reports = args.native_root.resolve(), args.report_root.resolve()
     archive, rust_repo = args.archive.resolve(), args.rust_repo.resolve()
+    archive_root = Path("/qualification-inputs/release") if armv7_guest else output
     if (not native.is_relative_to(output) or native == output
             or not reports.is_relative_to(output) or reports.is_relative_to(native)
-            or not archive.is_relative_to(output) or not archive.is_file()):
+            or not archive.is_relative_to(archive_root) or not archive.is_file()):
         raise RuntimeError("Container campaign paths must stay in their owned output boundaries")
     if not native.is_dir() or any(item.name != "tmp" for item in native.iterdir()):
         raise RuntimeError("Container campaign requires a fresh native volume")
@@ -4811,19 +5848,26 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
         raise RuntimeError("Container Rust source differs from the admitted archive")
     reports.mkdir(parents=True, exist_ok=True)
     result = {"schema": "emulebb.rust-container-campaign.v1", "status": "running",
-              "capacityTarget": {"libraryFiles": spec.file_count, "memoryBytes": memory_bytes,
-                                 "retainedJobs": RETAINED_DOWNLOAD_EXPECTED["downloadJobs"]},
+              "capacityTarget": capacity, "target": target,
               "qualificationScope": {"containerLimitsEnforced": False}, "acceptance": {"ok": False}}
+    if profile:
+        result.update(profile=profile, gate=profile == "regression-256", firstBlocker="kernel-budget")
     policy_evidence = None
     if args.persistence_policy is not None:
         policy_evidence = {"requested": args.persistence_policy, "observed": None, "verified": False, "usage": None}
         result["persistencePolicy"] = policy_evidence
     before = None
+    writeback = None
+    advisory_workload_failure = False
     try:
         before = rust_cgroup_budget.sample_budget()
         if before is None or not rust_cgroup_budget.matches_target(before, memory_bytes, cpus=cpus):
             raise RuntimeError("Container campaign kernel limits do not match the required budget")
+        if profile and set(before.get("cpuThrottling", {})) != set(rust_cgroup_budget.CPU_THROTTLE_COUNTERS):
+            raise RuntimeError("Low-resource campaign requires kernel CPU throttling counters")
         if args.hosted_disk_preflight:
+            if profile:
+                result["firstBlocker"] = "hosted-disk-preflight"
             # WHY: the runner's advertised SSD does not describe the free space
             # on the Docker volume after the archive and runtime image arrive.
             reserve = HOSTED_LIBRARY_DISK_RESERVE_BYTES
@@ -4833,16 +5877,29 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             disk["admitted"] = (disk["nativeFreeBytes"] >= spec.total_bytes + reserve
                                 and disk["reportFreeBytes"] >= reserve)
             result["hostedDiskPreflight"] = disk
+            if policy_evidence is not None:
+                writeback = storage.FixtureWriteback()
+                result["fixtureWriteback"] = writeback.evidence()
+            admission = {"schema": "emulebb.rust-hosted-library-disk-admission.v1",
+                         "sourceSha": args.source_sha, "target": target, "capacityTarget": capacity, "kernelBudget": before,
+                         "hostedDiskPreflight": disk, "persistencePolicy": args.persistence_policy}
+            if writeback is not None:
+                admission["fixtureWriteback"] = result["fixtureWriteback"]
+            write_json(reports / "hosted-disk-admission.json", admission)
             if not disk["admitted"]:
                 raise RuntimeError("Hosted runner does not have space for the fixture and working data")
+        if profile:
+            result["firstBlocker"] = "archive"
         package = load_script_module("shared_library_portable_package", "smoke-rust-release-package.py")
         manifest = package._verify_package_manifest(
-            archive, args.source_sha, args.version, "x86_64-unknown-linux-gnu",
+            archive, args.source_sha, args.version, target,
             expected_schema=(package.PERSISTENCE_QUALIFICATION_PACKAGE_SCHEMA if policy_evidence is not None
                              else package.RELEASE_PACKAGE_SCHEMA),
         )
         unpacked = native / "runtime"
         executable = extract_container_archive(archive, unpacked)
+        if armv7_guest:
+            package._verify_portable_port(executable.parent, manifest, package.PORTABLE_PORTS["linux", "armv7"])
         scenario = native / "scenario"
         paths = HarnessPaths(
             workspace_root=get_required_emule_workspace_root(), output_root=output, rust_repo=rust_repo,
@@ -4852,18 +5909,54 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
             runs_root=scenario / "runs", reports_root=reports / "campaign",
             staged_executable=executable,
         )
+        if profile:
+            result.update(sourceSha=args.source_sha, archiveSha256=manifest["sha256"])
+            # The controller can disappear with the process tree during OOM.
+            # Retain admission outside the disposable native volume before any
+            # campaign phase can allocate additional workload memory.
+            write_json(reports / "container-admission.json", {
+                "schema": "emulebb.rust-low-resource-admission.v1", "profile": profile,
+                "capacityTarget": capacity, "target": target, "sourceSha": args.source_sha,
+                "archiveSha256": manifest["sha256"],
+                "kernelBudget": before,
+            })
+            if armv7_guest:
+                result["firstBlocker"] = "guest-profile-mount"
+                guest_fixture_target = _armv7_guest_fixture_target(native)
+                run_low_resource_campaign(paths, spec, profile, capacity, result,
+                                          guest_fixture_target=guest_fixture_target, catalog_overlap=catalog_overlap)
+            else:
+                run_low_resource_campaign(paths, spec, profile, capacity, result)
+            return result
         result["coupledPreflight"] = {}
         run_coupled_preflight(paths, native / "preflight", result["coupledPreflight"], prove_kad=True)
         # Docker's physical backing may be opaque. Retain the actual inventory;
         # this campaign qualifies resource limits and correctness, not SSD speed.
         controller = _load_psutil().Process(os.getpid())
         result["controllerMemory"] = {"beforePreparationWorkingSetBytes": int(controller.memory_info().rss)}
-        result["preparation"] = prepare_fixture(paths, allow_non_ssd=True, spec=spec)
+
+        def record_preparation_memory(phase: str, count: int) -> dict:
+            counters = rust_cgroup_budget.sample_memory_pressure()
+            if counters:
+                evidence = {"phase": phase, "preparedFiles": count, "counters": counters}
+                print("fixtureMemory: " + json.dumps(evidence, sort_keys=True), flush=True)
+            return counters
+
+        result["preparation"] = prepare_fixture(
+            paths, allow_non_ssd=True, spec=spec,
+            observe_progress=lambda count: record_preparation_memory("writing", count),
+            writeback=writeback,
+        )
         result["controllerMemory"]["afterPreparationWorkingSetBytes"] = int(controller.memory_info().rss)
+        checkpoint = record_preparation_memory("before-campaign", spec.file_count)
+        if checkpoint:
+            result["controllerMemory"]["cgroupBeforeCampaign"] = checkpoint
         campaign_args = build_parser().parse_args(["run", "--allow-non-ssd"])
         report_path, report = run_campaign(
             paths, campaign_args, spec=spec, memory_bytes=memory_bytes,
             larger_host=args.larger_host, persistence_policy_evidence=policy_evidence,
+            productive_initial_scan=(policy_evidence is not None and not args.larger_host
+                                     and not args.hosted_disk_preflight),
         )
         if policy_evidence is not None and (policy_evidence["verified"] is not True or policy_evidence["usage"] is None):
             raise RuntimeError("Container campaign did not verify the receiver persistence policy and usage")
@@ -4872,10 +5965,31 @@ def run_container_campaign(args: argparse.Namespace) -> dict[str, object]:
                       acceptance={"ok": report.get("acceptance", {}).get("ok") is True})
     except BaseException as error:
         result.update(status="failed", error=type(error).__name__)
-        raise
+        advisory_workload_failure = (
+            profile == "advisory-128" and isinstance(error, (RuntimeError, TimeoutError))
+            and result["firstBlocker"] not in {"kernel-budget", "archive", "fixture"}
+        )
+        if not advisory_workload_failure:
+            raise
+        result["failureMessage"] = str(error)
     finally:
         # Cover extraction and fixture preparation as well as all daemon phases.
+        workload_completed = result["status"] == "passed"
         rust_cgroup_budget.finish_report(result, before, memory_bytes=memory_bytes, cpus=cpus)
+        if profile and before is not None:
+            kernel = result["kernelResourceBudget"]
+            counters = kernel.get("cpuThrottlingDelta", {})
+            accounting_available = (set(counters) == set(rust_cgroup_budget.CPU_THROTTLE_COUNTERS)
+                                    and all(n >= 0 for n in counters.values()))
+            if not accounting_available:
+                result.update(status="failed", acceptance={"ok": False})
+            if result["status"] == "failed" and result["firstBlocker"] is None:
+                result["firstBlocker"] = "kernel-resource-accounting"
+            oom_seen = kernel.get("checks", {}).get("noOomEvents") is False
+            if (profile == "advisory-128" and result["status"] == "failed" and accounting_available
+                    and result["qualificationScope"]["containerLimitsEnforced"]
+                    and (advisory_workload_failure or (workload_completed and oom_seen))):
+                result["status"] = "advisoryFailed"
         write_json(reports / "container-result.json", result)
     return result
 
@@ -4914,9 +6028,13 @@ def build_parser() -> argparse.ArgumentParser:
     container.add_argument("--archive", type=Path, required=True)
     container.add_argument("--source-sha", required=True)
     container.add_argument("--version", required=True)
+    container.add_argument("--target", choices=LIBRARY_CONTAINER_TARGETS, default=LIBRARY_CONTAINER_AMD64_TARGET,
+                           help="Require a native runtime and archive for this GNU target")
     container.add_argument("--native-root", type=Path, required=True)
     container.add_argument("--report-root", type=Path, required=True)
-    container.add_argument("--library-files", type=int, choices=(50_000, 100_000), required=True)
+    capacity = container.add_mutually_exclusive_group(required=True)
+    capacity.add_argument("--library-files", type=int, choices=(50_000, 100_000))
+    capacity.add_argument("--resource-profile", choices=LOW_RESOURCE_PROFILES)
     container.add_argument("--persistence-policy", choices=PERSISTENCE_POLICIES,
                            help="Select and verify the coupled receiver's qualification policy")
     container.add_argument("--larger-host", action="store_true",
@@ -5011,7 +6129,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "container-run":
             result = run_container_campaign(args)
             print(json.dumps(result, indent=2, sort_keys=True))
-            return 0 if result["status"] == "passed" else 1
+            return 0 if result["status"] in ("passed", "advisoryFailed") else 1
         paths = resolve_paths(rust_repo=args.rust_repo, registered_stage=args.registered_stage,
                               require_runtime=args.command not in {"describe", "prepare"})
         if args.command == "describe":

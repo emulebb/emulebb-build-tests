@@ -10,6 +10,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from .rust_client import write_private_text
+
 
 SHARED_FILE_PATTERN = re.compile(r"^(?:>\s*)?([0-9a-fA-F]{32})\s+(.+)$")
 
@@ -105,7 +107,7 @@ IsCryptLayerRequested={int(not automatic_smart_id)}
 IsClientCryptLayerRequired=0
 CryptoPaddingLenght=254
 """
-    (config_dir / "amule.conf").write_text(config, encoding="utf-8", newline="\n")
+    write_private_text(config_dir / "amule.conf", config)
     # The monolithic 3.0.1 reference blocks startup on an unseen version.
     (config_dir / "lastversion").write_text("3.0.1\n", encoding="utf-8")
     shared_path = "".join(f"{path.resolve()}\n" for path in (shared_dir, *additional_shared_dirs))

@@ -779,6 +779,7 @@ class PlainEd2kIdentityProbeListener:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # WHY: The child serves peers on its Docker fixture network. Host publishing is a parent opt-in.
             listener.bind((self.bind_host, self.tcp_port))
             listener.listen(8)
             listener.settimeout(0.2)

@@ -26,6 +26,16 @@ def load_launch_soak_module():
     return module
 
 
+def test_failure_text_omits_both_campaign_api_keys(monkeypatch):
+    module = load_launch_soak_module()
+    monkeypatch.setattr(module, "RUST_API_KEY", "synthetic-rust-key")
+    monkeypatch.setattr(module.soak_launch, "MFC_API_KEY", "synthetic-mfc-key")
+
+    assert module._sanitize_failure_text("request using synthetic-rust-key and synthetic-mfc-key failed") == (
+        "request using {redacted} and {redacted} failed"
+    )
+
+
 def encode_exact_bundle(bundle: dict[str, object]) -> bytes:
     while True:
         encoded = json.dumps(

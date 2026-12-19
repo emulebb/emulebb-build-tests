@@ -8,6 +8,38 @@ import pytest
 from emule_test_harness import diagnostic_logs
 
 
+def test_catalog_overlap_uses_only_current_receiver_window_and_exact_job(tmp_path: Path):
+    log = tmp_path / "emulebb-rust-receiver.jsonl"
+    catalog, job = diagnostic_logs.CATALOG_ROOT_TARGET, diagnostic_logs.MD4_PUBLICATION_TARGET
+    file_hash = "3" * 32
+
+    def event(target, name, text, **fields):
+        return json.dumps({"target": target, "fields": {"event": name, "message": text, **fields}}) + "\n"
+
+    start = "catalog root publication fence acquired"
+    closed = "catalog root publication fence settled"
+    wait = "MD4 activation waiting for catalog root publication"
+    published = "MD4 activation publication completed after root overlap"
+    log.write_text(event(catalog, "catalog_root_publication_started", start, root_epoch=9), encoding="utf-8")
+    offsets = {log: log.stat().st_size}
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(event(catalog, "catalog_root_publication_started", start, root_epoch=11))
+        stream.write(event(job, "md4_activation_catalog_overlap", wait, root_epoch=11,
+                           job_id=777, file_hash=file_hash, generation=0))
+        stream.write(event(job, "md4_activation_catalog_overlap", wait, root_epoch=11,
+                           job_id=1002, file_hash=file_hash, generation=2))
+        stream.write(event(catalog, "catalog_root_publication_settled", closed, root_epoch=11, settled_root_epoch=12))
+        stream.write(event(job, "md4_activation_publication_completed", published, overlap_root_epoch=11,
+                           published_root_epoch=12, job_id=1002, file_hash=file_hash, generation=2))
+    assert diagnostic_logs.catalog_root_fences(tmp_path, offsets) == {11: {"acquired": True, "settledRootEpoch": 12}}
+    assert diagnostic_logs.md4_catalog_publication(tmp_path, offsets, job_id="1002", file_hash=file_hash, epoch=11) == {
+        "wait": {"jobId": "1002", "fileHash": file_hash, "generation": 2, "rootEpoch": 11},
+        "publication": {"jobId": "1002", "fileHash": file_hash, "generation": 2, "rootEpoch": 11,
+                        "publishedRootEpoch": 12},
+    }
+    assert diagnostic_logs.md4_catalog_publication(tmp_path, offsets, job_id="1002", file_hash=file_hash, epoch=9) == {}
+
+
 def test_rust_delivery_io_uses_only_complete_records_in_the_observation_window(tmp_path: Path) -> None:
     def event(message: str, **fields) -> bytes:
         return json.dumps({

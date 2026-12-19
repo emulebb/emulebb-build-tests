@@ -63,6 +63,18 @@ def test_retained_download_scale_fixture_has_consistent_counts_and_no_storage_au
         assert conn.execute("SELECT count(*) FROM known_files").fetchone() == before
 
 
+@pytest.mark.parametrize(("jobs", "unfinished"), [(100, 2), (1000, 20)])
+def test_small_retained_fixture_keeps_the_exact_stopped_cohort(tmp_path, jobs, unfinished):
+    database = tmp_path / "metadata.db"
+    rust_metadata.create_metadata_db(rust_repo(), database)
+    counts = rust_metadata.seed_retained_download_scale(database, count=jobs, unfinished_count=unfinished)
+    assert counts == {"jobs": jobs, "completed": jobs - unfinished, "stopped": unfinished, "queued": 0}
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT unfinished,completed FROM download_job_counts").fetchone() == (
+            unfinished, jobs - unfinished,
+        )
+
+
 def test_retained_scale_fixture_rolls_back_the_whole_batch_on_a_write_failure(tmp_path):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)

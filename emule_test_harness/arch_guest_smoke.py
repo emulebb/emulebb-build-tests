@@ -30,7 +30,7 @@ def _qemu_command() -> list[str]:
     return [
         "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host",
         "-smp", "2", "-m", "2048", "-nic", "none", "-no-reboot",
-        "-display", "none", "-monitor", "none", "-serial", "file:../arch-console.log",
+        "-display", "none", "-vga", "none", "-monitor", "none", "-serial", "file:../arch-console.log",
         "-drive", "if=virtio,format=qcow2,file=overlay.qcow2",
         "-drive", "if=virtio,format=raw,file=handoff.ext4",
         "-drive", "if=virtio,format=raw,file=cidata.img,readonly=on",

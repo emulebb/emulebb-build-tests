@@ -20,7 +20,7 @@ import tarfile
 from threading import Thread
 from time import monotonic, sleep
 
-from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .mechanical_guest_volume import LEASE_NAME, configured_volume, mechanical_volume_lease
 from .paths import get_workspace_output_root
 from .portable_guest_replay import Input, _pinned_document, _qemu_path
 from .portable_guest_receipt import _clean_console, _object
@@ -46,11 +46,17 @@ _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_OPENBSD_BUILD_(?:OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([1-9][0-9]{0,8}) ([a-f0-9]{64})"
     rb"|FAILED ([a-z]{1,24}))\r?\n", re.M,
 )
+_REPLAY_RESULT = re.compile(
+    rb"^\r?EMULEBB_OPENBSD_REPLAY_(?:OK ([1-9][0-9]{0,8}) ([a-f0-9]{64})|FAILED ([a-z]{1,24}))\r?\n", re.M,
+)
 _RETURN_BYTES = 128 * 1024**2
 _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([a-f0-9]{64})\r?\n", re.M)
 _CARGO_SAMPLE = re.compile(
     rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])\n"
 )
+# The guest samples every five minutes. Allow one delayed sample before expiring evidence.
+_LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS = 600
+_NETBSD_CARGO_SAMPLE = re.compile(rb"EMULEBB_NETBSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4})\n")
 _NATIVE_STAGE_MARKERS = {
     "OpenBSD": (
         (re.compile(rb"EMULEBB_OPENBSD_BUILD_STARTED\n"), "compile"),
@@ -151,20 +157,40 @@ def _cargo_sample(line: bytes) -> tuple[int, int, int, int] | None:
 class _NativeStageObserver:
     """Observe complete serial lines and report only fixed native stage labels."""
 
-    def __init__(self, guest: str, *, at_line_start: bool):
+    def __init__(self, guest: str, *, at_line_start: bool, netbsd_cargo: bool = False):
         self.guest = guest
+        self.netbsd_cargo = netbsd_cargo and guest == "NetBSD"
         self.partial = b""
         self.discard = not at_line_start
         self.reported: set[str] = set()
+        self.compiler_artifacts = 0
+        self.last_compiler_progress: float | None = None
+
+    @property
+    def compiler_progress(self) -> bool:
+        return (self.last_compiler_progress is not None
+                and monotonic() - self.last_compiler_progress < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
 
     def _report(self, line: bytes) -> None:
         if self.guest == "OpenBSD" and (sample := _cargo_sample(line)):
             artifacts, idle_seconds, workers, with_cpu_advance = sample
+            if "compile" in self.reported and "package" not in self.reported:
+                fresh_artifacts = (artifacts > self.compiler_artifacts
+                                   and idle_seconds < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
+                if with_cpu_advance > 0 or fresh_artifacts:
+                    self.last_compiler_progress = monotonic()
+                self.compiler_artifacts = max(self.compiler_artifacts, artifacts)
             print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
                   f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
+        if self.netbsd_cargo and "compile" in self.reported and "package" not in self.reported:
+            if match := _NETBSD_CARGO_SAMPLE.fullmatch(line):
+                artifacts, idle_seconds = map(int, match.groups())
+                print(f"NetBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output", flush=True)
         for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
             if label not in self.reported and pattern.fullmatch(line):
                 self.reported.add(label)
+                if self.guest == "OpenBSD" and label == "package":
+                    self.last_compiler_progress = monotonic()
                 print(f"{self.guest} guest: {label}", flush=True)
 
     def __call__(self, chunk: bytes) -> None:
@@ -187,9 +213,10 @@ class _NativeStageObserver:
                 self.discard = True
 
 
-def _native_stage_observer(guest: str, console) -> _NativeStageObserver | None:
+def _native_stage_observer(guest: str, console, *, netbsd_cargo: bool = False) -> _NativeStageObserver | None:
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        return _NativeStageObserver(guest, at_line_start=not console.raw or console.raw.endswith(b"\n"))
+        return _NativeStageObserver(guest, at_line_start=not console.raw or console.raw.endswith(b"\n"),
+                                    netbsd_cargo=netbsd_cargo)
     return None
 
 
@@ -258,11 +285,15 @@ class InstallerConsole:
         raise RuntimeError("OpenBSD installer did not show its VGA boot prompt")
 
     def wait_for_serial(self, pattern: re.Pattern, deadline: float, *, after: int = 0,
-                        observe: Callable[[bytes], None] | None = None) -> bytes:
+                        observe: Callable[[bytes], None] | None = None,
+                        continue_after_deadline: Callable[[], bool] | None = None) -> bytes:
         if pattern.search(_clean_console(bytes(self.raw[after:]))):
             return _clean_console(bytes(self.raw))
-        while monotonic() < deadline:
-            self.serial.settimeout(min(0.5, max(0.01, deadline - monotonic())))
+        while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0 and (continue_after_deadline is None or not continue_after_deadline()):
+                break
+            self.serial.settimeout(0.5 if remaining <= 0 else min(0.5, max(0.01, remaining)))
             try:
                 chunk = self.serial.recv(4096)
             except TimeoutError:
@@ -400,7 +431,7 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
 
 
 def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, byte_count: int, digest: str,
-                        *, family: str = "openbsd") -> dict:
+                        *, family: str = "openbsd", replay: dict | None = None) -> dict:
     """Read a cold, exact-length package return and check its source and binary identity."""
     if (not 0 < byte_count <= _RETURN_BYTES or byte_count % 512 or disk.is_symlink()
             or not disk.is_file() or disk.stat().st_size != _RETURN_BYTES):
@@ -461,6 +492,11 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
             binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if binary_digest != build["daemonSha256"] or manifest["files"].get(daemon) != binary_digest:
         raise ValueError("BSD package daemon differs from its authenticated build")
+    if replay is not None:
+        if (pkg_digest, hashlib.sha256(files[name + ".manifest.json"]).hexdigest(), built.get("channel")) != (
+                replay["packageSha256"], replay["manifestSha256"], "development"):
+            raise ValueError("OpenBSD replay returned a different development package")
+        _verify_replay_transfer(runtime)
     upgrade_result = {}
     if baseline is not None:
         upgrade = _object(files["native-upgrade.json"])
@@ -483,17 +519,104 @@ def _read_native_return(disk: Path, directory: Path, media: dict, build: dict, b
             output.write(data)
     return {"asset": name, "sha256": pkg_digest, "returnArchiveSha256": digest,
             "packageInstalled": True, "installedVersionVerified": True, "packageRemoved": True,
-            "profileSentinelRetained": True, "runtimeProfileRetained": True,
+            **({"profileSentinelRetained": True} if replay is None else {"transferAndRestartVerified": True}),
+            "runtimeProfileRetained": True,
             "nativeRuntimeSha256": hashlib.sha256(files["native-runtime.json"]).hexdigest(), **upgrade_result}
+
+
+def _verify_replay_transfer(runtime: dict) -> None:
+    """Require final bytes and durable progress in the same profile and binary."""
+    transfer = runtime.get("localDownload", {})
+    payload, delivery, restart = (transfer.get(key, {}) for key in ("payload", "delivery", "partialRestart"))
+    before, after = (restart.get(key, {}) for key in ("before", "after"))
+    size, sha = payload.get("sizeBytes"), payload.get("sha256")
+    before_bytes, after_bytes = before.get("verifiedBytes"), after.get("verifiedBytes")
+    if (type(size) is not int or re.fullmatch(r"[a-f0-9]{64}", str(sha)) is None
+            or (delivery.get("completedBytes"), delivery.get("deliveredSha256"), delivery.get("state")) != (
+                size, sha, "completed")
+            or not transfer.get("jobId") or delivery.get("id") != transfer["jobId"]
+            or any(delivery.get(key) is not True for key in ("sharedFileRegistered", "deliveredPathWithinIncoming"))
+            or any(transfer.get(key) is not True for key in ("retainedCompletedJob", "publicDiscoveryDisabled"))
+            or (transfer.get("sourceDiscovery"), transfer.get("gracefulShutdowns")) != ("ed2k-link-direct-source", 3)
+            or any(restart.get(key) is not True for key in (
+                "sameProfile", "sameBinary", "downloadLimitRestored", "startRequested"))
+            or type(before_bytes) is not int or type(after_bytes) is not int or not 0 < before_bytes <= after_bytes < size
+            or after.get("intent") != "stopped" or after.get("state") != "stopped"):
+        raise ValueError("OpenBSD replay did not prove the retained transfer and same-profile restart")
+
+
+def _admit_trusted_release_budget(input_cd: Input, receipt: dict) -> None:
+    """Prove the extra guest time belongs to the protected release and its sealed Stable source."""
+    expected = {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "RUNNER_ENVIRONMENT": "self-hosted",
+        "GITHUB_REPOSITORY": "emulebb/emulebb-rust", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_WORKFLOW_REF": "emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main",
+    }
+    source = os.environ.get("GITHUB_SHA", "")
+    if (any(os.environ.get(key) != value for key, value in expected.items())
+            or re.fullmatch(r"[a-f0-9]{40}", source) is None or receipt.get("sourceSha") != source):
+        raise ValueError("Trusted OpenBSD release budget requires the exact protected self-hosted Actions release")
+    _admit_toolchain_media(input_cd, receipt, "arm64")
+    version = receipt.get("version", "")
+    if re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) is None:
+        raise ValueError("Trusted OpenBSD release budget requires a numbered Stable release")
+
+    from pycdlib import PyCdlib
+    from pycdlib.pycdlibexception import PyCdlibException
+
+    # A numbered version alone can identify a development build. Bind the Stable
+    # channel to the source manifest sealed inside the already verified ISO.
+    disc = PyCdlib()
+
+    def read_member(name: str, limit: int) -> bytes:
+        record = disc.get_record(rr_path=name)
+        if record.is_dir() or not 0 < record.data_length <= limit:
+            raise ValueError("Trusted OpenBSD release requires bounded sealed source metadata")
+        data = BytesIO()
+        disc.get_file_from_iso_fp(data, rr_path=name)
+        return data.getvalue()
+
+    try:
+        disc.open(str(input_cd.path))
+        try:
+            inputs = read_member("/build-inputs.sha256", 16 * 1024)
+            manifest = read_member("/source-bundle.json", 32 * 1024**2)
+        finally:
+            disc.close()
+    except PyCdlibException as error:
+        raise ValueError("Trusted OpenBSD release ISO lacks its sealed source metadata") from error
+    manifest_digest = hashlib.sha256(manifest).hexdigest().encode("ascii")
+    manifest_pins = [line for line in inputs.splitlines() if line.endswith(b"  source-bundle.json")]
+    if (hashlib.sha256(inputs).hexdigest() != receipt["sourceInputsSha256"]
+            or manifest_pins != [manifest_digest + b"  source-bundle.json"]):
+        raise ValueError("Trusted OpenBSD release source manifest differs from its sealed pins")
+    selected = _object(manifest)
+    sources, bundle = selected.get("source"), selected.get("bundle")
+    rust = sources.get("emulebbRust") if isinstance(sources, dict) else None
+    if ((selected.get("schema"), selected.get("status"), selected.get("channel"), selected.get("version")) != (
+            "emulebb.rust.bsd-source-bundle/1", "passed", "stable", version)
+            or selected.get("sourceDirty") is not False or not isinstance(rust, dict) or rust.get("commit") != source
+            or not isinstance(bundle, dict) or bundle.get("sha256") != receipt["sourceBundleSha256"]):
+        raise ValueError("Trusted OpenBSD release requires the exact sealed Stable source bundle")
 
 
 def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path, scratch: Path, *,
                         deadline_seconds: int, accelerator: str = "tcg", toolchain: tuple[Input, dict] | None = None,
                         architecture: str = "x64", firmware: tuple[Input, Path] | None = None,
-                        compile_probe: int | None = None, package_cpus: int | None = None) -> dict:
+                        compile_probe: int | None = None, package_cpus: int | None = None,
+                        local_compile_progress: bool = False, trusted_release_budget: bool = False) -> dict:
     """Attest the installed FFS root, optionally installing the verified native toolchain on the overlay."""
     input_cd, input_receipt = toolchain if toolchain is not None else (None, None)
     source_digest = input_receipt.get("sourceInputsSha256") if input_receipt is not None else None
+    replay = input_receipt.get("replayPackage") if input_receipt is not None else None
+    if replay is not None and (source_digest or architecture != "arm64" or os.environ.get("GITHUB_ACTIONS") == "true"):
+        raise ValueError("Retained OpenBSD package replay requires local ARM64 execution without a source build")
+    if local_compile_progress:
+        if (os.environ.get("GITHUB_ACTIONS") == "true" or architecture != "arm64"
+                or not source_digest or compile_probe is not None):
+            raise ValueError("Local compile progress requires a local full OpenBSD ARM64 source build")
+        if scratch != configured_volume(required=True) / LEASE_NAME or not scratch.is_dir():
+            raise ValueError("Local compile progress requires the selected mechanical volume lease")
     if compile_probe is not None and (compile_probe not in {3, 4} or architecture != "arm64" or not source_digest):
         raise ValueError("The OpenBSD compile probe requires ARM64 and admitted package source inputs")
     if package_cpus is not None:
@@ -502,7 +625,15 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         host_cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
         if not 3 <= package_cpus <= min(8, host_cpus):
             raise ValueError("Select three to eight package CPUs within the available host CPUs")
-    if not source_digest:
+    if trusted_release_budget:
+        if (architecture != "arm64" or not source_digest or replay is not None or compile_probe is not None
+                or local_compile_progress or "upgradeBaseline" in input_receipt):
+            raise ValueError("Trusted OpenBSD release budget requires a full ARM64 source build")
+        _admit_trusted_release_budget(input_cd, input_receipt)
+        maximum_seconds = 32_400
+    elif replay is not None:
+        maximum_seconds = 1800
+    elif not source_digest:
         maximum_seconds = 1_200 if toolchain is not None else 240
     elif architecture == "arm64":
         maximum_seconds = 20_700 if compile_probe is None else 20_100
@@ -511,7 +642,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
     if not 10 <= deadline_seconds <= maximum_seconds:
         raise ValueError("Select a bounded OpenBSD first boot")
     overlay = scratch / "openbsd-first-boot.qcow2"
-    return_disk = scratch / "openbsd-package-return.raw" if source_digest else None
+    return_disk = scratch / "openbsd-package-return.raw" if source_digest or replay is not None else None
     cleanup_failed = False
     try:
         subprocess.run([str(image.path), "create", "-f", "qcow2", "-F", "qcow2", "-b", str(base.path), str(overlay)],
@@ -526,9 +657,11 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         if arm_package:
             cpus = package_cpus or compile_probe or 4
             resources = {"memory_mib": 10240 + max(0, cpus - 4) * 2048, "cpu_count": cpus}
+        if replay is not None:
+            resources = {"memory_mib": 4096, "cpu_count": 2}
         with _start_guest(qemu, directory, iso=None, disk=overlay, accelerator=accelerator, input_cd=input_cd,
                           firmware=firmware, return_disk=return_disk,
-                          isolated_ethernet=bool(input_receipt and input_receipt.get("upgradeBaseline")),
+                          isolated_ethernet=replay is not None or bool(input_receipt and input_receipt.get("upgradeBaseline")),
                           **resources) as console:
             console.wait_for_serial(_LOADER, deadline)
             console.serial.sendall(b"boot -s\r")
@@ -568,8 +701,15 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     compile_option = f" --compile-probe {compile_probe}" if compile_probe is not None else ""
                     console.serial.sendall(
                         f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option}\r".encode("ascii"))
-                    trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after,
-                                                    observe=_native_stage_observer("OpenBSD", console))
+                    if local_compile_progress:
+                        observer = _NativeStageObserver("OpenBSD", at_line_start=console.raw.endswith(b"\n"))
+                        # Rust CPU samples cannot prove absence of useful linker or packaging work.
+                        trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after, observe=observer,
+                                                        continue_after_deadline=lambda: observer.compiler_progress)
+                        deadline = monotonic() + 60
+                    else:
+                        trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after,
+                                                        observe=_native_stage_observer("OpenBSD", console))
                     compiled = _BUILD_RESULT.search(trace)
                     if compiled[5] is not None:
                         raise RuntimeError(f"OpenBSD native build failed during {compiled[5].decode('ascii')}")
@@ -579,6 +719,15 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                              "daemonSha256": compiled[2].decode("ascii")}
                     if arm_package:
                         build.update(kernel="GENERIC.MP", onlineCpus=int(online[1]))
+                if replay is not None:
+                    after = len(console.raw)
+                    fields = ("inputsSha256", "packageSha256", "nativeBuildReceiptSha256", "daemonSha256", "version")
+                    arguments = " ".join(replay[key] for key in fields)
+                    console.serial.sendall(f"/bin/sh /mnt/emulebb-input/replay.sh {arguments}\r".encode("ascii"))
+                    trace = console.wait_for_serial(_REPLAY_RESULT, deadline, after=after)
+                    replay_match = _REPLAY_RESULT.search(trace)
+                    if replay_match[3] is not None:
+                        raise RuntimeError(f"OpenBSD retained package replay failed during {replay_match[3].decode('ascii')}")
             console.serial.sendall(b"halt -p\r")
             console.wait_for_serial(re.compile(rb"syncing disks.*done|The operating system has halted", re.I), deadline)
             if console.process.wait(timeout=20) != 0:
@@ -598,15 +747,22 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                                          "inputsSha256": digest, "mediaSha256": input_cd.digest}
             if input_receipt.get("buildPackages"):
                 result["nativeToolchain"]["buildPackages"] = input_receipt["buildPackages"]
-        if build is not None:
-            result["nativeBuild"] = build
+        if build is not None or replay is not None:
             cold = subprocess.check_output([str(image.path), "check", "-f", "qcow2", "--output=json", str(overlay)],
                                            timeout=90)
             if json.loads(cold).get("check-errors") != 0:
-                raise RuntimeError("OpenBSD native build overlay did not pass the cold qcow2 check")
+                raise RuntimeError("OpenBSD package overlay did not pass the cold qcow2 check")
             try:
-                result["nativePackage"] = _read_native_return(return_disk, directory, input_receipt, build,
-                                                             int(compiled[3]), compiled[4].decode("ascii"))
+                if replay is not None:
+                    media = {**replay, "platform": input_receipt["platform"]}
+                    result["nativePackageReplay"] = _read_native_return(
+                        return_disk, directory, media, replay, int(replay_match[1]), replay_match[2].decode("ascii"),
+                        replay=replay,
+                    )
+                else:
+                    result["nativeBuild"] = build
+                    result["nativePackage"] = _read_native_return(return_disk, directory, input_receipt, build,
+                                                                 int(compiled[3]), compiled[4].decode("ascii"))
             except (tarfile.TarError, EOFError, KeyError, TypeError, AttributeError) as error:
                 raise ValueError("OpenBSD package return contains invalid archive or receipt data") from error
         return result
@@ -650,6 +806,9 @@ def _record_failure(directory: Path, failure: Exception) -> None:
     build = _BUILD_RESULT.search(trace)
     if build is not None:
         known["build"] = "passed" if build[5] is None else build[5].decode("ascii")
+    replay = _REPLAY_RESULT.search(trace)
+    if replay is not None:
+        known["packageReplay"] = "passed" if replay[3] is None else replay[3].decode("ascii")
     compiled = _COMPILE_RESULT.search(trace)
     if compiled is not None:
         known["nativeBuildReceiptSha256"] = compiled[1].decode("ascii")
@@ -710,6 +869,16 @@ def _admit_toolchain_media(input_cd: Input, receipt: dict, architecture: str) ->
         raise ValueError("OpenBSD toolchain media requires its independent input identity")
     build_fields = {"sourceInputsSha256": r"[a-f0-9]{64}", "sourceBundleSha256": r"[a-f0-9]{64}",
                     "sourceSha": r"[a-f0-9]{40}", "version": r"[0-9][a-zA-Z0-9.-]{1,95}"}
+    if "replayPackage" in receipt:
+        replay = receipt["replayPackage"]
+        patterns = {**dict.fromkeys(("inputsSha256", "packageSha256", "nativeBuildReceiptSha256", "daemonSha256",
+                                    "manifestSha256", "sourceBundleSha256"), r"[a-f0-9]{64}"),
+                    "sourceSha": r"[a-f0-9]{40}", "version": r"[0-9]+\.[0-9]+\.[0-9]+"}
+        if (architecture != "arm64" or build_fields.keys() & receipt.keys() or "upgradeBaseline" in receipt
+                or not isinstance(replay, dict) or set(replay) != set(patterns)
+                or any(not isinstance(replay[key], str) or re.fullmatch(pattern, replay[key]) is None
+                       for key, pattern in patterns.items())):
+            raise ValueError("OpenBSD replay media requires exact local ARM64 package identities")
     if build_fields.keys() & receipt.keys() and (
             not receipt.get("buildPackages") or any(
                 not isinstance(value := receipt.get(key), str) or re.fullmatch(pattern, value) is None
@@ -739,6 +908,10 @@ def main() -> None:
                              help="Limit the package Cargo probe to 30 minutes at the selected job count.")
     concurrency.add_argument("--package-cpus", type=int, choices=range(3, 9),
                              help="Allocate more host CPUs to a full OpenBSD ARM64 package build.")
+    parser.add_argument("--local-compile-progress", action="store_true",
+                        help="Let an observed local ARM64 source build continue to a native result.")
+    parser.add_argument("--trusted-release-budget", action="store_true",
+                        help="Admit a bounded longer ARM64 build on the protected self-hosted Stable release lane.")
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
@@ -767,6 +940,10 @@ def main() -> None:
             raise ValueError("An OpenBSD compile probe requires an installed disk and source toolchain media")
         if args.package_cpus is not None and (not args.installed or not args.with_toolchain):
             raise ValueError("Selecting package CPUs requires an installed disk and source toolchain media")
+        if args.local_compile_progress and not args.installed:
+            raise ValueError("Local compile progress requires an installed OpenBSD disk")
+        if args.trusted_release_budget and (not args.installed or not args.with_toolchain):
+            raise ValueError("Trusted OpenBSD release budget requires an installed disk and source toolchain media")
         if args.install_capacity_gib != 32 and not args.install_disk:
             raise ValueError("The selected capacity applies to a fresh installation disk")
         toolchain = None
@@ -808,7 +985,9 @@ def main() -> None:
                     result = boot_installed_disk(qemu, image, base, directory, lease, deadline_seconds=args.deadline_seconds,
                                                  accelerator=args.accelerator, toolchain=toolchain,
                                                  architecture=architecture, firmware=firmware,
-                                                 compile_probe=args.compile_probe, package_cpus=args.package_cpus)
+                                                 compile_probe=args.compile_probe, package_cpus=args.package_cpus,
+                                                 local_compile_progress=args.local_compile_progress,
+                                                 trusted_release_budget=args.trusted_release_budget)
                 else:
                     path = volume / f"bsd-release-media/openbsd-{architecture}/install80.iso"
                     if path.resolve() != path:

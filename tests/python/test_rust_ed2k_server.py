@@ -372,19 +372,38 @@ def test_rust_control_treats_unindexed_file_as_withdrawn_endpoint(monkeypatch) -
 
 
 @pytest.mark.unit
-def test_prepare_server_binary_accepts_explicit_staged_binary(monkeypatch, tmp_path: Path) -> None:
+def test_prepare_server_binary_rejects_unverified_explicit_binary(monkeypatch, tmp_path: Path) -> None:
     server_exe = tmp_path / "tools" / "ed2k-server"
     server_exe.parent.mkdir(parents=True)
     server_exe.write_bytes(b"linux")
     monkeypatch.setattr(rust_ed2k, "reject_windows_temp_path", lambda *_args: None)
 
-    prepared = rust_ed2k.prepare_server_binary(
-        tmp_path / "workspace",
-        exe_override=str(server_exe),
-    )
+    with pytest.raises(RuntimeError, match="Could not read ed2k-server build receipt"):
+        rust_ed2k.prepare_server_binary(tmp_path / "workspace", exe_override=str(server_exe))
 
-    assert prepared.server_exe == server_exe.resolve()
-    assert prepared.build["skipped"] is True
+
+@pytest.mark.unit
+def test_managed_override_uses_selected_builder_once_per_receipt(monkeypatch, tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    builder = tmp_path / "builder"
+    binary = tmp_path / "bin" / "ed2k-server"
+    calls = []
+    monkeypatch.setattr(rust_ed2k, "resolve_selected_workspace_repo", lambda *_args: builder)
+
+    def check(command, **kwargs):
+        calls.append((command, kwargs["cwd"]))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="fork is stale")
+
+    monkeypatch.setattr(rust_ed2k.subprocess, "run", check)
+    for _ in range(2):
+        rust_ed2k._verify_current_override(workspace, binary, "1" * 40, "2" * 40, "3" * 64)
+    assert len(calls) == 1
+    assert calls[0][0][4:] == ["check-ed2k-server", "--server-exe", str(binary)]
+    assert calls[0][1] == builder
+    with pytest.raises(RuntimeError, match="fork is stale"):
+        rust_ed2k._verify_current_override(workspace, binary, "1" * 40, "2" * 40, "4" * 64)
 
 
 @pytest.mark.unit
@@ -411,9 +430,20 @@ def test_require_matching_server_receipt_for_staged_bytes(monkeypatch, tmp_path:
         )
     (stage / "build-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
     monkeypatch.setattr(rust_ed2k, "reject_windows_temp_path", lambda *_args: None)
+    checks = []
+    monkeypatch.setattr(rust_ed2k, "_verify_current_override", lambda *args: checks.append(args))
 
-    prepared = rust_ed2k.prepare_server_binary(tmp_path / "workspace", exe_override=str(binary))
+    if not managed:
+        with pytest.raises(RuntimeError, match="require a managed server"):
+            rust_ed2k.prepare_server_binary(tmp_path / "workspace", exe_override=str(binary))
+    prepared = rust_ed2k.prepare_server_binary(
+        tmp_path / "workspace", exe_override=str(binary), allow_historical=not managed,
+    )
     assert prepared.build["source_build"] == receipt
+    if managed:
+        assert checks == [(tmp_path / "workspace", binary, "1" * 40, "2" * 40, receipt["sha256"])]
+    else:
+        assert checks == []
 
     binary.write_bytes(b"different server")
     with pytest.raises(RuntimeError, match="binary digest differs"):
@@ -430,16 +460,14 @@ def test_build_server_binary_uses_workspace_orchestrator(monkeypatch, tmp_path: 
     server_exe = tmp_path / "output" / "tools" / "ed2k-server" / "bin" / "ed2k-server"
     calls: list[dict[str, object]] = []
 
-    def fake_resolve(_workspace, key):
-        return {"ed2k_server": server_repo, "build": build_repo}[key]
-
     def fake_run(command, **kwargs):
         calls.append({"command": command, **kwargs})
         server_exe.parent.mkdir(parents=True)
         server_exe.write_bytes(b"linux")
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(rust_ed2k, "resolve_manifest_repo", fake_resolve)
+    monkeypatch.setattr(rust_ed2k, "resolve_manifest_repo", lambda _workspace, _key: server_repo)
+    monkeypatch.setattr(rust_ed2k, "resolve_selected_workspace_repo", lambda *_args: build_repo)
     monkeypatch.setattr(rust_ed2k, "reject_windows_temp_path", lambda *_args: None)
     monkeypatch.setattr(rust_ed2k.subprocess, "run", fake_run)
 

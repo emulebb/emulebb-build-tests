@@ -110,6 +110,7 @@ def image_runtime(monkeypatch):
         app={"name": "eMuleBB", "version": "0.1.0-beta.2", "apiVersion": "v1",
              "build": "release", "platform": "x64", "lifecycle": {"state": "running"}},
         body=None,
+        container_exit="0", shutdown_logs="INFO emulebb_daemon: running graceful network teardown\n",
         health_probes=0, ignore_health_proof=0, libc="2.41", minimum_libc="2.38", machine=None,
         libraries="libc.so.6 => /lib/libc.so.6 (0x1234)", certificates="Total found: 147",
     )
@@ -123,7 +124,11 @@ def image_runtime(monkeypatch):
         elif "{{json .ImageManifestDescriptor}}" in args:
             stdout = json.dumps({"digest": "sha256:" + "a" * 64})
         elif "{{.State.ExitCode}}" in args:
-            stdout = "0"
+            stdout = runtime.container_exit
+        elif args[0] == "logs":
+            assert args[1:3] == ("--tail", "256")
+            assert any(call[0] == "stop" for call, _ in runtime.calls)
+            stdout = runtime.shutdown_logs
         elif "{{json .Config.ExposedPorts}}" in args:
             stdout = json.dumps({port: {} for port in ("20017/tcp", "20019/tcp", "20020/udp")})
         elif '{{index .Config.Labels "io.emulebb.image.variant"}}' in args:
@@ -202,6 +207,8 @@ def test_image_proves_authenticated_release_and_real_daemon_identity(image_runti
     assert (result["appBuild"], result["appPlatform"], result["appVersion"]) == ("release", app_cpu, "0.1.0-beta.2")
     assert {"appChannel", "appSourceRevision"}.isdisjoint(result)
     assert result["imageVariant"] == variant
+    assert result["daemonShutdown"] == {"containerExit": 0, "teardownStarted": True,
+                                         "teardownCompleted": False, "sigtermObserved": False}
     if variant == "debian":
         assert result["debianRuntime"]["caCertificates"] == 147
         assert result["debianRuntime"]["binaries"]["emulebb-profile-init"]["minimumGlibc"] == "2.38"
@@ -223,6 +230,46 @@ def test_image_proves_expected_runtime_release_identity(image_runtime, architect
     assert (result["appVersion"], result["appChannel"], result["appSourceRevision"], result["appPlatform"]) == (
         "1.0.0", "stable", "c" * 40, app_cpu,
     )
+
+
+def test_exact_candidate_proves_sigterm_and_completed_daemon_shutdown(image_runtime):
+    image_runtime.shutdown_logs = (
+        'INFO emulebb_daemon::shutdown: shutdown requested via process signal signal="SIGTERM"\n'
+        'INFO emulebb_daemon: running graceful network teardown\n'
+        'INFO emulebb_rust: daemon shutdown completed\n'
+    )
+    result = run_image_runtime(image_runtime, require_shutdown_completion=True)
+    assert result["daemonShutdown"] == {"containerExit": 0, "teardownStarted": True,
+                                         "teardownCompleted": True, "sigtermObserved": True}
+
+
+def test_retained_image_can_observe_legacy_sigterm_without_claiming_completion(image_runtime):
+    image_runtime.shutdown_logs = (
+        "INFO emulebb_daemon::shutdown: shutdown requested via SIGTERM\n"
+        "INFO emulebb_daemon: running graceful network teardown\n"
+    )
+    assert run_image_runtime(image_runtime)["daemonShutdown"] == {
+        "containerExit": 0, "teardownStarted": True, "teardownCompleted": False, "sigtermObserved": True,
+    }
+
+
+@pytest.mark.parametrize("logs,exit_code,strict,message", [
+    ("", "0", False, "no daemon teardown start marker"),
+    ("running graceful network teardown\n", "0", True, "must prove daemon SIGTERM"),
+    ("running graceful network teardown\ndaemon shutdown completed\n", "0", True, "must prove daemon SIGTERM"),
+    ("running graceful network teardown\ngraceful network teardown timed out; forcing shutdown\n", "0", False,
+     "daemon reported a shutdown failure"),
+    ("running graceful network teardown\ndaemon terminated with an error\n", "0", False,
+     "daemon reported a shutdown failure"),
+    ("running graceful network teardown\ndaemon shutdown completed\n", "137", False, "exit 137"),
+])
+def test_image_rejects_incomplete_or_failed_shutdown(image_runtime, logs, exit_code, strict, message):
+    image_runtime.shutdown_logs = logs
+    image_runtime.container_exit = exit_code
+    with pytest.raises(RuntimeError, match=message):
+        run_image_runtime(image_runtime, require_shutdown_completion=strict)
+    assert image_runtime.calls[-2][0][:2] == ("rm", "--force")
+    assert image_runtime.calls[-1][0][:2] == ("network", "rm")
 
 
 @pytest.mark.parametrize("field,value", [
@@ -248,15 +295,18 @@ def test_archive_cli_binds_expected_runtime_identity_to_the_manifest(tmp_path, m
     monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--archive", str(archive),
                                      "--image", "local/test:stable", "--platform", "linux/amd64",
                                      "--release-version", "1.0.0", "--expected-channel", "stable",
-                                     "--expected-source-sha", "c" * 40, "--report-path", str(report)])
+                                     "--expected-source-sha", "c" * 40, "--report-path", str(report),
+                                     "--require-daemon-shutdown-completion"])
 
     def docker(*arguments, **kwargs):
         assert arguments == ("load", "--input", str(archive))
         return subprocess.CompletedProcess(arguments, 0, "", "")
 
-    def smoke_platform(image, platform, manifest, *, run_id, expected_version, expected_channel, expected_source):
+    def smoke_platform(image, platform, manifest, *, run_id, expected_version, expected_channel, expected_source,
+                       require_shutdown_completion):
         assert (image, platform, manifest) == ("local/test:stable", "linux/amd64", expected_manifest)
         assert (expected_version, expected_channel, expected_source) == ("1.0.0", "stable", "c" * 40)
+        assert require_shutdown_completion
         return {"platform": platform, "appVersion": "1.0.0", "appChannel": "stable", "appSourceRevision": "c" * 40}
 
     monkeypatch.setattr(smoke, "docker", docker)
@@ -292,7 +342,8 @@ def test_compose_cli_uses_channel_and_existing_mirror_authority(lane, tmp_path, 
     def smoke_compose(compose, share, image, platform, version, scratch_root, report, **identity):
         assert (image, platform, version) == ("public", "linux/amd64", "1.0.0")
         assert identity == {"plain": lane == "plain", "test_image": "mirror",
-                            "expected_source": "c" * 40, "expected_channel": "stable"}
+                            "expected_source": "c" * 40, "expected_channel": "stable",
+                            "require_shutdown_completion": False}
 
     monkeypatch.setattr(smoke, "smoke_compose", smoke_compose)
     assert smoke.main() == 0

@@ -8,6 +8,23 @@ import pytest
 from emule_test_harness import portable_guest_receipt as portable
 
 
+@pytest.mark.parametrize(("target", "progress", "expected"), [
+    ("freebsd-arm64-native", b"cidata\nintegrity\ndisks\ntransfer", "transfer"),
+    ("freebsd-arm64-native", b"cidata\nprivate/path\npackage extra\nnetwork", "network"),
+    ("freebsd-arm64-native", b"package\ndisks", None),
+    ("freebsd-arm64", b"cidata\nintegrity", None),
+])
+def test_freebsd_native_progress_is_optional_bounded_and_never_a_verdict(target, progress, expected):
+    marker = b"EMULEBB_FREEBSD_ARM64_RUNTIME_PROGRESS "
+    console = b"\r\n".join(marker + phase for phase in progress.splitlines())
+    receipt = portable.read_serial_evidence(target, console)
+    assert receipt.get("guestProgressPhase") == expected
+    assert receipt["guestExit"] is None
+    assert receipt["guestReport"] is None
+    assert receipt["shutdownMarker"] is False
+    assert "private/path" not in json.dumps(receipt)
+
+
 def test_ibm_z_systemd_poweroff_and_checksummed_result():
     raw = json.dumps({"status": "passed", "platform": "linux-s390x-gnu"}).encode()
     digest = hashlib.sha256(raw).hexdigest().encode()

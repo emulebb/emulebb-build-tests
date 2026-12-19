@@ -6,6 +6,7 @@ import tarfile
 
 import pytest
 
+from emule_test_harness import loongarch_runtime_fixture as fixture
 from emule_test_harness.loongarch_replay_media import GUEST_FILES, _prepare_payload
 from emule_test_harness.loongarch_runtime_fixture import stage_fixture
 from emule_test_harness.rust_local_ed2k import file_sha256
@@ -80,6 +81,29 @@ def test_stage_binds_commit_tree_guest_files_and_exact_package(tmp_path, inputs)
     manifest.write_text(json.dumps({**payload, "additional": "different manifest digest"}), encoding="utf-8")
     with pytest.raises(ValueError, match="staged package and provenance"):
         _prepare_payload(package, args.output, result)
+
+
+@pytest.mark.parametrize("suffix", [".tar.gz", ".tar"])
+def test_source_capsule_cli_archives_only_exact_committed_bytes(tmp_path, monkeypatch, capsys, suffix):
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    (workspace / "workspaces").mkdir(parents=True)
+    output.mkdir()
+    repo = workspace / "workspaces" / "rust"
+    revision = _checkout(repo, "selected")
+    monkeypatch.setattr(fixture, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(fixture, "get_workspace_output_root", lambda: output)
+    capsule = output / ("source" + suffix)
+    args = ["--repo", str(repo), "--revision", revision, "--output", str(capsule)]
+    fixture._source_capsule_command(args)
+    assert capsys.readouterr().out.strip() == f"{file_sha256(capsule)}  {capsule}"
+    with tarfile.open(capsule) as archive:
+        archive.extractall(tmp_path / "archived", filter="data")
+    assert _git(tmp_path / "archived", "rev-parse", "HEAD") == revision
+    assert _git(tmp_path / "archived", "rev-list", "--count", "HEAD") == "1"
+    assert _git(tmp_path / "archived", "remote") == ""
+    assert _git(tmp_path / "archived", "show", "HEAD:source") == "selected"
+    with pytest.raises(SystemExit):
+        fixture._source_capsule_command(args)
 
 
 @pytest.mark.parametrize(("repository", "mode"), [("emulebb/emulebb-rust", "nightly"), ("emulebb/emulebb-build", "diagnostic")])

@@ -626,7 +626,9 @@ def seed_download_job(
         return str(job_id)
 
 
-def seed_retained_download_scale(db_path: Path, *, count: int = 100_000) -> dict[str, int]:
+def seed_retained_download_scale(
+    db_path: Path, *, count: int = 100_000, unfinished_count: int | None = None,
+) -> dict[str, int]:
     """Seed a stopped profile with retained history and sparse unfinished work.
 
     This metadata-only fixture grants no deletion authority and creates no
@@ -636,6 +638,8 @@ def seed_retained_download_scale(db_path: Path, *, count: int = 100_000) -> dict
     """
     if type(count) is not int or count <= 0:
         raise ValueError("retained download count must be a positive integer")
+    if unfinished_count is not None and (type(unfinished_count) is not int or not 0 <= unfinished_count <= count):
+        raise ValueError("unfinished download count must fit the retained cohort")
     now_s = int(time.time())
     result = {"jobs": count, "completed": 0, "stopped": 0, "queued": 0}
     with closing(sqlite3.connect(db_path)) as conn:
@@ -648,6 +652,9 @@ def seed_retained_download_scale(db_path: Path, *, count: int = 100_000) -> dict
             name = f"retained-{index:09d}.bin"
             bucket = index % 1000
             state = "queued" if bucket == 0 else "stopped" if bucket < 10 else "completed"
+            if unfinished_count is not None:
+                # Small resource profiles use a separate active transfer.
+                state = "stopped" if index <= unfinished_count else "completed"
             complete = state == "completed"
             result[state] += 1
             known_id = conn.execute(

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
+import socket
 import sqlite3
+import struct
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -15,6 +20,181 @@ from emule_test_harness import rust_shared_library_io as subject
 from emule_test_harness import rust_cgroup_budget as cgroup_budget
 from emule_test_harness import rust_shared_library_storage as storage
 from emule_test_harness import workspace_layout
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reverse_metadata", [False, True])
+def test_controlled_peer_holds_exact_post_hydration_hashset_and_closes(tmp_path, reverse_metadata):
+    import hashlib
+
+    peer_module = subject.native_slot_recycle
+    wire = peer_module.wire
+    seed = tmp_path / "seed" / "Fixture.bin"
+    with peer_module.HeldHashsetPeer() as peer:
+        digest, port = peer.stage(seed)
+        file_hash = bytes.fromhex(digest)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            client.sendall(wire.encode_frame(peer_module.OP_HELLO, b"\x10" + bytes(32)))
+            requests = (peer_module.OP_REQUESTFILENAME, peer_module.OP_SETREQFILEID)
+            for opcode in reversed(requests) if reverse_metadata else requests:
+                client.sendall(wire.encode_frame(opcode, file_hash))
+            client.sendall(wire.encode_frame(peer_module.OP_HASHSETREQUEST, file_hash))
+            with pytest.raises(RuntimeError, match="ready"):
+                peer.release_hashset(time.monotonic() + 5)
+            peer.wait_for_hashset_request(time.monotonic() + 5)
+            peer_module._receive(client, time.monotonic() + 5)  # HELLO answer is immediate.
+            replies = [peer_module._receive(client, time.monotonic() + 5) for _ in requests]
+            assert {item.opcode for item in replies} == {peer_module.OP_REQFILENAMEANSWER, peer_module.OP_FILESTATUS}
+            client.sendall(wire.encode_frame(peer_module.OP_STARTUPLOADREQ, file_hash))  # eD2K fallback may queue it.
+            client.settimeout(0.02)
+            with pytest.raises(TimeoutError):
+                client.recv(1)
+            peer.release_hashset(time.monotonic() + 5)
+            with pytest.raises(RuntimeError, match="unreleased"):
+                peer.release_hashset(time.monotonic() + 5)
+            answer = peer_module._receive(client, time.monotonic() + 5)
+            assert (answer.opcode, answer.payload) == (peer_module.OP_HASHSETANSWER,
+                file_hash + struct.pack("<H", 2) + b"".join(bytes.fromhex(part) for part in peer.part_hashes))
+            observed = hashlib.sha256()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                served = pool.submit(peer.serve_payload, 5)
+                assert peer_module._receive(client, time.monotonic() + 5).opcode == peer_module.OP_ACCEPTUPLOADREQ
+                for offset in range(0, peer_module.OVERLAP_PAYLOAD_BYTES, 184_320):
+                    end = min(offset + 184_320, peer_module.OVERLAP_PAYLOAD_BYTES)
+                    client.sendall(wire.encode_frame(wire.OP_REQUESTPARTS, file_hash + struct.pack("<6I", offset, 0, 0, end, 0, 0)))
+                    header = wire._recv_exact(client, 6)
+                    data = wire._recv_exact(client, int.from_bytes(header[1:5], "little") - 1)
+                    assert data[:24] == file_hash + struct.pack("<II", offset, end)
+                    observed.update(data[24:])
+                assert served.result(timeout=5) == peer_module.OVERLAP_PAYLOAD_BYTES
+                assert client.recv(1) == b""
+            assert observed.hexdigest() == peer.sha256
+    assert peer.listener.fileno() == peer.stream.fileno() == -1
+
+
+
+@pytest.mark.unit
+def test_catalog_overlap_copies_have_exact_source_bytes_and_keep_identity_on_move(tmp_path):
+    spec = tiny_spec()
+    originals = list(subject.iter_fixture_files(tmp_path, spec))
+    for index, path, size in originals:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes([index]) * size)
+    old = subject._stage_catalog_overlap_copies(tmp_path, spec)
+    observed = {path.relative_to(old): path.stat().st_ino for path in old.rglob("*") if path.is_file()}
+    assert len(observed) == spec.file_count
+    moved = old.with_name("_overlap-memberships-after")
+    old.rename(moved)
+    for _, original, _ in originals:
+        alias = moved / original.relative_to(tmp_path)
+        assert alias.read_bytes() == original.read_bytes()
+        assert alias.stat().st_ino == observed[alias.relative_to(moved)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("phase", [0.0, 0.06, 0.25, 0.43])
+@pytest.mark.parametrize("has_productive_fence", [True, False])
+def test_catalog_fence_arming_skips_short_root_cuts(monkeypatch, tmp_path, phase, has_productive_fence):
+    now = phase
+    windows = [(27, 0.0, 0.114773), (29, 3.443324, 3.661145), (31, 3.665751, 3.995497)]
+    if has_productive_fence:
+        windows.append((33, 3.997141, 11.863406))
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def cuts(*_):
+        return {epoch: {"acquired": True, **({"settledRootEpoch": epoch + 1} if now >= end else {})}
+                for epoch, begin, end in windows if now >= begin}
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    monkeypatch.setattr(subject.diagnostic_logs, "catalog_root_fences", cuts)
+    monkeypatch.setattr(subject, "completed_reload_from_logs", lambda *_: {} if now >= windows[-1][2] else None)
+    evidence = {}
+    arguments = (tmp_path, {}, 1000, SimpleNamespace(poll=lambda: None), evidence)
+    if has_productive_fence:
+        assert subject._wait_for_open_catalog_fence(*arguments) == 33
+        assert evidence == {"settledFencesBeforeArming": 3, "armingOpenSeconds": 0.5}
+        assert now < 5.1
+    else:
+        with pytest.raises(RuntimeError, match="completed before a sustained open fence"):
+            subject._wait_for_open_catalog_fence(*arguments)
+        assert evidence == {"settledFencesBeforeArming": 3}
+        assert now < 4.6
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["typed-recovery", "http-recovery", "permanent", "other-503", "forbidden"])
+def test_persistence_read_records_recovery_and_never_treats_busy_as_a_result(monkeypatch, mode):
+    now = 0.0
+    timeouts = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def fetch(timeout):
+        timeouts.append(timeout)
+        if mode.endswith("recovery") and len(timeouts) == 3:
+            return {"present": False}
+        status = 403 if mode == "forbidden" else 503
+        code = "DOWNLOAD_UNAVAILABLE" if mode == "other-503" else "PERSISTENCE_BUSY"
+        detail = json.dumps({"error": {"code": code}})
+        if mode == "http-recovery":
+            raise HTTPError("http://loopback", status, "pressure", {}, io.BytesIO(detail.encode()))
+        raise subject.rust_local_ed2k.RustRestFailure("pressure", status=status, detail=detail)
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    evidence = {}
+    if mode.endswith("recovery"):
+        assert subject._persistence_read(fetch, evidence, deadline=2) == {"present": False}
+        assert evidence["busyResponses"] == 2 and evidence["recoveredReads"] == 1
+        assert evidence["maxBusySeconds"] == 1
+    elif mode == "permanent":
+        with pytest.raises(TimeoutError, match="PERSISTENCE_BUSY did not clear"):
+            subject._persistence_read(fetch, evidence, deadline=2)
+        assert evidence["busyResponses"] == 4 and evidence["unrecoveredBusySeconds"] == 2
+    else:
+        with pytest.raises(subject.rust_local_ed2k.RustRestFailure):
+            subject._persistence_read(fetch, evidence, deadline=2)
+        assert len(timeouts) == 1 and not evidence
+    assert all(timeout <= 2 for timeout in timeouts)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fault", [None, "mount-missing", "read-only", "wrong-filesystem", "wrong-device"])
+def test_armv7_guest_fixture_resolves_its_kernel_mount_without_lsblk(monkeypatch, fault):
+    mount = Path("/run/emulebb-package")
+    native = SimpleNamespace(is_relative_to=lambda path: path == mount,
+                             stat=lambda: SimpleNamespace(st_dev=99 if fault == "wrong-device" else 42))
+    device = SimpleNamespace(stat=lambda: SimpleNamespace(st_rdev=42))
+
+    class BlockDevice:
+        def __str__(self):
+            return "/dev/vda"
+
+        def stat(self):
+            return device.stat()
+
+    partition = SimpleNamespace(mountpoint=str(mount), device="/dev/vda",
+                                fstype="tmpfs" if fault == "wrong-filesystem" else "ext4",
+                                opts="ro,nosuid,nodev" if fault == "read-only" else "rw,nosuid,nodev")
+    monkeypatch.setattr(subject, "Path", lambda name: BlockDevice() if name == "/dev/vda" else Path(name))
+    monkeypatch.setattr(subject, "_load_psutil", lambda: SimpleNamespace(
+        disk_partitions=lambda *, all: [] if fault == "mount-missing" else [partition],
+    ))
+    monkeypatch.setattr(subject, "physical_disk_inventory", lambda: pytest.fail("Guest must not need lsblk"))
+
+    if fault:
+        with pytest.raises(RuntimeError, match="exact writable virtio ext4 profile mount"):
+            subject._armv7_guest_fixture_target(native)
+    else:
+        assert subject._armv7_guest_fixture_target(native) == {
+            "mountPath": str(mount), "counterKey": "vda", "busType": "virtio", "friendlyName": "Guest profile disk",
+        }
 
 
 @pytest.mark.unit
@@ -122,15 +302,24 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("fault", [None, "activation", "no-hashing", "no-byte-growth", "budget", "scan", "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown"])
-def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(monkeypatch, tmp_path, fault):
+@pytest.mark.parametrize(("fault", "low_resource"), [
+    (fault, False) for fault in (None, "activation", "no-hashing", "no-byte-growth", "budget", "scan",
+                                 "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown",
+                                 "page-timeout", "page-overrun", "page-http-failure", "page-deadline")
+] + [(fault, True) for fault in (None, "disabled-after-restart", "restart-detail-timeout",
+                                  "restart-detail-deadline", "restart-detail-rest-error", "restart-parts-timeout")])
+def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(
+    monkeypatch, tmp_path, fault, low_resource,
+):
     native_owner = subject._native_transfer_harness()
-    state = {"parts": 0, "removed": False}
+    state = {"parts": 0, "removed": False, "hashing": False}
     file_hash, job_id = "31" * 16, "100001"
     profile = tmp_path / "receiver"
     incoming = profile / "incoming" / "Foundation.Coupled.Payload.bin"
     started, stopped, scans, source_settings, mutations = [], [], [], [], []
     paging_cursors = []
+    page_timeouts = []
+    clock = 100.0
     source_process = object()
     sample = SimpleNamespace(maybe_sample=lambda **kwargs: None, summary=lambda: {"sampleCount": 4})
     source_client = SimpleNamespace(base_url="http://source/api/v1")
@@ -146,19 +335,25 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     monkeypatch.setattr(subject, "choose_loopback_port", lambda: 53002)
     ports = iter((53000, 53001, 53003))
     activated = set()
+    connect_calls, server_reads = [], []
     resources = {"active": 1, "preparing": 0, "waiting": 100,
                  "concurrency": {"mode": "automatic", "configuredLimit": None, "target": 16, "burstActive": 0},
                  "residentMemory": {"usedBytes": 128 * 1024 * 1024 + 1 if fault == "budget" else 4096,
                                     "softTargetBytes": 64 * 1024 * 1024, "limitBytes": 128 * 1024 * 1024}}
 
     def request(url, method, path, key, body=None, **kwargs):
+        nonlocal clock
         assert key == subject.API_KEY
         if method == "POST":
             if path == "/api/v1/servers":
-                assert body == {"address": "127.0.0.1", "port": 53003}
+                expected_settings = {"address": "127.0.0.1", "port": 53003}
+                if low_resource:
+                    expected_settings.update(static=True, enabled=True)
+                assert body == expected_settings
                 return {"id": "1"}
             if path == "/api/v1/servers/operations/connect":
                 activated.add(url)
+                connect_calls.append(url)
                 return {"operationQueued": fault != "activation", "connected": False,
                         "connecting": True, "currentServer": None, "ed2kIdState": "unknown",
                         "serverCount": 1}
@@ -169,9 +364,20 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             if state["removed"]:
                 raise subject.rust_local_ed2k.RustRestFailure("removed", status=404,
                     detail=json.dumps({"error": {"code": "NOT_FOUND"}}))
+            if state.get("restarted") and not state.get("firstCompletionRead"):
+                state["firstCompletionRead"] = True
+                if fault in {"restart-detail-timeout", "restart-detail-deadline"}:
+                    timeout = native_owner.HTTP_TIMEOUT_SECONDS.get()
+                    assert timeout == (0.25 if fault == "restart-detail-deadline" else 3)
+                    clock += timeout
+                    raise TimeoutError("observed socket timeout")
+                if fault == "restart-detail-rest-error":
+                    raise subject.rust_local_ed2k.RustRestFailure("typed error", status=409,
+                        detail=json.dumps({"error": {"code": "CONFLICT"}}))
             return {"id": job_id, "hash": file_hash, "state": "completed" if state["parts"] >= 3 else "downloading"}
         if path == "/api/v1/library/scan":
-            return {"reloadProgress": {"running": False, "pending": False}, "hashingCount": 0}
+            return {"reloadProgress": {"running": state["hashing"], "pending": False,
+                                       "activeHashCount": int(state["hashing"])}, "hashingCount": 0}
         if path == "/api/v1/stats":
             return {"downloadResources": resources}
         assert path == f"/api/v1/library/files/{file_hash}"
@@ -180,23 +386,47 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     def request_document(url, method, path, key, body=None, **kwargs):
         if method == "GET":
             assert url == "http://receiver" and key == subject.API_KEY
-            parsed = urlsplit(path)
-            assert parsed.path == "/api/v1/library/files"
-            query = parse_qs(parsed.query)
-            assert query["view"] == ["shared"] and query["limit"] == ["50"]
-            cursor = query.get("cursor", [None])[0]
-            paging_cursors.append(cursor)
-            assert cursor in (None, "next")
-            values = range(50) if cursor is None else range(50, 51)
-            return {"data": [{"hash": f"{i:032x}", "displayName": str(i)} for i in values],
-                    "meta": {"apiVersion": "v1", "hasMore": cursor is None,
-                             "nextCursor": "next" if cursor is None else None}}
+            if low_resource and path == "/api/v1/servers?limit=200":
+                server_reads.append(path)
+                return {"data": [{"id": "1", "address": "127.0.0.1", "port": 53003, "static": True,
+                                  "enabled": fault != "disabled-after-restart" or len(server_reads) == 1}],
+                        "meta": {"hasMore": False, "nextCursor": None}}
+            return native_owner.request_document(url, method, path, key, body, **kwargs)
         assert method == "POST" and path == "/api/v1/downloads/remove"
         assert key == subject.API_KEY and body == {"ids": [job_id], "deleteData": True}
         state["removed"] = True
         if fault != "cleanup":
             incoming.unlink()
         return {"data": [{"id": job_id, "status": "accepted", "httpStatus": 202}]}
+
+    def library_page(request, *, timeout):
+        nonlocal clock
+        parsed = urlsplit(request.full_url)
+        assert parsed.path == "/api/v1/library/files"
+        assert request.get_method() == "GET" and request.get_header("X-api-key") == subject.API_KEY
+        query = parse_qs(parsed.query)
+        assert query["view"] == ["shared"] and query["limit"] == ["50"]
+        cursor = query.get("cursor", [None])[0]
+        assert cursor in (None, "next")
+        paging_cursors.append(cursor)
+        page_timeouts.append(timeout)
+        if fault == "page-http-failure":
+            raise HTTPError(request.full_url, 500, "error", {}, io.BytesIO(b'{"error":{"code":"INTERNAL"}}'))
+        latency = 11 if fault in {"page-timeout", "page-overrun"} else 4 if cursor is None else 0.25
+        if latency > timeout and fault != "page-overrun":
+            clock += timeout
+            raise TimeoutError("timed out")
+        clock += latency
+        values = range(50) if cursor is None else range(50, 51)
+        document = {"data": [{"hash": f"{i:032x}", "displayName": str(i)} for i in values],
+                    "meta": {"apiVersion": "v1", "hasMore": cursor is None,
+                             "nextCursor": "next" if cursor is None else None}}
+        response = io.BytesIO(json.dumps(document).encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(native_owner.urllib.request, "urlopen", library_page)
+    monkeypatch.setattr(subject, "time", SimpleNamespace(monotonic=lambda: clock))
 
     def start(url, identity, attempts, *, api_key):
         assert identity == job_id and api_key == subject.API_KEY
@@ -207,6 +437,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         _write_transfer_payload=lambda *args, **kwargs: {"sizeBytes": 10, "sha256": "a" * 64},
         _available_unique_port=lambda *args, **kwargs: next(ports),
         _parallel_read=native_owner._parallel_read, _start_parallel_job=start,
+        HTTP_TIMEOUT_SECONDS=native_owner.HTTP_TIMEOUT_SECONDS,
         _attach_failure_diagnostics=lambda error, name, url, log, **kwargs: error.add_note(name),
         request_json=request, request_document=request_document,
     )
@@ -217,6 +448,8 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     monkeypatch.setattr(subject.rust_local_ed2k, "publish_shared_tree", publish)
 
     def parts(*args):
+        if fault == "restart-parts-timeout" and state.get("restarted"):
+            raise TimeoutError("adjacent route socket timeout")
         state["parts"] += 1
         count = state["parts"]
         present = 1 if fault == "no-byte-growth" and count < 4 else (1, 3, 6, 10)[min(count - 1, 3)]
@@ -224,19 +457,32 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
 
     monkeypatch.setattr(subject.rust_local_ed2k, "download_part_totals", parts)
     def wait(probe, **kwargs):
+        nonlocal clock
         assert kwargs["retry_exceptions"] == ()
+        completion = kwargs["description"] == "coupled payload completion after scan"
+        if completion and fault == "restart-detail-deadline":
+            clock += kwargs["timeout_seconds"] - 0.25
         value = probe()
+        if completion and fault == "restart-detail-timeout":
+            assert value is None
+            clock += kwargs["interval_seconds"]
+            value = probe()
         if value is None:
             raise RuntimeError("synthetic fixture did not settle")
         return value
     monkeypatch.setattr(subject.rust_local_ed2k, "wait_for", wait)
 
     def reload(**kwargs):
+        nonlocal clock
         assert mutations == ["after-payload-progress"]
+        assert kwargs["poll_seconds"] == subject.COUPLED_SCAN_POLL_SECONDS
         if fault == "scan":
             raise RuntimeError("scan failure")
+        clock += 2
+        state["hashing"] = fault != "no-hashing"
         for _ in range(2):
             kwargs["observe"]({"activeHashCount": 0 if fault == "no-hashing" else 1})
+        state["hashing"] = False
         return {"label": "onePercentMutation", "maxActiveHashCount": 1}
     monkeypatch.setattr(subject, "wait_for_reload", reload)
     monkeypatch.setattr(subject, "verify_coupled_watcher", lambda **kwargs: {"ok": True})
@@ -255,33 +501,93 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert state["parts"] > 0 and started == [job_id]
         mutations.append("after-payload-progress")
 
+    def restart(**arguments):
+        assert arguments["job_id"] == job_id and arguments["file_hash"] == file_hash
+        subject.reactivate_low_resource_receiver(native, "http://receiver", evidence)
+        state["parts"] = 3
+        state["restarted"] = True
+        return receiver, sample
+
     def run():
         return subject.run_coupled_reload(
             paths=SimpleNamespace(rust_repo=tmp_path), run_root=tmp_path, profile_dir=profile,
             client=receiver, process=object(), sampler=sample, evidence=evidence,
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
-            watch_root=tmp_path if fault is None else None,
-            reload_args={"label": "onePercentMutation", "timeout_seconds": 60.0},
+            watch_root=tmp_path if not low_resource and (fault is None or fault.startswith("page-")) else None,
+            reload_args={"label": "onePercentMutation", "timeout_seconds": 2.0 if fault == "page-deadline" else 60.0,
+                         "poll_seconds": 2.0},
+            require_hashing_overlap=not low_resource, low_resource_restart=restart if low_resource else None,
         )
-    if fault:
-        expected_error = (jsonschema.ValidationError if fault == "activation" else
+    if fault and fault != "restart-detail-timeout":
+        expected_error = (subject.rust_local_ed2k.RustRestFailure if fault == "page-http-failure" else
+                          TimeoutError if fault.startswith("page-") or fault == "restart-parts-timeout" else
+                          jsonschema.ValidationError if fault == "activation" else
                           subject._MissingHashingOverlap if fault in {"no-hashing", "no-byte-growth"} else RuntimeError)
-        with pytest.raises(expected_error):
+        with pytest.raises(expected_error) as failure:
             run()
         assert evidence["status"] == "failed"
+        if fault == "restart-detail-deadline":
+            assert isinstance(failure.value, subject.rust_local_ed2k.WaitDeadlineExceeded)
+            assert evidence["postRestartCompletionDetail"]["attemptCount"] == 1
+            assert evidence["postRestartCompletionDetail"]["timeoutAttempts"] == [{"attempt": 1, "latencySeconds": 0.25}]
+            assert not state["removed"] and "delivery" not in evidence
+        if fault == "restart-detail-rest-error":
+            assert isinstance(failure.value, subject.rust_local_ed2k.RustRestFailure)
+            assert failure.value.status == 409 and failure.value.response_error["code"] == "CONFLICT"
+            assert evidence["postRestartCompletionDetail"]["timeoutCount"] == 0
+        if fault == "restart-parts-timeout":
+            assert evidence["postRestartCompletionDetail"]["attemptCount"] == 1
+            assert evidence["postRestartCompletionDetail"]["timeoutCount"] == 0
+        if fault.startswith("page-"):
+            assert paging_cursors == [None] and page_timeouts == [2 if fault == "page-deadline" else 10]
+            paging = evidence["libraryPaging"]
+            assert paging["completedTraversals"] == paging["duringHashing"] == 0
+            assert paging["pageAttempts"] == 1
+            assert paging["lastPageLatencySeconds"] == {
+                "page-timeout": 10, "page-overrun": 11, "page-http-failure": 0, "page-deadline": 2,
+            }[fault]
+            attempt = evidence["readAttempts"][-1]
+            if fault == "page-http-failure":
+                assert attempt["httpStatus"] == 500 and attempt["errorCode"] == "INTERNAL"
+            else:
+                assert attempt["errorType"] == "TimeoutError"
+        if fault == "disabled-after-restart":
+            assert len(server_reads) == 2 and connect_calls == ["http://source", "http://receiver"]
+            assert "networkActivationAfterRestart" not in evidence
         if fault in {"cleanup", "library-presence"}:
             assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": fault == "library-presence",
                                                "outputExists": fault == "cleanup"}
         if fault in {"no-hashing", "no-byte-growth"}:
+            assert evidence["overlapObservations"] == 0
+            assert evidence["activeHashObservations"] == (0 if fault == "no-hashing" else 2)
             assert evidence["baselineRestored"]["ok"] and evidence["sourceShutdown"]["exitCode"] == 0
             assert evidence["delivery"]["ownership"] == "owned"
+    elif low_resource:
+        assert run() == {}
+        assert evidence["activationServer"] == evidence["activationServerAfterRestart"]
+        assert len(server_reads) == 2 and connect_calls == ["http://source", "http://receiver", "http://receiver"]
+        assert evidence["networkActivationAfterRestart"]["operationQueued"] is True
+        assert evidence["delivery"]["verifiedSha256"] == "a" * 64 and evidence["baselineRestored"]["ok"]
+        assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": False, "outputExists": False}
+        detail = evidence["postRestartCompletionDetail"]
+        assert detail["path"] == f"/api/v1/downloads/{job_id}"
+        assert detail["attemptCount"] == (2 if fault else 1) and detail["timeoutCount"] == int(bool(fault))
+        if fault == "restart-detail-timeout":
+            assert detail["timeoutAttempts"] == [{"attempt": 1, "latencySeconds": 3.0}]
+            assert detail["lastAttempt"] == {"attempt": 2, "latencySeconds": 0.0}
+        assert native_owner.HTTP_TIMEOUT_SECONDS.get() == 3
     else:
         assert run()["label"] == "onePercentMutation"
         assert evidence["status"] == "passed" and evidence["ok"]
         assert evidence["overlapObservations"] == 1
-        assert evidence["libraryPaging"]["completedTraversals"] >= 1
+        assert evidence["activeHashObservations"] == 2
+        assert evidence["libraryPaging"]["completedTraversals"] == 2
+        assert evidence["libraryPaging"]["duringHashing"] == 1
         assert paging_cursors[:2] == [None, "next"]
+        assert page_timeouts[:2] == [10, 10]
+        assert evidence["libraryPaging"]["pageAttempts"] >= 2
+        assert evidence["libraryPaging"]["maxPageLatencySeconds"] == 4
         assert evidence["delivery"]["verifiedSha256"] == "a" * 64
         assert evidence["retirement"] == {"jobAbsent": True, "libraryPresent": False, "outputExists": False}
         assert state["removed"] and not incoming.exists()
@@ -371,6 +677,50 @@ def test_coupled_watcher_requires_durable_admission_and_cleans_up(
     assert not probe.exists()
 
 
+@pytest.mark.parametrize("mode", ["productive", "stalled", "invalid-bytes", "rest-error"])
+def test_armv7_watcher_only_credits_admitted_payload_progress(tmp_path, monkeypatch, mode):
+    now = 0.0
+    watch = tmp_path / "watched"
+    watch.mkdir()
+    probe = watch / "_watcher-probe-v2" / "watch-probe-coupled.bin"
+    key = subject._normalized_path_key(probe)
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def observe():
+        if mode == "rest-error" and now >= 1:
+            raise ConnectionError("REST unavailable")
+        present = int(now * 10)
+        if mode == "stalled":
+            present = min(5, present)
+        elif mode == "invalid-bytes":
+            present += 1000
+        return {"presentBytes": present, "verifiedBytes": 1 if now >= 4 else 0}
+
+    def rows(_profile):
+        return {key: {"completed": 1, "md4Acquired": 1, "aichAcquired": 1}} if probe.exists() and now >= 4 else {}
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    monkeypatch.setattr(subject, "_watcher_database_rows", rows)
+    progress = subject.PayloadProgress(100)
+    args = dict(run_root=tmp_path, watch_root=watch, profile_dir=tmp_path, observe=observe,
+                timeout_seconds=2, payload_progress=progress)
+    if mode == "productive":
+        assert subject.verify_coupled_watcher(**args)["verifiedBytesAfter"] == 1
+        assert now == 4
+    elif mode == "rest-error":
+        with pytest.raises(ConnectionError, match="REST unavailable"):
+            subject.verify_coupled_watcher(**args)
+    else:
+        with pytest.raises(subject.rust_local_ed2k.WaitDeadlineExceeded, match="watched-file admission"):
+            subject.verify_coupled_watcher(**args)
+        assert now < 4
+    assert not probe.exists()
+
+
 def cgroup_files(tmp_path):
     import os
 
@@ -384,6 +734,313 @@ def cgroup_files(tmp_path):
     membership = tmp_path / "membership"
     membership.write_text("0::/\n", encoding="ascii")
     return root, membership
+
+
+@pytest.mark.parametrize(("profile", "mib", "files", "unfinished", "seconds"), [
+    ("regression-256", 256, 1000, 20, 1800),
+    ("advisory-128", 128, 100, 2, 600),
+])
+def test_low_resource_profiles_pin_fixture_and_budget(profile, mib, files, unfinished, seconds):
+    args = subject.build_parser().parse_args([
+        "container-run", "--archive", "asset", "--source-sha", "a" * 40, "--version", "0.1.0",
+        "--native-root", "native", "--report-root", "reports", "--resource-profile", profile,
+    ])
+    spec, capacity = subject.low_resource_capacity(args.resource_profile)
+    spec.validate()
+    assert args.target == "x86_64-unknown-linux-gnu"
+    assert args.library_files is None and spec.file_count == files
+    assert capacity == {"libraryFiles": files, "memoryBytes": mib * 1024 ** 2, "retainedJobs": files,
+                        "incompleteJobs": unfinished, "observationSeconds": seconds}
+
+
+@pytest.mark.parametrize(("phase", "fault", "status", "arm64"), [
+    ("archive", RuntimeError, "failed", False),
+    ("fixture", RuntimeError, "failed", False),
+    ("startup", OSError, "failed", False),
+    ("startup", RuntimeError, "advisoryFailed", False),
+    ("sustained-rest", TimeoutError, "advisoryFailed", False),
+    ("kernel-resource-accounting", None, "failed", False),
+    (None, None, "passed", True),
+])
+def test_low_resource_admission_is_durable_and_infrastructure_stays_failed(
+    tmp_path, monkeypatch, phase, fault, status, arm64,
+):
+    from emule_test_harness import build_provenance
+
+    output = tmp_path / "output"
+    native, reports, archive = (output / name for name in ("native", "reports", "archive"))
+    (native / "tmp").mkdir(parents=True)
+    archive.touch()
+    args = SimpleNamespace(
+        resource_profile="regression-256" if arm64 else "advisory-128",
+        target="aarch64-unknown-linux-gnu" if arm64 else "x86_64-unknown-linux-gnu",
+        larger_host=False, persistence_policy=None, hosted_disk_preflight=arm64,
+        native_root=native, report_root=reports, archive=archive, rust_repo=tmp_path / "rust",
+        source_sha="a" * 40, version="0.1.0",
+    )
+    root, membership = cgroup_files(tmp_path)
+    (root / "memory.max").write_text(str((256 if arm64 else 128) * 1024 ** 2), encoding="ascii")
+    (root / "cpu.stat").write_text("nr_periods 1\nnr_throttled 0\nthrottled_usec 0\n", encoding="ascii")
+    probe = cgroup_budget.sample_budget
+    monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: probe(root=root, membership=membership))
+    monkeypatch.setattr(subject.sys, "platform", "linux")
+    monkeypatch.setattr(subject.platform, "machine", lambda: "aarch64" if arm64 else "x86_64")
+    if arm64:
+        monkeypatch.setattr(subject.shutil, "disk_usage", lambda _: SimpleNamespace(free=64 * 1024 ** 3))
+    monkeypatch.setattr(subject, "get_workspace_output_root", lambda: output)
+    monkeypatch.setattr(subject, "get_required_emule_workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(build_provenance, "require_clean_git_source", lambda *_, **__: SimpleNamespace(revision=args.source_sha))
+    monkeypatch.setattr(subject, "extract_container_archive", lambda _archive, unpacked: unpacked / "emulebb-rust")
+    checkpoint = reports / "container-admission.json"
+
+    def verify(_archive, _source, _version, target, *, expected_schema):
+        assert target == args.target and expected_schema == "release"
+        if phase == "archive":
+            raise fault("bad archive")
+        return {"sha256": "b" * 64}
+
+    def campaign(_paths, _spec, profile, capacity, result):
+        admitted = json.loads(checkpoint.read_text())
+        assert admitted == {"schema": "emulebb.rust-low-resource-admission.v1", "profile": profile,
+                            "capacityTarget": capacity, "target": args.target, "sourceSha": args.source_sha,
+                            "archiveSha256": "b" * 64,
+                            "kernelBudget": probe(root=root, membership=membership)}
+        if arm64:
+            disk = json.loads((reports / "hosted-disk-admission.json").read_text())
+            assert disk["target"] == args.target and disk["hostedDiskPreflight"]["admitted"] is True
+            assert "fixtureWriteback" not in disk
+        assert not (reports / "container-result.json").exists()
+        if fault is not None:
+            result["firstBlocker"] = phase
+            raise fault("test phase failure")
+        if phase == "kernel-resource-accounting":
+            (root / "cpu.stat").unlink()
+        result.update(status="passed", firstBlocker=None, acceptance={"ok": True})
+
+    monkeypatch.setattr(subject, "load_script_module", lambda *args: SimpleNamespace(
+        RELEASE_PACKAGE_SCHEMA="release", _verify_package_manifest=verify,
+    ))
+    monkeypatch.setattr(subject, "run_low_resource_campaign", campaign)
+    if fault is not None and status == "failed":
+        with pytest.raises(fault):
+            subject.run_container_campaign(args)
+    else:
+        assert subject.run_container_campaign(args)["status"] == status
+    assert checkpoint.exists() is (phase != "archive")
+    result = json.loads((reports / "container-result.json").read_text())
+    assert result["status"] == status and result["firstBlocker"] == phase
+
+
+def test_arm64_resource_campaign_requires_the_native_regression_target(monkeypatch):
+    monkeypatch.setattr(subject.sys, "platform", "linux")
+    monkeypatch.setattr(subject.platform, "machine", lambda: "x86_64")
+    args = SimpleNamespace(target="aarch64-unknown-linux-gnu", resource_profile="advisory-128",
+                           larger_host=False, persistence_policy=None, hosted_disk_preflight=True)
+    with pytest.raises(ValueError, match="require --resource-profile regression-256"):
+        subject.run_container_campaign(args)
+    args.resource_profile = "regression-256"
+    with pytest.raises(RuntimeError, match="does not match the native Linux machine x86_64"):
+        subject.run_container_campaign(args)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-failure", "catalog"])
+def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch, fault):
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    original_touch = Path.touch
+    sha256 = "a" * 64
+    file_hash = "b" * 32
+    fixture_name = "Foundation.Low.Disk.Payload.bin"
+    attempts, catalog_checks = [], []
+    states = {"removed": False, "reserve": 0}
+    setting = "minFreeIncomingBytes"
+
+    def capacity(_root):
+        available = 3 - len(list((mount / "pressure").glob("*"))) if (mount / "pressure").is_dir() else 6
+        return {"totalBytes": 4 * 1024 ** 2, "availableBytes": 4 * 1024 ** 2,
+                "totalInodes": 64, "availableInodes": available}
+
+    def touch(path, *args, **kwargs):
+        if path.parent == mount / "pressure" and capacity(mount)["availableInodes"] <= 0:
+            raise OSError(errno.ENOSPC, "no space")
+        return original_touch(path, *args, **kwargs)
+
+    def json_request(_url, method, path, _key, body=None, **kwargs):
+        if path == "/api/v1/categories":
+            assert method == "POST" and kwargs["expected_statuses"] == (200,)
+            assert body == {"name": "Low-Resource-Disk-Probe", "destinationDir": str(mount / "incoming")}
+            return {"name": body["name"], "destinationDir": body["destinationDir"]}
+        if path == "/api/v1/downloads":
+            assert catalog_checks == [3]
+            assert method == "POST" and kwargs["expected_statuses"] == (201,)
+            assert body == {"category": "Low-Resource-Disk-Probe", "intent": "stopped", "source": {
+                "type": "ed2k-link", "link": subject.rust_local_ed2k.ed2k_link_with_source(
+                    f"ed2k://|file|sample|131072|{file_hash}|/", subject.COUPLED_P2P_IP, 1012),
+            }}
+            return {"id": "1002", "hash": file_hash}
+        assert method == "GET" and path == "/api/v1/downloads/1002"
+        if states["removed"]:
+            raise subject.rust_local_ed2k.RustRestFailure(
+                "not found", status=404, detail='{"error":{"code":"NOT_FOUND","message":"download not found","details":{}}}',
+            )
+        return {"id": "1002", "hash": file_hash, "state": "failed", "payloadVerified": True,
+                "failure": {"code": "DELIVERY_FAILED", "failedAt": 1,
+                            "message": "Some other I/O error" if fault == "wrong-failure" else "No space (os error 28)"}}
+
+    def document_request(_url, method, path, _key, body=None, **_kwargs):
+        if path == "/api/v1/downloads/remove":
+            assert body == {"ids": ["1002"], "deleteData": True}
+            assert method == "POST" and _kwargs["expected_statuses"] == (207,)
+            states["removed"] = True
+            return {"data": [{"id": "1002", "status": "accepted", "httpStatus": 202}], "meta": {"apiVersion": "v1"}}
+        assert path == "/api/v1/settings"
+        if method == "PATCH":
+            assert body["expectedRevision"] == "1"
+            if "reset" in body:
+                assert body["reset"] == [f"storage.{setting}"]
+                states["reserve"] = 0
+            else:
+                states["reserve"] = body["set"]["storage"][setting]
+                assert states["reserve"] == 1024 ** 2
+        value = states["reserve"]
+        return {"meta": {"settingsRevision": "1"}, "data": {
+            "saved": {"storage": {setting: {"mode": "custom" if value else "default", "value": value}}},
+            "effective": {"storage": {setting: value}},
+        }}
+
+    def start(_url, job_id, start_attempts, *, api_key):
+        assert api_key == subject.API_KEY and job_id == "1002"
+        assert catalog_checks == [3]
+        attempts.append(capacity(mount)["availableInodes"])
+        start_attempts.append({"id": job_id})
+
+    def settle_catalog():
+        assert "jobId" not in result and "admissionAttempts" not in result
+        assert not attempts
+        catalog_checks.append(capacity(mount)["availableInodes"])
+        if fault == "catalog":
+            raise RuntimeError("catalog did not quiesce")
+
+    def write_payload(path, size, *, identity):
+        assert path.name == fixture_name and identity == b"low-resource-disk"
+        path.parent.mkdir()
+        path.write_bytes(bytes(size))
+        return {"sha256": sha256}
+
+    def create(url, body, *, file_hash, attempts, require_new_stopped, api_key):
+        assert require_new_stopped is True and api_key == subject.API_KEY
+        row = json_request(url, "POST", "/api/v1/downloads", api_key, body, expected_statuses=(201,))
+        assert row["hash"] == file_hash
+        attempts.append({"httpStatus": 201, "id": row["id"]})
+        return row["id"]
+
+    def deliver(_url, _key, job_id, **proof):
+        assert job_id == "1002" and proof["expected_hash"] == file_hash and proof["expected_sha256"] == sha256
+        assert proof["expected_size"] == 128 * 1024 and proof["expected_delivery_path"].parent == mount / "incoming"
+        assert attempts == [0, 3]
+        return {"deliveryOwnership": "owned"}
+
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == mount)
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(subject, "low_disk_capacity", capacity)
+    monkeypatch.setattr(subject, "_native_transfer_harness", lambda: SimpleNamespace(
+        request_document=document_request, request_json=json_request, _start_parallel_job=start,
+        _write_transfer_payload=write_payload, _create_download_job=create,
+    ))
+    monkeypatch.setattr(subject.rust_local_ed2k, "publish_shared_tree", lambda *_args, **_kwargs: {
+        "sharedFiles": {"matched": {"hash": file_hash, "ed2kLink": f"ed2k://|file|sample|131072|{file_hash}|/"}},
+    })
+    monkeypatch.setattr(subject.rust_local_ed2k, "wait_for_download_completed", deliver)
+    result = {}
+    openapi = subject.rust_openapi_responses.load_openapi_document()
+    inputs = {"run_root": tmp_path, "receiver_url": "http://127.0.0.1:1010",
+              "source_url": "http://127.0.0.1:1011", "source_port": 1012,
+              "openapi": openapi, "requests": subject._low_disk_rest_requests(openapi, mount / "incoming"),
+              "settle_receiver_catalog": settle_catalog}
+    if fault == "wrong-failure":
+        with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
+            subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["recovered"] is False and attempts == [0]
+    elif fault == "catalog":
+        with pytest.raises(RuntimeError, match="catalog did not quiesce"):
+            subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["recovered"] is False and attempts == [] and "pressureErrno" not in result
+    else:
+        subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["daemonFailure"] == {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
+                                           "payloadVerified": True, "jobId": "1002", "hash": file_hash}
+        assert result["delivery"] == {"jobId": "1002", "hash": file_hash, "sha256": sha256, "reusedJob": True}
+        assert result["recovered"] is True and states == {"removed": True, "reserve": 0}
+    assert not list((mount / "pressure").iterdir())
+
+
+@pytest.mark.parametrize(("route", "field", "wrong"), [
+    ("/api/v1/categories", "name", "Low Resource Disk Probe"),
+    ("/api/v1/downloads", "category", {"name": "Low-Resource-Disk-Probe"}),
+    ("/api/v1/downloads/remove", "ids", [1002]),
+    ("/api/v1/downloads/remove", "deleteData", "true"),
+])
+def test_low_disk_preflight_rejects_requests_outside_the_existing_openapi(route, field, wrong):
+    openapi = subject.rust_openapi_responses.load_openapi_document()
+    requests = subject._low_disk_rest_requests(openapi, Path("/emulebb-low-disk/incoming"))
+    invalid = {**requests[route], field: wrong}
+    with pytest.raises(jsonschema.ValidationError):
+        subject._validate_low_disk_post(openapi, route, invalid)
+
+
+def test_low_disk_gate_refuses_unpinned_openapi_before_fixture(tmp_path, monkeypatch):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "ci-toolchain.json").write_text(json.dumps({"openapi_sha256": "0" * 64}), encoding="utf-8")
+    monkeypatch.setattr(subject, "prepare_fixture", lambda *_args, **_kwargs: pytest.fail("fixture must not start"))
+    result = {"gate": True}
+    with pytest.raises(RuntimeError, match="exact Rust source OpenAPI pin"):
+        subject.run_low_resource_campaign(SimpleNamespace(rust_repo=tmp_path), None, "regression-256",
+                                          {"libraryFiles": 1, "retainedJobs": 1, "incompleteJobs": 1}, result)
+    assert result["firstBlocker"] == "low-disk-contract"
+
+
+def test_cgroup_budget_reports_cpu_throttle_delta(tmp_path, monkeypatch):
+    root, membership = cgroup_files(tmp_path)
+    statistics = root / "cpu.stat"
+    statistics.write_text("usage_usec 44\nnr_periods 20\nnr_throttled 2\nthrottled_usec 410\n")
+    before = cgroup_budget.sample_budget(root=root, membership=membership)
+    statistics.write_text("usage_usec 102\nnr_periods 40\nnr_throttled 8\nthrottled_usec 1410\n")
+    after = cgroup_budget.sample_budget(root=root, membership=membership)
+    monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: after)
+    report = {"status": "passed", "qualificationScope": {}}
+    cgroup_budget.finish_report(report, before, memory_bytes=512 * 1024 ** 2)
+    assert report["kernelResourceBudget"]["cpuThrottlingDelta"] == {
+        "nr_periods": 20, "nr_throttled": 6, "throttled_usec": 1000,
+    }
+    assert report["kernelResourceBudget"]["ok"] is True
+
+
+def test_cgroup_memory_pressure_continues_without_optional_kernel_files(tmp_path):
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {}
+    (tmp_path / "memory.current").write_text("481000000\n", encoding="ascii")
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {"memory.current": 481000000}
+
+
+def test_cgroup_memory_pressure_keeps_only_bounded_allowlisted_counters(tmp_path):
+    (tmp_path / "memory.current").write_text("-1\n", encoding="ascii")
+    (tmp_path / "memory.peak").write_text("18446744073709551616\n", encoding="ascii")
+    (tmp_path / "memory.stat").write_text(
+        "anon 56\nfile 321\nkernel 28\nfile_dirty 67\nfile_writeback 3\nslab_reclaimable 10\n"
+        "excluded 12\nslab number\n", encoding="ascii",
+    )
+    (tmp_path / "memory.events").write_text("max 3\noom 1\noom_kill 0\noom_group_kill 0\nexcluded 12\n", encoding="ascii")
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {
+        "memory.stat": {"anon": 56, "file": 321, "kernel": 28, "file_dirty": 67, "file_writeback": 3,
+                        "slab_reclaimable": 10},
+        "memory.events": {"max": 3, "oom": 1, "oom_kill": 0, "oom_group_kill": 0},
+    }
+
+
+def test_cgroup_memory_pressure_does_not_report_truncated_or_non_ascii_files(tmp_path):
+    (tmp_path / "memory.stat").write_bytes(b"anon 12\n" + b"unknown 1\n" * 2000)
+    (tmp_path / "memory.events").write_bytes(b"oom 0\n\xff")
+    assert cgroup_budget.sample_memory_pressure(root=tmp_path) == {}
 
 
 def test_cgroup_budget_requires_kernel_membership_and_reads_the_actual_limits(tmp_path):
@@ -714,6 +1371,74 @@ def test_reload_keeps_completed_scan_evidence_until_queued_reconciliation_settle
     assert [row["running"] for row in observed] == [True, False]
 
 
+@pytest.mark.parametrize("mode", ["productive", "fixed", "stalled", "unproved", "daemon-exit", "rest-timeout"])
+def test_initial_scan_only_credits_bounded_counter_progress(monkeypatch, tmp_path, mode):
+    now = 0.0
+    requests = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def request(method, path, *, timeout_seconds):
+        assert method == "GET" and timeout_seconds == subject.STATUS_LATENCY_LIMIT_SECONDS
+        requests.append(path)
+        if path == subject.LIBRARY_FILES_PROBE_PATH:
+            return {"meta": {"total": 5}}
+        if mode == "rest-timeout" and now >= 1:
+            raise TimeoutError("REST unavailable")
+        running = mode not in {"productive", "unproved"} or now < 7
+        progress = {"running": running, "pending": False, "scannedCount": 5,
+                    "hashedCount": 1, "completedReadBytes": 10}
+        if mode in {"productive", "unproved"}:
+            progress["completedReadBytes"] = min(100, int(now + 1) * 15)
+        elif mode == "stalled" and now >= 1:
+            progress.update(scannedCount=6, hashedCount=True, completedReadBytes=int(now) % 2)
+        return {"hashingCount": int(running), "reloadProgress": progress}
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    monkeypatch.setattr(subject, "disk_io_snapshot", lambda _: {})
+    monkeypatch.setattr(subject, "INITIAL_SCAN_NO_PROGRESS_SECONDS", 3)
+    monkeypatch.setattr(subject, "completed_reload_from_logs",
+                        lambda *_: None if mode == "unproved" else {"hashedCount": 5})
+    budget = subject.InitialScanBudget(now, 5, 100)
+    process = SimpleNamespace(poll=lambda: 1 if mode == "daemon-exit" and now >= 1 else None, returncode=1)
+    sampler = SimpleNamespace(samples=[], maybe_sample=lambda **_: None, summary=lambda _: {})
+
+    def wait():
+        return subject.wait_for_reload(
+            label="bestEffortInitial", client=SimpleNamespace(request=request), process=process,
+            sampler=sampler, disk_counter_key=None, expected_scanned=5, timeout_seconds=2 if mode == "fixed" else 4,
+            poll_seconds=1, completion_logs=(tmp_path, {}), initial_budget=None if mode == "fixed" else budget,
+        )
+
+    if mode == "productive":
+        result = wait()
+        assert result["elapsedSeconds"] == 7
+        assert result["completionSource"] == "structuredLog"
+        assert result["progress"]["hashedCount"] == 5
+        assert budget.high_water == {"scannedCount": 5, "hashedCount": 1, "completedReadBytes": 100}
+        assert budget.credited_seconds == 6
+    elif mode in {"stalled", "unproved"}:
+        with pytest.raises(subject.InitialScanStalled, match="stopped advancing"):
+            wait()
+        assert now == (3 if mode == "stalled" else 9)
+        assert budget.credited_seconds == (0 if mode == "stalled" else 6)
+        assert budget.high_water["completedReadBytes"] == (10 if mode == "stalled" else 100)
+        assert subject.LIBRARY_FILES_PROBE_PATH not in requests
+    else:
+        error_type, match = {
+            "fixed": (TimeoutError, "did not settle within 2s"),
+            "daemon-exit": (RuntimeError, "exited during bestEffortInitial"),
+            "rest-timeout": (TimeoutError, "REST unavailable"),
+        }[mode]
+        with pytest.raises(error_type, match=match):
+            wait()
+        assert now == (2 if mode == "fixed" else 1)
+        assert len(requests) == (1 if mode == "daemon-exit" else 2)
+
+
 @pytest.mark.parametrize("value", [True, -1, "100000", None])
 def test_reload_completion_refuses_invalid_counters(tmp_path, value):
     logs = tmp_path / "logs"
@@ -798,6 +1523,52 @@ def harness_paths(tmp_path: Path) -> subject.HarnessPaths:
         reports_root=tmp_path / "output/reports",
         staged_executable=tmp_path / "output/tools/emulebb-rust/bin/emulebb-rust.exe",
     )
+
+
+def test_get_latency_summary_uses_nearest_rank_across_receivers():
+    first = subject.RestClient("http://receiver", subject.API_KEY)
+    second = subject.RestClient("http://receiver", subject.API_KEY)
+    second.samples.append({"method": "POST", "latencySeconds": 100.0})
+    assert subject._get_latency_summary([first, second]) == {"getCount": 0, "getP95Seconds": None}
+    for client, values in ((first, range(20, 0, -2)), (second, range(1, 20, 2))):
+        client.samples.extend({"method": "GET", "latencySeconds": value} for value in values)
+    assert subject._get_latency_summary([first, second]) == {"getCount": 20, "getP95Seconds": 19.0}
+
+
+def test_large_campaign_retains_measured_startup_and_get_latency_on_failure(tmp_path, monkeypatch):
+    spec = tiny_spec()
+    paths = harness_paths(tmp_path)
+    paths.staged_executable.parent.mkdir(parents=True)
+    paths.staged_executable.touch()
+    monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: None)
+    monkeypatch.setattr(subject, "load_prepared_manifest", lambda _paths: {
+        "fileCount": spec.file_count, "totalBytes": spec.total_bytes, "contentGeneration": "base-v2",
+    })
+    monkeypatch.setattr(subject, "validate_fixture", lambda *_args: {"ok": True})
+    monkeypatch.setattr(subject, "physical_disk_inventory", lambda: [])
+    monkeypatch.setattr(subject, "target_disk", lambda *_args: {"mediaType": "SSD"})
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 20017)
+    client = subject.RestClient("http://receiver", subject.API_KEY)
+    client.startup_seconds = 1.125
+    sampler = SimpleNamespace(summary=lambda: {})
+    monkeypatch.setattr(subject, "start_daemon", lambda *args, **kwargs: (object(), client, sampler))
+    monkeypatch.setattr(subject, "stop_daemon", lambda *_args: {"method": "rest", "exitCode": 0})
+
+    def failed_observation(receiver):
+        assert receiver is client
+        receiver.samples.append({"method": "GET", "path": "/downloads", "latencySeconds": 0.75})
+        raise RuntimeError("observation failed")
+
+    monkeypatch.setattr(subject, "retained_download_observation", failed_observation)
+    args = subject.build_parser().parse_args(["run"])
+    with pytest.raises(RuntimeError, match="observation failed"):
+        subject.run_campaign(paths, args, spec=spec)
+    report_path, = paths.reports_root.glob("rust-shared-library-io-*.json")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "failed"
+    assert report["receiverStartupSeconds"] == {"initial": 1.125}
+    assert report["rest"]["getCount"] == 1
+    assert report["rest"]["getP95Seconds"] == 0.75
 
 
 @pytest.mark.parametrize("runtime", [False, True])
@@ -2119,13 +2890,16 @@ def test_dynamic_reload_checkpoints_running_progress(
     assert checkpoints[0]["physicalDiskIoDeltas"]["physicaldrive1"] == {"read_count": 1}
 
 
-@pytest.mark.parametrize("library_files,larger_host,persistence_policy", [
-    (50_000, False, None), (100_000, False, None), (100_000, True, "candidate-eight"),
+@pytest.mark.parametrize("library_files,larger_host,persistence_policy,hosted", [
+    (50_000, False, None, False), (100_000, False, None, False),
+    (50_000, False, "adaptive", False), (100_000, False, "adaptive", False),
+    (100_000, True, "candidate-eight", False), (100_000, False, "adaptive", True),
+    (50_000, False, "fixed", True), (50_000, False, None, True),
 ])
 @pytest.mark.parametrize("fault", ["none", "missing-budget", "wrong-budget", "wrong-cpu", "disk", "preflight",
                                    "preparation-oom", "campaign-failure"])
 def test_container_campaign_measures_preparation_and_requires_campaign_acceptance(
-    tmp_path, monkeypatch, fault, library_files, larger_host, persistence_policy,
+    tmp_path, monkeypatch, capsys, fault, library_files, larger_host, persistence_policy, hosted,
 ):
     from emule_test_harness import build_provenance
 
@@ -2139,8 +2913,9 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     args = SimpleNamespace(native_root=native, report_root=output / "reports", archive=archive,
                            rust_repo=source, source_sha="a" * 40, version="0.1.0-beta.2", library_files=library_files,
                            larger_host=larger_host, persistence_policy=persistence_policy,
-                           hosted_disk_preflight=fault == "disk")
+                           hosted_disk_preflight=hosted or fault == "disk")
     monkeypatch.setattr(subject.sys, "platform", "linux")
+    monkeypatch.setattr(subject.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(subject, "get_workspace_output_root", lambda: output)
     monkeypatch.setattr(subject, "get_required_emule_workspace_root", lambda: tmp_path / "workspace")
     monkeypatch.setattr(build_provenance, "require_clean_git_source", lambda *a, **k: SimpleNamespace(revision="a" * 40))
@@ -2155,9 +2930,17 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     sample = cgroup_budget.sample_budget
     monkeypatch.setattr(cgroup_budget, "sample_budget", lambda: None if fault == "missing-budget" else sample(root=root, membership=membership))
     stages = []
+    admission_path = args.report_root / "hosted-disk-admission.json"
+    expected_writeback = storage.FixtureWriteback().evidence() if hosted and persistence_policy is not None else None
     release_schema = "emulebb.rust.package/2"
     qualification_schema = "emulebb.rust-persistence-qualification-package.v1"
     def verify(*arguments, expected_schema):
+        if hosted:
+            admission = json.loads(admission_path.read_text())
+            assert admission["sourceSha"] == args.source_sha
+            assert admission["hostedDiskPreflight"]["admitted"] is True
+            assert admission["kernelBudget"]["memoryMaxBytes"] == expected_memory
+            assert admission.get("fixtureWriteback") == expected_writeback
         stages.append("verify")
         assert arguments[1:] == ("a" * 40, "0.1.0-beta.2", "x86_64-unknown-linux-gnu")
         assert expected_schema == (qualification_schema if persistence_policy is not None else release_schema)
@@ -2178,25 +2961,38 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         def __exit__(self, *args): pass
         def communicate(self): return b"", b""
     monkeypatch.setattr(subject.subprocess, "Popen", lambda *a, **k: Process())
-    def prepare(paths, *, allow_non_ssd, spec):
+    monkeypatch.setattr(cgroup_budget, "sample_memory_pressure", lambda: {"memory.current": 200})
+    def prepare(paths, *, allow_non_ssd, spec, observe_progress, writeback):
         assert spec == expected_spec
+        assert (writeback.evidence() if writeback is not None else None) == expected_writeback
         stages.append("prepare")
         assert allow_non_ssd and paths.staged_executable.is_file()
         assert paths.scenario_root.is_relative_to(native)
+        observe_progress(1000)
         if fault == "preparation-oom":
             (root / "memory.events").write_text("oom 1\noom_kill 1\noom_group_kill 0\n")
         return {"status": "prepared"}
-    def campaign(paths, options, *, spec, memory_bytes, larger_host, persistence_policy_evidence):
+    expected_cpus = 8 if larger_host else 1
+    work_units = 8 if larger_host else 4
+    transient_bytes = expected_memory // 64
+    policy_source, policy_memory, policy_cpus = ("fixed", None, None) if persistence_policy == "fixed" else (
+        "linux_cgroup_and_process", expected_memory, expected_cpus,
+    )
+
+    def campaign(paths, options, *, spec, memory_bytes, larger_host, persistence_policy_evidence,
+                 productive_initial_scan):
         assert spec == expected_spec and memory_bytes == expected_memory
         assert larger_host == args.larger_host
+        assert productive_initial_scan is (persistence_policy is not None and not larger_host and not hosted)
         if persistence_policy_evidence is not None:
             assert persistence_policy_evidence["requested"] == persistence_policy
             log = tmp_path / "receiver.log"
             log.write_text('INFO transfer_persistence: resolved transfer persistence limits '
-                           'policy="candidate-eight" source="linux_cgroup_and_process" '
-                           'memory_bytes=4294967296 effective_cpus=8 transient_bytes=67108864 work_units=8\n',
+                           f'policy="{persistence_policy}" source="{policy_source}" '
+                           f'memory_bytes={policy_memory} effective_cpus={policy_cpus} '
+                           f'transient_bytes={transient_bytes} work_units={work_units}\n',
                            encoding="utf-8")
-            subject.verify_persistence_policy(log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=8)
+            subject.verify_persistence_policy(log, persistence_policy_evidence, memory_bytes=memory_bytes, cpus=expected_cpus)
             offset = log.stat().st_size
             with log.open("ab") as stream:
                 stream.write(b"INFO transfer_persistence: transfer persistence usage charged_bytes=0 "
@@ -2220,8 +3016,11 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     monkeypatch.setattr(subject, "run_coupled_preflight", preflight)
     monkeypatch.setattr(subject, "prepare_fixture", prepare)
     monkeypatch.setattr(subject, "run_campaign", campaign)
-    if fault == "disk":
-        monkeypatch.setattr(subject.shutil, "disk_usage", lambda _path: SimpleNamespace(free=expected_spec.total_bytes))
+    if args.hosted_disk_preflight:
+        free = expected_spec.total_bytes
+        if fault != "disk":
+            free += subject.HOSTED_LIBRARY_DISK_RESERVE_BYTES
+        monkeypatch.setattr(subject.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free))
     if fault in {"missing-budget", "wrong-budget", "wrong-cpu", "disk"}:
         match = "fixture and working data" if fault == "disk" else "kernel limits"
         with pytest.raises(RuntimeError, match=match):
@@ -2236,11 +3035,26 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         assert result["status"] == ("passed" if fault == "none" else "failed")
         assert stages == ["verify", "extract", "preflight", "prepare", "campaign"]
     retained = json.loads((args.report_root / "container-result.json").read_text())
+    memory_samples = [json.loads(line.removeprefix("fixtureMemory: "))
+                      for line in capsys.readouterr().out.splitlines() if line.startswith("fixtureMemory: ")]
+    if "prepare" in stages:
+        assert memory_samples == [
+            {"phase": "writing", "preparedFiles": 1000, "counters": {"memory.current": 200}},
+            {"phase": "before-campaign", "preparedFiles": library_files, "counters": {"memory.current": 200}},
+        ]
+        assert retained["controllerMemory"]["cgroupBeforeCampaign"] == {"memory.current": 200}
+    else:
+        assert memory_samples == []
     assert retained["status"] == ("passed" if fault == "none" else "failed")
     assert retained["acceptance"]["ok"] is (fault == "none")
     assert retained["capacityTarget"] == {"libraryFiles": library_files, "memoryBytes": expected_memory, "retainedJobs": 100_000}
     if fault == "disk":
         assert retained["hostedDiskPreflight"]["admitted"] is False
+        assert json.loads(admission_path.read_text())["hostedDiskPreflight"]["admitted"] is False
+    elif fault in {"missing-budget", "wrong-budget", "wrong-cpu"} or not hosted:
+        assert not admission_path.exists()
+    else:
+        assert retained.get("fixtureWriteback") == expected_writeback
     if persistence_policy is None:
         assert "persistencePolicy" not in retained
     else:
@@ -2249,9 +3063,9 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
         assert policy["requested"] == persistence_policy
         assert policy["verified"] is observed
         if observed:
-            assert policy["observed"] == {"policy": "candidate-eight", "source": "linux_cgroup_and_process",
-                                          "memoryBytes": expected_memory, "effectiveCpus": 8,
-                                          "transientBytes": 64 * 1024 ** 2, "workUnits": 8}
+            assert policy["observed"] == {"policy": persistence_policy, "source": policy_source,
+                                          "memoryBytes": policy_memory, "effectiveCpus": policy_cpus,
+                                          "transientBytes": transient_bytes, "workUnits": work_units}
             assert policy["usage"]["peakOccupiedWorkers"] == 2
             assert policy["usage"]["totalRefusals"] == 0
         else:

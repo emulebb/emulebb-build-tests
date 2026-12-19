@@ -765,13 +765,17 @@ class Guest:
         if args[:3] == ("shell", "pm", "path"):
             return "package:/data/app/synthetic/base.apk"
         if args == ("shell", "dumpsys", "package", subject.APPLICATION_ID):
-            return (f"Package [org.emulebb.android]\n  versionCode={self.payload['versionCode']} "
-                    f"minSdk={self.payload['minSdk']} targetSdk=37\n  primaryCpuAbi={self.installed_abi}\n")
+            identity = (f"Package [org.emulebb.android]\n  versionCode={self.payload['versionCode']} "
+                        f"minSdk={self.payload['minSdk']} targetSdk=37\n  primaryCpuAbi={self.installed_abi}\n")
+            if self.api >= 37:
+                identity += ("    User 0: installed=true\n      runtime permissions:\n"
+                             f"        android.permission.ACCESS_LOCAL_NETWORK: granted={str(self.local_allowed).lower()}\n")
+            return identity
         if args[:2] == ("shell", "sha256sum"):
             return self.payload["apk"]["sha256"] + " /data/app/synthetic/base.apk"
         if args[:2] == ("shell", "cat"):
             state = "Running" if self.running else "Stopped"
-            return ('<hierarchy><node resource-id="org.emulebb.android:id/service_status" text="' + state
+            hierarchy = ('<hierarchy><node resource-id="org.emulebb.android:id/service_status" text="' + state
                     + '"/><node resource-id="org.emulebb.android:id/api_key" enabled="true" text="' + self.key
                     + '"/>'
                     '<node resource-id="org.emulebb.android:id/pending_link" text="' + self.pending_link + '"/>'
@@ -780,6 +784,9 @@ class Guest:
                     '<node resource-id="org.emulebb.android:id/start_service" enabled="true" bounds="[0,500][100,600]"/>'
                     '<node resource-id="org.emulebb.android:id/stop_service" enabled="true" bounds="[200,500][300,600]"/>'
                     '</hierarchy>')
+            if self.api >= 37:
+                return hierarchy.replace("<node ", '<node package="org.emulebb.android" ')
+            return hierarchy
         if args[:3] == ("shell", "input", "tap"):
             if args[3] == "650":
                 self.pending_link = ""
@@ -1188,6 +1195,93 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
     assert start_count == int(expected_start)
     assert bool(recovery_count) is (visibility in {"recoverable", "foreign-focus"})
     assert "private-launch-data" not in json.dumps(result) and "private-overlay" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("visibility", "permission", "expected_taps"), [
+    ("owned", "denied", 1), ("delayed", "denied", 1), ("disabled", "denied", 1), ("failed-state", "denied", 1),
+    ("foreign", "denied", 0), ("mixed", "denied", 0), ("duplicate", "denied", 0),
+    ("locked", "denied", 0), ("owned-becomes-foreign", "denied", 0),
+    ("owned", "granted", 0), ("owned", "missing", 0),
+])
+def test_hosted_api37_requires_owned_visible_start_and_explicit_local_network_denial(
+        tmp_path, monkeypatch, visibility, permission, expected_taps):
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True, channel="stable")
+    stub_modern_qualification(monkeypatch)
+    peer.api = 37
+    admitted["origin"] = "github-actions"
+    local_network = "android.permission.ACCESS_LOCAL_NETWORK"
+    case = {"revokes": 0, "reopens": 0, "reads": 0, "taps": 0, "permission_checks": 0, "denied": False}
+    foreign = '<hierarchy><node package="synthetic.foreign" text="private-overlay"/></hierarchy>'
+    listener_observations = set()
+
+    def request(port, path, key=None):
+        if case["denied"] and path == "/api/v1/app":
+            listener_observations.add(case["taps"])
+        return peer.request(port, path, key)
+
+    monkeypatch.setattr(subject, "_request", request)
+
+    def command(*arguments, **kwargs):
+        args = arguments[2:]
+        result = peer.command(*arguments, **kwargs)
+        if args == ("shell", "pm", "revoke", subject.APPLICATION_ID, local_network):
+            case["revokes"] += 1
+            case["denied"] = True
+        if args == ("shell", "pm", "grant", subject.APPLICATION_ID, local_network):
+            case["denied"] = False
+        if not case["denied"]:
+            return result
+        if args[:3] == ("shell", "am", "start"):
+            case["reopens"] += 1
+            assert "-S" not in args
+        if args[:2] == ("shell", "cat"):
+            case["reads"] += 1
+            if visibility == "foreign" or (visibility == "delayed" and case["reads"] <= 4):
+                return foreign
+            if visibility == "mixed":
+                return result.replace("</hierarchy>", foreign.removeprefix("<hierarchy>"))
+            if visibility == "duplicate":
+                return result.replace("</hierarchy>",
+                    '<node package="org.emulebb.android" resource-id="org.emulebb.android:id/start_service"/></hierarchy>')
+            if visibility == "disabled" and case["reads"] <= 2:
+                return result.replace('id/start_service" enabled="true"', 'id/start_service" enabled="false"')
+            if visibility == "failed-state":
+                return result.replace('id/service_status" text="Stopped"', 'id/service_status" text="Failed"')
+            if visibility == "owned-becomes-foreign" and case["permission_checks"]:
+                return foreign
+        if args == ("shell", "dumpsys", "window", "policy") and visibility == "locked":
+            return "mKeyguardShowing=true\n"
+        if args == ("shell", "dumpsys", "package", subject.APPLICATION_ID):
+            case["permission_checks"] += 1
+            if permission == "missing":
+                return result.replace(local_network + ": granted=false", "")
+            if permission == "granted":
+                return result.replace(local_network + ": granted=false", local_network + ": granted=true")
+        if args[:3] == ("shell", "input", "tap"):
+            assert args[3] == "50"
+            case["taps"] += 1
+        assert args[:3] != ("shell", "input", "swipe")
+        return result
+
+    options = {"report_dir": tmp_path, "universal_api28": True, "peer_payload": {},
+               "rust_source": tmp_path, "adb": "adb", "child": {}, "qualify_file_links": True}
+    if expected_taps:
+        result = subject.exercise(command, admitted, **options)
+        assert result["status"] == "passed" and len(result["cases"]) == 16
+        assert peer.local_allowed is True
+        assert case["permission_checks"] == 1
+        assert listener_observations == {0, 1}
+    else:
+        with pytest.raises(RuntimeError):
+            subject.exercise(command, admitted, **options)
+        result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
+        assert result["failure"]["stage"] == "local-network-revocation"
+        assert peer.local_allowed is False
+    assert case["revokes"] == case["reopens"] == 1
+    assert case["taps"] == expected_taps
+    assert result["runtimeExecution"] == "executed"
+    assert any(c["name"] == "android17-local-network-denial-and-revocation" for c in result["cases"]) is bool(expected_taps)
+    assert "private-overlay" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("details", ["Unknown command", "versionCode=41", "versionCode=42\nversionCode=43"])

@@ -51,6 +51,32 @@ def test_contact_import_uses_stock_nodes_dat_without_udp(
     assert witness.evidence().get("priorUdpPackets", 0) == 0
 
 
+def test_routing_replies_to_node_id_and_receiver_key_envelopes(witness: LocalKadPeer) -> None:
+    client_id = bytes(range(16))
+    client_key = 0x10203040
+    query = b"\xe4\x21\x04" + client_id + witness.node_id
+    expected = b"\xe4\x29" + client_id + b"\x00"
+    destination = ("127.0.0.1", witness.udp_port)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.settimeout(2)
+        udp.sendto(encode_node_id_packet(query, witness.node_id, 0x1234, sender_key=client_key), destination)
+        response, source = udp.recvfrom(128)
+        assert source == destination
+        assert response[:1] != b"\xe4"
+        payload, witness_key = decode_fixture_packet(response, client_id, client_key)
+        assert payload == expected
+        assert witness_key
+
+        udp.sendto(encode_receiver_key_packet(query, witness_key, 0x5678, sender_key=client_key), destination)
+        response, source = udp.recvfrom(128)
+        assert source == destination
+        assert response[:1] != b"\xe4"
+        assert decode_fixture_packet(response, client_id, client_key) == (expected, witness_key)
+
+    evidence = witness.evidence()
+    assert evidence["routingReplies"] == evidence["keyedRequests"] == 2
+
+
 @pytest.mark.parametrize("prior_udp", [False, True])
 def test_firewall_verdict_disqualifies_prior_udp_contact(
     witness: LocalKadPeer,

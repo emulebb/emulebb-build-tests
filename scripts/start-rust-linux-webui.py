@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness.paths import get_workspace_output_root
-from emule_test_harness.rust_client import write_rust_profile
+from emule_test_harness.rust_client import RUST_PROFILE_SETTINGS_FILE, write_rust_profile
 
 REST_ADDR = "127.0.0.1"
 REST_PORT = 4731
@@ -65,8 +65,15 @@ def wait_ready(url: str, process: subprocess.Popen[bytes]) -> None:
 
 def start(output_root: Path, workspace_root: Path) -> int:
     latest = manifest_path(output_root)
+    if latest.is_symlink():
+        raise RuntimeError("Linux WebUI launch manifest must not be a symbolic link.")
     if latest.is_file():
         payload = json.loads(latest.read_text(encoding="utf-8"))
+        # WHY: Older manifests include the key. Keep it only in the private profile settings.
+        if "apiKey" in payload:
+            del payload["apiKey"]
+            payload["settingsFile"] = str(Path(payload["profile"]) / RUST_PROFILE_SETTINGS_FILE)
+            latest.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
         try:
             with urllib.request.urlopen(str(payload["url"]), timeout=2.0) as response:
                 if response.status == 200:
@@ -109,7 +116,7 @@ def start(output_root: Path, workspace_root: Path) -> int:
         "schema": "emulebb.rust-linux-webui-launch.v1",
         "pid": process.pid,
         "url": url,
-        "apiKey": API_KEY,
+        "settingsFile": str(profile_dir / RUST_PROFILE_SETTINGS_FILE),
         "profile": str(profile_dir),
         "log": str(log_path),
         "networkStarted": False,

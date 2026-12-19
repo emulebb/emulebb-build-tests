@@ -96,9 +96,14 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
 
 
 def write_private_text(path: Path, contents: str) -> None:
-    """Write credential-bearing text with owner-only POSIX permissions."""
+    """Restrict access to the credential file before writing its contents."""
 
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    if os.name == "nt":
+        from .windows_private_file import open_private_windows_file
+
+        descriptor = open_private_windows_file(path)
+    else:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         if os.name == "posix":
             os.fchmod(descriptor, 0o600)
@@ -142,11 +147,13 @@ def write_rust_profile(
     kad_bootstrap_nodes: list[str] | None = None, local_only_discovery: bool = False,
     local_kad_seed: kad_nodes.BootstrapContact | None = None,
     use_system_route: bool = False,
+    openapi_contract: Path | None = None,
 ) -> None:
     """Prepare current canonical settings and separately owned discovery resources.
 
     Test profiles default to manual connection and disabled NAT. Explicit resets
     select product defaults. All supplied settings use current dotted product keys.
+    Standalone callers can supply a verified OpenAPI file without workspace selection.
     """
     from .rust_openapi_responses import validate_openapi_schema_component_payload
     from .workspace_layout import resolve_rust_openapi_contract
@@ -190,7 +197,7 @@ def write_rust_profile(
         for group in groups:
             branch = branch.setdefault(group, {})
         branch[leaf] = value
-    contract = resolve_rust_openapi_contract()
+    contract = openapi_contract if openapi_contract is not None else resolve_rust_openapi_contract()
     try:
         validate_openapi_schema_component_payload("SettingsPartial", partial, contract)
     except jsonschema.ValidationError as error:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
@@ -33,6 +35,8 @@ def test_configure_profile_writes_isolated_daemon_settings(tmp_path: Path, allow
     )
 
     text = (config_dir / "amule.conf").read_text(encoding="utf-8")
+    if os.name == "posix":
+        assert stat.S_IMODE((config_dir / "amule.conf").stat().st_mode) == 0o600
     assert "Nick=cl-amule-007" in text
     assert "Address=\n" in text
     assert "ConnectToKad=0" in text

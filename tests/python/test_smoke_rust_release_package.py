@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import io
 import struct
@@ -11,7 +12,7 @@ import tempfile
 import zipfile
 from types import SimpleNamespace
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -19,6 +20,42 @@ from emule_test_harness.script_modules import load_script_module
 
 
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
+
+
+def test_armv7_ownership_failure_keeps_only_bounded_durable_and_publication_evidence(tmp_path):
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    payload = incoming / "Parallel-00.bin"
+    payload.write_bytes(b"verified")
+    log = tmp_path / "leecher.log"
+    log.write_text(f"publishing delivery payload {smoke.API_KEY} {payload}\n"
+                   "unrelated chatter\n", encoding="utf-8")
+    db_path = tmp_path / smoke.rust_client.RUST_PROFILE_METADATA_FILE
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            "CREATE TABLE download_jobs (id, delivery_state, delivery_ownership, execution_generation, payload_complete, "
+            "finalized_at_s, internal_storage_retired, storage_failure_code, source_fingerprint); "
+            "CREATE TABLE download_delivery_attempts (job_id, phase, staging_fingerprint, published_fingerprint); "
+            "INSERT INTO download_jobs VALUES (2, 'delivered', 'unowned', 1, 1, 7, 1, NULL, X'1020'); "
+        )
+    direct = {"id": "1", "hash": "a" * 32, "deliveredSha256": "b" * 64, "deliveryOwnership": "owned",
+              "observations": [{"deliveredLocationPresent": True}]}
+    parallel = {"deliveries": [{**direct, "id": "2", "deliveryOwnership": "unowned"}]}
+    with pytest.raises(RuntimeError, match="without ownership") as rejected:
+        smoke._require_armv7_delivery_ownership(direct, parallel, profile=tmp_path, incoming=incoming,
+                                                log=log, redactions=(str(tmp_path),))
+    receipt = tmp_path / "diagnostic.json"
+    smoke._write_smoke_failure(receipt, error=rejected.value, asset="known-armv7.tar.zst", digest="d" * 64,
+                               source_sha="a" * 40, harness_sha="b" * 40)
+    raw = receipt.read_text()
+    assert smoke.API_KEY not in raw and "unrelated chatter" not in raw and str(tmp_path) not in raw
+    doc = json.loads(raw)
+    assert doc["phase"] == "delivery-ownership" and doc["ownedDeliveries"] == 1
+    item, = doc["affectedDeliveries"]
+    assert (item["id"], item["fixture"], item["nativeFile"]["bytes"]) == ("2", "Parallel-00.bin", 8)
+    assert item["durableDelivery"]["delivery_ownership"] == "unowned"
+    assert item["durableDelivery"]["fingerprint"] == "1020"
+    assert item["durableDelivery"]["attempt_phase"] is None
 
 
 def test_upgrade_rollback_restores_exact_private_bootstrap(tmp_path):
@@ -43,6 +80,42 @@ def test_upgrade_rollback_restores_exact_private_bootstrap(tmp_path):
     assert (retired / settings).read_bytes() == b"new bootstrap"
     assert (retired / (metadata + "-wal")).read_bytes() == b"new sidecar"
     assert not (profile / (metadata + "-wal")).exists()
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    (None, None),
+    ("schema", "proof mode"),
+    ("profile", "profile identity"),
+    ("overrides", "settings overrides"),
+    ("bootstrap", "active bootstrap"),
+    ("backup", "migration state"),
+    ("pending", "migration state"),
+])
+def test_stable_continuity_checks_exact_persisted_profile_and_absence_of_migration(tmp_path, fault, message):
+    schema, identity, overrides = 150, "fixture-profile", {"network": {"nickname": "Fixture"}}
+    settings = tmp_path / smoke.rust_client.RUST_PROFILE_SETTINGS_FILE
+    bootstrap = b'[rest]\r\napi_key = "fixture key"\r\n'
+    settings.write_bytes(b"replaced bootstrap" if fault == "bootstrap" else bootstrap)
+    database = tmp_path / smoke.rust_metadata.RUST_PROFILE_METADATA_FILE
+    with closing(sqlite3.connect(database)) as disk, disk:
+        disk.executescript("CREATE TABLE metadata_schema (schema_version INTEGER); "
+                           "CREATE TABLE profile (uuid TEXT); CREATE TABLE app_settings (overrides_json TEXT);")
+        disk.execute("INSERT INTO metadata_schema VALUES (?)", (151 if fault == "schema" else schema,))
+        disk.execute("INSERT INTO profile VALUES (?)", ("wrong-profile" if fault == "profile" else identity,))
+        disk.execute("INSERT INTO app_settings VALUES (?)", (json.dumps({} if fault == "overrides" else overrides),))
+    if fault == "backup":
+        (tmp_path / ".emulebb-upgrade-fixture" / "backup").mkdir(parents=True)
+    if fault == "pending":
+        (tmp_path / ".emulebb-profile-upgrade.json").write_text("{}", encoding="utf-8")
+
+    before = (schema, identity, overrides)
+    if fault:
+        with pytest.raises(RuntimeError, match=message):
+            smoke._verify_portable_profile_transition(tmp_path, bootstrap, before, continuity=True)
+    else:
+        assert smoke._verify_portable_profile_transition(tmp_path, bootstrap, before, continuity=True) == (150, None)
+        with pytest.raises(RuntimeError, match="exactly one backup"):
+            smoke._verify_portable_profile_transition(tmp_path, bootstrap, before, continuity=False)
 
 
 def test_upgrade_checks_the_seeded_verified_part_after_sidecar_refresh(tmp_path, monkeypatch):
@@ -102,7 +175,10 @@ def test_windows_zip_upgrade_requires_the_kept_partial_job(monkeypatch):
 
 @pytest.mark.parametrize("wrong_baseline", [False, True])
 @pytest.mark.parametrize("os_name", ["windows", "linux"])
-def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, monkeypatch, wrong_baseline, os_name):
+@pytest.mark.parametrize("stable_baseline", [False, True])
+def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(
+    tmp_path, monkeypatch, wrong_baseline, os_name, stable_baseline,
+):
     from emule_test_harness import paths
 
     source, old_source = tmp_path / "source", tmp_path / "old-source"
@@ -112,8 +188,9 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, mon
     old_zip.write_bytes(b"baseline package")
     old_digest = smoke.file_sha256(old_zip)
     windows = os_name == "windows"
-    target = tmp_path / ("emulebb-rust-v0.1.0-windows-x64.zip" if windows else
-                         "emulebb-rust-v0.1.0-linux-amd64-musl.tar.zst")
+    release_version = "0.1.1" if stable_baseline else "0.1.0"
+    suffix = "windows-x64.zip" if windows else "linux-amd64-musl.tar.zst"
+    target = tmp_path / f"emulebb-rust-v{release_version}-{suffix}"
     target.write_bytes(b"target package")
     target_manifest = target.with_name(target.name + ".manifest.json")
     target_manifest.write_text("manifest", encoding="utf-8")
@@ -129,27 +206,29 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, mon
 
     def verify(asset, source_sha, version, target_triple):
         triple = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-musl"
-        assert (asset, source_sha, version, target_triple) == (target, current_revision, "0.1.0", triple)
+        assert (asset, source_sha, version, target_triple) == (target, current_revision, release_version, triple)
         return {"sha256": smoke.file_sha256(asset), "sbomSha256": "d" * 64}
 
     def run(asset, scratch, **inputs):
         assert asset == target and scratch.is_relative_to(tmp_path)
         assert (inputs["old_package"], inputs["old_sha256"], inputs["old_revision"]) == (old_zip, old_digest, old_revision)
         assert inputs["replace_program"] is (smoke._replace_windows_program if windows else smoke._replace_linux_program)
-        return {"status": "passed", "appVersion": "0.1.0", "appBuild": "release", "appPlatform": "x64",
+        assert inputs["stable_baseline_version"] == ("0.1.0" if stable_baseline else None)
+        return {"status": "passed", "appVersion": release_version, "appBuild": "release", "appPlatform": "x64",
                 "appChannel": "stable", "appSourceRevision": current_revision}
 
     monkeypatch.setattr(smoke, "_verify_package_manifest", verify)
     monkeypatch.setattr(smoke, "_smoke_portable_upgrade", run)
     report = tmp_path / "upgrade.json"
     monkeypatch.setattr(smoke.sys, "argv", [
-        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", "0.1.0",
+        "smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", release_version,
         "--target-os", os_name, "--platform", "x64", "--expected-channel", "stable",
         "--expected-source-sha", current_revision, "--rust-repo", str(source), "--report-path", str(report),
         "--expected-harness-sha", harness,
         "--upgrade-from-windows-zip" if windows else "--upgrade-from-linux-archive", str(old_zip),
         "--upgrade-from-rust-repo", str(old_source),
         "--upgrade-from-sha256", "e" * 64 if wrong_baseline else old_digest,
+        *(["--upgrade-from-stable-version", "0.1.0"] if stable_baseline else []),
         *([] if windows else ["--linux-libc", "musl"]),
     ])
     if wrong_baseline:
@@ -160,7 +239,8 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(tmp_path, mon
         return
     assert smoke.main() == 0
     evidence = json.loads(report.read_text(encoding="utf-8"))
-    assert evidence["schema"] == f"emulebb.rust.{os_name}-profile-upgrade/1"
+    proof = "continuity" if stable_baseline else "upgrade"
+    assert evidence["schema"] == f"emulebb.rust.{os_name}-profile-{proof}/1"
     assert evidence["guestClass"] == f"{os_name}-x64"
     assert evidence["harnessSha"] == harness and evidence["runtimeExecution"] == "native"
     assert evidence["results"][0]["assetSha256"] == smoke.file_sha256(target)
@@ -216,6 +296,90 @@ def test_portable_archive_rejects_duplicate_members(tmp_path):
     archive_bytes.seek(0)
     with pytest.raises(RuntimeError, match="unsafe portable archive member"):
         smoke._extract_portable_stream(archive_bytes, tmp_path)
+
+
+def test_portable_archive_copies_bytes_without_tarfile_extract_filter(tmp_path, monkeypatch):
+    def python311_extract(self, member, path="", set_attrs=True, *, numeric_owner=False):
+        pytest.fail("Portable packages must copy admitted file bytes directly")
+
+    monkeypatch.setattr(tarfile.TarFile, "extract", python311_extract)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, mode, data in (("emulebb-rust/webui/index.html", 0o2067, b"web"),
+                                 ("emulebb-rust/emulebb-rust", 0o4777, b"daemon")):
+            member = tarfile.TarInfo(name)
+            member.mode = mode
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+        for name in ("emulebb-rust", "emulebb-rust/webui"):
+            member = tarfile.TarInfo(name)
+            member.mode = 0o2777
+            member.type = tarfile.DIRTYPE
+            archive.addfile(member)
+    stream.seek(0)
+    smoke._extract_portable_stream(stream, tmp_path)
+
+    root = tmp_path / "emulebb-rust"
+    assert (root / "webui/index.html").read_bytes() == b"web"
+    assert (root / "emulebb-rust").read_bytes() == b"daemon"
+    if os.name != "nt":
+        assert stat.S_IMODE((root / "webui").stat().st_mode) == 0o700
+        assert stat.S_IMODE((root / "webui/index.html").stat().st_mode) == 0o644
+        assert stat.S_IMODE((root / "emulebb-rust").stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize("first,second", [
+    ("emulebb-rust/webui", "emulebb-rust/webui/index.html"),
+    ("emulebb-rust/webui/index.html", "emulebb-rust/webui"),
+])
+def test_portable_archive_rejects_file_and_implicit_directory_collisions(tmp_path, first, second):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        archive.addfile(tarfile.TarInfo(first))
+        archive.addfile(tarfile.TarInfo(second))
+    stream.seek(0)
+    with pytest.raises(RuntimeError, match="unsafe portable archive member collision"):
+        smoke._extract_portable_stream(stream, tmp_path)
+
+
+@pytest.mark.parametrize("linked_destination", [True, False])
+def test_portable_archive_rejects_preexisting_symlink_paths(tmp_path, linked_destination):
+    destination = tmp_path / "unpacked"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = destination if linked_destination else destination / "emulebb-rust"
+    if not linked_destination:
+        destination.mkdir()
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Host cannot create directory symlinks")
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        archive.addfile(tarfile.TarInfo("emulebb-rust/created"))
+    stream.seek(0)
+    with pytest.raises(RuntimeError, match="unsafe portable archive"):
+        smoke._extract_portable_stream(stream, destination)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("arch,sparse_expected", [("armv7", True), ("i686", True), ("riscv64", False)])
+def test_full_portable_smoke_probes_large_offsets_in_32_bit_guests(tmp_path, monkeypatch, arch, sparse_expected):
+    monkeypatch.setattr(smoke, "_unpack_portable_archive", lambda *_: None)
+    monkeypatch.setattr(smoke, "_verify_portable_port", lambda *_: {"target": arch})
+    monkeypatch.setattr(smoke, "_smoke_binary", lambda *_, **__: {"restStatus": True})
+    probes = []
+
+    def sparse(directory):
+        probes.append(directory)
+        return {"offsetBytes": 2**32 + 4096}
+
+    monkeypatch.setattr(smoke, "_verify_sparse_large_offset", sparse)
+    asset = tmp_path / "candidate.tar.zst"
+    result = smoke._smoke_portable_archive(asset, tmp_path, rust_repo=tmp_path, render_webui=False,
+                                         portable_port=(smoke.PORTABLE_PORTS["linux", arch], {}))
+    assert probes == ([tmp_path] if sparse_expected else [])
+    assert ("sparseLargeFile" in result["portableAbi"]) is sparse_expected
 
 
 @pytest.mark.parametrize("fault", [None, "abi", "loader", "inventory"])
@@ -282,17 +446,18 @@ def test_portable_gnu_elf_requires_the_target_machine_byte_order_and_abi(
             smoke._audit_portable_elf(executable, port)
 
 
-@pytest.mark.parametrize(("wrong_guest", "timeout", "fails"), [
-    (False, None, False),
-    (False, 3, False),
-    (False, 20, False),
-    (False, 30, False),
-    (False, 2, False),
-    (False, 31, False),
-    (True, 20, False),
-    (False, 20, True),
+@pytest.mark.parametrize(("wrong_guest", "timeout", "fails", "local"), [
+    (False, None, False, False),
+    (False, 3, False, False),
+    (False, 20, False, False),
+    (False, 30, False, False),
+    (False, 2, False, False),
+    (False, 31, False, False),
+    (True, 20, False, False),
+    (False, 20, True, False),
+    (False, 20, False, True),
 ])
-def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest, timeout, fails):
+def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monkeypatch, wrong_guest, timeout, fails, local):
     source = "a" * 40
     harness = "b" * 40
     version = "0.1.0-beta.2"
@@ -304,6 +469,9 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
                 "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
                 "sbomSha256": smoke.file_sha256(sbom), "source": {"emulebbRust": {"commit": source}},
                 "target": "riscv64gc-unknown-linux-gnu"}
+    if local:
+        manifest.update(origin="local-development", channel="development", workflow=None)
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(smoke, "require_clean_git_source", lambda path, **kwargs: SimpleNamespace(
         revision=harness if path == smoke.REPO_ROOT else source))
@@ -313,11 +481,12 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
     def probe(path, temp, **kwargs):
         assert path == asset and kwargs["portable_port"] == (smoke.PORTABLE_PORTS["linux", "riscv64"], manifest)
         assert kwargs["expected_identity"]["platform"] == "riscv64"
+        assert kwargs.get("local_single_transfer", False) is local
         assert smoke.HTTP_TIMEOUT_SECONDS.get() == (3 if timeout is None else timeout)
         if fails:
             raise TimeoutError("fixture HTTP timeout")
         return {"status": "passed", "appVersion": version, "appBuild": "release", "appPlatform": "riscv64",
-                "appChannel": "nightly", "appSourceRevision": source}
+                "appChannel": "development" if local else "nightly", "appSourceRevision": source}
 
     monkeypatch.setattr(smoke, "_smoke_portable_archive", probe)
     report = tmp_path / "smoke.json"
@@ -325,7 +494,10 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
                  "--release-version", version, "--rust-repo", str(tmp_path), "--target-os",
                  "linux", "--platform", "riscv64", "--linux-libc", "gnu", "--report-path",
                  str(report), "--expected-source-sha", source, "--expected-harness-sha",
-                 harness, "--retained-package-sha256", manifest["sha256"], "--expected-channel", "nightly"]
+                 harness, "--retained-package-sha256", manifest["sha256"], "--expected-channel",
+                 "development" if local else "nightly"]
+    if local:
+        arguments.append("--local-portable-single-transfer")
     if timeout is not None:
         arguments.extend(["--portable-http-timeout-seconds", str(timeout)])
     if fails:
@@ -349,6 +521,8 @@ def test_riscv_portable_cli_binds_pinned_archive_to_native_guest(tmp_path, monke
         data = json.loads(report.read_text())
         assert data["platform"] == "linux-riscv64-gnu" and data["runtimeExecution"] == "native"
         assert data.get("httpSocketTimeoutSeconds") == timeout
+        assert data["schema"] == ("emulebb.rust.portable-single-transfer/1" if local else "emulebb.rust.package-smoke/3")
+        assert data.get("publicationEligible") is (False if local else None)
     assert smoke.HTTP_TIMEOUT_SECONDS.get() == 3
 
 
@@ -700,6 +874,44 @@ def test_download_create_retries_only_busy_for_the_same_download(monkeypatch, ou
     assert delays == [0.25 * 2 ** index for index in range(expected_calls - 1)]
 
 
+@pytest.mark.parametrize("outcome", ["busy", "commit", "unknown", "contradictory-busy", "ok-200", "wrong-state"])
+def test_controlled_stopped_download_retries_only_precommit_busy(monkeypatch, outcome):
+    file_hash = "a" * 32
+    fixture_key = "controlled-loopback-test-key"
+    body = {"intent": "stopped", "category": "Low-Resource-Disk-Probe"}
+    posts, waits, attempts = [], [], []
+
+    def request(_url, method, path, key, request_body, *, expected_statuses):
+        assert (method, path, expected_statuses, request_body, key) == (
+            "POST", "/api/v1/downloads", (201,), body, fixture_key,
+        )
+        posts.append(request_body)
+        if len(posts) == 1 and outcome in ("busy", "commit", "unknown", "contradictory-busy"):
+            code = {"commit": "PERSISTENCE_COMMITTED", "unknown": "PERSISTENCE_UNAVAILABLE"}.get(outcome, "PERSISTENCE_BUSY")
+            details = {"committed": True} if outcome == "contradictory-busy" else {}
+            raise smoke.RustRestFailure("pressure", status=503,
+                                        detail=json.dumps({"error": {"code": code, "details": details}}))
+        if outcome == "ok-200":
+            raise RuntimeError("unexpected HTTP 200")
+        return {"id": "17", "hash": file_hash, "state": "downloading" if outcome == "wrong-state" else "stopped", **body}
+
+    monkeypatch.setattr(smoke, "request_json", request)
+    monkeypatch.setattr(smoke.time, "sleep", waits.append)
+    def create():
+        return smoke._create_download_job("http://127.0.0.1", body, file_hash=file_hash,
+                                          attempts=attempts, require_new_stopped=True, api_key=fixture_key)
+
+    if outcome == "busy":
+        assert create() == "17"
+        assert [row["httpStatus"] for row in attempts] == [503, 201]
+        assert attempts[-1]["state"] == "stopped"
+        assert len(posts) == 2 and waits == [0.25]
+    else:
+        with pytest.raises(RuntimeError):
+            create()
+        assert len(posts) == 1 and not waits
+
+
 @pytest.mark.parametrize("field", [None, "version", "build", "platform", "channel", "sourceRevision"])
 @pytest.mark.parametrize("cpu", ["x64", "riscv64", "x86", "arm", "powerpc64", "s390x", "loongarch64"])
 def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch, field, cpu):
@@ -727,7 +939,10 @@ def test_explicit_build_identity_rejects_mismatched_runtime_and_cli(monkeypatch,
 
 @pytest.mark.parametrize("name,kind", [("../outside", tarfile.REGTYPE),
                                       ("emulebb-rust/../../outside", tarfile.REGTYPE),
-                                      ("emulebb-rust/link", tarfile.SYMTYPE)])
+                                      ("emulebb-rust/..\\outside", tarfile.REGTYPE),
+                                      ("emulebb-rust/README:payload", tarfile.REGTYPE),
+                                      ("emulebb-rust/link", tarfile.SYMTYPE),
+                                      ("emulebb-rust/link", tarfile.LNKTYPE)])
 def test_portable_archive_rejects_escape_paths_and_links(tmp_path, name, kind):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
@@ -1488,7 +1703,7 @@ def test_parallel_source_ownership_drains_every_started_peer(tmp_path, monkeypat
     def ready(url, process, path):
         if fault == "startup" and process.pid == 2:
             raise RuntimeError("seed setup failed")
-    def stop(url, process):
+    def stop(url, process, *, on_failure=None):
         stopped.append(process.pid)
         if fault == "shutdown" and process.pid == 2:
             raise RuntimeError("seed cleanup failed")
@@ -1542,7 +1757,7 @@ def test_parallel_source_failure_keeps_sanitized_tail_before_cleanup(tmp_path, m
         requests.append((method, path))
         raise failure
 
-    def stop(url, process):
+    def stop(url, process, *, on_failure=None):
         assert "late failure" in failure.__notes__[-1]
         stopped.append(process.pid)
 
@@ -1573,6 +1788,106 @@ def test_parallel_source_failure_keeps_sanitized_tail_before_cleanup(tmp_path, m
     evidence = json.loads(receipt.read_bytes())
     assert (evidence["phase"], evidence["peerOrdinal"], evidence["stage"]) == ("parallel-source-startup", 1, stage)
     assert "late failure" not in receipt.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("sixth_stage", ["already-exited", "rest-shutdown", "wait-for-exit"])
+def test_parallel_source_shutdown_preserves_first_failure_before_fallback(tmp_path, monkeypatch, sixth_stage):
+    monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 7)
+    ports = iter(range(24000, 24100))
+    logs = []
+    peers = {}
+    calls = []
+    stopped = []
+    p2p_ip = "192.0.2.51"
+
+    class Peer:
+        def __init__(self, ordinal, path):
+            self.ordinal = ordinal
+            self.log_path = path
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            assert timeout == 30
+            if self.ordinal == 6 and sixth_stage == "wait-for-exit":
+                raise subprocess.TimeoutExpired("daemon", timeout)
+            self.returncode = 1 if self.ordinal == 3 else 0
+            return self.returncode
+
+    def start(binary, profile, path):
+        peer = Peer(len(logs) + 1, path)
+        log = path.open("a", encoding="utf-8")
+        logs.append(log)
+        return peer, log
+
+    def ready(url, peer, path):
+        path.write_text(f"pre-cleanup source {peer.ordinal} {smoke.API_KEY} {url} {p2p_ip} {tmp_path.as_posix()}\n",
+                        encoding="utf-8")
+        peers[url] = peer
+
+    def request(url, method, path, api_key, body=None):
+        if path == "/api/v1/app/shutdown":
+            peer = peers[url]
+            calls.append(peer.ordinal)
+            if peer.ordinal == 6 and sixth_stage == "rest-shutdown":
+                raise smoke.RustRestFailure("private REST body", status=503,
+                                            detail='{"error":{"code":"PERSISTENCE_BUSY"}}')
+        else:
+            assert path == "/api/v1/servers/operations/connect"
+        return {}
+
+    def jobs(*args, sources, **kwargs):
+        if sixth_stage == "already-exited":
+            sources[6]["process"].returncode = 1
+        return {"status": "passed"}
+
+    def stop(peer):
+        if peer.poll() is None:
+            peer.log_path.write_text("fallback cleanup overwrote the process log", encoding="utf-8")
+            stopped.append(peer.ordinal)
+            peer.returncode = -15
+
+    monkeypatch.setattr(smoke, "_available_unique_port", lambda *_, **__: next(ports))
+    monkeypatch.setattr(smoke, "_write_profile", lambda *_, **__: None)
+    monkeypatch.setattr(smoke, "_start_daemon", start)
+    monkeypatch.setattr(smoke, "_wait_for_rest", ready)
+    monkeypatch.setattr(smoke, "request_json", request)
+    monkeypatch.setattr(smoke, "_parallel_download_jobs", jobs)
+    monkeypatch.setattr(smoke, "_stop_process", stop)
+    with pytest.raises(RuntimeError, match="Parallel source shutdown failed") as caught:
+        smoke._parallel_download_proof(
+            tmp_path, seeder_base_url="http://127.0.0.1:23000", leecher_base_url="http://127.0.0.1:23001",
+            p2p_ip=p2p_ip, seeder_ed2k_port=23002, incoming=tmp_path / "incoming",
+            seeder_process=SimpleNamespace(), leecher_process=SimpleNamespace(), binary=tmp_path / "daemon",
+            rust_repo=tmp_path / "rust", reserved_ports=set(),
+        )
+
+    assert calls == list(range(5 if sixth_stage == "already-exited" else 6, 0, -1))
+    assert stopped == ([] if sixth_stage == "already-exited" else [6])
+    assert all(log.closed for log in logs)
+    error = caught.value
+    assert any("parallel-source-03 process log tail: pre-cleanup source 3" in note for note in error.__notes__)
+    assert any("parallel-source-06 process log tail: pre-cleanup source 6" in note for note in error.__notes__)
+    assert not any(value in note for note in error.__notes__ for value in (
+        smoke.API_KEY, p2p_ip, tmp_path.as_posix(), "fallback cleanup", "private REST body",
+    ))
+    report_path = tmp_path / "failure.json"
+    smoke._write_smoke_failure(report_path, error=error, asset="package", digest="1" * 64,
+                               source_sha="2" * 40, harness_sha="3" * 40)
+    report = json.loads(report_path.read_bytes())
+    assert report["phase"] == "parallel-source-shutdown"
+    assert report["failedSources"] == [
+        {"peerOrdinal": 3, "stage": "process-exit", "exitCodeBeforeCleanup": 1, "exitCode": 1, "errorType": "RuntimeError"},
+        {"peerOrdinal": 6, "stage": sixth_stage,
+         **({"exitCodeBeforeCleanup": 1, "exitCode": 1, "errorType": None} if sixth_stage == "already-exited" else {
+             "exitCodeBeforeCleanup": None, "exitCode": -15,
+             **({"errorType": "RustRestFailure", "httpStatus": 503} if sixth_stage == "rest-shutdown"
+                else {"errorType": "TimeoutExpired"}),
+         })},
+    ]
+    assert "pre-cleanup source" not in report_path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash", "failed"])
