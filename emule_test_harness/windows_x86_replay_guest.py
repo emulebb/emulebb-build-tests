@@ -12,8 +12,10 @@ import socket
 import subprocess
 import time
 
+from .mechanical_guest_volume import LEASE_NAME
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .rust_local_ed2k import file_sha256
+from .vm_lab_inventory import load_inventory, workload_volume
 
 
 GUEST_DEADLINE_SECONDS = 5400
@@ -218,12 +220,28 @@ def main() -> int:
     for flag in ("qemu-dir", "iso", "media-receipt", "base", "base-receipt", "overlay", "report-dir"):
         parser.add_argument(f"--{flag}", type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--unattended", action="store_true")
+    parser.add_argument("--registered-local-run", action="store_true",
+                        help="Use an active run directory on the registered local Windows x86 volume.")
     args = parser.parse_args()
     workspace = get_required_emule_workspace_root().resolve(strict=True)
     output = get_workspace_output_root().resolve(strict=True)
-    if (args.report_dir == output or not args.report_dir.is_relative_to(output)
-            or args.overlay.is_relative_to(workspace) or args.overlay.parent != args.base.parent):
-        parser.error("Use a report folder below the output root and an overlay next to the base outside the workspace")
+    if args.report_dir == output or not args.report_dir.is_relative_to(output) or args.overlay.is_relative_to(workspace):
+        parser.error("Use a report below the output root and an overlay outside the workspace")
+    if args.registered_local_run:
+        try:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                raise ValueError("Use the hosted guest placement on Actions")
+            _, volume = workload_volume(workspace, load_inventory(workspace), "windows-x86")
+            run = args.overlay.parent
+            lease = volume / LEASE_NAME
+            if (run.parent != volume / "emulebb-lab" / "runs" or not run.is_dir()
+                    or args.iso.parent != run or not args.base.is_relative_to(volume)
+                    or not lease.is_dir() or lease.resolve() != lease):
+                raise ValueError("Use the active registered Windows x86 run and its volume lease")
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    elif args.overlay.parent != args.base.parent:
+        parser.error("Use an overlay next to the base")
     return _run(args)
 
 
