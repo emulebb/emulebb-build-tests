@@ -477,8 +477,13 @@ def test_freebsd_native_replay_binds_exact_disc_boot_image_and_architecture(tmp_
 
 
 @pytest.mark.parametrize("failure", [None, "poweroff", "guest-exit", "qemu-exit", "cold-check", "base-changed", "receipt", "timeout"])
-@pytest.mark.parametrize(("architecture", "cpu"), [("arm64", "aarch64"), ("x64", "amd64")])
-def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(monkeypatch, tmp_path, failure, architecture, cpu):
+@pytest.mark.parametrize(("architecture", "cpu", "accelerator", "deadline"), [
+    ("arm64", "aarch64", "kvm", 1800), ("arm64", "aarch64", "tcg", 5400),
+    ("x64", "amd64", "kvm", 1800), ("x64", "amd64", "tcg", 1800),
+])
+def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(
+    monkeypatch, tmp_path, failure, architecture, cpu, accelerator, deadline,
+):
     args = argparse.Namespace(target=f"freebsd-{architecture}-native", preflight=False, work_dir=tmp_path / "work",
                               output_dir=tmp_path / "reports")
     media = _native_identity()
@@ -535,6 +540,7 @@ def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(monkeyp
             return None
 
         def wait(self, timeout):
+            assert timeout == deadline
             if failure == "timeout":
                 raise replay.subprocess.TimeoutExpired("qemu-system-aarch64", timeout)
             return self.returncode
@@ -554,11 +560,11 @@ def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(monkeyp
     monkeypatch.setattr(replay, "_read_freebsd_return", read_return)
     if failure:
         with pytest.raises((RuntimeError, ValueError)):
-            replay._run(args, pins, [], native_media=media)
+            replay._run(args, pins, [], native_media=media, freebsd_accelerator=accelerator)
         assert not (args.output_dir / package["file"]).exists()
         assert not (args.output_dir / "guest-packaging.json").exists()
     else:
-        replay._run(args, pins, [], native_media=media)
+        replay._run(args, pins, [], native_media=media, freebsd_accelerator=accelerator)
         assert (args.output_dir / package["file"]).read_bytes() == payload
         assert json.loads((args.output_dir / "guest-packaging.json").read_bytes()) == package
 
