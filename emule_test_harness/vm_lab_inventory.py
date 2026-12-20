@@ -1,0 +1,67 @@
+"""Resolve local VM placement and historical references from the operator inventory."""
+
+import json
+from pathlib import Path
+import re
+
+
+INVENTORY = Path("workspaces/.local/vm-lab/vm-io-volumes.local.json")
+SCHEMA = "emulebb.vm-io-volume-inventory/2"
+
+
+def load_inventory(workspace: Path) -> dict:
+    """Read the single workspace-local inventory."""
+    path = workspace / INVENTORY
+    try:
+        if path.resolve(strict=True) != path:
+            raise ValueError("Keep the VM lab inventory at its workspace-local path")
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Cannot read the VM lab inventory at {INVENTORY}") from error
+    if not isinstance(payload, dict) or payload.get("schema") != SCHEMA:
+        raise ValueError(f"The VM lab inventory must use {SCHEMA}")
+    return payload
+
+
+def workload_volume(workspace: Path, inventory: dict, workload: str) -> tuple[str, Path]:
+    """Resolve the single registered volume assigned to a workload."""
+    assignments = inventory.get("workloads")
+    volumes = inventory.get("volumes")
+    volume_id = assignments.get(workload) if isinstance(assignments, dict) else None
+    row = volumes.get(volume_id) if isinstance(volumes, dict) and isinstance(volume_id, str) else None
+    if not isinstance(row, dict) or not isinstance(row.get("root"), str) or not row.get("owner"):
+        raise ValueError(f"Assign {workload} to a registered, owned VM lab volume")
+    path = Path(row["root"])
+    if not path.is_absolute():
+        raise ValueError(f"VM lab volume {volume_id} requires an absolute root")
+    try:
+        root = path.resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"VM lab volume {volume_id} is unavailable") from error
+    if not root.is_dir() or root.is_relative_to(workspace) or workspace.is_relative_to(root):
+        raise ValueError(f"VM lab volume {volume_id} requires an existing directory outside the workspace")
+    return volume_id, root
+
+
+def run_directory(volume: Path, run_id: str) -> Path:
+    """Plan a fresh run directory without creating it."""
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]*", run_id) is None:
+        raise ValueError("VM lab run IDs must use lowercase letters, digits, and hyphens")
+    path = volume / "emulebb-lab" / "runs" / run_id
+    if path.resolve() != path or path.exists():
+        raise ValueError("Use a fresh VM lab run directory on the selected volume")
+    if any(parent.exists() and not parent.is_dir() for parent in (path.parent, path.parent.parent)):
+        raise ValueError("The registered VM lab run directory is blocked by a file")
+    return path
+
+
+def legacy_proof(inventory: dict, proof_id: str) -> Path:
+    """Resolve a historical path for reference without using it as a destination."""
+    proofs = inventory.get("legacyProofs")
+    row = proofs.get(proof_id) if isinstance(proofs, dict) else None
+    if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+        raise ValueError(f"Unknown local VM lab proof {proof_id}")
+    path = Path(row["path"])
+    if not path.is_absolute() or not path.exists():
+        raise ValueError(f"Local VM lab proof {proof_id} is unavailable")
+    return path.resolve(strict=True)

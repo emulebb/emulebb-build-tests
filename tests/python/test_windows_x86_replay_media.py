@@ -7,7 +7,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from emule_test_harness.mechanical_guest_volume import LEASE_NAME, mechanical_volume_lease
+from emule_test_harness.mechanical_guest_volume import LEASE_NAME, VOLUME_ROOT_ENV, mechanical_volume_lease
+from emule_test_harness.vm_lab_inventory import INVENTORY, SCHEMA
 from emule_test_harness.windows_x86_replay_media import GUEST_TOOLS, _verify_executable, _verify_package_origin
 
 
@@ -99,8 +100,39 @@ def test_local_replay_pins_original_package_and_tag(tmp_path, version):
         select(package, pin, source)
 
 
+def test_local_placement_rejects_an_unregistered_volume_without_writing(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
+    preview = runpy.run_path(str(script))["local_placement"]
+    workspace = tmp_path / "workspace"
+    volume = tmp_path / "registered"
+    other = tmp_path / "unregistered"
+    volume.mkdir()
+    other.mkdir()
+    inventory = workspace / INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps({
+        "schema": SCHEMA,
+        "volumes": {"disk": {"root": str(volume), "owner": "Lab operator"}},
+        "workloads": {"windows-x86": "disk"},
+    }), encoding="utf-8")
+    monkeypatch.setitem(preview.__globals__, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setitem(preview.__globals__, "os", SimpleNamespace(name="nt", environ={}))
+    monkeypatch.setenv(VOLUME_ROOT_ENV, str(other))
+    with pytest.raises(ValueError, match="disagrees with the registered"):
+        preview()
+    assert list(other.iterdir()) == []
+    assert list(volume.iterdir()) == []
+    monkeypatch.delenv(VOLUME_ROOT_ENV)
+    _, volume_id, root, run = preview()
+    assert volume_id == "disk"
+    assert root == volume
+    assert run.parent == volume / "emulebb-lab" / "runs"
+    assert not run.exists()
+
+
 @pytest.mark.parametrize("shutdown_confirmed", [True, False])
-def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, shutdown_confirmed):
+@pytest.mark.parametrize("local", [True, False])
+def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, shutdown_confirmed, local):
     script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
     qualify = runpy.run_path(str(script))["qualify"]
     volume = tmp_path / "volume"
@@ -121,18 +153,24 @@ def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, 
                 "BASE": volume / "base.qcow2", "BASE_RECEIPT": tmp_path / "base.json"}
     workflow = {"runId": "42", "runAttempt": "1"}
     lock_path = volume / LEASE_NAME
-    iso = volume / "replay-42-1.iso"
-    overlay = volume / "replay-42-1.qcow2"
+    local_run = volume / "emulebb-lab" / "runs" / "windows-x86-test" if local else None
+    iso = local_run / "replay.iso" if local else volume / "replay-42-1.iso"
+    overlay = local_run / "guest.qcow2" if local else volume / "replay-42-1.qcow2"
+    monkeypatch.delenv(VOLUME_ROOT_ENV, raising=False)
     scripts = []
 
-    def fake_script(name, *arguments, **_kwargs):
+    def fake_script(name, *arguments, **kwargs):
         scripts.append(name)
         assert lock_path.is_dir()
         if name == "prepare-windows-x86-replay-media.py":
             assert "--leased-guest-kit" in arguments
+            assert arguments[arguments.index("--output") + 1] == iso
+            if local:
+                assert kwargs["env"][VOLUME_ROOT_ENV] == str(volume)
             assert (lock_path / "guest-inputs" / "rust.bundle").is_file()
             iso.touch()
         elif name == "run-windows-x86-replay.py":
+            assert ("--registered-local-run" in arguments) == local
             guest = report / "guest"
             guest.mkdir()
             overlay.touch()
@@ -152,13 +190,16 @@ def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, 
 
     def perform_replay():
         with mechanical_volume_lease(volume) as lease:
-            return qualify(args, tmp_path / "package.zip", tmp_path, report, operator, workflow, lease=lease)
+            return qualify(args, tmp_path / "package.zip", tmp_path, report, operator, workflow, lease=lease,
+                           local_run=local_run, manifest_pin="a" * 64 if local else None)
 
     if shutdown_confirmed:
         assert perform_replay() == 0
         assert scripts[-1] == "read-windows-x86-replay.py"
         assert not lock_path.exists()
         assert not iso.exists() and not overlay.exists()
+        if local:
+            assert not local_run.exists()
     else:
         with pytest.raises(FileNotFoundError):
             perform_replay()

@@ -3,6 +3,9 @@ import json
 
 import pytest
 
+from emule_test_harness import windows_x86_replay_guest as guest
+from emule_test_harness.mechanical_guest_volume import mechanical_volume_lease
+from emule_test_harness.vm_lab_inventory import INVENTORY, SCHEMA
 from emule_test_harness.windows_x86_replay_guest import _checked_base, _checked_media
 
 
@@ -41,3 +44,47 @@ def test_replay_requires_a_standalone_cold_checked_base(tmp_path, monkeypatch):
     base["backing-filename"] = "other.qcow2"
     with pytest.raises(ValueError, match="standalone cold-checked"):
         _checked_base(tmp_path / "qemu-img", disk, receipt)
+
+
+def test_registered_guest_requires_the_volume_lease_and_run_directory(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    output = tmp_path / "output"
+    volume = tmp_path / "volume"
+    run = volume / "emulebb-lab" / "runs" / "windows-x86-test"
+    run.mkdir(parents=True)
+    output.mkdir()
+    inventory = workspace / INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps({
+        "schema": SCHEMA,
+        "volumes": {"disk": {"root": str(volume), "owner": "Lab operator"}},
+        "workloads": {"windows-x86": "disk"},
+    }), encoding="utf-8")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(guest, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(guest, "get_workspace_output_root", lambda: output)
+    calls = []
+    monkeypatch.setattr(guest, "_run", lambda args: calls.append(args.overlay) or 0)
+    paths = {
+        "qemu-dir": volume,
+        "iso": run / "replay.iso",
+        "media-receipt": output / "media.json",
+        "base": volume / "base.qcow2",
+        "base-receipt": output / "base.json",
+        "overlay": run / "guest.qcow2",
+        "report-dir": output / "guest",
+    }
+
+    def invoke_guest(overlay):
+        paths["overlay"] = overlay
+        argv = [part for key, value in paths.items() for part in (f"--{key}", str(value))]
+        monkeypatch.setattr("sys.argv", ["guest", "--registered-local-run", *argv])
+        return guest.main()
+
+    with pytest.raises(SystemExit, match="2"):
+        invoke_guest(run / "guest.qcow2")
+    with mechanical_volume_lease(volume):
+        with pytest.raises(SystemExit, match="2"):
+            invoke_guest(volume / "guest.qcow2")
+        assert invoke_guest(run / "guest.qcow2") == 0
+    assert calls == [run / "guest.qcow2"]
