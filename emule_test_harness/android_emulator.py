@@ -552,7 +552,8 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                 expected_cert_sha256: str | None = None, universal_api28: bool = False,
                 exercise_apk36_recovery: bool = False, apk34_rollback_preflight: bool = False,
                 upgrade_baseline_source_sha: str | None = None, upgrade_baseline_manifest_sha256: str | None = None,
-                upgrade_baseline_manifest_name: str | None = None) -> Path:
+                upgrade_baseline_manifest_name: str | None = None, upgrade_baseline_schema: int | None = None,
+                upgrade_target_schema: int | None = None) -> Path:
     """Boot one fresh guest in an isolated container and stop only owned resources."""
     if (platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0
             or not Path("/.dockerenv").is_file() or {name for _, name in socket.if_nameindex()} != {"lo"}):
@@ -574,9 +575,11 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         raise ValueError("Recovery replay requires the API 36 guest and signed APK")
     if apk34_rollback_preflight and (api != 34 or page_size != 4096 or not universal_api28 or apk_source_sha is None):
         raise ValueError("Rollback snapshot preflight requires the API 34 guest and signed APK")
-    upgrade_inputs = (upgrade_baseline_source_sha, upgrade_baseline_manifest_sha256, upgrade_baseline_manifest_name)
+    upgrade_inputs = (upgrade_baseline_source_sha, upgrade_baseline_manifest_sha256, upgrade_baseline_manifest_name,
+                      upgrade_baseline_schema, upgrade_target_schema)
     upgrade = any(item is not None for item in upgrade_inputs)
-    if upgrade and (not all(upgrade_inputs) or api != 34 or page_size != 4096 or not universal_api28
+    if upgrade and (not all(upgrade_inputs) or not 0 < upgrade_baseline_schema <= upgrade_target_schema
+                    or api != 34 or page_size != 4096 or not universal_api28
                     or apk_source_sha is None or apk34_rollback_preflight or exercise_apk36_recovery or apk_soak_seconds):
         raise ValueError("Signed profile upgrade requires two APKs and the dedicated API 34 guest")
     if apk_soak_seconds and apk_source_sha is None:
@@ -744,7 +747,8 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
 
                 OwnedAndroidSnapshot(command).root(record_upgrade_stage)
                 record_upgrade_stage("baseline")
-                baseline_kwargs = {"upgrade_to": apk_payload, "upgrade_stage": record_upgrade_stage}
+                baseline_kwargs = {"upgrade_to": apk_payload, "upgrade_stage": record_upgrade_stage,
+                                   "upgrade_schemas": (upgrade_baseline_schema, upgrade_target_schema)}
             value["apk"] = exercise(command, upgrade_baseline or apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,
                                     peer_payload=peer_payload, rust_source=apk_rust_source, adb=adb, child=child,
                                     qualify_file_links=not older_apk, universal_api28=universal_api28,

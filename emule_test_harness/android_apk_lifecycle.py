@@ -1127,7 +1127,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
              adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False,
              universal_api28: bool = False, expected_runtime_abi: str = "x86_64",
              exercise_apk36_recovery: bool = False, upgrade_to: dict | None = None,
-             upgrade_stage=None) -> dict:
+             upgrade_stage=None, upgrade_schemas: tuple[int, int] | None = None) -> dict:
     """Install and exercise the actual APK through its normal UI and loopback REST.
 
     The caller owns a fresh disposable guest. Long screen-off observation is an
@@ -1142,7 +1142,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         raise ValueError("API 28 APK exercise requires the explicit universal production contract")
     if upgrade_to is not None and (not universal_api28 or soak_seconds or exercise_apk36_recovery
                                    or peer_payload is None or rust_source is None or adb is None or child is None
-                                   or upgrade_stage is None):
+                                   or upgrade_stage is None or upgrade_schemas is None):
         raise ValueError("Signed profile upgrade requires the disposable universal APK guest and an admitted peer")
     cases = []
     result = {"schema": "emulebb.android.apk-lifecycle/1", "status": "failed",
@@ -1478,7 +1478,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             setup_stage = "signed-upgrade"
             result["profileUpgrade"] = exercise_signed_upgrade(command, payload, upgrade_to, port=port,
                 api_key=key, report_dir=report_dir, peer=peer_payload, adb=adb, child=child, rust_source=rust_source,
-                start_service=start_upgrade_service, stop_service=stop_upgrade_service, set_stage=upgrade_stage)
+                start_service=start_upgrade_service, stop_service=stop_upgrade_service, set_stage=upgrade_stage,
+                baseline_schema=upgrade_schemas[0], target_schema=upgrade_schemas[1])
             result["status"] = "passed"
             return result
         setup_stage = "graceful-stop"

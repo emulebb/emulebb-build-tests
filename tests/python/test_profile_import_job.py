@@ -118,6 +118,13 @@ def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path,
             assert initial_schema == 150, "update the upgrade fixture for the new schema"
             db.executescript("DROP TABLE profile_compatibility; UPDATE metadata_schema SET schema_version = 149;")
 
+    repair_profile = None
+    if previous and flavor == "stock":
+        # Use an independent source-schema fixture for the rejected-settings
+        # test. The successful import never needs to reopen a restored copy.
+        repair_profile = tmp_path / "repair-profile"
+        shutil.copytree(destination, repair_profile)
+
     config = tmp_path / "import.toml"
     config.write_text(f"""schema_version = 1
 [source]
@@ -178,17 +185,12 @@ target = {json.dumps(str(media))}
         with closing(module.audit.open_profile_snapshot(backup)) as db:
             assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source_schema,)
             assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
-        if previous:
-            restored = tmp_path / "restored"
-            restored.mkdir()
-            for name in (module.RUST_PROFILE_METADATA_FILE, settings):
-                shutil.copyfile(backup / name, restored / name)
-            old = [str(old_binary), "--profile", str(restored)]
-            result = subprocess.run(old + ["settings", "get", "network.nickname"],
-                                    capture_output=True, text=True, timeout=60, check=True)
-            assert result.stdout.strip() == "Before import"
-            if flavor == "stock":
-                check_startup_after_repair(binary, restored, old, original_settings, schema)
+            assert db.execute("SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings").fetchone() == (
+                "Before import",
+            )
+        if repair_profile is not None:
+            old = [str(old_binary), "--profile", str(repair_profile)]
+            check_startup_after_repair(binary, repair_profile, old, original_settings, schema)
 
 
 def check_startup_after_repair(binary, profile, old, original_settings, schema):

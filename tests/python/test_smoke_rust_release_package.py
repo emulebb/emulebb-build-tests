@@ -214,8 +214,10 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(
         assert (inputs["old_package"], inputs["old_sha256"], inputs["old_revision"]) == (old_zip, old_digest, old_revision)
         assert inputs["replace_program"] is (smoke._replace_windows_program if windows else smoke._replace_linux_program)
         assert inputs["stable_baseline_version"] == ("0.1.0" if stable_baseline else None)
+        assert inputs["stable_baseline_schema"] == (150 if stable_baseline else None)
+        proof = "continuity" if stable_baseline else "upgrade"
         return {"status": "passed", "appVersion": release_version, "appBuild": "release", "appPlatform": "x64",
-                "appChannel": "stable", "appSourceRevision": current_revision}
+                "appChannel": "stable", "appSourceRevision": current_revision, proof: {}}
 
     monkeypatch.setattr(smoke, "_verify_package_manifest", verify)
     monkeypatch.setattr(smoke, "_smoke_portable_upgrade", run)
@@ -228,7 +230,7 @@ def test_portable_upgrade_cli_uses_a_separate_exact_source_receipt(
         "--upgrade-from-windows-zip" if windows else "--upgrade-from-linux-archive", str(old_zip),
         "--upgrade-from-rust-repo", str(old_source),
         "--upgrade-from-sha256", "e" * 64 if wrong_baseline else old_digest,
-        *(["--upgrade-from-stable-version", "0.1.0"] if stable_baseline else []),
+        *(["--upgrade-from-stable-version", "0.1.0", "--upgrade-from-stable-schema", "150"] if stable_baseline else []),
         *([] if windows else ["--linux-libc", "musl"]),
     ])
     if wrong_baseline:

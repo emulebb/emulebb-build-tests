@@ -1,4 +1,4 @@
-"""Exercise a signed package upgrade and restore on the owned Android emulator."""
+"""Exercise a signed package upgrade on the owned Android emulator."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def require_upgrade_pair(baseline: dict, candidate: dict) -> None:
             or baseline["versionCode"] >= candidate["versionCode"]
             or baseline["buildIdentity"]["sourceRevision"] == candidate["buildIdentity"]["sourceRevision"]
             or baseline["apk"]["sha256"] == candidate["apk"]["sha256"]
-            or baseline["buildIdentity"]["channel"] != "nightly"
+            or baseline["buildIdentity"]["channel"] not in {"nightly", "stable"}
             or candidate["buildIdentity"]["channel"] not in {"nightly", "stable"}):
         raise RuntimeError("Android upgrade requires one older and one newer production-signed APK")
 
@@ -99,28 +99,6 @@ def _backup_dir(guest: OwnedAndroidSnapshot) -> str | None:
     return paths[0]
 
 
-def _restore_profile(guest: OwnedAndroidSnapshot, directory: Path) -> None:
-    """Apply the retained migration backup after the emulator restored the previous APK."""
-    shell = guest.shell
-    if any((directory / (DATABASE + suffix)).exists() for suffix in ("-wal", "-shm")):
-        raise RuntimeError("Android migration backup must contain a standalone database")
-    for name in (DATABASE, BOOTSTRAP):
-        path = f"{PROFILE}/{name}"
-        owner = shell("stat", "-c", "%u:%g", path)
-        if re.fullmatch(r"1[0-9]{4}:1[0-9]{4}", owner) is None:
-            raise RuntimeError("Android rollback target is outside the owned application profile")
-        temporary = f"{PROFILE}/.restore-{uuid4().hex}"
-        guest.command(*PREFIX, "push", str(directory / name), temporary, timeout=60)
-        shell("chmod", "600", temporary)
-        shell("chown", owner, temporary)
-        shell("mv", "-f", temporary, path)
-        shell("restorecon", path)
-        with (directory / name).open("rb") as stream:
-            if guest_sha256(guest.command, path) != hashlib.file_digest(stream, "sha256").hexdigest():
-                raise RuntimeError("Android rollback did not apply the exact migration backup bytes")
-    shell("rm", "-f", *(f"{PROFILE}/{DATABASE}{suffix}" for suffix in ("-wal", "-shm", "-journal")))
-
-
 def _piece_hashes(guest: OwnedAndroidSnapshot, directory: str, verified_bytes: int) -> dict[str, str]:
     root = PurePosixPath(directory)
     allowed = (PRIVATE, f"/data/data/{APPLICATION_ID}/files",
@@ -145,8 +123,8 @@ def _piece_hashes(guest: OwnedAndroidSnapshot, directory: str, verified_bytes: i
 
 def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: int, api_key: str,
                             report_dir: Path, peer: dict, adb: str, child: dict, rust_source: Path,
-                            start_service, stop_service, set_stage) -> dict:
-    """Migrate an actual partial download, manually restore the old profile, then resume on the new APK."""
+                            start_service, stop_service, set_stage, baseline_schema: int, target_schema: int) -> dict:
+    """Replace the installed APK and resume a verified partial on the unchanged profile."""
     from .android_emulator import _app_identity
 
     require_upgrade_pair(baseline, candidate)
@@ -307,8 +285,8 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     old_state = _capture_profile(guest, PROFILE, old_files)
     old_bootstrap = _bootstrap(old_files, baseline["versionCode"])
     pieces = _piece_hashes(guest, temporary, before["verifiedBytes"])
-    if old_state[0] != 147 or old_state[2]["network"]["nickname"] != NICKNAME or _backup_dir(guest) is not None:
-        raise RuntimeError("Android baseline did not leave the selected schema-147 profile")
+    if old_state[0] != baseline_schema or old_state[2]["network"]["nickname"] != NICKNAME or _backup_dir(guest) is not None:
+        raise RuntimeError("Android baseline did not leave the selected pristine profile schema")
 
     def retained():
         if (download_status(job, file_hash, TRANSFER_BYTES) != before
@@ -317,9 +295,6 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         if deliver(history_job, history_hash, history_size, digests[history_name]) != history:
             raise RuntimeError("Android update changed completed transfer history")
 
-    set_stage("save")
-    guest.shell("sync")
-    guest.snapshot("save")
     set_stage("install")
     guest.install(candidate, replace=True)
     set_stage("candidate-start")
@@ -351,36 +326,25 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         if guest.shell("sh", "-c", shlex.quote(script)) != "busy":
             raise RuntimeError("Android settings writer did not prove exclusive live profile ownership")
     stop_service()
-    set_stage("backup")
-    backup = _backup_dir(guest)
-    if backup is None:
-        raise RuntimeError("Android update did not create a migration backup")
-    backup_files, current_files = fixtures / "backup", fixtures / "candidate"
-    set_stage("backup-readback")
-    backup_state = _capture_profile(guest, backup, backup_files)
+    set_stage("candidate-readback")
+    current_files = fixtures / "candidate"
     target = _capture_profile(guest, PROFILE, current_files)
-    if backup_state != old_state or target[0] <= old_state[0] or target[1:] != old_state[1:]:
-        raise RuntimeError("Android migration backup or preserved profile identity differs")
-    set_stage("backup-bootstrap")
-    _verify_migration_bootstrap(old_files, backup_files, current_files, old_bootstrap, candidate["versionCode"])
+    if target[0] != target_schema or target[1:] != old_state[1:]:
+        raise RuntimeError("Android candidate did not preserve the selected schema, identity and settings")
+    backup = _backup_dir(guest)
+    migrated = baseline_schema != target_schema
+    if migrated:
+        if backup is None:
+            raise RuntimeError("Android update did not create a migration backup")
+        backup_files = fixtures / "backup"
+        if _capture_profile(guest, backup, backup_files) != old_state:
+            raise RuntimeError("Android migration backup differs from the original profile")
+        _verify_migration_bootstrap(old_files, backup_files, current_files, old_bootstrap, candidate["versionCode"])
+    elif (backup is not None
+          or guest.shell("find", PROFILE, "-maxdepth", "1", "-name", ".emulebb-profile-upgrade.json")
+          or _bootstrap(current_files, candidate["versionCode"]) != old_bootstrap):
+        raise RuntimeError("Same-schema Android update changed bootstrap settings or created migration state")
 
-    guest.restore(baseline, set_stage)
-    set_stage("restore-forward")
-    command(*PREFIX, "forward", "tcp:" + str(port), "tcp:20017")
-    set_stage("restore-profile")
-    _restore_profile(guest, backup_files)
-    set_stage("restore-start")
-    start_service()
-    set_stage("restore-readback")
-    identify(baseline)
-    retained()
-    stop_service()
-    restored = fixtures / "restored"
-    if _capture_profile(guest, PROFILE, restored) != old_state or _bootstrap(restored, baseline["versionCode"]) != old_bootstrap:
-        raise RuntimeError("The old Android APK could not reopen the restored profile")
-
-    set_stage("resume-install")
-    guest.install(candidate, replace=True)
     set_stage("resume-start")
     start_service()
     set_stage("resume-identity")
@@ -402,12 +366,11 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         set_stage("resume-peer-shutdown")
     set_stage("resume-shutdown")
     stop_service()
-    set_stage("cleanup")
-    guest.snapshot("delete")
-    return {"schema": "emulebb.android.apk-profile-upgrade/1", "status": "passed", "baselineSchema": old_state[0],
+    return {"schema": "emulebb.android.apk-profile-upgrade/2", "status": "passed", "baselineSchema": old_state[0],
             "targetSchema": target[0], "baselineApkSha256": baseline["apk"]["sha256"],
             "candidateApkSha256": candidate["apk"]["sha256"], "signerSha256": candidate["signerSha256"],
             "baselineVersionCode": baseline["versionCode"], "candidateVersionCode": candidate["versionCode"],
-            "backupVerified": True, "manualRestore": True, "sameProfile": True, "bootstrapPreserved": True,
+            **({"backupVerified": True} if migrated else {"migrationBackupAbsent": True}),
+            "sameProfile": True, "bootstrapPreserved": True,
             "exclusiveProfileOwner": True, "verifiedPartialBytesPreserved": True, "targetDefaults": list(DEFAULTS),
             "completedHistory": history, "verifiedPartial": before, "delivered": delivered, "gracefulShutdown": True}
