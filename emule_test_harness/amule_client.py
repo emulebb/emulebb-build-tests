@@ -108,8 +108,9 @@ IsClientCryptLayerRequired=0
 CryptoPaddingLenght=254
 """
     write_private_text(config_dir / "amule.conf", config)
-    # The monolithic 3.0.1 reference blocks startup on an unseen version.
-    (config_dir / "lastversion").write_text("3.0.1\n", encoding="utf-8")
+    # Official development builds identify themselves as GIT. The monolithic
+    # GUI shows a modal notice before networking for any version absent here.
+    (config_dir / "lastversion").write_text("GIT\n3.0.1\n", encoding="utf-8")
     shared_path = "".join(f"{path.resolve()}\n" for path in (shared_dir, *additional_shared_dirs))
     for name in ("shareddir.dat", "shareddir-explicit.dat"):
         (config_dir / name).write_text(shared_path, encoding="utf-8", newline="\n")
