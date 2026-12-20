@@ -64,7 +64,6 @@ WEBUI_TITLE = "eMuleBB WebUI"
 TRANSFER_FILE_NAME = "eMuleBB.Native.Package.Transfer.bin"
 TRANSFER_SIZE_BYTES = 12 * 1024 * 1024
 PARTIAL_DOWNLOAD_LIMIT_BYTES_PER_SECOND = 512 * 1024
-STABLE_CONTINUITY_SCHEMAS = {"0.1.0": 150}
 PARALLEL_DOWNLOAD_COUNT = 16
 PARALLEL_PAYLOAD_BYTES = 4 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT_BYTES_PER_SECOND = 64 * 1024
@@ -1817,11 +1816,15 @@ def _smoke_portable_upgrade(
     replace_program: Callable[[Path, Path], Path],
     record_stage: Callable[[str], None] = lambda _: None,
     p2p_ip: str | None = None,
-    stable_baseline_version: str | None = None,
+    stable_baseline_version: str | None = None, stable_baseline_schema: int | None = None,
 ) -> dict:
     """Verify migration recovery or same-schema continuity with a real partial download."""
-    continuity = stable_baseline_version is not None
-    expected_source_schema = STABLE_CONTINUITY_SCHEMAS[stable_baseline_version] if continuity else 147
+    expected_source_schema = stable_baseline_schema if stable_baseline_version is not None else 147
+    schema_source = (rust_repo / "crates/emulebb-metadata/src/schema.rs").read_text(encoding="utf-8")
+    schema = re.search(r"^pub const SCHEMA_VERSION: i64 = (\d+);$", schema_source, re.MULTILINE)
+    if schema is None or expected_source_schema is None or int(schema[1]) < expected_source_schema:
+        raise RuntimeError("Selected source schema does not support the profile baseline")
+    continuity = int(schema[1]) == expected_source_schema
     reserved: set[int] = set()
     p2p_ip = p2p_ip or _local_p2p_ip()
     endpoint = _reserve_runtime_server_endpoint(reserved, p2p_ip)
@@ -1884,9 +1887,9 @@ def _smoke_portable_upgrade(
         record_stage("baseline-start")
         old_process, raw_baseline = launch(binary, receiver, dst, readiness_stage="baseline-readiness")
         record_stage("baseline-identity")
-        baseline = {"version": stable_baseline_version if continuity else raw_baseline.get("version"),
+        baseline = {"version": stable_baseline_version or raw_baseline.get("version"),
                     "build": "release", "platform": "x64",
-                    "channel": "stable" if continuity else "nightly", "sourceRevision": old_revision}
+                    "channel": "stable" if stable_baseline_version else "nightly", "sourceRevision": old_revision}
         _app_metadata(raw_baseline, baseline)
         _verify_cli_identity(binary, baseline)
         record_stage("candidate-seeder-connect")
@@ -1927,6 +1930,8 @@ def _smoke_portable_upgrade(
         target_schema, backup = _verify_portable_profile_transition(
             receiver, bootstrap_bytes, (source_schema, profile_id, source_overrides), continuity=continuity,
         )
+        if target_schema != int(schema[1]):
+            raise RuntimeError("The installed candidate schema differs from its pinned source")
         record_stage("candidate-partial")
         after = _verify_upgrade_partial(dst, job, ed2k_hash, partial, before)
         if _verify_stored_partial(transfer_temp, job, partial, after) != partial_storage:
@@ -1949,7 +1954,7 @@ def _smoke_portable_upgrade(
         record_stage("candidate-ownership")
         ownership = _reject_offline_profile_writers(binary, receiver, dst, temp_root)
 
-        if backup is not None:
+        if backup is not None and stable_baseline_version is None:
             _graceful_shutdown(dst, new_process)
 
             # Restore before resuming so the old database still refers to the
@@ -2011,7 +2016,7 @@ def _smoke_portable_upgrade(
     record_stage("complete")
     proof_name = "continuity" if continuity else "upgrade"
     mode_evidence = {"migrationBackupAbsent": True} if continuity else {
-        "backupBeforeMigration": True, "manualRestore": True,
+        "backupBeforeMigration": True, **({"manualRestore": True} if stable_baseline_version is None else {}),
     }
     return {**app, "status": "passed", proof_name: {
         "baseline": {**baseline, "assetSha256": old_sha256, "schema": source_schema},
@@ -2604,8 +2609,9 @@ def main() -> int:
                         help="Run the Linux x64 musl upgrade witness with the published schema-147 archive.")
     parser.add_argument("--upgrade-from-sha256", help="Independently pinned SHA-256 of the baseline package.")
     parser.add_argument("--upgrade-from-rust-repo", type=Path, help="Clean Rust checkout from the baseline package.")
-    parser.add_argument("--upgrade-from-stable-version", choices=STABLE_CONTINUITY_SCHEMAS,
-                        help="Prove same-schema continuity from this published Stable version.")
+    parser.add_argument("--upgrade-from-stable-version",
+                        help="Use this published Stable version as the profile baseline.")
+    parser.add_argument("--upgrade-from-stable-schema", type=int)
     parser.add_argument("--portable-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
     parser.add_argument("--local-portable-single-transfer", action="store_true",
@@ -2636,6 +2642,11 @@ def main() -> int:
     old_source = args.upgrade_from_rust_repo
     old_sha256 = args.upgrade_from_sha256
     stable_baseline_version = args.upgrade_from_stable_version
+    stable_baseline_schema = args.upgrade_from_stable_schema
+    if (stable_baseline_schema is not None and not stable_baseline_version
+            or stable_baseline_version and (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", stable_baseline_version)
+                                            or stable_baseline_schema is None or stable_baseline_schema <= 0)):
+        parser.error("Select an exact numbered Stable baseline version and schema together")
     upgrade = any(value is not None for value in (old_package, old_source, old_sha256, stable_baseline_version))
     if upgrade:
         expected_target_os = "windows" if windows_upgrade else "linux"
@@ -2845,7 +2856,7 @@ def main() -> int:
                         asset, child, rust_repo=args.rust_repo.resolve(), expected_identity=expected_identity,
                         old_package=old_package, old_sha256=old_sha256, old_source=old_source, old_revision=old_revision,
                         replace_program=_replace_windows_program if windows_upgrade else _replace_linux_program,
-                        stable_baseline_version=stable_baseline_version,
+                        stable_baseline_version=stable_baseline_version, stable_baseline_schema=stable_baseline_schema,
                     )
                 elif universal2:
                     result = smoke(asset, child, expected_identity=expected_identity)
@@ -2917,7 +2928,7 @@ def main() -> int:
               or (_native_windows_10_x86(windows_host) if windows_x86
                   else (native_arch, native_os) == (arch, args.target_os)))
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
-    proof_name = "continuity" if stable_baseline_version else "upgrade"
+    proof_name = "continuity" if upgrade and "continuity" in reports[0] else "upgrade"
     schema = f"emulebb.rust.{args.target_os}-profile-{proof_name}/1" if upgrade else "emulebb.rust.package-smoke/3"
     if args.local_portable_single_transfer:
         schema = "emulebb.rust.portable-single-transfer/1"

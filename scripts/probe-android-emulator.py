@@ -34,6 +34,8 @@ def main() -> None:
     parser.add_argument("--upgrade-baseline-source-sha")
     parser.add_argument("--upgrade-baseline-manifest-sha256")
     parser.add_argument("--upgrade-baseline-manifest-name")
+    parser.add_argument("--upgrade-baseline-schema", type=int)
+    parser.add_argument("--upgrade-target-schema", type=int)
     arguments = parser.parse_args()
     print(probe_guest(**vars(arguments)))
 
