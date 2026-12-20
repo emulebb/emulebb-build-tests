@@ -25,6 +25,39 @@ def test_freebsd_native_progress_is_optional_bounded_and_never_a_verdict(target,
     assert "private/path" not in json.dumps(receipt)
 
 
+@pytest.mark.parametrize(("line", "expected"), [
+    (b"authenticated REST and WebUI verified, starting direct transfer", "direct"),
+    (b"retained direct transfer verified, starting parallel sources", "parallel"),
+    (b"8/16 parallel sources ready", "sources-8"),
+    (b"12/16 parallel fixtures published and jobs created", "published-12"),
+    (b"16/16 parallel jobs started", "started-16"),
+    (b"17/16 parallel jobs started", None),
+    (b"4/16 parallel jobs started /private/path", None),
+])
+def test_freebsd_stalled_transfer_exposes_only_bounded_smoke_milestones(line, expected):
+    phase = b"EMULEBB_FREEBSD_ARM64_RUNTIME_PROGRESS transfer\r\n"
+    logs = b"packageLifecycle: " + line + b"\r\nparallelTransfer: /private/path\r\n"
+    receipt = portable.read_serial_evidence("freebsd-arm64-native", phase + logs)
+    assert receipt.get("guestTransferMilestone") == expected
+    assert receipt["guestProgressPhase"] == "transfer" and receipt["guestExit"] is None
+    assert "private" not in json.dumps(receipt)
+    assert "guestTransferMilestone" not in portable.read_serial_evidence("freebsd-arm64-native", logs + phase)
+    assert "guestTransferMilestone" not in portable.read_serial_evidence(
+        "freebsd-arm64-native", phase + logs + b"EMULEBB_FREEBSD_ARM64_RUNTIME_PROGRESS remove\n")
+
+
+def test_freebsd_transfer_diagnostics_keep_the_last_recognized_checkpoint():
+    receipt = portable.read_serial_evidence(
+        "freebsd-arm64-native",
+        b"EMULEBB_FREEBSD_ARM64_RUNTIME_PROGRESS transfer\n"
+        b"packageLifecycle: 16/16 parallel sources ready\n"
+        b"packageLifecycle: 4/16 parallel fixtures published and jobs created\n"
+        b"packageLifecycle: 5/16 parallel jobs started\n",
+    )
+    assert receipt["guestTransferMilestone"] == "published-4"
+    assert receipt["guestReport"] is None and receipt["shutdownMarker"] is False
+
+
 def test_ibm_z_systemd_poweroff_and_checksummed_result():
     raw = json.dumps({"status": "passed", "platform": "linux-s390x-gnu"}).encode()
     digest = hashlib.sha256(raw).hexdigest().encode()
