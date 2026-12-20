@@ -9,6 +9,14 @@ import sys
 import time
 from pathlib import Path
 
+# wxWidgets 3.3.4 wx/defs.h and official aMule 34813928 MenuIDs.h and SearchDlg.cpp.
+# Both menu commands and dynamically created search pages share this base.
+WX_ID_HIGHEST = 6000
+MP_DETAIL = WX_ID_HIGHEST + 2
+MP_SHOWLIST = WX_ID_HIGHEST + 5
+MP_METINFO = WX_ID_HIGHEST + 42
+ID_SEARCHLISTCTRL = WX_ID_HIGHEST + 667
+
 
 def browse_rust_shares(
     *, process_id: int, peer_name: str, anchor_name: str, file_name: str,
@@ -137,22 +145,19 @@ def _read_native_browse(*, process_id, peer_name, anchor_name, file_name, timeou
     # the model; their native Details dialogs surface them as real static text.
     switch_page(10347)  # Searches
     notebook = wait("search notebook", lambda: by_id(main, 10024))
-    # SearchDlg.cpp creates CSearchListCtrl with wxID_HIGHEST + 667.
-    result_id = 6666
-    if any(w.control_id() == result_id for w in notebook.descendants()):
+    if any(w.control_id() == ID_SEARCHLISTCTRL for w in notebook.descendants()):
         raise RuntimeError("Isolated aMule already has a search result before View Files")
     switch_page(10348)  # Transfers
     anchor = wait("isolated download anchor list", lambda: body_by_id(main, 10028))
-    # src/include/common/MenuIDs.h at 34813928 (wxID_HIGHEST=5999).
-    row_command(anchor, 6041)  # MP_METINFO
+    row_command(anchor, MP_METINFO)
     check_details("File Details", 10033, 5100, anchor_name)
     anchor.click(coords=(25, 8))
     peers = wait("anchor's source list", lambda: body_by_id(main, 10031))
-    row_command(peers, 6001)  # MP_DETAIL
+    row_command(peers, MP_DETAIL)
     check_details("Client Details", 10091, 10112, peer_name)
-    row_command(peers, 6004)  # MP_SHOWLIST
+    row_command(peers, MP_SHOWLIST)
     switch_page(10347)  # Searches
-    result = wait("new peer browse result list", lambda: body_by_id(notebook, result_id))
+    result = wait("new peer browse result list", lambda: body_by_id(notebook, ID_SEARCHLISTCTRL))
 
     tab = TabControlWrapper(notebook.element_info)
 
