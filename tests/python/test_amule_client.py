@@ -9,7 +9,36 @@ from unittest.mock import Mock
 
 import pytest
 
-from emule_test_harness import amule_client
+from emule_test_harness import amule_browse_ui, amule_client
+
+
+def test_browse_data_view_chooses_only_the_visible_row_pane() -> None:
+    def pane(width, height, visible=True):
+        window = Mock()
+        window.rectangle.return_value.width.return_value = width
+        window.rectangle.return_value.height.return_value = height
+        window.is_visible.return_value = visible
+        return window
+
+    control = pane(800, 360)
+    header, scrollbar, body = pane(780, 26), pane(16, 340), pane(780, 320)
+    control.children.return_value = [scrollbar, header, pane(800, 360, visible=False)]
+    assert amule_browse_ui._data_view_body(control) is None
+    control.children.return_value.append(body)
+    assert amule_browse_ui._data_view_body(control) is body
+    control.children.return_value.append(pane(780, 320))
+    with pytest.raises(RuntimeError, match="Ambiguous"):
+        amule_browse_ui._data_view_body(control)
+
+
+def test_browse_requires_finished_unfiltered_count_for_exact_peer() -> None:
+    peer = "peer.name (test)"
+    for label in ("peerXname (test) (9964)", f"{peer} (9964...)", f"{peer} (1/9964)", f"{peer} (Failed)"):
+        assert amule_browse_ui._finished_count(label, peer, 9964) is None
+    with pytest.raises(RuntimeError, match="expected 9964"):
+        amule_browse_ui._finished_count(f"{peer} (9963)", peer, 9964)
+    assert amule_browse_ui._finished_count(f"{peer} (9964)", peer, 9964) == 9964
+    assert amule_browse_ui._finished_count(f"{peer} (2)", peer, None) == 2
 
 
 @pytest.mark.parametrize("allow_browse", [False, True])
@@ -42,7 +71,7 @@ def test_configure_profile_writes_isolated_daemon_settings(tmp_path: Path, allow
     assert "ConnectToKad=0" in text
     assert "ConnectToED2K=1" in text
     assert "NewVersionCheck=0" in text
-    assert (config_dir / "lastversion").read_text(encoding="utf-8").splitlines() == ["3.0.1"]
+    assert (config_dir / "lastversion").read_text(encoding="utf-8").splitlines() == ["GIT", "3.0.1"]
     assert f"SeeShare={0 if allow_browse else 2}" in text
     assert f"CreateSparseFiles={int(not allow_browse)}\n" in text
     assert f"FileBufferSizePref={0 if allow_browse else 16}\n" in text
