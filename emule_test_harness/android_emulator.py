@@ -729,6 +729,13 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             value["tls"] = _run_tls_payload(command, payload, adb=adb, child=child, report_dir=report_dir, progress=value["tlsProgress"])
         if apk_payload is not None:
             from .android_apk_lifecycle import exercise
+            if universal_api28 and not older_apk and not upgrade and apk_payload.get("origin") == "github-actions":
+                # Keep this disposable AVD awake between slow UI operations. The lifecycle
+                # still has to request sleep explicitly and prove screen-off and deep idle.
+                settings = ("-s", "emulator-5554", "shell", "settings")
+                command(*settings, "put", "system", "screen_off_timeout", "3600000")
+                if command(*settings, "get", "system", "screen_off_timeout") != "3600000":
+                    raise RuntimeError("Owned Android emulator did not retain the interactive display timeout")
             if apk34_rollback_preflight:
                 from .android_apk_rollback import probe_rollback_snapshot
 
