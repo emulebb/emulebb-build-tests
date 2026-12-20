@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import sqlite3
+import urllib.error
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -122,6 +123,17 @@ def test_category_failure_exposes_stage_without_private_exception_text(stage, er
         "errorKind": error_kind, "gracefulTeardown": True,
     }
     assert "synthetic-private" not in str(failure)
+
+
+def test_category_request_failure_exposes_only_stage_and_status() -> None:
+    module = load_module()
+    error = urllib.error.HTTPError("https://example.invalid/private", 503, "private", {}, None)
+    failure = module.CategoryPersistenceError("read-stopped-download-parts", error, graceful=True)
+    assert failure.evidence == {
+        "status": "failed", "stage": "read-stopped-download-parts",
+        "errorKind": "io", "gracefulTeardown": True, "httpStatus": 503,
+    }
+    assert "private" not in str(failure)
 
 
 def test_category_filename_failure_keeps_share_witness() -> None:
