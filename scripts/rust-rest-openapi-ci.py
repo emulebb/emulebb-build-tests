@@ -476,6 +476,10 @@ class CategoryPersistenceError(RuntimeError):
             ),
             "gracefulTeardown": graceful,
         }
+        # HTTPError also inherits OSError. A numeric response code distinguishes
+        # a rejected request from local I/O without retaining the URL or body.
+        if isinstance(error, urllib.error.HTTPError) and 100 <= error.code <= 599:
+            self.evidence["httpStatus"] = error.code
         if filename_witness is not None:
             self.evidence["reenabledFilenameFailure"] = filename_witness
         super().__init__("Category persistence proof failed")
@@ -778,14 +782,16 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         report["searchDiagnosticCapture"] = {"status": "passed", "canonicalSummaries": True,
                                              "bundleSchema": bundle["schema"]}
 
-        stage = "category-and-job-contract"
+        stage = "start-category-network"
         # WHY: allocation is owned by the bounded network scheduler. Start its
         # loopback-only runtime before asking this fixture to prove storage;
         # a fully disabled profile records intent without running that worker.
         request("POST", "/api/v1/servers/operations/connect")
+        stage = "verify-fresh-categories"
         if categories():
             raise RuntimeError("Fresh profile exposed a synthetic category")
 
+        stage = "create-category-with-directories"
         first = request("POST", "/api/v1/categories", body={
             "name": "Alpha", "tempDir": str(temp_override),
             "destinationDir": str(destination), "comment": "First category",
@@ -793,12 +799,15 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         require_category(first, name="Alpha",
                          temp_dir=str(temp_override), destination_dir=str(destination),
                          comment="First category")
+        stage = "create-category-with-defaults"
         second = request("POST", "/api/v1/categories", body={"name": "Second-2", "comment": "Keep"})
         require_category(second, name="Second-2",
                          temp_dir=None, destination_dir=None, comment="Keep")
+        stage = "read-category-case-alias"
         require_category(request("GET", "/api/v1/categories/alpha"), name="Alpha",
                          temp_dir=str(temp_override), destination_dir=str(destination),
                          comment="First category")
+        stage = "reject-duplicate-category"
         try:
             request("POST", "/api/v1/categories", body={"name": "ALPHA"})
         except urllib.error.HTTPError as error:
@@ -807,6 +816,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError(f"Category name collision returned {error.code}: {payload}") from error
         else:
             raise RuntimeError("ASCII case-insensitive duplicate category name was accepted")
+        stage = "reject-invalid-category-names"
         for invalid_name in (" Alpha", "Alpha Beta", "Alpha.Beta", "Alpha_Beta", "-Alpha", "é", "Alpha\n", "A" * 65):
             try:
                 request("POST", "/api/v1/categories", body={"name": invalid_name})
@@ -816,44 +826,59 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             else:
                 raise RuntimeError(f"Invalid category name was accepted: {invalid_name!r}")
 
+        stage = "edit-category-comment"
         patched = request("PATCH", "/api/v1/categories/ALPHA", body={"comment": "Edited"})
         require_category(patched, name="Alpha",
                          temp_dir=str(temp_override), destination_dir=str(destination),
                          comment="Edited")
+        stage = "clear-category-temp-directory"
         patched = request("PATCH", "/api/v1/categories/alpha", body={"tempDir": None})
         require_category(patched, name="Alpha",
                          temp_dir=None, destination_dir=str(destination), comment="Edited")
+        stage = "restore-category-temp-directory"
         patched = request("PATCH", "/api/v1/categories/Alpha", body={"tempDir": str(temp_override)})
         require_category(patched, name="Alpha",
                          temp_dir=str(temp_override), destination_dir=str(destination), comment="Edited")
 
+        stage = "create-download-with-category-directories"
         job_ids.append(add_download(hashes[0], "Alpha.bin", category="alpha"))
+        stage = "create-download-with-category-defaults"
         job_ids.append(add_download(hashes[1], "Beta.bin", category="second-2"))
+        stage = "create-download-without-category"
         job_ids.append(add_download(hashes[2], "Gamma.bin"))
+        stage = "verify-download-identities"
         if len(set(job_ids)) != 3 or list(map(int, job_ids)) != sorted(map(int, job_ids)):
             raise RuntimeError("Distinct downloads did not receive ordered job IDs")
+        stage = "verify-initial-category-assignments"
         if assignments() != ["Alpha", "Second-2", None]:
             raise RuntimeError("Download category assignment differs before deletion")
+        stage = "filter-downloads-by-category"
         filtered = download_page("/api/v1/downloads?view=all&category=ALPHA")
         if [row["id"] for row in filtered] != [job_ids[0]] or filtered[0]["hash"] != hashes[0]:
             raise RuntimeError("Case-insensitive category filter did not select the assigned job")
+        stage = "verify-download-order"
         all_rows = download_page("/api/v1/downloads?view=all&limit=3")
         if [row["id"] for row in all_rows] != list(reversed(job_ids)):
             raise RuntimeError("Thin download page did not retain descending job identity")
+        stage = "verify-snapshot-download-counts"
         counts = request("GET", "/api/v1/snapshot")["downloads"]
         if counts != {"unfinished": 3, "completed": 0}:
             raise RuntimeError(f"Download snapshot counts differ: {counts}")
+        stage = "read-first-download-page"
         first_page = validated_read("/api/v1/downloads?view=all&limit=1", "/downloads")
         if ([row["id"] for row in first_page["data"]] != [job_ids[2]]
                 or first_page["meta"]["hasMore"] is not True or not first_page["meta"]["nextCursor"]):
             raise RuntimeError("First bounded download page did not expose its continuation")
         query = urllib.parse.urlencode({"view": "all", "limit": 1,
                                         "cursor": first_page["meta"]["nextCursor"]})
+        stage = "continue-download-page"
         second_page = validated_read(f"/api/v1/downloads?{query}", "/downloads")
         if [row["id"] for row in second_page["data"]] != [job_ids[1]]:
             raise RuntimeError("Download cursor repeated or skipped the next job")
+        stage = "read-stopped-download-detail"
         validated_read(f"/api/v1/downloads/{job_ids[0]}", "/downloads/{id}")
         for resource in ("parts", "sources", "comments"):
+            stage = f"read-stopped-download-{resource}"
             payload = validated_read(f"/api/v1/downloads/{job_ids[0]}/{resource}",
                                      f"/downloads/{{id}}/{resource}")
             expected = [{"index": 0, "start": 0, "end": 4095, "sizeBytes": 4096,
@@ -879,9 +904,11 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Source-less start lost its reserved plan or materialized storage")
         if download_action("stop", job_ids[0]) != "accepted":
             raise RuntimeError("Started download was not stopped")
+        stage = "assign-download-category"
         request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": "ALPHA"})
         if assignments() != ["Alpha", "Second-2", "Alpha"]:
             raise RuntimeError("Download category patch did not return canonical saved spelling")
+        stage = "read-first-category-download-page"
         category_page_path = "/api/v1/downloads?view=all&category=alpha&limit=1"
         first_category_page = validated_read(
             "/api/v1/downloads?view=all&category=ALPHA&limit=1", "/downloads"
@@ -891,9 +918,11 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 or [row["id"] for row in first_category_page["data"]] != [job_ids[2]]):
             raise RuntimeError("Filtered download page did not return its continuation")
         category_continuation = category_page_path + "&" + urllib.parse.urlencode({"cursor": category_cursor})
+        stage = "continue-category-download-page"
         next_category_page = validated_read(category_continuation, "/downloads")
         if [row["id"] for row in next_category_page["data"]] != [job_ids[0]]:
             raise RuntimeError("Category continuation did not accept an ASCII case alias")
+        stage = "clear-download-category"
         request("PATCH", f"/api/v1/downloads/{job_ids[2]}", body={"category": None})
         if assignments() != ["Alpha", "Second-2", None]:
             raise RuntimeError("Null download category patch did not clear assignment")
@@ -1011,9 +1040,11 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         if not all(value is not None and upload_started_at <= value <= int(time.time()) for value in first_timestamps):
             raise RuntimeError("Upload request/actual-upload timestamps are not Unix seconds")
 
+        stage = "delete-assigned-category"
         request("DELETE", "/api/v1/categories/ALPHA")
         if assignments() != [None, "Second-2", None]:
             raise RuntimeError("Category deletion did not clear only matching assignments")
+        stage = "verify-deleted-category-cursor"
         if validated_read(category_page_path, "/downloads")["data"]:
             raise RuntimeError("Missing category first page returned unrelated downloads")
         require_invalid_download_cursor(category_continuation)
@@ -1030,7 +1061,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 return survivor
             return None
 
+        stage = "wait-for-category-share-withdrawal"
         wait_until("category share withdrawal and independent copy", remaining(), category_share_withdrawal)
+        stage = "verify-copyless-library-metadata"
         library_request("PATCH", f"/api/v1/library/files/{only_hash}", "/library/files/{hash}", 204,
                         {"uploadPriority": "release", "comment": "Retained local note", "rating": 4})
         local_metadata = library_request("GET", f"/api/v1/library/files/{only_hash}", "/library/files/{hash}", 200)
