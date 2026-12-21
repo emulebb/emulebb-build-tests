@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -930,6 +931,17 @@ def launch_server(
     admin_base_url = f"http://127.0.0.1:{admin_port}"
     try:
         health = wait_for_admin_health(admin_base_url, process, health_timeout_seconds)
+        if windows_host:
+            # WSL can forward the admin loopback port even when Windows cannot
+            # reach the peer listener at the selected client address.
+            try:
+                with socket.create_connection((client_address, ed2k_port), timeout=3):
+                    pass
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Windows cannot reach the selected eD2K TCP endpoint "
+                    f"{client_address}:{ed2k_port} after admin readiness"
+                ) from exc
     except Exception as exc:
         stop_process(process)
         log_tail = ""

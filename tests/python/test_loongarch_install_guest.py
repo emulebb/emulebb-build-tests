@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from emule_test_harness import loongarch_install_guest as guest
+from emule_test_harness import portable_guest_replay
 from emule_test_harness.portable_guest_replay import Input
 
 
@@ -81,7 +82,10 @@ def test_media_receipt_rejects_unapproved_roles(tmp_path, staged, change):
         guest._admit_media(tmp_path, tmp_path / "installer.iso", _pin(receipt))
 
 
-def test_timeout_quits_guest_and_keeps_exit_diagnostics(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop", ["power-down", "interrupt", "unresponsive-monitor", "host-error"])
+def test_boot_waits_without_a_clock_and_cleans_up_on_interrupt(tmp_path, monkeypatch, stop):
+    calls = []
+
     class Process:
         pid = 123
         returncode = None
@@ -93,23 +97,53 @@ def test_timeout_quits_guest_and_keeps_exit_diagnostics(tmp_path, monkeypatch):
             pass
 
         def wait(self, *, timeout):
-            raise subprocess.TimeoutExpired("qemu", timeout)
+            calls.append(("wait", timeout))
+            assert timeout == 15 and self.returncode == -1
 
         def communicate(self, command, *, timeout):
             assert command == b"quit\n" and timeout == 15
+            calls.append(("quit", timeout))
+            if stop == "unresponsive-monitor":
+                raise subprocess.TimeoutExpired("qemu", timeout)
             self.returncode = 0
+
+        def kill(self):
+            calls.append(("kill", None))
+            self.returncode = -1
 
         def poll(self):
             return self.returncode
 
-    monkeypatch.setattr(guest.subprocess, "Popen", lambda *args, **kwargs: Process())
+    process = Process()
+
+    def pause(seconds):
+        calls.append(("poll", seconds))
+        if stop == "host-error":
+            raise OSError("host interrupted")
+        if stop != "power-down":
+            raise KeyboardInterrupt()
+        if len(calls) == 2:
+            (tmp_path / "install-serial.log").write_bytes(b"Finishing the installation\n[  80.00] reboot: Power down\n")
+            process.returncode = 0
+
+    monkeypatch.setattr(portable_guest_replay, "sleep", pause)
+    monkeypatch.setattr(guest.subprocess, "Popen", lambda *args, **kwargs: process)
     tools = {"qemu": tmp_path / "qemu", "firmware": tmp_path / "firmware.fd"}
-    console, exit_record = guest._boot("install", 11, tools, tmp_path / "disk", tmp_path / "vars", tmp_path)
-    assert json.loads(exit_record)["monitorStop"] is True
-    assert json.loads(exit_record)["qemuExit"] == 0
-    assert json.loads((tmp_path / "install-process.json").read_bytes())["deadlineSeconds"] == 11
-    with pytest.raises(ValueError, match="clean QEMU exit"):
-        guest._phase(console, exit_record, "installer")
+    args = ("install", tools, tmp_path / "disk", tmp_path / "vars", tmp_path)
+    if stop == "power-down":
+        _, exit_record = guest._boot(*args)
+        evidence = json.loads(exit_record)
+        assert evidence["monitorStop"] is False and evidence["qemuExit"] == 0 and evidence["guestPowerDown"]
+        assert calls == [("poll", 1), ("poll", 1)]
+    else:
+        with pytest.raises(OSError if stop == "host-error" else KeyboardInterrupt):
+            guest._boot(*args)
+        expected = [("poll", 1), ("quit", 15)]
+        if stop == "unresponsive-monitor":
+            expected.extend([("kill", None), ("wait", 15)])
+        assert calls == expected
+        assert not (tmp_path / "install-exit.json").exists()
+    assert json.loads((tmp_path / "install-process.json").read_bytes())["deadlineSeconds"] is None
 
 
 def test_run_requires_clean_install_before_boot_and_binds_disk_proof(tmp_path, monkeypatch, staged):
@@ -132,7 +166,7 @@ def test_run_requires_clean_install_before_boot_and_binds_disk_proof(tmp_path, m
     phases = []
     failed_install = True
 
-    def boot(phase, timeout, tools, disk, nvram, output, pinned_media=None):
+    def boot(phase, tools, disk, nvram, output, pinned_media=None):
         phases.append(phase)
         assert (pinned_media == media) if phase == "install" else (pinned_media is None)
         console = install if phase == "install" else first_boot

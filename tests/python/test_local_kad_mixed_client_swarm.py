@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -47,6 +48,28 @@ def test_native_ingress_admission_is_an_explicit_exclusive_case() -> None:
     assert module.parse_args([*base, "--native-ingress-admission"]).native_ingress_admission
     with pytest.raises(SystemExit):
         module.parse_args([*base, "--native-ingress-admission", "--native-firewall-case", "buddy"])
+
+
+@pytest.mark.parametrize("client, operation", [("mfc", "eD2K connect"), ("rust", "Kad start")])
+def test_ingress_transport_preserves_client_and_failure_without_request_data(client, operation):
+    module = load_suite_module()
+    with pytest.raises(RuntimeError, match=rf"^{client} {operation} transport failed \(OS error 10053\)\Z"):
+        with module._ingress_transport(client, operation):
+            raise URLError(OSError(10053, "private request details"))
+
+
+def test_ingress_transport_keeps_http_status_separate_from_socket_errors() -> None:
+    module = load_suite_module()
+    with pytest.raises(RuntimeError, match=r"^mfc Kad start returned HTTP 503\Z"):
+        with module._ingress_transport("mfc", "Kad start"):
+            raise HTTPError("private", 503, "private response", {}, None)
+
+
+def test_ingress_transport_does_not_replace_protocol_errors() -> None:
+    module = load_suite_module()
+    with pytest.raises(ValueError, match="wrong frame"):
+        with module._ingress_transport("rust", "eD2K accept"):
+            raise ValueError("wrong frame")
 
 
 def test_build_participant_specs_uses_stable_client_names() -> None:

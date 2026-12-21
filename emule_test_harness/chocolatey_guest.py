@@ -162,7 +162,7 @@ def qualify(args: argparse.Namespace) -> None:
          "--expected-payload-sha256", payload_sha, "--expected-source-sha", data["sourceSha"],
          "--platform", arch, "--release-dir", release_dir, "--release-version", version,
          "--rust-repo", args.rust_repo.resolve(strict=True), "--report-path", args.report_path],
-        env=env, timeout=3600, check=True,
+        env=env, check=True,
     )
     report = json.loads(args.report_path.read_bytes())
     expected = {"schema": "emulebb.rust.chocolatey-smoke/1", "status": "passed", "phase": "complete",

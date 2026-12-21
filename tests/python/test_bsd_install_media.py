@@ -400,9 +400,9 @@ def test_openbsd_sealed_media_uses_a_git_commit_and_separate_sha256_digests(tmp_
 
 
 @pytest.mark.parametrize(("architecture", "mode", "maximum"), [
-    ("arm64", "source", 20_700),
+    ("arm64", "source", 1_200),
     ("arm64", "compile-probe", 20_100),
-    ("x64", "source", 7_200),
+    ("x64", "source", 1_200),
     ("arm64", "toolchain", 1_200),
     ("arm64", "boot", 240),
 ])
@@ -501,7 +501,7 @@ def test_openbsd_rehearsal_rejects_stale_source_and_bad_event(tmp_path, monkeypa
 
 @pytest.mark.parametrize("case", ["stable", "rehearsal", "above-cap", "hosted", "topic", "other-caller", "schedule",
                                   "wrong-source", "development", "manifest-pin", "inventory-pin", "probe", "replay",
-                                  "local", "x64"])
+                                  "local", "x64", "missing-admission"])
 def test_openbsd_trusted_release_budget_requires_an_exact_stable_source(tmp_path, monkeypatch, stable_openbsd_release, case):
     pytest.importorskip("pycdlib")
     from emule_test_harness.portable_cidata_media import _assemble
@@ -541,8 +541,9 @@ def test_openbsd_trusted_release_budget_requires_an_exact_stable_source(tmp_path
         raise OSError("overlay creation reached")
 
     monkeypatch.setattr(openbsd_installer.subprocess, "run", stop_at_overlay)
-    kwargs = dict(architecture="x64" if case == "x64" else "arm64", deadline_seconds=32_400 + (case == "above-cap"),
-                  toolchain=(pin, receipt), compile_probe=3 if case == "probe" else None, trusted_release_budget=True,
+    kwargs = dict(architecture="x64" if case == "x64" else "arm64", deadline_seconds=1_200 + (case == "above-cap"),
+                  toolchain=(pin, receipt), compile_probe=3 if case == "probe" else None,
+                  trusted_release_budget=case != "missing-admission",
                   local_compile_progress=case == "local")
     if case in ("stable", "rehearsal"):
         with pytest.raises(OSError, match="overlay creation reached"):
@@ -596,8 +597,58 @@ def test_openbsd_arm64_source_build_allocates_the_selected_cpus(tmp_path, monkey
     toolchain = (image, {"sourceInputsSha256": "b" * 64})
     with pytest.raises(OSError, match="captured guest configuration"):
         openbsd_installer.boot_installed_disk(image, image, image, tmp_path, tmp_path, architecture="arm64",
-                                             deadline_seconds=20_100, toolchain=toolchain, compile_probe=probe_jobs,
+                                             deadline_seconds=900, toolchain=toolchain, compile_probe=probe_jobs,
                                              package_cpus=package_cpus)
+
+
+@pytest.mark.parametrize(("architecture", "probe"), [("x64", None), ("arm64", None), ("arm64", 4)])
+def test_openbsd_native_build_owns_its_result_and_then_waits_for_shutdown(tmp_path, monkeypatch, architecture, probe):
+    now = 0
+    base = tmp_path / "base"
+    base.write_bytes(b"immutable")
+    pin = Input(base, hashlib.sha256(base.read_bytes()).hexdigest())
+    receipt = {"sourceInputsSha256": "a" * 64, "inputsSha256": "b" * 64, "sourceBundleSha256": "c" * 64}
+    arm = architecture == "arm64"
+    host = b"aarch64" if arm else b"x86_64"
+    system = b"OpenBSD 8.0 (GENERIC.MP) #1\nEMULEBB_OPENBSD_ONLINE_CPUS 4\nOpenBSD 8.0 arm64\n" if arm else b"OpenBSD 8.0 amd64\n"
+    prompts = iter([b"boot>", b"single user", b"#", system + b"/dev/sd0a on / type ffs\n"])
+
+    def wait(pattern, deadline, **_kwargs):
+        nonlocal now
+        if pattern in (openbsd_installer._TOOLCHAIN_RESULT, openbsd_installer._BUILD_RESULT):
+            assert deadline == (900 if probe else None)
+            if pattern is openbsd_installer._TOOLCHAIN_RESULT:
+                return b"EMULEBB_OPENBSD_TOOLCHAIN_OK 1.98.1 " + host + b"-unknown-openbsd 3.14.7\n"
+            if probe:
+                return b"EMULEBB_OPENBSD_BUILD_FAILED cargo\n"
+            now = 172_800
+            return b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"
+        if now:
+            assert deadline > now
+            return b"The operating system has halted"
+        assert deadline == 900
+        return next(prompts)
+
+    @contextmanager
+    def guest(*_args, **_kwargs):
+        yield SimpleNamespace(raw=b"", serial=SimpleNamespace(sendall=lambda _: None),
+                              process=SimpleNamespace(wait=lambda **_: 0), wait_for_serial=wait)
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
+    monkeypatch.setattr(openbsd_installer, "_start_guest", guest)
+    monkeypatch.setattr(openbsd_installer, "_read_native_return", lambda *_: {"status": "verified"})
+    monkeypatch.setattr(openbsd_installer, "_RETURN_BYTES", 512)
+    monkeypatch.setattr(openbsd_installer.subprocess, "run", lambda *_, **__: None)
+    monkeypatch.setattr(openbsd_installer.subprocess, "check_output", lambda *_, **__: b'{"check-errors": 0}')
+    options = dict(architecture=architecture, deadline_seconds=900, toolchain=(pin, receipt), compile_probe=probe)
+    if probe:
+        with pytest.raises(RuntimeError, match="failed during cargo"):
+            openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, **options)
+    else:
+        result = openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, **options)
+        assert result["guestPowerDown"] and result["nativePackage"]["status"] == "verified"
+    assert list(tmp_path.iterdir()) == [base]
 
 
 def test_openbsd_prebuilt_replay_skips_source_build_on_isolated_guest(tmp_path, monkeypatch):
@@ -689,20 +740,24 @@ def test_openbsd_local_progress_requires_a_full_leased_local_arm64_build(tmp_pat
         )
 
 
-@pytest.mark.parametrize("mode", ["cpu", "artifact", "zero", "malformed", "no-stage", "closed", "default",
-                                  "stale", "repeated", "new-artifact", "old-log"])
-def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["cpu", "artifact", "zero", "malformed", "no-stage", "closed", "probe",
+                                  "stale", "repeated", "new-artifact", "old-log", "package", "exited"])
+def test_openbsd_serial_waits_for_native_result_without_a_compiler_clock(monkeypatch, mode):
     samples = {"cpu": b"0 4 1 1", "artifact": b"1 4 0 0", "zero": b"0 4 0 0", "malformed": b"1 4 1 2",
                "stale": b"1 4 0 0", "repeated": b"1 4 0 0", "new-artifact": b"1 4 0 0",
                "old-log": b"1 900 0 0"}
     marker = b"" if mode == "no-stage" else b"EMULEBB_OPENBSD_BUILD_STARTED\n"
+    if mode == "package":
+        marker += b"EMULEBB_OPENBSD_COMPILE_OK " + b"1" * 64 + b" " + b"2" * 64 + b"\n"
     proof = b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"
     records = [(1, marker + b"EMULEBB_BSD_CARGO_"),
                (2, b"SAMPLE " + samples.get(mode, samples["cpu"]) + b"\r\n")]
     if mode in {"repeated", "new-artifact"}:
         count = b"1" if mode == "repeated" else b"2"
         records.append((300, b"EMULEBB_BSD_CARGO_SAMPLE " + count + b" 4 0 0\n"))
-    timeout = 603 if mode in {"stale", "repeated", "new-artifact"} else 11
+    # Large time jumps exercise long/silent compiles without sleeping. Observations
+    # can describe progress, but lack of rustc samples cannot rule out linking.
+    timeout = 172_800
     events = iter([*records, (timeout, None), (timeout + 1, b"" if mode == "closed" else proof)])
     now = 0
 
@@ -716,23 +771,65 @@ def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkey
     console = object.__new__(openbsd_installer.InstallerConsole)
     console.raw = bytearray()
     console.transcript = BytesIO()
+    console.process = SimpleNamespace(poll=lambda: 1 if mode == "exited" else None)
     console.serial = SimpleNamespace(settimeout=lambda _: None, recv=receive)
     monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
     observe = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
 
     def wait():
-        return console.wait_for_serial(openbsd_installer._BUILD_RESULT, timeout - 1, observe=observe,
-                                       continue_after_deadline=None if mode == "default" else lambda: observe.compiler_progress)
+        return console.wait_for_serial(
+            openbsd_installer._BUILD_RESULT, timeout - 1 if mode in {"probe", "package", "no-stage"} else None,
+            observe=observe,
+        )
 
-    if mode in {"cpu", "artifact", "new-artifact"}:
+    if mode == "exited":
+        with pytest.raises(RuntimeError, match="guest exited"):
+            wait()
+    elif mode not in {"closed", "probe", "package", "no-stage"}:
         assert openbsd_installer._BUILD_RESULT.search(wait())
         assert now == timeout + 1
     elif mode == "closed":
         with pytest.raises(RuntimeError, match="serial connection closed"):
             wait()
     else:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError) as failure:
             wait()
+        expected = "Timed out waiting for the OpenBSD native build result"
+        if mode != "no-stage":
+            stage = "package" if mode == "package" else "compile"
+            expected += f" (last observed stage: {stage})"
+        assert str(failure.value) == expected
+
+
+@pytest.mark.parametrize("prompt", [b"ddb{0}> ", b"db{12}>", b"db> "])
+@pytest.mark.parametrize("buffered", [True, False])
+def test_native_wait_detects_a_guest_stopped_in_the_kernel_debugger(prompt, buffered):
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    panic = b"\r\npanic: private guest diagnostic\r\nStopped at db_enter\r\n"
+    console.raw = bytearray(panic + prompt if buffered else panic[:5])
+    chunks = iter([panic[5:] + prompt[:1], prompt[1:]])
+    console.serial = SimpleNamespace(settimeout=lambda _: None, recv=lambda _: next(chunks))
+    console.transcript = BytesIO()
+    with pytest.raises(RuntimeError, match="^BSD guest entered the kernel debugger after a panic$"):
+        console.wait_for_serial(openbsd_installer._BUILD_RESULT, None)
+
+
+@pytest.mark.parametrize("noise", [b"panic: from compiler test\n", b"db> \n", b"ddb{0}> \n"])
+def test_native_wait_ignores_old_debugger_output_and_isolated_messages(noise):
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    previous = b"panic: earlier input\r\nddb{0}> \r\n"
+    result = b"EMULEBB_OPENBSD_BUILD_FAILED compile\n"
+    console.raw = bytearray(previous + noise + result)
+    assert console.wait_for_serial(openbsd_installer._BUILD_RESULT, None, after=len(previous)).endswith(result)
+
+
+def test_openbsd_serial_deadline_without_observer_distinguishes_build_from_installer():
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    console.raw = bytearray(b"private serial text\n")
+    with pytest.raises(TimeoutError, match="^Timed out waiting for the OpenBSD native build result$"):
+        console.wait_for_serial(openbsd_installer._BUILD_RESULT, 0)
+    with pytest.raises(TimeoutError, match="^OpenBSD installer did not present the expected serial prompt$"):
+        console.wait_for_serial(openbsd_installer._MENU, 0)
 
 
 @pytest.mark.parametrize("upgrade", [False, True])
@@ -795,11 +892,17 @@ def test_openbsd_failure_receipt_keeps_sanitized_compiler_workers(tmp_path):
     ]
 
 
-def test_netbsd_source_build_deadline_matches_the_arm64_workflow():
+def test_netbsd_prompt_allowance_is_independent_of_the_compiler(monkeypatch):
     from emule_test_harness.netbsd_guest_boot import _probe_deadline_limit
 
-    assert _probe_deadline_limit("arm64", True) == 20_100
-    assert _probe_deadline_limit("x64", True) == 7200
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert _probe_deadline_limit(with_scratch=True) == 900
+    assert _probe_deadline_limit(with_scratch=False) == 240
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert _probe_deadline_limit(with_scratch=False) == 900
+
+
+def test_openbsd_cargo_progress_rejects_trailing_paths():
     marker = b"EMULEBB_BSD_CARGO_PROGRESS 125 603 aws-lc-sys"
     assert openbsd_installer._cargo_progress(marker + b"\r\n") == {
         "compilerArtifactEvents": 125, "secondsSinceOutput": 603, "lastStartedCrate": "aws-lc-sys",
@@ -860,7 +963,7 @@ def test_netbsd_arm64_kvm_falls_back_only_on_an_empty_serial_stream(tmp_path, mo
     console = object.__new__(openbsd_installer.InstallerConsole)
     console.raw = bytearray()
     console.serial = serial
-    deadline = netbsd_guest_boot._probe_deadline_limit("arm64", True)
+    deadline = netbsd_guest_boot._probe_deadline_limit(with_scratch=True)
     with (tmp_path / "serial.log").open("wb") as console.transcript:
         if initial_serial:
             trace = netbsd_guest_boot._wait_for_arm64_kvm_login(console, deadline)
@@ -872,8 +975,6 @@ def test_netbsd_arm64_kvm_falls_back_only_on_an_empty_serial_stream(tmp_path, mo
 
     assert isinstance(failure.value.__cause__, TimeoutError)
     assert serial.now == 180
-    # Observed hosted staging and TCG guest durations, with two minutes left for evidence.
-    assert 355 * 60 - 681 - serial.now - 120 >= 11_473
     netbsd_guest_boot._record_failure(tmp_path, failure.value)
     receipt = json.loads((tmp_path / "failure.json").read_bytes())
     assert receipt["status"] == "failed" and receipt["nativeRoot"] is False

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
 import hashlib
 import json
 from pathlib import Path
@@ -12,7 +11,7 @@ import shutil
 import subprocess
 import time
 
-from .loongarch_guest_smoke import _disk_check, _require_qemu_slot, _write_receipt
+from .loongarch_guest_smoke import _disk_check, _require_qemu_slot, _wait_for_power_down, _write_receipt
 from .loongarch_host_tools import verify_host_tools
 from .loongarch_install_proof import UEFI_CONSOLE_CODES, _phase, prove_installed_guest
 from .loongarch_installer_media import INITRD, INPUTS, INSTALLER, KERNEL, KERNEL_APPEND, SIGNER
@@ -23,8 +22,6 @@ from .portable_guest_replay import Input, _checked_chain, _pinned_document, _qem
 from .rust_local_ed2k import file_sha256
 
 
-INSTALLER_TIMEOUT = 4800
-FIRST_BOOT_TIMEOUT = 700
 DISK_BYTES = 6 * 1024**3
 
 
@@ -80,38 +77,24 @@ def _command(tools: dict[str, Path], disk: Path, nvram: Path, serial: Path,
     return command
 
 
-def _boot(phase: str, timeout: int, tools: dict[str, Path], disk: Path, nvram: Path, output: Path,
+def _boot(phase: str, tools: dict[str, Path], disk: Path, nvram: Path, output: Path,
           media: dict[str, Input] | None = None) -> tuple[bytes, bytes]:
     serial = output / f"{phase}-serial.log"
     command = _command(tools, disk, nvram, serial, media)
     started = time.monotonic()
-    timed_out = False
     with (output / f"{phase}-qemu.log").open("xb") as log, subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
     ) as guest:
-        try:
-            _write_receipt(output / f"{phase}-process.json", {
-                "pid": guest.pid, "phase": phase, "network": "none", "machine": "virt", "cpu": "la464",
-                "deadlineSeconds": timeout,
-            })
-            print(f"LoongArch {phase} guest PID {guest.pid}", flush=True)
-            try:
-                guest.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                with suppress(BrokenPipeError, subprocess.TimeoutExpired):
-                    guest.communicate(b"quit\n", timeout=15)
-        finally:
-            if guest.poll() is None:
-                guest.kill()
-                guest.wait(timeout=15)
+        _wait_for_power_down(guest, output / f"{phase}-process.json", phase, {
+            "phase": phase, "machine": "virt", "cpu": "la464",
+        })
 
     console = b""
     if serial.exists():
         with serial.open("rb") as stream:
             console = stream.read(MAX_CONSOLE_BYTES + 1)
     evidence = {
-        "qemuExit": guest.returncode, "monitorStop": timed_out,
+        "qemuExit": guest.returncode, "monitorStop": False,
         "serialSha256": None, "guestPowerDown": False,
         "elapsedSeconds": round(time.monotonic() - started, 1),
     }
@@ -137,9 +120,9 @@ def _run(args: argparse.Namespace, media: dict[str, Input], receipt: Input, host
     subprocess.run([str(image), "create", "-q", "-f", "qcow2", str(disk), str(DISK_BYTES)],
                    check=True, timeout=30)
     shutil.copyfile(tools["firmware_vars"], nvram)
-    installer = _boot("install", INSTALLER_TIMEOUT, tools, disk, nvram, args.output_dir, media)
+    installer = _boot("install", tools, disk, nvram, args.output_dir, media)
     _phase(*installer, "installer")
-    first_boot = _boot("first-boot", FIRST_BOOT_TIMEOUT, tools, disk, nvram, args.output_dir)
+    first_boot = _boot("first-boot", tools, disk, nvram, args.output_dir)
     proof = prove_installed_guest(*installer, *first_boot)
     cold_check = _disk_check(image, disk)
     base = Input(disk, file_sha256(disk))

@@ -6,11 +6,14 @@ from io import BytesIO
 import json
 from pathlib import Path
 import stat
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from emule_test_harness import portable_guest_replay as replay
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, QEMU_CUSTODY_NAME
+from emule_test_harness.script_modules import load_script_module
 
 
 @pytest.mark.parametrize(
@@ -139,7 +142,7 @@ def test_local_single_transfer_requires_exact_readonly_media_and_holds_the_disk(
 
 
 @pytest.mark.parametrize("failure", ["tools", "chain", "active-guest", "create", "clean", "custody-unavailable", "no-shutdown",
-                                     "no-exit", "bad-serial", "qemu", "cold", "base", "timeout"])
+                                     "no-exit", "bad-serial", "qemu", "cold", "base", "cancel"])
 def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_proved(monkeypatch, tmp_path, failure):
     if failure == "active-guest" and replay.os.name != "nt":
         pytest.skip("The host-wide QEMU process guard only runs on Windows")
@@ -227,15 +230,15 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
         def __exit__(self, *_args):
             pass
 
-        def wait(self, timeout):
-            if failure == "timeout":
-                raise replay.subprocess.TimeoutExpired("qemu-system-i386", timeout)
-            return self.returncode
-
         def poll(self):
-            return self.returncode
+            return None if failure == "cancel" else self.returncode
 
-    monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess())
+        kill = Mock()
+        wait = Mock()
+
+    process = FakeProcess()
+    monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(replay, "sleep", Mock(side_effect=KeyboardInterrupt))
     try:
         if failure in {"tools", "chain", "active-guest", "create"}:
             error, message = {
@@ -252,10 +255,20 @@ def test_local_failed_replay_releases_lease_only_when_shutdown_and_integrity_pro
             return
         clean = failure in {"clean", "custody-unavailable"}
         recorded = replay.os.name == "nt" and failure != "custody-unavailable"
+        if failure == "cancel":
+            with pytest.raises(KeyboardInterrupt):
+                replay.main()
+            process.kill.assert_called_once_with()
+            process.wait.assert_called_once_with(timeout=20)
+            assert lease.is_dir()
+            assert (lease / QEMU_CUSTODY_NAME).exists() is recorded
+            assert not (report / "runtime-exit.json").exists()
+            return
         message = "guest failed with exit 1 and shut down cleanly" if clean else "did not complete"
         with pytest.raises(RuntimeError, match=message):
             replay.main()
         outcome = json.loads((report / "runtime-exit.json").read_bytes())
+        assert outcome["timeout"] is False
         assert outcome.get("cleanGuestFailure", False) is clean
         assert lease.exists() is not clean
         assert (lease / QEMU_CUSTODY_NAME).exists() is (not clean and recorded)
@@ -476,13 +489,13 @@ def test_freebsd_native_replay_binds_exact_disc_boot_image_and_architecture(tmp_
         replay._freebsd_native_media(pins, other)
 
 
-@pytest.mark.parametrize("failure", [None, "poweroff", "guest-exit", "qemu-exit", "cold-check", "base-changed", "receipt", "timeout"])
-@pytest.mark.parametrize(("architecture", "cpu", "accelerator", "deadline"), [
-    ("arm64", "aarch64", "kvm", 1800), ("arm64", "aarch64", "tcg", 5400),
-    ("x64", "amd64", "kvm", 1800), ("x64", "amd64", "tcg", 1800),
+@pytest.mark.parametrize("failure", [None, "poweroff", "guest-exit", "qemu-exit", "cold-check", "base-changed", "receipt", "abort"])
+@pytest.mark.parametrize(("architecture", "cpu", "accelerator"), [
+    ("arm64", "aarch64", "kvm"), ("arm64", "aarch64", "tcg"),
+    ("x64", "amd64", "kvm"), ("x64", "amd64", "tcg"),
 ])
 def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(
-    monkeypatch, tmp_path, failure, architecture, cpu, accelerator, deadline,
+    monkeypatch, tmp_path, failure, architecture, cpu, accelerator,
 ):
     args = argparse.Namespace(target=f"freebsd-{architecture}-native", preflight=False, work_dir=tmp_path / "work",
                               output_dir=tmp_path / "reports")
@@ -539,16 +552,14 @@ def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(
         def __exit__(self, *_args):
             return None
 
-        def wait(self, timeout):
-            assert timeout == deadline
-            if failure == "timeout":
-                raise replay.subprocess.TimeoutExpired("qemu-system-aarch64", timeout)
-            return self.returncode
+        poll = Mock(side_effect=[None, None, returncode, returncode])
+        kill = Mock()
+        wait = Mock()
 
-        def poll(self):
-            return self.returncode
-
-    monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess())
+    process = FakeProcess()
+    monkeypatch.setattr(replay.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    pause = Mock(side_effect=OSError("interrupted replay") if failure == "abort" else None)
+    monkeypatch.setattr(replay, "sleep", pause)
     real_read = replay._read_freebsd_return
 
     def read_return(disk, receipt, output):
@@ -558,6 +569,15 @@ def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(
         return real_read(disk, receipt, output)
 
     monkeypatch.setattr(replay, "_read_freebsd_return", read_return)
+    if failure == "abort":
+        with pytest.raises(OSError, match="interrupted replay"):
+            replay._run(args, pins, [], native_media=media, freebsd_accelerator=accelerator)
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=20)
+        assert not cold_checks
+        for name in (package["file"], "guest-packaging.json", "package-smoke.json", "runtime-exit.json"):
+            assert not (args.output_dir / name).exists()
+        return
     if failure:
         with pytest.raises((RuntimeError, ValueError)):
             replay._run(args, pins, [], native_media=media, freebsd_accelerator=accelerator)
@@ -567,6 +587,10 @@ def test_freebsd_native_reads_return_only_after_host_and_guest_lifecycle(
         replay._run(args, pins, [], native_media=media, freebsd_accelerator=accelerator)
         assert (args.output_dir / package["file"]).read_bytes() == payload
         assert json.loads((args.output_dir / "guest-packaging.json").read_bytes()) == package
+    assert pause.call_count == 2
+    process.kill.assert_not_called()
+    process.wait.assert_not_called()
+    assert json.loads((args.output_dir / "runtime-exit.json").read_bytes())["timeout"] is False
 
 
 @pytest.mark.parametrize(("byte_count", "actual", "checksum"), [(0, 16, "a" * 64), (17, 16, "a" * 64),
@@ -636,9 +660,6 @@ def test_compose_success_depends_on_guest_serial_and_host_lifecycle(monkeypatch,
         def __exit__(self, *_args):
             return None
 
-        def wait(self, timeout):
-            return self.returncode
-
         def poll(self):
             return self.returncode
 
@@ -683,6 +704,46 @@ def test_replay_rejects_an_unpinned_backing_disk(monkeypatch, tmp_path):
     replay._checked_chain(Path("qemu-img"), [replay.Input(path, "0" * 64) for path in (base, backing)], [base])
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_ibm_z_guest_delegates_complete_smoke_and_exports_its_result(tmp_path, monkeypatch, fail):
+    guest = load_script_module("portable_s390x_guest", "portable-s390x-guest.py")
+    pins = {"files": {}, "version": "0.1.1", "sourceSha": "a" * 40, "harnessSha": "b" * 40,
+            "channel": "stable", "packageSha256": "c" * 64}
+    (tmp_path / "inputs.json").write_text(json.dumps(pins), encoding="utf-8")
+    os_release = tmp_path / "os-release"
+    os_release.write_text("VERSION_CODENAME=noble\nID=ubuntu\n", encoding="utf-8")
+    monkeypatch.setattr(guest, "MEDIA", tmp_path)
+    monkeypatch.setattr(guest, "WORK", tmp_path / "work")
+    monkeypatch.setattr(guest, "Path", lambda path: os_release if path == "/etc/os-release" else Path(path))
+    monkeypatch.setattr(guest, "os", Mock(cpu_count=lambda: 2))
+    monkeypatch.setattr(guest, "platform", SimpleNamespace(system=lambda: "Linux", machine=lambda: "s390x"))
+    monkeypatch.setattr(guest, "struct", SimpleNamespace(calcsize=lambda fmt: 8))
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(byteorder="big", executable="python"))
+    monkeypatch.setattr(guest, "checkout", lambda label, revision: tmp_path / label)
+    monkeypatch.setattr(guest, "emit_report", Mock())
+    report = guest.WORK / "smoke.json"
+
+    def run(command, *, check, **kwargs):
+        assert check
+        if "env" not in kwargs:
+            assert kwargs["timeout"] > 0
+            return
+        assert "timeout" not in kwargs
+        assert command[command.index("--portable-http-timeout-seconds") + 1] == "20"
+        assert command[command.index("--retained-package-sha256") + 1] == pins["packageSha256"]
+        report.write_bytes(b"guest result")
+        if fail:
+            raise replay.subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(guest, "subprocess", SimpleNamespace(run=run))
+    if fail:
+        with pytest.raises(replay.subprocess.CalledProcessError):
+            guest.main()
+    else:
+        guest.main()
+    guest.emit_report.assert_called_once_with(report)
+
+
 _EARLY_S390X_PANIC = (
     b"[    8.621580] Kernel panic - not syncing: Corrupt kernel stack, can't continue.\r\n"
     b"[    8.621720] CPU: 0 PID: 118 Comm: (udev-worker) Ubuntu test kernel\r\n"
@@ -691,7 +752,7 @@ _EARLY_S390X_PANIC = (
 
 @pytest.mark.parametrize(
     "case", ["success", "second-panic", "unclassified", "late-panic", "started", "bad-serial",
-             "qemu-failed", "timeout", "cold-check", "changed-base", "changed-iso", "other-target"],
+             "qemu-failed", "no-shutdown", "cold-check", "changed-base", "changed-iso", "other-target"],
 )
 def test_ibm_z_retries_only_an_early_udev_panic_after_verified_cleanup(monkeypatch, tmp_path, case):
     args = argparse.Namespace(target="ppc64le" if case == "other-target" else "s390x", preflight=False,
@@ -715,6 +776,7 @@ def test_ibm_z_retries_only_an_early_udev_panic_after_verified_cleanup(monkeypat
     )
     consoles = {
         "unclassified": b"Unexpected QEMU shutdown\n",
+        "no-shutdown": accepted_serial.removesuffix(b"Power down\n"),
         "late-panic": _EARLY_S390X_PANIC.replace(b"8.62", b"38.62"),
         "started": b"EMULEBB_S390X_TEST_START\n" + _EARLY_S390X_PANIC,
         "bad-serial": b"EMULEBB_S390X_RECEIPT_BEGIN invalid\n" + _EARLY_S390X_PANIC,
@@ -749,11 +811,6 @@ def test_ibm_z_retries_only_an_early_udev_panic_after_verified_cleanup(monkeypat
         def __exit__(self, *_args):
             return None
 
-        def wait(self, timeout):
-            if case == "timeout" and timeout != 20:
-                raise replay.subprocess.TimeoutExpired("qemu-system-s390x", timeout)
-            return self.returncode
-
         def poll(self):
             return self.returncode
 
@@ -768,7 +825,10 @@ def test_ibm_z_retries_only_an_early_udev_panic_after_verified_cleanup(monkeypat
     else:
         with pytest.raises((RuntimeError, ValueError)):
             replay._run(args, pins, [])
-        assert not (args.output_dir / "package-smoke.json").exists()
+        if case == "no-shutdown":
+            assert json.loads((args.output_dir / "runtime-exit.json").read_bytes())["shutdownMarker"] is False
+        else:
+            assert not (args.output_dir / "package-smoke.json").exists()
 
     if case in {"success", "second-panic", "changed-iso"}:
         assert (first_output / "guest-console.log").read_bytes() == _EARLY_S390X_PANIC

@@ -14,7 +14,6 @@ jobs:
   openapi-preflight:
     name: Rust OpenAPI and Harness fixture preflight
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:

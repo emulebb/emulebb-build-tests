@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import sleep
 from urllib.request import urlopen
 
 from . import armv7_resource_admission
@@ -38,20 +39,19 @@ class Guest:
     bus: str
     boot: str
     memory: int
-    deadline: int
     platform: str
 
 
 GUESTS = {
-    "armv7": Guest("arm", "virt", "cortex-a15", "device", "kernel", 1024, 3600, "linux-armv7-gnu"),
-    "riscv64": Guest("riscv64", "virt", None, "device", "kernel", 1536, 4200, "linux-riscv64-gnu"),
-    "ppc64le": Guest("ppc64", "pseries", "power9", "pci", "iso", 1024, 4200, "linux-ppc64le-gnu"),
-    "s390x": Guest("s390x", "s390-ccw-virtio", "max", "ccw", "iso", 1024, 4200, "linux-s390x-gnu"),
-    "i686": Guest("i386", "q35", "max", "pci", "iso", 1536, 3200, "linux-i686-gnu"),
-    "freebsd-arm64": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 3072, 1800, "arm64"),
-    FREEBSD_NATIVE_TARGET: Guest("aarch64", "virt,gic-version=host", "host", "pci", "uefi", 4096, 1800, "arm64"),
-    "freebsd-x64-native": Guest("x86_64", "q35", "host", "pci", "uefi", 4096, 1800, "x64"),
-    "arm64-compose": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 2048, 5400, PLATFORM),
+    "armv7": Guest("arm", "virt", "cortex-a15", "device", "kernel", 1024, "linux-armv7-gnu"),
+    "riscv64": Guest("riscv64", "virt", None, "device", "kernel", 1536, "linux-riscv64-gnu"),
+    "ppc64le": Guest("ppc64", "pseries", "power9", "pci", "iso", 1024, "linux-ppc64le-gnu"),
+    "s390x": Guest("s390x", "s390-ccw-virtio", "max", "ccw", "iso", 1024, "linux-s390x-gnu"),
+    "i686": Guest("i386", "q35", "max", "pci", "iso", 1536, "linux-i686-gnu"),
+    "freebsd-arm64": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 3072, "arm64"),
+    FREEBSD_NATIVE_TARGET: Guest("aarch64", "virt,gic-version=host", "host", "pci", "uefi", 4096, "arm64"),
+    "freebsd-x64-native": Guest("x86_64", "q35", "host", "pci", "uefi", 4096, "x64"),
+    "arm64-compose": Guest("aarch64", "virt,gic-version=3", "cortex-a72", "pci", "uefi", 2048, PLATFORM),
 }
 COMPOSE_DISK_BYTES = 10 * 1024**3
 FREEBSD_RETURN_BYTES = 128 * 1024**2
@@ -719,6 +719,12 @@ def _s390x_early_boot_panic(console: bytes) -> bool:
     ) is not None
 
 
+def _wait_for_guest_exit(process: subprocess.Popen) -> None:
+    """Poll for guest shutdown so Windows hosts can handle cancellation during long replays."""
+    while process.poll() is None:
+        sleep(1)
+
+
 def _run(
     args: argparse.Namespace, pins: dict[str, Input], backing: list[Input], authority: dict | None = None,
     *, native_media: dict | None = None, freebsd_accelerator: str = "kvm",
@@ -824,13 +830,12 @@ def _run_once(
         "backingSha256": [pin.digest for pin in backing],
     })
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
-    timed_out = False
     custody = None
     with (args.output_dir / "qemu.log").open("xb") as log, subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=flags,
     ) as process:
-        print(f"{args.target} replay guest PID {process.pid}", flush=True)
         try:
+            print(f"{args.target} replay guest PID {process.pid}", flush=True)
             if local_lease is not None and os.name == "nt":
                 media_paths = [pin.path for key, pin in pins.items() if key not in {"qemu", "qemu_img"}]
                 try:
@@ -843,21 +848,7 @@ def _run_once(
                     custody = None
                 if custody is None:
                     print(f"{args.target} exact QEMU custody unavailable", flush=True)
-            if regression:
-                # The sealed campaign defines its own observation interval and reports phase progress.
-                process.wait()
-            else:
-                deadline = guest.deadline
-                if native_media is not None:
-                    # Single-threaded ARM64 TCG shares one clock budget across boot, pkg,
-                    # direct transfer, 16 parallel transfers, package removal and shutdown.
-                    if args.target == FREEBSD_NATIVE_TARGET and freebsd_accelerator == "tcg":
-                        deadline = 5400
-                    if "upgradeBaseline" in native_media:
-                        deadline += 900
-                process.wait(timeout=deadline)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+            _wait_for_guest_exit(process)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -890,7 +881,7 @@ def _run_once(
             _write_json(args.output_dir / "package-smoke.json", report)
     cold = [_cold_check(image, overlay) for overlay in overlays]
     base_unchanged = all(file_sha256(pin.path) == pin.digest for pin in [*bases, *backing])
-    host_clean = (not timed_out and process.returncode == 0 and base_unchanged
+    host_clean = (process.returncode == 0 and base_unchanged
                   and all(row["commandExit"] == 0 and row.get("check-errors") == 0 for row in cold))
     completed = host_clean and evidence["guestExit"] == 0 and evidence["shutdownMarker"]
     clean_local_failure = ((armv7_admission or diagnostic or getattr(args, "local_single_transfer_receipt", None)) and host_clean
@@ -903,7 +894,7 @@ def _run_once(
         report["hostLifecycleVerified"] = completed
         _write_json(args.output_dir / "compose-smoke.json", report)
     _write_json(args.output_dir / "runtime-exit.json", {
-        **evidence, "qemuExit": process.returncode, "timeout": timed_out, "coldChecks": cold,
+        **evidence, "qemuExit": process.returncode, "timeout": False, "coldChecks": cold,
         "baseUnchanged": base_unchanged, "evidenceError": evidence_error, "publicationEligible": False,
         **({"exactQemuCustodyRecorded": custody is not None} if local_lease is not None and os.name == "nt" else {}),
         **({"cleanGuestFailure": True} if clean_local_failure else {}),

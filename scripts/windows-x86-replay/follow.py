@@ -101,11 +101,8 @@ def run() -> int:
     ]
     print("Starting the verified PE32 ZIP with a fresh profile and the package's default peer timeout", flush=True)
     with capture.open("xb") as log:
-        try:
-            status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=4_200).returncode
-        except subprocess.TimeoutExpired:
-            log.write(b"Package smoke reached the guest deadline.\n")
-            status = 124
+        # The package smoke owns the individual request and lifecycle checks.
+        status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
     raw = capture.read_bytes()
     if not raw or len(raw) > 4 * 1024 * 1024:
         raise RuntimeError("Lifecycle output is empty or exceeds the diagnostic bound")

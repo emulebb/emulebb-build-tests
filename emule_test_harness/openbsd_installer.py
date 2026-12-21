@@ -28,6 +28,8 @@ from .rust_local_ed2k import file_sha256
 
 
 _MAX_SERIAL = 1024**2
+_KERNEL_PANIC = re.compile(rb"^\r?(?:\[[ 0-9.]+\][ \t]+)?panic:", re.M)
+_KERNEL_DEBUGGER = re.compile(rb"^\r?d?db(?:\{[0-9]+\})?>[ \t]*\r?$", re.M)
 _LOADER = re.compile(rb"boot>\s*$", re.M)
 _MENU = re.compile(rb"\(I\)nstall.*\(S\)hell.*\?", re.I)
 _KERNEL = re.compile(rb"^\r?OpenBSD 8\.0 \(RAMDISK(?:_CD)?\) #\d+: ", re.M)
@@ -55,7 +57,6 @@ _CARGO_SAMPLE = re.compile(
     rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])\n"
 )
 # The guest samples every five minutes. Allow one delayed sample before expiring evidence.
-_LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS = 600
 _NETBSD_CARGO_SAMPLE = re.compile(rb"EMULEBB_NETBSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4})\n")
 _NATIVE_STAGE_MARKERS = {
     "OpenBSD": (
@@ -163,23 +164,10 @@ class _NativeStageObserver:
         self.partial = b""
         self.discard = not at_line_start
         self.reported: set[str] = set()
-        self.compiler_artifacts = 0
-        self.last_compiler_progress: float | None = None
-
-    @property
-    def compiler_progress(self) -> bool:
-        return (self.last_compiler_progress is not None
-                and monotonic() - self.last_compiler_progress < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
 
     def _report(self, line: bytes) -> None:
         if self.guest == "OpenBSD" and (sample := _cargo_sample(line)):
             artifacts, idle_seconds, workers, with_cpu_advance = sample
-            if "compile" in self.reported and "package" not in self.reported:
-                fresh_artifacts = (artifacts > self.compiler_artifacts
-                                   and idle_seconds < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
-                if with_cpu_advance > 0 or fresh_artifacts:
-                    self.last_compiler_progress = monotonic()
-                self.compiler_artifacts = max(self.compiler_artifacts, artifacts)
             print(f"OpenBSD Cargo: {artifacts} compiler artifacts, {idle_seconds}s since Cargo output, "
                   f"{workers} rustc workers, {with_cpu_advance} with CPU advance", flush=True)
         if self.netbsd_cargo and "compile" in self.reported and "package" not in self.reported:
@@ -189,8 +177,6 @@ class _NativeStageObserver:
         for pattern, label in _NATIVE_STAGE_MARKERS[self.guest]:
             if label not in self.reported and pattern.fullmatch(line):
                 self.reported.add(label)
-                if self.guest == "OpenBSD" and label == "package":
-                    self.last_compiler_progress = monotonic()
                 print(f"{self.guest} guest: {label}", flush=True)
 
     def __call__(self, chunk: bytes) -> None:
@@ -284,19 +270,31 @@ class InstallerConsole:
             sleep(0.25)
         raise RuntimeError("OpenBSD installer did not show its VGA boot prompt")
 
-    def wait_for_serial(self, pattern: re.Pattern, deadline: float, *, after: int = 0,
-                        observe: Callable[[bytes], None] | None = None,
-                        continue_after_deadline: Callable[[], bool] | None = None) -> bytes:
-        if pattern.search(_clean_console(bytes(self.raw[after:]))):
+    def wait_for_serial(self, pattern: re.Pattern, deadline: float | None, *, after: int = 0,
+                        observe: Callable[[bytes], None] | None = None) -> bytes:
+        """Use a prompt deadline or wait for a native build result while the guest is alive."""
+        def received_result() -> bool:
+            current = _clean_console(bytes(self.raw[after:]))
+            if deadline is None:
+                # QEMU can stay alive indefinitely at the BSD kernel debugger.
+                # Require both signals from this command, including split reads.
+                panic = _KERNEL_PANIC.search(current)
+                if panic and _KERNEL_DEBUGGER.search(current, panic.end()):
+                    raise RuntimeError("BSD guest entered the kernel debugger after a panic")
+            return pattern.search(current) is not None
+
+        if received_result():
             return _clean_console(bytes(self.raw))
         while True:
-            remaining = deadline - monotonic()
-            if remaining <= 0 and (continue_after_deadline is None or not continue_after_deadline()):
+            remaining = 0.5 if deadline is None else deadline - monotonic()
+            if remaining <= 0:
                 break
-            self.serial.settimeout(0.5 if remaining <= 0 else min(0.5, max(0.01, remaining)))
+            self.serial.settimeout(min(0.5, max(0.01, remaining)))
             try:
                 chunk = self.serial.recv(4096)
             except TimeoutError:
+                if deadline is None and self.process.poll() is not None:
+                    raise RuntimeError("BSD guest exited before returning its native result") from None
                 continue
             if not chunk:
                 raise RuntimeError("OpenBSD installer serial connection closed before its expected prompt")
@@ -306,9 +304,16 @@ class InstallerConsole:
             self.transcript.write(chunk)
             if observe is not None:
                 observe(chunk)
-            cleaned = _clean_console(bytes(self.raw))
-            if pattern.search(_clean_console(bytes(self.raw[after:])) if after else cleaned):
-                return cleaned
+            if received_result():
+                return _clean_console(bytes(self.raw))
+        if pattern is _BUILD_RESULT:
+            message = "Timed out waiting for the OpenBSD native build result"
+            if isinstance(observe, _NativeStageObserver) and observe.guest == "OpenBSD":
+                for stage in ("package", "compile"):
+                    if stage in observe.reported:
+                        message += f" (last observed stage: {stage})"
+                        break
+            raise TimeoutError(message)
         raise TimeoutError("OpenBSD installer did not present the expected serial prompt")
 
 
@@ -576,7 +581,7 @@ def _trusted_openbsd_release_source(receipt: dict) -> str:
 
 
 def _admit_trusted_release_budget(input_cd: Input, receipt: dict) -> None:
-    """Prove the extra guest time belongs to the protected release and its sealed Stable source."""
+    """Bind the dedicated guest to the protected release and its sealed Stable source."""
     source = _trusted_openbsd_release_source(receipt)
     _admit_toolchain_media(input_cd, receipt, "arm64")
     version = receipt.get("version", "")
@@ -652,15 +657,15 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 or local_compile_progress or "upgradeBaseline" in input_receipt):
             raise ValueError("Trusted OpenBSD release budget requires a full ARM64 source build")
         _admit_trusted_release_budget(input_cd, input_receipt)
-        maximum_seconds = 32_400
-    elif replay is not None:
+    elif (source_digest and os.environ.get("GITHUB_ACTIONS") == "true"
+          and os.environ.get("RUNNER_ENVIRONMENT") == "self-hosted"):
+        raise ValueError("Trusted OpenBSD source admission is required on a self-hosted runner")
+    if replay is not None:
         maximum_seconds = 1800
-    elif not source_digest:
-        maximum_seconds = 1_200 if toolchain is not None else 240
-    elif architecture == "arm64":
-        maximum_seconds = 20_700 if compile_probe is None else 20_100
+    elif compile_probe is not None:
+        maximum_seconds = 20_100
     else:
-        maximum_seconds = 7_200
+        maximum_seconds = 1_200 if toolchain is not None else 240
     if not 10 <= deadline_seconds <= maximum_seconds:
         raise ValueError("Select a bounded OpenBSD first boot")
     overlay = scratch / "openbsd-first-boot.qcow2"
@@ -714,7 +719,11 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     f"&& /bin/sh /mnt/emulebb-input/guest.sh {digest} {rust_host} "
                     "|| echo EMULEBB_OPENBSD_TOOLCHAIN_FAILED mount\r"
                 ).encode("ascii"))
-                receipt = console.wait_for_serial(_TOOLCHAIN_RESULT, deadline, after=after)
+                # Rust compilation, linking and package checks can each be silent.
+                # Observations are diagnostics. Only an explicit probe uses a build clock.
+                full_build = bool(source_digest) and compile_probe is None
+                result_deadline = None if full_build else deadline
+                receipt = console.wait_for_serial(_TOOLCHAIN_RESULT, result_deadline, after=after)
                 observed = _TOOLCHAIN_RESULT.search(receipt)[1].decode("ascii")
                 if observed != f"OK 1.98.1 {rust_host} 3.14.7":
                     raise RuntimeError(f"OpenBSD native toolchain returned {observed}")
@@ -723,15 +732,11 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                     compile_option = f" --compile-probe {compile_probe}" if compile_probe is not None else ""
                     console.serial.sendall(
                         f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option}\r".encode("ascii"))
-                    if local_compile_progress:
-                        observer = _NativeStageObserver("OpenBSD", at_line_start=console.raw.endswith(b"\n"))
-                        # Rust CPU samples cannot prove absence of useful linker or packaging work.
-                        trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after, observe=observer,
-                                                        continue_after_deadline=lambda: observer.compiler_progress)
-                        deadline = monotonic() + 60
-                    else:
-                        trace = console.wait_for_serial(_BUILD_RESULT, deadline, after=after,
-                                                        observe=_native_stage_observer("OpenBSD", console))
+                    observer = (_NativeStageObserver("OpenBSD", at_line_start=console.raw.endswith(b"\n"))
+                                if local_compile_progress else _native_stage_observer("OpenBSD", console))
+                    trace = console.wait_for_serial(_BUILD_RESULT, result_deadline, after=after, observe=observer)
+                    if full_build:
+                        deadline = monotonic() + 60  # Fresh halt acknowledgement, independent of build time.
                     compiled = _BUILD_RESULT.search(trace)
                     if compiled[5] is not None:
                         raise RuntimeError(f"OpenBSD native build failed during {compiled[5].decode('ascii')}")
@@ -917,7 +922,8 @@ def main() -> None:
     selected.add_argument("--installed", nargs=2, metavar=("RECEIPT", "SHA256"))
     parser.add_argument("--architecture", choices=_QEMU_ARCHES, default="x64")
     parser.add_argument("--report-dir", type=Path, required=True)
-    parser.add_argument("--deadline-seconds", type=int, default=180)
+    parser.add_argument("--deadline-seconds", type=int, default=180,
+                        help="Bound installer and boot prompts or an explicit probe. Full source builds wait for a result.")
     parser.add_argument("--accelerator", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--install-disk", help="Create one fresh qcow2 basename on the leased guest volume")
     parser.add_argument("--install-capacity-gib", type=int, choices=(32, 64), default=32)
@@ -931,9 +937,9 @@ def main() -> None:
     concurrency.add_argument("--package-cpus", type=int, choices=range(3, 9),
                              help="Allocate more host CPUs to a full OpenBSD ARM64 package build.")
     parser.add_argument("--local-compile-progress", action="store_true",
-                        help="Let an observed local ARM64 source build continue to a native result.")
+                        help="Report local ARM64 compiler observations on the leased mechanical volume.")
     parser.add_argument("--trusted-release-budget", action="store_true",
-                        help="Admit a bounded longer ARM64 build on the protected self-hosted Stable release lane.")
+                        help="Verify the protected self-hosted Stable ARM64 source and runner admission.")
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
