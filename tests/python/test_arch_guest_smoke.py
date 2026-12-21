@@ -1,7 +1,10 @@
 """Check the offline Arch guest contract without booting a VM."""
 
 import json
+from pathlib import Path
+import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -38,6 +41,69 @@ def test_package_guest_waits_for_shutdown_and_propagates_failure(tmp_path, monke
     else:
         smoke._run_package_guest(command, tmp_path)
     assert calls == [command]
+
+
+@pytest.mark.parametrize("guest", ["arch", "archarm", "alpine"])
+@pytest.mark.parametrize(("fault", "initial", "expected"), [
+    ("none", 0, 0), ("none", 17, 17), ("write", 0, 1), ("unwritable", 0, 1),
+    ("sync", 0, 1), ("unmount", 0, 1), ("unmount", 17, 17),
+])
+def test_guest_exit_always_requests_shutdown(tmp_path, guest, fault, initial, expected):
+    from emule_test_harness import alpine_guest_smoke
+
+    shell = shutil.which("sh")
+    if shell is None and sys.platform == "win32" and (git := shutil.which("git")):
+        bundled = Path(git).resolve().parents[1] / "usr/bin/sh.exe"
+        if bundled.is_file():
+            shell = str(bundled)
+    if shell is None:
+        pytest.skip("requires a POSIX shell")
+
+    args = ("0.1.0", "a" * 40, "stable")
+    if guest == "alpine":
+        script = alpine_guest_smoke._guest_script("x86_64", *args, "candidate.rsa.pub")
+    elif guest == "archarm":
+        script = smoke._guest_userdata(*args, machine="aarch64")
+    else:
+        script = smoke._x64_guest_userdata(*args)
+    trap = script[script.index("handoff_failed()"):script.index("trap finish EXIT") + len("trap finish EXIT")]
+    # Only the EXIT handler runs. All system operations are shell functions,
+    # and the empty search directory prevents any external command fallback.
+    mocks = r"""
+set -eu
+PATH=./no-programs
+data=.
+fault=$1
+writes=0
+printf() {
+    if [ "$1" = '%s\n' ]; then
+        writes=$((writes + 1))
+        if [ "$fault" = write ] && [ "$writes" -eq 1 ]; then return 1; fi
+    fi
+    command printf "$@"
+}
+mountpoint() { return 0; }
+sync() { echo sync; [ "$fault" != sync ]; }
+umount() { echo unmount; [ "$fault" != unmount ]; }
+stage() { echo "$1"; }
+systemctl() { echo "systemctl $*"; }
+poweroff() { echo poweroff; }
+"""
+    receipt = tmp_path / "guest.exit"
+    if fault == "unwritable":
+        receipt.mkdir()
+    result = subprocess.run([shell, "-c", mocks + trap + '\nexit "$2"\n', "trap-test", fault, str(initial)],
+                            cwd=tmp_path, text=True, capture_output=True, timeout=10)
+    assert result.returncode == expected, result.stderr
+    events = result.stdout.splitlines()
+    assert "sync" in events and "unmount" in events
+    assert events[-1] == ("poweroff" if guest == "alpine" else "systemctl --no-block poweroff")
+    if guest == "archarm":
+        assert events[-2] == f"exit={expected}"
+    if fault != "none":
+        assert "Guest handoff failed" in result.stderr
+    if fault != "unwritable":
+        assert receipt.read_text() == f"{expected}\n"
 
 
 def test_candidate_bytes_and_sbom_are_bound(tmp_path, monkeypatch):

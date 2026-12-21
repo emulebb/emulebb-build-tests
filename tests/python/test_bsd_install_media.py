@@ -266,10 +266,11 @@ def test_bsd_live_stages_do_not_satisfy_proof_or_replace_private_serial(
     assert console.raw[after:] == incoming
 
 
-@pytest.mark.parametrize("failure", [None, "kernel", "install", "exit"])
+@pytest.mark.parametrize("failure", [None, "kernel", "install", "returned", "exit"])
 def test_arm64_installer_bounds_prompts_and_shutdown_independently_of_disk_install(tmp_path, monkeypatch, failure):
     trace = bytearray(b"OpenBSD 8.0 (RAMDISK_CD) #1: fixture\n"
                       b"Welcome to the OpenBSD/arm64 8.0 installation program.\n")
+    sent = []
     now = 0
     monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
 
@@ -277,11 +278,16 @@ def test_arm64_installer_bounds_prompts_and_shutdown_independently_of_disk_insta
         nonlocal now
         if pattern is openbsd_installer._INSTALL_RESULT:
             assert deadline is None and kwargs["after"] == len(trace)
+            assert b"/autoinstall; echo; echo EMULEBB_INSTALL_''RETURNED\r" in sent[-1]
+            assert not pattern.search(sent[-1].replace(b"\r", b"\n"))
             now = 7200
             if failure != "kernel":
                 trace.extend(b"Multiprocessor machine; using bsd.mp instead of bsd.\n")
-            trace.extend(b"failed; check /tmp/ai/ai.log\n" if failure == "install" else
-                         b"CONGRATULATIONS! Your OpenBSD install has been successfully completed!\n")
+            if failure != "returned":
+                trace.extend(b"failed; check /tmp/ai/ai.log\n" if failure == "install" else
+                             b"CONGRATULATIONS! Your OpenBSD install has been successfully completed!\n")
+            trace.extend(b"EMULEBB_INSTALL_RETURNED\r\n")
+            assert pattern.search(trace)
         else:
             assert deadline == 30
         return bytes(trace)
@@ -293,7 +299,7 @@ def test_arm64_installer_bounds_prompts_and_shutdown_independently_of_disk_insta
     @contextmanager
     def start_guest(*args, **kwargs):
         assert kwargs["cpu_count"] == 2
-        yield SimpleNamespace(raw=trace, serial=SimpleNamespace(sendall=lambda _data: None),
+        yield SimpleNamespace(raw=trace, serial=SimpleNamespace(sendall=sent.append),
                               wait_for_serial=wait_for_serial, process=SimpleNamespace(wait=shutdown))
 
     monkeypatch.setattr(openbsd_installer, "_start_guest", start_guest)
@@ -308,6 +314,7 @@ def test_arm64_installer_bounds_prompts_and_shutdown_independently_of_disk_insta
         assert install()["status"] == "passed"
     else:
         message = {"kernel": "multiprocessor kernel", "install": "autoinstall reported failure",
+                   "returned": "autoinstall returned without a verdict",
                    "exit": "installer did not exit cleanly"}[failure]
         with pytest.raises(RuntimeError, match=message):
             install()
@@ -618,8 +625,11 @@ def test_openbsd_arm64_source_build_allocates_the_selected_cpus(tmp_path, monkey
                                              package_cpus=package_cpus)
 
 
-@pytest.mark.parametrize(("architecture", "probe"), [("x64", None), ("arm64", None), ("arm64", 4)])
-def test_openbsd_native_build_owns_its_result_and_then_waits_for_shutdown(tmp_path, monkeypatch, architecture, probe):
+@pytest.mark.parametrize(("architecture", "probe", "error"), [
+    ("x64", None, None), ("arm64", None, None), ("arm64", 4, "cargo"), ("arm64", None, "shell"),
+])
+def test_openbsd_native_build_owns_its_result_and_then_waits_for_shutdown(tmp_path, monkeypatch, architecture, probe, error):
+    sent = []
     now = 0
     base = tmp_path / "base"
     base.write_bytes(b"immutable")
@@ -636,8 +646,11 @@ def test_openbsd_native_build_owns_its_result_and_then_waits_for_shutdown(tmp_pa
             assert deadline == (900 if probe else None)
             if pattern is openbsd_installer._TOOLCHAIN_RESULT:
                 return b"EMULEBB_OPENBSD_TOOLCHAIN_OK 1.98.1 " + host + b"-unknown-openbsd 3.14.7\n"
-            if probe:
-                return b"EMULEBB_OPENBSD_BUILD_FAILED cargo\n"
+            assert b"|| { echo; echo EMULEBB_OPENBSD_BUILD_''FAILED shell; }" in sent[-1]
+            assert not pattern.search(sent[-1].replace(b"\r", b"\n"))
+            if error:
+                stage = b"EMULEBB_OPENBSD_BUILD_FAILED cargo\n" if probe else b""
+                return stage + b"EMULEBB_OPENBSD_BUILD_FAILED shell\n"
             now = 172_800
             return b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"
         if now:
@@ -648,7 +661,7 @@ def test_openbsd_native_build_owns_its_result_and_then_waits_for_shutdown(tmp_pa
 
     @contextmanager
     def guest(*_args, **_kwargs):
-        yield SimpleNamespace(raw=b"", serial=SimpleNamespace(sendall=lambda _: None),
+        yield SimpleNamespace(raw=b"", serial=SimpleNamespace(sendall=sent.append),
                               process=SimpleNamespace(wait=lambda **_: 0), wait_for_serial=wait)
 
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -659,8 +672,8 @@ def test_openbsd_native_build_owns_its_result_and_then_waits_for_shutdown(tmp_pa
     monkeypatch.setattr(openbsd_installer.subprocess, "run", lambda *_, **__: None)
     monkeypatch.setattr(openbsd_installer.subprocess, "check_output", lambda *_, **__: b'{"check-errors": 0}')
     options = dict(architecture=architecture, deadline_seconds=900, toolchain=(pin, receipt), compile_probe=probe)
-    if probe:
-        with pytest.raises(RuntimeError, match="failed during cargo"):
+    if error:
+        with pytest.raises(RuntimeError, match=f"failed during {error}"):
             openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, **options)
     else:
         result = openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, **options)

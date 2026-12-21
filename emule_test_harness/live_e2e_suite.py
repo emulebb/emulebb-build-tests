@@ -1547,11 +1547,12 @@ def build_suite_command(
 def run_suite_command(command: list[str]) -> int:
     """Wait for the child suite's own verdict and clean up on cancellation."""
 
-    process = subprocess.Popen(command, start_new_session=os.name != "nt")
+    # WHY: descendants must inherit the CI process group to receive SIGTERM directly.
+    process = subprocess.Popen(command)
     try:
         return process.wait()
     except (KeyboardInterrupt, SystemExit):
-        terminate_process_tree(process.pid, command)
+        terminate_suite_child(process, command)
         try:
             process.wait(timeout=10.0)
         except subprocess.TimeoutExpired:
@@ -1625,14 +1626,14 @@ def child_command_markers(command: list[str]) -> list[str]:
     return markers
 
 
-def terminate_process_tree(process_id: int, command: list[str] | None = None) -> dict[str, object]:
-    """Terminates one child process tree on cancellation."""
+def terminate_suite_child(process: subprocess.Popen, command: list[str]) -> dict[str, object]:
+    """Stop the owned child without signalling the shared POSIX process group."""
 
     if os.name == "nt":
         try:
             return windows_processes.terminate_process_tree(
-                process_id,
-                expected_command_line_markers=child_command_markers(command or []),
+                process.pid,
+                expected_command_line_markers=child_command_markers(command),
             )
         except Exception as exc:
             return {
@@ -1642,10 +1643,10 @@ def terminate_process_tree(process_id: int, command: list[str] | None = None) ->
                 "type": type(exc).__name__,
             }
     try:
-        os.killpg(process_id, 9)
-        return {"command": "killpg", "return_code": 0}
+        process.kill()
+        return {"command": "kill", "return_code": 0}
     except OSError as exc:
-        return {"command": "killpg", "return_code": 1, "error": str(exc)}
+        return {"command": "kill", "return_code": 1, "error": str(exc)}
 
 
 @dataclass(frozen=True)

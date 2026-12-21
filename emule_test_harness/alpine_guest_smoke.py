@@ -15,7 +15,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from .arch_guest_smoke import DISK_LABEL, _read_guest_file, _run_package_guest, _stage_harness
+from .arch_guest_smoke import DISK_LABEL, _guest_exit_trap, _read_guest_file, _run_package_guest, _stage_harness
 from .build_provenance import require_clean_git_source
 from .paths import get_workspace_output_root
 from .rust_local_ed2k import file_sha256
@@ -118,18 +118,7 @@ set -eu
 exec >/dev/{terminal} 2>&1
 data={data}
 key={shlex.quote(key_name)}
-finish() {{
-    status=$?
-    trap - EXIT
-    if mountpoint -q "$data"; then
-        printf '%s\\n' "$status" > "$data/guest.exit"
-        sync
-        umount "$data"
-    fi
-    poweroff
-    exit "$status"
-}}
-trap finish EXIT
+{_guest_exit_trap(alpine=True)}
 mkdir -p "$data"
 mount -t ext4 -o rw /dev/vda "$data"
 test "$(cat /etc/alpine-release)" = {ALPINE_RELEASE}

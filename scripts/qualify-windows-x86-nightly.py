@@ -76,7 +76,7 @@ def verify_release_ref(channel: str, package: Path, source: str, rust_repo: Path
         raise ValueError("Stable Windows x86 qualification requires the exact release tag or a rehearsal on main")
     if tagged:
         git = ["git", "-C", str(rust_repo)]
-        subprocess.run([*git, "fetch", "--no-tags", "origin", "refs/heads/main"], check=True, timeout=90)
+        subprocess.run([*git, "fetch", "--no-tags", "origin", "refs/heads/main"], check=True)
         subprocess.run([*git, "merge-base", "--is-ancestor", source, "FETCH_HEAD"], check=True, timeout=20)
 
 

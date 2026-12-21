@@ -150,7 +150,7 @@ def test_capture_live_suite_cancellation_reaps_child_and_preserves_output(tmp_pa
             return "partial", "diagnostic"
 
     monkeypatch.setattr(windows_vm_profile_smoke.subprocess, "Popen", lambda command, **kwargs: Child())
-    suite = SimpleNamespace(run_suite_command=None, terminate_process_tree=lambda pid, cmd: killed.append((pid, cmd)))
+    suite = SimpleNamespace(run_suite_command=None, terminate_suite_child=lambda child, cmd: killed.append((child.pid, cmd)))
     with pytest.raises(KeyboardInterrupt), windows_vm_profile_smoke.capture_live_suite_child_output(suite, tmp_path) as output:
         suite.run_suite_command(["python", "swarm.py"])
 

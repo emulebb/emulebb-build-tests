@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2652,7 +2654,7 @@ def test_run_suite_command_cancellation_terminates_owned_tree(monkeypatch) -> No
             return 1
 
     monkeypatch.setattr(live_e2e_suite.subprocess, "Popen", lambda command, **kwargs: Child())
-    monkeypatch.setattr(live_e2e_suite, "terminate_process_tree", lambda pid, cmd: killed.append((pid, cmd)))
+    monkeypatch.setattr(live_e2e_suite, "terminate_suite_child", lambda child, cmd: killed.append((child.pid, cmd)))
     with pytest.raises(KeyboardInterrupt):
         live_e2e_suite.run_suite_command(["child-suite"])
     assert killed == [(4321, ["child-suite"])]
@@ -2665,16 +2667,19 @@ def test_child_command_markers_include_launcher_and_script() -> None:
     ) == ["python.exe", "godzilla-local-swarm.py"]
 
 
-def test_run_suite_command_cancellation_targets_own_posix_group(monkeypatch) -> None:
-    signals = []
-    posix = SimpleNamespace(name="posix", killpg=lambda pid, sig: signals.append((pid, sig)))
+def test_run_suite_command_cancellation_targets_only_owned_posix_child(monkeypatch) -> None:
+    killed = []
+    posix = SimpleNamespace(name="posix")
     monkeypatch.setattr(live_e2e_suite, "os", posix)
 
     class Child:
         pid = 4321
 
-        def __init__(self, command, *, start_new_session):
-            assert start_new_session
+        def __init__(self, command):
+            self.command = command
+
+        def kill(self):
+            killed.append(self.command)
 
         def wait(self, timeout=None):
             if timeout is None:
@@ -2685,7 +2690,65 @@ def test_run_suite_command_cancellation_targets_own_posix_group(monkeypatch) -> 
     with pytest.raises(SystemExit) as cancelled:
         live_e2e_suite.run_suite_command(["child-suite"])
     assert cancelled.value.code == 130
-    assert signals == [(4321, 9)]
+    assert killed == [["child-suite"]]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_ci_group_cancellation_reaches_suite_descendants(tmp_path, capture, signum):
+    child = tmp_path / "child.py"
+    child.write_text(
+        """
+import os, signal
+from pathlib import Path
+
+signal.alarm(10)
+if os.fork():
+    os.wait()
+else:
+    def record(sig, frame):
+        Path(__file__).with_suffix(".signal").write_text(str(sig))
+        os._exit(0)
+
+    signal.alarm(10)
+    signal.signal(signal.SIGTERM, record)
+    signal.signal(signal.SIGINT, record)
+    Path(__file__).with_suffix(".ready").touch()
+    signal.pause()
+""", encoding="utf-8")
+    launcher = """
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from emule_test_harness import live_e2e_suite as suite, windows_vm_profile_smoke as vm
+
+child = Path(sys.argv[1])
+with vm.capture_live_suite_child_output(suite, child.parent) if sys.argv[2] == "True" else nullcontext():
+    sys.exit(suite.run_suite_command([sys.executable, "-B", str(child)]))
+"""
+    # Only the fixture starts a new session. Its group never contains pytest or the operator shell.
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-c", launcher, str(child), str(capture)],
+        start_new_session=True, cwd=Path(__file__).resolve().parents[2],
+    )
+    try:
+        deadline = time.monotonic() + 8
+        while not child.with_suffix(".ready").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        assert os.getpgid(process.pid) == process.pid
+        os.killpg(process.pid, signum)
+        assert process.wait(timeout=5) == -signum
+        receipt = child.with_suffix(".signal")
+        while not receipt.exists() or not receipt.read_text():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert int(receipt.read_text()) == signum
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
 
 
 def test_terminate_process_tree_reports_windows_cleanup_exception(monkeypatch) -> None:
@@ -2696,7 +2759,7 @@ def test_terminate_process_tree_reports_windows_cleanup_exception(monkeypatch) -
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("wmi unavailable")),
     )
 
-    result = live_e2e_suite.terminate_process_tree(4321, ["python.exe", "godzilla-local-swarm.py"])
+    result = live_e2e_suite.terminate_suite_child(SimpleNamespace(pid=4321), ["python.exe", "godzilla-local-swarm.py"])
 
     assert result["return_code"] == 1
     assert result["type"] == "RuntimeError"

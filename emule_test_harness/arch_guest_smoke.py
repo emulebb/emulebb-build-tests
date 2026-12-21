@@ -89,6 +89,36 @@ def _stage_harness(source: Path, destination: Path, revision: str, *, label: str
         raise RuntimeError(f"{label} revision differs from its source.")
 
 
+def _guest_exit_trap(*, alpine: bool = False, arm_stage: bool = False) -> str:
+    """Keep cleanup failures visible to the offline reader without skipping guest shutdown."""
+    shutdown_stage = '    stage "exit=$status"\n' if arm_stage else ""
+    shutdown = "poweroff" if alpine else "systemctl --no-block poweroff"
+    # WHY: A failed sync or unmount can leave a successful guest.exit on the disk.
+    # Replace it while still mounted and attempt poweroff even if the retry fails.
+    return f"""handoff_failed() {{
+    printf 'Guest handoff failed: %s\\n' "$1" >&2
+    [ "$status" -ne 0 ] || status=1
+    if mountpoint -q "$data"; then
+        printf '%s\\n' "$status" > "$data/guest.exit" && sync
+    fi
+}}
+finish() {{
+    status=$?
+    trap - EXIT
+    set +e
+    if mountpoint -q "$data"; then
+        printf '%s\\n' "$status" > "$data/guest.exit" || handoff_failed write
+        sync || handoff_failed sync
+        umount "$data" || handoff_failed unmount
+    else
+        [ "$status" -ne 0 ] || status=1
+    fi
+{shutdown_stage}    {shutdown}
+    exit "$status"
+}}
+trap finish EXIT"""
+
+
 def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "x86_64",
                     openapi_sha256: str | None = None) -> str:
     full_musl = openapi_sha256 is not None
@@ -158,23 +188,11 @@ test "$(boot_packages)" = "$(cat /tmp/arch-smoke-boot-packages)"
             f'printf \'%s  %s\\n\' {shlex.quote(openapi_sha256)} "$EMULEBB_REST_OPENAPI_CONTRACT_PATH"'
             ' | sha256sum --check --strict\n'
         )
-    shutdown_stage = '    stage "exit=$status"\n' if arm else ""
     return f"""#!/bin/bash
 set -euo pipefail
 exec >/dev/{console} 2>&1
 data=/mnt/{DISK_LABEL}
-{stage}finish() {{
-    status=$?
-    trap - EXIT
-{shutdown_stage}    if mountpoint -q "$data"; then
-        printf '%s\\n' "$status" > "$data/guest.exit"
-        sync
-        umount "$data"
-    fi
-    systemctl --no-block poweroff
-    exit "$status"
-}}
-trap finish EXIT
+{stage}{_guest_exit_trap(arm_stage=arm)}
 mkdir -p "$data"
 mount -o rw {handoff} "$data"
 {guest_prepare}{keyring_stage}pacman-key --init

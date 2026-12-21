@@ -470,14 +470,13 @@ def capture_live_suite_child_output(live_e2e_suite: Any, artifacts: Path):
         index = len(list(output_dir.glob("*.stdout.txt"))) + 1
         stdout_path = output_dir / f"{index:02d}-{token}.stdout.txt"
         stderr_path = output_dir / f"{index:02d}-{token}.stderr.txt"
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=os.name != "nt"
-        )
+        # Keep the CI process group so cancellation reaches the captured child and its descendants.
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         stdout = stderr = None
         try:
             stdout, stderr = process.communicate()
         except (KeyboardInterrupt, SystemExit):
-            live_e2e_suite.terminate_process_tree(process.pid, command)
+            live_e2e_suite.terminate_suite_child(process, command)
             try:
                 stdout, stderr = process.communicate(timeout=10.0)
             except subprocess.TimeoutExpired:
