@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import socket
 import struct
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -72,29 +74,42 @@ def test_build_client_specs_uses_stable_emulebb_names() -> None:
     assert specs[1].udp_port == 4902
 
 
-def test_choose_local_kad_ports_probes_explicit_lan_bind_addr(monkeypatch) -> None:
+def test_choose_local_kad_ports_uses_protocol_ranges_and_rechecks_distinct_candidates(monkeypatch) -> None:
     module = load_suite_module()
-    listen_hosts: list[str | None] = []
+    host = "192.0.2.10"
+    candidates = {socket.SOCK_STREAM: iter([6100, 6100, 6101, 6102, 6103]),
+                  socket.SOCK_DGRAM: iter([7100, 7101, 7101, 7102])}
+    probes = []
     availability_checks: list[tuple[int, str | None, bool]] = []
-    next_port = iter(range(6100, 6110))
 
-    def fake_choose_listen_port(host: str | None = None) -> int:
-        listen_hosts.append(host)
-        return next(next_port)
+    def probe_socket(family, kind):
+        assert family == socket.AF_INET
+        probe = MagicMock()
+        probe.__enter__.return_value = probe
+        probe.getsockname.return_value = (host, next(candidates[kind]))
+        probes.append(probe)
+        return probe
 
     def fake_is_port_available(port: int, *, host: str | None = None, udp: bool = False) -> bool:
         availability_checks.append((port, host, udp))
-        return True
+        return (port >= 7100) == udp and port != 7100
 
-    monkeypatch.setattr(module.rest_smoke, "choose_listen_port", fake_choose_listen_port)
+    monkeypatch.setattr(socket, "socket", probe_socket)
     monkeypatch.setattr(module.dtt, "is_port_available", fake_is_port_available)
 
-    ports = module.choose_local_kad_ports(2, "192.0.2.10")
+    assert module.choose_local_kad_ports(2, host) == [(6100, 6101, 7101), (6102, 6103, 7102)]
+    for probe in probes:
+        probe.bind.assert_called_once_with((host, 0))
+    assert availability_checks == [(6100, host, False), (6101, host, False), (7100, host, True),
+                                   (7101, host, True), (6102, host, False), (6103, host, False), (7102, host, True)]
 
-    assert ports == [(6100, 6101, 6102), (6103, 6104, 6105)]
-    assert listen_hosts == ["192.0.2.10"] * 6
-    assert all(host == "192.0.2.10" for _port, host, _udp in availability_checks)
-    assert availability_checks[2] == (6102, "192.0.2.10", True)
+
+@pytest.mark.parametrize("host", [None, "", "0.0.0.0", "::", "0", "example.invalid"])
+def test_choose_local_kad_ports_requires_explicit_ipv4_before_probing(monkeypatch, host):
+    module = load_suite_module()
+    monkeypatch.setattr(socket, "socket", lambda *args: pytest.fail("unexpected socket probe"))
+    with pytest.raises(ValueError):
+        module.choose_local_kad_ports(2, host)
 
 
 def test_wait_for_local_swarm_uses_lan_bind_addr(monkeypatch) -> None:
