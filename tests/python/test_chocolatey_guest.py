@@ -106,14 +106,14 @@ def test_guest_delegates_exact_candidate_and_checks_lifecycle_receipt(guest, mon
     monkeypatch.setattr(subject, "load_script_module", lambda *_: smoke)
     monkeypatch.setattr(subject, "_install_chocolatey", lambda *args: calls.append(("install", args)) or home)
 
-    def launch(command, *, env, timeout, check):
+    def launch(command, *, env, check):
         calls.append(("run", command))
         assert Path(command[2]).name == "smoke-rust-chocolatey.py"
         assert "--disposable-guest" in command and "--update-fixture" not in command
         assert command[command.index("--expected-payload-sha256") + 1] == guest.data["payloads"]["arm64"]
         assert env["PATH"].split(os.pathsep)[0] == str(home / "bin")
         assert env["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] == str(guest.contract)
-        assert check and timeout == 3600
+        assert check
         report = {field: guest.data[field] for field in ("sourceSha", "harnessSha", "packageSha256", "platform")}
         report.update(schema="emulebb.rust.chocolatey-smoke/1", status="passed", phase="complete",
                       releaseVersion=guest.data["version"],

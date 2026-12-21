@@ -190,7 +190,7 @@ def _scratch_device(trace: bytes, capacity: int = _SCRATCH_BYTES) -> str:
     return devices[0].decode("ascii")
 
 
-def _wait_for_guest_stage(console, pattern, deadline: float, stage: str, *, after: int = 0,
+def _wait_for_guest_stage(console, pattern, deadline: float | None, stage: str, *, after: int = 0,
                           observe: Callable[[bytes], None] | None = None) -> bytes:
     try:
         if observe is not None:
@@ -443,7 +443,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                 return_arg = " " + _scratch_device(trace, _RETURN_BYTES) if return_disk is not None else ""
                 console.serial.sendall(f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg}\r".encode("ascii"))
                 _wait_for_guest_stage(
-                    console, _RUST_RESULT, deadline, "native-result", after=native_after,
+                    console, _RUST_RESULT, None if args.source_inputs else deadline, "native-result", after=native_after,
                     observe=_native_stage_observer(
                         "NetBSD", console, netbsd_cargo=machine == "aarch64" and bool(args.source_inputs),
                     ),
@@ -464,6 +464,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                     native = {**args.source_identity, "nativeBuildReceiptSha256": result[1].decode("ascii"),
                               "daemonSha256": result[2].decode("ascii")}
                     byte_count, return_digest = int(result[3]), result[4].decode("ascii")
+                    # The scratch teardown starts after the native result, however long Cargo ran.
+                    deadline = monotonic() + 90
             _unmount_guest_scratch(console, deadline, native_after, progress)
             capacity["unmounted"] = True
         console.qmp("quit")
@@ -562,10 +564,9 @@ def _record_failure(directory: Path, failure: Exception, progress: dict | None =
     (directory / "failure.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
-def _probe_deadline_limit(architecture: str, source_build: bool) -> int:
-    if source_build:
-        return 20_100 if architecture == "arm64" else 7200
-    return 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
+def _probe_deadline_limit(*, with_scratch: bool) -> int:
+    """Allow time for the login and scratch handshake, independent of native compilation."""
+    return 900 if with_scratch or os.environ.get("GITHUB_ACTIONS") == "true" else 240
 
 
 def main() -> None:
@@ -576,7 +577,8 @@ def main() -> None:
     for name in ("firmware-code", "firmware-vars"):
         parser.add_argument(f"--{name}", nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--report-dir", required=True, type=Path)
-    parser.add_argument("--deadline-seconds", type=int, default=140)
+    parser.add_argument("--deadline-seconds", type=int, default=140,
+                        help="Bound the boot and media probes. Full source builds wait for a result.")
     parser.add_argument("--accelerator", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--probe-native-base", action="store_true", help="Verify the stock compiler and package tools.")
     scratch = parser.add_mutually_exclusive_group()
@@ -609,7 +611,7 @@ def main() -> None:
             args.source_inputs = {name: Input.read(pin) for name, pin in zip(SOURCE_MEDIA_NAMES, selected_source, strict=True)}
             args.source_identity = admit_bsd_source(args.source_inputs)
         build_scratch = args.probe_build_scratch_only or args.probe_build_scratch_with_toolchain
-        upper_deadline = 900 if build_scratch else _probe_deadline_limit(args.architecture, bool(args.source_inputs))
+        upper_deadline = _probe_deadline_limit(with_scratch=bool(build_scratch or args.source_inputs))
         if not 30 <= args.deadline_seconds <= upper_deadline:
             raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")
         if args.accelerator == "kvm" and (os.name != "posix" or not os.access("/dev/kvm", os.R_OK | os.W_OK)):

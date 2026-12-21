@@ -170,6 +170,7 @@ def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, 
             assert (lock_path / "guest-inputs" / "rust.bundle").is_file()
             iso.touch()
         elif name == "run-windows-x86-replay.py":
+            assert "--unattended" in arguments
             assert ("--registered-local-run" in arguments) == local
             guest = report / "guest"
             guest.mkdir()

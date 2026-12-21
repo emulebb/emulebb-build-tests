@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 import hashlib
 import importlib.util
@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -85,6 +86,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     native.add_argument("--native-firewall-case", choices=("disconnect", "keyed-probe", "silent", "buddy", "correlation"))
     native.add_argument("--native-ingress-admission", action="store_true")
     return parser.parse_args(argv)
+
+
+@contextmanager
+def _ingress_transport(client: str, operation: str):
+    """Identify the failed control operation without logging its URL or replaying a POST."""
+
+    try:
+        yield
+    except HTTPError as error:
+        raise RuntimeError(f"{client} {operation} returned HTTP {error.code}") from None
+    except OSError as error:
+        cause = getattr(error, "reason", error)
+        code = getattr(cause, "winerror", None) or getattr(cause, "errno", None)
+        detail = f" (OS error {code})" if isinstance(code, int) else ""
+        raise RuntimeError(f"{client} {operation} transport failed{detail}") from None
 
 
 def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[str, object]:
@@ -177,8 +193,10 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
         for name, spec in (("rust", rust_spec), ("mfc", mfc_spec)):
             base = local_kad.base_url(bind, spec)
             rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
-            request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
-            stream = owned.enter_context(server.accept()[0])
+            with _ingress_transport(name, "eD2K connect"):
+                request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
+            with _ingress_transport(name, "eD2K accept"):
+                stream = owned.enter_context(server.accept()[0])
             stream.settimeout(10)
             marker, opcode, payload = receive_frame(stream)
             if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
@@ -191,7 +209,8 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
                 identity += struct.pack("<I", 0) + socket.inet_aton(control_source)
             stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, identity))
             wait_for_ed2k_connected(base, args.api_key, 15)
-            local_kad.start_kad(base, args.api_key)
+            with _ingress_transport(name, "Kad start"):
+                local_kad.start_kad(base, args.api_key)
             rest_smoke.wait_for_kad_running(base, args.api_key, args.kad_running_timeout_seconds)
         results: dict[str, object] = {}
         for name, spec, diagnostics_dir in (
