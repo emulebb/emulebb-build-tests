@@ -309,6 +309,14 @@ class InstallerConsole:
             cleaned = _clean_console(bytes(self.raw))
             if pattern.search(_clean_console(bytes(self.raw[after:])) if after else cleaned):
                 return cleaned
+        if pattern is _BUILD_RESULT:
+            message = "Timed out waiting for the OpenBSD native build result"
+            if isinstance(observe, _NativeStageObserver) and observe.guest == "OpenBSD":
+                for stage in ("package", "compile"):
+                    if stage in observe.reported:
+                        message += f" (last observed stage: {stage})"
+                        break
+            raise TimeoutError(message)
         raise TimeoutError("OpenBSD installer did not present the expected serial prompt")
 
 

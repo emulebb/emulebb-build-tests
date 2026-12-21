@@ -690,12 +690,14 @@ def test_openbsd_local_progress_requires_a_full_leased_local_arm64_build(tmp_pat
 
 
 @pytest.mark.parametrize("mode", ["cpu", "artifact", "zero", "malformed", "no-stage", "closed", "default",
-                                  "stale", "repeated", "new-artifact", "old-log"])
+                                  "stale", "repeated", "new-artifact", "old-log", "package"])
 def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkeypatch, mode):
     samples = {"cpu": b"0 4 1 1", "artifact": b"1 4 0 0", "zero": b"0 4 0 0", "malformed": b"1 4 1 2",
                "stale": b"1 4 0 0", "repeated": b"1 4 0 0", "new-artifact": b"1 4 0 0",
                "old-log": b"1 900 0 0"}
     marker = b"" if mode == "no-stage" else b"EMULEBB_OPENBSD_BUILD_STARTED\n"
+    if mode == "package":
+        marker += b"EMULEBB_OPENBSD_COMPILE_OK " + b"1" * 64 + b" " + b"2" * 64 + b"\n"
     proof = b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"
     records = [(1, marker + b"EMULEBB_BSD_CARGO_"),
                (2, b"SAMPLE " + samples.get(mode, samples["cpu"]) + b"\r\n")]
@@ -721,8 +723,10 @@ def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkey
     observe = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
 
     def wait():
-        return console.wait_for_serial(openbsd_installer._BUILD_RESULT, timeout - 1, observe=observe,
-                                       continue_after_deadline=None if mode == "default" else lambda: observe.compiler_progress)
+        return console.wait_for_serial(
+            openbsd_installer._BUILD_RESULT, timeout - 1, observe=observe,
+            continue_after_deadline=None if mode in {"default", "package"} else lambda: observe.compiler_progress,
+        )
 
     if mode in {"cpu", "artifact", "new-artifact"}:
         assert openbsd_installer._BUILD_RESULT.search(wait())
@@ -731,8 +735,22 @@ def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkey
         with pytest.raises(RuntimeError, match="serial connection closed"):
             wait()
     else:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError) as failure:
             wait()
+        expected = "Timed out waiting for the OpenBSD native build result"
+        if mode != "no-stage":
+            stage = "package" if mode == "package" else "compile"
+            expected += f" (last observed stage: {stage})"
+        assert str(failure.value) == expected
+
+
+def test_openbsd_serial_deadline_without_observer_distinguishes_build_from_installer():
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    console.raw = bytearray(b"private serial text\n")
+    with pytest.raises(TimeoutError, match="^Timed out waiting for the OpenBSD native build result$"):
+        console.wait_for_serial(openbsd_installer._BUILD_RESULT, 0)
+    with pytest.raises(TimeoutError, match="^OpenBSD installer did not present the expected serial prompt$"):
+        console.wait_for_serial(openbsd_installer._MENU, 0)
 
 
 @pytest.mark.parametrize("upgrade", [False, True])
