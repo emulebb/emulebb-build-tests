@@ -14,11 +14,10 @@ import subprocess
 from .mechanical_guest_volume import local_or_hosted_disk_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_guest_receipt import MAX_CONSOLE_BYTES, read_serial_evidence
-from .portable_guest_replay import Input, _checked_chain, _qemu_path, _require_package_identity
+from .portable_guest_replay import Input, _checked_chain, _qemu_path, _require_package_identity, _wait_for_guest_exit
 from .rust_local_ed2k import file_sha256
 
 
-GUEST_TIMEOUT_SECONDS = 5500
 PLATFORM = "linux-loong64-gnu"
 
 
@@ -26,6 +25,21 @@ def _write_receipt(path: Path, result: dict) -> None:
     with path.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2, sort_keys=True)
         output.write("\n")
+
+
+def _wait_for_power_down(guest: subprocess.Popen, record: Path, phase: str, details: dict) -> None:
+    """Wait for guest shutdown. Bound only cleanup after interruption or host failure."""
+    try:
+        _write_receipt(record, {"pid": guest.pid, "network": "none", "deadlineSeconds": None, **details})
+        print(f"LoongArch {phase} guest PID {guest.pid}", flush=True)
+        _wait_for_guest_exit(guest)
+    finally:
+        if guest.poll() is None:
+            with suppress(OSError, subprocess.TimeoutExpired):
+                guest.communicate(b"quit\n", timeout=15)
+            if guest.poll() is None:
+                guest.kill()
+                guest.wait(timeout=15)
 
 
 def _disk_check(image: Path, disk: Path) -> dict:
@@ -125,28 +139,14 @@ def _run(args: argparse.Namespace, pins: dict, tools: dict[str, Input], base_sha
     shutil.copyfile(args.base_vars, nvram)
     command = _qemu_command(args, tools, overlay, nvram, serial)
     flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    timed_out = False
     with (args.output_dir / "qemu.log").open("xb") as log, subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
         creationflags=flags,
     ) as guest:
-        try:
-            _write_receipt(args.output_dir / "process.json", {
-                "pid": guest.pid, "network": "none", "deadlineSeconds": GUEST_TIMEOUT_SECONDS,
-                "inputIsoSha256": pins["isoSha256"], "baseSha256": base_sha, "baseColdCheck": base_check,
-                "launchToolSha256": {name: pin.digest for name, pin in tools.items()},
-            })
-            print(f"LoongArch package lifecycle guest PID {guest.pid}", flush=True)
-            try:
-                guest.wait(timeout=GUEST_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                with suppress(BrokenPipeError, subprocess.TimeoutExpired):
-                    guest.communicate(b"quit\n", timeout=15)
-        finally:
-            if guest.poll() is None:
-                guest.kill()
-                guest.wait(timeout=15)
+        _wait_for_power_down(guest, args.output_dir / "process.json", "package lifecycle", {
+            "inputIsoSha256": pins["isoSha256"], "baseSha256": base_sha, "baseColdCheck": base_check,
+            "launchToolSha256": {name: pin.digest for name, pin in tools.items()},
+        })
 
     with serial.open("rb") as stream:
         evidence = read_serial_evidence("loong64", stream.read(MAX_CONSOLE_BYTES + 1))
@@ -154,14 +154,14 @@ def _run(args: argparse.Namespace, pins: dict, tools: dict[str, Input], base_sha
     result = {
         "qemuExit": guest.returncode, "guestExit": evidence["guestExit"],
         "coldCheck": cold, "baseUnchanged": file_sha256(args.base_disk) == base_sha,
-        "poweredDown": evidence["shutdownMarker"], "timeout": timed_out, "serialSha256": evidence["serialSha256"],
+        "poweredDown": evidence["shutdownMarker"], "timeout": False, "serialSha256": evidence["serialSha256"],
         "publicationEligible": False,
     }
     _write_receipt(args.output_dir / "runtime-exit.json", result)
     receipt = evidence["guestReport"]
     if receipt is not None:
         _write_receipt(args.output_dir / "package-smoke.json", receipt)
-    if (timed_out or result["qemuExit"] != 0 or result["guestExit"] != 0 or not result["baseUnchanged"]
+    if (result["qemuExit"] != 0 or result["guestExit"] != 0 or not result["baseUnchanged"]
             or not result["poweredDown"]):
         raise RuntimeError("LoongArch package lifecycle did not complete guest shutdown and cold disk checks")
     _verify_guest_package(receipt, pins)

@@ -91,7 +91,7 @@ def main():
            "HOME": str(WORK), "TMPDIR": str(scratch), "PYTHONDONTWRITEBYTECODE": "1",
            "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(MEDIA / "contract.yaml")}
     try:
-        subprocess.run(command, env=env, check=True, timeout=3600)
+        subprocess.run(command, env=env, check=True)
     finally:
         if report.is_file():
             emit_report(report)

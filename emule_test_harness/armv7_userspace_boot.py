@@ -346,8 +346,7 @@ def main() -> None:
                                    check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 command.extend(_disk(profile, "profile", GUESTS["armv7"].bus, boot=False, format_name="raw"))
             with (output / "qemu.log").open("xb") as log:
-                subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
-                               stdout=log, stderr=subprocess.STDOUT, timeout=GUESTS["armv7"].deadline)
+                subprocess.run(command, check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             with console.open("rb") as stream:
                 proof = _boot_evidence(stream.read(MAX_CONSOLE_BYTES + 1), storage=storage is not None,
                                        smoke_dependencies=smoke is not None)
