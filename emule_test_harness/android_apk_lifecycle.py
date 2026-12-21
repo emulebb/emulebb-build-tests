@@ -792,24 +792,27 @@ class ProductionUi:
     def _hierarchy(self, *, all_windows=False):
         from .android_adb_failure import AdbOperationFailure
 
-        # WHY: AOSP DumpCommand can return success without writing a hierarchy
-        # during window transitions. Retry the missing owned file only and
-        # invalidate it every time so an old screen cannot authorize a tap.
+        # WHY: during window transitions a dump can exit nonzero or leave
+        # no file. Share one budget across both observations. Invalidate even
+        # a partial dump before retry so an old screen cannot authorize a tap.
         for attempt in range(3):
             self.shell("rm", "-f", self.path)
-            if all_windows:
-                # AOSP waits up to ten seconds for idle before dumping.
-                self.command(*self.prefix, "shell", "uiautomator", "dump", "--windows", self.path, timeout=15)
-            else:
-                self.shell("uiautomator", "dump", self.path)
             try:
+                if all_windows:
+                    # AOSP waits up to ten seconds for idle before dumping.
+                    self.command(*self.prefix, "shell", "uiautomator", "dump", "--windows", self.path, timeout=15)
+                else:
+                    self.shell("uiautomator", "dump", self.path)
                 # The hierarchy can contain the visible credential. Keep it
                 # in memory and out of diagnostic artifacts.
                 return self.shell("cat", self.path)
             except AdbOperationFailure as error:
                 failure = error.safe_failure
-                if (attempt == 2 or failure["reason"] != "missing-file" or failure["operation"] != "shell-cat"
-                        or not failure["exitCode"]):
+                retryable = (failure["operation"], failure["reason"]) in {
+                    ("shell-cat", "missing-file"),
+                    ("shell-uiautomator-dump", "unclassified-command-failure"),
+                }
+                if attempt == 2 or not retryable or (failure["exitCode"] or 0) <= 0:
                     raise
                 time.sleep(0.25)
 
