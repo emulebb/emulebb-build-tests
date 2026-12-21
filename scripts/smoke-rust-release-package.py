@@ -1310,6 +1310,7 @@ def _smoke_binary(
                 raise RuntimeError(f"{panel} panel REST backend returned non-object JSON")
             panel_routes[panel] = path
         rendered_webui = None
+        category_proof = render_webui and verify_profile_ownership and expected_identity is not None
         if render_webui:
             rendered_webui = run_webui_live_proof(
                 base_url=seeder_base_url,
@@ -1322,11 +1323,14 @@ def _smoke_binary(
                 navigation_only=True,
                 verify_stale_key_recovery=True,
                 verify_settings_edits=True,
+                category_root=temp_root if category_proof else None,
                 expected_app_identity=expected_identity,
                 public_capture_path=public_capture_path,
             )
             if rendered_webui.get("status") != "passed":
                 raise RuntimeError(f"packaged rendered WebUI proof failed: {rendered_webui!r}")
+            if category_proof and rendered_webui["checks"].get("categoryEdits", {}).get("status") != "passed":
+                raise RuntimeError("Missing packaged category edit proof")
         if not (seeder_profile / "emulebb-rust-metadata.db").exists():
             raise RuntimeError("packaged daemon did not create its profile database")
         if not (leecher_profile / "emulebb-rust-metadata.db").exists():
@@ -1474,6 +1478,7 @@ def _smoke_binary(
             "profile": "fresh-local-only",
             "renderedWebui": bool(rendered_webui),
             **({"webuiSettings": rendered_webui["checks"]["settingsForm"]} if rendered_webui else {}),
+            **({"webuiCategories": rendered_webui["checks"]["categoryEdits"]} if category_proof else {}),
             **({"publicWebuiCapture": rendered_webui["checks"]["publicCapture"]}
                if public_capture_path is not None else {}),
             "localDownload": {**local_download, "gracefulShutdowns": 3},

@@ -524,6 +524,87 @@ def _read_settings_form(page, *, base_url: str, api_key: str, timeout_seconds: f
     return surface, snapshot, result
 
 
+def _verify_package_category_edits(page, *, base_url: str, api_key: str, root: Path, timeout_ms: int) -> dict:
+    """Exercise a concurrent edit only on the disposable package seeder."""
+    if api_data(base_url, "categories", api_key) != []:
+        raise RuntimeError("Package WebUI proof requires an empty category list")
+    from playwright.sync_api import expect
+
+    name = "PackageMedia"
+    resource = f"categories/{name}"
+    item = f"{base_url}/api/v1/{resource}"
+    temporary = root / "Category temporary files"
+    incoming = root / ("Completed files " if os.name == "posix" else "Completed files")
+    changed = root / "External temporary files"
+    for directory in (temporary, incoming, changed):
+        directory.mkdir()
+
+    def write(button, method, url, body):
+        with page.expect_response(lambda r: r.request.method == method and r.url == url,
+                                  timeout=timeout_ms) as observed:
+            button.click(timeout=timeout_ms)
+        response = observed.value
+        if response.status != 200 or (body is not None and response.request.post_data_json != body):
+            raise RuntimeError("Unexpected WebUI category write")
+
+    stage = "create"
+    try:
+        _click_primary_nav(page, "Categories", timeout_ms=timeout_ms)
+        panel = page.locator("section.panel").filter(has=page.get_by_role("heading", name="Categories", exact=True))
+        panel.get_by_placeholder("Name", exact=True).fill(name, timeout=timeout_ms)
+        panel.get_by_placeholder("Temporary directory", exact=True).fill(str(temporary), timeout=timeout_ms)
+        expected = {"name": name, "tempDir": str(temporary), "destinationDir": None, "comment": ""}
+        write(panel.get_by_role("button", name="Add", exact=True), "POST", base_url + "/api/v1/categories", expected)
+        if api_data(base_url, resource, api_key) != expected:
+            raise RuntimeError("Category creation did not retain the exact native path")
+
+        stage = "clear-and-set"
+        row = panel.locator("tbody tr").filter(has_text=name)
+        temp = row.get_by_label("Temporary directory for " + name)
+        destination = row.get_by_label("Destination directory for " + name)
+        comment = row.get_by_label("Comment for " + name)
+        save = row.get_by_title("Save", exact=True)
+        expect(temp).to_have_value(str(temporary), timeout=timeout_ms)
+        temp.clear(timeout=timeout_ms)
+        destination.fill(str(incoming), timeout=timeout_ms)
+        patch = {"tempDir": None, "destinationDir": str(incoming)}
+        write(save, "PATCH", item, patch)
+        expected.update(patch)
+        expect(save).to_be_disabled(timeout=timeout_ms)
+        if api_data(base_url, resource, api_key) != expected:
+            raise RuntimeError("Category edit did not retain clear and set semantics")
+
+        stage = "external-refresh"
+        # The second client changes a directory while the primary browser
+        # holds a comment draft. Wait for its own periodic read, without reloading.
+        comment.fill("Local draft", timeout=timeout_ms)
+        external = page.request.patch(item, data={"tempDir": str(changed)}, headers={"X-API-Key": api_key},
+                                      timeout=timeout_ms, max_redirects=0)
+        if external.status != 200:
+            raise RuntimeError("External category update failed")
+        expect(temp).to_have_value(str(changed), timeout=timeout_ms)
+        expect(comment).to_have_value("Local draft", timeout=timeout_ms)
+        expect(destination).to_have_value(str(incoming), timeout=timeout_ms)
+
+        stage = "comment-only"
+        write(save, "PATCH", item, {"comment": "Local draft"})
+        expected.update(tempDir=str(changed), comment="Local draft")
+        if api_data(base_url, resource, api_key) != expected:
+            raise RuntimeError("Comment save overwrote an untouched path")
+
+        stage = "remove"
+        page.once("dialog", lambda dialog: dialog.accept())
+        write(row.get_by_title("Delete", exact=True), "DELETE", item, None)
+        expect(row).to_have_count(0, timeout=timeout_ms)
+        if api_data(base_url, "categories", api_key) != []:
+            raise RuntimeError("Category cleanup failed")
+    except Exception:
+        # Playwright assertion text can include complete machine-local paths.
+        raise RuntimeError(f"Package WebUI category proof failed at {stage}") from None
+    return {"status": "passed", "nativePaths": True, "trailingSpace": os.name == "posix",
+            "explicitClear": True, "externalRefresh": True, "commentOnly": True, "removed": True}
+
+
 def _verify_settings_form(page, *, base_url: str, api_key: str,
                           timeout_seconds: float, verify_edits: bool) -> dict:
     """Read all native fields; optional writes belong only to disposable package profiles."""
@@ -1732,6 +1813,7 @@ def run_webui_live_proof(
     navigation_only: bool = False,
     verify_stale_key_recovery: bool = False,
     verify_settings_edits: bool = False,
+    category_root: Path | None = None,
     consumer_workflow: ConsumerNetworkWorkflow | None = None,
     configure_best_effort_upnp: bool = False,
     shutdown_after_proof: bool = False,
@@ -1740,6 +1822,11 @@ def run_webui_live_proof(
 ) -> dict[str, Any]:
     """Exercises the packaged WebUI and writes a sanitized proof report."""
 
+    if category_root is not None and (
+        expected_app_identity is None or not navigation_only or consumer_workflow is not None
+        or category_root != report_path.parent or not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", base_url)
+    ):
+        raise ValueError("Category edits require a strict local synthetic native-package proof")
     if public_capture_path is not None and (expected_app_identity is None or not navigation_only
                                            or consumer_workflow is not None):
         raise ValueError("Public capture requires the strict synthetic native-package proof")
@@ -1888,6 +1975,11 @@ def run_webui_live_proof(
                     page, base_url=base_url, api_key=api_key,
                     timeout_seconds=timeout_seconds, verify_edits=verify_settings_edits,
                 )
+                if category_root is not None:
+                    report["checks"]["categoryEdits"] = _verify_package_category_edits(
+                        page, base_url=base_url, api_key=api_key, root=category_root,
+                        timeout_ms=int(timeout_seconds * 1000),
+                    )
 
                 if configure_best_effort_upnp:
                     report["checks"]["upnpConfiguration"] = _configure_best_effort_upnp(
