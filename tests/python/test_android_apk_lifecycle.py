@@ -1474,6 +1474,7 @@ def test_file_link_preflight_retains_the_failed_operation_stage(
     peer.api = 32
     file_link_started = False
     failures = 0
+    injected_failures = 3 if projected_operation == "shell-uiautomator-dump" else 1
     failed_path = None
     private = "synthetic-private-output ed2k://fixture /private/android/path"
 
@@ -1485,7 +1486,8 @@ def test_file_link_preflight_retains_the_failed_operation_stage(
     def command(*arguments, **kwargs):
         nonlocal failures, failed_path
         args = arguments[2:]
-        if file_link_started and not failures and peer.running is service_running and args[:len(operation)] == operation:
+        if (file_link_started and failures < injected_failures and peer.running is service_running
+                and args[:len(operation)] == operation):
             failures += 1
             failed_path = next((argument for argument in args if argument.startswith("/data/local/tmp/")), None)
             raise AdbOperationFailure(args, exit_code=1, stderr=private, message="Owned Android ADB command failed")
@@ -1497,7 +1499,7 @@ def test_file_link_preflight_retains_the_failed_operation_stage(
 
     raw = (tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8")
     failure = json.loads(raw)["failure"]
-    assert failures == 1
+    assert failures == injected_failures
     assert failure["stage"] == stage and stage in subject.APK_LIFECYCLE_STAGES
     assert failure["code"] == "adb-command-failed"
     assert failure["adb"] == {"exitCategory": "nonzero", "operation": projected_operation,
@@ -1952,6 +1954,56 @@ def test_browser_return_retries_only_missing_fresh_hierarchy(monkeypatch, reason
     assert calls == [("shell", "rm", "-f", ui.path), ("shell", "uiautomator", "dump", ui.path),
                      ("shell", "cat", ui.path)] * expected_attempts
     assert sleeps == [0.25] * (expected_attempts - 1)
+
+
+@pytest.mark.parametrize("all_windows", [False, True])
+@pytest.mark.parametrize("outcomes,expected", [
+    (["dump", "fresh"], "fresh"),
+    (["missing", "dump", "fresh"], "fresh"),
+    (["dump", "missing", "dump"], "unclassified-command-failure"),
+    (["dump", "dump", "dump"], "unclassified-command-failure"),
+    (["denied"], "permission-denied"),
+    (["offline"], "device-offline"),
+    (["signal"], "unclassified-command-failure"),
+    (["no-status"], "unclassified-command-failure"),
+    (["read"], "unclassified-command-failure"),
+])
+def test_hierarchy_retries_only_incomplete_observations_with_one_budget(monkeypatch, all_windows, outcomes, expected):
+    sleeps, pending = [], list(outcomes)
+    monkeypatch.setattr(subject.time, "sleep", sleeps.append)
+    snapshot = "stale"
+    invalidations = 0
+
+    def command(*args, **kwargs):
+        nonlocal snapshot, invalidations
+        call = args[2:]
+        if call == ("shell", "rm", "-f", ui.path):
+            invalidations += 1
+            snapshot = None
+        elif call[:3] == ("shell", "uiautomator", "dump"):
+            assert snapshot is None and call[-1] == ui.path
+            assert ("--windows" in call) == all_windows
+            snapshot = pending.pop(0)
+            if snapshot in {"dump", "denied", "offline", "signal", "no-status"}:
+                detail = {"denied": "Permission denied", "offline": "device offline"}.get(snapshot, "unknown")
+                code = {"signal": -9, "no-status": None}.get(snapshot, 1)
+                raise AdbOperationFailure(call, exit_code=code, stderr=detail)
+        else:
+            assert call == ("shell", "cat", ui.path)
+            assert snapshot in {"missing", "read", "fresh"}
+            if snapshot != "fresh":
+                detail = "No such file or directory" if snapshot == "missing" else "unknown"
+                raise AdbOperationFailure(call, exit_code=1, stderr=detail)
+            return "<hierarchy/>"
+
+    ui = subject.ProductionUi(command)
+    if expected == "fresh":
+        assert ui._hierarchy(all_windows=all_windows) == "<hierarchy/>"
+    else:
+        with pytest.raises(AdbOperationFailure, match=expected):
+            ui._hierarchy(all_windows=all_windows)
+    assert not pending and invalidations == len(outcomes)
+    assert sleeps == [0.25] * (len(outcomes) - 1)
 
 
 @pytest.mark.parametrize("fault", ["null-root", "idle-timeout", "silent-no-write", "partial-write", "invalidation-failed", None])
