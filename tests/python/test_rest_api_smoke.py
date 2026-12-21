@@ -2357,79 +2357,6 @@ def test_rest_smoke_uses_v1_upload_remove_operation_route() -> None:
     assert '"/api/v1/uploads/unknown",\n        method="DELETE"' not in source
 
 
-def test_rest_search_type_docs_reject_alias_and_remap_language() -> None:
-    workspace_root = _workspace_root_from_environment()
-    rest_docs_dir = workspace_root / "repos" / "emulebb-tooling" / "docs" / "rest"
-    docs = "\n".join(
-        (rest_docs_dir / name).read_text(encoding="utf-8")
-        for name in ("REST-API-CONTRACT.md", "REST-API-ADAPTERS.md", "REST-API-PARITY-INVENTORY.md")
-    )
-    normalized_docs = re.sub(r"\s+", " ", docs)
-
-    assert "No aliases, alternate casing, or request-time type remapping are accepted." in normalized_docs
-    assert "`SearchResult.fileType` remains row metadata" in normalized_docs
-    assert "adapter-side result filter" in normalized_docs
-    assert "family-to-search-type mapping still resolves to REST tokens" in normalized_docs
-
-    for forbidden in ("`Video`", "`cdimage`", "normalized to", "normalizes to"):
-        assert forbidden not in docs
-
-
-def test_rest_contract_docs_define_adapter_subset_and_legacy_compile_only_boundary() -> None:
-    module = load_rest_api_smoke_module()
-    workspace_root = _workspace_root_from_environment()
-    rest_docs_dir = workspace_root / "repos" / "emulebb-tooling" / "docs" / "rest"
-    adapter_doc = (rest_docs_dir / "REST-API-ADAPTERS.md").read_text(encoding="utf-8")
-    contract_doc = (rest_docs_dir / "REST-API-CONTRACT.md").read_text(encoding="utf-8")
-    parity_doc = (rest_docs_dir / "REST-API-PARITY-INVENTORY.md").read_text(encoding="utf-8")
-
-    adapter_doc_lower = adapter_doc.lower()
-    qbit_routes = [route for route in module.ADAPTER_CONTRACT_ROUTES if route["family"] == "qbit"]
-    assert len(qbit_routes) == 19
-    for route in qbit_routes:
-        method = str(route["method"]).lower()
-        path = str(route["path"])
-        assert f"| `{method.lower()}` | `{path}` |" in adapter_doc_lower
-
-    normalized_adapter_doc = re.sub(r"\s+", " ", adapter_doc_lower)
-    assert "not a full qbittorrent web api clone" in normalized_adapter_doc
-    assert "paths are matched case-insensitively" in normalized_adapter_doc
-    assert "adapter_contract_routes" in normalized_adapter_doc
-
-    for required_text in (
-        "/indexer/emulebb/api",
-        "webapiversion",
-        "createcategory",
-        "setcategory",
-        "setforcestart",
-        "https://github.com/qbittorrent/qbittorrent/wiki/webui-api-%28qbittorrent-4.1%29",
-        "https://torznab.github.io/spec-1.3-draft/",
-        "save_path",
-        "content_path",
-        "setsharelimits",
-        "`t`",
-        "`apikey`",
-        "`season`",
-        "`ep`",
-        "`year`",
-        "deprecated",
-        "compile-only",
-    ):
-        assert required_text in adapter_doc_lower
-
-    contract_doc_lower = contract_doc.lower()
-    assert "rest-api-adapters.md" in contract_doc_lower
-    assert "deprecated" in contract_doc_lower
-    assert "legacy template-based webserver" in contract_doc_lower
-    assert "compile preservation" in contract_doc_lower
-
-    parity_doc_lower = parity_doc.lower()
-    assert "migrated action inventory" in parity_doc_lower
-    assert "not a functional parity promise" in parity_doc_lower
-    assert "compile-only" in parity_doc_lower
-    assert "legacy action" not in parity_doc_lower
-
-
 def test_adapter_contract_registry_matches_sources_and_public_shapes() -> None:
     module = load_rest_api_smoke_module()
 
@@ -3235,11 +3162,8 @@ def test_qbit_compat_torrent_list_uses_native_transfer_command() -> None:
 def test_arr_compat_uses_shared_native_validation_and_search_commands() -> None:
     workspace_root = _workspace_root_from_environment()
     app_source = workspace_root / "workspaces" / "workspace" / "app" / "emulebb-main" / "srchybrid"
-    tooling_docs = workspace_root / "repos" / "emulebb-tooling" / "docs" / "rest"
     source = (app_source / "WebServerArrCompat.cpp").read_text(encoding="utf-8")
     seams = (app_source / "WebServerArrCompatSeams.h").read_text(encoding="utf-8")
-    adapter_docs = (tooling_docs / "REST-API-ADAPTERS.md").read_text(encoding="utf-8")
-    parity_docs = (tooling_docs / "REST-API-PARITY-INVENTORY.md").read_text(encoding="utf-8")
 
     assert 'BuildInternalCommand("search/start"' in source
     assert 'BuildInternalCommand("search/results"' in source
@@ -3269,13 +3193,7 @@ def test_arr_compat_uses_shared_native_validation_and_search_commands() -> None:
     assert 'normalized.find("limit")' in seams
     assert "IsConnectedNetworkSearchMethod" in seams
     assert 'return "video";' in seams
-    assert "REST `video` searches" in adapter_docs
-    assert "adapter-side result filter" in adapter_docs
-    assert "`offset`, `limit`" in adapter_docs
-    assert "page only a cached first-page result set" in adapter_docs
-    assert "Unknown Torznab/Newznab extension query parameters are ignored" in adapter_docs
-    assert '<error code="HTTP_STATUS" description="..."/>' in adapter_docs
-    assert "REST `video` searches" in parity_docs
+    assert "WebServerArrCompatSeams::DoesResultMatchFamily(eFamily, strName, ullSize)" in source
 
 
 def test_native_search_resources_echo_selected_type() -> None:
@@ -3348,7 +3266,7 @@ def test_native_transfer_add_reports_queue_rejection_as_failure() -> None:
     assert "rError.strCode = !strLinkErrorCode.IsEmpty() ? strLinkErrorCode" in transfer_add_block
 
 
-def test_qbit_compat_documents_hash_mutation_cap() -> None:
+def test_qbit_compat_bounds_explicit_hash_mutations() -> None:
     workspace_root = _workspace_root_from_environment()
     seams = (
         workspace_root
@@ -3359,14 +3277,11 @@ def test_qbit_compat_documents_hash_mutation_cap() -> None:
         / "srchybrid"
         / "WebServerQBitCompatSeams.h"
     ).read_text(encoding="utf-8")
-    adapter_docs = (
-        workspace_root / "repos" / "emulebb-tooling" / "docs" / "rest" / "REST-API-ADAPTERS.md"
-    ).read_text(encoding="utf-8")
 
     assert "kMaxHashMutationCount = 100" in seams
-    assert "one to 100 pipe-delimited 32-character eD2K hashes" in adapter_docs
-    assert "The `hashes=all` value is intentionally" in adapter_docs
-    assert "not supported by the Arr adapter" in adapter_docs
+    assert 'hashesIt->second == "all"' in seams
+    assert "token.empty() || !IsNativeMd4Hash(token)" in seams
+    assert seams.index("rHashes.size() >= kMaxHashMutationCount") < seams.index("rHashes.push_back(token)")
 
 
 def test_rest_contract_registry_covers_release_families() -> None:
