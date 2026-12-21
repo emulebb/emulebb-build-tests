@@ -801,6 +801,28 @@ def test_openbsd_serial_waits_for_native_result_without_a_compiler_clock(monkeyp
         assert str(failure.value) == expected
 
 
+@pytest.mark.parametrize("prompt", [b"ddb{0}> ", b"db{12}>", b"db> "])
+@pytest.mark.parametrize("buffered", [True, False])
+def test_native_wait_detects_a_guest_stopped_in_the_kernel_debugger(prompt, buffered):
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    panic = b"\r\npanic: private guest diagnostic\r\nStopped at db_enter\r\n"
+    console.raw = bytearray(panic + prompt if buffered else panic[:5])
+    chunks = iter([panic[5:] + prompt[:1], prompt[1:]])
+    console.serial = SimpleNamespace(settimeout=lambda _: None, recv=lambda _: next(chunks))
+    console.transcript = BytesIO()
+    with pytest.raises(RuntimeError, match="^BSD guest entered the kernel debugger after a panic$"):
+        console.wait_for_serial(openbsd_installer._BUILD_RESULT, None)
+
+
+@pytest.mark.parametrize("noise", [b"panic: from compiler test\n", b"db> \n", b"ddb{0}> \n"])
+def test_native_wait_ignores_old_debugger_output_and_isolated_messages(noise):
+    console = object.__new__(openbsd_installer.InstallerConsole)
+    previous = b"panic: earlier input\r\nddb{0}> \r\n"
+    result = b"EMULEBB_OPENBSD_BUILD_FAILED compile\n"
+    console.raw = bytearray(previous + noise + result)
+    assert console.wait_for_serial(openbsd_installer._BUILD_RESULT, None, after=len(previous)).endswith(result)
+
+
 def test_openbsd_serial_deadline_without_observer_distinguishes_build_from_installer():
     console = object.__new__(openbsd_installer.InstallerConsole)
     console.raw = bytearray(b"private serial text\n")

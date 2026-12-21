@@ -28,6 +28,8 @@ from .rust_local_ed2k import file_sha256
 
 
 _MAX_SERIAL = 1024**2
+_KERNEL_PANIC = re.compile(rb"^\r?(?:\[[ 0-9.]+\][ \t]+)?panic:", re.M)
+_KERNEL_DEBUGGER = re.compile(rb"^\r?d?db(?:\{[0-9]+\})?>[ \t]*\r?$", re.M)
 _LOADER = re.compile(rb"boot>\s*$", re.M)
 _MENU = re.compile(rb"\(I\)nstall.*\(S\)hell.*\?", re.I)
 _KERNEL = re.compile(rb"^\r?OpenBSD 8\.0 \(RAMDISK(?:_CD)?\) #\d+: ", re.M)
@@ -271,7 +273,17 @@ class InstallerConsole:
     def wait_for_serial(self, pattern: re.Pattern, deadline: float | None, *, after: int = 0,
                         observe: Callable[[bytes], None] | None = None) -> bytes:
         """Use a prompt deadline or wait for a native build result while the guest is alive."""
-        if pattern.search(_clean_console(bytes(self.raw[after:]))):
+        def received_result() -> bool:
+            current = _clean_console(bytes(self.raw[after:]))
+            if deadline is None:
+                # QEMU can stay alive indefinitely at the BSD kernel debugger.
+                # Require both signals from this command, including split reads.
+                panic = _KERNEL_PANIC.search(current)
+                if panic and _KERNEL_DEBUGGER.search(current, panic.end()):
+                    raise RuntimeError("BSD guest entered the kernel debugger after a panic")
+            return pattern.search(current) is not None
+
+        if received_result():
             return _clean_console(bytes(self.raw))
         while True:
             remaining = 0.5 if deadline is None else deadline - monotonic()
@@ -292,9 +304,8 @@ class InstallerConsole:
             self.transcript.write(chunk)
             if observe is not None:
                 observe(chunk)
-            cleaned = _clean_console(bytes(self.raw))
-            if pattern.search(_clean_console(bytes(self.raw[after:])) if after else cleaned):
-                return cleaned
+            if received_result():
+                return _clean_console(bytes(self.raw))
         if pattern is _BUILD_RESULT:
             message = "Timed out waiting for the OpenBSD native build result"
             if isinstance(observe, _NativeStageObserver) and observe.guest == "OpenBSD":
