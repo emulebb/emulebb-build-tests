@@ -545,17 +545,39 @@ def _verify_replay_transfer(runtime: dict) -> None:
         raise ValueError("OpenBSD replay did not prove the retained transfer and same-profile restart")
 
 
-def _admit_trusted_release_budget(input_cd: Input, receipt: dict) -> None:
-    """Prove the extra guest time belongs to the protected release and its sealed Stable source."""
+def _authorized_openbsd_rehearsal(ref: str, source: str) -> bool:
+    """Bind the worker's explicit approval to a full, nonpublishing dispatch."""
+    if (re.fullmatch(r"refs/heads/(?:chore|fix|feature)/[A-Za-z0-9][A-Za-z0-9._-]*", ref) is None
+            or ".." in ref or ref.endswith((".", ".lock"))
+            or os.environ.get("EMULEBB_OPENBSD_ARM64_REHEARSAL") != f"{ref}@{source}"):
+        return False
+    try:
+        inputs = _object(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()).get("inputs")
+    except (KeyError, OSError, ValueError, RecursionError):
+        return False
+    return (isinstance(inputs, dict) and inputs.get("stable_rehearsal") == "true"
+            and inputs.get("platform_profile") == "full" and inputs.get("ref") == source
+            and inputs.get("publish_stable", "") == "" and inputs.get("branch_diagnostic_version", "") == "")
+
+
+def _trusted_openbsd_release_source(receipt: dict) -> str:
+    ref = os.environ.get("GITHUB_REF", "")
     expected = {
         "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "RUNNER_ENVIRONMENT": "self-hosted",
-        "GITHUB_REPOSITORY": "emulebb/emulebb-rust", "GITHUB_REF": "refs/heads/main",
-        "GITHUB_WORKFLOW_REF": "emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main",
+        "GITHUB_REPOSITORY": "emulebb/emulebb-rust",
+        "GITHUB_WORKFLOW_REF": f"emulebb/emulebb-rust/.github/workflows/release.yml@{ref}",
     }
     source = os.environ.get("GITHUB_SHA", "")
     if (any(os.environ.get(key) != value for key, value in expected.items())
-            or re.fullmatch(r"[a-f0-9]{40}", source) is None or receipt.get("sourceSha") != source):
+            or re.fullmatch(r"[a-f0-9]{40}", source) is None or receipt.get("sourceSha") != source
+            or (ref != "refs/heads/main" and not _authorized_openbsd_rehearsal(ref, source))):
         raise ValueError("Trusted OpenBSD release budget requires the exact protected self-hosted Actions release")
+    return source
+
+
+def _admit_trusted_release_budget(input_cd: Input, receipt: dict) -> None:
+    """Prove the extra guest time belongs to the protected release and its sealed Stable source."""
+    source = _trusted_openbsd_release_source(receipt)
     _admit_toolchain_media(input_cd, receipt, "arm64")
     version = receipt.get("version", "")
     if re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) is None:
