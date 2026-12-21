@@ -74,6 +74,39 @@ def test_openbsd_native_observer_only_reports_complete_bounded_cargo_samples(cap
     ]
 
 
+def test_openbsd_active_workers_are_bounded_to_the_current_compile_sample(capsys):
+    observe = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
+    sample = b"EMULEBB_BSD_CARGO_SAMPLE 300 900 1 0\n"
+    worker = b"EMULEBB_BSD_CARGO_ACTIVE rustc emulebb_daemon R 10:03.22\r\n"
+    observe(sample + worker + b"EMULEBB_OPENBSD_BUILD_STARTED\n" + worker)
+    observe(b"EMULEBB_BSD_CARGO_SAMPLE 299 0 1 0\n" + worker)
+    observe(sample + worker[:-1])
+    assert "Cargo active" not in capsys.readouterr().out
+    observe(b"\n" + worker * 16)
+    assert capsys.readouterr().out.splitlines() == [
+        "OpenBSD Cargo active: rustc emulebb_daemon state=R CPU=10:03.22"
+    ] * 16
+    observe(sample + b"EMULEBB_BSD_CARGO_ACTIVE ld.lld unknown S 0:01.11\n")
+    assert "OpenBSD Cargo active: ld.lld unknown state=S CPU=0:01.11" in capsys.readouterr().out
+    observe(b"EMULEBB_OPENBSD_COMPILE_OK " + b"a" * 64 + b" " + b"b" * 64 + b"\n" + worker + sample + worker)
+    other = openbsd_installer._NativeStageObserver("NetBSD", at_line_start=True)
+    other(b"EMULEBB_NETBSD_RUST_STAGE compile\n" + sample + worker)
+    assert "Cargo active" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", [
+    b"shell unknown R 0:01.00", b"rustc /private/path R 0:01.00", b"rustc test R+ 0:01.00",
+    b"rustc test R 0:01.00 extra", b"rustc test R invalid", b"rustc " + b"x" * 73 + b" S 0:01.00",
+    b"x" * 300,
+])
+def test_openbsd_malformed_worker_closes_the_sample(capsys, bad):
+    observe = openbsd_installer._NativeStageObserver("OpenBSD", at_line_start=True)
+    observe(b"EMULEBB_OPENBSD_BUILD_STARTED\nEMULEBB_BSD_CARGO_SAMPLE 327 1200 1 0\n")
+    observe(b"EMULEBB_BSD_CARGO_ACTIVE " + bad + b"\nEMULEBB_BSD_CARGO_ACTIVE rustc test R 0:01.00\n")
+    assert "Cargo active" not in capsys.readouterr().out
+    assert not observe.compiler_progress
+
+
 @pytest.mark.parametrize("valid", [
     b"",
     b"EMULEBB_BSD_CARGO_SAMPLE 100 0 3 0\nEMULEBB_BSD_CARGO_SAMPLE 323 1011 2 2\r\n",
@@ -123,6 +156,8 @@ def test_openbsd_foreground_build_relays_only_samples_and_keeps_status(tmp_path,
               'if native_build "$@"; then status=0; else status=$?; fi\n'
               'printf "build exit %s\\n" "$status"\nexit "$status"\n')
     sample = "EMULEBB_BSD_CARGO_SAMPLE 15 2 2 1"
+    late = "EMULEBB_BSD_CARGO_SAMPLE 327 1200 1 0"
+    worker = "EMULEBB_BSD_CARGO_ACTIVE build-script-build " + "a" * 72 + " S 1234567890:01.00"
     command = (
         "import sys, time\n"
         "assert sys.stdin.read() == 'owned-stdin\\n'\n"
@@ -133,6 +168,12 @@ def test_openbsd_foreground_build_relays_only_samples_and_keeps_status(tmp_path,
         f"print({sample[:25]!r}, end='', flush=True)\n"
         "time.sleep(0.1)\n"
         f"print({sample[25:]!r}, flush=True)\n"
+        f"print({worker!r}, flush=True)\n"
+        f"print({late!r}, flush=True)\n"
+        "print('EMULEBB_BSD_CARGO_ACTIVE rustc /private/path R 0:01.00', flush=True)\n"
+        f"print({worker!r}, flush=True)\n"
+        f"print({late!r}, flush=True)\n"
+        f"for _ in range(17): print({worker!r}, flush=True)\n"
         "time.sleep(2 * int(sys.argv[2]))\n"
         "print('EMULEBB_BSD_CARGO_SAMPLE 16 0 1 1', end='', flush=True)\n"
         "raise SystemExit(int(sys.argv[1]))\n"
@@ -141,7 +182,8 @@ def test_openbsd_foreground_build_relays_only_samples_and_keeps_status(tmp_path,
                              python, "-B", "-c", command, str(status), str(int(relays))],
                             input="owned-stdin\n", text=True, capture_output=True, timeout=15)
     assert result.returncode == status and not result.stderr
-    assert result.stdout.splitlines() == ([sample] if relays else []) + [f"build exit {status}"]
+    expected = [sample, late, late] + [worker] * 16 if relays else []
+    assert result.stdout.splitlines() == expected + [f"build exit {status}"]
     private_log = (tmp_path / "build.log").read_text()
     assert "private compiler path" in private_log and "15 2 2 3" in private_log
     assert private_log.endswith("EMULEBB_BSD_CARGO_SAMPLE 16 0 1 1")
@@ -623,15 +665,17 @@ def test_openbsd_local_progress_requires_a_full_leased_local_arm64_build(tmp_pat
 
 
 @pytest.mark.parametrize("mode", ["cpu", "artifact", "zero", "malformed", "no-stage", "closed", "default",
-                                  "stale", "repeated", "new-artifact", "old-log"])
+                                  "stale", "repeated", "new-artifact", "old-log", "active-only"])
 def test_openbsd_serial_allows_a_proven_local_compile_to_reach_its_result(monkeypatch, mode):
     samples = {"cpu": b"0 4 1 1", "artifact": b"1 4 0 0", "zero": b"0 4 0 0", "malformed": b"1 4 1 2",
                "stale": b"1 4 0 0", "repeated": b"1 4 0 0", "new-artifact": b"1 4 0 0",
-               "old-log": b"1 900 0 0"}
+               "old-log": b"1 900 0 0", "active-only": b"327 900 1 0"}
     marker = b"" if mode == "no-stage" else b"EMULEBB_OPENBSD_BUILD_STARTED\n"
     proof = b"EMULEBB_OPENBSD_BUILD_OK " + b"1" * 64 + b" " + b"2" * 64 + b" 12 " + b"3" * 64 + b"\n"
     records = [(1, marker + b"EMULEBB_BSD_CARGO_"),
                (2, b"SAMPLE " + samples.get(mode, samples["cpu"]) + b"\r\n")]
+    if mode == "active-only":
+        records.append((3, b"EMULEBB_BSD_CARGO_ACTIVE rustc emulebb_daemon R 10:03.22\n"))
     if mode in {"repeated", "new-artifact"}:
         count = b"1" if mode == "repeated" else b"2"
         records.append((300, b"EMULEBB_BSD_CARGO_SAMPLE " + count + b" 4 0 0\n"))
@@ -715,6 +759,8 @@ def test_guest_receipt_admits_bounded_build_script_failures(diagnostic):
 
 def test_openbsd_failure_receipt_keeps_sanitized_compiler_workers(tmp_path):
     markers = (
+        b"EMULEBB_BSD_CARGO_SAMPLE 327 1200 1 0\n"
+        b"EMULEBB_BSD_CARGO_ACTIVE rustc emulebb_daemon R 10:03.22\n"
         b"EMULEBB_BSD_CARGO_WORKER rustc emulebb_rest R 10:34.20\n"
         b"EMULEBB_BSD_CARGO_WORKER clang++ unknown S 0:03.91\n"
         b"EMULEBB_BSD_CARGO_WORKER rustc /private/argv R 10:34.20\n"
@@ -722,6 +768,7 @@ def test_openbsd_failure_receipt_keeps_sanitized_compiler_workers(tmp_path):
     (tmp_path / "serial.log").write_bytes(markers)
     openbsd_installer._record_failure(tmp_path, RuntimeError("cargo timed out"))
     report = json.loads((tmp_path / "failure.json").read_text(encoding="utf-8"))
+    assert "emulebb_daemon" not in json.dumps(report)
     assert report["knownStages"]["cargoTimeoutWorkers"] == [
         {"tool": "rustc", "crate": "emulebb_rest", "state": "R", "cpuTime": "10:34.20"},
         {"tool": "clang++", "crate": "unknown", "state": "S", "cpuTime": "0:03.91"},

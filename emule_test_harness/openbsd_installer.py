@@ -81,10 +81,12 @@ _BUILD_STAGE = re.compile(rb"^\r?EMULEBB_BSD_NATIVE_STAGE (authority|extract|pin
 _CARGO_PROGRESS = re.compile(
     rb"^\r?EMULEBB_BSD_CARGO_PROGRESS ([0-9]{1,5}) ([0-9]{1,5}) ([A-Za-z0-9_-]{1,72})\r?$", re.M,
 )
-_CARGO_WORKER = re.compile(
-    rb"^\r?EMULEBB_BSD_CARGO_WORKER (as|build-script-build|cc|c[+][+]|clang|clang[+][+]|ld|ld[.]lld|rust-lld|rustc) "
-    rb"([A-Za-z0-9_]{1,72}) ([A-Z]) ([0-9:.]{1,20})\r?$", re.M,
+_CARGO_WORKER_FIELDS = (
+    rb"(as|build-script-build|cc|c[+][+]|clang|clang[+][+]|ld|ld[.]lld|rust-lld|rustc) "
+    rb"([A-Za-z0-9_]{1,72}) ([A-Z]) ([0-9:.]{1,20})"
 )
+_CARGO_WORKER = re.compile(rb"^\r?EMULEBB_BSD_CARGO_WORKER " + _CARGO_WORKER_FIELDS + rb"\r?$", re.M)
+_CARGO_ACTIVE = re.compile(rb"EMULEBB_BSD_CARGO_ACTIVE " + _CARGO_WORKER_FIELDS + rb"\n")
 _UPGRADE_STAGE = re.compile(
     rb"^\r?EMULEBB_BSD_RUNTIME_UPGRADE_STEP (upgrade-inputs|baseline-source|candidate-source|openapi-contract|p2p-(?:loopback|route)|"
     rb"package-authority|package-manager-(?:delete|add|check)|installed-daemon-identity|"
@@ -164,6 +166,7 @@ class _NativeStageObserver:
         self.discard = not at_line_start
         self.reported: set[str] = set()
         self.compiler_artifacts = 0
+        self.active_records_left = 0
         self.last_compiler_progress: float | None = None
 
     @property
@@ -172,9 +175,19 @@ class _NativeStageObserver:
                 and monotonic() - self.last_compiler_progress < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
 
     def _report(self, line: bytes) -> None:
+        # WHY: a worker snapshot describes a sample, but cannot prove CPU
+        # advancement or extend the local deadline. Keep timeout evidence separate.
+        if self.active_records_left and (active := _CARGO_ACTIVE.fullmatch(line)):
+            self.active_records_left -= 1
+            tool, crate, state, cpu = (field.decode("ascii") for field in active.groups())
+            print(f"OpenBSD Cargo active: {tool} {crate} state={state} CPU={cpu}", flush=True)
+            return
+        self.active_records_left = 0
         if self.guest == "OpenBSD" and (sample := _cargo_sample(line)):
             artifacts, idle_seconds, workers, with_cpu_advance = sample
             if "compile" in self.reported and "package" not in self.reported:
+                if artifacts >= 300:
+                    self.active_records_left = 16
                 fresh_artifacts = (artifacts > self.compiler_artifacts
                                    and idle_seconds < _LOCAL_CARGO_PROGRESS_MAX_AGE_SECONDS)
                 if with_cpu_advance > 0 or fresh_artifacts:
@@ -202,6 +215,8 @@ class _NativeStageObserver:
                     self._report(line)
                 except OSError:
                     pass
+            else:
+                self.active_records_left = 0
             self.partial = b""
             self.discard = False
         tail = parts[-1]

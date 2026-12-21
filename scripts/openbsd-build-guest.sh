@@ -75,11 +75,16 @@ stop = Event()
 sample = re.compile(
     rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])"
 )
+active = re.compile(
+    rb"EMULEBB_BSD_CARGO_ACTIVE (as|build-script-build|cc|c[+][+]|clang|clang[+][+]|ld|ld[.]lld|rust-lld|rustc) "
+    rb"([A-Za-z0-9_]{1,72}) ([A-Z]) ([0-9:.]{1,20})"
+)
 
 
 def follow():
     partial = b""
     discard = False
+    records_left = 0
     try:
         with open(log, "rb", buffering=0) as stream:
             while not stop.is_set():
@@ -89,16 +94,24 @@ def follow():
                     continue
                 parts = chunk.split(b"\n")
                 for fragment in parts[:-1]:
-                    if not discard and len(partial) + len(fragment) <= 128:
+                    if not discard and len(partial) + len(fragment) <= 160:
                         line = (partial + fragment).removesuffix(b"\r")
                         match = sample.fullmatch(line)
                         if match and int(match[4]) <= int(match[3]):
+                            records_left = 16 if int(match[1]) >= 300 else 0
                             os.write(1, line + b"\n")
+                        elif records_left and active.fullmatch(line):
+                            records_left -= 1
+                            os.write(1, line + b"\n")
+                        else:
+                            records_left = 0
+                    else:
+                        records_left = 0
                     partial = b""
                     discard = False
                 if not discard:
                     tail = parts[-1]
-                    if len(partial) + len(tail) <= 128:
+                    if len(partial) + len(tail) <= 160:
                         partial += tail
                     else:
                         partial = b""
