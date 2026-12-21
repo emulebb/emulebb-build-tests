@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -460,11 +461,94 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
     return report
 
 
+def admit_category_download(*, port: int, api_key: str, deadline: float, hash_value: str, name: str,
+                            category: str | None, evidence: dict[str, Any]) -> str:
+    """Create one stopped job, retaining only closed admission facts for CI."""
+    body = {"source": {"type": "content", "hash": hash_value, "name": name, "sizeBytes": 4096},
+            "intent": "stopped"}
+    if category is not None:
+        body["category"] = category
+    payload = json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8", "X-API-Key": api_key, "Connection": "close"}
+    evidence["busyRefusals"] = 0
+    retry_deadline = min(deadline, time.monotonic() + 1.0)
+
+    def reject(reason: str) -> None:
+        evidence["reason"] = reason
+        raise RuntimeError(f"Category download admission failed: {reason}") from None
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            reject("invalid-response")
+        return fields
+
+    # WHY: The shared smoke transport retries generic busy responses and socket errors.
+    # A mutation can only be repeated after a confirmed precommit refusal.
+    while True:
+        remaining = (retry_deadline if evidence["busyRefusals"] else deadline) - time.monotonic()
+        if remaining <= 0:
+            reject("busy-exhausted" if evidence["busyRefusals"] else "phase-deadline")
+        evidence.pop("httpStatus", None)
+        try:
+            with closing(http.client.HTTPConnection(REST_ADDR, port, timeout=min(5.0, remaining))) as connection:
+                connection.request("POST", "/api/v1/downloads", payload, headers)
+                with connection.getresponse() as response:
+                    status = evidence["httpStatus"] = response.status
+                    if status not in (201, 503):
+                        reject("unexpected-status")
+                    if response.headers.get_content_type() != "application/json":
+                        reject("invalid-response")
+                    document = json.load(response, object_pairs_hook=unique_fields)
+                    location = response.getheader("Location")
+        except (ValueError, RecursionError):
+            reject("invalid-response")
+        except TimeoutError:
+            evidence["reason"] = "timeout"
+            raise TimeoutError("Category download admission timed out") from None
+        except (OSError, http.client.HTTPException):
+            evidence["reason"] = "transport"
+            raise OSError("Category download admission transport failed") from None
+        if status == 201:
+            break
+        refusal = document.get("error") if isinstance(document, dict) else None
+        code = refusal.get("code") if isinstance(refusal, dict) else None
+        if code in ("PERSISTENCE_COMMITTED", "PERSISTENCE_UNAVAILABLE", "PERSISTENCE_CLOSING"):
+            evidence["errorCode"] = code
+            reject("unexpected-status")
+        if (not isinstance(refusal, dict) or set(document) != {"error"} or location is not None
+                or set(refusal) != {"code", "message", "details"} or not isinstance(refusal["message"], str)
+                or code != "PERSISTENCE_BUSY" or refusal["details"] != {}):
+            reject("unexpected-status")
+        evidence["busyRefusals"] += 1
+        if evidence["busyRefusals"] >= 20 or time.monotonic() + 0.05 >= retry_deadline:
+            reject("busy-exhausted")
+        time.sleep(0.05)
+
+    row = document.get("data") if isinstance(document, dict) else None
+    if not isinstance(row, dict):
+        reject("invalid-response")
+    if row.get("hash") != hash_value:
+        reject("hash-mismatch")
+    try:
+        job_id = require_download_id(row, hash_value=hash_value)
+    except RuntimeError:
+        reject("invalid-id")
+    if location != f"/api/v1/downloads/{job_id}":
+        reject("location-mismatch")
+    if (row.get("name"), row.get("category"), row.get("sizeBytes"), row.get("intent")) != (
+            name, category.title() if category is not None else None, 4096, "stopped"):
+        reject("fields-mismatch")
+    evidence["reason"] = "created"
+    return job_id
+
+
 class CategoryPersistenceError(RuntimeError):
     """Carry closed category failure evidence into the uploaded campaign report."""
 
     def __init__(self, stage: str, error: Exception | None, *, graceful: bool,
-                 filename_witness: dict[str, Any] | None = None) -> None:
+                 filename_witness: dict[str, Any] | None = None,
+                 admissions: list[dict[str, Any]] | None = None) -> None:
         self.evidence = {
             "status": "failed",
             "stage": stage,
@@ -482,6 +566,8 @@ class CategoryPersistenceError(RuntimeError):
             self.evidence["httpStatus"] = error.code
         if filename_witness is not None:
             self.evidence["reenabledFilenameFailure"] = filename_witness
+        if admissions:
+            self.evidence["downloadAdmissions"] = admissions
         super().__init__("Category persistence proof failed")
 
 
@@ -653,22 +739,10 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         return [download(job_id).get("category") for job_id in job_ids]
 
     def add_download(hash_value: str, name: str, *, category: str | None = None) -> str:
-        body: dict[str, Any] = {"source": {"type": "content", "hash": hash_value,
-                                         "name": name, "sizeBytes": 4096}, "intent": "stopped"}
-        if category is not None:
-            body["category"] = category
-        result = smoke.http_request(base_url, "/api/v1/downloads", method="POST", api_key=package.API_KEY,
-                                    json_body=body, request_timeout_seconds=min(5.0, remaining()))
-        if result["status"] != 201:
-            raise RuntimeError(f"Fresh download admission expected 201: {result}")
-        row = result["raw_json"]["data"]
-        job_id = require_download_id(row, hash_value=hash_value)
-        if result["headers"].get("location") != f"/api/v1/downloads/{job_id}":
-            raise RuntimeError("Download creation did not return its canonical resource URI")
-        if (row.get("name"), row.get("category"), row.get("sizeBytes"), row.get("intent")) != (
-                name, category.title() if category is not None else None, 4096, "stopped"):
-            raise RuntimeError(f"Download admission changed requested fields: {row}")
-        return job_id
+        evidence = {}
+        report.setdefault("downloadAdmissions", []).append(evidence)
+        return admit_category_download(port=port, api_key=package.API_KEY, deadline=deadline,
+                                       hash_value=hash_value, name=name, category=category, evidence=evidence)
 
     def download_action(operation: str, job_id: str) -> str:
         result = smoke.http_request(base_url, f"/api/v1/downloads/{operation}", method="POST",
@@ -1365,6 +1439,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         raise CategoryPersistenceError(
             stage, failure, graceful=report["teardown"] == "graceful",
             filename_witness=report.get("reenabledFilenameFailure"),
+            admissions=report.get("downloadAdmissions"),
         ) from failure
     return report
 

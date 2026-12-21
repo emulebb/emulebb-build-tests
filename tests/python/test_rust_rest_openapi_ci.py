@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -9,6 +10,7 @@ import urllib.error
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -389,6 +391,119 @@ def test_download_admission_keeps_allocated_job_id_separate_from_content_hash():
                 {"id": "27", "hash": "f" * 32}):
         with pytest.raises(RuntimeError, match="invalid job identity"):
             module.require_download_id(row, hash_value=hash_value)
+
+
+@pytest.fixture
+def category_admission(monkeypatch):
+    module = load_module()
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = Mock(side_effect=lambda seconds: setattr(clock, "now", clock.now + seconds))
+    monkeypatch.setattr(module, "time", clock)
+    connection = Mock()
+    monkeypatch.setattr(module.http.client, "HTTPConnection", Mock(return_value=connection))
+    row = {"id": "27", "hash": "a" * 32, "name": "Alpha.bin", "category": "Alpha",
+           "sizeBytes": 4096, "intent": "stopped"}
+    busy = {"error": {"code": "PERSISTENCE_BUSY", "message": "private", "details": {}}}
+    evidence = {}
+
+    def response(status, document, location=None):
+        body = document if isinstance(document, bytes) else json.dumps(document).encode()
+        headers = f"HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n"
+        if location is not None:
+            headers += f"Location: {location}\r\n"
+        stream = io.BytesIO((headers + "\r\n").encode() + body)
+        reply = module.http.client.HTTPResponse(SimpleNamespace(makefile=lambda *args: stream))
+        reply.begin()
+        return reply
+
+    def admit(*replies, deadline=120.0):
+        connection.getresponse.side_effect = replies
+        return module.admit_category_download(port=1, api_key="private", deadline=deadline, hash_value="a" * 32,
+                                              name="Alpha.bin", category="alpha", evidence=evidence)
+
+    return SimpleNamespace(module=module, clock=clock, connection=connection, row=row, busy=busy,
+                           evidence=evidence, response=response, admit=admit)
+
+
+def test_category_admission_repeats_only_identical_refused_request(category_admission):
+    case = category_admission
+    assert case.admit(case.response(503, case.busy),
+                      case.response(201, {"data": case.row}, "/api/v1/downloads/27")) == "27"
+    first, second = case.connection.request.call_args_list
+    assert first == second
+    assert first.args[:2] == ("POST", "/api/v1/downloads")
+    assert json.loads(first.args[2]) == {"category": "alpha", "intent": "stopped",
+                                        "source": {"type": "content", "name": "Alpha.bin",
+                                                   "hash": "a" * 32, "sizeBytes": 4096}}
+    case.clock.sleep.assert_called_once_with(0.05)
+    assert case.evidence == {"busyRefusals": 1, "httpStatus": 201, "reason": "created"}
+
+
+@pytest.mark.parametrize(("deadline", "count"), [(120.0, 20), (0.08, 2)])
+def test_category_busy_retries_respect_both_deadlines(category_admission, deadline, count):
+    case = category_admission
+    with pytest.raises(RuntimeError, match="busy-exhausted"):
+        case.admit(*(case.response(503, case.busy) for _ in range(count)), deadline=deadline)
+    assert case.clock.now < min(1.0, deadline)
+    assert case.evidence == {"busyRefusals": count, "httpStatus": 503, "reason": "busy-exhausted"}
+
+
+@pytest.mark.parametrize(("status", "document"), [
+    (200, {"data": {}}), (409, {}), (503, {"error": {"code": "PERSISTENCE_BUSY"}}),
+    (503, {"error": {"code": "PERSISTENCE_BUSY", "message": "private", "details": {"committed": True}}}),
+    (503, {"error": {"code": "PERSISTENCE_COMMITTED", "message": "private", "details": {"committed": True}}}),
+    (503, {"error": {"code": "PERSISTENCE_UNAVAILABLE", "message": "private", "details": {}}}),
+    (503, {"error": {"code": "PERSISTENCE_CLOSING", "message": "private", "details": {}}}),
+    (503, {"error": {"code": "private", "message": "private", "details": {}}}),
+])
+def test_category_admission_never_retries_ambiguous_status(category_admission, status, document):
+    case = category_admission
+    with pytest.raises(RuntimeError, match="unexpected-status") as failed:
+        case.admit(case.response(status, document))
+    case.clock.sleep.assert_not_called()
+    failure = case.module.CategoryPersistenceError("create-download-with-category-directories", failed.value,
+                                                  graceful=True, admissions=[case.evidence])
+    expected = {"busyRefusals": 0, "httpStatus": status, "reason": "unexpected-status"}
+    code = document.get("error", {}).get("code")
+    if code in ("PERSISTENCE_COMMITTED", "PERSISTENCE_UNAVAILABLE", "PERSISTENCE_CLOSING"):
+        expected["errorCode"] = code
+    assert failure.evidence["downloadAdmissions"] == [expected]
+    assert "private" not in json.dumps(failure.evidence)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"id": "027"}, "invalid-id"), ({"hash": "private"}, "hash-mismatch"),
+    ({"category": "private"}, "fields-mismatch"), ({}, "location-mismatch"),
+])
+def test_category_admission_identifies_response_mismatch(category_admission, change, reason):
+    case = category_admission
+    location = "/api/v1/downloads/27" if change else "private"
+    with pytest.raises(RuntimeError, match=reason) as failure:
+        case.admit(case.response(201, {"data": case.row | change}, location))
+    assert "private" not in str(failure.value)
+    assert case.evidence == {"busyRefusals": 0, "httpStatus": 201, "reason": reason}
+    case.connection.request.assert_called_once()
+
+
+@pytest.mark.parametrize("body", [b"private", b'{"error":{"code":"PERSISTENCE_COMMITTED",'
+                                  b'"code":"PERSISTENCE_BUSY","message":"private","details":{}}}'])
+def test_category_admission_rejects_ambiguous_json(category_admission, body):
+    case = category_admission
+    with pytest.raises(RuntimeError, match="invalid-response"):
+        case.admit(case.response(503, body))
+    assert case.evidence == {"busyRefusals": 0, "httpStatus": 503, "reason": "invalid-response"}
+    case.connection.request.assert_called_once()
+
+
+@pytest.mark.parametrize(("error", "reason"), [(TimeoutError, "timeout"), (OSError, "transport")])
+def test_category_admission_never_retries_transport_or_reuses_prior_status(category_admission, error, reason):
+    case = category_admission
+    with pytest.raises(error) as failure:
+        case.admit(case.response(503, case.busy), error("private"))
+    assert "private" not in str(failure.value)
+    assert case.evidence == {"busyRefusals": 1, "reason": reason}
+    assert case.connection.request.call_count == 2
 
 
 def test_download_action_requires_exact_successful_207_item():
