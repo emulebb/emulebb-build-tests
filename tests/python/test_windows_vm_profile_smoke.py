@@ -125,12 +125,7 @@ def test_capture_live_suite_child_output_keeps_profile_smoke_json_clean(tmp_path
     )
 
     original_runner = lambda _command: 99
-    fake_live_suite = SimpleNamespace(
-        run_suite_command=original_runner,
-        resolve_child_suite_timeout_seconds=lambda _command: 30,
-        terminate_process_tree=lambda _pid, _command: None,
-        SUITE_TIMEOUT_RETURN_CODE=124,
-    )
+    fake_live_suite = SimpleNamespace(run_suite_command=original_runner)
 
     with windows_vm_profile_smoke.capture_live_suite_child_output(fake_live_suite, tmp_path) as output_dir:
         return_code = fake_live_suite.run_suite_command([sys.executable, str(child)])
@@ -139,6 +134,31 @@ def test_capture_live_suite_child_output_keeps_profile_smoke_json_clean(tmp_path
     assert fake_live_suite.run_suite_command is original_runner
     assert (output_dir / "01-child-output.stdout.txt").read_text(encoding="utf-8") == "child stdout line\n"
     assert (output_dir / "01-child-output.stderr.txt").read_text(encoding="utf-8") == "child stderr line\n"
+
+
+def test_capture_live_suite_cancellation_reaps_child_and_preserves_output(tmp_path, monkeypatch) -> None:
+    killed = []
+    waits = []
+
+    class Child:
+        pid = 1234
+
+        def communicate(self, timeout=None):
+            waits.append(timeout)
+            if timeout is None:
+                raise KeyboardInterrupt
+            return "partial", "diagnostic"
+
+    monkeypatch.setattr(windows_vm_profile_smoke.subprocess, "Popen", lambda command, **kwargs: Child())
+    suite = SimpleNamespace(run_suite_command=None, terminate_suite_child=lambda child, cmd: killed.append((child.pid, cmd)))
+    with pytest.raises(KeyboardInterrupt), windows_vm_profile_smoke.capture_live_suite_child_output(suite, tmp_path) as output:
+        suite.run_suite_command(["python", "swarm.py"])
+
+    assert waits == [None, 10.0]
+    assert killed == [(1234, ["python", "swarm.py"])]
+    assert suite.run_suite_command is None
+    assert (output / "01-swarm.stdout.txt").read_text(encoding="utf-8") == "partial"
+    assert (output / "01-swarm.stderr.txt").read_text(encoding="utf-8") == "diagnostic"
 
 
 def test_prepare_staged_workspace_manifest_mirrors_package_helper_scripts(tmp_path) -> None:

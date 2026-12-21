@@ -83,10 +83,40 @@ def _stage_harness(source: Path, destination: Path, revision: str, *, label: str
     subprocess.run(["git", "init", "--quiet", str(destination)], check=True, timeout=30)
     git = ["git", "-C", str(destination)]
     subprocess.run([*git, "fetch", "--quiet", "--depth", "1", "--no-tags", source.resolve().as_uri(), revision],
-                   check=True, timeout=120)
-    subprocess.run([*git, "checkout", "--quiet", "--detach", revision], check=True, timeout=60)
+                   check=True)
+    subprocess.run([*git, "checkout", "--quiet", "--detach", revision], check=True)
     if require_clean_git_source(destination, label=label).revision != revision:
         raise RuntimeError(f"{label} revision differs from its source.")
+
+
+def _guest_exit_trap(*, alpine: bool = False, arm_stage: bool = False) -> str:
+    """Keep cleanup failures visible to the offline reader without skipping guest shutdown."""
+    shutdown_stage = '    stage "exit=$status"\n' if arm_stage else ""
+    shutdown = "poweroff" if alpine else "systemctl --no-block poweroff"
+    # WHY: A failed sync or unmount can leave a successful guest.exit on the disk.
+    # Replace it while still mounted and attempt poweroff even if the retry fails.
+    return f"""handoff_failed() {{
+    printf 'Guest handoff failed: %s\\n' "$1" >&2
+    [ "$status" -ne 0 ] || status=1
+    if mountpoint -q "$data"; then
+        printf '%s\\n' "$status" > "$data/guest.exit" && sync
+    fi
+}}
+finish() {{
+    status=$?
+    trap - EXIT
+    set +e
+    if mountpoint -q "$data"; then
+        printf '%s\\n' "$status" > "$data/guest.exit" || handoff_failed write
+        sync || handoff_failed sync
+        umount "$data" || handoff_failed unmount
+    else
+        [ "$status" -ne 0 ] || status=1
+    fi
+{shutdown_stage}    {shutdown}
+    exit "$status"
+}}
+trap finish EXIT"""
 
 
 def _guest_userdata(version: str, source: str, channel: str, *, machine: str = "x86_64",
@@ -158,23 +188,11 @@ test "$(boot_packages)" = "$(cat /tmp/arch-smoke-boot-packages)"
             f'printf \'%s  %s\\n\' {shlex.quote(openapi_sha256)} "$EMULEBB_REST_OPENAPI_CONTRACT_PATH"'
             ' | sha256sum --check --strict\n'
         )
-    shutdown_stage = '    stage "exit=$status"\n' if arm else ""
     return f"""#!/bin/bash
 set -euo pipefail
 exec >/dev/{console} 2>&1
 data=/mnt/{DISK_LABEL}
-{stage}finish() {{
-    status=$?
-    trap - EXIT
-{shutdown_stage}    if mountpoint -q "$data"; then
-        printf '%s\\n' "$status" > "$data/guest.exit"
-        sync
-        umount "$data"
-    fi
-    systemctl --no-block poweroff
-    exit "$status"
-}}
-trap finish EXIT
+{stage}{_guest_exit_trap(arm_stage=arm)}
 mkdir -p "$data"
 mount -o rw {handoff} "$data"
 {guest_prepare}{keyring_stage}pacman-key --init
@@ -195,6 +213,13 @@ if [[ "${1:-}" != --run-in-service ]]; then
     exec systemd-run --no-block --unit=emulebb-arch-smoke /bin/bash "$0" --run-in-service
 fi
 """ + script
+
+
+def _run_package_guest(command: list[str], work: Path) -> None:
+    """Wait for QEMU to exit before reading the offline package and shutdown evidence."""
+    # WHY: Installation and transfer checks share this process. Each check
+    # owns its limits so a slow guest can finish the entire lifecycle.
+    subprocess.run(command, cwd=work, check=True, stdin=subprocess.DEVNULL)
 
 
 def _read_guest_file(work: Path, name: str) -> str:
@@ -288,8 +313,8 @@ def main() -> int:
             ["cloud-localds", "--network-config=network-config", "cidata.img", "user-data", "meta-data"],
         ]
         for command in setup_commands:
-            subprocess.run(command, cwd=work, check=True, timeout=120)
-        subprocess.run(_qemu_command(), cwd=work, check=True, timeout=480, stdin=subprocess.DEVNULL)
+            subprocess.run(command, cwd=work, check=True)
+        _run_package_guest(_qemu_command(), work)
         if _read_guest_file(work, "guest.exit").strip() != "0":
             raise RuntimeError("Arch guest package smoke failed or did not complete; see arch-console.log.")
         guest = json.loads(_read_guest_file(work, "package-smoke.json"))

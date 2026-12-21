@@ -2122,8 +2122,9 @@ def http_request(
     extra_headers: dict[str, str] | None = None,
     request_timeout_seconds: float = 5.0,
     tls_ca_file: str | None | object = DEFAULT_HTTPS_CA_FILE,
+    retry_transient: bool = True,
 ) -> dict[str, object]:
-    """Performs one HTTP request and returns a compact structured result."""
+    """Return a structured HTTP result. Disable retries for writes with an uncertain outcome."""
 
     headers: dict[str, str] = {}
     if api_key is not None:
@@ -2148,7 +2149,7 @@ def http_request(
     context = build_urlopen_context(base_url, cafile=tls_ca_file)
     if context is not None:
         urlopen_kwargs["context"] = context
-    retry_delays = (0.2, 0.5, 1.0)
+    retry_delays = (0.2, 0.5, 1.0) if retry_transient else ()
     for attempt in range(len(retry_delays) + 1):
         try:
             with urllib.request.urlopen(request, **urlopen_kwargs) as response:

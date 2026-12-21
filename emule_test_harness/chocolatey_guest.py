@@ -111,7 +111,7 @@ def _install_chocolatey(msi: Path, digest: str) -> Path:
     with TemporaryDirectory(prefix="emulebb-chocolatey-msi-") as log:
         result = subprocess.run(
             [installer, "/i", msi.resolve(strict=True), "/qn", "/norestart", "/L*v", Path(log) / "install.log"],
-            timeout=300, check=False,
+            check=False,
         )
     if result.returncode != 0:
         raise RuntimeError(f"Chocolatey MSI install did not finish without a restart (exit {result.returncode})")

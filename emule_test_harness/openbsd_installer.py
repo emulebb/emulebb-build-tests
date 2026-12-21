@@ -56,7 +56,7 @@ _COMPILE_RESULT = re.compile(rb"^\r?EMULEBB_OPENBSD_COMPILE_OK ([a-f0-9]{64}) ([
 _CARGO_SAMPLE = re.compile(
     rb"EMULEBB_BSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9]|1[0-6]) (0|[1-9]|1[0-6])\n"
 )
-# The guest samples every five minutes. Allow one delayed sample before expiring evidence.
+# Sampling is diagnostic only. Neither a missed sample nor a quiet linker ends a build.
 _NETBSD_CARGO_SAMPLE = re.compile(rb"EMULEBB_NETBSD_CARGO_SAMPLE (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4})\n")
 _NATIVE_STAGE_MARKERS = {
     "OpenBSD": (
@@ -105,7 +105,8 @@ _UPGRADE_FAILURE = re.compile(
 
 
 _INSTALL_RESULT = re.compile(
-    rb"^\r?(?:(CONGRATULATIONS! Your OpenBSD install has been successfully completed!)|failed; check /tmp/ai/ai.log)",
+    rb"^\r?(?:(CONGRATULATIONS! Your OpenBSD install has been successfully completed!)"
+    rb"|failed; check /tmp/ai/ai.log|(EMULEBB_INSTALL_RETURNED)\r?$)",
     re.M,
 )
 _SIGNED_ISO_SHA256 = {
@@ -272,7 +273,7 @@ class InstallerConsole:
 
     def wait_for_serial(self, pattern: re.Pattern, deadline: float | None, *, after: int = 0,
                         observe: Callable[[bytes], None] | None = None) -> bytes:
-        """Use a prompt deadline or wait for a native build result while the guest is alive."""
+        """Use a prompt deadline or wait for an install or build result while the guest is alive."""
         def received_result() -> bool:
             current = _clean_console(bytes(self.raw[after:]))
             if deadline is None:
@@ -418,16 +419,24 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
             if firmware is not None:
                 answers = tuple(answer for answer in answers if "default console to com0" not in answer
                                 and not answer.startswith("Use (W)hole disk"))
+            # A return to the shell without a verdict is terminal. Split the
+            # sentinel so that even a wrapped serial echo cannot match it.
             command = "\r".join(("cat >/auto_install.conf <<'EMULEBB_INSTALL'",
-                                *answers, "EMULEBB_INSTALL", "/autoinstall", ""))
+                                *answers, "EMULEBB_INSTALL", "/autoinstall; echo; echo EMULEBB_INSTALL_''RETURNED", ""))
             after = len(console.raw)
             console.serial.sendall(command.encode("ascii"))
-            trace = console.wait_for_serial(_INSTALL_RESULT, deadline, after=after)
-            if _INSTALL_RESULT.search(trace)[1] is None:
+            # WHY: The prompt budget cannot predict how long an emulated disk
+            # takes to install the offline sets. Wait for the installer verdict.
+            trace = console.wait_for_serial(_INSTALL_RESULT, None, after=after)
+            verdict = _INSTALL_RESULT.search(trace)
+            if verdict[2] is not None:
+                raise RuntimeError("OpenBSD autoinstall returned without a verdict")
+            if verdict[1] is None:
                 raise RuntimeError("OpenBSD autoinstall reported failure")
             if mp_install and _MP_INSTALL not in trace:
                 raise RuntimeError("OpenBSD ARM64 installer did not select its multiprocessor kernel")
-        if console.process.wait(timeout=max(1, min(45, deadline - monotonic()))) != 0:
+        shutdown_timeout = 45 if disk is not None else max(1, min(45, deadline - monotonic()))
+        if console.process.wait(timeout=shutdown_timeout) != 0:
             raise RuntimeError("OpenBSD installer did not exit cleanly")
     schema = "emulebb.openbsd.installer-boot/1" if disk is None else "emulebb.openbsd.installed-disk/1"
     return {"schema": schema, "status": "passed", "osVersion": "8.0",
@@ -730,8 +739,12 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
                 if source_digest is not None:
                     after = len(console.raw)
                     compile_option = f" --compile-probe {compile_probe}" if compile_probe is not None else ""
-                    console.serial.sendall(
-                        f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option}\r".encode("ascii"))
+                    # A missing script or a killed shell cannot run the guest's
+                    # EXIT trap. Prefer the first, more specific failure if present.
+                    console.serial.sendall((
+                        f"/bin/sh /mnt/emulebb-input/build.sh {source_digest}{compile_option} "
+                        "|| { echo; echo EMULEBB_OPENBSD_BUILD_''FAILED shell; }\r"
+                    ).encode("ascii"))
                     observer = (_NativeStageObserver("OpenBSD", at_line_start=console.raw.endswith(b"\n"))
                                 if local_compile_progress else _native_stage_observer("OpenBSD", console))
                     trace = console.wait_for_serial(_BUILD_RESULT, result_deadline, after=after, observe=observer)

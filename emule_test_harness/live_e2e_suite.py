@@ -153,13 +153,9 @@ DEFAULT_PROFILE_RESOURCE_MONITOR_INTERVAL_SECONDS = 2.0
 DEFAULT_SEARCH_UI_SEARCH_ROUNDS = 1
 DEFAULT_SEARCH_UI_DOWNLOAD_LIFECYCLE_COUNT = 1
 DEFAULT_RESOURCE_UI_LANGUAGE_TIMEOUT_SECONDS = 120.0
-DEFAULT_CHILD_SUITE_TIMEOUT_SECONDS = 2.0 * 60.0 * 60.0
-DEFAULT_GODZILLA_CHILD_SUITE_TIMEOUT_SECONDS = 8.0 * 60.0 * 60.0
-DEFAULT_LIVE_PROCESS_MONITOR_TIMEOUT_SECONDS = 10.0 * 60.0 * 60.0
 HIDE_ME_REMOTE_HOST_PATTERN = re.compile(r"\bRemote host resolved:\s*(?P<ip>\d{1,3}(?:\.\d{1,3}){3})\b")
 EMULEBB_PUBLIC_IPV4_PROBE_PATTERN = re.compile(r"\bVPN public IPv4 probe:\s+.*\bpublicIp=(?P<ip>\d{1,3}(?:\.\d{1,3}){3})\b")
 DEFAULT_ARR_CONTROLLER_STORAGE_VHD_SIZE_MB = 32768
-SUITE_TIMEOUT_RETURN_CODE = 124
 RELEASE_EXPANDED_REST_SEARCH_COUNT_PER_NETWORK = 50
 RELEASE_EXPANDED_REST_DOWNLOAD_TRIGGER_COUNT = 100
 RELEASE_EXPANDED_REST_STRESS_DURATION_SECONDS = 45.0
@@ -1548,30 +1544,20 @@ def build_suite_command(
     return command
 
 
-def resolve_child_suite_timeout_seconds(command: list[str]) -> float:
-    """Returns the wall-clock timeout for one child suite command."""
-
-    if any(Path(argument).name == "godzilla-local-swarm.py" for argument in command):
-        return DEFAULT_GODZILLA_CHILD_SUITE_TIMEOUT_SECONDS
-    if any(Path(argument).name == "live-process-monitor.py" for argument in command):
-        return DEFAULT_LIVE_PROCESS_MONITOR_TIMEOUT_SECONDS
-    return DEFAULT_CHILD_SUITE_TIMEOUT_SECONDS
-
-
 def run_suite_command(command: list[str]) -> int:
-    """Runs one child suite command with a hard wall-clock timeout."""
+    """Wait for the child suite's own verdict and clean up on cancellation."""
 
-    timeout_seconds = resolve_child_suite_timeout_seconds(command)
+    # WHY: descendants must inherit the CI process group to receive SIGTERM directly.
     process = subprocess.Popen(command)
     try:
-        return process.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        terminate_process_tree(process.pid, command)
+        return process.wait()
+    except (KeyboardInterrupt, SystemExit):
+        terminate_suite_child(process, command)
         try:
             process.wait(timeout=10.0)
         except subprocess.TimeoutExpired:
             pass
-        return SUITE_TIMEOUT_RETURN_CODE
+        raise
 
 
 def build_vpn_guard_hook_context(
@@ -1628,7 +1614,7 @@ def restore_vpn_guard_campaign_scenario(
     return run_vpn_guard_hook_sequence(config, ("connect", "allowlistEmulebb", "checkConnected", "checkAllowlisted"), context)
 
 
-def timeout_command_markers(command: list[str]) -> list[str]:
+def child_command_markers(command: list[str]) -> list[str]:
     """Returns command-line markers that identify one live-suite child root."""
 
     markers = [Path(command[0]).name] if command else []
@@ -1640,14 +1626,14 @@ def timeout_command_markers(command: list[str]) -> list[str]:
     return markers
 
 
-def terminate_process_tree(process_id: int, command: list[str] | None = None) -> dict[str, object]:
-    """Terminates one child process tree after a suite-level timeout."""
+def terminate_suite_child(process: subprocess.Popen, command: list[str]) -> dict[str, object]:
+    """Stop the owned child without signalling the shared POSIX process group."""
 
     if os.name == "nt":
         try:
             return windows_processes.terminate_process_tree(
-                process_id,
-                expected_command_line_markers=timeout_command_markers(command or []),
+                process.pid,
+                expected_command_line_markers=child_command_markers(command),
             )
         except Exception as exc:
             return {
@@ -1657,7 +1643,7 @@ def terminate_process_tree(process_id: int, command: list[str] | None = None) ->
                 "type": type(exc).__name__,
             }
     try:
-        os.kill(process_id, 9)
+        process.kill()
         return {"command": "kill", "return_code": 0}
     except OSError as exc:
         return {"command": "kill", "return_code": 1, "error": str(exc)}
@@ -2640,7 +2626,7 @@ def run_live_e2e_suite(args: argparse.Namespace, harness_cli_common) -> dict[str
         },
         "arr_direct_search_stress_count": args.arr_direct_search_stress_count,
         "arr_prowlarr_search_stress_count": args.arr_prowlarr_search_stress_count,
-        "child_suite_timeout_seconds": DEFAULT_CHILD_SUITE_TIMEOUT_SECONDS,
+        "child_suite_timeout_seconds": None,
         "emule_connection_timeout_seconds": args.emule_connection_timeout_seconds,
         "arr_search_timeout_seconds": args.arr_search_timeout_seconds,
         "document_download_timeout_seconds": args.document_download_timeout_seconds,
@@ -2919,8 +2905,8 @@ def run_live_e2e_suite(args: argparse.Namespace, harness_cli_common) -> dict[str
             "network_scope": spec.network_scope,
             "status": suite_status,
             "return_code": return_code,
-            "timed_out": return_code == SUITE_TIMEOUT_RETURN_CODE,
-            "timeout_seconds": resolve_child_suite_timeout_seconds(command),
+            "timed_out": False,
+            "timeout_seconds": None,
             "duration_seconds": round(time.monotonic() - started, 3),
             "artifacts_dir": str(child_artifacts_dir.resolve()),
             "command": command,

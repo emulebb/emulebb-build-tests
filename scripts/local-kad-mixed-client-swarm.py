@@ -32,7 +32,9 @@ from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noq
 from emule_test_harness.native_kad_admission import BENCHMARK_NETWORK, observe_tracking  # noqa: E402
 from emule_test_harness.native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags  # noqa: E402
 from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME, fixture_targets  # noqa: E402
-from emule_test_harness.rust_local_ed2k import publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected  # noqa: E402
+from emule_test_harness.rust_local_ed2k import (  # noqa: E402
+    RustRestFailure, publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected,
+)
 
 
 def load_local_module(module_name: str, filename: str):
@@ -94,6 +96,8 @@ def _ingress_transport(client: str, operation: str):
 
     try:
         yield
+    except RustRestFailure as error:
+        raise RuntimeError(f"{client} {operation} returned HTTP {error.status}") from None
     except HTTPError as error:
         raise RuntimeError(f"{client} {operation} returned HTTP {error.code}") from None
     except OSError as error:
@@ -101,6 +105,37 @@ def _ingress_transport(client: str, operation: str):
         code = getattr(cause, "winerror", None) or getattr(cause, "errno", None)
         detail = f" (OS error {code})" if isinstance(code, int) else ""
         raise RuntimeError(f"{client} {operation} transport failed{detail}") from None
+
+
+def _connect_ingress_client(client: str, base: str, api_key: str) -> None:
+    """Retry only an MFC refusal before the request reached a handler."""
+
+    path = "/api/v1/servers/operations/connect"
+    with _ingress_transport(client, "eD2K connect"):
+        if client == "rust":
+            request_json(base, "POST", path, api_key, {})
+            return
+        if client != "mfc":
+            raise ValueError("Unknown ingress client")
+        for attempt in range(2):
+            result = rest_smoke.http_request(
+                base, path, method="POST", api_key=api_key, json_body={},
+                request_timeout_seconds=10, retry_transient=False,
+            )
+            status = result["status"]
+            # The readiness GET can still own MFC's only worker. Its listener
+            # sends this exact response before reading the request. Never
+            # retry an ambiguous disconnect or an application-level 503.
+            if (attempt == 0 and status == 503 and result["headers"].get("Retry-After") == "10"
+                    and result["content_type"] == "text/plain; charset=utf-8"
+                    and result["body_text"] == "eMuleBB web API is busy\n"):
+                time.sleep(10)
+                continue
+            if not 200 <= status < 300:
+                raise RuntimeError(f"mfc eD2K connect returned HTTP {status}")
+            if not isinstance(result["raw_json"], dict):
+                raise RuntimeError("mfc eD2K connect did not return a JSON object")
+            return
 
 
 def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[str, object]:
@@ -193,8 +228,7 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
         for name, spec in (("rust", rust_spec), ("mfc", mfc_spec)):
             base = local_kad.base_url(bind, spec)
             rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
-            with _ingress_transport(name, "eD2K connect"):
-                request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
+            _connect_ingress_client(name, base, args.api_key)
             with _ingress_transport(name, "eD2K accept"):
                 stream = owned.enter_context(server.accept()[0])
             stream.settimeout(10)

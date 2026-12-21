@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1380,7 +1382,8 @@ def test_godzilla_local_swarm_is_explicit_local_protocol_suite(tmp_path: Path, m
     assert option_values(commands[0], "--harness-files") == [str(live_e2e_suite.DEFAULT_GODZILLA_HARNESS_FILES)]
     assert option_values(commands[0], "--adverse-kill-cycles") == [str(live_e2e_suite.DEFAULT_GODZILLA_ADVERSE_KILL_CYCLES)]
     assert option_values(commands[0], "--p2p-bind-interface-name") == []
-    assert summary["suites"][0]["timeout_seconds"] == live_e2e_suite.DEFAULT_GODZILLA_CHILD_SUITE_TIMEOUT_SECONDS
+    assert summary["child_suite_timeout_seconds"] is None
+    assert summary["suites"][0]["timeout_seconds"] is None
 
 
 def test_plan_only_resolves_godzilla_command_without_running_child(tmp_path: Path, monkeypatch) -> None:
@@ -2575,7 +2578,7 @@ def test_suite_continues_after_failures_by_default(tmp_path: Path, monkeypatch) 
     def fail_first_suite(command: list[str]) -> int:
         nonlocal calls
         calls += 1
-        return 1 if calls == 1 else 0
+        return 124 if calls == 1 else 0
 
     monkeypatch.setattr(live_e2e_suite, "run_suite_command", fail_first_suite)
 
@@ -2585,6 +2588,8 @@ def test_suite_continues_after_failures_by_default(tmp_path: Path, monkeypatch) 
     )
 
     assert summary["status"] == "failed"
+    assert summary["suites"][0]["return_code"] == 124
+    assert summary["suites"][0]["timed_out"] is False
     assert calls == len([spec for spec in live_e2e_suite.SUITE_SPECS if spec.default_enabled])
 
 
@@ -2625,71 +2630,125 @@ def test_fail_fast_stops_after_first_failed_suite(tmp_path: Path, monkeypatch) -
     assert [script_name(command) for command in commands] == ["preference-ui-e2e.py"]
 
 
-def test_run_suite_command_times_out_and_terminates_process_tree(monkeypatch) -> None:
-    killed: list[tuple[int, list[str]]] = []
-    observed_timeouts: list[float] = []
+@pytest.mark.parametrize("script", ["child-suite.py", "godzilla-local-swarm.py", "live-process-monitor.py"])
+def test_run_suite_command_waits_for_child_verdict(monkeypatch, script) -> None:
+    class Child:
+        def wait(self):
+            return 124
 
-    class FakeProcess:
+    monkeypatch.setattr(live_e2e_suite.subprocess, "Popen", lambda command, **kwargs: Child())
+    assert live_e2e_suite.run_suite_command(["python", script]) == 124
+
+
+def test_run_suite_command_cancellation_terminates_owned_tree(monkeypatch) -> None:
+    killed = []
+    waits = []
+
+    class Child:
         pid = 4321
 
-        def __init__(self) -> None:
-            self.calls = 0
-
         def wait(self, timeout=None):
-            self.calls += 1
-            observed_timeouts.append(timeout)
-            raise subprocess.TimeoutExpired(cmd=["child-suite"], timeout=timeout or 0.0)
+            waits.append(timeout)
+            if timeout is None:
+                raise KeyboardInterrupt
+            return 1
 
-    monkeypatch.setattr(live_e2e_suite.subprocess, "Popen", lambda _command: FakeProcess())
-    monkeypatch.setattr(
-        live_e2e_suite,
-        "terminate_process_tree",
-        lambda process_id, command=None: killed.append((process_id, command or [])) or {"return_code": 0},
-    )
-
-    assert live_e2e_suite.run_suite_command(["child-suite"]) == live_e2e_suite.SUITE_TIMEOUT_RETURN_CODE
+    monkeypatch.setattr(live_e2e_suite.subprocess, "Popen", lambda command, **kwargs: Child())
+    monkeypatch.setattr(live_e2e_suite, "terminate_suite_child", lambda child, cmd: killed.append((child.pid, cmd)))
+    with pytest.raises(KeyboardInterrupt):
+        live_e2e_suite.run_suite_command(["child-suite"])
     assert killed == [(4321, ["child-suite"])]
-    assert observed_timeouts[0] == live_e2e_suite.DEFAULT_CHILD_SUITE_TIMEOUT_SECONDS
+    assert waits == [None, 10.0]
 
 
-def test_run_suite_command_uses_extended_godzilla_timeout(monkeypatch) -> None:
-    observed_timeouts: list[float] = []
-
-    class FakeProcess:
-        pid = 4321
-
-        def wait(self, timeout=None):
-            observed_timeouts.append(timeout)
-            raise subprocess.TimeoutExpired(cmd=["python", "godzilla-local-swarm.py"], timeout=timeout or 0.0)
-
-    monkeypatch.setattr(live_e2e_suite.subprocess, "Popen", lambda _command: FakeProcess())
-    monkeypatch.setattr(live_e2e_suite, "terminate_process_tree", lambda _process_id, command=None: {"return_code": 0})
-
-    assert live_e2e_suite.run_suite_command(["python", r"C:\tests\godzilla-local-swarm.py"]) == live_e2e_suite.SUITE_TIMEOUT_RETURN_CODE
-    assert observed_timeouts[0] == live_e2e_suite.DEFAULT_GODZILLA_CHILD_SUITE_TIMEOUT_SECONDS
-
-
-def test_run_suite_command_uses_extended_live_process_monitor_timeout(monkeypatch) -> None:
-    observed_timeouts: list[float] = []
-
-    class FakeProcess:
-        pid = 4321
-
-        def wait(self, timeout=None):
-            observed_timeouts.append(timeout)
-            raise subprocess.TimeoutExpired(cmd=["python", "live-process-monitor.py"], timeout=timeout or 0.0)
-
-    monkeypatch.setattr(live_e2e_suite.subprocess, "Popen", lambda _command: FakeProcess())
-    monkeypatch.setattr(live_e2e_suite, "terminate_process_tree", lambda _process_id, command=None: {"return_code": 0})
-
-    assert live_e2e_suite.run_suite_command(["python", r"C:\tests\live-process-monitor.py"]) == live_e2e_suite.SUITE_TIMEOUT_RETURN_CODE
-    assert observed_timeouts[0] == live_e2e_suite.DEFAULT_LIVE_PROCESS_MONITOR_TIMEOUT_SECONDS
-
-
-def test_timeout_command_markers_include_launcher_and_script() -> None:
-    assert live_e2e_suite.timeout_command_markers(
+def test_child_command_markers_include_launcher_and_script() -> None:
+    assert live_e2e_suite.child_command_markers(
         [r"C:\Python313\python.exe", r"C:\tests\godzilla-local-swarm.py", "--flag"]
     ) == ["python.exe", "godzilla-local-swarm.py"]
+
+
+def test_run_suite_command_cancellation_targets_only_owned_posix_child(monkeypatch) -> None:
+    killed = []
+    posix = SimpleNamespace(name="posix")
+    monkeypatch.setattr(live_e2e_suite, "os", posix)
+
+    class Child:
+        pid = 4321
+
+        def __init__(self, command):
+            self.command = command
+
+        def kill(self):
+            killed.append(self.command)
+
+        def wait(self, timeout=None):
+            if timeout is None:
+                raise SystemExit(130)
+            return 1
+
+    monkeypatch.setattr(live_e2e_suite.subprocess, "Popen", Child)
+    with pytest.raises(SystemExit) as cancelled:
+        live_e2e_suite.run_suite_command(["child-suite"])
+    assert cancelled.value.code == 130
+    assert killed == [["child-suite"]]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_ci_group_cancellation_reaches_suite_descendants(tmp_path, capture, signum):
+    child = tmp_path / "child.py"
+    child.write_text(
+        """
+import os, signal
+from pathlib import Path
+
+signal.alarm(10)
+if os.fork():
+    os.wait()
+else:
+    def record(sig, frame):
+        Path(__file__).with_suffix(".signal").write_text(str(sig))
+        os._exit(0)
+
+    signal.alarm(10)
+    signal.signal(signal.SIGTERM, record)
+    signal.signal(signal.SIGINT, record)
+    Path(__file__).with_suffix(".ready").touch()
+    signal.pause()
+""", encoding="utf-8")
+    launcher = """
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from emule_test_harness import live_e2e_suite as suite, windows_vm_profile_smoke as vm
+
+child = Path(sys.argv[1])
+with vm.capture_live_suite_child_output(suite, child.parent) if sys.argv[2] == "True" else nullcontext():
+    sys.exit(suite.run_suite_command([sys.executable, "-B", str(child)]))
+"""
+    # Only the fixture starts a new session. Its group never contains pytest or the operator shell.
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-c", launcher, str(child), str(capture)],
+        start_new_session=True, cwd=Path(__file__).resolve().parents[2],
+    )
+    try:
+        deadline = time.monotonic() + 8
+        while not child.with_suffix(".ready").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        assert os.getpgid(process.pid) == process.pid
+        os.killpg(process.pid, signum)
+        assert process.wait(timeout=5) == -signum
+        receipt = child.with_suffix(".signal")
+        while not receipt.exists() or not receipt.read_text():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert int(receipt.read_text()) == signum
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
 
 
 def test_terminate_process_tree_reports_windows_cleanup_exception(monkeypatch) -> None:
@@ -2700,7 +2759,7 @@ def test_terminate_process_tree_reports_windows_cleanup_exception(monkeypatch) -
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("wmi unavailable")),
     )
 
-    result = live_e2e_suite.terminate_process_tree(4321, ["python.exe", "godzilla-local-swarm.py"])
+    result = live_e2e_suite.terminate_suite_child(SimpleNamespace(pid=4321), ["python.exe", "godzilla-local-swarm.py"])
 
     assert result["return_code"] == 1
     assert result["type"] == "RuntimeError"

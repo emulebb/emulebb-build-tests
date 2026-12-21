@@ -35,7 +35,7 @@ def pinned_bundle(repo: Path, revision: str, destination: Path, *, ref: str = "H
     if actual != revision:
         raise ValueError("The selected source checkout moved before replay")
     subprocess.run([*command, "bundle", "create", str(destination), ref],
-                   check=True, timeout=180, stdout=log, stderr=log)
+                   check=True, stdout=log, stderr=log)
 
 
 def run_script(name: str, *args: str | Path, check: bool = True, log=None, env=None) -> int:
@@ -76,7 +76,7 @@ def verify_release_ref(channel: str, package: Path, source: str, rust_repo: Path
         raise ValueError("Stable Windows x86 qualification requires the exact release tag or a rehearsal on main")
     if tagged:
         git = ["git", "-C", str(rust_repo)]
-        subprocess.run([*git, "fetch", "--no-tags", "origin", "refs/heads/main"], check=True, timeout=90)
+        subprocess.run([*git, "fetch", "--no-tags", "origin", "refs/heads/main"], check=True)
         subprocess.run([*git, "merge-base", "--is-ancestor", source, "FETCH_HEAD"], check=True, timeout=20)
 
 

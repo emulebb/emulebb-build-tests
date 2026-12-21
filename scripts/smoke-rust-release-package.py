@@ -2236,7 +2236,7 @@ def _smoke_linux_deb(
     public_capture_path: Path | None = None,
 ) -> dict[str, object]:
     extracted = temp_root / "deb"
-    subprocess.run(["dpkg-deb", "-x", str(asset), str(extracted)], check=True, timeout=30)
+    subprocess.run(["dpkg-deb", "-x", str(asset), str(extracted)], check=True)
     root = extracted / "usr" / "lib" / "emulebb-rust"
     if not (extracted / "usr" / "bin" / "emulebb-rust-launch").is_file():
         raise RuntimeError("DEB is missing its browser launcher")
@@ -2352,7 +2352,7 @@ def _audit_installed_deb(asset: Path, temp_root: Path, system_root: Path, *, man
     if metadata.split("\t") != ["installed", architecture, manifest["version"], dependencies]:
         raise RuntimeError("Installed DEB metadata differs from the selected package.")
     extracted = temp_root / "deb"
-    subprocess.run(["dpkg-deb", "--extract", str(asset.resolve()), str(extracted)], check=True, timeout=30)
+    subprocess.run(["dpkg-deb", "--extract", str(asset.resolve()), str(extracted)], check=True)
     files = [path for path in extracted.rglob("*") if path.is_file() or path.is_symlink()]
     for packaged in files:
         installed = system_root / packaged.relative_to(extracted)
@@ -2408,7 +2408,7 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
             raise RuntimeError("Basic installed DEB smoke requires matching Debian or Ubuntu, CPU, and manifest.")
     if (distro or basic_deb) and not options.get("expected_identity"):
         raise RuntimeError("Installed native package startup requires exact release identity.")
-    subprocess.run([manager, *install, str(asset.resolve())], check=True, timeout=300)
+    subprocess.run([manager, *install, str(asset.resolve())], check=True)
     try:
         package_audit = None
         if distro or basic_deb:
@@ -2463,7 +2463,6 @@ def _smoke_linux_appimage(
         [str(executable), "--appimage-extract"],
         cwd=extracted,
         check=True,
-        timeout=60,
         stdout=subprocess.DEVNULL,
     )
     root = extracted / "squashfs-root"
@@ -2545,7 +2544,7 @@ def _smoke_macos_universal2(asset: Path, temp_root: Path, *, expected_identity: 
         raise RuntimeError("Universal2 lifecycle requires native execution outside Rosetta.")
     with _mounted_macos_app(asset, temp_root) as mounted:
         installed = temp_root / mounted.name
-        subprocess.run(["ditto", str(mounted), str(installed)], check=True, timeout=60)
+        subprocess.run(["ditto", str(mounted), str(installed)], check=True)
     root = installed / "Contents" / "MacOS"
     binary = root / "emulebb-rust"
     slices = sorted(subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).split())

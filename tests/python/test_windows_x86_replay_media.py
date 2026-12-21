@@ -58,9 +58,15 @@ def test_stable_qualification_requires_the_exact_release_caller(ref, event, work
         "GITHUB_SHA": source, "GITHUB_WORKFLOW_SHA": source,
     }
     calls = []
+
+    def run(cmd, *, check, timeout=None):
+        assert check
+        if cmd[3] == "fetch":
+            assert timeout is None
+        calls.append(cmd[3:])
+
     monkeypatch.setitem(verify.__globals__, "os", SimpleNamespace(name="nt", environ=env))
-    monkeypatch.setitem(verify.__globals__, "subprocess",
-                        SimpleNamespace(run=lambda cmd, **kwargs: calls.append(cmd[3:])))
+    monkeypatch.setitem(verify.__globals__, "subprocess", SimpleNamespace(run=run))
     args = ("stable", tmp_path / "emulebb-rust-v0.1.0-windows-x86.zip", source, tmp_path)
     if accepted:
         verify(*args)

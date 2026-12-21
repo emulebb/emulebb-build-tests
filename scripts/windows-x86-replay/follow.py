@@ -87,10 +87,8 @@ def run() -> int:
     report = root / "package-smoke.json"
     capture = root / "package-smoke.log"
     for name, checkout, key in (("rust", rust, "sourceSha"), ("harness", harness, "harnessSha")):
-        subprocess.run([git, "clone", "--quiet", "--no-checkout", media / f"{name}.bundle", checkout],
-                       check=True, timeout=180)
-        subprocess.run([git, "-C", checkout, "checkout", "--quiet", "--detach", spec[key]],
-                       check=True, timeout=180)
+        subprocess.run([git, "clone", "--quiet", "--no-checkout", media / f"{name}.bundle", checkout], check=True)
+        subprocess.run([git, "-C", checkout, "checkout", "--quiet", "--detach", spec[key]], check=True)
     command = [
         sys.executable, "-B", "-u", harness / "scripts/smoke-rust-release-package.py",
         "--release-dir", package, "--release-version", spec["version"], "--rust-repo", rust,

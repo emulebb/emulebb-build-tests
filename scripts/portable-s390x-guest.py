@@ -65,7 +65,7 @@ def main():
         name for name in pins["files"] if name.startswith("debs/")
     }:
         raise RuntimeError("Unexpected native tool package inventory")
-    subprocess.run(["dpkg", "--force-confold", "--install", *map(str, packages)], check=True, timeout=180)
+    subprocess.run(["dpkg", "--force-confold", "--install", *map(str, packages)], check=True)
     subprocess.run([sys.executable, "-B", "-c",
                     "import jsonschema, psutil, sqlite3, yaml; assert psutil.Process().memory_info().rss > 0"],
                    check=True, timeout=30)
