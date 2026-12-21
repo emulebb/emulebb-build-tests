@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass, asdict
 import importlib.util
 import ipaddress
+import socket
 import struct
 import sys
 import time
@@ -108,12 +109,18 @@ def choose_local_kad_ports(client_count: int, host: str | None = None) -> list[t
 
     if client_count < 2:
         raise ValueError("client count must be at least 2.")
+    host = str(ipaddress.IPv4Address(rest_smoke.require_lan_bind_addr(host)))
     used: set[int] = set()
     triples: list[tuple[int, int, int]] = []
 
     def choose(udp: bool = False) -> int:
+        # WHY: TCP and UDP can have different excluded ranges. Ask the target
+        # protocol for a candidate, then recheck it after releasing the probe.
+        kind = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
         for _ in range(200):
-            candidate = rest_smoke.choose_listen_port(host)
+            with socket.socket(socket.AF_INET, kind) as probe:
+                probe.bind((host, 0))
+                candidate = probe.getsockname()[1]
             if candidate not in used and dtt.is_port_available(candidate, host=host, udp=udp):
                 used.add(candidate)
                 return candidate
