@@ -35,7 +35,7 @@ def pinned_bundle(repo: Path, revision: str, destination: Path, *, ref: str = "H
     if actual != revision:
         raise ValueError("The selected source checkout moved before replay")
     subprocess.run([*command, "bundle", "create", str(destination), ref],
-                   check=True, timeout=180, stdout=log, stderr=log)
+                   check=True, stdout=log, stderr=log)
 
 
 def run_script(name: str, *args: str | Path, check: bool = True, log=None, env=None) -> int:

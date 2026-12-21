@@ -640,7 +640,12 @@ def test_installed_musl_lifecycle_uses_distro_manager(tmp_path, monkeypatch, dis
     commands = []
     monkeypatch.setattr(smoke.platform, "freedesktop_os_release", lambda: {"ID": distro})
     monkeypatch.setattr(smoke.platform, "machine", lambda: "aarch64")
-    monkeypatch.setattr(smoke.subprocess, "run", lambda command, **_: commands.append(command))
+
+    def run(command, *, check, timeout=None):
+        assert check and timeout == (120 if command[1] == remove[0] else None)
+        commands.append(command)
+
+    monkeypatch.setattr(smoke.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="matching manifest, distribution, and CPU"):
         smoke._smoke_installed_linux(asset, tmp_path, manifest=manifest, system_root=tmp_path)
     assert commands == []
@@ -1401,6 +1406,7 @@ def test_linux_appimage_restores_owner_execute_bit_on_its_disposable_copy(monkey
 
     def fake_run(command, *, cwd, **_kwargs):
         executable = cwd / asset.name
+        assert _kwargs["check"] and "timeout" not in _kwargs
         assert command == [str(executable), "--appimage-extract"]
         assert executable.read_bytes() == asset.read_bytes()
         package = cwd / "squashfs-root" / "usr" / "lib" / "emulebb-rust"
@@ -2426,6 +2432,7 @@ def test_universal2_smoke_requires_native_cpu_and_both_slices(monkeypatch, tmp_p
     def run(command, **kwargs):
         events.append(command[0])
         if command[0] == "ditto":
+            assert kwargs == {"check": True}
             assert command[1:] == [str(mounted_app), str(tmp_path / mounted_app.name)]
         elif command[0] == "codesign":
             assert command[1:] == ["--verify", "--all-architectures", str(installed / "emulebb-rust")]

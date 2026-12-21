@@ -266,20 +266,35 @@ def test_bsd_live_stages_do_not_satisfy_proof_or_replace_private_serial(
     assert console.raw[after:] == incoming
 
 
-@pytest.mark.parametrize("selected_mp", [True, False])
-def test_arm64_installer_exposes_multiple_cpus_and_checks_kernel_selection(tmp_path, monkeypatch, selected_mp):
-    trace = (b"OpenBSD 8.0 (RAMDISK_CD) #1: fixture\n"
-             b"Welcome to the OpenBSD/arm64 8.0 installation program.\n"
-             b"CONGRATULATIONS! Your OpenBSD install has been successfully completed!\n")
-    if selected_mp:
-        trace += b"Multiprocessor machine; using bsd.mp instead of bsd.\n"
+@pytest.mark.parametrize("failure", [None, "kernel", "install", "exit"])
+def test_arm64_installer_bounds_prompts_and_shutdown_independently_of_disk_install(tmp_path, monkeypatch, failure):
+    trace = bytearray(b"OpenBSD 8.0 (RAMDISK_CD) #1: fixture\n"
+                      b"Welcome to the OpenBSD/arm64 8.0 installation program.\n")
+    now = 0
+    monkeypatch.setattr(openbsd_installer, "monotonic", lambda: now)
+
+    def wait_for_serial(pattern, deadline, **kwargs):
+        nonlocal now
+        if pattern is openbsd_installer._INSTALL_RESULT:
+            assert deadline is None and kwargs["after"] == len(trace)
+            now = 7200
+            if failure != "kernel":
+                trace.extend(b"Multiprocessor machine; using bsd.mp instead of bsd.\n")
+            trace.extend(b"failed; check /tmp/ai/ai.log\n" if failure == "install" else
+                         b"CONGRATULATIONS! Your OpenBSD install has been successfully completed!\n")
+        else:
+            assert deadline == 30
+        return bytes(trace)
+
+    def shutdown(*, timeout):
+        assert now == 7200 and timeout == 45
+        return int(failure == "exit")
 
     @contextmanager
     def start_guest(*args, **kwargs):
         assert kwargs["cpu_count"] == 2
         yield SimpleNamespace(raw=trace, serial=SimpleNamespace(sendall=lambda _data: None),
-                              wait_for_serial=lambda *args, **kwargs: trace,
-                              process=SimpleNamespace(wait=lambda **kwargs: 0))
+                              wait_for_serial=wait_for_serial, process=SimpleNamespace(wait=shutdown))
 
     monkeypatch.setattr(openbsd_installer, "_start_guest", start_guest)
     qemu = Input(tmp_path / "qemu", "a" * 64)
@@ -289,10 +304,12 @@ def test_arm64_installer_exposes_multiple_cpus_and_checks_kernel_selection(tmp_p
                                                disk=tmp_path / "disk", architecture="arm64",
                                                firmware=(qemu, tmp_path / "vars"))
 
-    if selected_mp:
+    if failure is None:
         assert install()["status"] == "passed"
     else:
-        with pytest.raises(RuntimeError, match="multiprocessor kernel"):
+        message = {"kernel": "multiprocessor kernel", "install": "autoinstall reported failure",
+                   "exit": "installer did not exit cleanly"}[failure]
+        with pytest.raises(RuntimeError, match=message):
             install()
 
 

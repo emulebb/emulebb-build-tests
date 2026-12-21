@@ -66,7 +66,7 @@ def test_guest_smoke_exports_actual_result_without_lifecycle_deadline(tmp_path, 
 
     def run(command, **kwargs):
         if "stdout" not in kwargs:
-            assert kwargs == {"check": True, "timeout": 180}
+            assert kwargs == {"check": True}
             return SimpleNamespace(returncode=0)
         assert "timeout" not in kwargs
         assert command[command.index("--windows-x86-http-timeout-seconds") + 1] == "30"
@@ -89,6 +89,53 @@ def test_guest_smoke_exports_actual_result_without_lifecycle_deadline(tmp_path, 
         assert json.loads(records["EXIT"]) == {"exitCode": exit_code, "harnessSha": spec["harnessSha"]}
     else:
         assert records == {"LOG": b"smoke log", "RECEIPT": b"receipt"}
+
+
+@pytest.mark.parametrize("compare_failed", [False, True])
+def test_seal_requires_successful_disk_conversion_and_comparison(tmp_path, monkeypatch, compare_failed):
+    source = tmp_path / "overlay.qcow2"
+    source.touch()
+    destination = tmp_path / "base.qcow2"
+    receipt = tmp_path / "sealed.json"
+    (tmp_path / "running.json").write_text(json.dumps({
+        "overlay": str(source), "startupProvisioning": True, "restrictedNetworking": True,
+        "installerIsoAttached": False, "replayIsoSha256": "a" * 64,
+    }), encoding="utf-8")
+    (tmp_path / "runtime-exit.json").write_text(
+        '{"qemuExit":0,"coldDiskCheckExit":0,"timedOut":false}', encoding="utf-8",
+    )
+    monkeypatch.setattr(guest, "get_workspace_output_root", lambda: tmp_path)
+    (tmp_path / "workspace").mkdir()
+    monkeypatch.setattr(guest, "get_required_emule_workspace_root", lambda: tmp_path / "workspace")
+    monkeypatch.setattr(guest, "_require_no_qemu", lambda: None)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr("sys.argv", ["seal", "--qemu-dir", str(tmp_path), "--report-dir", str(tmp_path),
+                                     "--destination", str(destination), "--receipt", str(receipt)])
+    operations = []
+
+    def run(command, *, check):
+        assert check and command[-2:] == [str(source), str(destination)]
+        operations.append(command[1])
+        if command[1] == "convert":
+            destination.touch()
+        elif compare_failed:
+            raise guest.subprocess.CalledProcessError(1, command)
+
+    def read(command, *, timeout):
+        assert timeout > 0 and command[-1] == str(destination)
+        operations.append(command[1])
+        return b'{"virtual-size":100,"dirty-flag":false,"check-errors":0,"image-end-offset":0}'
+
+    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.subprocess, "check_output", read)
+    if compare_failed:
+        with pytest.raises(guest.subprocess.CalledProcessError):
+            guest.seal_main()
+        assert not receipt.exists() and operations == ["convert", "compare"]
+    else:
+        guest.seal_main()
+        assert json.loads(receipt.read_bytes())["coldComparedEqual"] is True
+        assert operations == ["convert", "compare", "info", "check", "info"]
 
 
 def test_replay_iso_matches_its_retained_readback(tmp_path):

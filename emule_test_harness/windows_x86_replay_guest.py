@@ -275,9 +275,9 @@ def seal_main() -> None:
     _require_no_qemu()
     qemu_img = args.qemu_dir / "qemu-img.exe"
     subprocess.run([str(qemu_img), "convert", "-f", "qcow2", "-O", "qcow2", str(source), str(args.destination)],
-                   check=True, timeout=1200)
+                   check=True)
     subprocess.run([str(qemu_img), "compare", "-f", "qcow2", "-F", "qcow2", str(source), str(args.destination)],
-                   check=True, timeout=1200)
+                   check=True)
     info = _image_info(qemu_img, args.destination)
     integrity = json.loads(subprocess.check_output(
         [str(qemu_img), "check", "-f", "qcow2", "--output=json", str(args.destination)], timeout=90,

@@ -83,8 +83,8 @@ def _stage_harness(source: Path, destination: Path, revision: str, *, label: str
     subprocess.run(["git", "init", "--quiet", str(destination)], check=True, timeout=30)
     git = ["git", "-C", str(destination)]
     subprocess.run([*git, "fetch", "--quiet", "--depth", "1", "--no-tags", source.resolve().as_uri(), revision],
-                   check=True, timeout=120)
-    subprocess.run([*git, "checkout", "--quiet", "--detach", revision], check=True, timeout=60)
+                   check=True)
+    subprocess.run([*git, "checkout", "--quiet", "--detach", revision], check=True)
     if require_clean_git_source(destination, label=label).revision != revision:
         raise RuntimeError(f"{label} revision differs from its source.")
 
@@ -197,6 +197,13 @@ fi
 """ + script
 
 
+def _run_package_guest(command: list[str], work: Path) -> None:
+    """Wait for QEMU to exit before reading the offline package and shutdown evidence."""
+    # WHY: Installation and transfer checks share this process. Each check
+    # owns its limits so a slow guest can finish the entire lifecycle.
+    subprocess.run(command, cwd=work, check=True, stdin=subprocess.DEVNULL)
+
+
 def _read_guest_file(work: Path, name: str) -> str:
     return subprocess.check_output(["debugfs", "-R", f"cat /{name}", "handoff.ext4"], cwd=work,
                                    timeout=30, text=True, stderr=subprocess.DEVNULL)
@@ -288,8 +295,8 @@ def main() -> int:
             ["cloud-localds", "--network-config=network-config", "cidata.img", "user-data", "meta-data"],
         ]
         for command in setup_commands:
-            subprocess.run(command, cwd=work, check=True, timeout=120)
-        subprocess.run(_qemu_command(), cwd=work, check=True, timeout=480, stdin=subprocess.DEVNULL)
+            subprocess.run(command, cwd=work, check=True)
+        _run_package_guest(_qemu_command(), work)
         if _read_guest_file(work, "guest.exit").strip() != "0":
             raise RuntimeError("Arch guest package smoke failed or did not complete; see arch-console.log.")
         guest = json.loads(_read_guest_file(work, "package-smoke.json"))

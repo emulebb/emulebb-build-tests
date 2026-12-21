@@ -12,6 +12,18 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_chocolatey", "smoke-rust-chocolatey.py")
 
 
+@pytest.mark.parametrize(("operation", "limit"), [
+    ("install", None), ("upgrade", None), ("uninstall", 300), ("--version", 300),
+])
+def test_chocolatey_bounds_queries_and_cleanup_only(monkeypatch, operation, limit):
+    def run(command, *, timeout, **kwargs):
+        assert command == ["choco", operation] and timeout == limit
+        return SimpleNamespace(returncode=0, stdout="output")
+
+    monkeypatch.setattr(smoke.subprocess, "run", run)
+    assert smoke.choco_command("choco", operation) == "output"
+
+
 @pytest.mark.parametrize("fault", [None, "different-schema", "profile-replaced"])
 def test_chocolatey_upgrade_and_rollback_verify_the_exact_package_and_same_profile(tmp_path, monkeypatch, fault):
     choco_root = tmp_path / "choco"

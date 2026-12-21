@@ -272,7 +272,7 @@ class InstallerConsole:
 
     def wait_for_serial(self, pattern: re.Pattern, deadline: float | None, *, after: int = 0,
                         observe: Callable[[bytes], None] | None = None) -> bytes:
-        """Use a prompt deadline or wait for a native build result while the guest is alive."""
+        """Use a prompt deadline or wait for an install or build result while the guest is alive."""
         def received_result() -> bool:
             current = _clean_console(bytes(self.raw[after:]))
             if deadline is None:
@@ -422,12 +422,15 @@ def boot_installer(qemu: Input, iso: Input, directory: Path, *, deadline_seconds
                                 *answers, "EMULEBB_INSTALL", "/autoinstall", ""))
             after = len(console.raw)
             console.serial.sendall(command.encode("ascii"))
-            trace = console.wait_for_serial(_INSTALL_RESULT, deadline, after=after)
+            # WHY: The prompt budget cannot predict how long an emulated disk
+            # takes to install the offline sets. Wait for the installer verdict.
+            trace = console.wait_for_serial(_INSTALL_RESULT, None, after=after)
             if _INSTALL_RESULT.search(trace)[1] is None:
                 raise RuntimeError("OpenBSD autoinstall reported failure")
             if mp_install and _MP_INSTALL not in trace:
                 raise RuntimeError("OpenBSD ARM64 installer did not select its multiprocessor kernel")
-        if console.process.wait(timeout=max(1, min(45, deadline - monotonic()))) != 0:
+        shutdown_timeout = 45 if disk is not None else max(1, min(45, deadline - monotonic()))
+        if console.process.wait(timeout=shutdown_timeout) != 0:
             raise RuntimeError("OpenBSD installer did not exit cleanly")
     schema = "emulebb.openbsd.installer-boot/1" if disk is None else "emulebb.openbsd.installed-disk/1"
     return {"schema": schema, "status": "passed", "osVersion": "8.0",

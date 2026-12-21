@@ -111,7 +111,47 @@ def test_hosted_tcg_guest_cpus_follow_host_affinity(monkeypatch, host_cpus, gues
     assert arm._guest_cpu_count(accel="kvm", local=False) == 2
 
 
-def test_arm_timeout_evidence_records_only_bounded_stage_markers(tmp_path):
+@pytest.mark.parametrize("mode", ["raw", "qcow2", "failed"])
+def test_guest_filesystem_retains_raw_until_checked_conversion(tmp_path, monkeypatch, mode):
+    work = tmp_path / "work"
+    work.mkdir()
+    staging = work if mode == "raw" else tmp_path
+    raw = staging / "handoff.ext4"
+    image = work / "handoff.qcow2"
+    calls = []
+
+    def run(command, *, check, cwd=None):
+        assert check
+        calls.append(command[0])
+        if command[0] == "mke2fs":
+            assert cwd == staging and command[-2:] == [raw.name, "2G"]
+            raw.touch()
+        else:
+            assert command[:2] == ["qemu-img", "convert"]
+            assert command[-2:] == [str(raw), str(image)] and raw.is_file()
+            if mode == "failed":
+                raise subprocess.CalledProcessError(1, command)
+            image.touch()
+
+    monkeypatch.setattr(arm.subprocess, "run", run)
+
+    def create():
+        return arm._create_guest_filesystem(["mke2fs"], work=work, staging=staging, filename=raw.name, size="2G")
+
+    if mode == "failed":
+        with pytest.raises(subprocess.CalledProcessError):
+            create()
+    else:
+        assert create() == (raw if mode == "raw" else image, mode)
+    assert raw.exists() == (mode != "qcow2")
+    assert calls == (["mke2fs"] if mode == "raw" else ["mke2fs", "qemu-img"])
+
+
+@pytest.mark.parametrize(("error", "timeout"), [
+    (subprocess.CalledProcessError(1, "qemu-system-aarch64"), None),
+    (subprocess.TimeoutExpired("debugfs", 30), 30),
+])
+def test_arm_failure_evidence_records_only_bounded_stage_markers(tmp_path, error, timeout):
     console = tmp_path / "arch-arm-console.log"
     console.write_bytes(
         b"arch-arm-stage: handoff\n"
@@ -120,10 +160,9 @@ def test_arm_timeout_evidence_records_only_bounded_stage_markers(tmp_path):
         + b"packageLifecycle: 16/16 parallel sources ready\r\n"
         + b"arch-arm-stage: raw guest text\r\n"
     )
-    error = subprocess.TimeoutExpired("qemu-system-aarch64", 3600)
-    arm._record_guest_failure(tmp_path, console=console, error=error, timeout=3600, cpus=4, accel="tcg")
+    arm._record_guest_failure(tmp_path, console=console, error=error, cpus=4, accel="tcg")
     assert json.loads((tmp_path / "arch-arm-guest-failure.json").read_text()) == {
-        "status": "failed", "failureType": "TimeoutExpired", "timeoutSeconds": 3600,
+        "status": "failed", "failureType": type(error).__name__, "timeoutSeconds": timeout,
         "guestCpus": 4, "acceleration": "tcg",
         "lastStage": "lifecycle", "lastLifecycleProgress": "16/16 parallel sources ready",
     }

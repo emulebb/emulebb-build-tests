@@ -20,6 +20,26 @@ def test_qemu_uses_kvm_and_no_network_with_a_readonly_seed():
     assert all(smoke.IMAGE not in part for part in command)
 
 
+@pytest.mark.parametrize("error", [None, subprocess.CalledProcessError(1, "qemu"), KeyboardInterrupt()])
+def test_package_guest_waits_for_shutdown_and_propagates_failure(tmp_path, monkeypatch, error):
+    command = smoke._qemu_command()
+    calls = []
+
+    def run(argv, *, cwd, check, stdin):
+        assert cwd == tmp_path and check and stdin == subprocess.DEVNULL
+        calls.append(argv)
+        if error:
+            raise error
+
+    monkeypatch.setattr(smoke.subprocess, "run", run)
+    if error:
+        with pytest.raises(type(error)):
+            smoke._run_package_guest(command, tmp_path)
+    else:
+        smoke._run_package_guest(command, tmp_path)
+    assert calls == [command]
+
+
 def test_candidate_bytes_and_sbom_are_bound(tmp_path, monkeypatch):
     image = tmp_path / smoke.IMAGE
     image.write_bytes(b"arch image")
