@@ -240,7 +240,8 @@ def test_modern_apk_keeps_its_peer_prerequisite(isolated, monkeypatch, universal
 @pytest.mark.parametrize("outcome", ["success", "guest-mismatch", "exit", "timeout", "capture", "adb-start",
                                     "cleanup", "late-capture", "transient-adb", "tls-success", "tls-failure", "tls-shell-binary",
                                     "tls-adb-failure", "apk-api28", "apk-api29", "apk-api30", "apk-wrong-api",
-                                    "apk-modern", "apk-legacy", "apk-hosted33", "apk-display-drift"])
+                                    "apk-modern", "apk-legacy", "apk-hosted33", "apk-display-drift",
+                                    "apk-display-transient", "apk-display-error"])
 def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, outcome):
     arguments, _ = isolated
     apk_scope = None
@@ -248,7 +249,7 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         from emule_test_harness import android_apk_lifecycle, android_apk_peer, rust_webui_live_proof
 
         api = {"apk-api28": 28, "apk-api29": 29, "apk-api30": 30, "apk-wrong-api": 28,
-               "apk-hosted33": 33, "apk-display-drift": 33}.get(outcome, 37)
+               "apk-hosted33": 33, "apk-display-drift": 33, "apk-display-transient": 36}.get(outcome, 37)
         older = api < 31
         arguments.update(api=api, page_size=4096 if api < 35 else 16384, universal_api28=outcome != "apk-legacy",
                          apk_source_sha="a" * 40, apk_manifest_sha256="b" * 64,
@@ -256,7 +257,7 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         if not older:
             arguments.update(apk_peer_manifest_sha256="d" * 64, apk_rust_source=arguments["output_root"].parent)
         signed = {"buildIdentity": {"sourceRevision": "a" * 40}}
-        if api == 33 or older:
+        if api == 33 or older or outcome.startswith("apk-display-"):
             signed["origin"] = "github-actions"
         peer = {"syntheticPeer": True}
         admit = Mock(return_value=signed)
@@ -302,7 +303,8 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     if outcome == "cleanup":
         stopped.side_effect = RuntimeError("cleanup failed")
     monkeypatch.setattr(subject, "_stop_group", stopped)
-    monkeypatch.setattr(subject.time, "sleep", lambda seconds: None)
+    sleep = Mock()
+    monkeypatch.setattr(subject.time, "sleep", sleep)
     clock = iter([0, 1 if outcome == "transient-adb" else 301])
     monkeypatch.setattr(subject.time, "monotonic", lambda: next(clock))
     by_property = {"ro.build.version.sdk": "29" if outcome == "apk-wrong-api" else str(arguments["api"]),
@@ -324,7 +326,10 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         else:
             text = by_property.get(last, "")
         if command[-4:] == ["settings", "get", "system", "screen_off_timeout"]:
-            text = "30000" if outcome == "apk-display-drift" else "3600000"
+            if outcome == "apk-display-error":
+                return SimpleNamespace(returncode=1, stdout="", stderr="permission denied private")
+            transient = outcome == "apk-display-transient" and sum(c[-1] == last for c in commands) == 1
+            text = "30000" if outcome == "apk-display-drift" or transient else "3600000"
         if last == "/proc/self/auxv":
             assert kwargs["text"] is False
             text = struct.pack("<QQQQ", 6, 4096 if outcome == "guest-mismatch" else arguments["page_size"], 0, 0)
@@ -335,7 +340,8 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
 
     monkeypatch.setattr(subject.subprocess, "run", run)
     passed = outcome in {"success", "transient-adb", "tls-success", "tls-shell-binary",
-                         "apk-api28", "apk-api29", "apk-api30", "apk-modern", "apk-legacy", "apk-hosted33"}
+                         "apk-api28", "apk-api29", "apk-api30", "apk-modern", "apk-legacy", "apk-hosted33",
+                         "apk-display-transient"}
     if passed:
         report = subject.probe_guest(**arguments)
         assert report == arguments["report_dir"] / "report.json"
@@ -348,7 +354,8 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     assert result["applicationQualification"] == (apk_scope if passed and apk_scope else "not-run")
     expected_phase = {"adb-start": "adb-start", "exit": "guest-boot", "timeout": "guest-boot",
                       "capture": "guest-boot", "guest-mismatch": "guest-validation", "apk-wrong-api": "guest-validation",
-                      "apk-display-drift": "guest-validation", "tls-failure": "tls-execution",
+                      "apk-display-drift": "apk-display-setup", "apk-display-error": "apk-display-setup",
+                      "tls-failure": "tls-execution",
                       "tls-adb-failure": "tls-execution"}.get(outcome, "complete")
     assert result["phase"] == expected_phase
     if outcome == "guest-mismatch":
@@ -357,11 +364,16 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         assert result["emulatorExitCode"] == 1
     assert commands[-1][-1] == "kill-server"
     display_commands = [c[5:] for c in commands if "screen_off_timeout" in c]
-    if outcome in {"apk-hosted33", "apk-display-drift"}:
+    if outcome == "apk-hosted33" or outcome.startswith("apk-display-"):
+        assert "property" not in result
+        assert result["guest"]["sdk"] == api
+        assert sum(c[-1] == "/proc/self/auxv" for c in commands) == 1
+        cycles = {"apk-display-drift": 3, "apk-display-transient": 2}.get(outcome, 1)
+        assert sleep.call_count == cycles - 1
         assert display_commands == [
             ["shell", "settings", "put", "system", "screen_off_timeout", "3600000"],
             ["shell", "settings", "get", "system", "screen_off_timeout"],
-        ]
+        ] * cycles
     else:
         assert not display_commands
     if outcome.startswith("tls-"):
