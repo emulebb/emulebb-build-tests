@@ -149,11 +149,11 @@ def test_msi_uses_absolute_verified_input_and_refuses_reboot(tmp_path, monkeypat
     monkeypatch.setattr(subject, "_registry_value", lambda key, name: str(system)
                         if name == "SystemRoot" else str(chocolatey) if installed else None)
 
-    def run(command, *, timeout, check):
+    def run(command, *, check):
         nonlocal installed
         assert command[:6] == [installer, "/i", msi.resolve(), "/qn", "/norestart", "/L*v"]
         assert command[6].is_absolute() and command[6].name == "install.log"
-        assert timeout == 300 and not check
+        assert not check
         installed = True
         return SimpleNamespace(returncode=exit_code)
 

@@ -473,6 +473,31 @@ def _native_identity():
     }
 
 
+def test_freebsd_upgrade_waits_for_package_add_before_bounded_verification(tmp_path, monkeypatch):
+    from emule_test_harness import bsd_native_upgrade
+
+    guest = load_script_module("freebsd_native_upgrade_guest", "freebsd-native-upgrade-guest.py")
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(path=[], stderr=None))
+    monkeypatch.setattr(guest, "os", SimpleNamespace(environ={}))
+    (tmp_path / "inputs.json").write_text(json.dumps(_native_identity()), encoding="utf-8")
+    (tmp_path / "upgrade-baseline.json").write_text("{}", encoding="utf-8")
+    package = tmp_path / "candidate.pkg"
+    calls = []
+
+    def upgrade(inputs, install, *, stage):
+        install(inputs.candidate)
+        return {}
+
+    def run(command, *, env, check, stdout, timeout=None):
+        assert check and env["ASSUME_ALWAYS_YES"] == "yes"
+        calls.append((command[3:], timeout))
+
+    monkeypatch.setattr(guest, "subprocess", SimpleNamespace(run=run))
+    monkeypatch.setattr(bsd_native_upgrade, "prove_native_upgrade", upgrade)
+    guest.prove_upgrade(tmp_path, tmp_path, package)
+    assert calls == [(["add", "-fq", str(package)], None), (["check", "-s", "emulebb-rust"], 60)]
+
+
 @pytest.mark.parametrize("architecture", ["arm64", "x64"])
 def test_freebsd_native_replay_binds_exact_disc_boot_image_and_architecture(tmp_path, architecture):
     pins = {name: _pin(tmp_path / name, name.encode()) for name in ("iso", "base")}
@@ -725,6 +750,9 @@ def test_ibm_z_guest_delegates_complete_smoke_and_exports_its_result(tmp_path, m
 
     def run(command, *, check, **kwargs):
         assert check
+        if command[0] == "dpkg":
+            assert "--install" in command and "timeout" not in kwargs
+            return
         if "env" not in kwargs:
             assert kwargs["timeout"] > 0
             return

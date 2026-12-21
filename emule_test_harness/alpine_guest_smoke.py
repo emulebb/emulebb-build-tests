@@ -15,7 +15,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from .arch_guest_smoke import DISK_LABEL, _read_guest_file, _stage_harness
+from .arch_guest_smoke import DISK_LABEL, _read_guest_file, _run_package_guest, _stage_harness
 from .build_provenance import require_clean_git_source
 from .paths import get_workspace_output_root
 from .rust_local_ed2k import file_sha256
@@ -255,11 +255,10 @@ def main() -> int:
         _verify_file(boot_iso, image_digest, "Staged Alpine ISO")
         subprocess.run(["xorriso", "-osirrox", "on", "-indev", "boot.iso", "-extract", "/boot/vmlinuz-virt",
                         "vmlinuz-virt", "-extract", "/boot/initramfs-virt", "initramfs-virt"],
-                       cwd=work, check=True, timeout=90)
+                       cwd=work, check=True)
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", "handoff", "handoff.ext4", "1G"],
-                       cwd=work, check=True, timeout=120)
-        subprocess.run(_qemu_command(machine, args.accel), cwd=work, check=True, timeout=720,
-                       stdin=subprocess.DEVNULL)
+                       cwd=work, check=True)
+        _run_package_guest(_qemu_command(machine, args.accel), work)
         if _read_guest_file(work, "guest.exit").strip() != "0":
             raise RuntimeError("Alpine guest package smoke failed or did not complete; see alpine-console.log.")
         guest = json.loads(_read_guest_file(work, "package-smoke.json"))

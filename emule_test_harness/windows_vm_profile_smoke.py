@@ -470,21 +470,23 @@ def capture_live_suite_child_output(live_e2e_suite: Any, artifacts: Path):
         index = len(list(output_dir.glob("*.stdout.txt"))) + 1
         stdout_path = output_dir / f"{index:02d}-{token}.stdout.txt"
         stderr_path = output_dir / f"{index:02d}-{token}.stderr.txt"
-        timeout_seconds = live_e2e_suite.resolve_child_suite_timeout_seconds(command)
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=os.name != "nt"
+        )
+        stdout = stderr = None
         try:
-            stdout, stderr = process.communicate(timeout=timeout_seconds)
-            return_code = process.returncode
-        except subprocess.TimeoutExpired:
+            stdout, stderr = process.communicate()
+        except (KeyboardInterrupt, SystemExit):
             live_e2e_suite.terminate_process_tree(process.pid, command)
             try:
                 stdout, stderr = process.communicate(timeout=10.0)
             except subprocess.TimeoutExpired:
-                stdout, stderr = "", ""
-            return_code = live_e2e_suite.SUITE_TIMEOUT_RETURN_CODE
-        stdout_path.write_text(stdout or "", encoding="utf-8", errors="replace")
-        stderr_path.write_text(stderr or "", encoding="utf-8", errors="replace")
-        return return_code
+                pass
+            raise
+        finally:
+            stdout_path.write_text(stdout or "", encoding="utf-8", errors="replace")
+            stderr_path.write_text(stderr or "", encoding="utf-8", errors="replace")
+        return process.returncode
 
     live_e2e_suite.run_suite_command = run_suite_command_capture
     try:

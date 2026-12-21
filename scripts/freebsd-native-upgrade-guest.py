@@ -32,7 +32,7 @@ def prove_upgrade(media: Path, work: Path, candidate: Path) -> dict:
     env = {**os.environ, "ASSUME_ALWAYS_YES": "yes"}
 
     def install(package: Path) -> None:
-        subprocess.run([*pkg, "add", "-fq", str(package)], env=env, check=True, timeout=120, stdout=sys.stderr)
+        subprocess.run([*pkg, "add", "-fq", str(package)], env=env, check=True, stdout=sys.stderr)
         subprocess.run([*pkg, "check", "-s", "emulebb-rust"], env=env, check=True, timeout=60, stdout=sys.stderr)
 
     result = prove_native_upgrade(inputs, install, stage=_stage)

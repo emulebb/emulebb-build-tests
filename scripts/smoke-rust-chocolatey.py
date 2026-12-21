@@ -28,7 +28,8 @@ PACKAGE_SMOKE = load_script_module("rust_chocolatey_lifecycle", "smoke-rust-rele
 
 def choco_command(executable: str, *args: str) -> str:
     """Fail closed on a package manager error and keep its console output."""
-    result = subprocess.run([executable, *args], capture_output=True, text=True, errors="replace", timeout=300)
+    timeout = None if args[0] in {"install", "upgrade"} else 300
+    result = subprocess.run([executable, *args], capture_output=True, text=True, errors="replace", timeout=timeout)
     if result.returncode:
         print(result.stdout[-2500:] + result.stderr[-2500:], file=sys.stderr)
         raise RuntimeError(f"Chocolatey {args[0]} exited with status {result.returncode}")

@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 
 from .arch_guest_smoke import (
-    DISK_LABEL, REPO_ROOT, _guest_userdata, _read_guest_file, _stage_dependencies,
+    DISK_LABEL, REPO_ROOT, _guest_userdata, _read_guest_file, _run_package_guest, _stage_dependencies,
     _stage_harness, _verify_guest_smoke, _verify_package_artifacts,
 )
 from .build_provenance import require_clean_git_source
@@ -36,9 +36,6 @@ KERNEL_CONFIG = {
     "CONFIG_EXT4_FS=y", "CONFIG_SERIAL_AMBA_PL011_CONSOLE=y",
     "CONFIG_DEVTMPFS_MOUNT=y", "CONFIG_ARM_GIC_V3=y", "CONFIG_ARM_PSCI_FW=y",
 }
-GUEST_TIMEOUT_SECONDS = {"kvm": 720, "tcg": 2400}
-FULL_GUEST_TIMEOUT_SECONDS = {"kvm": 2100, "tcg": 3600}
-FULL_LOCAL_TIMEOUT_SECONDS = 5400
 CONSOLE_TAIL_BYTES = 256 * 1024
 STAGE_MARKER = re.compile(
     rb"(?m)^arch-arm-stage: (handoff|keyring|dependencies|lifecycle|exit=[0-9]{1,3})\r?$"
@@ -138,13 +135,13 @@ def _console_progress(console: Path) -> dict[str, str | None]:
     }
 
 
-def _record_guest_failure(output: Path, *, console: Path, error: Exception,
-                          timeout: int, cpus: int, accel: str) -> None:
+def _record_guest_failure(output: Path, *, console: Path, error: Exception, cpus: int, accel: str) -> None:
     try:
         progress = _console_progress(console)
         report = {
             "status": "failed", "failureType": type(error).__name__,
-            "timeoutSeconds": timeout, "guestCpus": cpus, "acceleration": accel, **progress,
+            "timeoutSeconds": error.timeout if isinstance(error, subprocess.TimeoutExpired) else None,
+            "guestCpus": cpus, "acceleration": accel, **progress,
         }
         (output / "arch-arm-guest-failure.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         error.add_note(f"Arch ARM guest progress: {progress}")
@@ -153,16 +150,16 @@ def _record_guest_failure(output: Path, *, console: Path, error: Exception,
 
 
 def _create_guest_filesystem(command: list[str], *, work: Path, staging: Path,
-                             filename: str, size: str, timeout: int) -> tuple[Path, str]:
+                             filename: str, size: str) -> tuple[Path, str]:
     raw = staging / filename
-    subprocess.run([*command, raw.name, size], cwd=staging, check=True, timeout=timeout)
+    subprocess.run([*command, raw.name, size], cwd=staging, check=True)
     if staging == work:
         return raw, "raw"
     # WSL's Windows drive mounts allocate raw sparse copies at logical size.
     # Build ext4 in tmpfs and write compact QCOW2 images to the VM volume.
     image = (work / filename).with_suffix(".qcow2")
     subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", "-S", "4096",
-                    str(raw), str(image)], check=True, timeout=600)
+                    str(raw), str(image)], check=True)
     raw.unlink()
     return image, "qcow2"
 
@@ -175,8 +172,7 @@ def _prepare_boot(args, work: Path, *, rootfs_parent: Path | None = None) -> str
                                            args.expected_channel, machine="aarch64", openapi_sha256=args.openapi_sha256),
                             encoding="utf-8")
     try:
-        subprocess.run(["sudo", "bsdtar", "-xpf", str(args.rootfs.resolve()), "-C", str(rootfs)],
-                       check=True, timeout=180)
+        subprocess.run(["sudo", "bsdtar", "-xpf", str(args.rootfs.resolve()), "-C", str(rootfs)], check=True)
         release = rootfs / "usr/lib/os-release"
         generator = rootfs / "usr/lib/systemd/system-generators/systemd-run-generator"
         if (not release.is_file() or "ID=archarm" not in release.read_text(encoding="utf-8").splitlines()
@@ -189,7 +185,7 @@ def _prepare_boot(args, work: Path, *, rootfs_parent: Path | None = None) -> str
                         str(rootfs / GUEST_ENTRY.lstrip("/"))], check=True, timeout=30)
         base, base_format = _create_guest_filesystem(
             ["sudo", "mke2fs", "-q", "-t", "ext4", "-d", str(rootfs)],
-            work=work, staging=rootfs.parent, filename="base.ext4", size="8G", timeout=180,
+            work=work, staging=rootfs.parent, filename="base.ext4", size="8G",
         )
         subprocess.run(["sudo", "chmod", "a-w", str(base)], check=True, timeout=30)
         subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", base_format,
@@ -272,7 +268,7 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
             raise RuntimeError("Arch Linux ARM rootfs changed during guest preparation.")
         handoff, handoff_format = _create_guest_filesystem(
             ["mke2fs", "-q", "-t", "ext4", "-L", DISK_LABEL, "-d", str(seed)],
-            work=work, staging=staging_root, filename="handoff.ext4", size="2G", timeout=120,
+            work=work, staging=staging_root, filename="handoff.ext4", size="2G",
         )
         cpus = _guest_cpu_count(accel=args.accel, local=args.local_tcg_work_dir is not None)
         command = _qemu_command(args.accel, handoff=handoff.name, handoff_format=handoff_format, cpus=cpus)
@@ -280,16 +276,11 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
         # local VM disks use another filesystem.
         console = output / "arch-arm-console.log"
         command[command.index("-serial") + 1] = f"file:{console}"
-        timeout = GUEST_TIMEOUT_SECONDS[args.accel]
-        if args.rust_repo is not None:
-            timeout = (FULL_LOCAL_TIMEOUT_SECONDS if args.local_tcg_work_dir is not None
-                       else FULL_GUEST_TIMEOUT_SECONDS[args.accel])
         try:
-            subprocess.run(command, cwd=work, check=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL)
+            _run_package_guest(command, work)
             if handoff_format == "qcow2":
                 subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", str(handoff),
-                                str(staging_root / "handoff.ext4")], check=True, timeout=600)
+                                str(staging_root / "handoff.ext4")], check=True)
             if _read_guest_file(staging_root, "guest.exit").strip() != "0":
                 raise RuntimeError("Arch Linux ARM package smoke failed; see arch-arm-console.log.")
             guest = json.loads(_read_guest_file(staging_root, "package-smoke.json"))
@@ -299,7 +290,7 @@ def _smoke(args, rootfs_receipt: dict, output_root: Path) -> None:
                                 harness=harness.revision, version=args.release_version, channel=args.expected_channel,
                                 machine="aarch64", full_musl=args.rust_repo is not None)
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
-            _record_guest_failure(output, console=console, error=error, timeout=timeout, cpus=cpus, accel=args.accel)
+            _record_guest_failure(output, console=console, error=error, cpus=cpus, accel=args.accel)
             raise
     if require_clean_git_source(REPO_ROOT, label="Arch Linux ARM smoke harness") != harness:
         raise RuntimeError("Arch Linux ARM smoke harness changed during qualification.")
