@@ -435,12 +435,79 @@ def stable_openbsd_release(monkeypatch):
         monkeypatch.setenv(key, value)
 
 
-@pytest.mark.parametrize("case", ["stable", "above-cap", "hosted", "topic", "other-caller", "schedule", "wrong-source",
-                                  "development", "manifest-pin", "inventory-pin", "probe", "replay", "local", "x64"])
+def _openbsd_rehearsal(tmp_path, monkeypatch, branch_ref="refs/heads/chore/stable-011", **overrides):
+    source = "a" * 40
+    event = tmp_path / "event.json"
+    inputs = {"stable_rehearsal": "true", "platform_profile": "full", "ref": source}
+    event.write_text(json.dumps({"inputs": {**inputs, **overrides}}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REF", branch_ref)
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF", f"emulebb/emulebb-rust/.github/workflows/release.yml@{branch_ref}")
+    monkeypatch.setenv("EMULEBB_OPENBSD_ARM64_REHEARSAL", f"{branch_ref}@{source}")
+    return event
+
+
+@pytest.mark.parametrize("topic", ["chore/stable-011", "fix/issue-547", "feature/release_0.1.1"])
+def test_openbsd_approved_rehearsal_source(tmp_path, monkeypatch, stable_openbsd_release, topic):
+    _openbsd_rehearsal(tmp_path, monkeypatch, f"refs/heads/{topic}", publish_stable="", branch_diagnostic_version="")
+    assert openbsd_installer._trusted_openbsd_release_source({"sourceSha": "a" * 40}) == "a" * 40
+
+
+@pytest.mark.parametrize("ref", ["refs/tags/v0.1.1", "refs/pull/561/merge", "refs/heads/release/test",
+                                 "refs/heads/fix/nested/test", "refs/heads/chore/a..b", "refs/heads/feature/"])
+def test_openbsd_rehearsal_requires_topic_even_with_matching_pin(tmp_path, monkeypatch, stable_openbsd_release, ref):
+    _openbsd_rehearsal(tmp_path, monkeypatch, ref)
+    with pytest.raises(ValueError, match="exact protected"):
+        openbsd_installer._trusted_openbsd_release_source({"sourceSha": "a" * 40})
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("EMULEBB_OPENBSD_ARM64_REHEARSAL", None),
+    ("EMULEBB_OPENBSD_ARM64_REHEARSAL", "refs/heads/chore/stable-011@" + "b" * 40),
+    ("EMULEBB_OPENBSD_ARM64_REHEARSAL", "refs/heads/fix/stable-011@" + "a" * 40),
+    ("GITHUB_WORKFLOW_REF", "emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main"),
+    ("GITHUB_WORKFLOW_REF", "emulebb/emulebb-rust/.github/workflows/nightly.yml@refs/heads/chore/stable-011"),
+    ("GITHUB_REPOSITORY", "fork/emulebb-rust"), ("GITHUB_EVENT_NAME", "pull_request"),
+    ("RUNNER_ENVIRONMENT", "github-hosted"), ("GITHUB_EVENT_PATH", None), ("GITHUB_ACTIONS", "false"),
+])
+def test_openbsd_rehearsal_requires_worker_approval(tmp_path, monkeypatch, stable_openbsd_release, key, value):
+    _openbsd_rehearsal(tmp_path, monkeypatch)
+    if value is None:
+        monkeypatch.delenv(key)
+    else:
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="exact protected"):
+        openbsd_installer._trusted_openbsd_release_source({"sourceSha": "a" * 40})
+
+
+@pytest.mark.parametrize("inputs", [
+    {"stable_rehearsal": "false"}, {"stable_rehearsal": True}, {"platform_profile": "core"},
+    {"ref": "b" * 40}, {"publish_stable": "0.1.1"}, {"branch_diagnostic_version": "0.1.1"},
+])
+def test_openbsd_rehearsal_requires_exact_dispatch(tmp_path, monkeypatch, stable_openbsd_release, inputs):
+    _openbsd_rehearsal(tmp_path, monkeypatch, **inputs)
+    with pytest.raises(ValueError, match="exact protected"):
+        openbsd_installer._trusted_openbsd_release_source({"sourceSha": "a" * 40})
+
+
+def test_openbsd_rehearsal_rejects_stale_source_and_bad_event(tmp_path, monkeypatch, stable_openbsd_release):
+    event = _openbsd_rehearsal(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="exact protected"):
+        openbsd_installer._trusted_openbsd_release_source({"sourceSha": "b" * 40})
+    event.write_bytes(b"{")
+    with pytest.raises(ValueError, match="exact protected"):
+        openbsd_installer._trusted_openbsd_release_source({"sourceSha": "a" * 40})
+
+
+@pytest.mark.parametrize("case", ["stable", "rehearsal", "above-cap", "hosted", "topic", "other-caller", "schedule",
+                                  "wrong-source", "development", "manifest-pin", "inventory-pin", "probe", "replay",
+                                  "local", "x64"])
 def test_openbsd_trusted_release_budget_requires_an_exact_stable_source(tmp_path, monkeypatch, stable_openbsd_release, case):
     pytest.importorskip("pycdlib")
     from emule_test_harness.portable_cidata_media import _assemble
 
+    if case == "rehearsal":
+        _openbsd_rehearsal(tmp_path, monkeypatch)
     if case == "hosted":
         monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
     if case == "topic":
@@ -477,7 +544,7 @@ def test_openbsd_trusted_release_budget_requires_an_exact_stable_source(tmp_path
     kwargs = dict(architecture="x64" if case == "x64" else "arm64", deadline_seconds=32_400 + (case == "above-cap"),
                   toolchain=(pin, receipt), compile_probe=3 if case == "probe" else None, trusted_release_budget=True,
                   local_compile_progress=case == "local")
-    if case == "stable":
+    if case in ("stable", "rehearsal"):
         with pytest.raises(OSError, match="overlay creation reached"):
             openbsd_installer.boot_installed_disk(pin, pin, pin, tmp_path, tmp_path, **kwargs)
     else:

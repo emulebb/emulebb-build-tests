@@ -98,6 +98,29 @@ def test_generic_live_proof_cannot_enable_public_capture_without_package_identit
     assert not (tmp_path / "public.png").exists()
 
 
+@pytest.mark.parametrize("mode", ["missing-identity", "remote", "interactive", "other-root"])
+def test_category_proof_is_confined_to_a_strict_local_package(mode, tmp_path):
+    with pytest.raises(ValueError, match="Category edits require"):
+        rust_webui_live_proof.run_webui_live_proof(
+            base_url="http://192.0.2.1:1111" if mode == "remote" else "http://127.0.0.1:1111",
+            api_key="synthetic", report_path=tmp_path / "report.json", steady_seconds=1,
+            tab_wait_seconds=0.1, timeout_seconds=1, max_main_thread_busy_ratio=1,
+            navigation_only=mode != "interactive",
+            expected_app_identity=None if mode == "missing-identity" else {"version": "0.1.1"},
+            category_root=tmp_path.parent if mode == "other-root" else tmp_path,
+        )
+    assert not (tmp_path / "report.json").exists()
+
+
+def test_native_category_proof_will_not_write_to_an_existing_catalog(tmp_path, monkeypatch):
+    monkeypatch.setattr(rust_webui_live_proof, "api_data", lambda *args: [{"name": "Existing"}])
+    with pytest.raises(RuntimeError, match="empty category list"):
+        rust_webui_live_proof._verify_package_category_edits(
+            None, base_url="http://127.0.0.1:1111", api_key="synthetic", root=tmp_path, timeout_ms=500,
+        )
+    assert not list(tmp_path.iterdir())
+
+
 def test_browser_api_key_scripts_use_tab_scoped_storage() -> None:
     write_script = rust_webui_live_proof.browser_api_key_write_script('stale "key"')
     read_script = rust_webui_live_proof.browser_api_key_read_script()

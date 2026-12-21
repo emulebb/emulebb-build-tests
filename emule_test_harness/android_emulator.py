@@ -730,11 +730,20 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
         if apk_payload is not None:
             from .android_apk_lifecycle import exercise
             if universal_api28 and not older_apk and not upgrade and apk_payload.get("origin") == "github-actions":
+                value["phase"] = "apk-display-setup"
+                del value["property"]
                 # Keep this disposable AVD awake between slow UI operations. The lifecycle
                 # still has to request sleep explicitly and prove screen-off and deep idle.
                 settings = ("-s", "emulator-5554", "shell", "settings")
-                command(*settings, "put", "system", "screen_off_timeout", "3600000")
-                if command(*settings, "get", "system", "screen_off_timeout") != "3600000":
+                # WHY: Cold boot may reset the timeout. Retry only this idempotent
+                # setting on readback drift and require an exact match before exercise.
+                for attempt in range(3):
+                    if attempt:
+                        time.sleep(1)
+                    command(*settings, "put", "system", "screen_off_timeout", "3600000")
+                    if command(*settings, "get", "system", "screen_off_timeout") == "3600000":
+                        break
+                else:
                     raise RuntimeError("Owned Android emulator did not retain the interactive display timeout")
             if apk34_rollback_preflight:
                 from .android_apk_rollback import probe_rollback_snapshot

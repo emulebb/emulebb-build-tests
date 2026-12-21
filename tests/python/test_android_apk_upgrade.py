@@ -5,9 +5,11 @@ from contextlib import closing
 from pathlib import Path
 import shutil
 import sqlite3
+from unittest.mock import Mock
 
 import pytest
 
+from emule_test_harness import android_apk_upgrade as upgrade, rust_local_ed2k
 from emule_test_harness.android_adb_failure import AdbOperationFailure
 from emule_test_harness.android_apk_lifecycle import _lifecycle_failure
 
@@ -62,6 +64,73 @@ def test_upgrade_install_failure_keeps_only_the_fixed_package_manager_reason():
         "stage": "signed-upgrade", "code": "adb-command-failed",
         "adb": {"operation": "install", "reason": "apk-update-incompatible", "exitCategory": "nonzero"},
     }
+
+
+@pytest.fixture
+def delivery(monkeypatch):
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 120, 121]
+    monkeypatch.setattr(rust_local_ed2k, "time", clock)
+    monkeypatch.setattr(upgrade, "guest_sha256", lambda command, leaf: "b" * 64)
+    row = {"id": "7", "hash": "a" * 32, "sizeBytes": 42, "state": "completed", "payloadVerified": True,
+           "delivery": {"state": "delivered", "path": "/incoming/sample"}}
+    request = Mock()
+
+    def deliver():
+        return upgrade._deliver(request, None, "/incoming", "7", "a" * 32, 42, "b" * 64)
+
+    return deliver, request, row
+
+
+@pytest.mark.parametrize("last, expected", [
+    ("missing", "missing"), ("wrong-size", "metadata-mismatch"), ("pending", "unavailable"),
+    ("failed", "unavailable"),
+])
+def test_delivery_deadline_reports_only_last_lookup(delivery, last, expected):
+    deliver, request, row = delivery
+    missing = upgrade.RustRestFailure("private", status=404, detail="")
+    final = {"missing": [row, missing], "wrong-size": [row, {"present": True, "sizeBytes": 41}],
+             "pending": [dict(row, state="pending")], "failed": [row, OSError("private")]}[last]
+    request.side_effect = [row, missing, *final, row]
+    with pytest.raises(upgrade.CampaignFailure) as failure:
+        deliver()
+    completion = failure.value.failure["completion"]
+    assert completion["reason"] == "deadline-exhausted"
+    sample, = completion["samples"]
+    assert sample["sharedLookup"] == expected
+    assert sample["transferPresence"] == "present"
+    assert "private" not in str(sample) and "/incoming/sample" not in str(sample)
+
+
+@pytest.mark.parametrize("transient", [
+    upgrade.RustRestFailure("missing", status=404, detail=""),
+    upgrade.RustRestFailure("temporary error", status=503, detail=""),
+    ConnectionResetError("transport"),
+])
+def test_delivery_accepts_verified_bytes_after_catalog_catches_up(delivery, transient):
+    deliver, request, row = delivery
+    request.side_effect = [row, transient,
+                           row, {"present": True, "sizeBytes": 42},
+                           {"data": [{"present": True, "path": "/incoming/sample"}],
+                            "meta": {"hasMore": False, "nextCursor": None}}]
+    assert deliver() == {"id": "7", "sha256": "b" * 64, "sizeBytes": 42, "state": "completed"}
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"id": "8"}, "Android upgraded delivery substituted another download"),
+    ({"sizeBytes": 43}, "Android upgraded delivery substituted another download"),
+    ({"hash": "c" * 32}, "Rust download admission returned an invalid job identity"),
+    ({}, "Android upgraded delivery does not match the seeded bytes"),
+])
+def test_delivery_rejects_proven_substitution_immediately(delivery, monkeypatch, change, message):
+    deliver, request, row = delivery
+    monkeypatch.setattr(upgrade, "guest_sha256", lambda command, leaf: "c" * 64)
+    request.side_effect = [dict(row, **change), {"present": True, "sizeBytes": 42},
+                           {"data": [{"present": True, "path": "/incoming/sample"}],
+                            "meta": {"hasMore": False, "nextCursor": None}}]
+    with pytest.raises(RuntimeError, match=message):
+        deliver()
+    assert request.call_count == (1 if change else 3)
 
 
 def packages():

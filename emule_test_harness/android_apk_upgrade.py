@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from functools import partial
 import hashlib
+from http.client import HTTPException
 import ipaddress
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import sqlite3
+from subprocess import TimeoutExpired
 import tomllib
 from uuid import uuid4
 
+from .android_adb_failure import AdbOperationFailure
 from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _request
 from .android_apk_peer import (PEER_KEY, CampaignFailure, RetainedPeerIdentity, _completion_sample, _uses_automatic_peer_route,
                                guest_sha256, local_listener, production_peer)
@@ -121,6 +125,55 @@ def _piece_hashes(guest: OwnedAndroidSnapshot, directory: str, verified_bytes: i
     return result
 
 
+def _deliver(request, command, incoming: str, job: str, file_hash: str, expected_size: int, digest: str) -> dict:
+    """Verify the captured upgrade job, delivered location and seeded bytes."""
+    shared_lookup = "unavailable"
+
+    def completed():
+        nonlocal shared_lookup
+        shared_lookup = "unavailable"
+        row = request("GET", f"/downloads/{job}")
+        if require_download_id(row, expected_hash=file_hash) != job or row.get("sizeBytes") != expected_size:
+            raise RuntimeError("Android upgraded delivery substituted another download")
+        delivery = row.get("delivery") or {}
+        if row.get("state") != "completed" or row.get("payloadVerified") is not True or delivery.get("state") != "delivered":
+            return None
+        try:
+            library = request("GET", f"/library/files/{file_hash}")
+        except RustRestFailure as error:
+            if error.status == 404:
+                shared_lookup = "missing"
+                return None
+            raise
+        leaf = delivery.get("path")
+        if (not isinstance(leaf, str) or PurePosixPath(leaf).parent != PurePosixPath(incoming)
+                or library.get("present") is not True or library.get("sizeBytes") != expected_size
+                or not any(item.get("present") and item.get("path") == leaf for item in iter_library_locations(
+                           lambda path: request("GET", path), file_hash))):
+            shared_lookup = "metadata-mismatch"
+            return None
+        if guest_sha256(command, leaf) != digest:
+            raise RuntimeError("Android upgraded delivery does not match the seeded bytes")
+        return {"id": job, "sha256": digest, "sizeBytes": expected_size, "state": "completed"}
+
+    try:
+        # Retry transient reads without converting identity or digest failures
+        # into a generic timeout or accepting a later replacement.
+        return wait_for(completed, timeout_seconds=120, interval_seconds=0.5,
+                        description="Android owned verified delivery",
+                        retry_exceptions=(RustRestFailure, HTTPException, OSError, AdbOperationFailure, TimeoutExpired))
+    except WaitDeadlineExceeded as error:
+        sample = _completion_sample(
+            lambda method, path: request(method, path.removeprefix("/api/v1")),
+            job, file_hash, shared_lookup,
+        )
+        raise CampaignFailure({
+            "phase": "await-completed-delivery",
+            "code": "await-completed-delivery-failed",
+            "completion": {"reason": "deadline-exhausted", "samples": [sample]},
+        }) from error
+
+
 def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: int, api_key: str,
                             report_dir: Path, peer: dict, adb: str, child: dict, rust_source: Path,
                             start_service, stop_service, set_stage, baseline_schema: int, target_schema: int) -> dict:
@@ -171,44 +224,6 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
             raise RuntimeError("Android upgrade fixture has a different admitted size")
         return require_download_id(row, expected_hash=file_hash), file_hash
 
-    def deliver(job, file_hash, expected_size, digest):
-        def completed():
-            row = request("GET", f"/downloads/{job}")
-            if (require_download_id(row, expected_hash=file_hash) != job or row.get("sizeBytes") != expected_size):
-                raise RuntimeError("Android upgraded delivery substituted another download")
-            delivery = row.get("delivery") or {}
-            if row.get("state") != "completed" or row.get("payloadVerified") is not True or delivery.get("state") != "delivered":
-                return None
-            try:
-                library = request("GET", f"/library/files/{file_hash}")
-            except RustRestFailure as error:
-                if error.status == 404:
-                    return None
-                raise
-            leaf = delivery.get("path")
-            if (not isinstance(leaf, str) or PurePosixPath(leaf).parent != PurePosixPath(incoming)
-                    or library.get("present") is not True or library.get("sizeBytes") != expected_size
-                    or not any(item.get("present") and item.get("path") == leaf for item in iter_library_locations(
-                               lambda path: request("GET", path), file_hash))):
-                return None
-            if guest_sha256(command, leaf) != digest:
-                raise RuntimeError("Android upgraded delivery does not match the seeded bytes")
-            return {"id": job, "sha256": digest, "sizeBytes": expected_size, "state": "completed"}
-
-        try:
-            return wait_for(completed, timeout_seconds=120, interval_seconds=0.5,
-                            description="Android owned verified delivery")
-        except WaitDeadlineExceeded as error:
-            sample = _completion_sample(
-                lambda method, path: request(method, path.removeprefix("/api/v1")),
-                job, file_hash, "unavailable",
-            )
-            raise CampaignFailure({
-                "phase": "await-completed-delivery",
-                "code": "await-completed-delivery-failed",
-                "completion": {"reason": "deadline-exhausted", "samples": [sample]},
-            }) from error
-
     @contextmanager
     def connected_peer(name, **identity_options):
         peer_report = fixtures / name
@@ -258,6 +273,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         (fixtures / name).write_bytes(content)
         digests[name] = hashlib.sha256(content).hexdigest()
     set_stage("baseline-peer")
+    deliver = partial(_deliver, request, command, incoming)
     seeder_identity = RetainedPeerIdentity()
     with connected_peer("baseline-peer", capture_identity=seeder_identity) as (peer_url, shares, _):
         set_stage("history-admission")
