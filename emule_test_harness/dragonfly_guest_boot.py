@@ -189,7 +189,8 @@ def _boot(qemu: Input, iso: Input, directory: Path, seconds: int, *, probe_nativ
                  "cp guest.sh /tmp/dftools.sh && cd / && "
                  f"exec /bin/sh /tmp/dftools.sh {checksums}; echo EMULEBB_DFLY_RUST_FAILED media'\r").encode("ascii")
             )
-            trace = console.wait_for_serial(_TOOLCHAIN_RESULT, deadline, after=after)
+            # With a source bundle the guest returns this marker only after packaging.
+            trace = console.wait_for_serial(_TOOLCHAIN_RESULT, None if source_identity else deadline, after=after)
             outcome = _TOOLCHAIN_RESULT.search(trace)
             if outcome[1] is None:
                 raise RuntimeError(f"DragonFly native toolchain stopped at {outcome[2].decode('ascii')}")
@@ -231,7 +232,8 @@ def main() -> None:
     parser.add_argument("--qemu", required=True, nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--media", required=True, nargs=2, metavar=("PATH", "SHA256"))
     parser.add_argument("--report-dir", required=True, type=Path)
-    parser.add_argument("--deadline-seconds", type=int, default=180)
+    parser.add_argument("--deadline-seconds", type=int, default=180,
+                        help="Bound the boot and media probes. Full source builds wait for a result.")
     parser.add_argument("--accelerator", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--probe-native-base", action="store_true")
     parser.add_argument("--scratch-qemu-img", nargs=2, metavar=("PATH", "SHA256"))
@@ -248,7 +250,7 @@ def main() -> None:
                 raise ValueError("Select all three exact DragonFly source inputs and the admitted toolchain")
             source_inputs = {name: Input.read(pin) for name, pin in zip(SOURCE_MEDIA_NAMES, selected_source, strict=True)}
             source_identity = admit_bsd_source(source_inputs)
-        upper_deadline = 7200 if source_inputs else 900 if os.environ.get("GITHUB_ACTIONS") == "true" else 240
+        upper_deadline = 900 if source_inputs or os.environ.get("GITHUB_ACTIONS") == "true" else 240
         if not 30 <= args.deadline_seconds <= upper_deadline:
             raise ValueError(f"Choose a serial probe deadline between 30 and {upper_deadline} seconds")
         if args.accelerator == "kvm" and (sys.platform != "linux" or not os.access("/dev/kvm", os.R_OK | os.W_OK)):

@@ -1,12 +1,93 @@
 import hashlib
 import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from emule_test_harness import windows_x86_replay_guest as guest
 from emule_test_harness.mechanical_guest_volume import mechanical_volume_lease
+from emule_test_harness.script_modules import load_script_module
 from emule_test_harness.vm_lab_inventory import INVENTORY, SCHEMA
 from emule_test_harness.windows_x86_replay_guest import _checked_base, _checked_media
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_unattended_replay_waits_for_exit_or_cancellation(tmp_path, monkeypatch, cancel):
+    args = SimpleNamespace(report_dir=tmp_path, qemu_dir=tmp_path, overlay=tmp_path / "guest.qcow2",
+                           iso=tmp_path / "input.iso", media_receipt=None, base=tmp_path / "base.qcow2",
+                           base_receipt=None, unattended=True)
+    proof = {"sourceSha": "a" * 40, "isoSha256": "b" * 64, "packageSha256": "c" * 64}
+    monkeypatch.setattr(guest, "_require_no_qemu", lambda: None)
+    monkeypatch.setattr(guest, "_checked_media", lambda *_: proof)
+    monkeypatch.setattr(guest, "_checked_base", lambda *_, **kw: None)
+    sockets = MagicMock()
+    sockets.socket.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
+    monkeypatch.setattr(guest, "socket", sockets)
+    processes = MagicMock()
+    processes.run.return_value.returncode = 0
+    vm = processes.Popen.return_value.__enter__.return_value
+    vm.pid, vm.returncode = 42, 0
+    vm.poll.side_effect = [None, None] if cancel else [None, 0, 0]
+    monkeypatch.setattr(guest, "subprocess", processes)
+    clock = MagicMock()
+    clock.monotonic.side_effect = [0, 7200]
+    monkeypatch.setattr(guest, "time", clock)
+    receipt = tmp_path / "runtime-exit.json"
+    if cancel:
+        clock.sleep.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            guest._run(args)
+        vm.terminate.assert_called_once()
+        vm.wait.assert_called_once_with(timeout=30)
+        assert not receipt.exists()
+    else:
+        assert guest._run(args) == 0
+        vm.terminate.assert_not_called()
+        vm.wait.assert_not_called()
+        assert json.loads(receipt.read_bytes()) == {
+            "qemuExit": 0, "coldDiskCheckExit": 0, "timedOut": False, "elapsedSeconds": 7200, "serialSha256": None,
+        }
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_guest_smoke_exports_actual_result_without_lifecycle_deadline(tmp_path, monkeypatch, exit_code):
+    follow = load_script_module("windows_x86_follow", "windows-x86-replay/follow.py")
+    digest = hashlib.sha256(b"fixture").hexdigest()
+    spec = {field + "Sha256": digest for field in (
+        "package", "manifest", "sbom", "contract", "rustBundle", "harnessBundle",
+    )}
+    spec.update(version="0.1.1", channel="stable", sourceSha="a" * 40, harnessSha="b" * 40)
+    (tmp_path / "input.json").write_text(json.dumps(spec), encoding="utf-8")
+    for name in ("package.zip", "manifest.json", "sbom.json", "contract.yaml", "rust.bundle", "harness.bundle"):
+        (tmp_path / name).write_bytes(b"fixture")
+    records = {}
+
+    def run(command, **kwargs):
+        if "stdout" not in kwargs:
+            assert kwargs == {"check": True, "timeout": 180}
+            return
+        assert "timeout" not in kwargs
+        assert command[command.index("--windows-x86-http-timeout-seconds") + 1] == "30"
+        assert "--windows-x86-use-package-peer-timeout" in command
+        kwargs["stdout"].write(b"smoke log")
+        if not exit_code:
+            Path(command[command.index("--report-path") + 1]).write_bytes(b"receipt")
+        return SimpleNamespace(returncode=exit_code)
+
+    monkeypatch.setattr(follow, "validate_guest", lambda: None)
+    monkeypatch.setattr(follow, "serial_record", records.__setitem__)
+    monkeypatch.setattr(follow, "os", SimpleNamespace(environ={"PATH": ""}, pathsep=";"))
+    monkeypatch.setattr(follow, "sys", SimpleNamespace(argv=["follow.py", tmp_path, tmp_path], executable="python"))
+    monkeypatch.setattr(follow, "subprocess", SimpleNamespace(run=run, STDOUT=-2))
+    assert follow.run() == exit_code
+    assert records.pop("LOG") == b"smoke log"
+    if exit_code:
+        assert json.loads(records.pop("EXIT")) == {"exitCode": exit_code, "harnessSha": spec["harnessSha"]}
+        assert not records
+    else:
+        assert records == {"RECEIPT": b"receipt"}
 
 
 def test_replay_iso_matches_its_retained_readback(tmp_path):

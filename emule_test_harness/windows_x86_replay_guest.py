@@ -18,7 +18,7 @@ from .rust_local_ed2k import file_sha256
 from .vm_lab_inventory import load_inventory, workload_volume
 
 
-GUEST_DEADLINE_SECONDS = 5400
+INTERACTIVE_GUEST_DEADLINE_SECONDS = 5400
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -194,13 +194,19 @@ def _run(args: argparse.Namespace) -> int:
                 "startupProvisioning": provisioning, "unattended": args.unattended,
             })
             print(f"Native Windows 10 x86 guest PID {guest.pid}. QMP state: {state}", flush=True)
-            try:
-                guest.wait(timeout=GUEST_DEADLINE_SECONDS)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                with suppress(OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
-                    _power_down(port, name)
-                    guest.wait(timeout=90)
+            if args.unattended:
+                # WHY: A long emulated replay can still pass every individual check.
+                # Poll for exit so Windows can deliver cancellation during the wait.
+                while guest.poll() is None:
+                    time.sleep(1)
+            else:
+                try:
+                    guest.wait(timeout=INTERACTIVE_GUEST_DEADLINE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    with suppress(OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                        _power_down(port, name)
+                        guest.wait(timeout=90)
         finally:
             if guest.poll() is None:
                 guest.terminate()
