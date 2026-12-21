@@ -67,7 +67,7 @@ def test_guest_smoke_exports_actual_result_without_lifecycle_deadline(tmp_path, 
     def run(command, **kwargs):
         if "stdout" not in kwargs:
             assert kwargs == {"check": True, "timeout": 180}
-            return
+            return SimpleNamespace(returncode=0)
         assert "timeout" not in kwargs
         assert command[command.index("--windows-x86-http-timeout-seconds") + 1] == "30"
         assert "--windows-x86-use-package-peer-timeout" in command
@@ -81,13 +81,14 @@ def test_guest_smoke_exports_actual_result_without_lifecycle_deadline(tmp_path, 
     monkeypatch.setattr(follow, "os", SimpleNamespace(environ={"PATH": ""}, pathsep=";"))
     monkeypatch.setattr(follow, "sys", SimpleNamespace(argv=["follow.py", tmp_path, tmp_path], executable="python"))
     monkeypatch.setattr(follow, "subprocess", SimpleNamespace(run=run, STDOUT=-2))
-    assert follow.run() == exit_code
-    assert records.pop("LOG") == b"smoke log"
+    result = follow.run()
+    assert result == exit_code
+    assert records["LOG"] == b"smoke log"
     if exit_code:
-        assert json.loads(records.pop("EXIT")) == {"exitCode": exit_code, "harnessSha": spec["harnessSha"]}
-        assert not records
+        assert set(records) == {"LOG", "EXIT"}
+        assert json.loads(records["EXIT"]) == {"exitCode": exit_code, "harnessSha": spec["harnessSha"]}
     else:
-        assert records == {"RECEIPT": b"receipt"}
+        assert records == {"LOG": b"smoke log", "RECEIPT": b"receipt"}
 
 
 def test_replay_iso_matches_its_retained_readback(tmp_path):
