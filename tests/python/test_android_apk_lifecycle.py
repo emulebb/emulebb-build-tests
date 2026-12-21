@@ -1995,6 +1995,7 @@ def test_hierarchy_retries_only_incomplete_observations_with_one_budget(monkeypa
                 detail = "No such file or directory" if snapshot == "missing" else "unknown"
                 raise AdbOperationFailure(call, exit_code=1, stderr=detail)
             return "<hierarchy/>"
+        return ""
 
     ui = subject.ProductionUi(command)
     if expected == "fresh":
