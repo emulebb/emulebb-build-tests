@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -70,6 +71,53 @@ def test_ingress_transport_does_not_replace_protocol_errors() -> None:
     with pytest.raises(ValueError, match="wrong frame"):
         with module._ingress_transport("rust", "eD2K accept"):
             raise ValueError("wrong frame")
+
+
+@pytest.mark.parametrize(("client", "failure", "expected"), [
+    ("mfc", "busy", "success"),
+    ("mfc", "still-busy", "returned HTTP 503"),
+    ("mfc", "application", "returned HTTP 503"),
+    ("mfc", "wrong-delay", "returned HTTP 503"),
+    ("mfc", "wrong-body", "returned HTTP 503"),
+    ("mfc", "reset", "transport failed"),
+    ("rust", "busy", "returned HTTP 503"),
+    ("rust", "reset", "transport failed"),
+])
+def test_ingress_connect_retries_only_an_undispatched_mfc_request(monkeypatch, client, failure, expected):
+    module = load_suite_module()
+    requests = []
+    delays = []
+
+    def urlopen(request, **_kwargs):
+        requests.append((request.get_method(), request.selector))
+        if failure == "reset":
+            raise ConnectionResetError(10054, "private response")
+        if len(requests) == 1 or failure == "still-busy":
+            headers = {"Retry-After": "11" if failure == "wrong-delay" else "10",
+                       "Content-Type": "text/plain; charset=utf-8"}
+            body = b"eMuleBB web API is busy\n"
+            if failure == "application":
+                headers["Content-Type"] = "application/json"
+                body = b'{"error":{"message":"eMuleBB web API is busy"}}'
+            if failure == "wrong-body":
+                body = b"private response\n"
+            raise HTTPError("private", 503, "private", headers, io.BytesIO(body))
+        response = io.BytesIO(b'{"data":{"ok":true}}')
+        response.status = 200
+        response.headers = {"Content-Type": "application/json"}
+        return response
+
+    monkeypatch.setattr(module.rest_smoke.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(module.time, "sleep", delays.append)
+    args = (client, "http://192.0.2.10:4711", "private")
+    if expected == "success":
+        module._connect_ingress_client(*args)
+    else:
+        with pytest.raises(RuntimeError, match=rf"^{client} eD2K connect {expected}(?: \(OS error \d+\))?\Z"):
+            module._connect_ingress_client(*args)
+    retry = client == "mfc" and failure in {"busy", "still-busy"}
+    assert delays == ([10] if retry else [])
+    assert requests == [("POST", "/api/v1/servers/operations/connect")] * (2 if retry else 1)
 
 
 def test_build_participant_specs_uses_stable_client_names() -> None:
