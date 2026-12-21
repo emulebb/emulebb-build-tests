@@ -847,7 +847,15 @@ def _run_once(
                 # The sealed campaign defines its own observation interval and reports phase progress.
                 process.wait()
             else:
-                process.wait(timeout=guest.deadline + (900 if native_media is not None and "upgradeBaseline" in native_media else 0))
+                deadline = guest.deadline
+                if native_media is not None:
+                    # Single-threaded ARM64 TCG shares one clock budget across boot, pkg,
+                    # direct transfer, 16 parallel transfers, package removal and shutdown.
+                    if args.target == FREEBSD_NATIVE_TARGET and freebsd_accelerator == "tcg":
+                        deadline = 5400
+                    if "upgradeBaseline" in native_media:
+                        deadline += 900
+                process.wait(timeout=deadline)
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:

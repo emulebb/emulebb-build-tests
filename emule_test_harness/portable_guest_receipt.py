@@ -151,6 +151,24 @@ def _freebsd_native_progress(console: bytes, marker: bytes) -> str | None:
     return phases[previous].decode("ascii") if previous >= 0 else None
 
 
+def _freebsd_transfer_milestone(console: bytes, marker: bytes) -> str | None:
+    """Keep only fixed package-smoke milestones after the native transfer stage starts."""
+    milestones = {
+        b"authenticated REST and WebUI verified, starting direct transfer": "direct",
+        b"retained direct transfer verified, starting parallel sources": "parallel",
+    }
+    for message, label in ((b"sources ready", "sources"), (b"fixtures published and jobs created", "published"),
+                           (b"jobs started", "started")):
+        for count in (4, 8, 12, 16):
+            milestones[f"{count}/16 parallel ".encode("ascii") + message] = f"{label}-{count}"
+    transfer = console.rpartition(marker + b"PROGRESS transfer")[2]
+    last = None
+    for match in re.finditer(rb"^packageLifecycle: ([^\r\n]{1,96})\r?$", transfer, re.M):
+        if match[1] in milestones:
+            last = milestones[match[1]]
+    return last
+
+
 def read_serial_evidence(target: str, console: bytes) -> dict:
     """Report serial facts independently of the host's exit and cold disk checks."""
     clean = _clean_console(console)
@@ -174,6 +192,10 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
             progress = _freebsd_native_progress(clean, marker)
             if progress is not None:
                 details["guestProgressPhase"] = progress
+            if progress == "transfer":
+                milestone = _freebsd_transfer_milestone(clean, marker)
+                if milestone is not None:
+                    details["guestTransferMilestone"] = milestone
         stage = re.findall(rb"^" + marker + rb"STAGE ([a-z]+)\r?$", clean, re.M)
         if len(stage) == 1 and stage[0] in {
             b"integrity", b"disks", b"materialize", b"toolchain", b"package", b"network", b"transfer",
