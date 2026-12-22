@@ -25,6 +25,29 @@ def test_freebsd_native_progress_is_optional_bounded_and_never_a_verdict(target,
     assert "private/path" not in json.dumps(receipt)
 
 
+@pytest.mark.parametrize(("phases", "last"), [
+    ("return receipt", "receipt"), ("return receipt drain", "drain"),
+    ("return receipt drain complete", "complete"), ("return complete", "complete"),
+    ("return drain receipt", None), ("return receipt receipt", None),
+])
+def test_freebsd_x64_return_progress_cannot_substitute_for_an_exit(phases, last):
+    marker = b"EMULEBB_FREEBSD_X64_RUNTIME_"
+    console = b"".join(marker + b"PROGRESS " + phase.encode() + b"\r\n" for phase in phases.split())
+    receipt = portable.read_serial_evidence("freebsd-x64-native", console + b"All buffers synced.\r\n")
+    assert receipt.get("guestProgressPhase") == last
+    assert receipt["shutdownMarker"] is True
+    assert "guestStage" not in receipt and receipt["guestExit"] is None
+
+
+@pytest.mark.parametrize("stage", [b"receipt", b"drain"])
+def test_freebsd_x64_failed_return_names_the_stage_without_losing_exit(stage):
+    marker = b"EMULEBB_FREEBSD_X64_RUNTIME_"
+    console = marker + b"STAGE " + stage + b"\n" + marker + b"EXIT_1\nAll buffers synced.\n"
+    receipt = portable.read_serial_evidence("freebsd-x64-native", console)
+    assert receipt["guestStage"] == stage.decode()
+    assert receipt["guestExit"] == 1 and receipt["shutdownMarker"] is True
+
+
 @pytest.mark.parametrize(("line", "expected"), [
     (b"authenticated REST and WebUI verified, starting direct transfer", "direct"),
     (b"retained direct transfer verified, starting parallel sources", "parallel"),

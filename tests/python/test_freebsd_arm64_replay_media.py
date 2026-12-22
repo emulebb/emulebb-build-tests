@@ -1,9 +1,12 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 
 import pytest
@@ -204,14 +207,42 @@ def test_native_media_disc_contains_generated_guest_entrypoints(staged_native, t
         disc.get_file_from_iso_fp(bootstrap, rr_path="/bootstrap.sh")
         assert b'check_disk "$return_disk" emulebb-pkg-return 134217728\ndd ' in bootstrap.getvalue()
         assert b'enter_stage transfer\n' in bootstrap.getvalue()
+        assert b'sync\nenter_stage receipt\nprintf \'%s_RECEIPT ' in bootstrap.getvalue()
+        assert b'"$(cat "$work/smoke.json")"\ndrain_receipt\nenter_stage complete' in bootstrap.getvalue()
         user_data = io.BytesIO()
         disc.get_file_from_iso_fp(user_data, rr_path="/user-data")
         assert f"EMULEBB_FREEBSD_{architecture.upper()}_RUNTIME_PROGRESS cidata".encode() in user_data.getvalue()
+        device = b"/dev/ttyu0" if architecture == "x64" else b"/dev/console"
+        assert b"exec >" + device + b" 2>&1" in user_data.getvalue()
         arguments = io.BytesIO()
         disc.get_file_from_iso_fp(arguments, rr_path="/native-args.txt")
         assert arguments.getvalue().splitlines()[-1] == architecture.encode()
     finally:
         disc.close()
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a POSIX terminal")
+def test_native_x64_drain_requires_a_real_tty_and_arm_console_is_unchanged():
+    script = (media._GUEST_SCRIPTS / "freebsd-arm64-native-guest.sh").read_text()
+    functions = script[script.index("enter_stage() {"):script.index("\nfinish() {")]
+    functions = functions.replace("/usr/local/bin/python3.12", shlex.quote(sys.executable))
+    command = 'set -eu\narchitecture=$1\nmarker=TEST\n' + functions + '\ndrain_receipt\nenter_stage complete'
+
+    def run(architecture, stdout):
+        return subprocess.run(["/bin/sh", "-c", command, "guest", architecture],
+                              stdout=stdout, stderr=subprocess.PIPE, check=False)
+
+    master, slave = os.openpty()
+    try:
+        result = run("x64", slave)
+        assert result.returncode == 0, result.stderr
+    finally:
+        os.close(slave)
+        os.close(master)
+    failed = run("x64", subprocess.PIPE)
+    assert failed.returncode != 0 and failed.stdout == b"TEST_PROGRESS drain\n"
+    arm = run("arm64", subprocess.PIPE)
+    assert arm.returncode == 0 and arm.stdout == b"TEST_PROGRESS complete\n"
 
 
 @pytest.mark.parametrize(("serial", "sector", "size", "approved"), [

@@ -19,6 +19,14 @@ enter_stage() {
     printf '%s_PROGRESS %s\n' "$marker" "$stage"
 }
 
+drain_receipt() {
+    # Only x64 writes directly to ttyu0. Disk sync does not flush its serial queue.
+    if [ "$architecture" = x64 ]; then
+        enter_stage drain
+        /usr/local/bin/python3.12 -I -B -c 'import termios; termios.tcdrain(1)'
+    fi
+}
+
 finish() {
     result=$?
     trap - EXIT
@@ -151,6 +159,7 @@ digest=$(/sbin/sha256 -q "$asset")
 check_disk "$return_disk" emulebb-pkg-return 134217728
 dd if="$asset" of="$return_disk" bs=64k conv=sync 2>/dev/null
 sync
+enter_stage receipt
 printf '%s_RECEIPT ' "$marker"
 printf '{"schema":"emulebb.rust.freebsd-%s-native-lifecycle/1","status":"passed","sourceSha":"%s","harnessSha":"%s","daemonSha256":"%s",' \
     "$architecture" "$source_sha" "$harness_sha" "$daemon_digest"
@@ -164,4 +173,5 @@ printf '{"schema":"emulebb.rust.freebsd-native-guest-package/1","stageSha256":"%
 printf '"file":"%s","sha256":"%s","byteCount":%s,"os":"FreeBSD","osVersion":"%s","cpu":"%s"},"lifecycle":' \
     "$package_name" "$digest" "$size" "$os_version" "$cpu"
 printf '%s}\n' "$(cat "$work/smoke.json")"
+drain_receipt
 enter_stage complete
