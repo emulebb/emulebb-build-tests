@@ -136,9 +136,10 @@ def test_local_placement_rejects_an_unregistered_volume_without_writing(tmp_path
     assert not run.exists()
 
 
-@pytest.mark.parametrize("shutdown_confirmed", [True, False])
+@pytest.mark.parametrize("shutdown_confirmed,readback", [(True, 0), (True, 1), (False, 0)])
 @pytest.mark.parametrize("local", [True, False])
-def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, shutdown_confirmed, local):
+def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, capsys, shutdown_confirmed, readback,
+                                                       local):
     script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
     qualify = runpy.run_path(str(script))["qualify"]
     volume = tmp_path / "volume"
@@ -189,6 +190,12 @@ def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, 
         else:
             assert name == "read-windows-x86-replay.py"
             assert iso.is_file() and overlay.is_file()
+            if readback:
+                failed = report / "readback"
+                failed.mkdir()
+                (failed / "lifecycle-failure.json").write_text("{}", encoding="utf-8")
+                (failed / "lifecycle.log").write_bytes(b"private: parallelTransfer: private")
+            return readback
         return 0
 
     monkeypatch.setitem(qualify.__globals__, "run_script", fake_script)
@@ -201,7 +208,10 @@ def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, 
                            local_run=local_run, manifest_pin="a" * 64 if local else None)
 
     if shutdown_confirmed:
-        assert perform_replay() == 0
+        assert perform_replay() == readback
+        assert capsys.readouterr().err == (
+            "Windows x86 failure stage=parallel-transfer replayExit=0 readbackExit=1\n" if readback else ""
+        )
         assert scripts[-1] == "read-windows-x86-replay.py"
         assert not lock_path.exists()
         assert not iso.exists() and not overlay.exists()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 import re
 import subprocess
 import time
@@ -173,6 +174,26 @@ def download_part_totals(base_url: str, api_key: str, download_id: str) -> dict[
         if not rows or not isinstance(next_cursor, str) or not 0 < len(next_cursor) <= 512 or next_cursor == cursor:
             raise RuntimeError("Rust download part cursor did not advance")
         cursor = next_cursor
+
+
+@dataclass
+class PayloadProgress:
+    """Credit only new present or verified bytes from the admitted payload."""
+
+    size: int
+    started: float = field(default_factory=lambda: time.monotonic())
+    last_progress: float | None = None
+    high_water: dict[str, int] = field(default_factory=dict)
+
+    def observe(self, observed: dict[str, object]) -> None:
+        for key in ("presentBytes", "verifiedBytes"):
+            value = observed.get(key)
+            if type(value) is int and self.high_water.get(key, 0) < value <= self.size:
+                self.high_water[key] = value
+                self.last_progress = time.monotonic()
+
+    def credited_seconds(self) -> float:
+        return 0.0 if self.last_progress is None else self.last_progress - self.started
 
 
 class WaitDeadlineExceeded(RuntimeError):
