@@ -618,7 +618,44 @@ def _default_display_focus(shell) -> str:
     return _window_focus(default_displays[0]) if len(default_displays) == 1 else "unavailable"
 
 
-def _initial_visibility_facts(shell) -> dict:
+def _api33_keyguard_signal(policy: str) -> str | None:
+    """! Require one live KeyguardStateMonitor for the disposable Android 13 user."""
+    # Android 13 KeyguardServiceDelegate.reset sets showingAndNotOccluded=true.
+    # Only a failed service bind clears it. The state and input callbacks update
+    # KeyguardStateMonitor instead. Never infer visibility from a missing field.
+    direct = re.search(r"(?m)^\s*(mShowingLockscreen|mKeyguardShowing)\s*[:=]\s*true\b", policy)
+    if direct:
+        return direct[1]
+    lines = policy.splitlines()
+    delegates = [i for i, row in enumerate(lines) if row.strip() == "KeyguardServiceDelegate"]
+    monitors = [i for i, row in enumerate(lines) if row.strip() == "KeyguardStateMonitor"]
+    if len(delegates) != 1 or len(monitors) != 1 or delegates[0] >= monitors[0]:
+        return "monitor-unavailable"
+    start, monitor = delegates[0], monitors[0]
+    prefix = lines[start].removesuffix("KeyguardServiceDelegate") + "  "
+    if (lines[monitor] != prefix + "KeyguardStateMonitor"
+            or any(not row.startswith(prefix) for row in lines[start + 1:monitor])):
+        return "monitor-unavailable"
+    fields = {}
+    for row in lines[monitor + 1:]:
+        if not row.startswith(prefix + "  "):
+            break
+        name, _, value = row.removeprefix(prefix + "  ").partition("=")
+        if name in {"mCurrentUserId", "mIsShowing", "mInputRestricted"}:
+            if name in fields:
+                return "monitor-unavailable"
+            fields[name] = value
+    if fields.get("mCurrentUserId") != "0":
+        return "monitor-unavailable"
+    for key in ("mIsShowing", "mInputRestricted"):
+        if fields.get(key) == "true":
+            return key
+        if fields.get(key) != "false":
+            return "monitor-unavailable"
+    return None
+
+
+def _initial_visibility_facts(shell, *, hosted_api33=False) -> dict:
     """Read only closed owned-window, process and keyguard facts; never launch."""
     facts = {key: "unavailable" for key in ("resumed", "window", "process", "keyguard")}
     owned_activity = {APPLICATION_ID + "/.MainActivity", APPLICATION_ID + "/" + APPLICATION_ID + ".MainActivity"}
@@ -637,6 +674,11 @@ def _initial_visibility_facts(shell) -> dict:
     if re.fullmatch(r"\d+(?:\s+\d+)*", pid):
         facts["process"] = "present"
     policy = _diagnostic_read(shell, "dumpsys", "window", "policy") or ""
+    if hosted_api33:
+        signal = _api33_keyguard_signal(policy)
+        if signal != "monitor-unavailable":
+            facts["keyguard"] = "showing" if signal else "hidden"
+        return facts
     values = re.findall(r"(?m)^\s*(?:mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*(true|false)\b", policy)
     if values and len(set(values)) == 1:
         facts["keyguard"] = "showing" if values[0] == "true" else "hidden"
@@ -644,19 +686,20 @@ def _initial_visibility_facts(shell) -> dict:
 
 
 def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, observed_hierarchy,
-                               enable_focused_window=None) -> None:
+                               enable_focused_window=None, hosted_api33=False) -> None:
     """Reacquire only the owned fresh activity once, before exercising service startup."""
     try:
         wait_state("Stopped")
     except DeviceUiUnavailable as error:
         if error.reason != "app-not-visible":
             raise
-        facts = _initial_visibility_facts(shell)
+        facts = _initial_visibility_facts(shell, hosted_api33=hosted_api33)
         if owner := observed_hierarchy():
             facts["hierarchyOwner"] = owner
         recovery["firstVisibility"] = facts
         if (facts["resumed"] != "owned" or facts["window"] != "present"
-                or facts["process"] != "present" or facts["keyguard"] == "showing"):
+                or facts["process"] != "present" or facts["keyguard"] == "showing"
+                or (hosted_api33 and facts["keyguard"] != "hidden")):
             raise
         # WHY: an owned resumed window can yield a foreign accessibility root.
         # Reset the fresh activity once without tapping the foreign hierarchy.
@@ -677,14 +720,15 @@ def _require_notifications_denied(shell) -> None:
         raise RuntimeError("Android notification permission remained granted after revocation")
 
 
-def _notification_visibility(error: DeviceUiUnavailable, shell) -> dict:
+def _notification_visibility(error: DeviceUiUnavailable, shell, *, hosted_api33=False) -> dict:
     """! Preserve the failed guard separately from later read-only AVD observations."""
     facts = {"source": "system-ui" if error.reason == "device-locked" else "hierarchy"}
     if error.notification_guard in {"wait-stopped", "navigate-start", "before-start", "recheck-start", "wait-running"}:
         facts["guard"] = error.notification_guard
     if error.hierarchy_owner in {"owned", "other", "mixed", "empty"}:
         facts["hierarchyOwner"] = error.hierarchy_owner
-    if error.policy_signal in {"mShowingLockscreen", "mKeyguardShowing", "showingAndNotOccluded", "multiple"}:
+    if error.policy_signal in {"mShowingLockscreen", "mKeyguardShowing", "showingAndNotOccluded", "multiple",
+                               "mIsShowing", "mInputRestricted", "monitor-unavailable"}:
         facts.update(source="window-policy", policySignal=error.policy_signal)
     power = _diagnostic_read(shell, "sh", "-c", shlex.quote(NOTIFICATION_POWER_SCRIPT)) or ""
     for name, allowed in (("wakefulness", {"Awake", "Asleep", "Dreaming", "Dozing"}),
@@ -693,7 +737,7 @@ def _notification_visibility(error: DeviceUiUnavailable, shell) -> dict:
         values = re.findall(r"(?m)^" + field + r"=([^\n]*)$", power)
         if len(values) == 1 and values[0] in allowed:
             facts[name] = values[0]
-    visibility = _initial_visibility_facts(shell)
+    visibility = _initial_visibility_facts(shell, hosted_api33=hosted_api33)
     facts.update({key: visibility[key] for key in ("windowFocus", "keyguard", "resumed") if key in visibility})
     return facts
 
@@ -707,7 +751,8 @@ def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenti
         nonlocal guard
         guard = "before-start"
         if signal := ui._keyguard_signal():
-            raise DeviceUiUnavailable("device-locked", hierarchy_owner=ui.hierarchy_owner, policy_signal=signal)
+            reason = "app-not-visible" if signal == "monitor-unavailable" else "device-locked"
+            raise DeviceUiUnavailable(reason, hierarchy_owner=ui.hierarchy_owner, policy_signal=signal)
         _require_notifications_denied(ui.shell)
         guard = "recheck-start"
 
@@ -826,6 +871,7 @@ class ProductionUi:
         self.pointer_scroll = None
         self.hierarchy_owner = None
         self.focused_window_fallback = False
+        self.hosted_api33 = False
         self.require_owned_hierarchy = False
         self.focused_window_used = False
         self.focused_window_selection = "not-observed"
@@ -962,6 +1008,8 @@ class ProductionUi:
 
     def _keyguard_signal(self):
         policy = self.shell("dumpsys", "window", "policy")
+        if self.hosted_api33:
+            return _api33_keyguard_signal(policy)
         signals = re.findall(r"(?m)^\s*(mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*true\b", policy)
         if not signals:
             return None
@@ -976,7 +1024,8 @@ class ProductionUi:
             "com.android.systemui:id/keyguard_root_view", "com.android.systemui:id/keyguard_status_view",
         } for node in elements)
         signal = None if locked else self._keyguard_signal()
-        raise DeviceUiUnavailable("device-locked" if locked or signal else "app-not-visible",
+        locked = locked or signal not in {None, "monitor-unavailable"}
+        raise DeviceUiUnavailable("device-locked" if locked else "app-not-visible",
                                   hierarchy_owner=owner, policy_signal=signal)
 
     def wait_for_owned_app(self, timeout=90):
@@ -1459,6 +1508,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
                             and payload.get("origin") == "github-actions"
                             and channel in {"nightly", "stable"})
         use_focused_window = api == 36 and hosted_universal
+        ui.hosted_api33 = api == 33 and hosted_universal
         if exercise_apk36_recovery and (not use_focused_window or channel != "nightly"):
             raise RuntimeError("Recovery replay requires the hosted API 36 Nightly proof inputs")
 
@@ -1468,7 +1518,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
 
         try:
             _wait_for_initial_controls(wait_initial_state, diagnostic_shell, relaunch_initial_activity,
-                recovery, observed_hierarchy=lambda: ui.hierarchy_owner,
+                recovery, observed_hierarchy=lambda: ui.hierarchy_owner, hosted_api33=ui.hosted_api33,
                 enable_focused_window=enable_focused_window if use_focused_window else None)
             if exercise_apk36_recovery and not ui.focused_window_used:
                 raise RuntimeError("Recovery replay did not exercise the focused-window path")
@@ -1740,7 +1790,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             result["failure"] = _lifecycle_failure(error, setup_stage,
                 primary_ui_observation if primary_ui_observation is not None else ui.setup_observation)
             if setup_stage == "notification-denial" and isinstance(error, DeviceUiUnavailable):
-                result["failure"]["notificationVisibility"] = _notification_visibility(error, diagnostic_shell)
+                result["failure"]["notificationVisibility"] = _notification_visibility(
+                    error, diagnostic_shell, hosted_api33=ui.hosted_api33)
             if setup_stage == "screen-off-doze" and screen_substage is not None:
                 result["failure"]["substage"] = screen_substage
             if setup_stage == "wait-stopped":

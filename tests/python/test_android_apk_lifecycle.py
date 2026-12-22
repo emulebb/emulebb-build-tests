@@ -217,7 +217,7 @@ def test_wait_state_failed_service_remains_immediate(monkeypatch):
 @pytest.mark.parametrize("returns", [True, False])
 def test_initial_controls_relaunch_only_once_for_an_owned_invisible_activity(monkeypatch, returns):
     facts = {"resumed": "owned", "window": "present", "process": "present", "keyguard": "unavailable"}
-    monkeypatch.setattr(subject, "_initial_visibility_facts", lambda shell: facts)
+    monkeypatch.setattr(subject, "_initial_visibility_facts", lambda shell, *, hosted_api33: facts)
     waits, relaunches, recovery = [], [], {}
 
     def wait(state):
@@ -1135,6 +1135,20 @@ def test_lifecycle_uses_production_controls_and_persists_no_credentials(tmp_path
         assert peer.key not in path.read_text()
 
 
+API33_POLICY = """WINDOW MANAGER POLICY STATE
+  KeyguardServiceDelegate
+    showing=false
+    showingAndNotOccluded=true
+    inputRestricted=false
+    KeyguardStateMonitor
+      mIsShowing=false
+      mSimSecure=false
+      mInputRestricted=false
+      mTrusted=false
+      mCurrentUserId=0
+"""
+
+
 @pytest.mark.parametrize("api", [33, 34, 35, 36, 37])
 @pytest.mark.parametrize(("visibility", "permission", "expected_start"), [
     ("owned", "denied", True), ("delayed", "denied", True), ("recoverable", "denied", True),
@@ -1142,6 +1156,7 @@ def test_lifecycle_uses_production_controls_and_persists_no_credentials(tmp_path
     ("foreign", "denied", False), ("foreign-focus", "denied", False), ("mixed", "denied", False),
     ("locked", "denied", False), ("unconfirmed-launch", "denied", False),
     ("unknown-keyguard", "denied", False),
+    ("restricted", "denied", False), ("ambiguous-monitor", "denied", False),
     ("owned", "granted", False), ("owned", "missing", False),
     ("owned", "granted-after-start", True),
 ])
@@ -1199,7 +1214,8 @@ def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_
                                .replace("</hierarchy>", "</node></hierarchy>")
                         + "</window></display></displays>")
             primary_reads += 1
-            if visibility in {"owned", "locked-policy"} or (visibility == "delayed" and primary_reads >= 3):
+            if (visibility in {"owned", "locked-policy", "restricted", "ambiguous-monitor"}
+                    or (visibility == "delayed" and primary_reads >= 3)):
                 return owned
             if visibility == "lost-owner" and not permission_checks:
                 return owned
@@ -1217,8 +1233,14 @@ def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_
         if args == ("shell", "dumpsys", "window", "windows"):
             return f"Window #0 Window{{a u0 {subject.APPLICATION_ID}/{subject.APPLICATION_ID}.MainActivity}}:\n"
         if args == ("shell", "dumpsys", "window", "policy"):
+            if visibility == "restricted":
+                return API33_POLICY.replace("mInputRestricted=false", "mInputRestricted=true")
+            if visibility == "ambiguous-monitor":
+                return API33_POLICY + API33_POLICY
             if visibility == "locked-policy":
                 return "mKeyguardShowing=true\n"
+            if api == 33 and visibility != "unknown-keyguard":
+                return API33_POLICY
             return "" if visibility == "unknown-keyguard" else "mKeyguardShowing=false\n"
         if args == ("shell", "pidof", subject.APPLICATION_ID):
             return "1234\n"
@@ -1243,6 +1265,14 @@ def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_
             subject.exercise(command, admitted, **options)
         result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
         assert result["failure"]["stage"] == "notification-denial"
+        if api == 33 and visibility in {"restricted", "ambiguous-monitor"}:
+            facts = result["failure"]["notificationVisibility"]
+            assert facts["guard"] == "before-start" and facts["hierarchyOwner"] == "owned"
+            if visibility == "restricted":
+                assert facts["policySignal"] == "mInputRestricted" and facts["keyguard"] == "showing"
+            else:
+                assert facts["policySignal"] == "monitor-unavailable" and facts["keyguard"] == "unavailable"
+                assert result["failure"]["code"] == "app-not-visible"
         if visibility in {"locked-policy", "locked", "lost-owner"}:
             facts = result["failure"]["notificationVisibility"]
             assert facts["wakefulness"] == "Awake" and facts["isPowered"] == "true" and facts["stayOn"] == "false"
@@ -1275,6 +1305,32 @@ def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_
 def test_notification_keyguard_signal_preserves_every_positive_guard(policy, signal):
     ui = subject.ProductionUi(lambda *args: policy)
     assert ui._keyguard_signal() == signal
+
+
+@pytest.mark.parametrize("policy, signal", [
+    (API33_POLICY, None),
+    (API33_POLICY + "  mKeyguardShowing=true\n", "mKeyguardShowing"),
+    (API33_POLICY + "  mShowingLockscreen=true\n", "mShowingLockscreen"),
+    (API33_POLICY.replace("mIsShowing=false", "mIsShowing=true"), "mIsShowing"),
+    (API33_POLICY.replace("mInputRestricted=false", "mInputRestricted=true"), "mInputRestricted"),
+    (API33_POLICY.replace("mCurrentUserId=0", "mCurrentUserId=1"), "monitor-unavailable"),
+    (API33_POLICY.replace("mIsShowing=false", "mIsShowing=false\n      mIsShowing=true"), "monitor-unavailable"),
+    (API33_POLICY.replace("mInputRestricted=false", "mInputRestricted=unknown"), "monitor-unavailable"),
+    (API33_POLICY.replace("mIsShowing=false", "mIsShowing=false-extra"), "monitor-unavailable"),
+    (API33_POLICY.replace("KeyguardStateMonitor", "another-service"), "monitor-unavailable"),
+    (API33_POLICY.replace("KeyguardStateMonitor", "  KeyguardStateMonitor"), "monitor-unavailable"),
+    (API33_POLICY.replace("mIsShowing", "  mIsShowing"), "monitor-unavailable"),
+    (API33_POLICY.replace("KeyguardServiceDelegate", "another-service"), "monitor-unavailable"),
+    (API33_POLICY + API33_POLICY, "monitor-unavailable"),
+    (API33_POLICY.replace("      mCurrentUserId", "    unrelated\n      mCurrentUserId"), "monitor-unavailable"),
+    ("showingAndNotOccluded=true\n", "monitor-unavailable"),
+    ("", "monitor-unavailable"),
+])
+def test_hosted_api33_uses_live_user_zero_keyguard_and_input_callbacks(policy, signal):
+    ui = subject.ProductionUi(lambda *args: policy)
+    ui.hosted_api33 = True
+    assert ui._keyguard_signal() == signal
+    assert subject.ProductionUi(lambda *args: API33_POLICY)._keyguard_signal() == "showingAndNotOccluded"
 
 
 def test_notification_power_filter_uses_only_global_fields_and_fixed_values():
