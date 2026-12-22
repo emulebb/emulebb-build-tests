@@ -274,6 +274,31 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
         assert items == baseline
 
 
+@pytest.mark.parametrize("phase, operation", [
+    ("handoff-navigation", "goto"),
+    ("sign-in", "get_by_role.return_value.wait_for"),
+    ("api-key-input", "get_by_placeholder.return_value.fill"),
+    ("connect-submit", "get_by_role.return_value.click"),
+    ("link-prefill", "get_by_label.return_value.wait_for"),
+])
+def test_file_link_sign_in_reports_only_the_interrupted_operation(monkeypatch, phase, operation):
+    from operator import attrgetter
+    from unittest.mock import Mock
+
+    page = Mock()
+    attrgetter(operation)(page).side_effect = TimeoutError("synthetic-private-browser-data")
+    monkeypatch.setattr(rust_webui_live_proof, "_download_rows", lambda *_: [])
+    progress, cleanup = {}, {}
+    with pytest.raises(TimeoutError):
+        rust_webui_live_proof.file_link_confirmation(
+            page, base_url="http://127.0.0.1:1234", api_key="synthetic-private-key",
+            link="ed2k://|file|Sample.bin|1|" + "b" * 32 + "|/", file_hash="b" * 32,
+            size_bytes=1, cleanup_evidence=cleanup, progress=progress)
+    assert progress == {"phase": phase}
+    assert cleanup == {"status": "passed", "errorTypes": []}
+    page.remove_listener.assert_called_once()
+
+
 def test_file_link_browser_failure_receipt_never_contains_credentials(tmp_path, monkeypatch):
     import json
     import sys
