@@ -37,6 +37,12 @@ POWER_WAKEFULNESS_SCRIPT = (
     "/^  mWakefulness=/ { n++; "
     "if ($0 ~ /^  mWakefulness=(Asleep|Dozing)[[:space:]]*$/) asleep=1; else asleep=0 } "
     "END { if (n != 1) print \"unknown\"; else if (asleep) print \"sleep\"; else print \"other\" }'")
+# Only query these global fields after a rejected interaction. Preserve
+# duplicate or malformed records as ambiguity without copying their text.
+NOTIFICATION_POWER_SCRIPT = (
+    "set -o pipefail || exit 1; dumpsys power | awk -F= '"
+    "/^  m(Wakefulness|IsPowered|StayOn)=/ { "
+    "print substr($1,3) \"=\" (NF==2 && $2 ~ /^(Awake|Asleep|Dreaming|Dozing|true|false)$/ ? $2 : \"unknown\") }'")
 TRANSFER_FAILURE_PHASES = frozenset({
     "admit-original-settings", "admit-prior-downloads-and-roots", "admit-network-binding", "fixture-directory-create",
     "fixture-occupant-push", "persist-fixture-settings", "restart-fixture-destination", "verify-fixture-destination",
@@ -307,8 +313,11 @@ def ui_nodes(xml: str) -> dict[str, dict[str, str]]:
 class DeviceUiUnavailable(RuntimeError):
     """A fixed, non-sensitive reason why production UI interaction is unsafe."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, hierarchy_owner=None, policy_signal=None):
         self.reason = reason
+        self.hierarchy_owner = hierarchy_owner
+        self.policy_signal = policy_signal
+        self.notification_guard = None
         super().__init__("Android device is locked" if reason == "device-locked" else "Production Android app UI is not visible")
 
 
@@ -668,13 +677,39 @@ def _require_notifications_denied(shell) -> None:
         raise RuntimeError("Android notification permission remained granted after revocation")
 
 
+def _notification_visibility(error: DeviceUiUnavailable, shell) -> dict:
+    """! Preserve the failed guard separately from later read-only AVD observations."""
+    facts = {"source": "system-ui" if error.reason == "device-locked" else "hierarchy"}
+    if error.notification_guard in {"wait-stopped", "navigate-start", "before-start", "recheck-start", "wait-running"}:
+        facts["guard"] = error.notification_guard
+    if error.hierarchy_owner in {"owned", "other", "mixed", "empty"}:
+        facts["hierarchyOwner"] = error.hierarchy_owner
+    if error.policy_signal in {"mShowingLockscreen", "mKeyguardShowing", "showingAndNotOccluded", "multiple"}:
+        facts.update(source="window-policy", policySignal=error.policy_signal)
+    power = _diagnostic_read(shell, "sh", "-c", shlex.quote(NOTIFICATION_POWER_SCRIPT)) or ""
+    for name, allowed in (("wakefulness", {"Awake", "Asleep", "Dreaming", "Dozing"}),
+                          ("isPowered", {"true", "false"}), ("stayOn", {"true", "false"})):
+        field = "m" + name[0].upper() + name[1:]
+        values = re.findall(r"(?m)^" + field + r"=([^\n]*)$", power)
+        if len(values) == 1 and values[0] in allowed:
+            facts[name] = values[0]
+    visibility = _initial_visibility_facts(shell)
+    facts.update({key: visibility[key] for key in ("windowFocus", "keyguard", "resumed") if key in visibility})
+    return facts
+
+
 def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenticated, *,
                                      allow_focused_window: bool) -> None:
     """Reacquire stopped, owned controls without repeating a service action."""
+    guard = "wait-stopped"
+
     def require_denied_before_tap():
-        if ui._keyguard_showing():
-            raise DeviceUiUnavailable("device-locked")
+        nonlocal guard
+        guard = "before-start"
+        if signal := ui._keyguard_signal():
+            raise DeviceUiUnavailable("device-locked", hierarchy_owner=ui.hierarchy_owner, policy_signal=signal)
         _require_notifications_denied(ui.shell)
+        guard = "recheck-start"
 
     previous_fallback = ui.focused_window_fallback
     ui.focused_window_fallback = False
@@ -696,10 +731,15 @@ def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenti
             controls = ui.inspect()
             if ui.hierarchy_owner != "owned" or controls.get("service_status", {}).get("text") != "Stopped":
                 raise
+        guard = "navigate-start"
         ui.click("start_service", before_tap=require_denied_before_tap)
+        guard = "wait-running"
         ui.wait_state("Running")
         authenticated()
         _require_notifications_denied(ui.shell)
+    except DeviceUiUnavailable as error:
+        error.notification_guard = guard
+        raise
     finally:
         ui.require_owned_hierarchy = False
         ui.focused_window_fallback = previous_fallback
@@ -709,7 +749,7 @@ def _start_after_local_network_revoke(ui, permission: str) -> None:
     from .android_apk_device import runtime_permission_granted
 
     def require_denied_before_tap():
-        if ui._keyguard_showing():
+        if ui._keyguard_signal():
             raise DeviceUiUnavailable("device-locked")
         if runtime_permission_granted(ui.shell("dumpsys", "package", APPLICATION_ID),
                                       permission, require_record=True):
@@ -920,19 +960,24 @@ class ProductionUi:
         """Inspect stock permission UI only in memory, with the same size bound."""
         return self._observe_hierarchy()[1]
 
-    def _keyguard_showing(self):
+    def _keyguard_signal(self):
         policy = self.shell("dumpsys", "window", "policy")
-        return re.search(r"(?m)^\s*(?:mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*true\b", policy) is not None
+        signals = re.findall(r"(?m)^\s*(mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*true\b", policy)
+        if not signals:
+            return None
+        return signals[0] if len(signals) == 1 else "multiple"
 
     def _require_app(self, nodes):
         if nodes and (not self.require_owned_hierarchy or self.hierarchy_owner == "owned"):
             return
+        owner = self.hierarchy_owner
         elements = self.elements()
         locked = any(node.get("resource-id") in {
             "com.android.systemui:id/keyguard_root_view", "com.android.systemui:id/keyguard_status_view",
         } for node in elements)
-        locked = locked or self._keyguard_showing()
-        raise DeviceUiUnavailable("device-locked" if locked else "app-not-visible")
+        signal = None if locked else self._keyguard_signal()
+        raise DeviceUiUnavailable("device-locked" if locked or signal else "app-not-visible",
+                                  hierarchy_owner=owner, policy_signal=signal)
 
     def wait_for_owned_app(self, timeout=90):
         """Observe the production hierarchy before existing control navigation."""
@@ -1694,6 +1739,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         if setup_stage is not None:
             result["failure"] = _lifecycle_failure(error, setup_stage,
                 primary_ui_observation if primary_ui_observation is not None else ui.setup_observation)
+            if setup_stage == "notification-denial" and isinstance(error, DeviceUiUnavailable):
+                result["failure"]["notificationVisibility"] = _notification_visibility(error, diagnostic_shell)
             if setup_stage == "screen-off-doze" and screen_substage is not None:
                 result["failure"]["substage"] = screen_substage
             if setup_stage == "wait-stopped":

@@ -1165,6 +1165,8 @@ def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_
     def command(*arguments, **kwargs):
         nonlocal after_revoke, primary_reads, all_windows, recovery_count, start_count
         args = arguments[2:]
+        if after_revoke and args == ("shell", "sh", "-c", subject.shlex.quote(subject.NOTIFICATION_POWER_SCRIPT)):
+            return "mWakefulness=Awake\nmIsPowered=true\nmStayOn=false\nprivate-power-data"
         result = peer.command(*arguments, **kwargs)
         if args == ("shell", "pm", "revoke", subject.APPLICATION_ID, notification):
             assert not after_revoke
@@ -1241,12 +1243,64 @@ def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_
             subject.exercise(command, admitted, **options)
         result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
         assert result["failure"]["stage"] == "notification-denial"
+        if visibility in {"locked-policy", "locked", "lost-owner"}:
+            facts = result["failure"]["notificationVisibility"]
+            assert facts["wakefulness"] == "Awake" and facts["isPowered"] == "true" and facts["stayOn"] == "false"
+            assert facts["resumed"] == "owned"
+            if visibility == "locked-policy":
+                assert facts["source"] == "window-policy" and facts["guard"] == "before-start"
+                assert facts["policySignal"] == "mKeyguardShowing" and facts["hierarchyOwner"] == "owned"
+            elif visibility == "locked":
+                assert facts["source"] == "system-ui" and facts["guard"] == "wait-stopped"
+                assert facts["hierarchyOwner"] == "other" and "policySignal" not in facts
+            else:
+                assert facts["source"] == "hierarchy" and facts["guard"] == "recheck-start"
+        if permission != "denied":
+            assert "notificationVisibility" not in result["failure"]
+        assert "private-power-data" not in json.dumps(result)
     assert result["runtimeExecution"] == "executed"
     assert any(case["name"] == "notification-denied-service-start" for case in result["cases"]) is passed
     assert start_count == int(expected_start)
     assert display_steps == ["wake", "dismiss", "reopen"]
     assert bool(recovery_count) is (api == 36 and visibility in {"recoverable", "foreign-focus"})
     assert "private-launch-data" not in json.dumps(result) and "private-overlay" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("policy, signal", [
+    ("  mShowingLockscreen=true\n  showingAndNotOccluded=false", "mShowingLockscreen"),
+    ("mKeyguardShowing: true\nmKeyguardShowing=false", "mKeyguardShowing"),
+    ("showingAndNotOccluded=true\nmKeyguardShowing=true", "multiple"),
+    ("mKeyguardShowing=false\nunrelated=true", None),
+])
+def test_notification_keyguard_signal_preserves_every_positive_guard(policy, signal):
+    ui = subject.ProductionUi(lambda *args: policy)
+    assert ui._keyguard_signal() == signal
+
+
+def test_notification_power_filter_uses_only_global_fields_and_fixed_values():
+    import subprocess
+    shell = _power_test_shell()
+    if shell is None:
+        pytest.skip("POSIX shell unavailable")
+    power = ("  mWakefulness=Awake\n  mIsPowered=true\n  mStayOn=false\n  mPrivate=private\n"
+             "mWakefulness=0\n  mStayOn=private\n  mWakefulness=Asleep-private")
+    script = ("dumpsys() { printf '%070000d\\n' 0; printf '%s\\n' " + subject.shlex.quote(power) +
+              "; }; " + subject.NOTIFICATION_POWER_SCRIPT)
+    raw = subprocess.run([shell, "-c", script], capture_output=True, text=True, check=True).stdout
+    assert "private" not in raw and len(raw) < 128
+    error = subject.DeviceUiUnavailable("device-locked", policy_signal="multiple")
+    facts = subject._notification_visibility(error, lambda *args: raw)
+    assert facts["isPowered"] == "true" and facts["policySignal"] == "multiple"
+    assert "wakefulness" not in facts and "stayOn" not in facts
+
+
+def test_notification_visibility_unavailable_diagnostics_do_not_replace_primary_failure():
+    def unavailable(*args):
+        raise RuntimeError("private-diagnostic")
+    error = subject.DeviceUiUnavailable("device-locked", policy_signal="mShowingLockscreen")
+    facts = subject._notification_visibility(error, unavailable)
+    assert facts["source"] == "window-policy" and facts["keyguard"] == "unavailable"
+    assert "wakefulness" not in facts and "private-diagnostic" not in json.dumps(facts)
 
 
 @pytest.mark.parametrize(("visibility", "permission", "expected_taps"), [
