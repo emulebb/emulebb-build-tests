@@ -5,6 +5,7 @@ storage, or installs test-only control receivers. UI credentials stay in memory.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import http.client
 from ipaddress import IPv4Address
@@ -1134,7 +1135,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
              peer_payload: dict | None = None, rust_source: Path | None = None,
              adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False,
              universal_api28: bool = False, expected_runtime_abi: str = "x86_64",
-             exercise_apk36_recovery: bool = False, upgrade_to: dict | None = None,
+             exercise_apk36_recovery: bool = False, release_display: Callable[[], None] | None = None,
+             upgrade_to: dict | None = None,
              upgrade_stage=None, upgrade_schemas: tuple[int, int] | None = None) -> dict:
     """Install and exercise the actual APK through its normal UI and loopback REST.
 
@@ -1647,6 +1649,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         screen_substage = "home-authentication"
         authenticated()
         screen_substage = "sleep"
+        if release_display is not None:
+            release_display()
         shell("input", "keyevent", "KEYCODE_SLEEP")
         screen_substage = "unplug"
         shell("dumpsys", "battery", "unplug")

@@ -264,6 +264,13 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         admit_peer = Mock(return_value=peer)
         browser = Mock()
         apk_proof = Mock(return_value={"status": "passed", "runtimeAbi": "x86_64"})
+
+        def interactive_checks(*_, release_display, **kwargs):
+            if release_display is not None:
+                release_display()
+            return apk_proof.return_value
+
+        apk_proof.side_effect = interactive_checks
         monkeypatch.setattr(android_apk_lifecycle, "admit_payload", admit)
         monkeypatch.setattr(android_apk_lifecycle, "exercise", apk_proof)
         monkeypatch.setattr(android_apk_peer, "admit_peer", admit_peer)
@@ -325,11 +332,11 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
             text = "" if outcome == "timeout" else "1"
         else:
             text = by_property.get(last, "")
-        if command[-4:] == ["settings", "get", "system", "screen_off_timeout"]:
+        if command[-4:] == ["settings", "get", "global", "stay_on_while_plugged_in"]:
             if outcome == "apk-display-error":
                 return SimpleNamespace(returncode=1, stdout="", stderr="permission denied private")
             transient = outcome == "apk-display-transient" and sum(c[-1] == last for c in commands) == 1
-            text = "30000" if outcome == "apk-display-drift" or transient else "3600000"
+            text = "0" if outcome == "apk-display-drift" or transient else commands[-2][-1]
         if last == "/proc/self/auxv":
             assert kwargs["text"] is False
             text = struct.pack("<QQQQ", 6, 4096 if outcome == "guest-mismatch" else arguments["page_size"], 0, 0)
@@ -363,7 +370,8 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     if outcome == "exit":
         assert result["emulatorExitCode"] == 1
     assert commands[-1][-1] == "kill-server"
-    display_commands = [c[5:] for c in commands if "screen_off_timeout" in c]
+    display_commands = [c[5:] for c in commands if "stay_on_while_plugged_in" in c]
+    assert not any("screen_off_timeout" in c for c in commands)
     if outcome == "apk-hosted33" or outcome.startswith("apk-display-"):
         assert "property" not in result
         assert result["guest"]["sdk"] == api
@@ -371,9 +379,12 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         cycles = {"apk-display-drift": 3, "apk-display-transient": 2}.get(outcome, 1)
         assert sleep.call_count == cycles - 1
         assert display_commands == [
-            ["shell", "settings", "put", "system", "screen_off_timeout", "3600000"],
-            ["shell", "settings", "get", "system", "screen_off_timeout"],
-        ] * cycles
+            ["shell", "settings", "put", "global", "stay_on_while_plugged_in", "7"],
+            ["shell", "settings", "get", "global", "stay_on_while_plugged_in"],
+        ] * cycles + ([
+            ["shell", "settings", "put", "global", "stay_on_while_plugged_in", "0"],
+            ["shell", "settings", "get", "global", "stay_on_while_plugged_in"],
+        ] if passed else [])
     else:
         assert not display_commands
     if outcome.startswith("tls-"):
@@ -394,6 +405,7 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
             apk_proof.assert_called_once()
             assert apk_proof.call_args.args[1] == signed
             options = apk_proof.call_args.kwargs
+            assert callable(options["release_display"]) == bool(display_commands)
             assert options["universal_api28"] is arguments["universal_api28"]
             assert options["expected_runtime_abi"] == "x86_64" and options["qualify_file_links"] is (not older)
             assert options["peer_payload"] == (None if older else peer)

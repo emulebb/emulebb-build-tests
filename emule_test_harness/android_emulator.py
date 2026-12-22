@@ -1,6 +1,7 @@
 """Boot and qualify one owned, isolated Android emulator guest."""
 from __future__ import annotations
 
+from functools import partial
 import json
 import hashlib
 import http.client
@@ -543,6 +544,21 @@ def _ini(path: Path, values: dict[str, str]) -> None:
     path.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
 
 
+def _set_interactive_power(command, *, enabled: bool) -> None:
+    """Hold a disposable AVD awake on AC, USB or wireless power only during UI checks."""
+    settings = ("-s", "emulator-5554", "shell", "settings")
+    value = "7" if enabled else "0"
+    # WHY: Cold boot can reset Settings. Repeat only this idempotent setting
+    # on drift, never a service action or a failed lifecycle observation.
+    for attempt in range(3):
+        if attempt:
+            time.sleep(1)
+        command(*settings, "put", "global", "stay_on_while_plugged_in", value)
+        if command(*settings, "get", "global", "stay_on_while_plugged_in") == value:
+            return
+    raise RuntimeError("Owned Android emulator did not retain the requested display power setting")
+
+
 def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                 output_root: Path, report_dir: Path, boot_timeout: float = 300,
                 tls_source_sha: str | None = None, tls_manifest_sha256: str | None = None,
@@ -729,22 +745,12 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             value["tls"] = _run_tls_payload(command, payload, adb=adb, child=child, report_dir=report_dir, progress=value["tlsProgress"])
         if apk_payload is not None:
             from .android_apk_lifecycle import exercise
+            release_display = None
             if universal_api28 and not older_apk and not upgrade and apk_payload.get("origin") == "github-actions":
                 value["phase"] = "apk-display-setup"
                 del value["property"]
-                # Keep this disposable AVD awake between slow UI operations. The lifecycle
-                # still has to request sleep explicitly and prove screen-off and deep idle.
-                settings = ("-s", "emulator-5554", "shell", "settings")
-                # WHY: Cold boot may reset the timeout. Retry only this idempotent
-                # setting on readback drift and require an exact match before exercise.
-                for attempt in range(3):
-                    if attempt:
-                        time.sleep(1)
-                    command(*settings, "put", "system", "screen_off_timeout", "3600000")
-                    if command(*settings, "get", "system", "screen_off_timeout") == "3600000":
-                        break
-                else:
-                    raise RuntimeError("Owned Android emulator did not retain the interactive display timeout")
+                _set_interactive_power(command, enabled=True)
+                release_display = partial(_set_interactive_power, command, enabled=False)
             if apk34_rollback_preflight:
                 from .android_apk_rollback import probe_rollback_snapshot
 
@@ -768,7 +774,7 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             value["apk"] = exercise(command, upgrade_baseline or apk_payload, report_dir=report_dir, soak_seconds=apk_soak_seconds,
                                     peer_payload=peer_payload, rust_source=apk_rust_source, adb=adb, child=child,
                                     qualify_file_links=not older_apk, universal_api28=universal_api28,
-                                    expected_runtime_abi="x86_64",
+                                    expected_runtime_abi="x86_64", release_display=release_display,
                                     exercise_apk36_recovery=exercise_apk36_recovery, **baseline_kwargs)
             value["applicationQualification"] = scope
         value["status"] = "passed"

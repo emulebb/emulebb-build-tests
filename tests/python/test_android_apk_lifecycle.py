@@ -932,6 +932,35 @@ def test_home_must_leave_app_foreground_before_screen_off(tmp_path, monkeypatch)
     assert not any(call[2:] == ('shell', 'input', 'keyevent', 'KEYCODE_SLEEP') for call in peer.calls)
 
 
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_held_guest_display_released_before_sleep_and_doze(tmp_path, monkeypatch, release_fails):
+    peer, admitted = guest(tmp_path, monkeypatch)
+    events = []
+
+    def release_display():
+        events.append("release")
+        if release_fails:
+            raise RuntimeError("Display power setting did not change")
+
+    def command(*args, **kwargs):
+        for event in ("KEYCODE_HOME", "KEYCODE_SLEEP", "unplug", "force-idle"):
+            if args[-1] == event:
+                events.append(event)
+        return peer.command(*args, **kwargs)
+
+    if release_fails:
+        with pytest.raises(RuntimeError, match="Display power"):
+            subject.exercise(command, admitted, report_dir=tmp_path, release_display=release_display)
+        report = json.loads((tmp_path / "apk-lifecycle.json").read_text())
+        assert report["failure"]["stage"] == "screen-off-doze"
+        assert events[-2:] == ["KEYCODE_HOME", "release"] and "KEYCODE_SLEEP" not in events
+    else:
+        result = subject.exercise(command, admitted, report_dir=tmp_path, release_display=release_display)
+        assert result["status"] == "passed"
+        assert events[-5:] == ["KEYCODE_HOME", "release", "KEYCODE_SLEEP", "unplug", "force-idle"]
+    assert events.count("release") == 1
+
+
 def test_screen_off_failure_retains_exact_substage_and_closed_adb_category(tmp_path, monkeypatch):
     from emule_test_harness.android_adb_failure import AdbOperationFailure
     peer, admitted = guest(tmp_path, monkeypatch)
