@@ -713,6 +713,7 @@ class Guest:
         self.allow_unauthenticated = False
         self.files_allowed = True
         self.local_allowed = True
+        self.notifications_allowed = False
         self.desired = False
         self.api = 37
         self.guest_abi = self.installed_abi = "x86_64"
@@ -756,10 +757,13 @@ class Guest:
             self.files_allowed = args[-1] == "allow"
             if not self.files_allowed:
                 self.running = self.desired = False
-        if args[:3] in (("shell", "pm", "grant"), ("shell", "pm", "revoke")) and args[-1] == "android.permission.ACCESS_LOCAL_NETWORK":
-            self.local_allowed = args[2] == "grant"
-            if not self.local_allowed:
-                self.running = self.desired = False
+        if args[:3] in (("shell", "pm", "grant"), ("shell", "pm", "revoke")):
+            if args[-1] == "android.permission.POST_NOTIFICATIONS":
+                self.notifications_allowed = args[2] == "grant"
+            if args[-1] == "android.permission.ACCESS_LOCAL_NETWORK":
+                self.local_allowed = args[2] == "grant"
+                if not self.local_allowed:
+                    self.running = self.desired = False
         if args[:1] == ("forward",) and "--remove" not in args:
             return "12345"
         if args[:3] == ("shell", "pm", "path"):
@@ -767,9 +771,11 @@ class Guest:
         if args == ("shell", "dumpsys", "package", subject.APPLICATION_ID):
             identity = (f"Package [org.emulebb.android]\n  versionCode={self.payload['versionCode']} "
                         f"minSdk={self.payload['minSdk']} targetSdk=37\n  primaryCpuAbi={self.installed_abi}\n")
-            if self.api >= 37:
+            if self.api >= 33:
                 identity += ("    User 0: installed=true\n      runtime permissions:\n"
-                             f"        android.permission.ACCESS_LOCAL_NETWORK: granted={str(self.local_allowed).lower()}\n")
+                             f"        android.permission.POST_NOTIFICATIONS: granted={str(self.notifications_allowed).lower()}\n")
+            if self.api >= 37:
+                identity += f"        android.permission.ACCESS_LOCAL_NETWORK: granted={str(self.local_allowed).lower()}\n"
             return identity
         if args[:2] == ("shell", "sha256sum"):
             return self.payload["apk"]["sha256"] + " /data/app/synthetic/base.apk"
@@ -1100,21 +1106,26 @@ def test_lifecycle_uses_production_controls_and_persists_no_credentials(tmp_path
         assert peer.key not in path.read_text()
 
 
+@pytest.mark.parametrize("api", [33, 34, 35, 36, 37])
 @pytest.mark.parametrize(("visibility", "permission", "expected_start"), [
     ("owned", "denied", True), ("delayed", "denied", True), ("recoverable", "denied", True),
+    ("relocked", "denied", True), ("locked-policy", "denied", False), ("lost-owner", "denied", False),
     ("foreign", "denied", False), ("foreign-focus", "denied", False), ("mixed", "denied", False),
     ("locked", "denied", False), ("unconfirmed-launch", "denied", False),
     ("unknown-keyguard", "denied", False),
     ("owned", "granted", False), ("owned", "missing", False),
     ("owned", "granted-after-start", True),
 ])
-def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_controls_and_denial(
-        tmp_path, monkeypatch, visibility, permission, expected_start):
+def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_and_denial(
+        tmp_path, monkeypatch, api, visibility, permission, expected_start):
     peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True, channel="stable")
     stub_modern_qualification(monkeypatch)
-    peer.api = 36
+    peer.api = api
     admitted["origin"] = "github-actions"
     notification = "android.permission.POST_NOTIFICATIONS"
+    if visibility == "recoverable":
+        expected_start = api == 36
+    display_steps = []
     after_revoke = False
     primary_reads = 0
     all_windows = False
@@ -1133,7 +1144,12 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
             after_revoke = False
         if not after_revoke:
             return result
+        if args == ("shell", "input", "keyevent", "KEYCODE_WAKEUP"):
+            display_steps.append("wake")
+        if args == ("shell", "wm", "dismiss-keyguard"):
+            display_steps.append("dismiss")
         if args[:3] == ("shell", "am", "start"):
+            display_steps.append("reopen")
             assert "-S" not in args
             return "Status: timeout\n" if visibility == "unconfirmed-launch" else "Status: ok\nprivate-launch-data"
         if args[:3] == ("shell", "uiautomator", "dump"):
@@ -1141,7 +1157,7 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
             if all_windows:
                 recovery_count += 1
         if args[:2] == ("shell", "cat"):
-            owned = result.replace("<node ", '<node package="org.emulebb.android" ')
+            owned = result if api >= 37 else result.replace("<node ", '<node package="org.emulebb.android" ')
             if all_windows:
                 if visibility == "foreign-focus":
                     return ('<displays><display id="0"><window focused="true" type="TYPE_APPLICATION">'
@@ -1152,11 +1168,15 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
                                .replace("</hierarchy>", "</node></hierarchy>")
                         + "</window></display></displays>")
             primary_reads += 1
-            if visibility == "owned" or (visibility == "delayed" and primary_reads >= 3):
+            if visibility in {"owned", "locked-policy"} or (visibility == "delayed" and primary_reads >= 3):
+                return owned
+            if visibility == "lost-owner" and not permission_checks:
+                return owned
+            if visibility == "relocked" and display_steps == ["wake", "dismiss", "reopen"]:
                 return owned
             if visibility == "mixed":
                 return owned.replace("</hierarchy>", '<node package="synthetic.foreign"/></hierarchy>')
-            if visibility == "locked":
+            if visibility in {"locked", "relocked"}:
                 return ('<hierarchy><node package="com.android.systemui" '
                         'resource-id="com.android.systemui:id/keyguard_root_view"/></hierarchy>')
             return '<hierarchy><node package="synthetic.foreign" text="private-overlay"/></hierarchy>'
@@ -1166,6 +1186,8 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
         if args == ("shell", "dumpsys", "window", "windows"):
             return f"Window #0 Window{{a u0 {subject.APPLICATION_ID}/{subject.APPLICATION_ID}.MainActivity}}:\n"
         if args == ("shell", "dumpsys", "window", "policy"):
+            if visibility == "locked-policy":
+                return "mKeyguardShowing=true\n"
             return "" if visibility == "unknown-keyguard" else "mKeyguardShowing=false\n"
         if args == ("shell", "pidof", subject.APPLICATION_ID):
             return "1234\n"
@@ -1173,7 +1195,7 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
             permission_checks.append(start_count)
             granted = permission == "granted" or (permission == "granted-after-start" and start_count)
             record = "" if permission == "missing" else f"        {notification}: granted={str(bool(granted)).lower()}\n"
-            return result + "    User 0: installed=true\n      runtime permissions:\n" + record
+            return result.replace(f"        {notification}: granted=false\n", record)
         if args[:4] == ("shell", "input", "tap", "50"):
             start_count += 1
         return result
@@ -1193,7 +1215,8 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
     assert result["runtimeExecution"] == "executed"
     assert any(case["name"] == "notification-denied-service-start" for case in result["cases"]) is passed
     assert start_count == int(expected_start)
-    assert bool(recovery_count) is (visibility in {"recoverable", "foreign-focus"})
+    assert display_steps == ["wake", "dismiss", "reopen"]
+    assert bool(recovery_count) is (api == 36 and visibility in {"recoverable", "foreign-focus"})
     assert "private-launch-data" not in json.dumps(result) and "private-overlay" not in json.dumps(result)
 
 

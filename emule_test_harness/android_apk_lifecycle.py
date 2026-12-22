@@ -667,8 +667,14 @@ def _require_notifications_denied(shell) -> None:
         raise RuntimeError("Android notification permission remained granted after revocation")
 
 
-def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenticated) -> None:
+def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenticated, *,
+                                     allow_focused_window: bool) -> None:
     """Reacquire stopped, owned controls without repeating a service action."""
+    def require_denied_before_tap():
+        if ui._keyguard_showing():
+            raise DeviceUiUnavailable("device-locked")
+        _require_notifications_denied(ui.shell)
+
     previous_fallback = ui.focused_window_fallback
     ui.focused_window_fallback = False
     ui.require_owned_hierarchy = True
@@ -676,7 +682,7 @@ def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenti
         try:
             ui.wait_state("Stopped", observe_only=True)
         except DeviceUiUnavailable as error:
-            if (error.reason != "app-not-visible" or ui.hierarchy_owner != "other"
+            if (not allow_focused_window or error.reason != "app-not-visible" or ui.hierarchy_owner != "other"
                     or not isinstance(launch, str)
                     or re.findall(r"(?m)^Status:\s*(ok|timeout|error)\s*$", launch) != ["ok"]):
                 raise
@@ -689,8 +695,7 @@ def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenti
             controls = ui.inspect()
             if ui.hierarchy_owner != "owned" or controls.get("service_status", {}).get("text") != "Stopped":
                 raise
-        _require_notifications_denied(ui.shell)
-        ui.click("start_service")
+        ui.click("start_service", before_tap=require_denied_before_tap)
         ui.wait_state("Running")
         authenticated()
         _require_notifications_denied(ui.shell)
@@ -1403,9 +1408,10 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         # These are the verified producer and boot inputs carried into the
         # isolated emulator container by Builder.
         channel = payload["buildIdentity"]["channel"]
-        use_focused_window = (api == 36 and universal_api28 and expected_runtime_abi == "x86_64"
-                              and payload.get("origin") == "github-actions"
-                              and channel in {"nightly", "stable"})
+        hosted_universal = (universal_api28 and expected_runtime_abi == "x86_64"
+                            and payload.get("origin") == "github-actions"
+                            and channel in {"nightly", "stable"})
+        use_focused_window = api == 36 and hosted_universal
         if exercise_apk36_recovery and (not use_focused_window or channel != "nightly"):
             raise RuntimeError("Recovery replay requires the hosted API 36 Nightly proof inputs")
 
@@ -1495,11 +1501,15 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             # Runtime notification denial exists only from Android 13 onward.
             setup_stage = "notification-denial"
             shell("pm", "revoke", APPLICATION_ID, "android.permission.POST_NOTIFICATIONS")
-            # Permission changes may terminate the activity's UID.
-            launch = reopen()
-            if use_focused_window:
-                _start_after_notification_revoke(ui, diagnostic_shell, launch, authenticated)
+            # WHY: Status checks at boot do not prove that this disposable
+            # guest still has an interactive display after permission changes.
+            if hosted_universal:
+                prepare_fresh_guest_ui()
+                launch = reopen()
+                _start_after_notification_revoke(ui, diagnostic_shell, launch, authenticated,
+                                                 allow_focused_window=use_focused_window)
             else:
+                reopen()
                 click("start_service")
                 wait_state("Running")
                 authenticated()
