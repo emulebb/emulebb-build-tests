@@ -43,6 +43,7 @@ from . import (
     rust_shared_library_fixture as fixture,
     rust_shared_library_storage as storage,
 )
+from .rust_local_ed2k import PayloadProgress
 from .rust_shared_library_kad import CoupledKadPublications, summarize_database_work
 from .paths import (
     get_required_emule_workspace_root,
@@ -1502,26 +1503,6 @@ def _read_post_restart_detail(native, base_url: str, path: str, deadline: float,
             observation["lastAttempt"] = attempt
 
     return native._parallel_read(fetch, read_attempts, path=path)
-
-
-@dataclass
-class PayloadProgress:
-    """Credit only new present or verified bytes from the admitted payload."""
-
-    size: int
-    started: float = field(default_factory=lambda: time.monotonic())
-    last_progress: float | None = None
-    high_water: dict[str, int] = field(default_factory=dict)
-
-    def observe(self, observed: dict[str, object]) -> None:
-        for key in ("presentBytes", "verifiedBytes"):
-            value = observed.get(key)
-            if type(value) is int and self.high_water.get(key, 0) < value <= self.size:
-                self.high_water[key] = value
-                self.last_progress = time.monotonic()
-
-    def credited_seconds(self) -> float:
-        return 0.0 if self.last_progress is None else self.last_progress - self.started
 
 
 def verify_coupled_watcher(
