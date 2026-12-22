@@ -63,6 +63,9 @@ testpaths = [
     "test_persisted_soak_controller.py",
     "test_soak_offline_diff.py",
 ]
+"emule_test_harness/windows_x86_replay_receipt.py" = [
+    "test_windows_x86_replay_media.py",
+]
 "scripts/qualify-windows-x86-nightly.py" = [
     "test_windows_x86_replay_media.py",
 ]
