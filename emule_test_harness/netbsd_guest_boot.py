@@ -65,9 +65,15 @@ _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_BUILD_OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([0-9]{1,9}) ([a-f0-9]{64})\r?\n", re.M,
 )
 _RUST_INPUTS = {
-    "x64": (("rust-1.98.1-x86_64-unknown-netbsd.tar.xz", "sha256",
-             "d74092cb1b47805088569c4255d8efc475930a7d200aba2639ad404b7aeea34b"),),
-    "arm64": (
+    ("x64", "1.100.1"): (
+        ("rust-1.100.1-x86_64-unknown-netbsd.tar.xz", "sha256",
+         "125349138eabf5bf712082d185d47d9532b36826c4af5d4fda037dd359b60a6d"),
+    ),
+    ("x64", "1.98.1"): (
+        ("rust-1.98.1-x86_64-unknown-netbsd.tar.xz", "sha256",
+         "d74092cb1b47805088569c4255d8efc475930a7d200aba2639ad404b7aeea34b"),
+    ),
+    ("arm64", "1.98.1"): (
         ("rust-1.98.1-aarch64-unknown-netbsd.tar.xz", "sha512",
          "5e9ebe633a2d2273e5344873acfb6a98427bcb05c3fcab29e89d724b8a8d3cb243"
          "e0f5a28ae37d74895078ac7f7d26307464b23a66630d61518d249273baac23"),
@@ -114,10 +120,17 @@ def _pkgsrc_files(authority: Input, architecture: str) -> dict[str, Path]:
     return files
 
 
-def _rust_disc(source: Path, scratch: Path, architecture: str, pkgsrc: Input | None = None,
+def _rust_version(architecture: str, source_revision: str) -> str:
+    """Keep pkgsrc ARM64 and the archived schema-147 source on their admitted compiler."""
+    if architecture == "arm64" or source_revision == "1279550349faca5fbad70d7273a91a7de556f700":
+        return "1.98.1"
+    return "1.100.1"
+
+
+def _rust_disc(source: Path, scratch: Path, architecture: str, rust_version: str, pkgsrc: Input | None = None,
                source_inputs: dict[str, Input] | None = None) -> tuple[Input, str]:
     files = {}
-    for name, algorithm, expected in _RUST_INPUTS[architecture]:
+    for name, algorithm, expected in _RUST_INPUTS[architecture, rust_version]:
         path = source / name
         if path.resolve(strict=True) != path or not path.is_file() or not 0 < path.stat().st_size <= 400 * 1024**2:
             raise ValueError("NetBSD toolchain expects regular pinned Rust packages")
@@ -385,8 +398,10 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
         return_disk = scratch / "netbsd-package-return.raw"
         with return_disk.open("xb") as stream:
             stream.truncate(_RETURN_BYTES)
+    revision = args.source_identity["sourceRevision"] if args.source_inputs else ""
+    rust_version = _rust_version(args.architecture, revision)
     media_input, checksums = (
-        _rust_disc(args.rust_input_dir, scratch, args.architecture, args.pkgsrc, args.source_inputs)
+        _rust_disc(args.rust_input_dir, scratch, args.architecture, rust_version, args.pkgsrc, args.source_inputs)
         if args.rust_input_dir else (None, None)
     )
     firmware = None
@@ -441,7 +456,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                     raise RuntimeError("NetBSD did not mount the selected toolchain media")
                 native_after = len(console.raw)
                 return_arg = " " + _scratch_device(trace, _RETURN_BYTES) if return_disk is not None else ""
-                console.serial.sendall(f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg}\r".encode("ascii"))
+                command = f"/bin/sh /mnt/input/guest.sh {checksums} {rust_version}{return_arg}\r"
+                console.serial.sendall(command.encode("ascii"))
                 _wait_for_guest_stage(
                     console, _RUST_RESULT, None if args.source_inputs else deadline, "native-result", after=native_after,
                     observe=_native_stage_observer(
@@ -452,7 +468,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                 result = _RUST_RESULT.search(trace)
                 if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):
                     raise RuntimeError(f"NetBSD Rust toolchain did not pass: {(result[2] or b'identity').decode('ascii')}")
-                rust = {"version": "1.98.1", "host": result[1].decode("ascii"), "nativeLinkAndExecution": True,
+                rust = {"version": rust_version, "host": result[1].decode("ascii"), "nativeLinkAndExecution": True,
                         "isoSha256": media_input.digest, "checksumsSha256": checksums}
                 if args.pkgsrc is not None:
                     rust["pkgsrc"] = {"inputsSha256": args.pkgsrc.digest, "pythonVersion": "3.14.7",

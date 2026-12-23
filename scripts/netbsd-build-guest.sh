@@ -23,7 +23,11 @@ python=/usr/pkg/bin/python3.14
 builder="cd '$work/builder' && exec '$python' -B -m emule_workspace.bsd_native_source"
 
 stage=toolchain
-su -m nobody -c "$builder admit-toolchain $tools --slug netbsd-$architecture --rust-version 1.98.1 \
+case "$architecture:$3" in
+    x64:1.100.1|x64:1.98.1|arm64:1.98.1) ;;
+    *) exit 1 ;;
+esac
+su -m nobody -c "$builder admit-toolchain $tools --slug netbsd-$architecture --rust-version $3 \
     --material '$media/checksums.txt' sha256 '$1' \
     --material '$media/pkgsrc-inputs.json' sha256 '$(sha "$media/pkgsrc-inputs.json")' \
     --output-root '$work' --destination '$work/toolchain.json'" > "$work/toolchain.log" 2>&1
