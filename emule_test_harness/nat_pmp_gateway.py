@@ -56,7 +56,7 @@ class NatPmpGateway:
         self.clock = clock
         self._started = clock()
         self._lock = threading.Lock()
-        self._refuse = False
+        self._refused: set[int] = set()
         self._grants: dict[tuple[int, int], Grant] = {}
         self._events: list[MappingOperation] = []
 
@@ -68,10 +68,16 @@ class NatPmpGateway:
                 raise ValueError("Unrelated fixture grant must use a distinct internal port")
             self._grants[key] = Grant(external, self.clock() + 300)
 
-    def refuse_nonzero_requests(self, refuse: bool) -> None:
-        """Make renewal and replacement fail without touching still-live leases."""
+    def refuse_nonzero_requests(self, refuse: bool, *, opcode: int | None = None) -> None:
+        """Refuse new grants for one or both protocols, leaving live leases intact."""
+        if opcode not in (None, TCP_MAPPING, UDP_MAPPING):
+            raise ValueError("Only TCP or UDP mapping requests can be refused")
+        protocols = (TCP_MAPPING, UDP_MAPPING) if opcode is None else (opcode,)
         with self._lock:
-            self._refuse = refuse
+            if refuse:
+                self._refused.update(protocols)
+            else:
+                self._refused.difference_update(protocols)
 
     def snapshot(self) -> tuple[dict[tuple[int, int], Grant], tuple[MappingOperation, ...]]:
         with self._lock:
@@ -111,7 +117,7 @@ class NatPmpGateway:
                 else:
                     self._grants.pop(key, None)
                 action = "delete"
-            elif self._refuse or key not in self.translations:
+            elif opcode in self._refused or key not in self.translations:
                 status = OUT_OF_RESOURCES
                 action = "refuse"
             else:

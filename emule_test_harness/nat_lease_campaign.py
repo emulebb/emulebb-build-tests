@@ -60,7 +60,9 @@ def qualify(rust_repo: Path) -> Path:
     local = (tcp_port, udp_port)
     translations = {(TCP_MAPPING, tcp_port): mapped[0], (UDP_MAPPING, udp_port): mapped[1]}
     unrelated = {(TCP_MAPPING, 41000), (UDP_MAPPING, 41001)}
-    gateway = NatPmpGateway(EXTERNAL_ADDRESS, translations)
+    # Leave enough time after a half-life renewal to observe an unexpired
+    # UDP grant in both REST and an independent peer session.
+    gateway = NatPmpGateway(EXTERNAL_ADDRESS, translations, lease_seconds=12)
     for opcode, port in unrelated:
         gateway.seed_unrelated(opcode, port, port + 1000)
 
@@ -68,16 +70,16 @@ def qualify(rust_repo: Path) -> Path:
         return http_json(f"http://{LOOPBACK}:{rest_port}", f"/api/v1{path}", api_key=api_key,
                          method="GET" if body is None else "POST", body=body, timeout_seconds=15)["data"]
 
-    def advertised(expected, *, gateway_active):
+    def advertised(expected):
         endpoints = {row["role"]: row for row in api("/network")["diagnostics"]["endpoints"]}
         if not {"ed2k_peer_tcp", "kad_udp"}.issubset(endpoints):
             return False
-        for role, port in zip(("ed2k_peer_tcp", "kad_udp"), expected, strict=True):
+        for role, port, internal in zip(("ed2k_peer_tcp", "kad_udp"), expected, local, strict=True):
             endpoint = endpoints[role]
             grant = endpoint["gatewayGrant"]
             if endpoint["advertisedPort"] != port:
                 return False
-            if gateway_active:
+            if port != internal:
                 if not grant or grant["externalAddress"] != f"{EXTERNAL_ADDRESS}:{port}" or grant["leaseKind"] != "finite":
                     return False
             elif grant is not None:
@@ -121,7 +123,7 @@ def qualify(rust_repo: Path) -> Path:
             resources.callback(rust_client.stop_process_tree, process)
             wait_until("registered daemon REST", 15, lambda: api("/network"))
             api("/servers/operations/connect", body={})
-            wait_until("initial translated gateway and REST grants", 15, lambda: advertised(mapped, gateway_active=True))
+            wait_until("initial translated gateway and REST grants", 15, lambda: advertised(mapped))
             initial, _ = gateway.snapshot()
             if any(initial.get(key) is None or initial[key].external_port != port for key, port in translations.items()):
                 raise AssertionError("Gateway did not record both translated initial grants")
@@ -134,7 +136,7 @@ def qualify(rust_repo: Path) -> Path:
 
             wait_until("gateway renewal of both protocols", 15, renewed)
             wait_until("elapsed original lease deadline", 12, lambda: time.monotonic() >= initial_expiry)
-            if not advertised(mapped, gateway_active=True):
+            if not advertised(mapped):
                 raise AssertionError("Rust stopped advertising a gateway grant that had already renewed")
             expect_peer("renewedHelloPorts", mapped)
             gateway.refuse_nonzero_requests(True)
@@ -144,13 +146,51 @@ def qualify(rust_repo: Path) -> Path:
                 return not set(translations).intersection(grants) and all(
                     any(event.action == "expire" and (event.opcode, event.internal_port) == key for event in events)
                     for key in translations
-                ) and not api("/nat")["mappings"] and advertised(local, gateway_active=False)
+                ) and not api("/nat")["mappings"] and advertised(local)
 
             wait_until("expired grants withdrawn from REST", 30, expired)
             expect_peer("expiredHelloPorts", local)
             gateway.refuse_nonzero_requests(False)
-            wait_until("recovered translated grants", 40, lambda: advertised(mapped, gateway_active=True))
+            wait_until("recovered translated grants", 40, lambda: advertised(mapped))
             expect_peer("recoveredHelloPorts", mapped)
+
+            tcp_key, udp_key = (TCP_MAPPING, tcp_port), (UDP_MAPPING, udp_port)
+            before, prior_events = gateway.snapshot()
+            gateway.refuse_nonzero_requests(True, opcode=UDP_MAPPING)
+
+            def saw_udp(events, action):
+                return any(
+                    event.action == action and (event.opcode, event.internal_port) == udp_key
+                    for event in events[len(prior_events):]
+                )
+
+            def partial_renewal():
+                grants, events = gateway.snapshot()
+                return (
+                    saw_udp(events, "refuse") and tcp_key in grants
+                    and grants[tcp_key].expires_at > before[tcp_key].expires_at
+                    and api("/nat")["lastError"]
+                )
+
+            wait_until("daemon processed a UDP-only renewal failure", 20, partial_renewal)
+            if (gateway.snapshot()[0].get(udp_key) != before[udp_key]
+                    or len(api("/nat")["mappings"]) != 2 or not advertised(mapped)):
+                raise AssertionError("A failed renewal changed the existing UDP grant before expiry")
+            expect_peer("partialRenewalHelloPorts", mapped)
+            tcp_only = (mapped[0], udp_port)
+
+            def udp_expired():
+                grants, events = gateway.snapshot()
+                return (
+                    saw_udp(events, "expire") and tcp_key in grants and udp_key not in grants
+                    and len(api("/nat")["mappings"]) == 1 and advertised(tcp_only)
+                )
+
+            wait_until("only expired UDP withdrawn", 20, udp_expired)
+            expect_peer("udpExpiredHelloPorts", tcp_only)
+            gateway.refuse_nonzero_requests(False)
+            wait_until("UDP recovered alongside TCP", 40, lambda: advertised(mapped))
+            expect_peer("udpRecoveredHelloPorts", mapped)
 
             api("/app/shutdown", body={"confirmShutdown": True})
             if process.wait(timeout=20) != 0:

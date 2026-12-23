@@ -43,6 +43,31 @@ def test_gateway_reports_real_short_expiry_and_preserves_unrelated_grants():
     ]
 
 
+def test_udp_renewal_refusal_preserves_deadline_and_independent_tcp_renewals():
+    now = 0.0
+    tcp, udp = (TCP_MAPPING, 41000), (UDP_MAPPING, 41001)
+    gateway = NatPmpGateway("203.0.113.9", {tcp: 42000, udp: 42001}, clock=lambda: now)
+    for key in (tcp, udp):
+        gateway.reply(mapping_request(*key, 3600))
+    initial, _ = gateway.snapshot()
+    gateway.refuse_nonzero_requests(True, opcode=UDP_MAPPING)
+    now = 3.0
+    for key, code in ((tcp, 0), (udp, 4)):
+        assert struct.unpack("!BBHIHHI", gateway.reply(mapping_request(*key, 3600)))[2] == code
+    renewed, _ = gateway.snapshot()
+    assert renewed[udp] == initial[udp]
+    assert renewed[tcp].expires_at > initial[tcp].expires_at
+    now = 6.0
+    assert gateway.snapshot()[0] == {tcp: renewed[tcp]}
+    gateway.refuse_nonzero_requests(True, opcode=TCP_MAPPING)
+    gateway.refuse_nonzero_requests(False, opcode=UDP_MAPPING)
+    gateway.reply(mapping_request(*udp, 3600))
+    gateway.reply(mapping_request(*tcp, 3600))
+    recovered, events = gateway.snapshot()
+    assert udp in recovered and recovered[tcp] == renewed[tcp]
+    assert events[-1].action == "refuse"
+
+
 def test_gateway_answers_udp_discovery_and_mapping_on_the_bound_sensor():
     gateway = NatPmpGateway("203.0.113.9", {(TCP_MAPPING, 41000): 42000})
     with gateway.serve(("127.0.0.1", 0), client="127.0.0.1") as server, socket.socket(
