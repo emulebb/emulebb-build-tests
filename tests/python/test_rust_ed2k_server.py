@@ -395,7 +395,7 @@ def test_managed_override_uses_selected_builder_once_per_receipt(monkeypatch, tm
         calls.append((command, kwargs["cwd"]))
         if len(calls) == 1:
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(command, 1, stdout="", stderr="fork is stale")
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="server is stale")
 
     monkeypatch.setattr(rust_ed2k.subprocess, "run", check)
     for _ in range(2):
@@ -403,7 +403,7 @@ def test_managed_override_uses_selected_builder_once_per_receipt(monkeypatch, tm
     assert len(calls) == 1
     assert calls[0][0][4:] == ["check-ed2k-server", "--server-exe", str(binary)]
     assert calls[0][1] == builder
-    with pytest.raises(RuntimeError, match="fork is stale"):
+    with pytest.raises(RuntimeError, match="server is stale"):
         rust_ed2k._verify_current_override(workspace, binary, "1" * 40, "2" * 40, "4" * 64)
 
 
@@ -426,8 +426,9 @@ def test_require_matching_server_receipt_for_staged_bytes(monkeypatch, tmp_path:
     if managed:
         receipt.update(
             schema="emulebb.ed2k-server-managed-build/1",
-            sourceUrl="https://github.com/emulebb/ed2k-server.git",
+            sourceUrl="https://github.com/andrey23127/ed2k-server.git",
             upstreamUrl="https://github.com/andrey23127/ed2k-server.git",
+            upstreamTip=receipt["sourceRevision"],
         )
     (stage / "build-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
     monkeypatch.setattr(rust_ed2k, "reject_windows_temp_path", lambda *_args: None)
@@ -442,7 +443,16 @@ def test_require_matching_server_receipt_for_staged_bytes(monkeypatch, tmp_path:
     )
     assert prepared.build["source_build"] == receipt
     if managed:
-        assert checks == [(tmp_path / "workspace", binary, "1" * 40, "2" * 40, receipt["sha256"])]
+        assert checks == [(tmp_path / "workspace", binary, "1" * 40, "1" * 40, receipt["sha256"])]
+        for mismatch in (
+            {"sourceUrl": "https://example.invalid/other/ed2k-server.git"},
+            {"upstreamUrl": "https://example.invalid/other/ed2k-server.git"},
+            {"upstreamTip": "2" * 40},
+        ):
+            (stage / "build-receipt.json").write_text(json.dumps(receipt | mismatch), encoding="utf-8")
+            with pytest.raises(RuntimeError, match="official upstream tip"):
+                rust_ed2k.prepare_server_binary(tmp_path / "workspace", exe_override=str(binary), allow_historical=True)
+        (stage / "build-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
     else:
         assert checks == []
 
@@ -476,6 +486,7 @@ def test_build_server_binary_uses_workspace_orchestrator(monkeypatch, tmp_path: 
 
     assert result["return_code"] == 0
     assert calls[0]["cwd"] == build_repo
+    assert "timeout" not in calls[0]
     assert calls[0]["command"][-6:] == [
         "build",
         "ed2k-server",

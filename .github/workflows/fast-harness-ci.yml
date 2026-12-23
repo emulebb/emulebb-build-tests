@@ -150,15 +150,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: 988b3e4f61eeec8bde68089a695ac2ef3c7e6d9f
+          ref: f6c7aad10123682b52a45c7a2eb8e35e3665688e
           path: repos/emulebb-build
 
       - *checkout-rust
 
-      - name: Checkout the managed ed2k-server fork
+      - name: Checkout current upstream ed2k-server
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: emulebb/ed2k-server
+          repository: andrey23127/ed2k-server
           path: repos/ed2k-server
 
       # The emulebb-miniupnpc-sys crate's build script compiles the bundled

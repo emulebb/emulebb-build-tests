@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from . import ed2k_server, ed2k_wire
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
+from .workspace_layout import WORKSPACE_NAME
 
 
 SCHEMA = "emulebb-build-tests.ed2k-server-state-campaign"
@@ -307,16 +308,9 @@ def default_report_path(output_root: Path, run_id: str) -> Path:
 def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
     """Launches the managed upstream server and writes one deterministic receipt."""
 
-    workspace_root = get_required_emule_workspace_root()
+    workspace_root = get_required_emule_workspace_root() / "workspaces" / WORKSPACE_NAME
     output_root = get_workspace_output_root()
     tests_repo = Path(__file__).resolve().parents[1]
-    server_repo = (
-        Path(args.ed2k_server_repo).resolve()
-        if args.ed2k_server_repo
-        else workspace_root / "repos" / "ed2k-server"
-    )
-    if not server_repo.is_dir():
-        raise RuntimeError(f"Managed ed2k-server repository is missing: {server_repo}")
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_path = (
         Path(args.report).resolve()
@@ -334,8 +328,6 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
         "status": "failed",
         "scope": "test-infrastructure-only",
         "runnerRevision": git_revision(tests_repo),
-        "serverForkRevision": git_revision(server_repo),
-        "serverUpstreamRevision": git_revision(server_repo, "upstream/master"),
     }
     try:
         launch = ed2k_server.launch_ed2k_server(
@@ -346,13 +338,18 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
             token="unused-local-test-token",
             admin_address="127.0.0.1",
             ed2k_address="127.0.0.1",
-            repo_override=str(server_repo),
+            repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
             protocol_obfuscation=True,
             health_timeout_seconds=args.timeout_seconds,
         )
         report["serverExecutable"] = str(launch.server_exe)
         report["serverExecutableSha256"] = sha256_file(launch.server_exe)
+        # WHY: Builder builds the fetched archive without moving local checkout refs.
+        source = launch.build["source_build"]
+        if not isinstance(source, dict) or report["serverExecutableSha256"] != source["sha256"]:
+            raise RuntimeError("The staged eD2K server changed after launch.")
+        report["serverUpstreamRevision"] = source["sourceRevision"]
         report["serverBuild"] = launch.build
         report["serverHealth"] = launch.health
         report["stateMachine"] = execute_state_machine(

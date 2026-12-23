@@ -194,6 +194,11 @@ External parity references in the multi-client matrix:
 - The harness checks the receipt against the selected upstream revision and
   executable SHA-256 digests before running aMule. Native requester browse also
   checks the GUI executable. Overrides must match the verified build's digests.
+- Current eD2K tests use the official `andrey23127/ed2k-server` default branch.
+  Builder fetches the advertised commit and builds its archive. The harness
+  verifies the staged executable against the receipt and records the upstream
+  revision even when the local checkout is older. Explicit historical server
+  builds are reserved for replay.
 - Use `--require-scenario` for focused runs such as a stock-only transfer.
 | `scripts\rust-shared-library-io.py` | operator-facing Rust I/O characterization | maintained | owned 100k-file SSD fixture with long paths, live watcher lifecycle, restart/no-change proof, and offline 1% mutation |
 | `scripts\rest-cold-start-dump-stress.py` | operator-facing Python diagnostic E2E | maintained | cold-start REST search/download stress with Sysinternals dump evidence |

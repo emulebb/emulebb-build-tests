@@ -290,6 +290,11 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         lambda _root, key: repos[key],
     )
     monkeypatch.setattr(
+        module,
+        "resolve_selected_workspace_repo",
+        lambda _root, name: {"emulebb-build": repos["build"], "emulebb-rust": repos["emulebb_rust"]}[name],
+    )
+    monkeypatch.setattr(
         module.build_provenance,
         "require_clean_git_source",
         lambda *_args, **_kwargs: SimpleNamespace(revision="5" * 40, clean=True),
@@ -310,7 +315,9 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
     )
     server_receipt = {
         "schema": module.rust_ed2k.MANAGED_SERVER_BUILD_SCHEMA,
-        "sourceRevision": "3" * 40,
+        "sourceUrl": module.rust_ed2k.SERVER_UPSTREAM_URL,
+        "upstreamUrl": module.rust_ed2k.SERVER_UPSTREAM_URL,
+        "sourceRevision": "6" * 40,
         "upstreamTip": "6" * 40,
         "builderRevision": "4" * 40,
         "sha256": module.dtt.file_sha256(server_exe),
@@ -331,7 +338,7 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         mfc_repo,
         repos["ed2k_server"],
     ]
-    assert calls[2]["timeout_seconds"] == 900.0
+    assert "timeout_seconds" not in calls[2]
     assert result.rust_repo == repos["emulebb_rust"]
     assert result.server_exe == server_exe
     assert result.report["runner"] == {
@@ -345,7 +352,7 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
 
     calls.clear()
     server_receipt["sourceRevision"] = "7" * 40
-    with pytest.raises(RuntimeError, match="receipt differs from the campaign source checkout"):
+    with pytest.raises(RuntimeError, match="official upstream tip and campaign Builder"):
         module.prepare_authoritative_builds(paths)
 
 

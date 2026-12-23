@@ -54,6 +54,7 @@ from emule_test_harness import rust_ed2k  # noqa: E402
 from emule_test_harness import soak_build_refresh  # noqa: E402
 from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_manifest_repo  # noqa: E402
+from emule_test_harness.workspace_layout import resolve_selected_workspace_repo  # noqa: E402
 from emule_test_harness.script_modules import load_script_module  # noqa: E402
 from emule_test_harness.rust_local_ed2k import download_detail, require_download_id  # noqa: E402
 
@@ -793,8 +794,8 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
     """Clean-build every campaign executable from clean, unchanged sources."""
 
     workspace_root = paths.workspace_root
-    build_repo = resolve_manifest_repo(workspace_root, "build")
-    rust_repo = resolve_manifest_repo(workspace_root, "emulebb_rust")
+    build_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-build")
+    rust_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
     server_repo = resolve_manifest_repo(workspace_root, "ed2k_server")
     runner_state = build_provenance.require_clean_git_source(
         REPO_ROOT,
@@ -817,7 +818,6 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
         build_repo=build_repo,
         source_repo=server_repo,
         label="ed2k-server dependency",
-        timeout_seconds=900.0,
     )
 
     rust_exe = converged_live_wire.resolve_rust_diagnostics_exe(
@@ -836,14 +836,13 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
     server_receipt = rust_ed2k.verify_server_stage(
         server_exe, server_exe.parent.parent / "build-receipt.json",
     )
-    # WHY: Builder archives published sources, so the checkout used by the
-    # campaign's canonical build recorder may differ from the built revision.
+    # WHY: Builder archives the official tip independently of local HEAD. Keep the
+    # checkout's cleanliness evidence and use sourceBuild for the compiled revision.
     if (
-        server_receipt["schema"] != rust_ed2k.MANAGED_SERVER_BUILD_SCHEMA
-        or server_receipt["sourceRevision"] != server_build["sourceRevision"]
+        not rust_ed2k.is_current_server_source(server_receipt)
         or server_receipt["builderRevision"] != server_build["orchestratorRevision"]
     ):
-        raise RuntimeError("The managed ed2k-server receipt differs from the campaign source checkout. Sync and retry.")
+        raise RuntimeError("The ed2k-server receipt must identify the official upstream tip and campaign Builder.")
 
     return AuthoritativeBuilds(
         rust_repo=rust_repo,

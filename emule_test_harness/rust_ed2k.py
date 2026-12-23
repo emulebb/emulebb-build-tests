@@ -28,6 +28,7 @@ live_common = load_script_module("emule_live_profile_common_rust_ed2k", "emule-l
 RUST_ED2K_SERVER_EXE_ENV = "EMULEBB_TEST_RUST_ED2K_SERVER_EXE"
 RUST_ED2K_WSL_DISTRIBUTION_ENV = "EMULEBB_TEST_WSL_DISTRIBUTION"
 MANAGED_SERVER_BUILD_SCHEMA = "emulebb.ed2k-server-managed-build/1"
+SERVER_UPSTREAM_URL = "https://github.com/andrey23127/ed2k-server.git"
 
 
 def server_build_command(*, clean: bool = False) -> list[str]:
@@ -131,7 +132,6 @@ def build_or_skip_server_binary(
         cwd=build_repo,
         text=True,
         capture_output=True,
-        timeout=900,
         check=False,
     )
     result = {
@@ -192,8 +192,21 @@ def _verify_current_override(
         raise RuntimeError(f"Current ed2k-server verification failed: {completed.stderr.strip()}")
 
 
+def is_current_server_source(receipt: dict[str, object]) -> bool:
+    """Require a managed build of the exact official tip selected for the campaign."""
+    revision = receipt.get("sourceRevision")
+    return (
+        receipt.get("schema") == MANAGED_SERVER_BUILD_SCHEMA
+        and receipt.get("sourceUrl") == SERVER_UPSTREAM_URL
+        and receipt.get("upstreamUrl") == SERVER_UPSTREAM_URL
+        and isinstance(revision, str)
+        and revision == receipt.get("upstreamTip")
+        and re.fullmatch(r"[0-9a-f]{40}", revision) is not None
+    )
+
+
 def verify_server_stage(server_exe: Path, receipt_path: Path) -> dict[str, object]:
-    """Verify executable bytes for a managed fork stage or a historical upstream stage."""
+    """Verify executable bytes for a current or historical upstream stage."""
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -210,11 +223,8 @@ def verify_server_stage(server_exe: Path, receipt_path: Path) -> dict[str, objec
                for field in ("sourceRevision", "upstreamTip", "builderRevision"))
     ):
         raise RuntimeError(f"Invalid ed2k-server build receipt: {receipt_path}")
-    if receipt["schema"] == MANAGED_SERVER_BUILD_SCHEMA and (
-        receipt.get("sourceUrl") != "https://github.com/emulebb/ed2k-server.git"
-        or receipt.get("upstreamUrl") != "https://github.com/andrey23127/ed2k-server.git"
-    ):
-        raise RuntimeError(f"Invalid managed ed2k-server source URLs in receipt: {receipt_path}")
+    if receipt["schema"] == MANAGED_SERVER_BUILD_SCHEMA and not is_current_server_source(receipt):
+        raise RuntimeError(f"Managed ed2k-server receipt must identify the official upstream tip: {receipt_path}")
     with server_exe.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     if digest != receipt.get("sha256"):

@@ -111,9 +111,18 @@ def authoritative_builds() -> dict[str, Any]:
         },
         "ed2kServer": {
             "sha256": "6" * 64,
+            "sourceBuild": {
+                "schema": registration.rust_ed2k.MANAGED_SERVER_BUILD_SCHEMA,
+                "sourceUrl": registration.rust_ed2k.SERVER_UPSTREAM_URL,
+                "upstreamUrl": registration.rust_ed2k.SERVER_UPSTREAM_URL,
+                "builderRevision": "8" * 40,
+                "sha256": "6" * 64,
+                "sourceRevision": "7" * 40,
+                "upstreamTip": "7" * 40,
+            },
             "build": receipt(
                 registration.rust_ed2k.server_build_command(clean=True),
-                "7" * 40,
+                "9" * 40,
             ),
         },
     }
@@ -2855,6 +2864,17 @@ def test_client_udp_registration_rejects_dirty_build_source(
             scenario="v4",
             output_root=output_root,
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["builderRevision", "sourceRevision", "upstreamTip", "sha256", "sourceUrl"])
+def test_client_udp_registration_uses_verified_archive_independent_of_checkout(field: str) -> None:
+    builds = authoritative_builds()
+    _, subjects = registration._client_udp_build_provenance({"builds": builds})
+    assert subjects[-1]["sourceRevision"] == "7" * 40
+    builds["ed2kServer"]["sourceBuild"][field] = "0" * 40
+    with pytest.raises(ValueError, match="does not match the official upstream build"):
+        registration._client_udp_build_provenance({"builds": builds})
 
 
 @pytest.mark.unit

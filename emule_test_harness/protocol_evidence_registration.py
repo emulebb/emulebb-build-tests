@@ -5592,11 +5592,22 @@ def _validate_client_udp_build(
         GIT_REVISION_PATTERN,
         f"builds.{build_key}.build.sourceRevision",
     )
-    _lower_hex(
+    builder_revision = _lower_hex(
         receipt.get("orchestratorRevision"),
         GIT_REVISION_PATTERN,
         f"builds.{build_key}.build.orchestratorRevision",
     )
+    if build_key == "ed2kServer":
+        # WHY: The checkout can lag the archive Builder fetched and compiled.
+        # Register only the revision bound to these bytes by the same Builder.
+        archive = _object(build.get("sourceBuild"), "builds.ed2kServer.sourceBuild")
+        if (
+            not rust_ed2k.is_current_server_source(archive)
+            or archive.get("sha256") != executable_sha256
+            or archive.get("builderRevision") != builder_revision
+        ):
+            raise ValueError("builds.ed2kServer.sourceBuild does not match the official upstream build")
+        source_revision = archive["sourceRevision"]
     return {
         "authorityId": authority_id,
         "executableSha256": executable_sha256,

@@ -1,8 +1,39 @@
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from emule_test_harness import ed2k_server_state_campaign as campaign
+
+
+@pytest.mark.unit
+def test_default_campaign_uses_builder_and_records_launched_archive(monkeypatch, tmp_path: Path) -> None:
+    exe = tmp_path / "bin" / "ed2k-server"
+    exe.parent.mkdir()
+    exe.write_bytes(b"upstream server")
+    source = {"sourceRevision": "1" * 40, "sha256": campaign.sha256_file(exe)}
+    monkeypatch.setattr(campaign, "get_required_emule_workspace_root", lambda: tmp_path / "root")
+    monkeypatch.setattr(campaign, "get_workspace_output_root", lambda: tmp_path / "output")
+    monkeypatch.setattr(campaign, "choose_server_ports", lambda: (40001, 40002))
+    monkeypatch.setattr(campaign, "git_revision", lambda _tests: "2" * 40)
+    monkeypatch.setattr(campaign, "execute_state_machine", lambda **_kwargs: {})
+    monkeypatch.setattr(campaign.ed2k_server, "stop_process", lambda _: None)
+
+    def launch(**kwargs):
+        assert kwargs["workspace_root"] == tmp_path / "root" / "workspaces" / "workspace"
+        assert kwargs["repo_override"] is None and kwargs["exe_override"] is None
+        return SimpleNamespace(
+            server_exe=exe, build={"source_build": source}, health={},
+            ed2k_host="127.0.0.1", ed2k_port=40001, process=SimpleNamespace(poll=lambda: 0),
+        )
+
+    monkeypatch.setattr(campaign.ed2k_server, "launch_ed2k_server", launch)
+    report, _ = campaign.run_campaign(campaign.parse_args([]))
+    assert report["serverUpstreamRevision"] == source["sourceRevision"]
+    assert report["serverExecutableSha256"] == source["sha256"]
+    assert "serverForkRevision" not in report
 
 
 @pytest.mark.unit
