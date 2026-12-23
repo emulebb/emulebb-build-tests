@@ -1560,14 +1560,18 @@ def friend_write_fault(database: Path, *, enabled: bool) -> None:
 
 
 def prove_friend_frontdoor(*, request, database: Path, prefix: str, route_template: str,
-                           ready, user_hash: str, document: dict) -> dict[str, object]:
+                           ready, user_hash: str, document: dict, checkpoint=lambda check: None,
+                           record_cleanup_failure=None) -> dict[str, object]:
     """Exercise actual peer friend controls through failure, consistency and retry."""
     result: dict[str, object] = {"route": route_template, "failures": []}
     for operation in ("add-friend", "remove-friend"):
+        checkpoint(f"{operation}-snapshot")
         ready()
         cache_before = request("GET", "/api/v1/friends")["json"]["data"]
         durable_before = friend_database_rows(database)
+        rollback_verified = False
         try:
+            checkpoint(f"{operation}-fault")
             friend_write_fault(database, enabled=True)
             response = request("POST", f"{prefix}/operations/{operation}", expected=500)
             payload = response["json"]
@@ -1576,20 +1580,32 @@ def prove_friend_frontdoor(*, request, database: Path, prefix: str, route_templa
             schema = response_json_schema(openapi_operation_response(
                 document, "POST", f"{route_template}/operations/{operation}", 500), operation)
             validate_openapi_schema(document, schema, payload)
+            checkpoint(f"{operation}-rollback")
             if request("GET", "/api/v1/friends")["json"]["data"] != cache_before:
                 raise RuntimeError("Failed friend mutation changed the HTTP friend cache")
             if friend_database_rows(database) != durable_before:
                 raise RuntimeError("Failed friend mutation changed reopened durable friend state")
             result["failures"].append({"operation": operation, "status": 500, "code": "PERSISTENCE_FAILED",
                                        "cacheUnchanged": True, "reopenedDatabaseUnchanged": True})
+            rollback_verified = True
         finally:
-            friend_write_fault(database, enabled=False)
+            try:
+                friend_write_fault(database, enabled=False)
+            except Exception as error:
+                # WHY: a failed DROP must stop the retry, but must also leave an
+                # earlier mutation failure visible when both operations fail.
+                if rollback_verified or record_cleanup_failure is None:
+                    checkpoint(f"{operation}-remove-fault")
+                    raise
+                record_cleanup_failure(error)
+        checkpoint(f"{operation}-retry")
         ready()
         response = request("POST", f"{prefix}/operations/{operation}")
         schema = response_json_schema(openapi_operation_response(
             document, "POST", f"{route_template}/operations/{operation}", 200), operation)
         validate_openapi_schema(document, schema, response["json"])
         # Successful retry must change both authorities, not merely return 200.
+        checkpoint(f"{operation}-membership")
         if request("GET", "/api/v1/friends")["json"]["data"] == cache_before:
             raise RuntimeError("Successful friend retry did not publish the HTTP cache")
         if friend_database_rows(database) == durable_before:
@@ -1618,20 +1634,45 @@ def download_storage_snapshot(database: Path, job_id: str) -> tuple[Any, ...]:
     return row
 
 
+class FriendPeerError(RuntimeError):
+    """Expose only harness-defined checkpoints and numeric HTTP statuses to CI."""
+
+    def __init__(self, primary, teardown):
+        self.evidence = {"status": "failed", "primary": primary, "teardown": teardown}
+        super().__init__("Local friend-peer proof failed")
+
+
 def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                           openapi_contract: Path) -> dict[str, object]:
     """Prove six populated peer-control frontdoors using local-only disposable peers."""
-    package = load_script_module("package_helpers_for_friend_contract", "smoke-rust-release-package.py")
-    from emule_test_harness import rust_local_ed2k
-
-    smoke = rust_rest_conformance.load_rest_smoke_module(openapi_contract)
-    document = load_openapi_document(openapi_contract)
-    deadline = time.monotonic() + FRIEND_PEER_BUDGET_SECONDS
+    try:
+        package = load_script_module("package_helpers_for_friend_contract", "smoke-rust-release-package.py")
+        smoke = rust_rest_conformance.load_rest_smoke_module(openapi_contract)
+        document = load_openapi_document(openapi_contract)
+        deadline = time.monotonic() + FRIEND_PEER_BUDGET_SECONDS
+        root.mkdir(parents=True, exist_ok=False)
+    except Exception as error:
+        raise FriendPeerError({"stage": "setup", "check": "initialize"}, []) from error
     report: dict[str, Any] = {"status": "failed", "networkMode": "loopback-direct-local-only",
                               "budgetSeconds": FRIEND_PEER_BUDGET_SECONDS, "frontdoors": [], "teardown": []}
     peers: list[dict[str, Any]] = []
-    root.mkdir(parents=True, exist_ok=False)
     ports: set[int] = set()
+    primary = None
+    teardown = []
+    current: dict[str, Any] = {}
+
+    def checkpoint(stage, check, role=None):
+        # WHY: only fixed fixture labels enter the retained failure report. The
+        # local report can contain paths, response bodies and peer identities.
+        current.clear()
+        current.update(stage=stage, check=check)
+        if role is not None:
+            current["role"] = role
+
+    def teardown_failure(role, check, error):
+        report["status"] = "failed"
+        report["teardown"].append(str(error))
+        teardown.append({"check": check, "role": role})
 
     def remaining() -> float:
         value = deadline - time.monotonic()
@@ -1640,9 +1681,14 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         return value
 
     def request(peer, method, path, *, expected=200, body=None):
+        current.pop("httpStatus", None)
+        current.pop("expectedHttpStatus", None)
         result = smoke.http_request(peer["base"], path, method=method, api_key=package.API_KEY,
                                     json_body=body, request_timeout_seconds=min(5.0, remaining()))
+        if type(result["status"]) is int and 100 <= result["status"] <= 599:
+            current["httpStatus"] = result["status"]
         if result["status"] != expected:
+            current["expectedHttpStatus"] = expected
             raise RuntimeError(f"Local friend-peer {method} {path} expected {expected}: {result}")
         return {"status": result["status"], "json": result["raw_json"]}
 
@@ -1654,10 +1700,12 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         return wait_until(label, remaining(), callback)
 
     try:
+        checkpoint("setup", "reserve-endpoint")
         unused_server_endpoint = package._reserve_runtime_server_endpoint(ports, REST_ADDR)
         for role in ("seeder", "leecher-one", "leecher-two"):
+            checkpoint("setup", "profile", role)
             profile = root / role
-            peer = {"profile": profile, "database": profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
+            peer = {"role": role, "profile": profile, "database": profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
                     "rest": package._available_unique_port(ports), "tcp": package._available_unique_port(ports),
                     "udp": package._available_unique_port(ports, socket_type=socket.SOCK_DGRAM)}
             peer["base"] = f"http://127.0.0.1:{peer['rest']}"
@@ -1681,6 +1729,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     "transfers.upload.baseSlots": 1, "transfers.upload.elasticPercent": 0,
                 })
             peers.append(peer)
+            checkpoint("setup", "launch", role)
             peer["process"], peer["log"] = package._start_daemon(executable, profile, root / f"{role}.log")
 
             def ready(peer=peer):
@@ -1688,9 +1737,12 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     raise RuntimeError("Local friend peer exited before readiness")
                 return request(peer, "GET", "/api/v1/status")
 
+            checkpoint("setup", "rest-ready", role)
             poll(f"{role} REST readiness", ready)
+            checkpoint("setup", "connect", role)
             request(peer, "POST", "/api/v1/servers/operations/connect")
         seeder = peers[0]
+        checkpoint("search", "create", "seeder")
         first_search = request(seeder, "POST", "/api/v1/searches",
                                body={"query": "Synthetic identity proof", "method": "server",
                                      "minSizeBytes": "0", "maxSizeBytes": "18446744073709551615"}, expected=201)
@@ -1699,29 +1751,35 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             raise RuntimeError("Search identity was not an exact SQLite-allocated decimal string")
         schema = response_json_schema(openapi_operation_response(document, "POST", "/searches", 201), "search create")
         validate_openapi_schema(document, schema, first_search["json"])
+        checkpoint("search", "identity", "seeder")
         live_search = data(seeder, "GET", f"/api/v1/searches/{search_id}")
         if live_search["id"] != search_id:
             raise RuntimeError("Full-width search identity did not roundtrip through its resource path")
         for search in (first_search["json"]["data"], live_search):
             if (search["criteria"]["minSizeBytes"], search["criteria"]["maxSizeBytes"]) != ("0", "18446744073709551615"):
                 raise RuntimeError("Exact search-size bounds did not roundtrip through creation and persistence")
+        checkpoint("search", "results", "seeder")
         live_results = request(seeder, "GET", f"/api/v1/searches/{search_id}/results")["json"]
         if live_search["resultCount"] != 0 or live_results["data"] != []:
             raise RuntimeError("Live search included results without a network observation")
         result_schema = response_json_schema(openapi_operation_response(document, "GET", "/searches/{searchId}/results", 200), "search results")
         validate_openapi_schema(document, result_schema, live_results)
+        checkpoint("search", "indexed-fixture", "seeder")
         with closing(sqlite3.connect(seeder["database"].resolve().as_uri() + "?mode=ro", uri=True)) as connection:
             if connection.execute("SELECT count(*) FROM known_files WHERE ed2k_hash=?", (bytes.fromhex("99" * 16),)).fetchone()[0] != 1:
                 raise RuntimeError("Live-search proof lost its matching indexed fixture")
             if connection.execute("SELECT count(*) FROM content_claims").fetchone()[0] != 0:
                 raise RuntimeError("Live-search lookup fabricated a permanent network claim")
+        checkpoint("search", "stop", "seeder")
         stopped = request(seeder, "POST", f"/api/v1/searches/{search_id}/stop", expected=204)
         if stopped["json"] is not None:
             raise RuntimeError("Search stop returned a body")
+        checkpoint("search", "repeat-stop", "seeder")
         request(seeder, "POST", f"/api/v1/searches/{search_id}/stop", expected=204)
         stopped_session = data(seeder, "GET", f"/api/v1/searches/{search_id}")
         if stopped_session["status"] != "stopped" or stopped_session["resultCount"] != 0 or stopped_session["completedAt"] is not None:
             raise RuntimeError("Search stop failed to preserve frozen session metadata")
+        checkpoint("search", "linked-create", "seeder")
         second_search_response = request(seeder, "POST", "/api/v1/searches",
             body={"parentSearchId":search_id,"query":"Edited synthetic criteria","method":"server"},expected=201)["json"]
         validate_openapi_schema(document, schema, second_search_response)
@@ -1729,17 +1787,22 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         if (second_search["id"] != "9007199254740994" or second_search["parentSearchId"] != search_id
                 or second_search["query"] != "Edited synthetic criteria" or second_search["resultCount"] != 0):
             raise RuntimeError("Linked creation lost exact identity, supplied criteria or independent membership")
+        checkpoint("search", "delete-parent", "seeder")
         request(seeder, "DELETE", f"/api/v1/searches/{search_id}")
         request(seeder, "GET", f"/api/v1/searches/{search_id}", expected=404)
+        checkpoint("search", "unlinked-child", "seeder")
         child_response=request(seeder,"GET",f"/api/v1/searches/{second_search['id']}")["json"]
         child_schema=response_json_schema(openapi_operation_response(document,"GET","/searches/{searchId}",200),"linked session metadata")
         validate_openapi_schema(document,child_schema,child_response)
         if child_response["data"]["parentSearchId"] is not None or child_response["data"]["query"] != "Edited synthetic criteria":
             raise RuntimeError("Parent deletion failed to preserve and unlink its child")
+        checkpoint("search", "missing-parent", "seeder")
         request(seeder,"POST","/api/v1/searches",expected=404,
                 body={"parentSearchId":search_id,"query":"Missing parent proof","method":"server"})
+        checkpoint("search", "delete-child", "seeder")
         request(seeder,"POST",f"/api/v1/searches/{second_search['id']}/stop",expected=204)
         request(seeder, "DELETE", f"/api/v1/searches/{second_search['id']}")
+        checkpoint("search", "id-reuse", "seeder")
         third_search=request(seeder,"POST","/api/v1/searches",expected=201,
                              body={"query":"Identity nonreuse proof","method":"server"})["json"]["data"]
         if third_search["id"] != "9007199254740995":
@@ -1748,12 +1811,14 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         report["searchIdentityPhase"] = {"status": "passed", "stringIds": True,
                                          "beyondJavaScriptSafeInteger": True, "deletedIdNotReused": True,
                                          "networkResultsOnly": True, "indexLookupCreatesNoClaim": True, "stopPreservedSession": True, "linkedCriteria": True, "parentDeletionPreservedChild": True, "missingParentNotAllocated": True}
+        checkpoint("transfer", "upload-policy", "seeder")
         transfers = data(seeder, "GET", "/api/v1/settings")["effective"]["transfers"]
         upload = transfers["upload"]
         if (upload["baseSlots"], upload["elasticPercent"], transfers["uploadLimitBytesPerSecond"]) != (1, 0, 8192):
             raise RuntimeError("Local seeder did not admit the required single-slot upload policy")
         report["seederPolicy"] = {"baseSlots": upload["baseSlots"], "elasticPercent": upload["elasticPercent"],
                                   "uploadLimitBytesPerSecond": transfers["uploadLimitBytesPerSecond"]}
+        checkpoint("transfer", "publish", "seeder")
         payload = package._write_transfer_payload(root / "shared" / "Synthetic.Friend.Control.bin")
         shared = rust_local_ed2k.publish_shared_tree(
             seeder["base"], package.API_KEY, root=Path(payload["path"]).parent,
@@ -1762,10 +1827,12 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         file_hash = content["hash"]
         link = rust_local_ed2k.ed2k_link_with_source(content["ed2kLink"], REST_ADDR, seeder["tcp"])
         for peer in peers[1:]:
+            checkpoint("transfer", "category", peer["role"])
             peer["tempOverride"] = peer["profile"] / "category-temp"
             peer["tempOverride"].mkdir()
             request(peer, "POST", "/api/v1/categories",
                     body={"name": "Alpha", "tempDir": str(peer["tempOverride"])})
+            checkpoint("transfer", "admit", peer["role"])
             admitted = request(peer, "POST", "/api/v1/downloads", expected=201, body={
                 "source": {"type": "ed2k-link", "link": link}, "intent": "started", "category": "Alpha",
             })["json"]["data"]
@@ -1784,9 +1851,11 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                 return active, queued
             return None
 
+        checkpoint("transfer", "active-and-queued", "seeder")
         active, queued = poll("one active and one waiting local upload", populated)
         report["readiness"] = {"active": active["id"], "queued": queued["id"], "fileHash": file_hash}
         for peer in peers[1:]:
+            checkpoint("storage", "allocation", peer["role"])
             storage = download_storage_snapshot(peer["database"], peer["downloadId"])
             temp, stored_path, marker, identity = storage
             path = Path(stored_path) if stored_path is not None else None
@@ -1795,6 +1864,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     or path.parent.resolve() != peer["tempOverride"].resolve()
                     or path.name != f"{peer['downloadId']}-{marker}"):
                 raise RuntimeError("Useful-source execution lost its allocated UUID storage identity")
+            checkpoint("storage", "delete-category", peer["role"])
             request(peer, "DELETE", "/api/v1/categories/Alpha")
             if (data(peer, "GET", f"/api/v1/downloads/{peer['downloadId']}")["category"] is not None
                     or download_storage_snapshot(peer["database"], peer["downloadId"]) != storage):
@@ -1812,9 +1882,12 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                 request=lambda method, path, **kwargs: request(seeder, method, path, **kwargs),
                 database=seeder["database"], prefix=prefix,
                 route_template=f"/{collection}/{{id}}", ready=ready,
-                user_hash=row["userHash"], document=document))
+                user_hash=row["userHash"], document=document,
+                checkpoint=lambda check: checkpoint(collection, check, "seeder"),
+                record_cleanup_failure=lambda error: teardown_failure("seeder", "remove-fault", error)))
         leecher = peers[1]
         source_path = f"/api/v1/downloads/{leecher['downloadId']}/sources"
+        checkpoint("source", "identity", leecher["role"])
         source = poll("real local transfer source identity", lambda: next((row for row in data(
             leecher, "GET", source_path) if row.get("id") and row.get("userHash")), None))
         source_id = source["id"]
@@ -1830,13 +1903,19 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             request=lambda method, path, **kwargs: request(leecher, method, path, **kwargs),
             database=leecher["database"], prefix=source_prefix,
             route_template="/downloads/{id}/sources/{sourceId}", ready=source_ready,
-            user_hash=source["userHash"], document=document))
+            user_hash=source["userHash"], document=document,
+            checkpoint=lambda check: checkpoint("source", check, leecher["role"]),
+            record_cleanup_failure=lambda error: teardown_failure(leecher["role"], "remove-fault", error)))
+        checkpoint("coverage", "route-count")
         report["requiredRoutes"] = 6
         report["provenRoutes"] = sum(len(frontdoor["failures"]) for frontdoor in report["frontdoors"])
         if report["provenRoutes"] != report["requiredRoutes"]:
             raise RuntimeError("Local friend frontdoor evidence is incomplete")
         report["status"] = "passed"
     except Exception as error:
+        primary = current.copy()
+        if isinstance(error, urllib.error.HTTPError) and type(error.code) is int and 100 <= error.code <= 599:
+            primary["httpStatus"] = error.code
         report["error"] = f"{type(error).__name__}: {error}"
     finally:
         for peer in reversed(peers):
@@ -1844,20 +1923,27 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             try:
                 friend_write_fault(peer["database"], enabled=False)
             except Exception as error:
-                report["status"] = "failed"
-                report["teardown"].append(str(error))
+                teardown_failure(peer["role"], "remove-fault", error)
             finally:
                 try:
                     package._shutdown_or_stop(peer["base"], process)
                     if process is not None and process.poll() != 0:
                         raise RuntimeError("Local friend peer did not stop gracefully")
                 except Exception as error:
-                    report["status"] = "failed"
-                    report["teardown"].append(str(error))
+                    teardown_failure(peer["role"], "shutdown", error)
                 finally:
                     if peer.get("log"):
-                        peer["log"].close()
-            if peer["database"].is_file():
+                        try:
+                            peer["log"].close()
+                        except Exception as error:
+                            teardown_failure(peer["role"], "close-log", error)
+            try:
+                database_exists = peer["database"].is_file()
+            except OSError as error:
+                teardown_failure(peer["role"], "inspect-database", error)
+                continue
+            if database_exists:
+                check = "reopen-database"
                 try:
                     rows = friend_database_rows(peer["database"])
                     with closing(sqlite3.connect(peer["database"].resolve().as_uri() + "?mode=ro", uri=True)) as connection:
@@ -1868,17 +1954,24 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     if integrity != ("ok",) or triggers or (process is not None and process.poll() is None):
                         raise RuntimeError("Local friend fixture teardown or database integrity was incomplete")
                     if "storageSnapshot" in peer:
+                        check = "reopen-storage"
                         if download_storage_snapshot(peer["database"], peer["downloadId"]) != peer["storageSnapshot"]:
                             raise RuntimeError("Allocated storage identity changed across shutdown/reopen")
-                        report["sourcePreparationStorage"]["persistedAcrossReopen"] = True
+                        # WHY: a second allocation can fail after the first snapshot.
+                        # Verify every snapshot without assuming both were recorded.
+                        if "sourcePreparationStorage" in report:
+                            report["sourcePreparationStorage"]["persistedAcrossReopen"] = True
                     report.setdefault("finalDatabases", []).append({"profile": peer["profile"].name,
                         "friendRows": rows, "reopenedAfterShutdown": True, "integrity": "ok", "faultTriggersRemoved": True})
                 except Exception as error:
-                    report["status"] = "failed"
-                    report["teardown"].append(str(error))
-        write_report(root / "report.json", report)
+                    teardown_failure(peer["role"], check, error)
+        try:
+            write_report(root / "report.json", report)
+        except Exception:
+            report["status"] = "failed"
+            teardown.append({"check": "write-report"})
     if report["status"] != "passed":
-        raise RuntimeError(f"Local friend-peer proof failed; evidence: {root / 'report.json'}")
+        raise FriendPeerError(primary, teardown)
     return report
 
 
@@ -2237,6 +2330,9 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
         report["error"] = "live REST/OpenAPI response conformance failed"
     except CategoryPersistenceError as exc:
         report["categoryPersistencePhase"] = exc.evidence
+        report["error"] = str(exc)
+    except FriendPeerError as exc:
+        report["friendPeerPhase"] = exc.evidence
         report["error"] = str(exc)
     except KadPersistenceError as exc:
         report["kadPersistencePhase"] = exc.evidence

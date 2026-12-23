@@ -679,9 +679,8 @@ def test_friend_fault_refuses_missing_database(tmp_path):
     assert not database.exists()
 
 
-def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(friend_fixture, tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+@pytest.fixture
+def peer_phase(friend_fixture, tmp_path, monkeypatch):
     module, database, document = friend_fixture
     fixture_root = tmp_path / "peer-phase"
     stopped = []
@@ -712,13 +711,161 @@ def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(friend_fi
     monkeypatch.setattr(module, "load_script_module", lambda *args: package)
     monkeypatch.setattr(module.rust_rest_conformance, "load_rest_smoke_module", lambda *args: None)
     monkeypatch.setattr(module, "load_openapi_document", lambda *args: document)
-    with pytest.raises(RuntimeError, match="Local friend-peer proof failed"):
-        module.run_friend_peer_phase(executable=tmp_path / "daemon", rust_repo=resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust"),
-                                     root=fixture_root, openapi_contract=tmp_path / "contract.yaml")
-    report = json.loads((fixture_root / "report.json").read_text())
+
+    def run():
+        return module.run_friend_peer_phase(
+            executable=tmp_path / "daemon", rust_repo=resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust"),
+            root=fixture_root, openapi_contract=tmp_path / "contract.yaml")
+
+    return SimpleNamespace(module=module, package=package, stopped=stopped, run=run,
+                           report=lambda: json.loads((fixture_root / "report.json").read_text()))
+
+
+def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(peer_phase):
+    with pytest.raises(peer_phase.module.FriendPeerError, match="Local friend-peer proof failed") as failure:
+        peer_phase.run()
+    assert failure.value.evidence == {"status": "failed", "teardown": [],
+                                      "primary": {"stage": "setup", "check": "launch", "role": "seeder"}}
+    report = peer_phase.report()
     assert report["status"] == "failed" and "Daemon launch failed" in report["error"]
     assert report["finalDatabases"][0]["reopenedAfterShutdown"]
-    assert stopped == [None]
+    assert peer_phase.stopped == [None]
+
+
+def test_campaign_retains_safe_friend_failure(peer_phase, tmp_path, monkeypatch):
+    module = peer_phase.module
+    rust = tmp_path / "repos" / "emulebb-rust"
+    rust.mkdir(parents=True)
+    monkeypatch.setattr(module, "get_required_emule_workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(module, "get_workspace_output_root", lambda: tmp_path / "output")
+    monkeypatch.setattr(module, "staged_executable", lambda _: Path(__file__))
+    monkeypatch.setattr(module, "source_revision", lambda _: "fixture")
+    monkeypatch.setattr(module, "choose_loopback_port", lambda: 24000)
+    monkeypatch.setattr(module.rust_client, "write_rust_profile", Mock())
+    monkeypatch.setattr(module.rust_metadata, "edit_app_settings", Mock())
+    monkeypatch.setattr(module.rust_client, "spawn_rust_daemon", Mock(return_value=Mock(poll=lambda: None)))
+    monkeypatch.setattr(module.subprocess, "run", Mock(return_value=SimpleNamespace(
+        returncode=1, stderr="profile is already in use")))
+    monkeypatch.setattr(module, "http_json", Mock(return_value={"ready": True}))
+    for name in ("run_settings_cli_phase", "verify_listener_receipt", "prove_request_body_limits"):
+        monkeypatch.setattr(module, name, Mock(return_value={}))
+    monkeypatch.setattr(module.rust_rest_conformance, "run_response_conformance", Mock(return_value={}))
+    peer_phase.package._write_profile = Mock(side_effect=RuntimeError("synthetic-private"))
+    _, path = module.run_campaign()
+    retained = json.loads(path.read_text())
+    assert retained["status"] == "failed" and retained["teardown"] == "graceful"
+    assert retained["error"] == "Local friend-peer proof failed"
+    assert retained["friendPeerPhase"] == {"status": "failed", "teardown": [],
+                                          "primary": {"stage": "setup", "check": "profile", "role": "seeder"}}
+    assert "synthetic-private" not in path.read_text()
+
+
+@pytest.mark.parametrize("outcome", ["passed", "partial", "teardown", "http-and-teardown", "fault-and-cleanup"])
+def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monkeypatch, outcome):
+    module, package = peer_phase.module, peer_phase.package
+    package.API_KEY = "synthetic-private"
+    package._start_daemon = lambda *_: (Mock(poll=Mock(side_effect=[None, 0, 0])), io.StringIO())
+    package._write_transfer_payload = lambda path: {"path": path, "name": path.name}
+    shared = {"hash": "synthetic-private", "ed2kLink": "synthetic-private"}
+    monkeypatch.setattr(module.rust_local_ed2k, "publish_shared_tree",
+                        Mock(return_value={"sharedFiles": {"matched": shared}}))
+    monkeypatch.setattr(module.rust_local_ed2k, "ed2k_link_with_source", Mock(return_value="synthetic-private"))
+    monkeypatch.setattr(module, "validate_openapi_schema", Mock())
+    monkeypatch.setattr(module, "wait_until", lambda label, timeout, callback: callback())
+    if outcome == "fault-and-cleanup":
+        write_fault = module.friend_write_fault
+        removals = iter([True])
+
+        def fail_first_removal(database, *, enabled):
+            if not enabled and next(removals, False):
+                raise sqlite3.OperationalError("synthetic-private")
+            write_fault(database, enabled=enabled)
+
+        monkeypatch.setattr(module, "friend_write_fault", fail_first_removal)
+    else:
+        monkeypatch.setattr(module, "prove_friend_frontdoor", Mock(return_value={"failures": [{}, {}]}))
+    if outcome.endswith("teardown"):
+        def shutdown(base, process):
+            peer_phase.stopped.append(process)
+            if len(peer_phase.stopped) == 1:
+                raise RuntimeError(f"synthetic-private {tmp_path}")
+        package._shutdown_or_stop = shutdown
+
+    def storage(database, job_id):
+        if outcome == "partial" and database.parent.name == "leecher-two":
+            raise RuntimeError("synthetic-private")
+        temp = database.parent / "category-temp"
+        marker = str(module.uuid.UUID(int=1))
+        path = temp / f"{job_id}-{marker}"
+        path.mkdir(exist_ok=True)
+        return str(temp), str(path), marker, b"identity"
+
+    monkeypatch.setattr(module, "download_storage_snapshot", storage)
+    first, second, third = (str(2**53 + i) for i in range(1, 4))
+    searches = iter([first, second, None, third])
+    session = {"id": first, "criteria": {"minSizeBytes": "0", "maxSizeBytes": str(2**64 - 1)},
+               "resultCount": 0, "status": "stopped", "completedAt": None}
+    child = {"id": second, "query": "Edited synthetic criteria", "parentSearchId": None, "resultCount": 0}
+    deleted = False
+
+    def http_request(base, path, *, method, **kwargs):
+        nonlocal deleted
+        route = path.removeprefix("/api/v1/")
+        status, data = 200, {}
+        if route == "searches":
+            key = next(searches)
+            status = 201 if key else 404
+            data = {first: session, second: dict(child, parentSearchId=first), third: {"id": third}}.get(key)
+        elif route.endswith("/stop"):
+            return {"status": 204, "raw_json": None}
+        elif route == f"searches/{first}":
+            status, data = (404 if deleted else 200), session
+            deleted = method == "DELETE"
+        elif route == f"searches/{second}":
+            data = child
+        elif route.endswith("/results"):
+            data = []
+        elif route == "settings":
+            if outcome == "http-and-teardown":
+                return {"status": 503, "raw_json": {"private": f"{package.API_KEY} {tmp_path}"}}
+            data = {"effective": {"transfers": {"upload": {"baseSlots": 1, "elasticPercent": 0},
+                                                "uploadLimitBytesPerSecond": 8192}}}
+        elif route == "downloads":
+            status, data = 201, {"hash": shared["hash"], "id": "1"}
+        elif route in ("uploads", "upload-queue"):
+            data = [{"id": "1", "userHash": route, "requestedFileHash": shared["hash"],
+                     "uploadState": "uploading" if route == "uploads" else "queued"}]
+        elif route == "uploads/1":
+            data = {"userHash": "uploads"}
+        elif route == "uploads/1/operations/add-friend":
+            return {"status": 409, "raw_json": {"private": package.API_KEY}}
+        elif route.endswith("/sources"):
+            data = [{"id": "1", "userHash": "synthetic-private"}]
+        elif route == "downloads/1":
+            data = {"category": None}
+        return {"status": status, "raw_json": {"data": data}}
+
+    monkeypatch.setattr(module.rust_rest_conformance, "load_rest_smoke_module",
+                        lambda *_: SimpleNamespace(http_request=http_request))
+    if outcome == "passed":
+        report = peer_phase.run()
+        assert report["status"] == "passed" and report["provenRoutes"] == 6
+        assert report["sourcePreparationStorage"]["persistedAcrossReopen"]
+    else:
+        with pytest.raises(module.FriendPeerError) as failure:
+            peer_phase.run()
+        primary = {"partial": {"stage": "storage", "check": "allocation", "role": "leecher-two"},
+                   "http-and-teardown": {"stage": "transfer", "check": "upload-policy",
+                                         "role": "seeder", "httpStatus": 503, "expectedHttpStatus": 200},
+                   "fault-and-cleanup": {"stage": "uploads", "check": "add-friend-fault",
+                                         "role": "seeder", "httpStatus": 409, "expectedHttpStatus": 500}}.get(outcome)
+        teardown = [{"check": "shutdown", "role": "leecher-two"}] if outcome.endswith("teardown") else []
+        if outcome == "fault-and-cleanup":
+            teardown = [{"check": "remove-fault", "role": "seeder"}]
+            assert "expected 500" in peer_phase.report()["error"]
+        assert failure.value.evidence == {"status": "failed", "primary": primary, "teardown": teardown}
+        assert str(failure.value) == "Local friend-peer proof failed"
+    assert len(peer_phase.stopped) == len(peer_phase.report()["finalDatabases"]) == 3
 
 
 @pytest.mark.parametrize("initialization", ["pending", "initialized"])

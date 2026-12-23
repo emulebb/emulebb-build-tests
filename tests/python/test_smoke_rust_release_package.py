@@ -1263,8 +1263,23 @@ def test_transfer_payload_is_deterministic(tmp_path) -> None:
     assert (tmp_path / "first.bin").read_bytes() == (tmp_path / "second.bin").read_bytes()
 
 
+@pytest.fixture
+def transfer_clock(monkeypatch):
+    """Simulate a slow guest without sleeping or changing the real polling loop."""
+    now = 0
+
+    def sleep(_seconds):
+        nonlocal now
+        now += 30
+        assert now < 1800, "transfer guard did not expire"
+
+    monkeypatch.setattr(smoke.time, "sleep", sleep)
+    monkeypatch.setattr(smoke.time, "monotonic", lambda: now)
+    return smoke.time.monotonic
+
+
 @pytest.mark.parametrize("ownership", ["owned", "unowned"])
-def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, ownership) -> None:
+def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, ownership, transfer_clock) -> None:
     incoming = tmp_path / "incoming"
     incoming.mkdir()
     delivered = incoming / "payload.bin"
@@ -1277,6 +1292,9 @@ def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, o
     def completed_shared_file(_base_url, method, path, _api_key):
         requests.append((method, path))
         if path == "/api/v1/downloads/7":
+            if transfer_clock() < 150:
+                return {"id": "7", "hash": transfer_hash, "state": "downloading",
+                        "sizeBytes": delivered.stat().st_size, "progress": transfer_clock() / 150}
             return {"id": "7", "hash": transfer_hash, "state": "completed", "payloadVerified": True,
                     "completedAt": 100, "delivery": {"path": exact_delivery_path, "displayPath": str(delivered),
                                                         "state": "delivered", "ownership": ownership}}
@@ -1311,10 +1329,34 @@ def test_download_delivery_report_omits_temporary_paths(monkeypatch, tmp_path, o
     assert report["deliveredPathWithinIncoming"] is True
     assert report["sharedFileRegistered"] is True
     assert report["deliveryOwnership"] == ownership
-    assert requests == [("GET", "/api/v1/downloads/7"),
-                        ("GET", f"/api/v1/library/files/{transfer_hash}"),
-                        ("GET", f"/api/v1/library/files/{transfer_hash}/locations?limit=200")]
+    assert transfer_clock() == 150
+    assert requests == [("GET", "/api/v1/downloads/7")] * 6 + [
+        ("GET", f"/api/v1/library/files/{transfer_hash}"),
+        ("GET", f"/api/v1/library/files/{transfer_hash}/locations?limit=200")]
     assert str(tmp_path) not in json.dumps(report)
+
+
+@pytest.mark.parametrize("bad", [True, -1, 1.1, float("inf"), float("nan"), None, "1", {}])
+def test_download_progress_rejects_invalid_fractions_or_mismatched_payloads(bad):
+    progress = smoke.PayloadProgress(100)
+    row = {"hash": "a" * 32, "sizeBytes": 100, "progress": 0.25}
+    for change in ({"progress": bad}, {"progress": 0.009}, {"hash": "b" * 32}, {"sizeBytes": 101}):
+        smoke._observe_download_progress({**row, **change}, row["hash"], progress)
+    assert progress.high_water == {}
+
+
+def test_delivery_stalls_despite_activity_and_recovered_bytes(monkeypatch, tmp_path, transfer_clock):
+    def read(*args):
+        tick = transfer_clock() // 30
+        return {"id": "7", "hash": "a" * 32, "sizeBytes": 100, "state": "downloading",
+                "downloadRateBytesPerSecond": tick, "progress": (tick % 2) * 0.25}
+
+    monkeypatch.setattr(smoke, "request_json", read)
+    monkeypatch.setattr(smoke, "_download_page", lambda *args: [])
+    with pytest.raises(RuntimeError, match="Timed out"):
+        smoke._wait_for_download_delivery("unused", "7", "a" * 32,
+                                          incoming=tmp_path, expected_size=100, expected_sha256="b" * 64)
+    assert transfer_clock() == 180
 
 
 @pytest.mark.parametrize(
@@ -1464,6 +1506,66 @@ def test_verified_partial_reads_separate_detail_and_parts_resources(monkeypatch)
     result = smoke._wait_for_verified_partial("http://127.0.0.1:4711", "7", "a" * 32, 12)
     assert result["verifiedPartIndices"] == [0]
     assert paths == ["/api/v1/downloads/7", "/api/v1/downloads/7/parts?limit=200"]
+
+
+def test_slow_verified_partial_waits_for_verdict_beyond_initial_deadline(monkeypatch, transfer_clock):
+    detail = partial_details(verified=False, state="downloading", intent="started")
+    monkeypatch.setattr(smoke, "request_json", lambda *args: detail["download"])
+
+    def parts(*args):
+        first = detail["parts"][0]
+        first.update(presentBytes=min(8, transfer_clock() // 10), complete=transfer_clock() == 120)
+        return detail["parts"]
+
+    monkeypatch.setattr(smoke, "_download_page", parts)
+    result = smoke._wait_for_verified_partial("unused", "7", "a" * 32, 12)
+    assert transfer_clock() == 120
+    assert result == {"partsTotal": 2, "verifiedPartIndices": [0], "verifiedBytes": 8,
+                      "state": "downloading", "intent": "started"}
+
+
+@pytest.mark.parametrize("mode", ["stuck", "oscillating", "malformed", "stop", "missed", "failed"])
+def test_partial_guard_has_bounded_private_failure_evidence(monkeypatch, transfer_clock, mode):
+    detail = partial_details(verified=False, state="downloading", intent="started")
+    detail["download"].update(id="private-job", path="private-path", failure="private-message")
+    if mode == "missed":
+        detail["download"].update(state="completed", payloadVerified=True, completedAt=100)
+    if mode == "failed":
+        detail["download"]["state"] = "failed"
+    if mode == "malformed":
+        detail["download"]["state"] = "private-value"
+    monkeypatch.setattr(smoke, "request_json", lambda *args: detail["download"])
+
+    def parts(*args):
+        assert mode not in ("missed", "failed")
+        tick = transfer_clock() // 30
+        if mode == "oscillating":
+            detail["parts"][0]["presentBytes"] = tick % 2
+        if mode == "malformed":
+            detail["parts"][0]["presentBytes"] = (True, -1, 9, "1")[tick % 4]
+            detail["parts"][1]["presentBytes"] = tick % 4
+        if mode == "stop":
+            detail["parts"][0]["presentBytes"] = tick
+        return detail["parts"]
+
+    monkeypatch.setattr(smoke, "_download_page", parts)
+    terminal = mode in ("missed", "failed")
+    with pytest.raises(RuntimeError if terminal else smoke.WaitDeadlineExceeded) as caught:
+        smoke._wait_for_verified_partial("private-url", "private-job", "a" * 32, 12, stopped=mode == "stop")
+    info = caught.value.package_smoke_diagnostics
+    assert info["phase"] == ("verified-partial-stop" if mode == "stop" else "verified-partial")
+    assert info["reason"] == {"failed": "download-failed", "missed": "missed-checkpoint",
+                               "stop": "stop-timeout"}.get(mode, "stalled")
+    assert info["elapsedSeconds"] == transfer_clock() == (0 if terminal else 150 if mode == "oscillating" else 120)
+    assert info["partsTotal"] == (None if terminal else 2)
+    assert info["samples"] == (1 if terminal else transfer_clock() // 30)
+    if mode == "oscillating":
+        assert info["highWater"] == {"presentBytes": 1}
+        assert info["idleSeconds"] == 120
+    if mode == "malformed":
+        assert info["state"] == "unknown" and info["highWater"] == {}
+    assert "private" not in str(caught.value) + json.dumps(info)
+    assert len(json.dumps(info)) < 400
 
 
 @pytest.mark.parametrize("completed,complete", [(8, False), (7, True), (True, True)])
@@ -1898,12 +2000,15 @@ def test_parallel_source_shutdown_preserves_first_failure_before_fallback(tmp_pa
     assert "pre-cleanup source" not in report_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash", "failed"])
-def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash", "failed", "slow", "oscillating",
+                                     "paced-batch"])
+def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
+    tmp_path, monkeypatch, outcome, transfer_clock,
+):
     from emule_test_harness import rust_shared_library_io
-    monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", 3)
+    count = 16 if outcome == "paced-batch" else 3
+    monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", count)
     monkeypatch.setattr(smoke, "PARALLEL_PAYLOAD_BYTES", 1024)
-    monkeypatch.setattr(smoke.time, "sleep", lambda *_: None)
     class Sampler:
         def __init__(self, *args):
             self.samples = 0
@@ -1928,7 +2033,7 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
             return job
         if path == "/api/v1/snapshot":
             snapshot_calls.append(path)
-            return {"downloads": {"unfinished": 0, "completed": 1 if len(snapshot_calls) == 1 else 4}}
+            return {"downloads": {"unfinished": 0, "completed": 1 if len(snapshot_calls) == 1 else count + 1}}
         if path == "/api/v1/app" and outcome == "timeout":
             return {}
         if path == "/api/v1/downloads/3" and outcome == "failed":
@@ -1939,7 +2044,7 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
             # completion loop must not manufacture evidence of this peak.
             active = 2 if len(starts) == 2 and not page_calls else 0
             return {"stats": {"downloadResources": {"active": active, "preparing": 0, "waiting": 0,
-                "concurrency": {"mode": "fixed", "configuredLimit": 3, "target": 3, "burstActive": 0},
+                "concurrency": {"mode": "fixed", "configuredLimit": count, "target": count, "burstActive": 0},
                 "residentMemory": {"usedBytes": 1024, "softTargetBytes": 64 * 1024 * 1024,
                                    "limitBytes": 128 * 1024 * 1024}}}}
         raise AssertionError(path)
@@ -1947,6 +2052,22 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         page_calls.append(True)
         if outcome == "failed":
             return [{**job, "state": "failed" if job["id"] == "3" else "downloading"} for job in sequence]
+        if outcome == "paced-batch":
+            # A slow guest may serialize all 16 transfers after initial overlap.
+            # Only the next completed payload advances the high-water marks.
+            done = transfer_clock() // 90
+            return [{**job, "state": "completed" if i < done else "downloading",
+                     "sizeBytes": 1024, "progress": 1 if i < done else 0} for i, job in enumerate(sequence)]
+        if outcome in ("slow", "oscillating"):
+            tick = transfer_clock() // 30
+            if outcome == "slow" and tick >= 6:
+                return [{**job, "state": "completed"} for job in sequence]
+            # Regressions in one row must neither mask nor manufacture another row's progress.
+            fractions = [0.75, 0.25 if tick % 2 else 0, 0.25 if tick % 2 else 0]
+            if outcome == "slow" and tick >= 4:
+                fractions = [0, 0.5, 0]
+            return [{**job, "state": "downloading", "sizeBytes": 1024, "progress": fraction}
+                    for job, fraction in zip(sequence, fractions, strict=True)]
         return [{**job, "state": "downloading" if len(page_calls) == 1 else "completed"} for job in sequence]
     starts = []
     def start(url, job_id, attempts, *, api_key):
@@ -1959,7 +2080,7 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
     monkeypatch.setattr(smoke, "_start_parallel_job", start)
     monkeypatch.setattr(smoke, "_wait_for_download_delivery", lambda url, job_id, *args, **kwargs: {"id": job_id})
     arguments = dict(sources=[
-        {"url": f"http://127.0.0.1:{port}", "port": port, "process": object()} for port in (24001, 24002, 24003)],
+        {"url": f"http://127.0.0.1:{port}", "port": port, "process": object()} for port in range(24001, 24001 + count)],
         leecher_base_url="http://127.0.0.1:24000", p2p_ip="127.0.0.1", incoming=tmp_path / "incoming",
         leecher_process=object())
     if outcome == "failed":
@@ -2022,13 +2143,24 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         assert all(fixture["expectedEd2kHash"] == fixture["publishedEd2kHash"]
                    for fixture in diagnostic["sourceFixtures"])
         return
+    if outcome == "oscillating":
+        with pytest.raises(smoke.WaitDeadlineExceeded):
+            smoke._parallel_download_jobs(tmp_path, **arguments)
+        assert transfer_clock() == 180
+        return
     result = smoke._parallel_download_jobs(tmp_path, **arguments)
+    assert result["completionIdleTimeoutSeconds"] == 120.0
+    if outcome == "paced-batch":
+        assert transfer_clock() == 1440 and len(result["deliveries"]) == 16
+        return
+    if outcome == "slow":
+        assert transfer_clock() == 180 and len(result["deliveries"]) == 3
+        return
     assert len(page_calls) == 2
     assert result["admissionResourceSamples"] == 4
     assert result["resourceSamples"] == 6
     assert result["sampledPeaks"]["chargedActive"] == 2
     assert result["readRetries"] == 0 and result["readRequests"] == 9
-    assert result["completionTimeoutSeconds"] == 120.0 + 3 * 1024 / (64 * 1024)
     assert starts == [("start", "2"), ("start", "3"), ("start", "4")]
     assert len(result["deliveries"]) == 3 and result["controlRetries"] == 0
 
