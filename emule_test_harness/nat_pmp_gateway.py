@@ -31,6 +31,7 @@ class MappingOperation:
     opcode: int
     internal_port: int
     action: str
+    elapsed_seconds: float
 
 
 class NatPmpGateway:
@@ -88,7 +89,7 @@ class NatPmpGateway:
         expired = [key for key, grant in self._grants.items() if grant.expires_at <= now]
         for opcode, internal in expired:
             del self._grants[opcode, internal]
-            self._events.append(MappingOperation(opcode, internal, "expire"))
+            self._events.append(MappingOperation(opcode, internal, "expire", now - self._started))
 
     def reply(self, request: bytes) -> bytes | None:
         """Apply one request and return the exact NAT-PMP response to send."""
@@ -125,7 +126,7 @@ class NatPmpGateway:
                 granted = min(lifetime, self.lease_seconds)
                 action = "renew" if key in self._grants else "grant"
                 self._grants[key] = Grant(external, now + granted)
-            self._events.append(MappingOperation(opcode, internal, action))
+            self._events.append(MappingOperation(opcode, internal, action, now - self._started))
         return _RESPONSE_HEADER.pack(0, opcode | 128, status, epoch) + _MAPPING_REPLY.pack(
             internal, external, granted,
         )

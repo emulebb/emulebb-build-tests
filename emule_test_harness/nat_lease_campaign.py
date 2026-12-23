@@ -20,6 +20,9 @@ from .rust_upload_soak import free_lan_port, free_lan_port_with_udp_offset, free
 from .vm_guest_profiles import http_json, wait_until
 
 LOOPBACK = "127.0.0.1"
+# The second native client can use source port 5351. Keep the router
+# distinct from the daemon so replies cannot land on the router itself.
+GATEWAY = "127.0.0.2"
 EXTERNAL_ADDRESS = "203.0.113.9"
 
 
@@ -95,7 +98,7 @@ def qualify(rust_repo: Path) -> Path:
     try:
         with ExitStack() as resources:
             daemon_log = resources.enter_context((directory / "daemon.log").open("w", encoding="utf-8"))
-            resources.enter_context(gateway.serve((LOOPBACK, SERVICE_PORT), client=LOOPBACK))
+            resources.enter_context(gateway.serve((GATEWAY, SERVICE_PORT), client=LOOPBACK))
             # Keep this port owned without accepting eD2K login or contacting a public server.
             server = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
             server.bind((LOOPBACK, 0))
@@ -112,7 +115,7 @@ def qualify(rust_repo: Path) -> Path:
                     "network.nat.enabled": True,
                     "network.nat.requireInitialMapping": True,
                     "network.nat.backendOrder": [PCP_BACKEND],
-                    "network.nat.pcpServerIp": LOOPBACK,
+                    "network.nat.pcpServerIp": GATEWAY,
                     "security.obfuscationEnabled": False,
                     "security.vpnGuard.mode": "off",
                     "sharing.scanOnStartup": False,
@@ -191,6 +194,17 @@ def qualify(rust_repo: Path) -> Path:
             gateway.refuse_nonzero_requests(False)
             wait_until("UDP recovered alongside TCP", 40, lambda: advertised(mapped))
             expect_peer("udpRecoveredHelloPorts", mapped)
+            _, events = gateway.snapshot()
+            udp_events = [
+                event for event in events[len(prior_events):]
+                if (event.opcode, event.internal_port) == udp_key
+            ]
+            if [event.action for event in udp_events[:3]] != ["refuse", "expire", "grant"]:
+                raise AssertionError("TCP refresh triggered unexpected UDP traffic during cooldown")
+            retry = udp_events[2].elapsed_seconds - udp_events[0].elapsed_seconds
+            result["udpRetrySeconds"] = retry
+            if retry < 30:
+                raise AssertionError(f"Previously working UDP retried early after {retry:.3f} seconds")
 
             api("/app/shutdown", body={"confirmShutdown": True})
             if process.wait(timeout=20) != 0:

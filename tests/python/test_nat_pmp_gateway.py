@@ -59,6 +59,8 @@ def test_udp_renewal_refusal_preserves_deadline_and_independent_tcp_renewals():
     assert renewed[tcp].expires_at > initial[tcp].expires_at
     now = 6.0
     assert gateway.snapshot()[0] == {tcp: renewed[tcp]}
+    assert [(event.action, event.elapsed_seconds) for event in gateway.snapshot()[1]
+            if event.opcode == UDP_MAPPING] == [("grant", 0.0), ("refuse", 3.0), ("expire", 6.0)]
     gateway.refuse_nonzero_requests(True, opcode=TCP_MAPPING)
     gateway.refuse_nonzero_requests(False, opcode=UDP_MAPPING)
     gateway.reply(mapping_request(*udp, 3600))
