@@ -26,6 +26,7 @@ from emule_test_harness.paths import get_required_emule_workspace_root, get_work
 from emule_test_harness.rust_local_ed2k import file_sha256  # noqa: E402
 from emule_test_harness.vm_lab_inventory import legacy_proof, load_inventory, run_directory, workload_volume  # noqa: E402
 from emule_test_harness.windows_x86_replay_media import GUEST_TOOLS, load_iso_writer  # noqa: E402
+from emule_test_harness.windows_x86_replay_receipt import failure_stage  # noqa: E402
 
 
 def pinned_bundle(repo: Path, revision: str, destination: Path, *, ref: str = "HEAD", log=None) -> None:
@@ -311,6 +312,11 @@ def qualify(args, package: Path, rust_repo: Path, report: Path, operator: dict, 
         kit.rmdir()
         if local_run is not None:
             local_run.rmdir()
+    if status or readback:
+        # WHY: the runner deletes its temporary report. Retain only a fixed stage and exit codes.
+        stage = "replay-driver" if status else failure_stage(report / "readback")
+        print(f"Windows x86 failure stage={stage} replayExit={status} readbackExit={readback}",
+              file=sys.stderr, flush=True)
     return status or readback
 
 

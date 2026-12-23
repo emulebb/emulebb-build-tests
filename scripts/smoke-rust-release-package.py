@@ -46,6 +46,7 @@ from emule_test_harness.build_provenance import require_clean_git_source  # noqa
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     ed2k_link_with_source,
     file_sha256,
+    PayloadProgress,
     publish_shared_tree,
     require_download_id,
     RustRestFailure,
@@ -365,22 +366,75 @@ def _write_transfer_payload(path: Path, size_bytes: int = TRANSFER_SIZE_BYTES, *
     }
 
 
-def _read_partial_snapshot(base_url: str, download_id: str, expected_hash: str, expected_size: int) -> dict | None:
+def _read_partial_snapshot(base_url: str, download_id: str, expected_hash: str, expected_size: int,
+                           *, observation: dict | None = None) -> dict | None:
     """Read the fixed two-part smoke fixture through separate bounded resources."""
     download = request_json(base_url, "GET", f"/api/v1/downloads/{download_id}", API_KEY)
+    if observation is not None:
+        if (download.get("id") != download_id or download.get("hash") != expected_hash
+                or type(download.get("sizeBytes")) is not int or download["sizeBytes"] != expected_size):
+            raise RuntimeError("Packaged partial download identity changed")
+        state = download.get("state")
+        if state not in ("queued", "waiting-metadata", "downloading", "stopping", "stopped",
+                         "verifying", "delivering", "completed", "removing", "failed"):
+            state = "unknown"
+        observation.update(state=state, partsTotal=None, presentBytes=None, verifiedBytes=None)
+        # WHY: completion can retire the part rows. Report a missed checkpoint
+        # from the admitted job itself before trying to read its part inventory.
+        if state == "failed":
+            observation["reason"] = "download-failed"
+            return None
+        if state == "completed" or download.get("payloadVerified") is True or download.get("completedAt") is not None:
+            observation["reason"] = "missed-checkpoint"
+            return None
     parts = _download_page(base_url, f"/api/v1/downloads/{download_id}/parts?limit=200")
-    return _partial_snapshot({"download": download, "parts": parts}, download_id=download_id,
-                             expected_hash=expected_hash, expected_size=expected_size)
+    snapshot = _partial_snapshot({"download": download, "parts": parts}, download_id=download_id,
+                                 expected_hash=expected_hash, expected_size=expected_size)
+    if observation is not None:
+        observation["partsTotal"] = len(parts)
+        if all(type(part.get("presentBytes")) is int and 0 <= part["presentBytes"] <= part["sizeBytes"]
+               and type(part.get("complete")) is bool and part.get("corrupted") is False for part in parts):
+            observation.update(
+                presentBytes=sum(part["presentBytes"] for part in parts),
+                verifiedBytes=sum(part["sizeBytes"] for part in parts
+                                  if part.get("complete") is True and part["presentBytes"] == part["sizeBytes"]),
+            )
+    return snapshot
 
 
 def _wait_for_verified_partial(base_url: str, download_id: str, expected_hash: str,
                                expected_size: int, *, stopped: bool = False) -> dict:
+    progress = PayloadProgress(expected_size)
+    observation = {"phase": "verified-partial-stop" if stopped else "verified-partial",
+                   "state": "unavailable", "samples": 0}
+
     def probe():
-        snapshot = _read_partial_snapshot(base_url, download_id, expected_hash, expected_size)
+        snapshot = _read_partial_snapshot(base_url, download_id, expected_hash, expected_size, observation=observation)
+        observation["samples"] += 1
+        if "reason" in observation:
+            raise RuntimeError("Packaged download cannot reach a partial checkpoint")
+        progress.observe(observation)
         return snapshot if snapshot and (not stopped or (snapshot["intent"] == "stopped"
                                               and snapshot["state"] == "stopped")) else None
-    return wait_for(probe, timeout_seconds=90.0, interval_seconds=0.1,
-                    description="packaged verified partial download" + (" stop" if stopped else ""))
+
+    # WHY: a slow guest can still be filling its first part after 90 seconds.
+    # Progress buys another idle window, but must never delay a requested stop.
+    try:
+        return wait_for(probe, timeout_seconds=90.0, interval_seconds=0.1,
+                        description="packaged verified partial download" + (" stop" if stopped else ""),
+                        retry_exceptions=(OSError, RustRestFailure),
+                        extend_seconds=None if stopped else progress.credited_seconds)
+    except (RuntimeError, ValueError) as error:
+        elapsed = time.monotonic() - progress.started
+        timed_out = isinstance(error, WaitDeadlineExceeded)
+        reason = "stop-timeout" if stopped else "stalled"
+        observation.setdefault("reason", reason if timed_out else "invalid-probe")
+        observation.update(elapsedSeconds=round(elapsed, 3), idleSeconds=round(elapsed - progress.credited_seconds(), 3),
+                           highWater=progress.high_water)
+        failure = (WaitDeadlineExceeded if timed_out else RuntimeError)(
+            "Packaged partial checkpoint failed: " + json.dumps(observation, sort_keys=True))
+        failure.package_smoke_diagnostics = observation
+        raise failure from None
 
 
 def _app_metadata(app: dict, expected_identity: dict[str, str] | None = None) -> dict:
@@ -424,6 +478,16 @@ def _resolved_delivery_path(path: str | Path) -> Path:
     return resolved
 
 
+def _observe_download_progress(download: dict, expected_hash: str, progress: PayloadProgress) -> None:
+    """Credit whole payload bytes from a matching detail or list row's bounded fraction."""
+    fraction = download.get("progress")
+    if (download.get("state") != "failed" and download.get("hash") == expected_hash
+            and type(download.get("sizeBytes")) is int
+            and download["sizeBytes"] == progress.size
+            and type(fraction) in (float, int) and 0 <= fraction <= 1):
+        progress.observe({"presentBytes": int(fraction * progress.size)})
+
+
 def _wait_for_download_delivery(
     base_url: str,
     download_id: str,
@@ -433,7 +497,8 @@ def _wait_for_download_delivery(
     expected_size: int,
     expected_sha256: str,
 ) -> dict[str, object]:
-    observations: list[dict[str, object]] = []
+    progress = PayloadProgress(expected_size)
+    observations: deque = deque(maxlen=20)
 
     last_observation: dict[str, object] = {}
 
@@ -447,6 +512,7 @@ def _wait_for_download_delivery(
                                 completedAt=download.get("completedAt"), delivery=delivery)
         if (download.get("id") != download_id or download.get("hash") != expected_hash):
             raise RuntimeError("Packaged download identity changed before delivery")
+        _observe_download_progress(download, expected_hash, progress)
         if (download.get("state") != "completed" or download.get("payloadVerified") is not True
                 or not isinstance(download.get("completedAt"), int)
                 or not isinstance(delivery, dict) or delivery.get("state") != "delivered"
@@ -507,13 +573,14 @@ def _wait_for_download_delivery(
             "deliveredPathWithinIncoming": True,
             "deliveredSha256": delivered_sha256,
             "deliveryOwnership": delivery["ownership"],
-            "observations": observations[-20:],
+            "observations": list(observations),
         }
 
     try:
         return wait_for(
             probe,
             timeout_seconds=120.0,
+            extend_seconds=progress.credited_seconds,
             interval_seconds=0.5,
             description=f"packaged local download {download_id} delivery",
         )
@@ -1027,6 +1094,8 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         raise
     admission_samples = samples
     completion_started = time.monotonic()
+    payloads = {job_id: PayloadProgress(int(payload["sizeBytes"]), started=completion_started)
+                for job_id, (_, payload) in jobs.items()}
     progress_history = deque(maxlen=8)
     latest_progress: dict = {}
 
@@ -1049,13 +1118,16 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         failed = [job_id for job_id in jobs if rows.get(job_id, {}).get("state") == "failed"]
         if failed:
             raise RuntimeError(f"A parallel download entered failed state (jobs {', '.join(failed)})")
+        for job_id, (file_hash, _) in jobs.items():
+            _observe_download_progress(rows.get(job_id, {}), file_hash, payloads[job_id])
         return True if all(rows.get(job_id, {}).get("state") == "completed" for job_id in jobs) else None
 
-    # WHY: admission can reduce overlap. Budget the fixture's paced payloads
-    # even serially; this is a hang guard, not a product response-time promise.
-    completion_timeout = 120.0 + sum(int(payload["sizeBytes"]) for _, payload in jobs.values()) / PARALLEL_UPLOAD_LIMIT_BYTES_PER_SECOND
+    # WHY: jobs can run serially. Use the latest real advance across the batch
+    # without stacking concurrent credits or crediting another job's regression.
+    completion_idle_timeout = 120.0
     try:
-        wait_for(completed, timeout_seconds=completion_timeout, interval_seconds=0.5,
+        wait_for(completed, timeout_seconds=completion_idle_timeout, interval_seconds=0.5,
+                 extend_seconds=lambda: max(p.credited_seconds() for p in payloads.values()),
                  description="parallel package transfers", retry_exceptions=())
     except Exception as error:
         app_probe = None
@@ -1131,7 +1203,7 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "controlRetries": len(control_attempts) - len(jobs), "controlAttempts": control_attempts,
             "readRequests": len(read_attempts), "readAttempts": read_attempts,
             "readRetries": sum("retryDelaySeconds" in attempt for attempt in read_attempts),
-            "completionTimeoutSeconds": completion_timeout,
+            "completionIdleTimeoutSeconds": completion_idle_timeout,
             "deliveries": deliveries, "resourceSamples": samples,
             **({"fixturePreparationSeconds": {key: round(value, 3) for key, value in stage_seconds.items()}}
                if measure_fixture_stages else {}),
@@ -1485,6 +1557,9 @@ def _smoke_binary(
         }
     except Exception as error:
         failure = error
+        if getattr(error, "package_smoke_diagnostics", {}).get("phase") in ("verified-partial", "verified-partial-stop"):
+            # The checkpoint already carries a closed projection. Keep raw logs out of its traceback.
+            raise
         # Preserve bounded diagnostics before temporary profiles are removed.
         # REST operation errors can contain less context than the daemon logs.
         for name, base_url, log_path in (
