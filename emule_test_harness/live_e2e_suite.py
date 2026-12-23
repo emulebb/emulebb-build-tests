@@ -122,6 +122,7 @@ DEFAULT_GODZILLA_ADVERSE_KILL_WARMUP_SECONDS = 45.0
 DEFAULT_GODZILLA_ADVERSE_RECOVERY_TIMEOUT_SECONDS = 300.0
 NATIVE_ED2K_FILE_METADATA_SUITE = "native-ed2k-file-metadata"
 NATIVE_ED2K_LEGACY_OFFERS_SUITE = "native-ed2k-legacy-offers"
+NATIVE_ED2K_UNLIMITED_OFFERS_SUITE = "native-ed2k-unlimited-offers"
 NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
 ED2K_SERVER_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
@@ -129,6 +130,7 @@ ED2K_SERVER_EXE_SUITE_NAMES = {
     "multi-client-p2p-matrix",
     NATIVE_ED2K_FILE_METADATA_SUITE,
     NATIVE_ED2K_LEGACY_OFFERS_SUITE,
+    NATIVE_ED2K_UNLIMITED_OFFERS_SUITE,
     NATIVE_ED2K_BUDDY_CALLBACK_SUITE,
     "godzilla-local-swarm",
     "local-ed2k-search-soak",
@@ -224,6 +226,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "multi-client-p2p-matrix",
         NATIVE_ED2K_FILE_METADATA_SUITE,
         NATIVE_ED2K_LEGACY_OFFERS_SUITE,
+        NATIVE_ED2K_UNLIMITED_OFFERS_SUITE,
         NATIVE_ED2K_BUDDY_CALLBACK_SUITE,
         "package-helper-integration",
         "preference-ui",
@@ -340,6 +343,13 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name=NATIVE_ED2K_LEGACY_OFFERS_SUITE,
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name=NATIVE_ED2K_UNLIMITED_OFFERS_SUITE,
         script_name="deterministic-two-client-transfer.py",
         category="protocol",
         network_scope="lan",
@@ -1374,6 +1384,8 @@ def build_suite_command(
         command.extend(["--protocol-case", "obfuscated-preferred"])
     if spec.name == NATIVE_ED2K_LEGACY_OFFERS_SUITE:
         command.extend(["--client2-identity", "stock_emule", "--verify-legacy-offer-budget"])
+    if spec.name == NATIVE_ED2K_UNLIMITED_OFFERS_SUITE:
+        command.extend(["--client2-identity", "stock_emule", "--verify-unlimited-offers"])
     if spec.name == NATIVE_ED2K_BUDDY_CALLBACK_SUITE:
         command.extend([
             "--protocol-case", "plain-server-plain-clients",

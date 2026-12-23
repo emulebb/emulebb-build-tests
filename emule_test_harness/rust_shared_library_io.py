@@ -30,6 +30,7 @@ from typing import Callable, TypedDict
 from . import (
     armv7_resource_admission,
     diagnostic_logs,
+    ed2k_file_observer,
     ed2k_server as ed2k_harness,
     kad_nodes,
     native_slot_recycle,
@@ -2828,6 +2829,29 @@ def run_lan_startup_campaign(
     return report_path, report
 
 
+def observe_offerfiles_scale_sample(
+    client: RestClient, observer: ed2k_file_observer.Ed2kFileObserver,
+) -> dict[str, object]:
+    """Independently search one file from the second REST page after publication."""
+    rows = rust_rest_contract.iter_library_files(
+        lambda path: client.request("GET", path), view="shared", sort="displayName",
+        limit=OFFERFILES_SCALE_BATCH_MAX,
+    )
+    # Library order and server publication priority are independent.
+    row = next(islice(rows, OFFERFILES_SCALE_BATCH_MAX, None), None)
+    if row is None:
+        raise RuntimeError("Missing second library page for the OFFERFILES sample")
+    observed = observer.observe(row["hash"], row["sizeBytes"])
+    return {
+        "libraryPosition": OFFERFILES_SCALE_BATCH_MAX + 1,
+        "hash": row["hash"],
+        "sizeBytes": row["sizeBytes"],
+        "indexed": observed["indexed"],
+        "sources": observed["sources"],
+        "searchSources": observed["search_sources"],
+    }
+
+
 def _offerfiles_scale_policy_acceptance(
     server_status: dict[str, object], *, expected_files: int
 ) -> dict[str, object]:
@@ -3231,6 +3255,12 @@ def run_offerfiles_scale_campaign(
         report["completionEpoch"] = completion
         if not completion_acceptance["ok"]:
             raise RuntimeError("OFFERFILES completion epoch failed acceptance")
+        sample = observe_offerfiles_scale_sample(
+            client, ed2k_file_observer.Ed2kFileObserver(server.ed2k_host, server.ed2k_port),
+        )
+        completion["reader"] = sample
+        if sample["indexed"] is not True:
+            raise RuntimeError("Independent reader did not find the OFFERFILES sample")
         completion_shutdown = stop_daemon(process, client)
         process = None
         client = None

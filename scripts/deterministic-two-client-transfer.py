@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +88,8 @@ LEGACY_OFFER_CATALOG_COUNT = 1_000
 LEGACY_OFFER_BATCH_COUNTS = [200, 150]
 LEGACY_OFFER_SOFT_LIMIT = sum(LEGACY_OFFER_BATCH_COUNTS)
 LEGACY_OFFER_QUIET_SECONDS = 62.0
+UNLIMITED_OFFER_CATALOG_COUNT = 201
+UNLIMITED_OFFER_DEADLINE_SECONDS = 70.0
 NATIVE_BROWSE_MAX_BUCKETS = 271
 NATIVE_BROWSE_FILES_PER_BUCKET = 369
 NATIVE_BROWSE_READY_SECONDS = 900
@@ -280,6 +283,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--native-reverse-browse-buckets", type=int, default=0)
     parser.add_argument("--verify-offerfiles-v1-stock-fallback", action="store_true")
     parser.add_argument("--verify-legacy-offer-budget", action="store_true")
+    parser.add_argument("--verify-unlimited-offers", action="store_true")
     parser.add_argument("--verify-rust-wire-identity", choices=("emulebbRust", "stockEmule072a"))
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
@@ -316,6 +320,13 @@ def validate_args(args: argparse.Namespace) -> None:
         or args.verify_legacy_offer_budget
     ):
         raise ValueError("Rust wire identity proof requires a stock full-link transfer with an explicit local server.")
+
+    if args.verify_unlimited_offers and (
+        args.verify_legacy_offer_budget or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_rust_wire_identity or args.transfer_scenario != FULL_METADATA_LINK
+        or args.client2_identity != "stock_emule"
+    ):
+        raise ValueError("Unlimited offers require a separate stock full-link session with v1 disabled.")
 
     if args.verify_legacy_offer_budget and (
         args.verify_offerfiles_v1_stock_fallback
@@ -470,11 +481,12 @@ def rust_diagnostics_child_env(diagnostics_dir: Path) -> dict[str, str]:
 
 
 def prepare_legacy_offer_catalog(
-    root: Path, base_url: str, api_key: str, timeout_seconds: float
+    root: Path, base_url: str, api_key: str, timeout_seconds: float,
+    *, count: int = LEGACY_OFFER_CATALOG_COUNT,
 ) -> None:
     """Hydrate the complete synthetic catalog before the first server login."""
     root.mkdir()
-    for index in range(LEGACY_OFFER_CATALOG_COUNT):
+    for index in range(count):
         (root / f"sample-{index:04}.bin").write_bytes(index.to_bytes(4, "little"))
     rust_local_ed2k.request_json(
         base_url, "POST", "/api/v1/library/roots", api_key,
@@ -486,9 +498,9 @@ def prepare_legacy_offer_catalog(
             base_url, "GET", "/api/v1/library/files?view=shared&limit=1&countTotal=true", api_key,
         )
         total = response["meta"]["total"]
-        if total > LEGACY_OFFER_CATALOG_COUNT:
+        if total > count:
             raise RuntimeError(f"Legacy offer catalog has unexpected additional shares: {total}")
-        return total if total == LEGACY_OFFER_CATALOG_COUNT else None
+        return total if total == count else None
 
     rust_local_ed2k.wait_for(
         catalog_ready, timeout_seconds=timeout_seconds, interval_seconds=0.25,
@@ -507,6 +519,95 @@ def legacy_offer_packet_counts(records, server_endpoint: str) -> list[int]:
         and packet["remote_addr"] == server_endpoint
         and packet["opcode"] == ed2k_wire.OP_OFFERFILES
     ]
+
+
+def require_unlimited_offer_packets(packets, catalog: set[str], evidence: dict) -> str:
+    """Join the second offer to the one offline hash absent from the first packet."""
+    offers = [packet for packet in packets if packet["opcode"] == ed2k_wire.OP_OFFERFILES]
+    batches = [
+        [row["fileHash"] for row in ed2k_wire.decode_offer_files(bytes.fromhex(packet["payload_hex"]))]
+        for packet in offers
+    ]
+    counts = [len(batch) for batch in batches]
+    logins = sum(packet["opcode"] == ed2k_wire.OP_LOGINREQUEST for packet in packets)
+    evidence.update(packetCounts=counts, loginCount=logins)
+    if logins != 1 or counts != [200, 1]:
+        raise RuntimeError(f"Expected one login and OFFERFILES [200, 1], observed logins={logins}, batches={counts}")
+    remainder = catalog - set(batches[0])
+    if len(catalog) != UNLIMITED_OFFER_CATALOG_COUNT or remainder != set(batches[1]):
+        raise RuntimeError("Second OFFERFILES did not publish the unique remaining catalog hash")
+    first, second = (datetime.fromisoformat(packet["ts_utc"]) for packet in offers)
+    interval = (second - first).total_seconds()
+    evidence["intervalSeconds"] = interval
+    if not 59 <= interval <= UNLIMITED_OFFER_DEADLINE_SECONDS:
+        raise RuntimeError(f"Expected a 60-second classic OFFERFILES interval, observed {interval}s")
+    return batches[1][0]
+
+
+def observe_unlimited_offers(
+    *, evidence: dict, catalog: set[str], base_url: str, api_key: str,
+    server_control: ed2k_server.Ed2kServerControl, file_observer: ed2k_file_observer.Ed2kFileObserver,
+    diagnostics_dir: Path, process_id: int, timeout_seconds: float,
+) -> None:
+    """Prove unlimited classic publication in one real session, retaining partial failure evidence."""
+    policy = server_control.stats()["data"]
+    evidence.update(catalogFiles=len(catalog), softLimit=policy["soft_limit_files"], v1=policy["offerfiles_v1"])
+    if evidence["softLimit"] != 0 or evidence["v1"] is not False:
+        raise RuntimeError("Unlimited offers require server soft_limit_files=0 and offerfiles_v1=false")
+
+    def snapshot(indexed: int) -> dict:
+        status = rust_local_ed2k.request_json(base_url, "GET", "/api/v1/status", api_key)
+        diagnostics = rust_local_ed2k.request_json(base_url, "GET", "/api/v1/diagnostics", api_key)
+        current = status["servers"]["currentServer"]
+        return {
+            "serverIndexedFiles": indexed, "mode": current["offerFilesMode"],
+            "published": current["offerFilesPublishedEntries"], "pending": current["offerFilesPendingEntries"],
+            "diagnostics": diagnostics["ed2kPublish"],
+        }
+
+    def indexed_count() -> int:
+        return int(server_control.wait_for_client(CLIENT01.nick, 5.0)["shared_files"])
+
+    initial = server_control.wait_for_client_shared_files(CLIENT01.nick, 200, min(timeout_seconds, 30.0))
+    evidence["initial"] = snapshot(int(initial["shared_files"]))
+    if evidence["initial"]["serverIndexedFiles"] != 200:
+        raise RuntimeError("Expected 200 indexed files before the first classic tick")
+
+    # Stop at the first missed tick so a stalled 200-file session retains its actual progress.
+    deadline = time.monotonic() + min(timeout_seconds, UNLIMITED_OFFER_DEADLINE_SECONDS)
+    indexed = 200
+    while indexed == 200 and time.monotonic() < deadline:
+        time.sleep(1.0)
+        indexed = indexed_count()
+    evidence["nextTick"] = snapshot(indexed)
+    if indexed == len(catalog):
+        time.sleep(LEGACY_OFFER_QUIET_SECONDS)
+        evidence["quietSeconds"] = LEGACY_OFFER_QUIET_SECONDS
+        evidence["afterQuietTick"] = snapshot(indexed_count())
+    capture = converged_live_wire.load_current_diag_capture(
+        diagnostics_dir, side="rust", process_id=process_id, allow_incomplete_active_tail=True,
+    )
+    endpoint = f"{file_observer.host}:{file_observer.port}"
+    if indexed != len(catalog):
+        evidence["packetCounts"] = legacy_offer_packet_counts(capture.records, endpoint)
+        raise RuntimeError(
+            f"Unlimited OFFERFILES indexed {indexed} of {len(catalog)} after one tick, "
+            f"batches={evidence['packetCounts']} client published={evidence['nextTick']['published']} "
+            f"pending={evidence['nextTick']['pending']}"
+        )
+    packets = [
+        packet for packet in ed2k_tcp_packet_views(capture.records)
+        if packet["direction"] == "send" and packet["flow"] == "server" and packet["remote_addr"] == endpoint
+    ]
+    final = evidence["afterQuietTick"]
+    tail_hash = require_unlimited_offer_packets(packets, catalog, evidence)
+    observation = file_observer.observe(tail_hash, 4)
+    evidence["tailSearch"] = observation
+    if observation["indexed"] is not True:
+        raise RuntimeError("Exact-hash search did not find the second OFFERFILES batch")
+    if (final["serverIndexedFiles"] != len(catalog) or final["mode"] != "legacy"
+            or final["published"] != len(catalog) or final["pending"] != 0):
+        raise RuntimeError("Unlimited legacy OFFERFILES failed to settle at 201 published, 0 pending")
 
 
 def observe_legacy_offer_budget(
@@ -4542,14 +4643,17 @@ def main(argv: list[str] | None = None) -> int:
             windows_client_address=server_connect_address,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
-            allow_historical=args.client2_identity == "stock_emule",
+            allow_historical=args.client2_identity == "stock_emule" and not args.verify_unlimited_offers,
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
                 else not native_sx2_callback
             ),
             offerfiles_v1=args.verify_offerfiles_v1_stock_fallback,
-            soft_limit_files=LEGACY_OFFER_SOFT_LIMIT if args.verify_legacy_offer_budget else 5_000,
+            soft_limit_files=(
+                0 if args.verify_unlimited_offers
+                else LEGACY_OFFER_SOFT_LIMIT if args.verify_legacy_offer_budget else 5_000
+            ),
             server_udp=(
                 protocol_case.server_udp if protocol_case is not None else True
             ),
@@ -5598,12 +5702,26 @@ def main(argv: list[str] | None = None) -> int:
             args.api_key,
             args.rest_ready_timeout_seconds,
         )
-        if args.verify_legacy_offer_budget:
+        if args.verify_legacy_offer_budget or args.verify_unlimited_offers:
             current_phase = "prepare_legacy_offer_catalog"
             prepare_legacy_offer_catalog(
                 paths.source_artifacts_dir / "legacy-offer-library", base_url,
                 args.api_key, args.server_publish_timeout_seconds,
+                count=UNLIMITED_OFFER_CATALOG_COUNT if args.verify_unlimited_offers else LEGACY_OFFER_CATALOG_COUNT,
             )
+        if args.verify_unlimited_offers:
+            from emule_test_harness.rust_rest_contract import iter_library_files
+
+            catalog = {
+                row["hash"] for row in iter_library_files(
+                    lambda path: rust_local_ed2k.request_json(base_url, "GET", "/api/v1" + path, args.api_key),
+                    view="shared",
+                )
+            }
+            if len(catalog) != UNLIMITED_OFFER_CATALOG_COUNT or rust_local_ed2k.request_json(
+                base_url, "GET", "/api/v1/status", args.api_key,
+            )["stats"]["ed2kConnected"] is not False:
+                raise RuntimeError("Expected 201 distinct offline shares before server login")
         current_phase = "client1_server_connect"
         report["checks"]["client1_server_connect"] = rust_local_ed2k.request_json(
             base_url,
@@ -5618,6 +5736,15 @@ def main(argv: list[str] | None = None) -> int:
                 args.server_connect_timeout_seconds,
             )
         )
+        if args.verify_unlimited_offers:
+            current_phase = "observe_unlimited_offers"
+            report["checks"]["unlimited_offers"] = {}
+            observe_unlimited_offers(
+                evidence=report["checks"]["unlimited_offers"], catalog=catalog, base_url=base_url,
+                api_key=args.api_key, server_control=server_control, file_observer=file_observer,
+                diagnostics_dir=rust_diagnostics_dir, process_id=client1_process.pid,
+                timeout_seconds=args.server_publish_timeout_seconds,
+            )
         if args.verify_legacy_offer_budget:
             current_phase = "observe_legacy_offer_budget"
             report["checks"]["legacy_offer_budget"] = observe_legacy_offer_budget(

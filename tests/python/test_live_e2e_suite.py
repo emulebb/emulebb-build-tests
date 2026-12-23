@@ -1118,6 +1118,25 @@ def test_native_ed2k_legacy_offers_runs_existing_server_session(tmp_path: Path) 
     assert option_values(command, "--client2-identity") == ["stock_emule"]
     assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
     assert "--verify-legacy-offer-budget" in command
+    assert "--verify-unlimited-offers" not in command
+    assert "--verify-offerfiles-v1-stock-fallback" not in command
+
+
+def test_unlimited_offers_is_a_separate_opt_in_lan_session(tmp_path: Path) -> None:
+    spec = suite_spec("native-ed2k-unlimited-offers")
+    assert spec.network_scope == "lan" and not spec.default_enabled
+    server = tmp_path / "server.exe"
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.5", ed2k_server_exe=server,
+    )
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert option_values(command, "--client2-identity") == ["stock_emule"]
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert "--verify-unlimited-offers" in command
+    assert "--verify-legacy-offer-budget" not in command
     assert "--verify-offerfiles-v1-stock-fallback" not in command
 
 

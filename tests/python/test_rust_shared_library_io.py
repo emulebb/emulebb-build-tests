@@ -1859,6 +1859,26 @@ def test_offerfiles_scale_cancellation_requires_quiescent_clean_shutdown() -> No
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("indexed", [False, True])
+def test_offerfiles_scale_observes_one_independent_hash_after_a_full_page(monkeypatch, indexed):
+    def pages(fetch, **options):
+        assert options == {"view": "shared", "sort": "displayName", "limit": 200}
+        for i in range(201):
+            yield {"hash": f"{i:032X}", "sizeBytes": 1000 + i}
+        raise AssertionError("The independent sample should not traverse the whole library")
+
+    def observe(file_hash, size):
+        assert (file_hash, size) == (f"{200:032X}", 1200)
+        return {"indexed": indexed, "sources": 1, "search_sources": int(indexed)}
+
+    monkeypatch.setattr(subject.rust_rest_contract, "iter_library_files", pages)
+    sample = subject.observe_offerfiles_scale_sample(SimpleNamespace(), SimpleNamespace(observe=observe))
+    assert sample["libraryPosition"] == 201
+    assert sample["indexed"] is indexed
+    assert sample["sources"] == 1
+
+
+@pytest.mark.unit
 def test_offerfiles_scale_completion_requires_full_paced_reconnect() -> None:
     before = {
         "requested": 1,

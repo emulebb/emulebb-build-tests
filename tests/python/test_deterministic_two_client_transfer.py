@@ -500,11 +500,71 @@ def test_source_lifecycle_arguments_are_opt_in() -> None:
 
     assert defaults.verify_source_lifecycle is False
     assert defaults.verify_offerfiles_v1_stock_fallback is False
+    assert defaults.verify_unlimited_offers is False
     assert defaults.source_withdraw_timeout_seconds == 30.0
     assert defaults.protocol_case is None
     assert defaults.transfer_scenario == module.FULL_METADATA_LINK
     assert enabled.verify_source_lifecycle is True
     assert enabled.source_withdraw_timeout_seconds == 45.0
+
+
+def test_unlimited_offers_excludes_other_offer_policies() -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--client2-identity", "stock_emule", "--verify-unlimited-offers"]
+    module.validate_args(module.parse_args(args))
+    for other in ("--verify-legacy-offer-budget", "--verify-offerfiles-v1-stock-fallback"):
+        with pytest.raises(ValueError, match="Unlimited offers"):
+            module.validate_args(module.parse_args([*args, other]))
+
+
+def test_unlimited_offers_requires_one_epoch_and_the_missing_hash() -> None:
+    module = load_suite_module()
+    hashes = [index.to_bytes(16, "little") for index in range(1, 202)]
+    catalog = {digest.hex() for digest in hashes}
+
+    def packet(values, minute):
+        payload = struct.pack("<I", len(values)) + b"".join(
+            ed2k_wire.encode_offer_file(file_hash=digest, name="sample.bin", size=4)[4:] for digest in values
+        )
+        return {"opcode": ed2k_wire.OP_OFFERFILES, "payload_hex": payload.hex(),
+                "ts_utc": f"2026-01-01T00:0{minute}:00Z"}
+
+    login = {"opcode": ed2k_wire.OP_LOGINREQUEST}
+    first = packet(hashes[1:], 0)
+    last = packet(hashes[:1], 1)
+    evidence = {}
+    check = module.require_unlimited_offer_packets
+    assert check([login, first, last], catalog, evidence) == hashes[0].hex()
+    assert evidence == {"loginCount": 1, "packetCounts": [200, 1], "intervalSeconds": 60.0}
+    for packets in ([login, first], [login, first, login, last], [login, first, last, last],
+                    [login, first, packet(hashes[-1:], 1)], [login, first, packet(hashes[:1], 0)]):
+        with pytest.raises(RuntimeError):
+            check(packets, catalog, {})
+
+
+def test_unlimited_offers_retains_stalled_progress(monkeypatch, tmp_path: Path) -> None:
+    module = load_suite_module()
+    control = SimpleNamespace(
+        stats=lambda: {"data": {"soft_limit_files": 0, "offerfiles_v1": False}},
+        wait_for_client_shared_files=lambda *_: {"shared_files": 200},
+    )
+    current = {"offerFilesPublishedEntries": 200, "offerFilesPendingEntries": 0, "offerFilesMode": "legacy"}
+    monkeypatch.setattr(module.rust_local_ed2k, "request_json", lambda *_: {
+        "servers": {"currentServer": current}, "ed2kPublish": {"publishedEntries": 200},
+    })
+    monkeypatch.setattr(module.converged_live_wire, "load_current_diag_capture",
+                        lambda *args, **kwargs: SimpleNamespace(records=[]))
+    monkeypatch.setattr(module, "legacy_offer_packet_counts", lambda *_: [200])
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 0))
+    evidence = {}
+    with pytest.raises(RuntimeError, match=r"indexed 200 of 201.*batches=\[200\]"):
+        module.observe_unlimited_offers(
+            evidence=evidence, catalog={f"{i:032x}" for i in range(201)}, base_url="http://127.0.0.1",
+            api_key="test", server_control=control, file_observer=SimpleNamespace(host="192.0.2.1", port=4661),
+            diagnostics_dir=tmp_path, process_id=1, timeout_seconds=0,
+        )
+    assert evidence["nextTick"]["diagnostics"]["publishedEntries"] == 200
+    assert "afterQuietTick" not in evidence
 
 
 def test_ed2k_server_connect_address_defaults_to_p2p_and_accepts_override() -> None:
