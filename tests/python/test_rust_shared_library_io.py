@@ -1859,23 +1859,54 @@ def test_offerfiles_scale_cancellation_requires_quiescent_clean_shutdown() -> No
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("indexed", [False, True])
-def test_offerfiles_scale_observes_one_independent_hash_after_a_full_page(monkeypatch, indexed):
+def test_offerfiles_scale_observes_page_boundary_and_tail_with_bounded_reads(monkeypatch):
     def pages(fetch, **options):
-        assert options == {"view": "shared", "sort": "displayName", "limit": 200}
+        assert options["view"] == "shared" and options["sort"] == "displayName"
+        if options.get("order") == "desc":
+            assert options["limit"] == 1
+            yield {"hash": f"{99999:032X}", "sizeBytes": 100999}
+            return
+        assert options["limit"] == 200
         for i in range(201):
             yield {"hash": f"{i:032X}", "sizeBytes": 1000 + i}
-        raise AssertionError("The independent sample should not traverse the whole library")
-
-    def observe(file_hash, size):
-        assert (file_hash, size) == (f"{200:032X}", 1200)
-        return {"indexed": indexed, "sources": 1, "search_sources": int(indexed)}
+        raise AssertionError("The independent samples should not traverse the whole library")
 
     monkeypatch.setattr(subject.rust_rest_contract, "iter_library_files", pages)
-    sample = subject.observe_offerfiles_scale_sample(SimpleNamespace(), SimpleNamespace(observe=observe))
-    assert sample["libraryPosition"] == 201
-    assert sample["indexed"] is indexed
-    assert sample["sources"] == 1
+    samples = subject.offerfiles_scale_samples(SimpleNamespace(), 100_000)
+    assert [row["libraryPosition"] for row in samples] == [1, 200, 201, 100000]
+    assert [row["sizeBytes"] for row in samples] == [1000, 1199, 1200, 100999]
+
+    calls = []
+
+    def observe(file_hash, size):
+        assert (int(file_hash, 16) + 1000) == size
+        calls.append(size)
+        indexed = size == 1200 if len(calls) <= 4 else size != 1200
+        return {"indexed": indexed, "sources": 1, "search_sources": int(indexed)}
+
+    clock = iter([10.75, 13.0, 13.1, 13.2])
+    monkeypatch.setattr(subject.time, "monotonic", lambda: next(clock))
+    reader = SimpleNamespace(observe=observe)
+    for published in (200, 10_000, 100_000):
+        subject.observe_offerfiles_scale_samples(
+            samples, reader, started=10.0, published=published, final=published == 100_000,
+        )
+    assert calls == [1000, 1199, 1200, 100999, 1000, 1199, 100999, 1000, 1199, 1200, 100999]
+    assert samples[2]["firstIndexedSeconds"] == 0.75 and samples[2]["publishedAtPoll"] == 200
+    assert samples[2]["indexed"] is False and samples[2]["searchSources"] == 0
+    assert samples[-1]["firstIndexedSeconds"] == 3.2 and samples[-1]["publishedAtPoll"] == 10_000
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("count", [0, 200, 201])
+def test_offerfiles_scale_rejects_incomplete_and_duplicate_samples(monkeypatch, count):
+    def pages(fetch, **options):
+        for i in range(count):
+            yield {"hash": f"{i:032X}", "sizeBytes": i}
+
+    monkeypatch.setattr(subject.rust_rest_contract, "iter_library_files", pages)
+    with pytest.raises(RuntimeError, match="samples"):
+        subject.offerfiles_scale_samples(SimpleNamespace(), 100_000)
 
 
 @pytest.mark.unit
@@ -2066,8 +2097,12 @@ def test_offerfiles_scale_resume_requires_accepted_cold_scan(tmp_path: Path) -> 
 
     resolved = subject.load_offerfiles_scale_resume(paths, run_id)
 
-    assert resolved[:3] == (run_root, profile_dir, report_path)
+    assert resolved[0].parent == run_root
+    assert resolved[1:3] == (profile_dir, report_path)
+    previous = resolved[0] / "previous-report.json"
+    assert json.loads(previous.read_text(encoding="utf-8")) == json.loads(report_path.read_text(encoding="utf-8"))
     resumed = resolved[3]
+    assert resumed["attemptDirectory"] == resolved[0].name
     assert resumed["status"] == "running"
     assert resumed["resumeCount"] == 1
     assert resumed["attempts"][0]["status"] == "failed"

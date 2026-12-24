@@ -2399,6 +2399,12 @@ def load_offerfiles_scale_resume(
     if not metadata_path.is_file():
         raise RuntimeError("retained OFFERFILES scale profile metadata is missing")
 
+    # Keep prior counters, logs and the server directory intact across retries.
+    # Only the accepted profile and the canonical report name are shared.
+    attempt = datetime.now(timezone.utc).strftime("repeat-%Y%m%dT%H%M%S%fZ") + f"-{os.getpid()}"
+    run_root = run_root / attempt
+    storage.make_directories(run_root)
+    write_json(run_root / "previous-report.json", report)
     attempts = report.get("attempts")
     if not isinstance(attempts, list):
         attempts = []
@@ -2410,6 +2416,7 @@ def load_offerfiles_scale_resume(
         }
     )
     report["attempts"] = attempts
+    report["attemptDirectory"] = attempt
     for key in (
         "cancellationEpoch",
         "completionEpoch",
@@ -2829,27 +2836,50 @@ def run_lan_startup_campaign(
     return report_path, report
 
 
-def observe_offerfiles_scale_sample(
-    client: RestClient, observer: ed2k_file_observer.Ed2kFileObserver,
-) -> dict[str, object]:
-    """Independently search one file from the second REST page after publication."""
+def offerfiles_scale_samples(client: RestClient, expected_records: int) -> list[dict]:
+    """Read the display-name page boundary and tail without walking 100k rows."""
+    def fetch(path: str) -> dict:
+        return client.request("GET", path)
+
+    boundary = OFFERFILES_SCALE_BATCH_MAX
     rows = rust_rest_contract.iter_library_files(
-        lambda path: client.request("GET", path), view="shared", sort="displayName",
-        limit=OFFERFILES_SCALE_BATCH_MAX,
+        fetch, view="shared", sort="displayName", limit=boundary,
     )
-    # Library order and server publication priority are independent.
-    row = next(islice(rows, OFFERFILES_SCALE_BATCH_MAX, None), None)
-    if row is None:
-        raise RuntimeError("Missing second library page for the OFFERFILES sample")
-    observed = observer.observe(row["hash"], row["sizeBytes"])
-    return {
-        "libraryPosition": OFFERFILES_SCALE_BATCH_MAX + 1,
-        "hash": row["hash"],
-        "sizeBytes": row["sizeBytes"],
-        "indexed": observed["indexed"],
-        "sources": observed["sources"],
-        "searchSources": observed["search_sources"],
-    }
+    positions = {1, boundary, boundary + 1}
+    samples = [
+        {"libraryPosition": position, "hash": row["hash"], "sizeBytes": row["sizeBytes"]}
+        for position, row in enumerate(islice(rows, boundary + 1), start=1)
+        if position in positions
+    ]
+    last = next(rust_rest_contract.iter_library_files(
+        fetch, view="shared", sort="displayName", order="desc", limit=1,
+    ), None)
+    if last is None or len(samples) != len(positions):
+        raise RuntimeError("Missing library rows for independent OFFERFILES samples")
+    samples.append({"libraryPosition": expected_records, "hash": last["hash"], "sizeBytes": last["sizeBytes"]})
+    if len({row["hash"] for row in samples}) != len(samples):
+        raise RuntimeError("Independent OFFERFILES samples must have distinct hashes")
+    return samples
+
+
+def observe_offerfiles_scale_samples(
+    samples: list[dict], observer: ed2k_file_observer.Ed2kFileObserver, *,
+    started: float, published: int, final: bool,
+) -> None:
+    """Record sampled upper bounds from process launch and recheck every hash at rest."""
+    for sample in samples:
+        if not final and "firstIndexedSeconds" in sample:
+            continue
+        observed = observer.observe(sample["hash"], sample["sizeBytes"])
+        sample.update(
+            indexed=observed["indexed"],
+            sources=observed["sources"],
+            searchSources=observed["search_sources"],
+            attempts=sample.get("attempts", 0) + 1,
+        )
+        if observed["indexed"] is True and "firstIndexedSeconds" not in sample:
+            sample["firstIndexedSeconds"] = round(time.monotonic() - started, 3)
+            sample["publishedAtPoll"] = published
 
 
 def _offerfiles_scale_policy_acceptance(
@@ -2964,12 +2994,17 @@ def _wait_for_offerfiles_completion(
     sampler: ProcessSampler,
     before: dict[str, int],
     expected_records: int,
+    observer: ed2k_file_observer.Ed2kFileObserver,
+    launched: float,
     timeout_seconds: float,
     poll_seconds: float,
 ) -> dict[str, object]:
     started = time.monotonic()
     deadline = started + timeout_seconds
     first_batch_at: float | None = None
+    samples = offerfiles_scale_samples(client, expected_records)
+    next_sample = 1
+    sample_interval = max(1, expected_records // 10)
     observations: list[dict[str, object]] = []
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -2990,6 +3025,14 @@ def _wait_for_offerfiles_completion(
                 "delta": delta,
             }
         )
+        # A bounded number of independent lookups during publication. The
+        # server's priority order need not match the REST display-name order.
+        published = delta.get("records", 0)
+        if next_sample <= published < expected_records:
+            observe_offerfiles_scale_samples(
+                samples, observer, started=launched, published=published, final=False,
+            )
+            next_sample = (published // sample_interval + 1) * sample_interval
         if delta.get("records", 0) >= expected_records:
             status = client.request(
                 "GET", "/status", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
@@ -3011,6 +3054,9 @@ def _wait_for_offerfiles_completion(
                 min(30.0, max(1.0, deadline - time.monotonic())),
             )
             client_evidence["serverSharedFiles"] = server_client.get("shared_files")
+            observe_offerfiles_scale_samples(
+                samples, observer, started=launched, published=published, final=True,
+            )
             sampler.maybe_sample(force=True)
             return {
                 "elapsedSeconds": round(
@@ -3020,6 +3066,8 @@ def _wait_for_offerfiles_completion(
                 "delta": delta,
                 "clientEvidence": client_evidence,
                 "process": sampler.summary(),
+                "readerSamples": samples,
+                "reader": samples[2],  # Preserve the original second-page evidence.
                 "observations": observations[-30:],
             }
         time.sleep(poll_seconds)
@@ -3181,6 +3229,8 @@ def run_offerfiles_scale_campaign(
             server_endpoint=server_endpoint,
             client_nick=client_nick,
         )
+        process_env = dict(os.environ)
+        process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_ed2k::ed2k_server::startup=debug"
         cancellation_before = offer_v1_counters(initial_server_status)
         process, client, sampler = start_configured_daemon(
             paths,
@@ -3188,6 +3238,7 @@ def run_offerfiles_scale_campaign(
             run_root / "cancel-epoch.log",
             rest_address=lan_bind_addr,
             rest_port=ports["client1_rest"],
+            process_env=process_env,
         )
         cancellation_progress = _wait_for_offerfiles_batches(
             admin_base_url=server.admin_base_url,
@@ -3225,12 +3276,14 @@ def run_offerfiles_scale_campaign(
             raise RuntimeError("OFFERFILES cancellation epoch failed acceptance")
 
         completion_before = after_settle
+        launched = time.monotonic()
         process, client, sampler = start_configured_daemon(
             paths,
             profile_dir,
             run_root / "completion-epoch.log",
             rest_address=lan_bind_addr,
             rest_port=ports["client1_rest"],
+            process_env=process_env,
         )
         completion = _wait_for_offerfiles_completion(
             admin_base_url=server.admin_base_url,
@@ -3241,6 +3294,8 @@ def run_offerfiles_scale_campaign(
             sampler=sampler,
             before=completion_before,
             expected_records=PRODUCTION_SPEC.file_count,
+            observer=ed2k_file_observer.Ed2kFileObserver(server.ed2k_host, server.ed2k_port),
+            launched=launched,
             timeout_seconds=remaining_seconds(),
             poll_seconds=args.poll_seconds,
         )
@@ -3255,12 +3310,12 @@ def run_offerfiles_scale_campaign(
         report["completionEpoch"] = completion
         if not completion_acceptance["ok"]:
             raise RuntimeError("OFFERFILES completion epoch failed acceptance")
-        sample = observe_offerfiles_scale_sample(
-            client, ed2k_file_observer.Ed2kFileObserver(server.ed2k_host, server.ed2k_port),
-        )
-        completion["reader"] = sample
-        if sample["indexed"] is not True:
-            raise RuntimeError("Independent reader did not find the OFFERFILES sample")
+        samples = completion["readerSamples"]
+        if not all(sample["indexed"] is True for sample in samples):
+            raise RuntimeError("Independent reader did not find every OFFERFILES sample")
+        times = [sample["firstIndexedSeconds"] for sample in samples]
+        completion["firstDiscoverableSampleSeconds"] = min(times)
+        completion["lastDiscoverableSampleSeconds"] = max(times)
         completion_shutdown = stop_daemon(process, client)
         process = None
         client = None
