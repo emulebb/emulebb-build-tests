@@ -190,3 +190,4 @@ def test_replay_claim_needs_all_routes_and_one_consistent_build(tmp_path, monkey
     assert [entry["coverageId"] for entry in issued["coverageEvidence"]] == ["kad.flow.search"]
     assert len(issued["independentComparisons"]) == len(issued["evidenceReceipts"]) == 2
     assert all("stock-kad-source" in entry["receiptId"] for entry in issued["evidenceReceipts"])
+    assert issued["coverageEvidence"][0]["receiptIds"] == sorted(r["receiptId"] for r in issued["evidenceReceipts"])

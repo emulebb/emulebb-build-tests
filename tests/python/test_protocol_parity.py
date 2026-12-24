@@ -95,7 +95,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
     assert report["valid"] is True
     assert report["coverage"] == {
         "coveredGroupCount": 8,
-        "coveredIdCount": 43,
+        "coveredIdCount": 44,
         "groupVerdictCounts": {
             "parity": 8,
             "divergence": 0,
@@ -104,9 +104,9 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
             "intentional-difference": 0,
         },
         "idVerdictCounts": {
-            "parity": 43,
+            "parity": 44,
             "divergence": 0,
-            "evidence-incomplete": 66,
+            "evidence-incomplete": 65,
             "not-observed": 0,
             "intentional-difference": 0,
         },
@@ -154,6 +154,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "kad.crypto.node-id",
         "kad.crypto.receiver-key",
         "kad.flow.firewall",
+        "kad.flow.search",
         "kad.frame.e4",
         "kad.ingress.admission",
         "kad.ingress.port53-verify-key",
@@ -322,7 +323,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.login.request",
         "transfer.block.uncompressed",
     ]
-    assert len(payload["evidenceReceipts"]) == 37
+    assert len(payload["evidenceReceipts"]) == 39
     assert payload["evidenceReceipts"][21]["coverageIds"] == ["client-udp.queue-full"]
     assert payload["evidenceReceipts"][22]["coverageIds"] == [
         "client-udp.file-not-found"
@@ -369,6 +370,14 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
     assert [s["authorityId"] for s in enabled["subjects"]] == ["rust-product", "stock-instrumented"]
     assert disabled["artifactSha256"] != enabled["artifactSha256"]
     assert disabled["runnerRevision"] == enabled["runnerRevision"]
+    direct, buddy = payload["evidenceReceipts"][37:39]
+    assert direct["coverageIds"] == buddy["coverageIds"] == ["kad.flow.search"]
+    assert direct["subjects"] == buddy["subjects"]
+    assert [s["authorityId"] for s in direct["subjects"]] == ["rust-product", "stock-instrumented"]
+    assert direct["artifactSha256"] != buddy["artifactSha256"]
+    assert direct["runnerRevision"] == buddy["runnerRevision"]
+    assert "/native-kad-stock-replay-direct/" in direct["artifactLocator"]
+    assert "/native-kad-stock-replay-buddy/" in buddy["artifactLocator"]
     assert [
         subject["authorityId"]
         for subject in payload["evidenceReceipts"][24]["subjects"]

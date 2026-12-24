@@ -7458,7 +7458,7 @@ def build_kad_registration(run: Path, *, output_root: Path, source_replay: bool 
         "coverageEvidence": [
             {
                 "coverageId": name, "evidenceLayers": layers, "reason": reason,
-                "receiptIds": [case["receiptId"] for case in stock], "verdict": "parity",
+                "receiptIds": sorted(case["receiptId"] for case in stock), "verdict": "parity",
             }
             for name, reason in claims.items()
         ],

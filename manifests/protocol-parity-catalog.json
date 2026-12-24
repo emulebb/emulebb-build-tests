@@ -346,6 +346,16 @@
       "verdict": "parity"
     },
     {
+      "coverageId": "kad.flow.search",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "Stock requested the exact target and size from a restarted Rust index. Each matched reply led to the expected direct or Buddy route and a verified native download.",
+      "receiptIds": [
+        "rust-stock-kad-source-buddy-20261224t093806z",
+        "rust-stock-kad-source-direct-20261224t093806z"
+      ],
+      "verdict": "parity"
+    },
+    {
       "coverageId": "kad.frame.e4",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
       "reason": "Rust admitted the referred contact and exchanged E4 HELLO frames with the matching stock peer.",
@@ -2750,6 +2760,62 @@
       "receiptId": "rust-stock-kad-enabled-20261224t091615z",
       "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
       "runnerRevision": "a9a1b7e7f75dfe5bac49c86a4253e637809f61fe",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3fd82fe4e226afda1c1bd033d9a033d1c2eed78fa89ea21e2889ffeb6fb1fe82",
+          "sourceRevision": "b7670542ba920a08d911925599697deb5ce53131"
+        },
+        {
+          "authorityId": "stock-instrumented",
+          "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
+          "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T093806Z-emulebb-main-release-20132/native-kad-stock-replay-direct/local-kad-mixed-client-swarm-result.json",
+      "artifactSha256": "26c7ce48202116748152e75736d9ef074129700055fc9a3594d0ddfb1627d0cc",
+      "coverageIds": [
+        "kad.flow.search"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine",
+        "local-cross-client"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-stock-kad-source-direct-20261224t093806z",
+      "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
+      "runnerRevision": "74b7db05c3b93105e02fbace837a8360caa2d6ac",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3fd82fe4e226afda1c1bd033d9a033d1c2eed78fa89ea21e2889ffeb6fb1fe82",
+          "sourceRevision": "b7670542ba920a08d911925599697deb5ce53131"
+        },
+        {
+          "authorityId": "stock-instrumented",
+          "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
+          "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T093806Z-emulebb-main-release-20132/native-kad-stock-replay-buddy/local-kad-mixed-client-swarm-result.json",
+      "artifactSha256": "7fc8e989b4d776a2f92ea9c525775949127ccd556f38395f131505878ba9366c",
+      "coverageIds": [
+        "kad.flow.search"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine",
+        "local-cross-client"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-stock-kad-source-buddy-20261224t093806z",
+      "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
+      "runnerRevision": "74b7db05c3b93105e02fbace837a8360caa2d6ac",
       "subjects": [
         {
           "authorityId": "rust-product",
