@@ -671,6 +671,52 @@ def test_frontdoor_unexpected_response_still_removes_fixture_faults(friend_fixtu
         connection.execute("INSERT INTO friends(user_hash,name,first_seen_at_s) VALUES (zeroblob(16),'Peer',1)")
 
 
+@pytest.mark.parametrize("more", (True, False))
+def test_delayed_page_has_matching_terms_and_an_independent_identity(more):
+    module = load_module()
+    wire = module.ed2k_wire
+    raw = module._search_page("oldquery", "newquery", 42, more=more)
+    frame = wire.decode_frame_bytes(raw)
+    assert frame.opcode == wire.OP_SEARCHRESULT
+    assert frame.payload[-1] == int(more)
+    result, = wire.decode_search_results(frame.payload)
+    assert result["name"] == "oldquery newquery 42.bin"
+    assert result["hash"] == "2A" * 16
+    assert result["result_source_id"] == result["result_source_port"] == 0
+    snapshot = {"status": "completed", "items": [result], "resultCount": 1}
+    module._check_search_snapshot(snapshot, status="completed", digest="2a"*16)
+    with pytest.raises(RuntimeError, match="own result"):
+        module._check_search_snapshot(snapshot, status="completed", digest="2b"*16)
+
+
+def test_reopened_searches_reject_missing_extra_and_cross_session_observations():
+    module = load_module()
+    expected = {5: ("stopped", "11"*16), 6: ("completed", "33"*16), 7: ("stopped", None)}
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript("""
+            CREATE TABLE search_sessions (id, status, result_count);
+            CREATE TABLE search_results (session_id, claim_id, ed2k_hash);
+            CREATE TABLE search_result_observations (session_id, claim_id, observation_count);
+            INSERT INTO search_sessions VALUES (5, 'stopped', 1), (6, 'completed', 1), (7, 'stopped', 0);
+            INSERT INTO search_results VALUES (5, 1, X'11111111111111111111111111111111'),
+                                              (6, 2, X'33333333333333333333333333333333');
+            INSERT INTO search_result_observations VALUES (5, 1, 1), (6, 2, 1);
+        """)
+        module.check_reopened_searches(connection, expected)
+        for change in (
+            "UPDATE search_sessions SET result_count=1 WHERE id=7",
+            "UPDATE search_result_observations SET observation_count=2 WHERE session_id=5",
+            "UPDATE search_result_observations SET session_id=5 WHERE session_id=6",
+            "DELETE FROM search_result_observations WHERE session_id=5",
+            "INSERT INTO search_result_observations VALUES (6, 2, 1)",
+            "UPDATE search_results SET ed2k_hash=zeroblob(16) WHERE session_id=6",
+        ):
+            connection.execute(change)
+            with pytest.raises(RuntimeError, match="ownership on disk"):
+                module.check_reopened_searches(connection, expected)
+            connection.rollback()
+
+
 def test_friend_fault_refuses_missing_database(tmp_path):
     module = load_module()
     database = tmp_path / "missing.db"
@@ -687,7 +733,8 @@ def peer_phase(friend_fixture, tmp_path, monkeypatch):
     ports = iter(range(24001, 24020))
 
     def write_profile(profile, *, runtime_server_endpoint, p2p_ip, **kwargs):
-        assert runtime_server_endpoint == f"{p2p_ip}:24001"
+        port = 24011 if profile.name == "leecher-two" else 24001
+        assert runtime_server_endpoint == f"{p2p_ip}:{port}"
         profile.mkdir(parents=True)
         with closing(sqlite3.connect(database)) as source:
             with closing(sqlite3.connect(profile / module.rust_metadata.RUST_PROFILE_METADATA_FILE)) as target:
@@ -764,6 +811,12 @@ def test_campaign_retains_safe_friend_failure(peer_phase, tmp_path, monkeypatch)
 def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monkeypatch, outcome):
     module, package = peer_phase.module, peer_phase.package
     package.API_KEY = "synthetic-private"
+    listener = Mock()
+    monkeypatch.setattr(module.socket, "create_server", Mock(return_value=closing(listener)))
+    handoff = Mock(return_value=({1: ("stopped", None)}, True))
+    reopened = Mock()
+    monkeypatch.setattr(module, "prove_search_replacement", handoff)
+    monkeypatch.setattr(module, "check_reopened_searches", reopened)
     package._start_daemon = lambda *_: (Mock(poll=Mock(side_effect=[None, 0, 0])), io.StringIO())
     package._write_transfer_payload = lambda path: {"path": path, "name": path.name}
     shared = {"hash": "synthetic-private", "ed2kLink": "synthetic-private"}
@@ -851,6 +904,10 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
         report = peer_phase.run()
         assert report["status"] == "passed" and report["provenRoutes"] == 6
         assert report["sourcePreparationStorage"]["persistedAcrossReopen"]
+        assert report["lateSearchPhase"]["persistedAcrossReopen"]
+        assert handoff.call_args.kwargs["listener"] is listener
+        assert reopened.call_args.args[1] == handoff.return_value[0]
+        listener.close.assert_called_once_with()
     else:
         with pytest.raises(module.FriendPeerError) as failure:
             peer_phase.run()
