@@ -6808,6 +6808,125 @@ def build_client_udp_registration(
     raise ValueError(f"unsupported client-UDP scenario: {scenario!r}")
 
 
+def _recheck_native_identity(
+    report_path: Path, witness: dict[str, Any], network: dict[str, Any], checks: dict[str, Any],
+) -> str:
+    """Rebuild both verdicts and ordered file grants from one Rust process."""
+    from emule_test_harness import secident_audit
+
+    case = report_path.parent
+    directory = _directory_within(str(case / "diagnostics" / "rust"), case, "native identity trace")
+    pid = _positive_int(witness.get("processId"), "identity process")
+    files = sorted(directory.glob("*.jsonl"))
+    identities = [diag_event_runs.diag_segment_identity(path, client="rust") for path in files]
+    if (
+        not files or any(i is None or i[0] != pid for i in identities)
+        or len({i[1] for i in identities}) != 1
+        or [i[2] for i in identities] != list(range(len(files)))
+        or any(path.resolve().parent != directory for path in files)
+    ):
+        raise ValueError("Identity check needs a single complete Rust process")
+
+    def events():
+        # Keep only one segment in memory, even when delivery itself is verbose.
+        previous = 0
+        for file, name in zip(files, identities):
+            for row in diag_event_runs.load_diag_event_segment(file):
+                if (
+                    (row["processId"], row["runId"], row["segmentId"]) != name
+                    or row["seq"] != previous + 1 or row["client"] != "rust"
+                ):
+                    raise ValueError("Missing or unrelated identity event")
+                previous = row["seq"]
+                yield row
+
+    incoming = _object(witness.get("upload"), "upload proof")
+    outgoing = _object(witness.get("download"), "download proof")
+    hello = next((row for row in events() if row["seq"] == incoming.get("hello")), None)
+    if not hello:
+        raise ValueError("Missing the inbound native HELLO")
+    remote = bytes.fromhex(hello["body"].get("payloadHex", ""))[1:17]
+    if len(remote) != 16 or hashlib.sha256(remote).hexdigest() != witness.get("peerIdentitySha256"):
+        raise ValueError("Unexpected native identity on the listener")
+    port = _positive_int(_object(network.get("ports"), "ports").get("client2_tcp"), "native TCP port")
+    for proof, upload in ((outgoing, False), (incoming, True)):
+        actual = secident_audit.verified_native_transfer(
+            events(), peer_hash=remote, peer_port=port, upload=upload, file_hash=proof["fileHash"],
+            expected_ip=network["p2p_bind_interface_address"],
+        )
+        if actual != proof:
+            raise ValueError("Identity proof differs from the matching trace")
+    return secident_audit.verify_identity_result(witness, checks)
+
+
+def _build_native_identity_registration(
+    report: dict[str, Any], report_path: Path, relative_report: Path,
+) -> dict[str, Any]:
+    """The native implementation determines the covered negotiation variant."""
+    location = relative_report.parent
+    stamp = RUN_DIRECTORY_PATTERN.match(location.parent.name)
+    if (location.parent.parent.name != "live-e2e-suite" or stamp is None or
+            location.name not in {"native-ed2k-secure-ident-stock", "native-ed2k-secure-ident-amule"}):
+        raise ValueError("Expected an isolated native SecureIdent run")
+    stock = location.name.endswith("-stock")
+    profiles = _object(report.get("profiles"), "profiles")
+    native = _profile_by_client_key(profiles, "stock_emule" if stock else "amule")
+    rust = _profile_by_client_key(profiles, "emulebb_rust")
+    source = _object(native.get("availability"), "native availability")
+    revision = _lower_hex(source.get("source_revision"), GIT_REVISION_PATTERN, "native source revision")
+    if stock and revision != "c547b7cf2b6b59d971600111e425330ec8d2944d":
+        raise ValueError("Unexpected frozen stock revision")
+    checks = report["checks"]
+    server = _object(_object(checks.get("server_build"), "server").get("source_build"), "server build")
+    upstream = "https://github.com/andrey23127/ed2k-server.git"
+    if (server.get("sourceUrl") != upstream or server.get("upstreamUrl") != upstream
+            or server.get("upstreamTip") != server.get("sourceRevision")):
+        raise ValueError("Expected the official eD2K server tip for this run")
+    variant = _recheck_native_identity(
+        report_path, _object(checks["native_secure_identity"], "native verification"),
+        _object(report.get("network"), "network"), checks,
+    )
+    receipt = {
+        "artifactLocator": f"output-root:{relative_report.as_posix()}",
+        "artifactSha256": _file_sha256(report_path),
+        "runnerPath": TRANSFER_RUNNER_PATH,
+        "runnerRevision": _lower_hex(report.get("runner_revision"), GIT_REVISION_PATTERN, "runner revision"),
+        "subjects": [
+            {
+                "authorityId": "rust-product",
+                "executableSha256": _lower_hex(rust.get("app_sha256"), SHA256_PATTERN, "Rust binary"),
+                "sourceRevision": _lower_hex(rust.get("source_revision"), GIT_REVISION_PATTERN, "Rust revision"),
+            },
+            {
+                "authorityId": "stock-instrumented" if stock else "amule",
+                "executableSha256": _lower_hex(native.get("app_sha256"), SHA256_PATTERN, "native binary"),
+                "sourceRevision": revision,
+            },
+            {
+                "authorityId": "ed2k-server-dependency",
+                "executableSha256": _lower_hex(server.get("sha256"), SHA256_PATTERN, "server binary"),
+                "sourceRevision": _lower_hex(server.get("sourceRevision"), GIT_REVISION_PATTERN, "server source"),
+            },
+        ],
+    }
+    if not stock:
+        return {"independentComparison": receipt, "variant": variant}
+    coverage = "ident." + variant
+    layers = ["codec-transcript", "deterministic-state-machine", "local-cross-client"]
+    name = f"rust-stock-identity-{variant}-{stamp.group('stamp').lower()}"
+    receipt.update(coverageIds=[coverage], evidenceLayers=layers, profileAuthority=PROFILE_AUTHORITY, receiptId=name)
+    return {
+        "coverageEvidence": [{
+            "coverageId": coverage, "evidenceLayers": layers, "verdict": "parity", "receiptIds": [name],
+            "reason": (
+                "Rust verified stock on an outbound file transfer and verified its returning signature "
+                "without requesting the key again. The reverse upload received credit and delivered the requested file."
+            ),
+        }],
+        "evidenceReceipt": receipt,
+    }
+
+
 def _build_native_slot_recycle_registration(
     report: dict[str, Any], report_path: Path, relative_report: Path,
 ) -> dict[str, Any]:
@@ -6984,6 +7103,10 @@ def build_transfer_registration(
         raise ValueError(
             "report must be a passed deterministic-two-client-transfer receipt"
         )
+    if isinstance(report.get("checks"), dict) and "native_secure_identity" in report["checks"]:
+        if {"legacy_offer_budget", "native_download_slot_recycle"}.intersection(report["checks"]):
+            raise ValueError("A SecureIdent receipt must describe just one scenario")
+        return _build_native_identity_registration(report, resolved_report, relative_report)
     if isinstance(report.get("checks"), dict) and "native_download_slot_recycle" in report["checks"]:
         if "legacy_offer_budget" in report["checks"]:
             raise ValueError("A slot recycle receipt cannot claim a classic offer scenario")

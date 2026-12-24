@@ -276,6 +276,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-peer-browse", action="store_true")
     parser.add_argument("--verify-disconnected-peer-browse", action="store_true")
     parser.add_argument("--verify-automatic-peer-browse", action="store_true")
+    parser.add_argument("--verify-native-identity", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
     parser.add_argument("--verify-download-slot-recycle", action="store_true")
@@ -313,6 +314,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects unsupported deterministic transfer evidence combinations."""
+
+    if args.verify_native_identity and (
+        args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
+        or args.verify_legacy_offer_budget or args.verify_download_slot_recycle or args.verify_rust_wire_identity
+        or args.verify_search_phrases or args.verify_unlimited_offers or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_native_partial_threshold or args.verify_native_large_file_status
+        or args.verify_peer_browse or args.verify_source_lifecycle or args.fixture_size_bytes != 2 * 1024 * 1024
+    ):
+        raise ValueError("Native identity needs one fresh 2 MiB stock or aMule transfer")
 
     if args.verify_rust_wire_identity and (
         args.client2_identity != "stock_emule"
@@ -3454,6 +3464,76 @@ def publish_reverse_browse_fixture(
     )
 
 
+def observe_native_identity(
+    *, args, paths, diagnostics, process_id, base_url, p2p_address, ports, client, app, control,
+    initial_hash, report,
+) -> None:
+    """Reverse one real transfer on the same two profiles and compare the admission modes."""
+    import hashlib
+
+    from emule_test_harness import diag_event_runs, secident_audit
+
+    def events():
+        for part in diag_event_runs.select_latest_diag_run(
+            diagnostics.glob("*.jsonl"), client="rust", process_id=process_id,
+        ):
+            yield from diag_event_runs.load_diag_event_segment(part, allow_incomplete_tail=True)
+
+    identity = {
+        "peer_hash": native_network_user_hash(Path(client["config_dir"]), args.client2_identity),
+        "peer_port": ports["client2_tcp"], "expected_ip": p2p_address,
+    }
+    report["processId"] = process_id
+    report["peerIdentitySha256"] = hashlib.sha256(identity["peer_hash"]).hexdigest()
+    report["download"] = secident_audit.verified_native_transfer(
+        events(), **identity, file_hash=initial_hash, upload=False,
+    )
+    if report["download"]["requestMode"] != "key-and-signature":
+        raise RuntimeError("Fresh Rust profile did not request the native peer's public key")
+    anchor = publish_reverse_browse_fixture(
+        base_url, args.api_key, paths.source_artifacts_dir / "identity-share",
+        host=p2p_address, port=ports["client1_tcp"],
+    )
+    report["expectedUploadSha256"] = anchor.anchor_sha256
+    incoming = Path(client["incoming_dir"]) / anchor.anchor_name
+    if incoming.exists():
+        raise RuntimeError("Expected an unused native transfer destination")
+    if args.client2_identity == "stock_emule":
+        submit_stock_download_link(app, anchor.source_link)
+    else:
+        amule_client.run_command(
+            control, ec_port=ports["client2_ec"], ec_password=args.api_key, command=f"add {anchor.source_link}",
+        )
+
+    def selected_score():
+        rows = rows_from_result(rest_smoke.http_request(base_url, "/api/v1/uploads", api_key=args.api_key))
+        active = [row for row in rows if isinstance(row, dict)
+                  and row.get("requestedFileHash", "").lower() == anchor.anchor_hash.lower()
+                  and row.get("uploadState") == "uploading" and row.get("sessionUploadedBytes", 0) > 0]
+        if not active:
+            return None
+        if len(active) != 1:
+            raise RuntimeError("Ambiguous active upload for the returning native peer")
+        detail = rust_local_ed2k.request_json(base_url, "GET", f"/api/v1/uploads/{active[0]['id']}", args.api_key)
+        return secident_audit.verified_upload_score(detail, **identity, file_hash=anchor.anchor_hash)
+
+    report["active"] = live_common.wait_for(
+        selected_score, args.transfer_completion_timeout_seconds, 0.25, "active native upload and scoring details",
+    )
+    if report["active"]["scoreBreakdown"]["creditRatio"] <= 1:
+        raise RuntimeError("Verified peer did not receive credit from the preceding download")
+    report["delivery"] = wait_for_completed_file(
+        incoming, expected_size=anchor.anchor_size, expected_sha256=anchor.anchor_sha256,
+        timeout_seconds=args.transfer_completion_timeout_seconds,
+    )
+    report["upload"] = secident_audit.verified_native_transfer(
+        events(), **identity, file_hash=anchor.anchor_hash, upload=True,
+    )
+    if (report["upload"]["requestMode"] != "signature-only"
+            or report["upload"]["hello"] <= report["download"]["partRequest"]):
+        raise RuntimeError("Expected a new connection using the original verified key")
+
+
 def wait_for_reverse_browse_upload(base_url: str, api_key: str, file_hash: str) -> None:
     """Start the native browse after Rust has already served part of the anchor."""
     def active_anchor():
@@ -4612,7 +4692,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not amule_availability.available:
                 raise RuntimeError(f"Could not verify the aMule reference client: {amule_availability.reason}")
-        if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback:
+        if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback or args.verify_native_identity:
             if args.p2p_bind_interface_name or args.p2p_bind_interface_address:
                 raise ValueError(
                     "This scenario owns its deterministic HighID address; "
@@ -4624,7 +4704,7 @@ def main(argv: list[str] | None = None) -> int:
                 test_high_id_address,
                 windows_route_address,
             ) = provision_windows_high_id_address(
-                amule_source_link=verify_amule_browse or native_sx2_callback,
+                amule_source_link=verify_amule_browse or native_sx2_callback or args.verify_native_identity,
             )
             p2p_address = test_high_id_address
             if native_sx2_callback:
@@ -4655,7 +4735,7 @@ def main(argv: list[str] | None = None) -> int:
                 "mode": "upstream-server-identity-probe",
                 "address": test_high_id_address,
                 "interfaceAddress": windows_route_address,
-                "candidateNetwork": RELAYED_REASK_HIGH_ID_NETWORK,
+                "candidateNetwork": test_high_id_pool.candidate_network,
                 "ephemeral": True,
             }
 
@@ -5185,6 +5265,7 @@ def main(argv: list[str] | None = None) -> int:
                 'network.servers.reconnectIntervalSeconds': 60,
                 **({'network.peerBrowsing.autoBrowseEnabled': True}
                    if args.verify_automatic_peer_browse else {}),
+                **({'transfers.uploadLimitBytesPerSecond': 262_144} if args.verify_native_identity else {}),
                 **({'transfers.uploadLimitBytesPerSecond': 65_536 if verify_amule_browse else 262_144,
                     'transfers.upload.sharedFilesVisibility': 'everyone'}
                    if args.verify_peer_browse else {}),
@@ -5273,7 +5354,8 @@ def main(argv: list[str] | None = None) -> int:
             # For the requester proof, reproduce the server-verified HighID
             # route instead of relying on Windows to select the managed alias.
             amule_bind_address = (
-                p2p_address if verify_amule_browse and verify_reverse_browse else native_target_bind_address
+                p2p_address if args.verify_native_identity or (verify_amule_browse and verify_reverse_browse)
+                else native_target_bind_address
             )
             amule_client.configure_profile(
                 config_dir=Path(client2["config_dir"]),
@@ -6891,6 +6973,19 @@ def main(argv: list[str] | None = None) -> int:
                 rust_diagnostics_dir, process_id=client1_process.pid,
                 peer=f"{p2p_address}:{ports['client2_tcp']}", file_hash=transfer_hash,
             )
+        if args.verify_native_identity:
+            current_phase = "native_secure_identity"
+            assigned = report["checks"]["client_id_classes"]["clients"]
+            evidence = report["checks"]["native_secure_identity"] = {
+                "rustHighId": assigned["client1"]["high_id"], "nativeHighId": assigned["client2"]["high_id"],
+            }
+            observe_native_identity(
+                args=args, paths=paths, diagnostics=rust_diagnostics_dir, process_id=client1_process.pid,
+                base_url=base_url, p2p_address=p2p_address, ports=ports, client=client2,
+                app=client2_app, control=client2_control_exe, initial_hash=transfer_hash, report=evidence,
+            )
+            from emule_test_harness import secident_audit
+            secident_audit.verify_identity_result(evidence, report["checks"])
         reverse_browse = None
         if verify_reverse_browse:
             current_phase = "publish_rust_reverse_browse_fixture"
@@ -7339,6 +7434,7 @@ def main(argv: list[str] | None = None) -> int:
                 "relayed_reask_high_id_address" if args.transfer_scenario == RELAYED_REASK
                 else "native_sx2_high_id_address" if native_sx2_callback
                 else "native_smart_id_address" if args.transfer_scenario == NATIVE_SMART_ID
+                else "native_identity_high_id_address" if args.verify_native_identity
                 else "amule_browse_high_id_address"
             )
             close_results[cleanup_key] = {

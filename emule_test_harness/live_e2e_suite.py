@@ -127,6 +127,8 @@ NATIVE_ED2K_PHRASE_SEARCH_SUITE = "native-ed2k-phrase-search"
 NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
 ED2K_SERVER_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
+    "native-ed2k-secure-ident-stock",
+    "native-ed2k-secure-ident-amule",
     "native-download-slot-recycle",
     "multi-client-p2p-matrix",
     NATIVE_ED2K_FILE_METADATA_SUITE,
@@ -232,6 +234,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-stock-replay-direct",
         "native-kad-stock-replay-buddy",
         "native-kad-ingress-admission",
+        "native-ed2k-secure-ident-stock",
+        "native-ed2k-secure-ident-amule",
         "native-download-slot-recycle",
         "local-kad-swarm",
         "multi-client-p2p-matrix",
@@ -422,6 +426,20 @@ SUITE_SPECS = (
     SuiteSpec(
         name="local-kad-mixed-client-swarm",
         script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-secure-ident-stock",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-secure-ident-amule",
+        script_name="deterministic-two-client-transfer.py",
         category="protocol",
         network_scope="lan",
         default_enabled=False,
@@ -1448,6 +1466,7 @@ def build_suite_command(
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation"}
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
+        or spec.name == "native-ed2k-secure-ident-amule"
     ):
         command.extend(["--amule-revision", amule_revision])
     native_matrix_selection = multi_client_native_sx2 or multi_client_native_size_boundary
@@ -1477,6 +1496,11 @@ def build_suite_command(
         command.extend([
             "--protocol-case", "plain-server-plain-clients",
             "--transfer-scenario", "buddy-callback",
+        ])
+    if spec.name in {"native-ed2k-secure-ident-stock", "native-ed2k-secure-ident-amule"}:
+        identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
+        command.extend([
+            "--client2-identity", identity, "--verify-native-identity", "--fixture-size-bytes", "2097152",
         ])
     if spec.name == "native-download-slot-recycle":
         command.extend([

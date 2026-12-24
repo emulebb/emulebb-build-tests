@@ -1398,6 +1398,22 @@ def test_non_search_scenarios_keep_the_multi_part_fixture_default() -> None:
     assert args.fixture_size_bytes == module.DEFAULT_FIXTURE_SIZE_BYTES
 
 
+@pytest.mark.parametrize("peer", ["stock_emule", "amule"])
+def test_native_identity_requires_an_independent_fresh_peer(peer) -> None:
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-native-identity", "--client2-identity", peer,
+        "--fixture-size-bytes", "2097152",
+    ]
+    module.validate_args(module.parse_args(base))
+    for extra in (
+        ["--client2-identity", "mfc_oracle"], ["--verify-peer-browse"], ["--verify-native-large-file-status"],
+        ["--verify-legacy-offer-budget"], ["--fixture-size-bytes", "16"],
+    ):
+        with pytest.raises(ValueError, match="Native identity"):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
 def test_reference_clients_reject_mfc_protocol_case() -> None:
     module = load_suite_module()
     args = module.parse_args(

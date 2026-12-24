@@ -1164,6 +1164,26 @@ def test_native_ed2k_buddy_callback_runs_existing_bilateral_case(tmp_path: Path)
     assert option_values(command, "--transfer-scenario") == ["buddy-callback"]
 
 
+@pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
+def test_native_secure_ident_selected_without_overrides(tmp_path, peer, identity):
+    selected = suite_spec("native-ed2k-secure-ident-" + peer)
+    server = tmp_path / "ed2k-server"
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", client2_app_exe=tmp_path / "mfc.exe", ed2k_server_exe=server,
+        amule_revision="b" * 40,
+    )
+    assert not selected.default_enabled
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert "--verify-native-identity" in command
+    assert option_values(command, "--client2-identity") == [identity]
+    assert option_values(command, "--client2-app-exe") == []
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert option_values(command, "--fixture-size-bytes") == ["2097152"]
+    assert option_values(command, "--amule-revision") == (["b" * 40] if peer == "amule" else [])
+
+
 def test_native_slot_recycle_uses_frozen_stock_and_owns_peer_binding(tmp_path: Path) -> None:
     mfc = tmp_path / "emulebb.exe"
     server = tmp_path / "server.exe"
