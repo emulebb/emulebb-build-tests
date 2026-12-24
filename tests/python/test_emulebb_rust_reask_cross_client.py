@@ -364,7 +364,9 @@ def test_every_campaign_rust_process_uses_the_authoritative_diagnostics_binary()
 
     assert "resolve_rust_diagnostics_exe" in source
     assert "resolve_rust_regular_exe" not in source
-    assert "EMULEBB_RUST_LOG_DIR" in source
+    assert "rust_client.local_packet_diagnostics_env(packet_dir)" in source
+    assert "env=env" in source
+    assert "os.environ" not in source
     assert "DIAGNOSTIC_CLIENT_UDP_VERSION_ENV" in source
 
 

@@ -139,6 +139,16 @@ def rust_cargo_env() -> dict[str, str]:
     return env
 
 
+def local_packet_diagnostics_env(directory: Path) -> dict[str, str]:
+    """Give an isolated fixture its own logs and no optional public STUN discovery."""
+    env = os.environ.copy()
+    if env.setdefault("EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN", "1") != "1":
+        raise ValueError("Local packet fixtures require optional public STUN to be disabled")
+    directory.mkdir(parents=True, exist_ok=True)
+    env["EMULEBB_RUST_LOG_DIR"] = str(directory.resolve())
+    return env
+
+
 def write_rust_profile(
     profile_dir: Path, *, rust_repo: Path, rest_addr: str, rest_port: int,
     api_key: str, settings: dict[str, object] | None = None,

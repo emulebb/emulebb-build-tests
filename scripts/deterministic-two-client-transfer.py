@@ -482,10 +482,7 @@ def validate_args(args: argparse.Namespace) -> None:
 def rust_diagnostics_child_env(diagnostics_dir: Path) -> dict[str, str]:
     """Builds a child-only Rust diagnostics environment without mutating operator state."""
 
-    diagnostics_dir.mkdir(parents=True, exist_ok=True)
-    child_env = os.environ.copy()
-    child_env["EMULEBB_RUST_LOG_DIR"] = str(diagnostics_dir.resolve())
-    return child_env
+    return rust_client.local_packet_diagnostics_env(diagnostics_dir)
 
 
 def prepare_legacy_offer_catalog(

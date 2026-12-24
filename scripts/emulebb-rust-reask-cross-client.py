@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from dataclasses import dataclass
@@ -926,30 +925,10 @@ def start_rust(
         get_workspace_output_root()
     )
     packet_dir = paths.source_artifacts_dir / f"rust-{label}-packet-dump"
-    packet_dir.mkdir(parents=True, exist_ok=True)
-    previous_rust_log = os.environ.get("RUST_LOG")
-    previous_diagnostic_dir = os.environ.get("EMULEBB_RUST_LOG_DIR")
-    previous_udp_version = os.environ.get(DIAGNOSTIC_CLIENT_UDP_VERSION_ENV)
-    try:
-        os.environ["RUST_LOG"] = RUST_LOG
-        os.environ["EMULEBB_RUST_LOG_DIR"] = str(packet_dir)
-        os.environ[DIAGNOSTIC_CLIENT_UDP_VERSION_ENV] = str(selected_udp_version)
-        process = rust_client.start_rust_client_executable(
-            executable, profile, out_path
-        )
-    finally:
-        if previous_rust_log is None:
-            os.environ.pop("RUST_LOG", None)
-        else:
-            os.environ["RUST_LOG"] = previous_rust_log
-        if previous_diagnostic_dir is None:
-            os.environ.pop("EMULEBB_RUST_LOG_DIR", None)
-        else:
-            os.environ["EMULEBB_RUST_LOG_DIR"] = previous_diagnostic_dir
-        if previous_udp_version is None:
-            os.environ.pop(DIAGNOSTIC_CLIENT_UDP_VERSION_ENV, None)
-        else:
-            os.environ[DIAGNOSTIC_CLIENT_UDP_VERSION_ENV] = previous_udp_version
+    env = rust_client.local_packet_diagnostics_env(packet_dir)
+    env["RUST_LOG"] = RUST_LOG
+    env[DIAGNOSTIC_CLIENT_UDP_VERSION_ENV] = str(selected_udp_version)
+    process = rust_client.start_rust_client_executable(executable, profile, out_path, env=env)
     base_url = f"http://{lan_bind_addr}:{rest_port}"
     try:
         cc.wait_for_rust_rest(base_url, process, out_path, api_key, 60.0)

@@ -2446,6 +2446,8 @@ def test_rust_diagnostics_child_env_does_not_mutate_parent(
     module = load_suite_module()
     parent_value = "operator-owned"
     monkeypatch.setenv("EMULEBB_RUST_LOG_DIR", parent_value)
+    isolated = "EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN"
+    monkeypatch.delenv(isolated, raising=False)
 
     child_env = module.rust_diagnostics_child_env(tmp_path / "diagnostics")
 
@@ -2453,6 +2455,12 @@ def test_rust_diagnostics_child_env_does_not_mutate_parent(
     assert child_env["EMULEBB_RUST_LOG_DIR"] == str(
         (tmp_path / "diagnostics").resolve()
     )
+    assert child_env[isolated] == "1"
+    assert isolated not in os.environ
+    monkeypatch.setenv(isolated, "0")
+    with pytest.raises(ValueError, match="STUN"):
+        module.rust_diagnostics_child_env(tmp_path / "conflict")
+    assert os.environ[isolated] == "0"
 
 
 def test_wait_for_server_file_endpoint_reuses_shared_admin_polling(monkeypatch) -> None:
