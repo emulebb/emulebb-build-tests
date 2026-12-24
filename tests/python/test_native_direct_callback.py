@@ -179,23 +179,35 @@ def test_queue_rank_matches_the_incoming_file_request_before_detaching():
         return {
             "seq": seq, "event": "packet", "family": "ed2k_tcp", "keys": {"peer": PEER.tcp},
             "body": {
-                "flow": "listener", "direction": "send" if seq == 3 else "recv",
-                "outcome": "send_succeeded" if seq == 3 else "accepted",
+                "flow": "listener", "direction": "send" if seq in (2, 4) else "recv",
+                "outcome": "send_succeeded" if seq in (2, 4) else "accepted",
                 "opcodeName": opcode, "payloadHex": payload.hex(),
             },
         }
 
     hello = sent(1, "OP_HELLO", waiter_hello())
-    request = sent(2, "OP_STARTUPLOADREQ", b"F" * 16)
-    rank = sent(3, "OP_QUEUERANKING", b"\1" + bytes(11))
-    rows = [hello, request, rank]
-    result = callback.queued_exchange(rows, PEER, 1, b"F" * 16)
+    source = b"R" * 16 + b"\xc6\x33\x64\x0d\x36\x12"
+    answer = sent(2, "OP_HELLOANSWER", source + bytes(10))
+    request = sent(3, "OP_STARTUPLOADREQ", b"F" * 16)
+    rank = sent(4, "OP_QUEUERANKING", b"\1" + bytes(11))
+
+    def exchange(rows, digest=b"F" * 16):
+        return callback.queued_exchange(rows, PEER, 1, digest, expected_source=source)
+
+    rows = [hello, answer, request, rank]
+    result = exchange(rows)
     assert result["advertised"]["clientUdp"] == PEER.udp_port
-    assert result["rankSequence"] == 3
+    assert result["highIdAnswer"] == 2
+    assert result["rankSequence"] == 4
     with pytest.raises(ValueError):
-        callback.queued_exchange(rows, PEER, 1, b"X" * 16)
+        exchange(rows, b"X" * 16)
     with pytest.raises(ValueError):
-        callback.queued_exchange([hello, rank], PEER, 1, b"F" * 16)
-    assert not callback.queued_exchange([hello, request], PEER, 1, b"F" * 16)
+        exchange([hello, answer, rank])
+    with pytest.raises(ValueError):
+        exchange([hello, request, rank])
+    low = sent(2, "OP_HELLOANSWER", source[:16] + b"\1\0\0\0" + source[20:])
+    with pytest.raises(ValueError, match="HighID"):
+        exchange([hello, low, request, rank])
+    assert not exchange([hello, answer, request])
     rank["keys"]["peer"] = PEER.udp
-    assert not callback.queued_exchange(rows, PEER, 1, b"F" * 16)
+    assert not exchange(rows)

@@ -322,14 +322,14 @@ def check_waiter_hello(raw: bytes, peer: native_kad_interop.NativeKadPeer, crypt
     return {"lowId": client_id, "direct": True, "clientUdp": ports[0] & 0xffff, "crypt": crypt}
 
 
-def queued_exchange(records, peer, crypt, file_hash):
+def queued_exchange(records, peer, crypt, file_hash, *, expected_source):
     """One HELLO and queue rank before any promotion, tied to the requested file."""
     selected = [
         r for r in records
         if r["family"] == "ed2k_tcp" and r["event"] == "packet"
         and r["keys"].get("peer", "").startswith(peer.bind_ip + ":")
     ]
-    hello = start = None
+    hello = answer = start = None
     for row in selected:
         body = row["body"]
         opcode = body.get("opcodeName")
@@ -341,8 +341,14 @@ def queued_exchange(records, peer, crypt, file_hash):
         elif hello and row["keys"]["peer"] == hello["keys"]["peer"]:
             if opcode == "OP_ACCEPTUPLOADREQ":
                 raise ValueError("Native received a premature grant")
+            if opcode == "OP_HELLOANSWER" and body["direction"] == "send" and body["outcome"] == "send_succeeded":
+                # Stock caches the source ID. A first greeting with two LowIDs
+                # cannot result in a TCP callback, even with a correct UDP frame.
+                if answer or not bytes.fromhex(body["payloadHex"]).startswith(expected_source):
+                    raise ValueError("Expected one HighID greeting from the queued source")
+                answer = row["seq"]
             if opcode == "OP_STARTUPLOADREQ" and body["direction"] == "recv" and body["outcome"] == "accepted":
-                if start or bytes.fromhex(body["payloadHex"])[:16] != file_hash:
+                if not answer or start or bytes.fromhex(body["payloadHex"])[:16] != file_hash:
                     raise ValueError("Conflicting queued upload requests")
                 start = row["seq"]
             if opcode == "OP_QUEUERANKING" and body["direction"] == "send" and body["outcome"] == "send_succeeded":
@@ -352,6 +358,7 @@ def queued_exchange(records, peer, crypt, file_hash):
                 return {
                     "hello": hello["seq"], "request": start, "rank": rank, "rankSequence": row["seq"],
                     "transportPeer": hello["keys"]["peer"], "advertised": options,
+                    "highIdAnswer": answer,
                 }
     return None
 
@@ -383,7 +390,7 @@ def start_waiter(*, dtt, waiter, peer, file_hash, bind, tcp, user_hash, enabled,
 
 def queued_native_offer(
     *, dtt, base, args, waiter, peer, bind, tcp, user_hash, enabled, crypt, mode,
-    directory, process, diagnostic, file_hash, payload, finish, udp, output,
+    directory, process, diagnostic, file_hash, payload, finish, udp, output, retire_server,
 ):
     """Occupy the one base slot until the native waiter has left its original socket."""
     import psutil
@@ -430,7 +437,10 @@ def queued_native_offer(
                 records = converged_live_wire.load_current_diag_records(
                     diagnostic, side="rust", process_id=process.pid, allow_incomplete_active_tail=True,
                 )
-                pending = queued_exchange(records, peer, crypt, bytes.fromhex(file_hash))
+                pending = queued_exchange(
+                    records, peer, crypt, bytes.fromhex(file_hash),
+                    expected_source=user_hash + socket.inet_aton(bind) + struct.pack("<H", tcp),
+                )
                 if not pending:
                     return None
                 evidence.update(pending, id=row["id"], serverRequest=op)
@@ -450,6 +460,13 @@ def queued_native_offer(
             interval_seconds=2, retry_exceptions=(), description="detached native LowID waiter",
         )
         evidence.update(detached=True, holderBytes=position)
+        if retire_server is not None:
+            # Invalidate the server address after detachment, before releasing
+            # the slot. Promotion must use current evidence, not the greeting.
+            retire_server()
+            if (find_waiter() or {}).get("id") != evidence["id"]:
+                raise ValueError("Address loss displaced the original waiter")
+            evidence["addressLostWhileDetached"] = True
 
     def decision():
         lines = output.read_text(encoding="utf-8").splitlines()
@@ -590,12 +607,18 @@ def observe_callback(
         )
         if "isolated diagnostics disabled optional public STUN probes" not in output.read_text(encoding="utf-8"):
             raise RuntimeError("Missing isolated public address fixture")
-        if not has_address:
+
+        def retire_server():
             rest.request_json(base, "POST", "/api/v1/servers/operations/disconnect", args.api_key, {})
             status = rest.request_json(base, "GET", "/api/v1/status", args.api_key)
             if status["stats"]["ed2kConnected"] is not False or not ready():
                 raise RuntimeError("Server-only retirement did not retain active Kad")
-        address = address_evidence(base, args.api_key, bind if has_address else None)
+            return address_evidence(base, args.api_key, None)
+
+        if not has_address and waiter is None:
+            address = retire_server()
+        else:
+            address = address_evidence(base, args.api_key, bind)
         finish = start_capture(owned, directory, bind, peer.bind_ip, lab.helpers[1], peer.udp_port)
         if waiter is None:
             sent_results, captured, transfer = discovery_offer(
@@ -609,9 +632,10 @@ def observe_callback(
                 dtt=dtt, base=base, args=args, waiter=waiter, peer=peer, bind=bind, tcp=tcp,
                 user_hash=bytes.fromhex(login["user_hash"]), enabled=enabled, crypt=crypt, mode=mode,
                 directory=directory, process=process, diagnostic=diagnostic, file_hash=file_hash, payload=payload,
-                finish=finish, udp=udp, output=output,
+                finish=finish, udp=udp, output=output, retire_server=None if has_address else retire_server,
             )
             route = {"queued": evidence}
+            address = address_evidence(base, args.api_key, bind if has_address else None)
         rest.request_json(base, "POST", "/api/v1/app/shutdown", args.api_key, {"confirmShutdown": True})
         if process.wait(timeout=60) != 0:
             raise RuntimeError("Unclean callback process shutdown")
