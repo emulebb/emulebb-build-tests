@@ -316,6 +316,46 @@
       "verdict": "parity"
     },
     {
+      "coverageId": "kad.crypto.node-id",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "Rust sent a NodeID HELLO to frozen stock with both eD2K settings. Stock answered that request.",
+      "receiptIds": [
+        "rust-stock-kad-disabled-20261224t091615z",
+        "rust-stock-kad-enabled-20261224t091615z"
+      ],
+      "verdict": "parity"
+    },
+    {
+      "coverageId": "kad.crypto.receiver-key",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "Both stock HELLO replies verified the receiver key and matched the admitted endpoint and ID.",
+      "receiptIds": [
+        "rust-stock-kad-disabled-20261224t091615z",
+        "rust-stock-kad-enabled-20261224t091615z"
+      ],
+      "verdict": "parity"
+    },
+    {
+      "coverageId": "kad.flow.firewall",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "The exact fresh tester answered each TCP request by keyed UDP on the advertised port before the open verdict.",
+      "receiptIds": [
+        "rust-stock-kad-disabled-20261224t091615z",
+        "rust-stock-kad-enabled-20261224t091615z"
+      ],
+      "verdict": "parity"
+    },
+    {
+      "coverageId": "kad.frame.e4",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "Rust admitted the referred contact and exchanged E4 HELLO frames with the matching stock peer.",
+      "receiptIds": [
+        "rust-stock-kad-disabled-20261224t091615z",
+        "rust-stock-kad-enabled-20261224t091615z"
+      ],
+      "verdict": "parity"
+    },
+    {
       "coverageId": "kad.ingress.admission",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
       "reason": "Rust state-machine tests verified admission before sender-state changes and one-time pending correlation. On the isolated tracked route Rust and MFC each reported an anti-flood drop, answered one of twelve tracked pings, and still answered the separate control peer.",
@@ -2658,6 +2698,68 @@
           "authorityId": "rust-product",
           "executableSha256": "3f4fc50004246055aa4da4856674737e1ac5ec58087f24acdcd47cf3368af42f",
           "sourceRevision": "c846eec43161c534b697b704c690605ad4207678"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T091615Z-emulebb-main-release-3688/native-kad-verify-stock-disabled/local-kad-mixed-client-swarm-result.json",
+      "artifactSha256": "6ce101e508d89c9654147457e00fe87ea786dd3221d03d110b2c00f9ce905b0c",
+      "coverageIds": [
+        "kad.crypto.node-id",
+        "kad.crypto.receiver-key",
+        "kad.flow.firewall",
+        "kad.frame.e4"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine",
+        "local-cross-client"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-stock-kad-disabled-20261224t091615z",
+      "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
+      "runnerRevision": "a9a1b7e7f75dfe5bac49c86a4253e637809f61fe",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3fd82fe4e226afda1c1bd033d9a033d1c2eed78fa89ea21e2889ffeb6fb1fe82",
+          "sourceRevision": "b7670542ba920a08d911925599697deb5ce53131"
+        },
+        {
+          "authorityId": "stock-instrumented",
+          "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
+          "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T091615Z-emulebb-main-release-3688/native-kad-verify-stock-enabled/local-kad-mixed-client-swarm-result.json",
+      "artifactSha256": "6ed85e47c857f952230e3cddf741e0f69b3d7ccea68540b3d2313d03b56476e7",
+      "coverageIds": [
+        "kad.crypto.node-id",
+        "kad.crypto.receiver-key",
+        "kad.flow.firewall",
+        "kad.frame.e4"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine",
+        "local-cross-client"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-stock-kad-enabled-20261224t091615z",
+      "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
+      "runnerRevision": "a9a1b7e7f75dfe5bac49c86a4253e637809f61fe",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3fd82fe4e226afda1c1bd033d9a033d1c2eed78fa89ea21e2889ffeb6fb1fe82",
+          "sourceRevision": "b7670542ba920a08d911925599697deb5ce53131"
+        },
+        {
+          "authorityId": "stock-instrumented",
+          "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
+          "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
         }
       ]
     }
