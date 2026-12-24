@@ -256,6 +256,8 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
                 tracking = observe_tracking((bind, spec.udp_port), tracked_source, control_source)
             except (OSError, RuntimeError) as error:
                 raise RuntimeError(f"{name} tracking witness failed: {error}") from error
+            if name == "rust" and (tracking["trackedReplies"] != 1 or not tracking["bootstrapAfterBurst"]):
+                raise RuntimeError(f"Unexpected Rust Kad family admission after an unverified burst: {tracking}")
             port_check = subprocess.run(
                 [
                     "wsl.exe", "--user", "root", "--cd", runner_root, "--",
@@ -295,11 +297,15 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
                     description=f"{name} tracked admission verdict for the bounded local peer",
                 ),
             }
+            if name == "rust" and results[name]["trackerVerdict"] != "anti_flood_drop":
+                raise RuntimeError("Unverified Kad requests must receive an ordinary quota drop")
     with mfc.executable.open("rb") as binary:
         oracle_digest = hashlib.file_digest(binary, "sha256").hexdigest()
     return {
         "witnesses": results,
         "rustRuntime": rust_runtime,
+        "runnerRevision": dtt.git_head_revision(REPO_ROOT),
+        "rustExecutableSha256": dtt.file_sha256(Path(rust_runtime["executable"])),
         "oracleCheckoutRevision": mfc.source_revision,
         "oracleExecutableSha256": oracle_digest,
     }

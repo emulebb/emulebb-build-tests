@@ -38,6 +38,7 @@ from emule_test_harness import direct_callback_diagnostic_evidence  # noqa: E402
 from emule_test_harness import direct_callback_probe  # noqa: E402
 from emule_test_harness import docker_ed2k_source_publisher  # noqa: E402
 from emule_test_harness import kad_nodes  # noqa: E402
+from emule_test_harness import legacy_offer_evidence  # noqa: E402
 from emule_test_harness import mfc_known_met  # noqa: E402
 from emule_test_harness import mfc_profile_import  # noqa: E402
 from emule_test_harness import relayed_reask_diagnostic_evidence  # noqa: E402
@@ -84,10 +85,9 @@ API_KEY = "deterministic-two-client-transfer-key"
 DEFAULT_FIXTURE_SIZE_BYTES = 132 * 1024 * 1024
 DEFAULT_SERVER_PROTOCOL_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
 WIRE_IDENTITY_NICKNAME = "https://emulebb.org"
-LEGACY_OFFER_CATALOG_COUNT = 1_000
-LEGACY_OFFER_BATCH_COUNTS = [200, 150]
-LEGACY_OFFER_SOFT_LIMIT = sum(LEGACY_OFFER_BATCH_COUNTS)
-LEGACY_OFFER_QUIET_SECONDS = 62.0
+LEGACY_OFFER_CATALOG_COUNT = legacy_offer_evidence.CATALOG_FILES
+LEGACY_OFFER_SOFT_LIMIT = legacy_offer_evidence.SOFT_LIMIT
+LEGACY_OFFER_QUIET_SECONDS = legacy_offer_evidence.QUIET_SECONDS
 UNLIMITED_OFFER_CATALOG_COUNT = 201
 UNLIMITED_OFFER_DEADLINE_SECONDS = 70.0
 NATIVE_BROWSE_MAX_BUCKETS = 271
@@ -677,13 +677,10 @@ def observe_legacy_offer_budget(
     process_id: int, timeout_seconds: float,
 ) -> dict[str, object]:
     """Require the same bounded legacy publication before and after a real reconnect."""
-    def counts():
-        capture = converged_live_wire.load_current_diag_capture(
-            diagnostics_dir, side="rust", process_id=process_id, allow_incomplete_active_tail=True,
-        )
-        return legacy_offer_packet_counts(capture.records, server_endpoint)
+    trace = []
 
-    def require_epoch(expected: list[int]) -> dict[str, object]:
+    def require_epoch(epochs: int) -> dict[str, object]:
+        nonlocal trace
         observed = server_control.wait_for_client_shared_files(
             CLIENT01.nick, LEGACY_OFFER_SOFT_LIMIT, timeout_seconds,
         )
@@ -691,21 +688,28 @@ def observe_legacy_offer_budget(
             raise RuntimeError("Server observed more shares than its legacy soft limit")
         # Allow another full 60-second legacy publication interval to elapse.
         time.sleep(LEGACY_OFFER_QUIET_SECONDS)
-        actual = counts()
-        if actual != expected:
-            raise RuntimeError(f"Legacy OFFERFILES sequence differs: expected={expected}, observed={actual}")
+        capture = converged_live_wire.load_current_diag_capture(
+            diagnostics_dir, side="rust", process_id=process_id, allow_incomplete_active_tail=True,
+        )
+        packets = ed2k_tcp_packet_views(capture.records)
+        current = legacy_offer_evidence.publication_transcript(packets, server_endpoint)
+        if current[:len(trace)] != trace:
+            raise RuntimeError("First classic offer epoch changed across reconnect")
+        trace = current
+        actual = legacy_offer_evidence.validate_epochs(trace, server_endpoint, epochs)
         return {"cumulativePacketCounts": actual, "serverIndexedFiles": int(observed["shared_files"])}
 
-    first = require_epoch(LEGACY_OFFER_BATCH_COUNTS)
+    first = require_epoch(1)
     rust_local_ed2k.request_json(base_url, "POST", "/api/v1/servers/operations/disconnect", api_key)
     server_control.wait_for_client_absent(CLIENT01.nick, timeout_seconds)
     rust_local_ed2k.request_json(base_url, "POST", "/api/v1/servers/operations/connect", api_key)
     rust_local_ed2k.wait_for_ed2k_connected(base_url, api_key, timeout_seconds)
-    second = require_epoch(LEGACY_OFFER_BATCH_COUNTS * 2)
+    second = require_epoch(2)
     return {
         "catalogFiles": LEGACY_OFFER_CATALOG_COUNT,
         "advertisedSoftLimit": LEGACY_OFFER_SOFT_LIMIT,
         "quietSecondsPerConnection": LEGACY_OFFER_QUIET_SECONDS,
+        "publicationPackets": trace,
         "initial": first,
         "reconnected": second,
     }

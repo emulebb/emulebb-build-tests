@@ -23,6 +23,24 @@ def load_suite_module():
     return module
 
 
+def test_kad_ingress_measures_only_a_port_matched_pong(monkeypatch) -> None:
+    from unittest.mock import Mock
+    from emule_test_harness import native_kad_admission as admission
+
+    sock = Mock()
+    sock.getsockname.return_value = ("192.0.2.5", 0x1234)
+    sock.recv.side_effect = [b"\xe4\x61\x35\x12", b"\xe4\x61\x34\x12"]
+    clock = Mock(wraps=admission.time)
+    clock.monotonic_ns.side_effect = (4000, 5300, 6000)
+    monkeypatch.setattr(admission, "time", clock)
+    assert admission._measure_ping(sock) == 1300
+    assert sock.recv.call_count == 2
+    sock.send.assert_called_once_with(admission.PING)
+    sock.recv.side_effect = TimeoutError
+    with pytest.raises(RuntimeError, match="matching Kad fixture PONG"):
+        admission._measure_ping(sock)
+
+
 def test_mixed_kad_defaults_are_local_and_cross_client() -> None:
     module = load_suite_module()
     args = module.parse_args(["--lan-bind-addr", "192.0.2.10"])

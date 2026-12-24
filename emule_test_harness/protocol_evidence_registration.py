@@ -21,6 +21,7 @@ from emule_test_harness import docker_ed2k_source_publisher
 from emule_test_harness import ed2k_protocol_cases
 from emule_test_harness import ed2k_wire
 from emule_test_harness import kad_nodes
+from emule_test_harness import legacy_offer_evidence
 from emule_test_harness import native_slot_recycle
 from emule_test_harness import relayed_reask_diagnostic_evidence
 from emule_test_harness import rust_ed2k
@@ -6883,10 +6884,84 @@ def _build_native_slot_recycle_registration(
     }
 
 
+def _build_native_legacy_offer_registration(
+    report: dict[str, Any], report_path: Path, relative_report: Path,
+) -> dict[str, Any]:
+    """Recheck both exact packet budgets and the official server's independent index."""
+    checks = report["checks"]
+    witness = _object(checks.get("legacy_offer_budget"), "classic offer witness")
+    network = _object(report.get("network"), "network")
+    ports = _object(network.get("ports"), "ports")
+    endpoint = f"{network.get('ed2k_server_address')}:{_positive_int(ports.get('ed2k_tcp'), 'server TCP port')}"
+    _canonical_ipv4_endpoint(endpoint, "classic server")
+    counts = legacy_offer_evidence.validate_epochs(witness.get("publicationPackets"), endpoint, 2)
+    catalog_count = legacy_offer_evidence.CATALOG_FILES
+    limit = legacy_offer_evidence.SOFT_LIMIT
+    server = _object(report.get("ed2k_server"), "server")
+    limits = _object(server.get("limits"), "server limits")
+    if (limits.get("offerfiles_v1") is not False or limits.get("soft_limit_files") != limit
+            or witness.get("advertisedSoftLimit") != limit or witness.get("catalogFiles") != catalog_count
+            or witness.get("quietSecondsPerConnection") != legacy_offer_evidence.QUIET_SECONDS):
+        raise ValueError("Classic offer budget requires the known soft limit and quiet control")
+    for phase, expected in (("initial", counts[:2]), ("reconnected", counts)):
+        state = _object(witness.get(phase), phase)
+        if state.get("serverIndexedFiles") != limit or state.get("cumulativePacketCounts") != expected:
+            raise ValueError(f"Classic offer {phase} count disagrees with the wire or server")
+    if _object(checks.get("client1_server_client"), "server client").get("shared_files") != limit:
+        raise ValueError("Server must retain the exact classic offer budget")
+    profile = _profile_by_client_key(_object(report.get("profiles"), "profiles"), "emulebb_rust")
+    server_build = _object(checks.get("server_build"), "server build")
+    source = _object(server_build.get("source_build"), "server source")
+    official = "https://github.com/andrey23127/ed2k-server.git"
+    if (source.get("sourceUrl") != official or source.get("upstreamUrl") != official
+            or source.get("upstreamTip") != source.get("sourceRevision")):
+        raise ValueError("Classic offer witness needs the official ed2k-server tip selected for the run")
+    directory = relative_report.parent
+    if directory.name == "native-ed2k-legacy-offers" and directory.parent.parent.name == "live-e2e-suite":
+        directory = directory.parent
+    match = RUN_DIRECTORY_PATTERN.match(directory.name)
+    if not match:
+        raise ValueError("Classic offer receipt requires a timestamped deterministic run")
+    coverage = "server.offer.legacy-soft-budget"
+    layers = ["codec-transcript", "deterministic-state-machine"]
+    receipt_id = f"rust-ed2k-server-legacy-offers-{match.group('stamp').lower()}"
+    return {
+        "coverageEvidence": [{
+            "coverageId": coverage,
+            "evidenceLayers": layers,
+            "reason": "Both classic sessions sent 200 then 150 distinct offers, stopped at 350 and stayed quiet.",
+            "receiptIds": [receipt_id],
+            "verdict": "parity",
+        }],
+        "evidenceReceipt": {
+            "artifactLocator": f"output-root:{relative_report.as_posix()}",
+            "artifactSha256": _file_sha256(report_path),
+            "coverageIds": [coverage],
+            "evidenceLayers": layers,
+            "profileAuthority": PROFILE_AUTHORITY,
+            "receiptId": receipt_id,
+            "runnerPath": TRANSFER_RUNNER_PATH,
+            "runnerRevision": _lower_hex(report.get("runner_revision"), GIT_REVISION_PATTERN, "runner revision"),
+            "subjects": [
+                {
+                    "authorityId": "rust-product",
+                    "executableSha256": _lower_hex(profile.get("app_sha256"), SHA256_PATTERN, "Rust binary"),
+                    "sourceRevision": _lower_hex(profile.get("source_revision"), GIT_REVISION_PATTERN, "Rust source"),
+                },
+                {
+                    "authorityId": "ed2k-server-dependency",
+                    "executableSha256": _lower_hex(source.get("sha256"), SHA256_PATTERN, "server binary"),
+                    "sourceRevision": _lower_hex(source.get("sourceRevision"), GIT_REVISION_PATTERN, "server source"),
+                },
+            ],
+        },
+    }
+
+
 def build_transfer_registration(
     report_path: Path, *, output_root: Path
 ) -> dict[str, Any]:
-    """Validates one immutable Rust-from-MFC report and builds catalog rows."""
+    """Validate one immutable deterministic report and its scoped subjects."""
 
     resolved_output = output_root.resolve()
     resolved_report = report_path.resolve()
@@ -6910,7 +6985,11 @@ def build_transfer_registration(
             "report must be a passed deterministic-two-client-transfer receipt"
         )
     if isinstance(report.get("checks"), dict) and "native_download_slot_recycle" in report["checks"]:
+        if "legacy_offer_budget" in report["checks"]:
+            raise ValueError("A slot recycle receipt cannot claim a classic offer scenario")
         return _build_native_slot_recycle_registration(report, resolved_report, relative_report)
+    if isinstance(report.get("checks"), dict) and "legacy_offer_budget" in report["checks"]:
+        return _build_native_legacy_offer_registration(report, resolved_report, relative_report)
     run_directory = resolved_report.parent
     stamp_match = RUN_DIRECTORY_PATTERN.match(run_directory.name)
     if (
@@ -7125,7 +7204,7 @@ def run_transfer_registration_cli(argv: list[str] | None = None) -> int:
     """Validates a local receipt and prints deterministic catalog registration JSON."""
 
     parser = argparse.ArgumentParser(
-        description="Build protocol catalog rows from one Rust-from-MFC transfer receipt."
+        description="Build protocol catalog rows from one immutable deterministic transfer receipt."
     )
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--output-root", type=Path)

@@ -1,0 +1,104 @@
+"""The server budget comes from exact classic packets and independent server counts."""
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+import pytest
+
+from emule_test_harness import ed2k_wire, legacy_offer_evidence
+from emule_test_harness.protocol_evidence_registration import build_transfer_registration
+
+
+def packets():
+    epoch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def packet(offset, opcode, payload):
+        return {"flow": "server", "direction": "send", "remote_addr": "192.0.2.1:4661", "opcode": opcode,
+                "ts_utc": (epoch + timedelta(seconds=offset)).isoformat(), "payload_hex": payload.hex()}
+
+    def page(start, count):
+        return struct.pack("<I", count) + b"".join(
+            ed2k_wire.encode_offer_file(
+                file_hash=i.to_bytes(16, "little"), name="sample.bin", size=4,
+            )[4:] for i in range(start, start + count)
+        )
+
+    return [
+        row
+        for time in (0, 124)
+        for row in (
+            packet(time, ed2k_wire.OP_LOGINREQUEST, b"omitted"),
+            packet(time + 1, ed2k_wire.OP_OFFERFILES, page(1, 200)),
+            packet(time + 61, ed2k_wire.OP_OFFERFILES, page(201, 150)),
+        )
+    ]
+
+
+def test_native_legacy_witness_replays_two_epochs_and_pins_both_binaries(tmp_path: Path):
+    trace = legacy_offer_evidence.publication_transcript(packets(), "192.0.2.1:4661")
+    assert all("payloadHex" not in trace[i] for i in (0, 3))
+    assert legacy_offer_evidence.validate_epochs(trace[:3], "192.0.2.1:4661", 1) == [200, 150]
+    official = "https://github.com/andrey23127/ed2k-server.git"
+    source = {"sourceUrl": official, "upstreamUrl": official, "upstreamTip": "a" * 40,
+              "sourceRevision": "a" * 40, "sha256": "b" * 64}
+    witness = {
+        "publicationPackets": trace, "quietSecondsPerConnection": 62, "advertisedSoftLimit": 350,
+        "catalogFiles": 1000,
+        "initial": {"serverIndexedFiles": 350, "cumulativePacketCounts": [200, 150]},
+        "reconnected": {"serverIndexedFiles": 350, "cumulativePacketCounts": [200, 150, 200, 150]},
+    }
+    limits = {"offerfiles_v1": False, "soft_limit_files": 350}
+    report = {
+        "suite": "deterministic-two-client-transfer", "status": "passed", "runner_revision": "c" * 40,
+        "profiles": {"rust": {"client_key": "emulebb_rust", "app_sha256": "d" * 64, "source_revision": "e" * 40}},
+        "ed2k_server": {"limits": limits},
+        "network": {"ed2k_server_address": "192.0.2.1", "ports": {"ed2k_tcp": 4661}},
+        "checks": {"legacy_offer_budget": witness, "server_build": {"source_build": source},
+                   "client1_server_client": {"shared_files": 350}},
+    }
+    directory = tmp_path / "reports" / "live-e2e-suite" / "20260101T000000Z-run" / "native-ed2k-legacy-offers"
+    directory.mkdir(parents=True)
+    path = directory / "deterministic-two-client-transfer-result.json"
+
+    def register():
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return build_transfer_registration(path, output_root=tmp_path)["evidenceReceipt"]
+
+    receipt = register()
+    assert receipt["receiptId"] == "rust-ed2k-server-legacy-offers-20260101t000000z"
+    assert receipt["coverageIds"] == ["server.offer.legacy-soft-budget"]
+    assert receipt["artifactSha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert [s["sourceRevision"] for s in receipt["subjects"]] == ["e" * 40, "a" * 40]
+    assert [s["executableSha256"] for s in receipt["subjects"]] == ["d" * 64, "b" * 64]
+
+    report["checks"]["native_download_slot_recycle"] = {}
+    with pytest.raises(ValueError, match="slot recycle"):
+        register()
+    del report["checks"]["native_download_slot_recycle"]
+
+    for row, key, invalid in (
+        (limits, "offerfiles_v1", True), (source, "upstreamTip", "f" * 40),
+        (source, "sourceUrl", "https://example.invalid/server.git"),
+        (witness["initial"], "serverIndexedFiles", 349), (witness, "quietSecondsPerConnection", 0),
+        (witness["reconnected"], "cumulativePacketCounts", [200, 150]),
+        (trace[4], "endpoint", "192.0.2.2:4661"), (trace[0], "opcode", True),
+        (trace[3], "tsUtc", trace[2]["tsUtc"]), (trace[2], "tsUtc", trace[1]["tsUtc"]),
+        (trace[5], "payloadHex", trace[1]["payloadHex"]), (witness, "publicationPackets", trace[1:]),
+    ):
+        saved, row[key] = row[key], invalid
+        with pytest.raises(ValueError):
+            register()
+        row[key] = saved
+
+
+def test_classic_budget_rejects_duplicate_files_at_the_same_packet_count():
+    records = packets()
+    payload = bytes.fromhex(records[2]["payload_hex"])
+    repeated = ed2k_wire.encode_offer_file(file_hash=(1).to_bytes(16, "little"), name="sample.bin", size=4)[4:]
+    records[2]["payload_hex"] = (payload[:4] + repeated + payload[4 + len(repeated):]).hex()
+    trace = legacy_offer_evidence.publication_transcript(records, "192.0.2.1:4661")
+    with pytest.raises(ValueError, match="different files"):
+        legacy_offer_evidence.validate_epochs(trace, "192.0.2.1:4661", 2)
