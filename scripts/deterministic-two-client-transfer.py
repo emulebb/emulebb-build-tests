@@ -284,6 +284,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-offerfiles-v1-stock-fallback", action="store_true")
     parser.add_argument("--verify-legacy-offer-budget", action="store_true")
     parser.add_argument("--verify-unlimited-offers", action="store_true")
+    parser.add_argument("--verify-search-phrases", action="store_true")
     parser.add_argument("--verify-rust-wire-identity", choices=("emulebbRust", "stockEmule072a"))
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
@@ -320,6 +321,13 @@ def validate_args(args: argparse.Namespace) -> None:
         or args.verify_legacy_offer_budget
     ):
         raise ValueError("Rust wire identity proof requires a stock full-link transfer with an explicit local server.")
+
+    if args.verify_search_phrases and (
+        args.verify_unlimited_offers or args.verify_legacy_offer_budget or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_rust_wire_identity or args.transfer_scenario != FULL_METADATA_LINK
+        or args.client2_identity != "stock_emule"
+    ):
+        raise ValueError("Phrase searches require a separate stock full-link session and the current server.")
 
     if args.verify_unlimited_offers and (
         args.verify_legacy_offer_budget or args.verify_offerfiles_v1_stock_fallback
@@ -542,6 +550,59 @@ def require_unlimited_offer_packets(packets, catalog: set[str], evidence: dict) 
     if not 59 <= interval <= UNLIMITED_OFFER_DEADLINE_SECONDS:
         raise RuntimeError(f"Expected a 60-second classic OFFERFILES interval, observed {interval}s")
     return batches[1][0]
+
+
+PHRASE_SEARCH_FILES = (
+    "Alpha.Beta.xlsx", "Beta.Alpha.xlsx", "Alpha.Other.Beta.xlsx", "Alpha.Beta.wv",
+)
+
+
+def publish_phrase_search_files(publisher, observer, timeout_seconds: float) -> list[dict]:
+    """Publish distinguishable controls in one packet before the Rust login."""
+    entries = [
+        {"hash": (bytes([index]) * 16).hex(), "name": name, "size": SERVER_SEARCH_FILE_SIZE + index}
+        for index, name in enumerate(PHRASE_SEARCH_FILES, start=1)
+    ]
+    payload = struct.pack("<I", len(entries)) + b"".join(
+        ed2k_wire.encode_offer_file(file_hash=bytes.fromhex(entry["hash"]),
+                                    name=entry["name"], size=entry["size"])[4:]
+        for entry in entries
+    )
+    publisher.send(ed2k_wire.OP_OFFERFILES, payload)
+    for entry in entries:
+        observed = observer.wait_for_file(entry["hash"], entry["size"], timeout_seconds)
+        if observed.get("indexed") is not True or observed.get("name") != entry["name"]:
+            raise RuntimeError(f"Phrase search control was not indexed correctly: {observed}")
+    return entries
+
+
+def observe_phrase_searches(
+    base_url: str, api_key: str, entries: list[dict], timeout_seconds: float, evidence: list[dict],
+) -> None:
+    """Check exact sets so reordered words, gaps, omissions and duplicates all fail."""
+    for query, family, indices in (
+        ("Alpha Beta", "", (0, 1, 2, 3)),
+        ('"Alpha Beta"', "", (0, 3)),
+        ('"Alpha Beta"', "document", (0,)),
+        ('"Alpha Beta"', "audio", (3,)),
+    ):
+        request = {"query": query, "type": family, "method": "server"}
+        created = rust_local_ed2k.request_json(base_url, "POST", "/api/v1/searches", api_key, request)
+        search_id = str(created["id"])
+
+        def completed(search_id=search_id):
+            page = rust_local_ed2k.read_search_snapshot(base_url, api_key, search_id)
+            state = str(page["status"]).casefold()
+            if state in {"error", "cancelled", "failed"}:
+                raise RuntimeError(f"Server search failed: {page}")
+            return page if state in {"complete", "completed"} else None
+
+        page = ed2k_file_observer.wait_for("completed phrase search", timeout_seconds, completed)
+        actual = sorted((row["hash"].casefold(), row.get("displayName", row.get("name"))) for row in page["items"])
+        expected = sorted((entries[i]["hash"], entries[i]["name"]) for i in indices)
+        evidence.append({"request": request, "id": search_id, "expected": expected, "actual": actual})
+        if actual != expected or int(page["total"]) != len(expected):
+            raise RuntimeError(f"Server search returned the wrong rows: {evidence[-1]}")
 
 
 def observe_unlimited_offers(
@@ -4557,7 +4618,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         ports = choose_distinct_ports(
             args.lan_bind_addr,
-            include_search_publisher=args.transfer_scenario in SERVER_SEARCH_VARIANTS,
+            include_search_publisher=args.transfer_scenario in SERVER_SEARCH_VARIANTS or args.verify_search_phrases,
             include_source_publisher=args.transfer_scenario == SERVER_TCP_SOURCE,
             include_callback_requester=args.transfer_scenario
             in {SERVER_CALLBACK_REPLY, DIRECT_CALLBACK, BUDDY_CALLBACK},
@@ -4643,7 +4704,10 @@ def main(argv: list[str] | None = None) -> int:
             windows_client_address=server_connect_address,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
-            allow_historical=args.client2_identity == "stock_emule" and not args.verify_unlimited_offers,
+            allow_historical=(
+                args.client2_identity == "stock_emule"
+                and not args.verify_unlimited_offers and not args.verify_search_phrases
+            ),
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
@@ -4882,7 +4946,7 @@ def main(argv: list[str] | None = None) -> int:
                 "stats": metadata_server_control.stats(),
             }
 
-        if args.transfer_scenario in SERVER_SEARCH_VARIANTS:
+        if args.transfer_scenario in SERVER_SEARCH_VARIANTS or args.verify_search_phrases:
             current_phase = "publish_server_search_fixture"
             server_search_publisher = ed2k_wire.Ed2kWireClient(
                 server_address,
@@ -4895,6 +4959,11 @@ def main(argv: list[str] | None = None) -> int:
                 tcp_port=ports["search_publisher_tcp"],
                 nickname=SERVER_SEARCH_PUBLISHER_NICK,
             )
+        if args.verify_search_phrases:
+            report["phrase_search_files"] = publish_phrase_search_files(
+                server_search_publisher, file_observer, args.server_publish_timeout_seconds,
+            )
+        if args.transfer_scenario in SERVER_SEARCH_VARIANTS:
             server_search_publisher.offer_file(
                 file_hash=SERVER_SEARCH_FILE_HASH,
                 name=SERVER_SEARCH_FILE_NAME,
@@ -5736,6 +5805,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.server_connect_timeout_seconds,
             )
         )
+        if args.verify_search_phrases:
+            current_phase = "observe_phrase_searches"
+            report["checks"]["phrase_searches"] = []
+            observe_phrase_searches(
+                base_url, args.api_key, report["phrase_search_files"], args.server_publish_timeout_seconds,
+                report["checks"]["phrase_searches"],
+            )
         if args.verify_unlimited_offers:
             current_phase = "observe_unlimited_offers"
             report["checks"]["unlimited_offers"] = {}

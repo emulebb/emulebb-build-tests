@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from .ed2k_server import ManagedProcess, UnsupportedEd2kServerCapability
-from .multi_client import resolve_manifest_repo
 from .paths import get_workspace_output_root, reject_windows_temp_path
 from .script_modules import load_script_module
 from .workspace_layout import resolve_selected_workspace_repo
@@ -75,15 +74,6 @@ class RustEd2kServerLaunch:
     health: dict[str, Any]
 
 
-def resolve_server_repo(workspace_root: Path, override: str | None) -> Path:
-    """Resolves the managed Rust server repository from the workspace manifest."""
-
-    candidate = Path(override).resolve() if override else resolve_manifest_repo(workspace_root, "ed2k_server")
-    if not (candidate / "Cargo.toml").is_file():
-        raise RuntimeError(f"Rust ED2K server repo was not found at '{candidate}'.")
-    return candidate
-
-
 def resolve_server_exe(override: str | None) -> Path:
     """Resolves the staged Linux Rust server binary under the output root."""
 
@@ -124,7 +114,8 @@ def build_or_skip_server_binary(
         raise RuntimeError(
             "Rust --ed2k-server-repo overrides require --ed2k-server-exe; canonical Rust builds are owned by emule_workspace."
         )
-    resolve_server_repo(workspace_root, None)
+    # Builder owns the upstream checkout and refresh. Harness-only and
+    # registered workspaces need no local server clone or generated manifest.
     build_repo = resolve_selected_workspace_repo(Path(__file__).resolve().parents[1], "emulebb-build")
     command = server_build_command()
     completed = subprocess.run(

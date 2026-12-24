@@ -463,11 +463,8 @@ def test_require_matching_server_receipt_for_staged_bytes(monkeypatch, tmp_path:
 
 @pytest.mark.unit
 def test_build_server_binary_uses_workspace_orchestrator(monkeypatch, tmp_path: Path) -> None:
-    server_repo = tmp_path / "repos" / "ed2k-server"
     build_repo = tmp_path / "repos" / "emulebb-build"
-    server_repo.mkdir(parents=True)
     build_repo.mkdir(parents=True)
-    (server_repo / "Cargo.toml").write_text("[package]\nname='server'\nversion='0.0.0'\n", encoding="utf-8")
     server_exe = tmp_path / "output" / "tools" / "ed2k-server" / "bin" / "ed2k-server"
     calls: list[dict[str, object]] = []
 
@@ -477,7 +474,6 @@ def test_build_server_binary_uses_workspace_orchestrator(monkeypatch, tmp_path: 
         server_exe.write_bytes(b"linux")
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(rust_ed2k, "resolve_manifest_repo", lambda _workspace, _key: server_repo)
     monkeypatch.setattr(rust_ed2k, "resolve_selected_workspace_repo", lambda *_args: build_repo)
     monkeypatch.setattr(rust_ed2k, "reject_windows_temp_path", lambda *_args: None)
     monkeypatch.setattr(rust_ed2k.subprocess, "run", fake_run)

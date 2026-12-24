@@ -501,11 +501,54 @@ def test_source_lifecycle_arguments_are_opt_in() -> None:
     assert defaults.verify_source_lifecycle is False
     assert defaults.verify_offerfiles_v1_stock_fallback is False
     assert defaults.verify_unlimited_offers is False
+    assert defaults.verify_search_phrases is False
     assert defaults.source_withdraw_timeout_seconds == 30.0
     assert defaults.protocol_case is None
     assert defaults.transfer_scenario == module.FULL_METADATA_LINK
     assert enabled.verify_source_lifecycle is True
     assert enabled.source_withdraw_timeout_seconds == 45.0
+
+
+def test_phrase_searches_need_separate_stock_login() -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--client2-identity", "stock_emule", "--verify-search-phrases"]
+    module.validate_args(module.parse_args(args))
+    for other in ("--verify-legacy-offer-budget", "--verify-unlimited-offers", "--verify-offerfiles-v1-stock-fallback"):
+        with pytest.raises(ValueError, match="Phrase searches"):
+            module.validate_args(module.parse_args([*args, other]))
+
+
+def test_phrase_searches_require_exact_order_and_document_and_audio_families(monkeypatch) -> None:
+    module = load_suite_module()
+    packets = []
+    wire = SimpleNamespace(send=lambda opcode, data: packets.append((opcode, data)))
+    names = iter(module.PHRASE_SEARCH_FILES)
+    observer = SimpleNamespace(wait_for_file=lambda *_: {"indexed": True, "name": next(names)})
+    entries = module.publish_phrase_search_files(wire, observer, 5.0)
+    assert len(packets) == 1 and packets[0][0] == module.ed2k_wire.OP_OFFERFILES
+    decoded = module.ed2k_wire.decode_offer_files(packets[0][1])
+    assert [row["fileHash"] for row in decoded] == [entry["hash"] for entry in entries]
+    assert [row["sizeLow"] for row in decoded] == [entry["size"] for entry in entries]
+    monkeypatch.setattr(module.rust_local_ed2k, "request_json", lambda *_: {"id": "test"})
+
+    def run(quoted):
+        results = iter([(0, 1, 2, 3), quoted, (0,), (3,)])
+
+        def read(*_):
+            items = [entries[i] for i in next(results)]
+            return {"status": "complete", "items": items, "total": len(items)}
+
+        monkeypatch.setattr(module.rust_local_ed2k, "read_search_snapshot", read)
+        evidence = []
+        module.observe_phrase_searches("local", "test", entries, 5.0, evidence)
+        return [(row["request"]["query"], row["request"]["type"]) for row in evidence]
+
+    assert run((3, 0)) == [
+        ("Alpha Beta", ""), ('"Alpha Beta"', ""), ('"Alpha Beta"', "document"), ('"Alpha Beta"', "audio"),
+    ]
+    for wrong in [(0, 1, 2, 3), (0,), (0, 3, 3)]:
+        with pytest.raises(RuntimeError, match="wrong rows"):
+            run(wrong)
 
 
 def test_unlimited_offers_excludes_other_offer_policies() -> None:

@@ -1122,8 +1122,12 @@ def test_native_ed2k_legacy_offers_runs_existing_server_session(tmp_path: Path) 
     assert "--verify-offerfiles-v1-stock-fallback" not in command
 
 
-def test_unlimited_offers_is_a_separate_opt_in_lan_session(tmp_path: Path) -> None:
-    spec = suite_spec("native-ed2k-unlimited-offers")
+@pytest.mark.parametrize(("suite", "flag", "excluded"), [
+    ("native-ed2k-unlimited-offers", "--verify-unlimited-offers", "--verify-search-phrases"),
+    ("native-ed2k-phrase-search", "--verify-search-phrases", "--verify-unlimited-offers"),
+])
+def test_opt_in_stock_lan_sessions_are_independent(tmp_path: Path, suite: str, flag: str, excluded: str) -> None:
+    spec = suite_spec(suite)
     assert spec.network_scope == "lan" and not spec.default_enabled
     server = tmp_path / "server.exe"
     command = live_e2e_suite.build_suite_command(
@@ -1135,7 +1139,8 @@ def test_unlimited_offers_is_a_separate_opt_in_lan_session(tmp_path: Path) -> No
     assert option_values(command, "--client2-identity") == ["stock_emule"]
     assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
     assert option_values(command, "--ed2k-server-exe") == [str(server)]
-    assert "--verify-unlimited-offers" in command
+    assert flag in command
+    assert excluded not in command
     assert "--verify-legacy-offer-budget" not in command
     assert "--verify-offerfiles-v1-stock-fallback" not in command
 
