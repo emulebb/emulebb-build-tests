@@ -55,6 +55,21 @@ def test_rotation_requires_the_same_source_and_moves_only_observed_bytes() -> No
         assert reader.returned.is_set()
 
 
+def test_rotation_hello_refreshes_only_the_original_owned_kad_endpoint() -> None:
+    with ExitStack() as owned:
+        sink = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        sink.bind(("127.0.0.1", 0))
+        sink.settimeout(2)
+        peer = RotationPeer("127.0.0.1", {"127.0.0.1"}, offers=RotationOffers())
+        owned.callback(peer.close)
+        with pytest.raises(ValueError):
+            peer.send_hello(("192.0.2.1", sink.getsockname()[1]))
+        peer.send_hello(sink.getsockname())
+        data, source = sink.recvfrom(128)
+        assert source == (peer.bind_ip, peer.udp_port)
+        assert data == b"\xe4\x11" + peer.node_id + struct.pack("<HBB", peer.tcp_port, 9, 0)
+
+
 def test_reserve_changes_only_the_buddy_response_port_for_the_same_identity() -> None:
     with ExitStack() as owned:
         offers = RotationOffers()
@@ -121,6 +136,20 @@ def test_reader_aliases_remain_local_host_routes(monkeypatch) -> None:
     monkeypatch.setattr(lan_ip_pool, "_assigned_ips", lambda _interface: set())
     commands = []
     monkeypatch.setattr(lan_ip_pool, "_powershell", lambda command: commands.append(command) or "1")
+    checked = []
+    monkeypatch.setattr(lan_ip_pool, "_is_free", lambda ip: checked.append(ip) or True)
+    from emule_test_harness import ed2k_server
+
+    monkeypatch.setattr(ed2k_server, "resolve_managed_server_windows_route", lambda: ("172.17.128.9", "172.17.128.1"))
+    with ExitStack() as owned:
+        offers = RotationOffers()
+        publisher = offers.prepare_network(owned, "198.51.100.0/24")
+        assert len(offers.reporters) == 10
+        assert all(host.startswith("172.17.128.") for host in offers.reporters)
+        assert offers.helpers == ["172.17.128.211", "192.0.2.211"]
+        assert checked == [offers.helpers[0], *offers.reporters]
+        assert len(offers.reader_hosts) == 4
+        assert len({publisher, *offers.reporters, *offers.reader_hosts, *offers.helpers}) == 17
     with lan_ip_pool.LanIpPool("172.17.128.1", prefix_length=32, candidate_network="198.51.100.0/24") as pool:
         assert pool.acquire(2, probe_lan=False) == ["198.51.100.211", "198.51.100.212"]
     assert all("Test-Connection" not in command for command in commands)

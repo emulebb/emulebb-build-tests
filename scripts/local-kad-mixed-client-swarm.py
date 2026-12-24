@@ -312,6 +312,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
     executable = Path(runtime["executable"])
     bind = "127.0.0.1"
+    rest_host = bind
     arm_referrals = threading.Event()
     referral_used = threading.Event()
     referral_lock = threading.Lock()
@@ -328,12 +329,15 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         firewall_case = "keyed-probe"
 
     with ExitStack() as owned:
+        if isinstance(offers, RotationOffers):
+            bind = offers.prepare_network(owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK)
         modes = ("reject-hello", "silent", "silent") if firewall_case == "silent" else (firewall_case,) * 2
         candidates = []
         # Each referral needs a separate /24 to exercise the production
         # response admission limit without introducing any external route.
         for index, mode in enumerate(modes, start=1):
-            tester = LocalKadPeer(f"127.0.{index}.21", {bind}, firewall_reply=mode)
+            host = offers.helpers[index - 1] if isinstance(offers, RotationOffers) else f"127.0.{index}.21"
+            tester = LocalKadPeer(host, {bind}, firewall_reply=mode)
             owned.callback(tester.close)
             tester.start()
             candidates.append(tester)
@@ -343,8 +347,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             with referral_lock:
                 if not arm_referrals.is_set() or referral_used.is_set():
                     return ()
-                if sum(bool(peer.evidence().get("pongReplies")) for peer in reporters) < 2:
-                    return ()
+                # The UDP check now discovers fresh TCP helpers before asking
+                # known contacts for the external port. Check PONGs at verdict.
                 referral_used.set()
                 return testers
 
@@ -376,7 +380,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 used_prefixes.add(prefix)
             elif offers:
                 participant = RotationPeer if isinstance(offers, RotationOffers) else BuddyCandidate
-                reporter = participant(f"127.0.0.{suffix}", {bind}, offers=offers, **reporter_options)
+                host = offers.reporters[suffix - 2] if isinstance(offers, RotationOffers) else f"127.0.0.{suffix}"
+                reporter = participant(host, {bind}, offers=offers, **reporter_options)
             else:
                 reporter = LocalKadPeer(f"127.0.0.{suffix}", {bind}, **reporter_options)
             owned.callback(reporter.close)
@@ -393,7 +398,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         server.settimeout(15)
         server_port = server.getsockname()[1]
         with (
-            socket.create_server((bind, 0)) as rest_listener,
+            socket.create_server((rest_host, 0)) as rest_listener,
             socket.create_server((bind, 0)) as tcp_listener,
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_listener,
         ):
@@ -404,7 +409,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         rust_client.write_rust_profile(
             profile,
             rust_repo=rust_repo,
-            rest_addr=bind,
+            rest_addr=rest_host,
             rest_port=rest_port,
             api_key=args.api_key,
             server_endpoint=f"{bind}:{server_port}",
@@ -435,7 +440,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             env=child_env,
         )
         owned.callback(rust_client.stop_process_tree, process)
-        base = f"http://{bind}:{rest_port}"
+        base = f"http://{rest_host}:{rest_port}"
         rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
         request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
         stream, _ = server.accept()
@@ -464,11 +469,11 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             get_ready,
             timeout_seconds=args.kad_running_timeout_seconds,
             interval_seconds=1,
-            description="native Kad proof's ten known loopback reporters",
+            description="native Kad proof's ten known local reporters",
         )
-        arm_referrals.set()
         with output.open("rb") as log_file:
             log_offset = log_file.seek(0, os.SEEK_END)
+        arm_referrals.set()
         request_json(base, "POST", "/api/v1/kad/operations/recheck-firewall", args.api_key, {})
 
         def round_summary() -> str | None:
@@ -493,6 +498,9 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             interval_seconds=1,
             description=f"Kad native {firewall_case} round verdict",
         )
+        pong_reporters = sum(bool(peer.evidence().get("pongReplies")) for peer in reporters)
+        if pong_reporters < 2:
+            raise RuntimeError("Firewall check lacked two independent UDP port reporters")
         witnesses = [tester.evidence() for tester in testers]
         accepted = [row for row in witnesses if row.get("unbiasedRequests") == 1]
         if len(accepted) < (1 if firewall_case == "keyed-probe" else 2):
@@ -514,12 +522,19 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             "executableSha256": dtt.file_sha256(executable),
             "runnerRevision": dtt.git_head_revision(REPO_ROOT),
             "knownContacts": contacts["contactCount"],
-            "distinctPongReporters": sum(bool(peer.evidence().get("pongReplies")) for peer in reporters),
+            "distinctPongReporters": pong_reporters,
             "ed2kServerLowId": assigned_low_id,
             "verdict": verdict,
             "testerWitnesses": witnesses,
         }
         if offers:
+            if isinstance(offers, RotationOffers):
+                # Hold the ten routes live across both Buddy searches. The
+                # imported rows otherwise become due together and maintenance
+                # refreshes just one unrelated contact per minute.
+                for reporter in reporters:
+                    assert isinstance(reporter, RotationPeer)
+                    reporter.send_hello((bind, udp_port))
             report["buddy"] = observe_outbound_buddy(
                 offers, reporters, paths.source_artifacts_dir, base, args.api_key, bind, tcp_port, login["user_hash"],
                 paths=paths, args=args,
