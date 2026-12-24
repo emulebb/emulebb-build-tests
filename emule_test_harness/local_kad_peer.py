@@ -71,6 +71,7 @@ class LocalKadPeer:
         allowed_peers: set[str],
         *,
         route_referrals: Callable[[bytes], tuple[LocalKadPeer, ...]] | None = None,
+        node_only_referrals: bool = False,
         firewall_reply: Literal["probe", "keyed-probe", "disconnect", "silent", "reject-hello"] = "probe",
         reported_udp_port: int | None = None,
         nodes_contacts: Callable[[], list[BootstrapContact]] | None = None,
@@ -79,6 +80,7 @@ class LocalKadPeer:
         self.bind_ip = str(ipaddress.IPv4Address(bind_ip))
         self.allowed_peers = {str(ipaddress.IPv4Address(ip)) for ip in allowed_peers}
         self._route_referrals = route_referrals
+        self._node_only_referrals = node_only_referrals
         self._firewall_reply = firewall_reply
         self._reported_udp_port = reported_udp_port
         self._firewall_requests: list[dict[str, object]] = []
@@ -222,7 +224,13 @@ class LocalKadPeer:
                         self._counts["sessionErrors"] += 1
 
     def _handle_udp(self) -> None:
-        packet, peer = self._udp.recvfrom(65536)
+        try:
+            packet, peer = self._udp.recvfrom(65536)
+        except ConnectionResetError:
+            # WHY: Windows can report a closed destination on the next UDP
+            # read. Count it without killing the independent fixture thread.
+            self._counts["udpResets"] += 1
+            return
         if peer[0] not in self.allowed_peers:
             return
         self._known_udp_ips.add(peer[0])
@@ -265,7 +273,10 @@ class LocalKadPeer:
             return b"\xe4\x61" + struct.pack("<H", self._reported_udp_port or peer[1])
         if opcode == 0x21 and len(body) == 33 and body[17:] == self.node_id:
             self._counts["routingReplies"] += 1
-            referrals = self._route_referrals(body[1:17]) if self._route_referrals else ()
+            # WHY: A concurrent STORE lookup (0x04) must not consume the
+            # one-use fresh referral reserved for the NODE lookup (0x0B).
+            eligible = not self._node_only_referrals or body[0] == 0x0B
+            referrals = self._route_referrals(body[1:17]) if eligible and self._route_referrals else ()
             self._counts["routingReferrals"] += len(referrals)
             return b"\xe4\x29" + body[1:17] + bytes([len(referrals)]) + b"".join(
                 target.node_id + struct.pack(
@@ -356,6 +367,9 @@ class LocalKadPeer:
         )
         return self._last_source_reply
 
+    def _keyed_probe_ports(self, internal: int, external: int) -> tuple[int, ...]:
+        return tuple(dict.fromkeys(filter(None, (external, internal))))
+
     def _handle_tcp(self, stream: socket.socket, peer_ip: str) -> None:
         marker, opcode, payload = receive_frame(stream)
         if marker != 0xE3 or opcode != 0x01 or len(payload) < 23 or payload[0] != 16:
@@ -410,7 +424,7 @@ class LocalKadPeer:
                 # Model destination port translation without changing the
                 # witness source. The external proof retains the original port
                 # in its payload while both datagrams arrive at the bound socket.
-                for port in dict.fromkeys(filter(None, (external_port, internal_port))):
+                for port in self._keyed_probe_ports(internal_port, external_port):
                     self._udp.sendto(encode_receiver_key_packet(
                         bytes([KAD_HEADER, FIREWALL_UDP, error]) + struct.pack("<H", port),
                         sender_key, secrets.randbits(16),

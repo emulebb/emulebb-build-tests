@@ -43,13 +43,6 @@ class RotationPeer(BuddyCandidate):
 
     offers: RotationOffers
 
-    def send_hello(self, remote: tuple[str, int]) -> None:
-        """Refresh only this native test contact's original Kad endpoint."""
-        if remote[0] not in self.allowed_peers:
-            raise ValueError("Kad rotation requires the selected daemon")
-        message = b"\xe4\x11" + self.node_id + self.tcp_port.to_bytes(2, "little") + b"\x09\x00"
-        self._udp.sendto(message, remote)
-
     def _reply_socket(self, request: bytes) -> socket.socket:
         if (request[:2] == b"\xe4\x51" and self is self.offers.reserve
                 and self.offers.reoffered.is_set() and self.offers.replacement is not None):

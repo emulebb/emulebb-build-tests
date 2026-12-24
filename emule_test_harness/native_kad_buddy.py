@@ -25,6 +25,7 @@ class OutboundBuddyOffers:
         self.fail_first = threading.Event()
         self.ready_socket = threading.Event()
         self.close_reserve = threading.Event()
+        self.reserve_disconnected = threading.Event()
         self._reserved_socket = None
         self.buddy_id = None
 
@@ -68,6 +69,13 @@ class BuddyCandidate(LocalKadPeer):
     def _advertised_port(self) -> int:
         return self.udp_port
 
+    def send_hello(self, remote: tuple[str, int]) -> None:
+        """Refresh only this native test contact's original Kad endpoint."""
+        if remote[0] not in self.allowed_peers:
+            raise ValueError("Kad refresh requires the selected daemon")
+        message = b"\xe4\x11" + self.node_id + self.tcp_port.to_bytes(2, "little") + b"\x09\x00"
+        self._udp.sendto(message, remote)
+
     def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
         if packet[:2] != b"\xe4\x51":
             return super()._kad_reply(packet, peer)
@@ -108,10 +116,16 @@ class BuddyCandidate(LocalKadPeer):
         finally:
             with self.offers._lock:
                 self.offers._reserved_socket = None
+            self.offers.reserve_disconnected.set()
 
 
 def sample_buddy_tags(bind: str, tcp_port: int) -> tuple[int, int] | None:
-    """Read only the buddy tags from a new, isolated HELLO exchange."""
+    """Read only the Buddy tags from a new, isolated HELLO exchange."""
+    return sample_callback_route(bind, tcp_port)[0]
+
+
+def sample_callback_route(bind: str, tcp_port: int) -> tuple[tuple[int, int] | None, bool]:
+    """Observe the relay and direct callback bit in one listener answer."""
     with socket.create_connection((bind, tcp_port), timeout=2) as stream:
         own_port = stream.getsockname()[1]
         stream.sendall(buddy_callback_probe.encode_hello_request(
@@ -127,4 +141,5 @@ def sample_buddy_tags(bind: str, tcp_port: int) -> tuple[int, int] | None:
     ip, port = tags.get(0xFC), tags.get(0xFD)
     if (ip is None) != (port is None):
         raise RuntimeError("Rust advertised only one of the two buddy HELLO tags")
-    return (int(ip), int(port) & 0xFFFF) if ip is not None else None
+    buddy = (int(ip), int(port) & 0xFFFF) if ip is not None else None
+    return buddy, bool(int(tags.get(ed2k_wire.CT_EMULE_MISCOPTIONS2, 0)) & (1 << 12))

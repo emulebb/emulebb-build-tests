@@ -1580,6 +1580,19 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
+def test_native_kad_recovery_is_an_explicit_local_case(tmp_path: Path) -> None:
+    spec = suite_spec("native-kad-firewall-recovery")
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.10",
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert option_values(command, "--native-firewall-case") == ["recovery"]
+    assert "--amule-revision" not in command
+
+
 @pytest.mark.parametrize("peer", ["stock", "amule"])
 @pytest.mark.parametrize("setting", ["enabled", "disabled"])
 def test_native_kad_pairs_cover_both_ed2k_preferences(tmp_path: Path, peer: str, setting: str) -> None:

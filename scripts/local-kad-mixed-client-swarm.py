@@ -36,6 +36,7 @@ from emule_test_harness.native_kad_admission import (  # noqa: E402
 from emule_test_harness import native_direct_callback, native_kad_source_replay  # noqa: E402
 from emule_test_harness.native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags  # noqa: E402
 from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME, fixture_targets  # noqa: E402
+from emule_test_harness.native_kad_recovery import RecoveryRound  # noqa: E402
 from emule_test_harness.native_kad_rotation import RotationOffers, RotationPeer, observe_rotation  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     RustRestFailure, publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected,
@@ -92,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-contacts-per-emule-client", type=int, default=DEFAULT_MIN_CONTACTS_PER_EMULE_CLIENT)
     native = parser.add_mutually_exclusive_group()
     native.add_argument("--native-firewall-case", choices=(
-        "disconnect", "keyed-probe", "silent", "buddy", "buddy-rotation", "correlation",
+        "disconnect", "keyed-probe", "silent", "recovery", "buddy", "buddy-rotation", "correlation",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
     native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
@@ -343,9 +344,10 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     referral_used = threading.Event()
     referral_lock = threading.Lock()
     offers = None
+    recovery = args.native_firewall_case == "recovery"
     if args.native_firewall_case == "buddy-rotation":
         offers = RotationOffers()
-    elif args.native_firewall_case == "buddy":
+    elif args.native_firewall_case == "buddy" or recovery:
         offers = OutboundBuddyOffers()
     correlation = fixture_targets() if args.native_firewall_case == "correlation" else None
     firewall_case = args.native_firewall_case
@@ -385,6 +387,12 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             candidates.append(tester)
         testers = tuple(candidates)
 
+        def arm_recovery(fresh: tuple[LocalKadPeer, ...]) -> None:
+            nonlocal testers
+            with referral_lock:
+                testers = fresh
+                referral_used.clear()
+
         def referrals(_target: bytes) -> tuple[LocalKadPeer, ...]:
             with referral_lock:
                 if not arm_referrals.is_set() or referral_used.is_set():
@@ -407,7 +415,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         used_prefixes: set[int] = set()
         for suffix in range(2, 32):
             reporter_options = {
-                "route_referrals": referrals, "nodes_contacts": known_contacts, "reported_udp_port": None if verify else external_port,
+                "route_referrals": referrals, "node_only_referrals": True,
+                "nodes_contacts": known_contacts, "reported_udp_port": None if verify else external_port,
             }
             if correlation:
                 reporter = CorrelationPeer(
@@ -475,6 +484,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         output = paths.source_artifacts_dir / "rust-native-firewall.out"
         child_env = dtt.rust_diagnostics_child_env(paths.source_artifacts_dir / "diagnostics" / "rust")
         child_env["RUST_LOG"] = "info,emulebb_core::kad_udp_firewall_check=debug"
+        if recovery:
+            child_env["RUST_LOG"] = "info,emulebb_core=debug"
         if correlation:
             child_env["RUST_LOG"] += ",emulebb_kad_dht::publish=debug"
         process = rust_client.start_rust_client_executable(
@@ -605,16 +616,22 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             "testerWitnesses": witnesses,
         }
         if offers:
-            if isinstance(offers, RotationOffers):
+            if isinstance(offers, RotationOffers) or recovery:
                 # Hold the ten routes live across both Buddy searches. The
                 # imported rows otherwise become due together and maintenance
                 # refreshes just one unrelated contact per minute.
                 for reporter in reporters:
-                    assert isinstance(reporter, RotationPeer)
+                    assert isinstance(reporter, BuddyCandidate)
                     reporter.send_hello((bind, udp_port))
+            round_two = None
+            if recovery:
+                round_two = RecoveryRound(
+                    owned, bind=bind, tcp=tcp_port, internal=udp_port, external=external_port,
+                    output=output, arm=arm_recovery,
+                )
             report["buddy"] = observe_outbound_buddy(
                 offers, reporters, paths.source_artifacts_dir, base, args.api_key, bind, tcp_port, login["user_hash"],
-                paths=paths, args=args,
+                paths=paths, args=args, recovery=round_two,
             )
         if correlation:
             report["targetCorrelation"] = observe_target_correlation(
@@ -688,7 +705,7 @@ def observe_outbound_buddy(
     bind: str,
     tcp_port: int,
     user_hash: str,
-    *, paths=None, args=None,
+    *, paths=None, args=None, recovery: RecoveryRound | None = None,
 ) -> dict[str, object]:
     """Prove outgoing HELLO readiness, callback relay, and withdrawn publish eligibility."""
     if not offers.first_hello.wait(55) or not offers.reserve_offer.wait(3):
@@ -729,6 +746,8 @@ def observe_outbound_buddy(
         lambda: relay_publication(first_hash),
         timeout_seconds=45, interval_seconds=0.5, description="source publication through the verified reserve",
     )
+    if recovery is not None:
+        recovery.start(base, api_key, reporters, first_hash, expected_tags)
     with socket.create_server((bind, 0)) as requester:
         requester.settimeout(6)
         offers.relay(bytes.fromhex(first_hash), requester.getsockname())
@@ -742,6 +761,13 @@ def observe_outbound_buddy(
                 or payload[1:17].hex().upper() != user_hash
             ):
                 raise RuntimeError("Native requester did not receive the verified daemon's callback HELLO")
+
+    if recovery is not None:
+        return {
+            "advertisedDuringInitialHandshake": False, "reserveHelloVerified": True,
+            "sourcePublication": publication, "callbackHelloMatched": True,
+            "recovery": recovery.finish(offers, user_hash),
+        }
 
     if isinstance(offers, RotationOffers):
         assert isinstance(offers.reserve, RotationPeer)

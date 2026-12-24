@@ -55,6 +55,90 @@ def test_rotation_requires_the_same_source_and_moves_only_observed_bytes() -> No
         assert reader.returned.is_set()
 
 
+@pytest.mark.parametrize("node_only", [False, True])
+def test_firewall_referral_cannot_leak_to_a_concurrent_publication_walk(node_only):
+    seen = []
+
+    def refer(target):
+        seen.append(target)
+        return ()
+
+    peer = LocalKadPeer("127.0.0.1", {"127.0.0.1"}, route_referrals=refer, node_only_referrals=node_only)
+    try:
+        for count, target in ((4, b"S" * 16), (11, b"F" * 16)):
+            packet = b"\xe4\x21" + bytes([count]) + target + peer.node_id
+            assert peer._kad_reply(packet, ("127.0.0.1", 4672)) == b"\xe4\x29" + target + b"\x00"
+        assert seen == ([b"F" * 16] if node_only else [b"S" * 16, b"F" * 16])
+    finally:
+        peer.close()
+
+
+def test_recovery_source_requires_the_original_index_entry_and_only_the_confirmed_route() -> None:
+    from emule_test_harness.native_kad_recovery import refreshed_source, verify_index_answer
+
+    def direct(*, publisher=b"P" * 16, kind=6, port=4672, options=8, size=4096, stale=False):
+        fields = {0xFF: kind, 0xFD: 4662, 0xFC: port, 0x02: size, 0xF3: options}
+        if stale:
+            fields[0xFA] = 4673
+        return b"T" * 16 + publisher + bytes([len(fields)]) + b"".join(
+            struct.pack("<BHBI", 3, 1, key, value) for key, value in fields.items()
+        )
+
+    with ExitStack() as owned:
+        peer = LocalKadPeer("127.0.0.1", {"127.0.0.1"})
+        owned.callback(peer.close)
+        peer._store_source(_publish(4673), "127.0.0.1")
+        old = publication(peer, b"T" * 16, (0x0200007F, 4673))
+        assert old is not None
+        peer._store_source(direct(publisher=b"Q" * 16, size=1024), "127.0.0.1")
+        assert refreshed_source(peer, old, 4662, 4672) is None
+        for invalid in (direct(kind=1), direct(port=4673), direct(options=1), direct(size=8192), direct(stale=True)):
+            peer._store_source(invalid, "127.0.0.1")
+            with pytest.raises(ValueError, match="type-six"):
+                refreshed_source(peer, old, 4662, 4672)
+        peer._store_source(direct(), "127.0.0.1")
+        new = refreshed_source(peer, old, 4662, 4672)
+        assert new and new != old.record
+        peer.start()
+        verify_index_answer("127.0.0.1", peer, old, new)
+        with pytest.raises(ValueError, match="search"):
+            verify_index_answer("127.0.0.1", peer, old, old.record)
+
+
+def test_kad_recovery_starts_only_after_a_completed_acknowledged_relay_store():
+    from emule_test_harness.native_kad_recovery import confirmed_source
+
+    snapshot = {"itemCount": 1, "activeSourcePublishes": 0, "sourcePublishedTotal": 1, "sourceAckedContactsTotal": 2}
+
+    def observe(**changes):
+        return confirmed_source({"runtimeDiagnostics": {"kadPublish": {**snapshot, **changes}}})
+
+    assert observe() == snapshot
+    assert observe(activeSourcePublishes=1) is None
+    assert observe(itemCount=2) is None
+    assert observe(sourcePublishedTotal=0) is None
+    assert observe(sourceAckedContactsTotal=0) is None
+    with pytest.raises(ValueError, match="counters"):
+        observe(sourceAckedContactsTotal=True)
+
+
+def test_recovery_requires_distinct_helper_confirmation() -> None:
+    from emule_test_harness.native_kad_recovery import provisional
+
+    peer = "127.0.3.21:39393"
+    recorded = f"recorded Kad UDP firewall packet from {peer} error_code=0 udp_port="
+    duplicate = f"ignored unrelated Kad UDP firewall packet from {peer} error_code=0 udp_port=4672"
+    trace = [recorded + "14672", recorded + "4672", duplicate]
+    assert provisional(trace, None, 4672, 14672) is None
+    assert provisional(trace, peer, 4672, 14672)
+    assert provisional(trace[:-1], peer, 4672, 14672) is None
+    assert provisional(trace, peer + "0", 4672, 14672) is None
+    with pytest.raises(ValueError, match="packet order"):
+        provisional([*trace[:-1], duplicate + "0"], peer, 4672, 14672)
+    with pytest.raises(ValueError, match="One tester"):
+        provisional([*trace, f"Kad UDP firewall check completed from {peer}"], peer, 4672, 14672)
+
+
 def test_rotation_hello_refreshes_only_the_original_owned_kad_endpoint() -> None:
     with ExitStack() as owned:
         sink = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
