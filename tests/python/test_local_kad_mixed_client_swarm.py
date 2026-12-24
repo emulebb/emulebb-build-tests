@@ -136,7 +136,8 @@ def test_ingress_transport_does_not_replace_protocol_errors() -> None:
     ("rust", "busy", "returned HTTP 503"),
     ("rust", "reset", "transport failed"),
 ])
-def test_ingress_connect_retries_only_an_undispatched_mfc_request(monkeypatch, client, failure, expected):
+@pytest.mark.parametrize("kad", [False, True])
+def test_ingress_retries_only_an_undispatched_mfc_request(monkeypatch, client, failure, expected, kad):
     module = load_suite_module()
     requests = []
     delays = []
@@ -163,14 +164,16 @@ def test_ingress_connect_retries_only_an_undispatched_mfc_request(monkeypatch, c
     monkeypatch.setattr(module.rest_smoke.urllib.request, "urlopen", urlopen)
     monkeypatch.setattr(module.time, "sleep", delays.append)
     args = (client, "http://192.0.2.10:4711", "private")
+    operation = "Kad start" if kad else "eD2K connect"
+    path = "/api/v1/kad/operations/start" if kad else "/api/v1/servers/operations/connect"
     if expected == "success":
-        module._connect_ingress_client(*args)
+        module._start_ingress_network(*args, kad=kad)
     else:
-        with pytest.raises(RuntimeError, match=rf"^{client} eD2K connect {expected}(?: \(OS error \d+\))?\Z"):
-            module._connect_ingress_client(*args)
+        with pytest.raises(RuntimeError, match=rf"^{client} {operation} {expected}(?: \(OS error \d+\))?\Z"):
+            module._start_ingress_network(*args, kad=kad)
     retry = client == "mfc" and failure in {"busy", "still-busy"}
-    assert delays == ([10] if retry else [])
-    assert requests == [("POST", "/api/v1/servers/operations/connect")] * (2 if retry else 1)
+    assert delays == (([0.25] if client == "mfc" else []) + ([10] if retry else []))
+    assert requests == [("POST", path)] * (2 if retry else 1)
 
 
 def test_build_participant_specs_uses_stable_client_names() -> None:

@@ -110,16 +110,20 @@ def _ingress_transport(client: str, operation: str):
         raise RuntimeError(f"{client} {operation} transport failed{detail}") from None
 
 
-def _connect_ingress_client(client: str, base: str, api_key: str) -> None:
+def _start_ingress_network(client: str, base: str, api_key: str, *, kad: bool) -> None:
     """Retry only an MFC refusal before the request reached a handler."""
 
-    path = "/api/v1/servers/operations/connect"
-    with _ingress_transport(client, "eD2K connect"):
+    path = "/api/v1/kad/operations/start" if kad else "/api/v1/servers/operations/connect"
+    operation = "Kad start" if kad else "eD2K connect"
+    with _ingress_transport(client, operation):
         if client == "rust":
             request_json(base, "POST", path, api_key, {})
             return
         if client != "mfc":
             raise ValueError("Unknown ingress client")
+        # The single MFC worker can still be draining the readiness GET
+        # after the response reaches us. Space out writes before dispatch.
+        time.sleep(0.25)
         for attempt in range(2):
             result = rest_smoke.http_request(
                 base, path, method="POST", api_key=api_key, json_body={},
@@ -135,9 +139,9 @@ def _connect_ingress_client(client: str, base: str, api_key: str) -> None:
                 time.sleep(10)
                 continue
             if not 200 <= status < 300:
-                raise RuntimeError(f"mfc eD2K connect returned HTTP {status}")
+                raise RuntimeError(f"mfc {operation} returned HTTP {status}")
             if not isinstance(result["raw_json"], dict):
-                raise RuntimeError("mfc eD2K connect did not return a JSON object")
+                raise RuntimeError(f"mfc {operation} did not return a JSON object")
             return
 
 
@@ -231,8 +235,11 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
         rejected_probes = {}
         for name, spec in (("rust", rust_spec), ("mfc", mfc_spec)):
             base = local_kad.base_url(bind, spec)
-            rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
-            _connect_ingress_client(name, base, args.api_key)
+            if name == "mfc":
+                dtt.wait_for_mfc_mutation_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+            else:
+                rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+            _start_ingress_network(name, base, args.api_key, kad=False)
             with _ingress_transport(name, "eD2K accept"):
                 stream, rejected_probes[name] = accept_plain_server_login(
                     owned, server, expect_probe=True if name == "rust" else None,
@@ -248,8 +255,7 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
                 identity += struct.pack("<I", 0) + socket.inet_aton(control_source)
             stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, identity))
             wait_for_ed2k_connected(base, args.api_key, 15)
-            with _ingress_transport(name, "Kad start"):
-                local_kad.start_kad(base, args.api_key)
+            _start_ingress_network(name, base, args.api_key, kad=True)
             rest_smoke.wait_for_kad_running(base, args.api_key, args.kad_running_timeout_seconds)
         results: dict[str, object] = {}
         for name, spec, diagnostics_dir in (
