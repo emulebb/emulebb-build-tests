@@ -7109,6 +7109,11 @@ def main(argv: list[str] | None = None) -> int:
                     client_identity=args.client2_identity,
                 ),
             }
+        if args.verify_native_large_file_status:
+            current_phase = "native_shared_hashsets"
+            report["checks"]["native_shared_hashsets"] = native_large_file_status.observe_shared_hashsets(
+                args.client2_identity, p2p_address, ports["client2_tcp"], transfer_hash, int(link_info["size"]),
+            )
         if args.verify_rust_wire_identity:
             current_phase = "verify_rust_wire_identity"
             version = subprocess.check_output([str(rust_exe), "--version"], text=True, timeout=20).split()

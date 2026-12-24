@@ -1860,8 +1860,13 @@ def test_offerfiles_scale_cancellation_requires_quiescent_clean_shutdown() -> No
 
 @pytest.mark.unit
 def test_offerfiles_scale_observes_page_boundary_and_tail_with_bounded_reads(monkeypatch):
+    views = []
+    client = SimpleNamespace(request=lambda method, path: {"meta": {"total": 100_000}})
+
     def pages(fetch, **options):
-        assert options["view"] == "shared" and options["sort"] == "displayName"
+        assert options["sort"] == "displayName" and options["count_total"]
+        views.append(options["view"])
+        fetch("/library/files")
         if options.get("order") == "desc":
             assert options["limit"] == 1
             yield {"hash": f"{99999:032X}", "sizeBytes": 100999}
@@ -1872,7 +1877,11 @@ def test_offerfiles_scale_observes_page_boundary_and_tail_with_bounded_reads(mon
         raise AssertionError("The independent samples should not traverse the whole library")
 
     monkeypatch.setattr(subject.rust_rest_contract, "iter_library_files", pages)
-    samples = subject.offerfiles_scale_samples(SimpleNamespace(), 100_000)
+    samples = subject.offerfiles_scale_samples(client, 100_000)
+    settled = subject.offerfiles_scale_samples(client, 100_000, settled=True)
+    assert views == ["allKnown", "allKnown", "shared", "shared"]
+    with pytest.raises(RuntimeError, match="total"):
+        subject.offerfiles_scale_samples(SimpleNamespace(request=lambda *_: {"meta": {"total": 400}}), 100_000)
     assert [row["libraryPosition"] for row in samples] == [1, 200, 201, 100000]
     assert [row["sizeBytes"] for row in samples] == [1000, 1199, 1200, 100999]
 
@@ -1882,7 +1891,8 @@ def test_offerfiles_scale_observes_page_boundary_and_tail_with_bounded_reads(mon
         assert (int(file_hash, 16) + 1000) == size
         calls.append(size)
         indexed = size == 1200 if len(calls) <= 4 else size != 1200
-        return {"indexed": indexed, "sources": 1, "search_sources": int(indexed)}
+        return {"indexed": indexed, "sources": 1, "search_sources": int(indexed),
+                "observer_login": {"id_kind": "low-id"}, "search_source": None}
 
     clock = iter([10.75, 13.0, 13.1, 13.2])
     monkeypatch.setattr(subject.time, "monotonic", lambda: next(clock))
@@ -1895,6 +1905,11 @@ def test_offerfiles_scale_observes_page_boundary_and_tail_with_bounded_reads(mon
     assert samples[2]["firstIndexedSeconds"] == 0.75 and samples[2]["publishedAtPoll"] == 200
     assert samples[2]["indexed"] is False and samples[2]["searchSources"] == 0
     assert samples[-1]["firstIndexedSeconds"] == 3.2 and samples[-1]["publishedAtPoll"] == 10_000
+
+    subject.verify_offerfiles_scale_positions(samples, settled)
+    settled[-1]["hash"] = "f" * 32
+    with pytest.raises(RuntimeError, match="positions"):
+        subject.verify_offerfiles_scale_positions(samples, settled)
 
 
 @pytest.mark.unit

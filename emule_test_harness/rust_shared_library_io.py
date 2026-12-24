@@ -2836,14 +2836,23 @@ def run_lan_startup_campaign(
     return report_path, report
 
 
-def offerfiles_scale_samples(client: RestClient, expected_records: int) -> list[dict]:
-    """Read the display-name page boundary and tail without walking 100k rows."""
+def offerfiles_scale_samples(
+    client: RestClient, expected_records: int, *, settled: bool = False,
+) -> list[dict]:
+    """Select fixed catalog positions before startup verification changes the shared view."""
+    # This isolated profile has only the accepted fixture. At startup the
+    # shared projection can still be just the first verified hash cohort.
+    view = "shared" if settled else "allKnown"
+
     def fetch(path: str) -> dict:
-        return client.request("GET", path)
+        page = client.request("GET", path)
+        if page["meta"].get("total") != expected_records:
+            raise RuntimeError(f"Unexpected {view} total for independent OFFERFILES samples")
+        return page
 
     boundary = OFFERFILES_SCALE_BATCH_MAX
     rows = rust_rest_contract.iter_library_files(
-        fetch, view="shared", sort="displayName", limit=boundary,
+        fetch, view=view, count_total=True, sort="displayName", limit=boundary,
     )
     positions = {1, boundary, boundary + 1}
     samples = [
@@ -2852,7 +2861,7 @@ def offerfiles_scale_samples(client: RestClient, expected_records: int) -> list[
         if position in positions
     ]
     last = next(rust_rest_contract.iter_library_files(
-        fetch, view="shared", sort="displayName", order="desc", limit=1,
+        fetch, view=view, count_total=True, sort="displayName", order="desc", limit=1,
     ), None)
     if last is None or len(samples) != len(positions):
         raise RuntimeError("Missing library rows for independent OFFERFILES samples")
@@ -2860,6 +2869,13 @@ def offerfiles_scale_samples(client: RestClient, expected_records: int) -> list[
     if len({row["hash"] for row in samples}) != len(samples):
         raise RuntimeError("Independent OFFERFILES samples must have distinct hashes")
     return samples
+
+
+def verify_offerfiles_scale_positions(samples: list[dict], settled: list[dict]) -> None:
+    """Require identical size and hash at all four positions after every share is visible."""
+    selected = [{key: row[key] for key in ("libraryPosition", "hash", "sizeBytes")} for row in samples]
+    if selected != settled:
+        raise RuntimeError("Final shared library positions differ from the retained OFFERFILES samples")
 
 
 def observe_offerfiles_scale_samples(
@@ -2875,6 +2891,8 @@ def observe_offerfiles_scale_samples(
             indexed=observed["indexed"],
             sources=observed["sources"],
             searchSources=observed["search_sources"],
+            observerIdKind=observed["observer_login"]["id_kind"],
+            publisherReference=(observed["search_source"] or {}).get("kind"),
             attempts=sample.get("attempts", 0) + 1,
         )
         if observed["indexed"] is True and "firstIndexedSeconds" not in sample:
@@ -3054,6 +3072,9 @@ def _wait_for_offerfiles_completion(
                 min(30.0, max(1.0, deadline - time.monotonic())),
             )
             client_evidence["serverSharedFiles"] = server_client.get("shared_files")
+            verify_offerfiles_scale_positions(
+                samples, offerfiles_scale_samples(client, expected_records, settled=True),
+            )
             observe_offerfiles_scale_samples(
                 samples, observer, started=launched, published=published, final=True,
             )
@@ -3066,6 +3087,7 @@ def _wait_for_offerfiles_completion(
                 "delta": delta,
                 "clientEvidence": client_evidence,
                 "process": sampler.summary(),
+                "verifiedReaderPositions": True,
                 "readerSamples": samples,
                 "reader": samples[2],  # Preserve the original second-page evidence.
                 "observations": observations[-30:],

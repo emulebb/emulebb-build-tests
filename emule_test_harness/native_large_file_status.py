@@ -227,6 +227,99 @@ def classify_status(
     return "empty-part-map"
 
 
+def _validate_hashset_answer(
+    frame: ed2k_wire.Ed2kFrame, *, digest: bytes, size: int, modern: bool,
+) -> int:
+    """Verify a complete response from the native publisher for our MD4-only request."""
+    data = frame.payload
+    if modern:
+        if (frame.marker, frame.opcode) != (ed2k_wire.PROTO_EMULE, 0xB2):
+            raise ValueError("Expected an extended hashset answer")
+        if not data or data[0] not in (3, 7) or data[1:25] != digest + struct.pack("<Q", size):
+            raise ValueError("Unexpected native hashset identifier")
+        offset = 45 if data[0] == 7 else 25
+        if data[offset:offset + 1] != b"\x01":
+            raise ValueError("Expected exactly one MD4 section")
+        data = data[offset + 1:]
+    elif (frame.marker, frame.opcode) != (ed2k_wire.PROTO_EDONKEY, 0x52):
+        raise ValueError("Expected a classic hashset answer")
+    count = size // PART_SIZE + 1 if size >= PART_SIZE else 0
+    if data[:18] != digest + struct.pack("<H", count) or len(data) != 18 + count * 16:
+        raise ValueError("Unexpected native MD4 hashset count, hash or length")
+    if count and _md4_digest(data[18:]) != digest:
+        raise ValueError("Native hashset does not identify the published file")
+    return count
+
+
+def _observe_hashset_request(
+    peer: ed2k_wire.Ed2kWireClient, *, digest: bytes, size: int, modern: bool, case: str,
+) -> dict[str, object]:
+    """The next known FILESTATUS distinguishes silence from connection loss."""
+    target = bytes([digest[0] ^ 1]) + digest[1:] if case == "absent" else digest
+    outcome: dict[str, object] = {"case": case, "modern": modern, "usable": False}
+    try:
+        if modern:
+            options = 0x80 if case == "unsupported" else 1
+            request = b"\x03" + target + struct.pack("<QB", size + int(case == "changedSize"), options)
+            peer.send(0xB1, request, marker=ed2k_wire.PROTO_EMULE)
+        else:
+            peer.send(0x51, target)
+        peer.send(SETREQFILEID, digest)
+        opcodes = {FILESTATUS, NOFILE, 0x52, 0xB2}
+        reply = peer.receive_until(opcodes)
+        if reply.opcode == NOFILE:
+            if reply.marker != ed2k_wire.PROTO_EDONKEY or reply.payload != target:
+                raise ValueError("Unexpected native no-file reply")
+            outcome["response"] = "noFile"
+            reply = peer.receive_until(opcodes)
+        elif reply.opcode == FILESTATUS:
+            outcome["response"] = "silent"
+        else:
+            if case != "known":
+                raise ValueError("Native peer returned metadata for an unavailable identifier")
+            count = _validate_hashset_answer(reply, digest=digest, size=size, modern=modern)
+            outcome.update(response="hashset", count=count)
+            reply = peer.receive_until(opcodes)
+        if (reply.marker, reply.opcode) != (ed2k_wire.PROTO_EDONKEY, FILESTATUS) or (
+            len(reply.payload) < 18 or reply.payload[:16] != digest
+        ):
+            raise ValueError("Native hashset session did not return the matching file status")
+        outcome["usable"] = True
+    except (ed2k_wire.Ed2kConnectionClosed, ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+        outcome.setdefault("response", "closed")
+    return outcome
+
+
+def observe_shared_hashsets(identity: str, host: str, port: int, file_hash: str, size: int) -> list[dict]:
+    """Probe each native handler after a verified transfer, using the same publisher."""
+    digest = ed2k_file_observer.parse_file_hash(file_hash)
+    hello = ed2k_wire.peer_hello_payload(
+        bytes.fromhex("0d9c5b3e4b0ec99f2e3b976161ba6f83"), 0, 4662,
+        ((0xFB, 50 << 10), (0xFE, 0x10)),
+    )
+    sessions = []
+    for modern, cases in (
+        (False, ("known", "absent")),
+        (True, ("known", "unsupported", "changedSize")),
+        (True, ("absent",)),
+    ):
+        with ed2k_wire.Ed2kWireClient(host, port, peer_protocol=True) as peer:
+            peer.send(HELLO, hello)
+            peer.receive_until({HELLOANSWER})
+            observations = []
+            for case in cases:
+                result = _observe_hashset_request(peer, digest=digest, size=size, modern=modern, case=case)
+                if case == "known" and (not modern or identity == "stock_emule") and (
+                    result["response"] != "hashset" or not result["usable"]
+                ):
+                    raise ValueError(f"Missing supported native hashset answer: {result}")
+                observations.append(result)
+                if not result["usable"]:
+                    break
+            sessions.append({"observations": observations, "wire": peer.transcript})
+    return sessions
+
+
 def observe(identity: str, host: str, port: int, temp_dir: Path) -> dict[str, object]:
     """Confirm native admission before issuing two requests per HELLO profile."""
     expected = {(name, size, digest.hex()) for name, size, digest in JOBS}

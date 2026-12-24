@@ -120,6 +120,10 @@ class Ed2kWireError(RuntimeError):
     """Raised for malformed, truncated, or unexpected eD2K traffic."""
 
 
+class Ed2kConnectionClosed(Ed2kWireError):
+    """The peer ended the connection between two complete frames."""
+
+
 @dataclass(frozen=True)
 class ServerSearchCriteria:
     """Deterministic subset of stock eD2K server-search constraints."""
@@ -1148,11 +1152,16 @@ class Ed2kWireClient:
             raise Ed2kWireError("eD2K wire client is not connected.")
         return self._socket
 
-    def send(self, opcode: int, payload: bytes = b"") -> None:
-        """Sends and records one clear frame."""
+    def send(self, opcode: int, payload: bytes = b"", *, marker: int = PROTO_EDONKEY) -> None:
+        """Send a clear frame. Only peer sessions admit the extended marker."""
 
-        frame = Ed2kFrame(PROTO_EDONKEY, opcode, payload)
-        self._require_socket().sendall(encode_frame(opcode, payload))
+        if marker != PROTO_EDONKEY and not (self.peer_protocol and marker == PROTO_EMULE):
+            raise ValueError("Unexpected protocol for this eD2K connection")
+        frame = Ed2kFrame(marker, opcode, payload)
+        packet = encode_frame(opcode, payload)
+        if marker != PROTO_EDONKEY:
+            packet = bytes([marker]) + packet[1:]
+        self._require_socket().sendall(packet)
         self.transcript.append(frame.evidence("send"))
 
     def receive(self, *, timeout_seconds: float | None = None) -> Ed2kFrame:
@@ -1163,7 +1172,7 @@ class Ed2kWireClient:
         if timeout_seconds is not None:
             stream.settimeout(timeout_seconds)
         try:
-            header = _recv_exact(stream, 6)
+            header = _recv_exact(stream, 6, frame_start=True)
             declared = int.from_bytes(header[1:5], "little")
             if declared < 1 or declared > MAX_FRAME_BYTES:
                 raise Ed2kWireError(f"Invalid eD2K frame length {declared}.")
@@ -1274,11 +1283,13 @@ class Ed2kWireClient:
         return result
 
 
-def _recv_exact(stream: socket.socket, size: int) -> bytes:
+def _recv_exact(stream: socket.socket, size: int, *, frame_start: bool = False) -> bytes:
     data = bytearray()
     while len(data) < size:
         chunk = stream.recv(size - len(data))
         if not chunk:
+            if frame_start and not data:
+                raise Ed2kConnectionClosed("eD2K connection closed between frames.")
             raise Ed2kWireError(
                 f"eD2K connection closed with {size - len(data)} frame bytes outstanding."
             )
