@@ -95,7 +95,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
     assert report["valid"] is True
     assert report["coverage"] == {
         "coveredGroupCount": 8,
-        "coveredIdCount": 44,
+        "coveredIdCount": 45,
         "groupVerdictCounts": {
             "parity": 8,
             "divergence": 0,
@@ -104,9 +104,9 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
             "intentional-difference": 0,
         },
         "idVerdictCounts": {
-            "parity": 44,
+            "parity": 45,
             "divergence": 0,
-            "evidence-incomplete": 65,
+            "evidence-incomplete": 64,
             "not-observed": 0,
             "intentional-difference": 0,
         },
@@ -151,6 +151,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "client-udp.v3",
         "client-udp.v4",
         "download.slot-recycle-regrant",
+        "ident.v1",
         "kad.crypto.node-id",
         "kad.crypto.receiver-key",
         "kad.flow.firewall",
@@ -323,7 +324,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.login.request",
         "transfer.block.uncompressed",
     ]
-    assert len(payload["evidenceReceipts"]) == 39
+    assert len(payload["evidenceReceipts"]) == 40
     assert payload["evidenceReceipts"][21]["coverageIds"] == ["client-udp.queue-full"]
     assert payload["evidenceReceipts"][22]["coverageIds"] == [
         "client-udp.file-not-found"
@@ -378,6 +379,12 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
     assert direct["runnerRevision"] == buddy["runnerRevision"]
     assert "/native-kad-stock-replay-direct/" in direct["artifactLocator"]
     assert "/native-kad-stock-replay-buddy/" in buddy["artifactLocator"]
+    identity = payload["evidenceReceipts"][39]
+    assert identity["coverageIds"] == ["ident.v1"]
+    assert [s["authorityId"] for s in identity["subjects"]] == [
+        "rust-product", "stock-instrumented", "ed2k-server-dependency",
+    ]
+    assert "/native-ed2k-secure-ident-stock/" in identity["artifactLocator"]
     assert [
         subject["authorityId"]
         for subject in payload["evidenceReceipts"][24]["subjects"]

@@ -316,6 +316,13 @@
       "verdict": "parity"
     },
     {
+      "coverageId": "ident.v1",
+      "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
+      "reason": "Rust verified stock on an outbound file transfer and verified its returning signature without requesting the key again. The reverse upload received credit and delivered the requested file.",
+      "receiptIds": ["rust-stock-identity-v1-20261224t095058z"],
+      "verdict": "parity"
+    },
+    {
       "coverageId": "kad.crypto.node-id",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
       "reason": "Rust sent a NodeID HELLO to frozen stock with both eD2K settings. Stock answered that request.",
@@ -2826,6 +2833,39 @@
           "authorityId": "stock-instrumented",
           "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
           "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T095058Z-emulebb-main-release-10672/native-ed2k-secure-ident-stock/deterministic-two-client-transfer-result.json",
+      "artifactSha256": "43a07b602b83cb096505fb37c94076de30c09fd9718bb1dbf7218b37136c5551",
+      "coverageIds": [
+        "ident.v1"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine",
+        "local-cross-client"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-stock-identity-v1-20261224t095058z",
+      "runnerPath": "scripts/deterministic-two-client-transfer.py",
+      "runnerRevision": "85bdb2a8d85687c6e683afe3bab07447026a41da",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3fd82fe4e226afda1c1bd033d9a033d1c2eed78fa89ea21e2889ffeb6fb1fe82",
+          "sourceRevision": "b7670542ba920a08d911925599697deb5ce53131"
+        },
+        {
+          "authorityId": "stock-instrumented",
+          "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
+          "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        },
+        {
+          "authorityId": "ed2k-server-dependency",
+          "executableSha256": "13de9c3add8d10bf551e79736b9795b901a6119dcfa0d6f34bb038c23e76e2bd",
+          "sourceRevision": "c0796bd1ac95e71b970608a58045f62c0d6019b3"
         }
       ]
     }
