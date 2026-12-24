@@ -5266,12 +5266,13 @@ def _validate_low_disk_post(openapi: dict, route: str, body: dict) -> None:
 def _low_disk_rest_requests(openapi: dict, incoming: Path) -> dict[str, dict]:
     """Check the exact wire shape before running the resource gate."""
     category = "Low-Resource-Disk-Probe"
-    # Only the published link and returned job ID are replaced during the run.
+    # Replace the sample link, job ID and exact generation with native response values.
     sample_link = f"ed2k://|file|Foundation.Low.Disk.Payload.bin|131072|{'a' * 32}|/"
     requests = {
         "/api/v1/categories": {"name": category, "destinationDir": str(incoming)},
         "/api/v1/downloads": {"source": {"type": "ed2k-link", "link": sample_link},
                               "intent": "stopped", "category": category},
+        "/api/v1/downloads/start": {"retryDelivery": {"id": "1", "generation": "1"}},
         "/api/v1/downloads/remove": {"ids": ["1"], "deleteData": True},
     }
     for route, body in requests.items():
@@ -5451,8 +5452,13 @@ def low_resource_disk_recovery(
                     or fault.get("code") != "DELIVERY_FAILED"
                     or "os error 28" not in fault.get("message", "").lower()):
                 raise RuntimeError("Daemon failure did not prove ENOSPC delivering the verified job")
+            retry = row.get("deliveryRetry")
+            if not isinstance(retry, dict) or retry.get("mode") != "manual":
+                raise RuntimeError("Verified ENOSPC must expose a manual delivery retry")
+            retry_schema = rust_openapi_responses.openapi_schema_component(openapi, "DownloadDeliveryRetry")
+            rust_openapi_responses.validate_openapi_schema(openapi, retry_schema, retry)
             return {"code": fault["code"], "errno": errno.ENOSPC, "payloadVerified": True,
-                    "jobId": job_id, "hash": file_hash}
+                    "jobId": job_id, "hash": file_hash, "generation": retry["generation"]}
 
         evidence["daemonFailure"] = rust_local_ed2k.wait_for(
             failed_delivery, timeout_seconds=max(0, failure_deadline - time.monotonic()), interval_seconds=0.5,
@@ -5462,7 +5468,20 @@ def low_resource_disk_recovery(
         for filler in filler_paths:
             filler.unlink()
         evidence["afterPressureRelease"] = low_disk_capacity(root)
-    native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+    # Retry the exact observed failure once. A general start could obscure a retransfer.
+    route = "/api/v1/downloads/start"
+    retry_body = {"retryDelivery": {"id": job_id, "generation": evidence["daemonFailure"]["generation"]}}
+    _validate_low_disk_post(openapi, route, retry_body)
+    retried = native.request_document(
+        receiver_url, "POST", route, API_KEY, retry_body, expected_statuses=(207,),
+    )
+    response = rust_openapi_responses.openapi_operation_response(openapi, "POST", "/downloads/start", 207)
+    schema = rust_openapi_responses.response_json_schema(response, "POST /downloads/start 207")
+    rust_openapi_responses.validate_openapi_schema(openapi, schema, retried)
+    result = rust_local_ed2k.require_download_batch(retried, job_id)
+    if result.get("status") != "accepted":
+        raise RuntimeError("Verified ENOSPC delivery retry did not accept the observed generation")
+    evidence["deliveryRetry"] = result
     delivered_path = incoming / payload_path.name
     retry_deadline = time.monotonic() + 90
     delivered = rust_local_ed2k.wait_for_download_completed(

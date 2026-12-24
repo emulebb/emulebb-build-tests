@@ -843,7 +843,7 @@ def test_arm64_resource_campaign_requires_the_native_regression_target(monkeypat
         subject.run_container_campaign(args)
 
 
-@pytest.mark.parametrize("fault", [None, "wrong-failure", "catalog"])
+@pytest.mark.parametrize("fault", [None, "wrong-failure", "catalog", "automatic", "stale"])
 def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch, fault):
     mount = tmp_path / "mount"
     mount.mkdir()
@@ -884,10 +884,20 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
                 "not found", status=404, detail='{"error":{"code":"NOT_FOUND","message":"download not found","details":{}}}',
             )
         return {"id": "1002", "hash": file_hash, "state": "failed", "payloadVerified": True,
+                "deliveryRetry": {"mode": "automatic"} if fault == "automatic" else {
+                    "mode": "manual", "generation": "9007199254740993",
+                },
                 "failure": {"code": "DELIVERY_FAILED", "failedAt": 1,
                             "message": "Some other I/O error" if fault == "wrong-failure" else "No space (os error 28)"}}
 
     def document_request(_url, method, path, _key, body=None, **_kwargs):
+        if path == "/api/v1/downloads/start":
+            assert method == "POST" and _kwargs["expected_statuses"] == (207,)
+            assert body == {"retryDelivery": {"id": "1002", "generation": "9007199254740993"}}
+            assert attempts == [0]
+            attempts.append(capacity(mount)["availableInodes"])
+            status, http = ("unchanged", 200) if fault == "stale" else ("accepted", 202)
+            return {"data": [{"id": "1002", "status": status, "httpStatus": http}], "meta": {"apiVersion": "v1"}}
         if path == "/api/v1/downloads/remove":
             assert body == {"ids": ["1002"], "deleteData": True}
             assert method == "POST" and _kwargs["expected_statuses"] == (207,)
@@ -910,7 +920,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
 
     def start(_url, job_id, start_attempts, *, api_key):
         assert api_key == subject.API_KEY and job_id == "1002"
-        assert catalog_checks == [3]
+        assert catalog_checks == [3] and not attempts
         attempts.append(capacity(mount)["availableInodes"])
         start_attempts.append({"id": job_id})
 
@@ -961,6 +971,11 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
         assert result["recovered"] is False and attempts == [0]
+    elif fault in ("automatic", "stale"):
+        message = "manual delivery retry" if fault == "automatic" else "did not accept the observed generation"
+        with pytest.raises(RuntimeError, match=message):
+            subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["recovered"] is False and attempts == ([0] if fault == "automatic" else [0, 3])
     elif fault == "catalog":
         with pytest.raises(RuntimeError, match="catalog did not quiesce"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
@@ -968,7 +983,9 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     else:
         subject.low_resource_disk_recovery(mount, result, **inputs)
         assert result["daemonFailure"] == {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
-                                           "payloadVerified": True, "jobId": "1002", "hash": file_hash}
+                                           "payloadVerified": True, "jobId": "1002", "hash": file_hash,
+                                           "generation": "9007199254740993"}
+        assert result["deliveryRetry"] == {"id": "1002", "status": "accepted", "httpStatus": 202}
         assert result["delivery"] == {"jobId": "1002", "hash": file_hash, "sha256": sha256, "reusedJob": True}
         assert result["recovered"] is True and states == {"removed": True, "reserve": 0}
     assert not list((mount / "pressure").iterdir())
@@ -977,6 +994,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
 @pytest.mark.parametrize(("route", "field", "wrong"), [
     ("/api/v1/categories", "name", "Low Resource Disk Probe"),
     ("/api/v1/downloads", "category", {"name": "Low-Resource-Disk-Probe"}),
+    ("/api/v1/downloads/start", "retryDelivery", {"id": "1002", "generation": 1}),
     ("/api/v1/downloads/remove", "ids", [1002]),
     ("/api/v1/downloads/remove", "deleteData", "true"),
 ])

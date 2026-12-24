@@ -271,6 +271,42 @@ def test_selected_download_source_routes_and_rows_use_decimal_source_id(selected
         assert {"$ref": parameter_ref} in document["paths"][prefix + suffix]["parameters"]
 
 
+def test_scoped_ban_contract_preserves_omission_and_binds_the_exact_entry(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    request = openapi_schema_component(document, "PeerBanRequest")
+    for value in ({}, {"scope": "peer"}, {"scope": "ipv4"}):
+        validate_openapi_schema(document, request, value)
+    for invalid in (None, {"scope": None}, {"scope": "both"}, {"scope": "Peer"}, {"target": "ipv4"}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, request, invalid)
+    for prefix in ("/downloads/{id}/sources/{sourceId}", "/uploads/{id}", "/upload-queue/{id}"):
+        for op in ("ban", "unban"):
+            path = f"{prefix}/operations/{op}"
+            body = document["paths"][path]["post"]["requestBody"]
+            assert body["required"] is False
+            assert body["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/PeerBanRequest"}
+            response = openapi_operation_response(document, "post", path, 200)
+            validate_openapi_schema(document, response_json_schema(response, path), {
+                "data": {"ok": True, "scope": "peer", "banned": True, "changed": True, "retiredUploads": 1},
+                "meta": {"apiVersion": "v1"},
+            })
+
+    entry = {"id": "12345678-1234-4234-8234-123456789abc", "target": "a1" * 16,
+             "scope": "peer", "origin": "uploadQueue", "expiresInSeconds": 14400}
+    reply = openapi_operation_response(document, "get", "/bans", 200)
+    schema = response_json_schema(reply, "listClientBans")
+    meta = {"apiVersion": "v1", "hasMore": False, "nextCursor": None}
+    validate_openapi_schema(document, schema, {"data": [entry], "meta": meta})
+    for changes in ({"scope": "both"}, {"target": "192.0.2.3"}, {"origin": "unknown"}, {"expiresInSeconds": 0}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {"data": [entry | changes], "meta": meta})
+    revoke = openapi_operation_response(document, "post", "/bans/{id}/operations/revoke", 200)
+    validate_openapi_schema(document, response_json_schema(revoke, "revokeClientBan"), {
+        "data": {"ok": True, "scope": "ipv4", "revoked": True}, "meta": {"apiVersion": "v1"},
+    })
+
+
+
 def test_root_peer_and_server_routes_share_exact_signed_id_schemas(selected_rust_openapi):
     _, document = selected_rust_openapi
     params = document["components"]["parameters"]
@@ -317,6 +353,29 @@ def test_selected_category_mutations_document_conflict_and_committed_failure(sel
         operation = document["paths"][path][method]
         assert operation["responses"]["503"] == {"$ref": "#/components/responses/ErrorResponse"}
         assert "PERSISTENCE_COMMITTED" in operation["description"]
+
+
+def test_selected_capacity_hint_is_optional_bounded_and_limited_to_known_refusals(
+    selected_rust_openapi, tmp_path: Path,
+):
+    openapi, document = selected_rust_openapi
+    assert not openapi_error_response_drift(openapi)
+    damaged = deepcopy(document)
+    components = damaged["components"]["responses"]
+    capacity = components["CapacityResponse"]
+    capacity["headers"]["Retry-After"]["schema"]["minimum"] = 0
+    paths = damaged["paths"]
+    paths["/storage"]["get"]["responses"]["503"] = {"$ref": "#/components/responses/ErrorResponse"}
+    paths["/downloads/start"]["post"]["responses"]["503"] = {"$ref": "#/components/responses/CapacityResponse"}
+    del paths["/diagnostics/bundles"]["post"]["responses"]["503"]
+    path = write(tmp_path / "spec.yaml", yaml.safe_dump(damaged))
+    assert {(drift.method, drift.path, drift.status) for drift in openapi_error_response_drift(path)} == {
+        ("", "<components.responses.CapacityResponse>", "503"),
+        ("GET", "/storage", "503"),
+        ("POST", "/diagnostics/bundles", "503"),
+        ("POST", "/downloads/start", "503"),
+    }
+
 
 
 def test_selected_rust_route_contract_matches_selected_openapi(selected_rust_openapi):
@@ -2977,6 +3036,26 @@ def test_nullable_category_ref_accepts_null_default_but_rejects_shape_changes() 
         )]
 
 
+def test_selected_delivery_retry_is_a_separate_single_generation_action(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    start = openapi_schema_component(document, "DownloadStartRequest")
+    retry = {"id": "123", "generation": "9007199254740993"}
+    validate_openapi_schema(document, start, {"ids": ["123"]})
+    validate_openapi_schema(document, start, {"retryDelivery": retry})
+    for invalid in (
+        {}, {"ids": ["123"], "retryDelivery": retry}, {"retryDelivery": [retry]},
+        {"retryDelivery": [retry["id"], retry["generation"]]},
+        {"retryDelivery": {"id": "123"}}, {"retryDelivery": {**retry, "generation": 1}},
+        {"retryDelivery": {**retry, "path": "output"}}, {"ids": []}, {"ids": ["123", "123"]},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, start, invalid)
+    for other in ("DownloadActionRequest", "DownloadRemoveRequest"):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, openapi_schema_component(document, other), {"retryDelivery": retry})
+
+
+
 def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_results(selected_rust_openapi) -> None:
     openapi, document = selected_rust_openapi
     assert not [drift for drift in openapi_schema_component_drift(openapi)
@@ -2984,11 +3063,13 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
     for action in ("start", "stop", "verify", "remove"):
         operation = document["paths"][f"/downloads/{action}"]["post"]
         assert {code for code in operation["responses"] if code.isdigit() and code.startswith("2")} == {"207"}
-        component = "DownloadRemoveRequest" if action == "remove" else "DownloadActionRequest"
+        component = {"remove": "DownloadRemoveRequest", "start": "DownloadStartRequest"}.get(
+            action, "DownloadActionRequest",
+        )
         assert operation["requestBody"]["content"]["application/json"]["schema"] == {
             "$ref": f"#/components/schemas/{component}",
         }
-    for component in ("DownloadId", "SearchId"):
+    for component in ("DownloadId", "DeliveryGeneration", "SearchId"):
         identity = openapi_schema_component(document, component)
         for valid in ("1", "9223372036854775807"):
             validate_openapi_schema(document, identity, valid)
@@ -3051,6 +3132,9 @@ def test_download_schema_drift_reports_missing_current_properties(selected_rust_
     damaged = deepcopy(document)
     schemas = damaged["components"]["schemas"]
     for component, field in (("DownloadSummary", "hash"),
+                             ("Download", "deliveryRetry"),
+                             ("DownloadWaitingDetail", "code"),
+                             ("DownloadStartRequest", "retryDelivery"),
                              ("Ed2kLinkDownloadSource", "link"),
                              ("DownloadPageMeta", "nextCursor"),
                              ("DownloadBatchItem", "id")):
@@ -3059,6 +3143,7 @@ def test_download_schema_drift_reports_missing_current_properties(selected_rust_
     path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
     components = {drift.component for drift in openapi_schema_component_drift(path)}
     assert {"DownloadSummary", "Ed2kLinkDownloadSource", "DownloadPageMeta",
+            "Download", "DownloadWaitingDetail", "DownloadStartRequest",
             "DownloadBatchItem"} <= components
 
 
@@ -3480,6 +3565,27 @@ components:
     }
 
 
+def test_contract_selection_keeps_pinned_ci_light_and_uses_registered_companions(tmp_path, monkeypatch):
+    from emule_test_harness import rust_openapi_routes as routes
+
+    calls = []
+    selected = tmp_path / "selected-rust"
+
+    def select(caller, repo):
+        calls.append((caller, repo))
+        return selected
+
+    monkeypatch.setattr(routes, "resolve_selected_workspace_repo", select)
+    canonical = tmp_path / "repos" / "emulebb-build-tests"
+    assert routes.contract_repository(tmp_path, canonical.resolve(), "emulebb-tooling") == (
+        tmp_path / "repos" / "emulebb-tooling"
+    )
+    assert calls == []
+    checkout = tmp_path / "workspaces" / "agents" / "test" / "emulebb-build-tests"
+    assert routes.contract_repository(tmp_path, checkout, "emulebb-rust") == selected
+    assert calls == [(checkout, "emulebb-rust")]
+
+
 def test_rust_query_parameter_inventory_reads_exact_and_parameterized_allowlists(tmp_path: Path) -> None:
     routes_rs = write(
         tmp_path / "routes.rs",
@@ -3489,6 +3595,8 @@ def test_rust_query_parameter_inventory_reads_exact_and_parameterized_allowlists
             .route("/api/v1/snapshot", get(snapshot))
             .route("/api/v1/upload-queue", get(upload_queue))
             .route("/api/v1/downloads", get(downloads))
+            .route("/api/v1/searches", get(searches))
+            .route("/api/v1/bans", get(client_bans))
             .route("/api/v1/searches/{searchId}/results", get(search_results));
         ''',
     )
@@ -3500,6 +3608,7 @@ def test_rust_query_parameter_inventory_reads_exact_and_parameterized_allowlists
             const SNAPSHOT: &[&str] = &["limit"];
             const DOWNLOADS: &[&str] = &["view", "category", "cursor", "limit"];
             const SEARCH_RESULTS: &[&str] = &["limit", "cursor", "sort", "order"];
+            const PAGE: &[&str] = &["cursor", "limit"];
             const UPLOAD_QUEUE: &[&str] = &["cursor", "limit", "countTotal"];
             match (method, path) {
                 ("GET", "/api/v1/app")
@@ -3508,6 +3617,7 @@ def test_rust_query_parameter_inventory_reads_exact_and_parameterized_allowlists
                     _ => NONE,
                 }),
                 ("GET", "/api/v1/snapshot") => Some(SNAPSHOT),
+                ("GET", "/api/v1/searches" | "/api/v1/bans") => Some(PAGE),
                 ("GET", "/api/v1/downloads") => Some(DOWNLOADS),
                 _ => route_query_fields_for_parameterized(method, path),
             }
@@ -3533,6 +3643,8 @@ def test_rust_query_parameter_inventory_reads_exact_and_parameterized_allowlists
         Route("GET", "/snapshot"): ("limit",),
         Route("GET", "/upload-queue"): ("countTotal", "cursor", "limit"),
         Route("GET", "/downloads"): ("category", "cursor", "limit", "view"),
+        Route("GET", "/searches"): ("cursor", "limit"),
+        Route("GET", "/bans"): ("cursor", "limit"),
         Route("GET", "/searches/{searchId}/results"): ("cursor", "limit", "order", "sort"),
     }
 
@@ -4271,6 +4383,10 @@ def test_rust_body_field_inventory_reads_exact_and_parameterized_allowlists(tmp_
             .route("/api/v1/downloads", post(create_download))
             .route("/api/v1/downloads/{id}", patch(update_download))
             .route("/api/v1/downloads/start", post(start_downloads))
+            .route("/api/v1/downloads/{id}/sources/{sourceId}/operations/ban", post(ban_source))
+            .route("/api/v1/uploads/{id}/operations/unban", post(unban_upload))
+            .route("/api/v1/upload-queue/{id}/operations/ban", post(ban_queue))
+            .route("/api/v1/upload-queue/{id}/operations/other", post(other))
             .route("/api/v1/library/ignores/defaults/{ruleKey}", patch(update_ignore))
             .route("/api/v1/servers/operations/import-met-url", post(import_servers))
             .route("/api/v1/searches/{searchId}/results/{resultId}/download", post(download));
@@ -4298,6 +4414,10 @@ def test_rust_body_field_inventory_reads_exact_and_parameterized_allowlists(tmp_
             let segments = api_segments(path)?;
             match (method, segments.as_slice()) {
                 ("PATCH", ["downloads", _]) => Some(DOWNLOAD_PATCH),
+                ("POST", ["downloads", _, "sources", _, "operations", "ban" | "unban"])
+                | ("POST", ["uploads" | "upload-queue", _, "operations", "ban" | "unban"]) => {
+                    Some(&["scope"])
+                }
                 ("PATCH", ["library", "ignores", "defaults", _]) => {
                     Some(SHARED_FILE_IGNORE_RULE)
                 }
@@ -4331,6 +4451,10 @@ def test_rust_body_field_inventory_reads_exact_and_parameterized_allowlists(tmp_
         Route("POST", "/downloads"): ("category", "intent", "redownload", "source"),
         Route("PATCH", "/downloads/{id}"): ("category", "name", "sizeBytes"),
         Route("POST", "/downloads/start"): ("ids",),
+        Route("POST", "/downloads/{id}/sources/{sourceId}/operations/ban"): ("scope",),
+        Route("POST", "/uploads/{id}/operations/unban"): ("scope",),
+        Route("POST", "/upload-queue/{id}/operations/ban"): ("scope",),
+        Route("POST", "/upload-queue/{id}/operations/other"): (),
         Route("POST", "/servers/operations/import-met-url"): ("url",),
         Route("POST", "/searches/{searchId}/results/{resultId}/download"): (
             "category",
@@ -4444,7 +4568,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
     detail = {
         "id": "1", "hash": "a" * 32, "name": "Sample.bin", "category": None,
         "sizeBytes": 4096, "progress": 0, "intent": "started", "state": "failed",
-        "waitingReason": None,
+        "waitingReason": None, "waitingDetail": None, "deliveryRetry": None,
         "downloadRateBytesPerSecond": 0,
         "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,
@@ -4452,6 +4576,23 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "failure": {"code": "STORAGE_UNAVAILABLE", "message": "Storage is unavailable", "failedAt": 2},
     }
     validate_openapi_schema(document, openapi_schema_component(document, "Download"), detail)
+    download = openapi_schema_component(document, "Download")
+    manual = {"mode": "manual", "generation": "9223372036854775807"}
+    failed = {**detail, "payloadVerified": True, "deliveryRetry": manual,
+              "failure": {**detail["failure"], "code": "DELIVERY_FAILED"}}
+    validate_openapi_schema(document, download, failed)
+    validate_openapi_schema(document, download, {
+        **failed, "failure": None, "state": "delivering", "deliveryRetry": {"mode": "automatic"},
+    })
+    for invalid in (
+        {"intent": "stopped"}, {"payloadVerified": False}, {"completedAt": 3},
+        {"failure": None}, {"failure": detail["failure"]}, {"deliveryRetry": {"mode": "automatic"}},
+        {"deliveryRetry": {"mode": "manual"}}, {"deliveryRetry": {**manual, "mode": "automatic"}},
+        {"deliveryRetry": {**manual, "generation": "0"}}, {"deliveryRetry": {"mode": "later"}},
+        {"delivery": {**detail["delivery"], "state": "delivered", "ownership": "owned"}},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, download, {**failed, **invalid})
     schema = response_json_schema(openapi_operation_response(document, "get", "/downloads/{id}/parts", "200"), "download parts")
     validate_openapi_schema(document, schema, {
         "data": [{"index": 0, "start": 0, "end": 4095, "sizeBytes": 4096,

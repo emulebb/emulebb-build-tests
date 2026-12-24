@@ -16,6 +16,7 @@ from .rust_rest_contract import (
     REST_CONTRACT_VERSION_HEADER,
     RUST_PRIVATE_DIAGNOSTICS_ROUTES,
 )
+from .workspace_layout import resolve_selected_workspace_repo
 
 HTTP_METHODS = ("delete", "get", "patch", "post", "put")
 API_KEY_SECURITY_SCHEME = "ApiKeyAuth"
@@ -27,12 +28,14 @@ METHOD_NOT_ALLOWED_RESPONSE_REF = "#/components/responses/MethodNotAllowedRespon
 CONTRACT_VERSION_HEADER_REF = "#/components/headers/ContractVersionHeader"
 EVENT_STREAM_RESPONSE_COMPONENT = "EventStreamResponse"
 QUERY_NUMERIC_PARAMETER_SCHEMAS = {
+    "BanPageLimit": ("limit", 1, 100),
     "CategoryLimit": ("limit", 1, 100),
     "Limit": ("limit", 1, 1000),
     "LogsLimit": ("limit", 1, 1000),
     "Offset": ("offset", 0, 2_147_483_647),
 }
 QUERY_DEFAULT_PARAMETER_SCHEMAS = {
+    "BanPageLimit": ("limit", 50),
     "CategoryLimit": ("limit", 100),
     "LogsLimit": ("limit", 200),
 }
@@ -41,6 +44,7 @@ PATH_LOWERCASE_MD4_PARAMETER_SCHEMAS = {
     "UserHash": "userHash",
 }
 PATH_TOKEN_PARAMETER_SCHEMAS = {
+    "BanId": ("id", r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])"),
     "UploadId": ("id", r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])"),
 }
 QUERY_BOOLEAN_PARAMETER_SCHEMAS = {
@@ -1424,14 +1428,57 @@ def assert_decimal_id_schema(drift: list[SchemaComponentDrift], component: str,
         ))
 
 
+def append_download_retry_drift(drift: list[SchemaComponentDrift], schemas: dict[str, object]) -> None:
+    """Delivery uses one exact job generation, independently of batch start."""
+    assert_decimal_id_schema(drift, "DeliveryGeneration", schemas.get("DeliveryGeneration"), "delivery generation")
+    generation = {"$ref": "#/components/schemas/DeliveryGeneration"}
+    start = schemas.get("DownloadStartRequest")
+    fields = start.get("properties") if isinstance(start, dict) else None
+    if (not isinstance(start, dict) or start.get("type") != "object"
+            or start.get("additionalProperties") is not False
+            or start.get("oneOf") != [{"required": ["ids"]}, {"required": ["retryDelivery"]}]
+            or fields != {
+                "ids": {"$ref": "#/components/schemas/DownloadIds"},
+                "retryDelivery": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["id", "generation"],
+                    "properties": {"id": {"$ref": "#/components/schemas/DownloadId"}, "generation": generation},
+                },
+            }):
+        drift.append(SchemaComponentDrift("DownloadStartRequest", "use either IDs or one exact delivery retry"))
+    retry = schemas.get("DownloadDeliveryRetry")
+    if not isinstance(retry, dict) or retry.get("oneOf") != [
+        {"type": "object", "additionalProperties": False, "required": ["mode"],
+         "properties": {"mode": {"const": "automatic"}}},
+        {"type": "object", "additionalProperties": False, "required": ["mode", "generation"],
+         "properties": {"mode": {"const": "manual"}, "generation": generation}},
+    ]:
+        drift.append(SchemaComponentDrift("DownloadDeliveryRetry", "only manual delivery exposes a generation"))
+    wait = schemas.get("DownloadWaitingDetail")
+    fields = wait.get("properties") if isinstance(wait, dict) else None
+    code = fields.get("code") if isinstance(fields, dict) else None
+    deadline = fields.get("nextEligibleAt") if isinstance(fields, dict) else None
+    if (not isinstance(wait, dict) or wait.get("type") != "object"
+            or wait.get("additionalProperties") is not False
+            or wait.get("required") != ["code", "nextEligibleAt"]
+            or not isinstance(fields, dict) or set(fields) != {"code", "nextEligibleAt"}
+            or not isinstance(code, dict) or code.get("type") != "string"
+            or code.get("enum") != ["network-unavailable", "awaiting-sources", "storage-unavailable", "scheduler-capacity"]
+            or not isinstance(deadline, dict) or deadline.get("type") != ["integer", "null"]
+            or deadline.get("minimum") != 0):
+        drift.append(SchemaComponentDrift("DownloadWaitingDetail", "require a closed wait code and nullable retry time"))
+
+
 def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dict[str, object]) -> None:
     assert_decimal_id_schema(drift, "DownloadId", schemas.get("DownloadId"), "job ID")
     assert_decimal_id_schema(drift, "DownloadSourceId", schemas.get("DownloadSourceId"), "source ID")
+    append_download_retry_drift(drift, schemas)
 
     summary_fields = {"id", "hash", "name", "category", "sizeBytes", "progress", "intent", "observedSourceCounts",
                       "downloadRateBytesPerSecond", "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
     for component, expected in (("DownloadSummary", summary_fields),
-                                ("Download", summary_fields | {"payloadVerified", "delivery", "failure"})):
+                                ("Download", summary_fields | {"payloadVerified", "delivery", "failure",
+                                                               "waitingDetail", "deliveryRetry"})):
         schema = schemas.get(component)
         properties = schema.get("properties") if isinstance(schema, dict) else None
         if (not isinstance(schema, dict) or schema.get("type") != "object"
@@ -1473,6 +1520,11 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             or delivery.get("$ref") != "#/components/schemas/DownloadDelivery"
         ):
             drift.append(SchemaComponentDrift("Download", "verification and required delivery must be separate details"))
+        if component == "Download":
+            for field, target in (("waitingDetail", "DownloadWaitingDetail"), ("deliveryRetry", "DownloadDeliveryRetry")):
+                expected_type = {"oneOf": [{"$ref": f"#/components/schemas/{target}"}, {"type": "null"}]}
+                if properties[field] != expected_type:
+                    drift.append(SchemaComponentDrift(f"Download.properties.{field}", f"must be nullable {target}"))
 
     size_bytes = schemas.get("DownloadSizeBytes")
     if (not isinstance(size_bytes, dict) or size_bytes.get("type") != "integer"
@@ -3162,10 +3214,12 @@ def rust_query_parameter_inventory(route_metadata_rs: Path, routes_rs: Path) -> 
     constants = query_constants(text)
     inventory = {route: () for route in routes}
 
-    for method, path, constant in re.findall(r'\("([A-Z]+)",\s*"([^"]+)"\)\s*=>\s*Some\((\w+)\)', text):
-        route = Route(method, path.removeprefix("/api/v1"))
-        if route in inventory:
-            inventory[route] = tuple(sorted(constants[constant]))
+    exact = r'\("([A-Z]+)",\s*("[^"]+"(?:\s*\|\s*"[^"]+")*)\)\s*=>\s*Some\((\w+)\)'
+    for method, paths, constant in re.findall(exact, text):
+        for path in re.findall(r'"([^"]+)"', paths):
+            route = Route(method, path.removeprefix("/api/v1"))
+            if route in inventory:
+                inventory[route] = tuple(sorted(constants[constant]))
 
     for method, path, constant in exact_query_overrides(text):
         route = Route(method, path.removeprefix("/api/v1"))
@@ -3300,7 +3354,29 @@ def rust_body_field_inventory(route_body_metadata_rs: Path, routes_rs: Path) -> 
         if route in inventory:
             inventory[route] = tuple(sorted(constants[constant]))
 
+    inventory.update(inline_body_fields(text, routes))
     return inventory
+
+
+def inline_body_fields(text: str, routes: Iterable[Route]) -> dict[Route, tuple[str, ...]]:
+    """Read inline field lists from grouped match arms with literal path alternatives."""
+    arms = r'\("[A-Z]+",\s*\[[^\]]+\]\)'
+    pattern = rf'({arms}(?:\s*\|\s*{arms})*)\s*=>\s*(?:\{{\s*)?Some\(&\[([^\]]*)\]\)'
+    result: dict[Route, tuple[str, ...]] = {}
+    for group, values in re.findall(pattern, text.split("fn route_body_fields", 1)[-1]):
+        fields = tuple(sorted(re.findall(r'"([^"]+)"', values)))
+        for method, path in re.findall(r'\("([A-Z]+)",\s*\[([^\]]+)\]\)', group):
+            segments = [part.strip() for part in path.split(",")]
+            for route in routes:
+                parts = route.path.strip("/").split("/")
+                if route.method != method or len(parts) != len(segments):
+                    continue
+                if all(
+                    value.startswith("{") if segment == "_" else value in re.findall(r'"([^"]+)"', segment)
+                    for value, segment in zip(parts, segments, strict=True)
+                ):
+                    result[route] = fields
+    return result
 
 
 def exact_body_field_returns(route_body_metadata_rs_text: str) -> list[tuple[str, str, str]]:
@@ -3682,6 +3758,26 @@ def openapi_auth_drift(openapi_yaml: Path) -> tuple[AuthDrift, ...]:
     return tuple(sorted(drift))
 
 
+CAPACITY_RESPONSES = {("get", "/storage"), ("post", "/diagnostics/bundles")}
+CAPACITY_RESPONSE_REF = "#/components/responses/CapacityResponse"
+
+
+def capacity_response_matches(response: object) -> bool:
+    """The optional bounded delay does not change the error envelope."""
+    if not isinstance(response, dict):
+        return False
+    headers = response.get("headers")
+    hint = headers.get("Retry-After") if isinstance(headers, dict) else None
+    return (
+        isinstance(headers, dict)
+        and headers.get("X-Contract-Version") == {"$ref": CONTRACT_VERSION_HEADER_REF}
+        and isinstance(hint, dict)
+        and hint.get("required") is False
+        and hint.get("schema") == {"type": "integer", "minimum": 1, "maximum": 60}
+        and response.get("content") == {"application/json": {"schema": {"$ref": ERROR_ENVELOPE_REF}}}
+    )
+
+
 def openapi_error_response_drift(openapi_yaml: Path) -> tuple[ErrorResponseDrift, ...]:
     """Returns native OpenAPI gaps in shared ErrorResponse references."""
 
@@ -3718,11 +3814,25 @@ def openapi_error_response_drift(openapi_yaml: Path) -> tuple[ErrorResponseDrift
             )
         )
 
+    components = document.get("components", {}).get("responses", {})
+    if "CapacityResponse" in components and not capacity_response_matches(components["CapacityResponse"]):
+        drift.append(ErrorResponseDrift(
+            method="", path="<components.responses.CapacityResponse>", status="503",
+            issue="require the shared envelope, contract version and optional Retry-After in 1..60 seconds",
+        ))
+
     for path, path_item in (document.get("paths", {}) or {}).items():
         for method, operation in path_item.items():
             if method not in HTTP_METHODS:
                 continue
             responses = operation.get("responses", {}) or {}
+            if (method, path) in CAPACITY_RESPONSES and (
+                "CapacityResponse" not in components or not isinstance(responses.get("503"), dict)
+                or responses["503"].get("$ref") != CAPACITY_RESPONSE_REF
+            ):
+                drift.append(ErrorResponseDrift(
+                    method=method.upper(), path=path, status="503", issue="must reference CapacityResponse",
+                ))
             required_statuses = ERROR_RESPONSE_STATUSES + (("404",) if re.search(r"\{[^{}]+\}", path) else ())
             for status in required_statuses:
                 response = responses.get(status)
@@ -3747,6 +3857,8 @@ def openapi_error_response_drift(openapi_yaml: Path) -> tuple[ErrorResponseDrift
             for status, response in responses.items():
                 status_text = str(status)
                 if status_text in required_statuses or status_text == "405" or is_success_status(status_text):
+                    continue
+                if status_text == "503" and (method, path) in CAPACITY_RESPONSES:
                     continue
                 if status_text == "409" and isinstance(response, dict):
                     schema = (response.get("content", {}).get("application/json", {})
@@ -4109,45 +4221,13 @@ def compare_route_contract(
     )
 
 
-def default_routes_rs(workspace_root: Path) -> Path:
-    return workspace_root / "repos" / "emulebb-rust" / "crates" / "emulebb-rest" / "src" / "routes.rs"
-
-
-def default_route_metadata_rs(workspace_root: Path) -> Path:
-    return workspace_root / "repos" / "emulebb-rust" / "crates" / "emulebb-rest" / "src" / "route_metadata.rs"
-
-
-def default_route_body_metadata_rs(workspace_root: Path) -> Path:
-    return workspace_root / "repos" / "emulebb-rust" / "crates" / "emulebb-rest" / "src" / "route_body_metadata.rs"
-
-
-def default_responses_rs(workspace_root: Path) -> Path:
-    return workspace_root / "repos" / "emulebb-rust" / "crates" / "emulebb-rest" / "src" / "responses.rs"
-
-
-def default_settings_surface_rs(workspace_root: Path) -> Path:
-    return (
-        workspace_root
-        / "repos"
-        / "emulebb-rust"
-        / "crates"
-        / "emulebb-settings"
-        / "src"
-        / "surface.rs"
-    )
-
-
-def default_openapi_yaml(workspace_root: Path) -> Path:
-    return (
-        workspace_root
-        / "repos"
-        / "emulebb-tooling"
-        / "docs"
-        / "products"
-        / "emulebb-rust"
-        / "api"
-        / "REST-API-OPENAPI.yaml"
-    )
+def contract_repository(workspace_root: Path, caller: Path, repository: str) -> Path:
+    """Use registered companions when the harness is running in a workstream."""
+    # The fast CI preflight checks out only three pinned repositories. It
+    # deliberately has neither Builder nor a local workstream registry.
+    if caller == (workspace_root / "repos" / "emulebb-build-tests").resolve():
+        return workspace_root / "repos" / repository
+    return resolve_selected_workspace_repo(caller, repository)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4169,12 +4249,21 @@ def build_parser() -> argparse.ArgumentParser:
 def run_cli(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     workspace_root = get_required_emule_workspace_root()
-    routes_rs = args.rust_routes or default_routes_rs(workspace_root)
-    route_metadata_rs = args.route_metadata or default_route_metadata_rs(workspace_root)
-    route_body_metadata_rs = args.route_body_metadata or default_route_body_metadata_rs(workspace_root)
-    responses_rs = args.rust_responses or default_responses_rs(workspace_root)
-    settings_surface_rs = args.settings_surface or default_settings_surface_rs(workspace_root)
-    openapi_yaml = args.openapi or default_openapi_yaml(workspace_root)
+    caller = Path(__file__).resolve().parents[1]
+
+    def rust_source(filename: str, crate: str = "emulebb-rest") -> Path:
+        root = contract_repository(workspace_root, caller, "emulebb-rust")
+        return root / "crates" / crate / "src" / filename
+
+    routes_rs = args.rust_routes or rust_source("routes.rs")
+    route_metadata_rs = args.route_metadata or rust_source("route_metadata.rs")
+    route_body_metadata_rs = args.route_body_metadata or rust_source("route_body_metadata.rs")
+    responses_rs = args.rust_responses or rust_source("responses.rs")
+    settings_surface_rs = args.settings_surface or rust_source("surface.rs", "emulebb-settings")
+    openapi_yaml = args.openapi or (
+        contract_repository(workspace_root, caller, "emulebb-tooling")
+        / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+    )
     report = compare_route_contract(
         routes_rs,
         route_metadata_rs,

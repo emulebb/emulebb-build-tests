@@ -60,6 +60,8 @@ def load_rest_smoke_module(openapi_path: Path | None = None) -> Any:
         concrete = concrete_path(path.replace("{serverId}", RUST_MISSING_DOWNLOAD_ID)
                                  .replace("{peerId}", RUST_MISSING_DOWNLOAD_ID)
                                  .replace("{browseId}", "123"), operation_id).replace("{resultId}", RUST_MISSING_DOWNLOAD_ID).replace("{categoryName}", RUST_MISSING_CATEGORY_NAME).replace("{tagName}", RUST_MISSING_TAG_NAME)
+        if path == "/bans/{id}/operations/revoke":
+            return concrete.replace("{id}", smoke.REST_SURFACE_MISSING_UPLOAD_ID)
         return concrete.replace("{id}", RUST_MISSING_DOWNLOAD_ID) if path.startswith(("/downloads/", "/library/roots/")) else concrete
 
     def rust_normalize_path(path: str) -> str:
@@ -129,7 +131,7 @@ def load_rest_smoke_module(openapi_path: Path | None = None) -> Any:
             "getDownloadSourceBrowse",
             "browseKnownPeer", "getKnownPeerBrowse", "getKnownPeerBrowseSnapshot",
             "addDownloadSourceFriend", "removeDownloadSourceFriend", "removeDownloadSource",
-            "banDownloadSource", "unbanDownloadSource",
+            "banDownloadSource", "unbanDownloadSource", "revokeClientBan",
         )},
     })
     smoke.REST_CONTRACT_ROUTES = smoke.build_openapi_contract_routes()
