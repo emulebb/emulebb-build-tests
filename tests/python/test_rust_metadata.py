@@ -44,6 +44,18 @@ def test_create_metadata_db_rolls_back_schema_when_a_seed_fails(tmp_path, monkey
         assert conn.execute("SELECT name FROM sqlite_schema").fetchall() == []
 
 
+def test_legacy_ratings_belong_only_to_a_fresh_stopped_job(tmp_path):
+    database = tmp_path / "metadata.db"
+    rust_metadata.create_metadata_db(rust_repo(), database)
+    rust_metadata.seed_retained_download_scale(database, count=10)
+    job_id = rust_metadata.seed_legacy_peer_ratings(database)
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT file_rating FROM download_job_sources WHERE job_id=? ORDER BY id",
+                            (job_id,)).fetchall() == [(0,), (1,), (6,), (5,), (6,), (255,)]
+    with pytest.raises(ValueError, match="fresh stopped"):
+        rust_metadata.seed_legacy_peer_ratings(database)
+
+
 def test_retained_download_scale_fixture_has_consistent_counts_and_no_storage_authority(tmp_path):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)

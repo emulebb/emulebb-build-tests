@@ -59,6 +59,9 @@ testpaths = [
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",
 ]
+"emule_test_harness/rust_metadata.py" = [
+    "test_rust_rest_openapi_ci.py",
+]
 "emule_test_harness/soak_report_summary.py" = [
     "test_persisted_soak_controller.py",
     "test_soak_offline_diff.py",

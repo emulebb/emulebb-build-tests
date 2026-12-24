@@ -2195,6 +2195,27 @@ def run_settings_cli_phase(executable: Path, profile: Path, rust_repo: Path) -> 
             "canonicalFieldDiagnostics": True, "explicitDefaultResolutionRecovery": True}
 
 
+def retained_peer_ratings(document, fetch, job_id: str) -> dict[str, int]:
+    """Check both short pages, including an invalid rating-only row at the boundary."""
+    path = "/downloads/{id}/comments"
+    schema = response_json_schema(openapi_operation_response(document, "GET", path, 200), path)
+    comments = []
+    cursor = None
+    for more in (True, False):
+        query = {"limit": "3"}
+        if cursor is not None:
+            query["cursor"] = cursor
+        page = fetch(f"/downloads/{job_id}/comments?" + urllib.parse.urlencode(query))
+        validate_openapi_schema(document, schema, page)
+        cursor = page["meta"]["nextCursor"]
+        if page["meta"]["hasMore"] is not more or bool(cursor) != more:
+            raise RuntimeError("Unexpected peer comments continuation")
+        comments.extend((row["comment"], row["rating"]) for row in page["data"])
+    if comments != [("zero", 0), ("low", 1), ("high", 5), ("six", 0), ("last", 0)]:
+        raise RuntimeError("Peer comments or votes changed across retained pages")
+    return {"comments": len(comments), "votes": sum(1 <= rating <= 5 for _, rating in comments)}
+
+
 def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root: Path,
                                       openapi_contract: Path) -> dict[str, object]:
     """Browse 100k retained jobs and reopen them through the packaged daemon.
@@ -2232,6 +2253,7 @@ def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root
             "network.ed2kEnabled": False, "network.kadEnabled": False,
         })
         fixture = rust_metadata.seed_retained_download_scale(database)
+        comment_job = rust_metadata.seed_legacy_peer_ratings(database)
         report["fixtureCounts"] = fixture
         document = load_openapi_document(openapi_contract)
         schema = response_json_schema(openapi_operation_response(document, "GET", "/downloads", 200), "/downloads")
@@ -2252,10 +2274,13 @@ def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root
         report["dashboardCounts"] = {"waiting": stats["downloadResources"]["waiting"], "downloadCount": stats["downloadCount"]}
         if report["dashboardCounts"] != expected_counts:
             raise RuntimeError("Retained-scale dashboard counts differ from the seeded jobs")
+        def fetch(path):
+            return http_json(base_url, "/api/v1" + path, api_key=api_key, timeout_seconds=30.0)
+
         report["views"] = rust_rest_conformance.prove_retained_download_pages(
-            lambda path: http_json(base_url, "/api/v1" + path, api_key=api_key, timeout_seconds=30.0),
-            fixture, validate_first_page=lambda payload: validate_openapi_schema(document, schema, payload),
+            fetch, fixture, validate_first_page=lambda payload: validate_openapi_schema(document, schema, payload),
         )
+        report["peerComments"] = retained_peer_ratings(document, fetch, comment_job)
         package._graceful_shutdown(base_url, process)
         handle.close()
         handle = None
@@ -2266,6 +2291,8 @@ def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root
         stats = ready()["data"]["stats"]
         if {"waiting": stats["downloadResources"]["waiting"], "downloadCount": stats["downloadCount"]} != expected_counts:
             raise RuntimeError("Retained job counts changed across clean restart")
+        if retained_peer_ratings(document, fetch, comment_job) != report["peerComments"]:
+            raise RuntimeError("Peer ratings changed after reopening the retained profile")
         report["restartCountsPreserved"] = True
         report["status"] = "passed"
     except Exception as error:

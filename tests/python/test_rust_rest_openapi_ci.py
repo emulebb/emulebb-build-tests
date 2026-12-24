@@ -164,6 +164,7 @@ def retained_scale_subject(tmp_path, monkeypatch):
     monkeypatch.setattr(module.rust_metadata, "seed_retained_download_scale", lambda *args: {
         "jobs": 1000, "completed": 990, "stopped": 9, "queued": 1,
     })
+    monkeypatch.setattr(module.rust_metadata, "seed_legacy_peer_ratings", lambda db: "1")
     monkeypatch.setattr(module, "load_openapi_document", lambda path: {})
     monkeypatch.setattr(module, "openapi_operation_response", lambda *args: {})
     monkeypatch.setattr(module, "response_json_schema", lambda *args: {})
@@ -176,6 +177,15 @@ def retained_scale_subject(tmp_path, monkeypatch):
         if path == "/api/v1/status":
             return {"data": {"stats": {"downloadResources": {"active": 0, "preparing": 0, "waiting": 1}, "downloadCount": 1000}}}
         query = parse_qs(urlsplit(path).query)
+        if urlsplit(path).path == "/api/v1/downloads/1/comments":
+            assert query["limit"] == ["3"]
+            if "cursor" in query:
+                assert query["cursor"] == ["after-high"]
+                items, cursor = [("six", 0), ("last", 0)], None
+            else:
+                items, cursor = [("zero", 0), ("low", 1), ("high", 5)], "after-high"
+            return {"data": [{"comment": note, "rating": vote} for note, vote in items],
+                    "meta": {"nextCursor": cursor, "hasMore": bool(cursor)}}
         view = query["view"][0]
         identities = [value for value in range(1000, 0, -1)
                       if view == "all" or (value % 1000 >= 10) == (view == "completed")]
@@ -195,12 +205,27 @@ def test_retained_scale_proof_accepts_short_pages_and_reopens_the_profile(tmp_pa
                                                       root=root, openapi_contract=tmp_path / "openapi")
     assert report["status"] == "passed"
     assert report["dashboardCounts"] == {"waiting": 1, "downloadCount": 1000}
+    assert report["peerComments"] == {"comments": 5, "votes": 2}
     assert {view: (value["rows"], value["pages"]) for view, value in report["views"].items()} == {
         "all": (1000, 500), "completed": (990, 495), "unfinished": (10, 5),
     }
     assert report["restartCountsPreserved"] is True
     assert report["teardown"] == "graceful"
     assert len(shutdowns) == 2
+
+
+@pytest.mark.parametrize("wrong", [5, 255])
+def test_retained_peer_diagnostics_reject_invented_votes(tmp_path, monkeypatch, wrong):
+    module, _, _ = retained_scale_subject(tmp_path, monkeypatch)
+
+    def fetch(path):
+        response = module.http_json("unused", "/api/v1" + path, api_key="scale-test-key")
+        if "cursor" in path:
+            response["data"][-1]["rating"] = wrong
+        return response
+
+    with pytest.raises(RuntimeError, match="Peer comments or votes"):
+        module.retained_peer_ratings({}, fetch, "1")
 
 
 @pytest.mark.parametrize("rows,meta,error", [

@@ -691,6 +691,32 @@ def seed_retained_download_scale(
     return result
 
 
+def seed_legacy_peer_ratings(db_path: Path) -> str:
+    """Exercise raw OP_FILEDESC bytes saved by earlier clients on one stopped scale job."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute(
+            """SELECT j.id FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
+               WHERE j.display_name='retained-000000001.bin' AND j.intent='stopped'
+                 AND k.ed2k_hash=? AND NOT EXISTS(SELECT 1 FROM download_job_sources WHERE job_id=j.id)""",
+            ((1).to_bytes(16, "big"),),
+        ).fetchone()
+        if job is None:
+            raise ValueError("expected a fresh stopped scale job without sources")
+        now = int(time.time())
+        rows = [(0, "zero"), (1, "low"), (6, ""), (5, "high"), (6, "six"), (255, "last")]
+        conn.executemany(
+            """INSERT INTO download_job_sources(
+               job_id,ip,tcp_port,file_rating,file_comment,first_seen_at_s,last_seen_at_s)
+               VALUES(?,?,4662,?,?,?,?)""",
+            ((job[0], f"192.0.2.{index}", rating, note, now, now)
+             for index, (rating, note) in enumerate(rows, 1)),
+        )
+        conn.commit()
+        return str(job[0])
+
+
 def seed_shared_directory_roots(db_path: Path, roots: list[dict[str, Any]]) -> None:
     """Seed Rust shared-directory roots before daemon startup.
 

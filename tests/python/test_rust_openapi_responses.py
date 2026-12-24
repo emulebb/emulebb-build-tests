@@ -196,6 +196,16 @@ def test_download_delivery_requires_distinct_exact_and_display_path_fields(field
             validate_openapi_schema_component_payload("DownloadDelivery", payload)
 
 
+@pytest.mark.parametrize("rating", [0, 1, 5, -1, 6, 255])
+def test_download_comment_distinguishes_no_vote_and_valid_votes(rating):
+    payload = {"source": "peer", "comment": "note", "rating": rating}
+    if 0 <= rating <= 5:
+        validate_openapi_schema_component_payload("DownloadComment", payload)
+    else:
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema_component_payload("DownloadComment", payload)
+
+
 @pytest.mark.parametrize("component", ["DownloadSummary", "Download"])
 def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
     document = load_openapi_document()
