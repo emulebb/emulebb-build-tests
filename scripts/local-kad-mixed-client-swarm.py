@@ -29,7 +29,9 @@ from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_node
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
 from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noqa: E402
-from emule_test_harness.native_kad_admission import BENCHMARK_NETWORK, observe_tracking  # noqa: E402
+from emule_test_harness.native_kad_admission import (  # noqa: E402
+    BENCHMARK_NETWORK, accept_plain_server_login, observe_tracking,
+)
 from emule_test_harness.native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags  # noqa: E402
 from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME, fixture_targets  # noqa: E402
 from emule_test_harness.native_kad_rotation import RotationOffers, RotationPeer, observe_rotation  # noqa: E402
@@ -226,13 +228,15 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
             env=dtt.rust_diagnostics_child_env(rust_diagnostics),
         )
         owned.callback(rust_client.stop_process_tree, rust_process)
+        rejected_probes = {}
         for name, spec in (("rust", rust_spec), ("mfc", mfc_spec)):
             base = local_kad.base_url(bind, spec)
             rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
             _connect_ingress_client(name, base, args.api_key)
             with _ingress_transport(name, "eD2K accept"):
-                stream = owned.enter_context(server.accept()[0])
-            stream.settimeout(10)
+                stream, rejected_probes[name] = accept_plain_server_login(
+                    owned, server, expect_probe=True if name == "rust" else None,
+                )
             marker, opcode, payload = receive_frame(stream)
             if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
                 raise RuntimeError(f"The local Kad fixture did not receive the {name} eD2K login")
@@ -303,6 +307,7 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
         oracle_digest = hashlib.file_digest(binary, "sha256").hexdigest()
     return {
         "witnesses": results,
+        "refusedPreferredTransport": rejected_probes,
         "rustRuntime": rust_runtime,
         "runnerRevision": dtt.git_head_revision(REPO_ROOT),
         "rustExecutableSha256": dtt.file_sha256(Path(rust_runtime["executable"])),
@@ -449,9 +454,9 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         base = f"http://{rest_host}:{rest_port}"
         rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
         request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
-        stream, _ = server.accept()
-        owned.enter_context(stream)
-        stream.settimeout(10)
+        stream, refused_probe = accept_plain_server_login(
+            owned, server, expect_probe=correlation is not None,
+        )
         marker, opcode, payload = receive_frame(stream)
         if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
             raise RuntimeError("Local witness did not receive a plaintext eD2K login")
@@ -530,6 +535,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             "knownContacts": contacts["contactCount"],
             "distinctPongReporters": pong_reporters,
             "ed2kServerLowId": assigned_low_id,
+            "refusedPreferredTransport": refused_probe,
             "verdict": verdict,
             "testerWitnesses": witnesses,
         }

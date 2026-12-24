@@ -23,6 +23,41 @@ def load_suite_module():
     return module
 
 
+@pytest.mark.parametrize("probe", [False, True])
+def test_kad_fixture_server_preserves_the_login_after_optional_probe(probe) -> None:
+    from contextlib import ExitStack
+    import socket
+    from emule_test_harness.native_kad_admission import accept_plain_server_login
+
+    with ExitStack() as owned:
+        listener = owned.enter_context(socket.create_server(("127.0.0.1", 0)))
+        listener.settimeout(2)
+        if probe:
+            preferred = owned.enter_context(socket.create_connection(listener.getsockname()))
+            preferred.sendall(b"\x21\x01")
+        retry = owned.enter_context(socket.create_connection(listener.getsockname()))
+        retry.sendall(b"\xe3\x01\x00\x00\x00\x01")
+        stream, refused = accept_plain_server_login(owned, listener, expect_probe=probe)
+        assert refused is probe
+        assert stream.recv(1) == b"\xe3"
+
+
+@pytest.mark.parametrize("prefixes, expected", [([b"\x21"], False), ([b"\x21", b"\x24"], True), ([b"\xe3"], True)])
+def test_kad_fixture_server_rejects_missing_or_extra_attempts(prefixes, expected) -> None:
+    from contextlib import ExitStack
+    import socket
+    from emule_test_harness.native_kad_admission import accept_plain_server_login
+
+    with ExitStack() as owned:
+        listener = owned.enter_context(socket.create_server(("127.0.0.1", 0)))
+        listener.settimeout(2)
+        for prefix in prefixes:
+            peer = owned.enter_context(socket.create_connection(listener.getsockname()))
+            peer.sendall(prefix)
+        with pytest.raises(RuntimeError):
+            accept_plain_server_login(owned, listener, expect_probe=expected)
+
+
 def test_kad_ingress_measures_only_a_port_matched_pong(monkeypatch) -> None:
     from unittest.mock import Mock
     from emule_test_harness import native_kad_admission as admission

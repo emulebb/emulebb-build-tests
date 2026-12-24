@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import json
 import socket
+from contextlib import ExitStack
 import struct
 import time
 
@@ -18,6 +19,34 @@ PING = b"\xe4\x60"
 PONG = b"\xe4\x61"
 FIXTURE_VERIFY_KEY = 0x605B47A1
 PING_SAMPLE_SIZE = 12
+
+
+def accept_plain_server_login(
+    owned: ExitStack, listener: socket.socket, *, expect_probe: bool | None,
+) -> tuple[socket.socket, bool]:
+    """Refuse at most one preferred transport probe on this plaintext-only fixture.
+
+    A fresh Rust server gets a preferred attempt even when it has only
+    plaintext UDP metadata. The MFC reference has its own selection policy.
+    Keep both connections on the same listener and leave the login untouched
+    for the caller's full frame and identity checks.
+    """
+    expected_ip = listener.getsockname()[0]
+    for attempt in range(2):
+        stream, peer = listener.accept()
+        owned.enter_context(stream)
+        if peer[0] != expected_ip:
+            raise RuntimeError("Fixture server received a login outside its selected binding")
+        stream.settimeout(10)
+        prefix = stream.recv(1, socket.MSG_PEEK)
+        if prefix == b"\xe3":
+            if not attempt and expect_probe is True:
+                raise RuntimeError("Fresh Rust server skipped its preferred transport probe")
+            return stream, bool(attempt)
+        if not prefix or prefix == b"\xc5" or attempt or expect_probe is False:
+            raise RuntimeError("Expected a plaintext login on the selected fixture transport")
+        stream.close()
+    raise AssertionError("Unreachable server transport state")
 
 
 def _socket(source: str, port: int = 0) -> socket.socket:
