@@ -583,7 +583,7 @@ def observe_phrase_searches(
     for query, family, indices in (
         ("Alpha Beta", "", (0, 1, 2, 3)),
         ('"Alpha Beta"', "", (0, 3)),
-        ('"Alpha Beta"', "document", (0,)),
+        ('"Alpha Beta"', "doc", (0,)),
         ('"Alpha Beta"', "audio", (3,)),
     ):
         request = {"query": query, "type": family, "method": "server"}

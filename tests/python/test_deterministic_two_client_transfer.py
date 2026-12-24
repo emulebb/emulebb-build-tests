@@ -544,7 +544,7 @@ def test_phrase_searches_require_exact_order_and_document_and_audio_families(mon
         return [(row["request"]["query"], row["request"]["type"]) for row in evidence]
 
     assert run((3, 0)) == [
-        ("Alpha Beta", ""), ('"Alpha Beta"', ""), ('"Alpha Beta"', "document"), ('"Alpha Beta"', "audio"),
+        ("Alpha Beta", ""), ('"Alpha Beta"', ""), ('"Alpha Beta"', "doc"), ('"Alpha Beta"', "audio"),
     ]
     for wrong in [(0, 1, 2, 3), (0,), (0, 3, 3)]:
         with pytest.raises(RuntimeError, match="wrong rows"):
