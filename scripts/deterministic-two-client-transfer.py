@@ -4087,7 +4087,20 @@ def launch_native_server_fixture(
             tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
             ed2k_enabled=True, autoconnect=True, p2p_bind_addr=bind_address,
             crypt_layer_supported=False, crypt_layer_requested=False, crypt_layer_required=False,
+            network_kademlia=local_kad_seed is not None,
         )
+        if local_kad_seed is not None:
+            # The only known peers and fallback URL belong to this test.
+            address, port = local_kad_seed
+            if not (config_dir / "nodes.dat").is_file():
+                raise RuntimeError("A native Kad profile requires isolated seeds")
+            live_common.apply_emule_preferences(
+                config_dir, (
+                    ("KadNodesUrl", f"http://{address}:{port}/nodes.dat"),
+                    ("AddServersFromClient", "0"), ("Serverlist", "0"),
+                    ("Check4NewVersionDelay", "5"), ("VersionCheckLastAutomatic", str(int(time.time()))),
+                ),
+            )
         if automatic_smart_id:
             live_common.apply_emule_preferences(
                 config_dir, (

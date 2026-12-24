@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import select
 import socket
 import threading
@@ -12,8 +11,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from . import amule_client, buddy_callback_probe, ed2k_server, ed2k_wire, kad_nodes, native_server_login
-from .lan_ip_pool import LanIpPool
+from . import amule_client, buddy_callback_probe, ed2k_wire, kad_nodes, native_server_login
 from .live_profiles import deterministic_user_hash
 from .local_kad_peer import LocalKadPeer
 from .native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags
@@ -28,33 +26,7 @@ class RotationOffers(OutboundBuddyOffers):
         self.detached = threading.Event()
         self.reoffered = threading.Event()
         self.replacement: socket.socket | None = None
-        self.reporters: list[str] = []
         self.reader_hosts: list[str] = []
-        self.helpers: list[str] = []
-
-    def prepare_network(self, owned: ExitStack, network: str) -> str:
-        """Keep both clients, indexes and all relay candidates on the same host."""
-        _, bridge = ed2k_server.resolve_managed_server_windows_route()
-        address = ipaddress.IPv4Address(bridge)
-        if not any(address in ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
-            raise RuntimeError("The Kad reader requires the private Windows/WSL bridge")
-        # aMule rejects loopback Kad routes. Keep the observed source and
-        # Buddy addresses intact all the way through the independent read.
-        aliases = owned.enter_context(LanIpPool(bridge, prefix_length=32, candidate_network=network))
-        hosts = aliases.acquire(5, probe_lan=False)
-        # Windows will not send to loopback from a TEST-NET source. Use
-        # the managed private bridge with the normal LAN address checks.
-        private = owned.enter_context(LanIpPool(
-            bridge, prefix_length=32, candidate_network=str(ipaddress.ip_network(f"{bridge}/24", strict=False)),
-        ))
-        # Use ten distinct private peers for FINDBUDDY. Public contacts
-        # outside the search tolerance only participate in the routing walk.
-        local = private.acquire(11)
-        other = owned.enter_context(LanIpPool(bridge, prefix_length=32, candidate_network="192.0.2.0/24"))
-        self.helpers = [local[0], other.acquire(1, probe_lan=False)[0]]
-        self.reporters = local[1:]
-        self.reader_hosts = hosts[1:]
-        return hosts[0]
 
     def claim(self, peer: BuddyCandidate, target: bytes) -> bool:
         if not self.detached.is_set():
@@ -189,7 +161,9 @@ def independent_reader(
     *, dtt, paths, args, reserve: RotationPeer, entry: RelayPublication, target_hash: str, file_size: int,
 ) -> dict[str, object]:
     """Use the official reader, a source-free link, and only private test services."""
-    native = dtt.resolve_client2_availability(paths.workspace_root, args.configuration, None, "amule")
+    native = dtt.resolve_client2_availability(
+        paths.workspace_root, args.configuration, None, "amule", amule_revision=args.amule_revision,
+    )
     if not native.available or not native.executable or not native.control_executable or not native.build_receipt:
         raise RuntimeError(f"Current official aMule binaries required for the Kad reader: {native.reason}")
     if entry.size not in {0, file_size} or not reserve.offers.buddy_id:

@@ -223,6 +223,10 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-buddy-readiness",
         "native-kad-buddy-rotation",
         "native-kad-target-correlation",
+        "native-kad-verify-stock-disabled",
+        "native-kad-verify-stock-enabled",
+        "native-kad-verify-amule-disabled",
+        "native-kad-verify-amule-enabled",
         "native-kad-ingress-admission",
         "native-download-slot-recycle",
         "local-kad-swarm",
@@ -462,6 +466,34 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-target-correlation",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-stock-disabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-stock-enabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-amule-disabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-amule-enabled",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1381,7 +1413,10 @@ def build_suite_command(
         command.extend(["--ui-download-lifecycle-count", str(search_ui_download_lifecycle_count)])
     if spec.name == "multi-client-p2p-matrix" and multi_client_require_optional_clients:
         command.append("--require-optional-clients")
-    if spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE} and amule_revision:
+    if amule_revision and (
+        spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation"}
+        or spec.name.startswith("native-kad-verify-amule-")
+    ):
         command.extend(["--amule-revision", amule_revision])
     native_matrix_selection = multi_client_native_sx2 or multi_client_native_size_boundary
     if spec.name == NATIVE_ED2K_FILE_METADATA_SUITE:
@@ -1424,6 +1459,10 @@ def build_suite_command(
         "native-kad-buddy-readiness": "buddy",
         "native-kad-buddy-rotation": "buddy-rotation",
         "native-kad-target-correlation": "correlation",
+        "native-kad-verify-stock-disabled": "verify-stock-disabled",
+        "native-kad-verify-stock-enabled": "verify-stock-enabled",
+        "native-kad-verify-amule-disabled": "verify-amule-disabled",
+        "native-kad-verify-amule-enabled": "verify-amule-enabled",
     }.get(spec.name)
     if firewall_case:
         command.extend(["--native-firewall-case", firewall_case])

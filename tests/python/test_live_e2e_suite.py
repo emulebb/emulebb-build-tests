@@ -1560,6 +1560,30 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
+@pytest.mark.parametrize("peer", ["stock", "amule"])
+@pytest.mark.parametrize("setting", ["enabled", "disabled"])
+def test_native_kad_pairs_cover_both_ed2k_preferences(tmp_path: Path, peer: str, setting: str) -> None:
+    case = f"verify-{peer}-{setting}"
+    spec = suite_spec("native-kad-" + case)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10",
+        amule_revision="b" * 40,
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert command[command.index("--native-firewall-case") + 1] == case
+    if peer == "amule":
+        assert command[command.index("--amule-revision") + 1] == "b" * 40
+    else:
+        assert "--amule-revision" not in command
+
+
 def test_native_kad_ingress_selects_the_mixed_client_witness(tmp_path: Path) -> None:
     spec = suite_spec("native-kad-ingress-admission")
     command = live_e2e_suite.build_suite_command(

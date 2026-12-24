@@ -138,12 +138,12 @@ def test_reader_aliases_remain_local_host_routes(monkeypatch) -> None:
     monkeypatch.setattr(lan_ip_pool, "_powershell", lambda command: commands.append(command) or "1")
     checked = []
     monkeypatch.setattr(lan_ip_pool, "_is_free", lambda ip: checked.append(ip) or True)
-    from emule_test_harness import ed2k_server
+    from emule_test_harness import ed2k_server, native_kad_network
 
     monkeypatch.setattr(ed2k_server, "resolve_managed_server_windows_route", lambda: ("172.17.128.9", "172.17.128.1"))
     with ExitStack() as owned:
-        offers = RotationOffers()
-        publisher = offers.prepare_network(owned, "198.51.100.0/24")
+        offers = native_kad_network.acquire(owned, "198.51.100.0/24")
+        publisher = offers.daemon
         assert len(offers.reporters) == 10
         assert all(host.startswith("172.17.128.") for host in offers.reporters)
         assert offers.helpers == ["172.17.128.211", "192.0.2.211"]
