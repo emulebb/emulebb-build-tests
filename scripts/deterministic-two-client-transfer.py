@@ -4061,7 +4061,7 @@ def launch_native_server_fixture(
     ports: dict[str, int], bind_address: str, shared_dir: Path, *, automatic_smart_id: bool = False,
     cleanup: dict | None = None,
     local_kad_seed: tuple[str, int] | None = None,
-) -> None:
+):
     """Start and tear down a native client through the existing profile adapters."""
     if native.executable is None:
         raise RuntimeError(f"Missing native executable: {native.reason}")
@@ -4131,6 +4131,7 @@ def launch_native_server_fixture(
             cleanup["ok"] = True
 
     owned.callback(stop)
+    return app
 
 
 def observe_native_server_size_boundary(

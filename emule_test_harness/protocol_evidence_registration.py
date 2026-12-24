@@ -7295,9 +7295,7 @@ _KAD_CLAIMS = {
 }
 
 
-def _kad_native_case(run: Path, client: str, enabled: bool) -> dict[str, Any]:
-    """Read one terminal LAN report and verify a single contiguous process trace."""
-    name = f"native-kad-verify-{client}-{'enabled' if enabled else 'disabled'}"
+def _kad_case_files(run: Path, name: str, key: str) -> tuple[Path, Path, dict[str, Any]]:
     case = _directory_within(str(run / name), run, name)
     report = _path_within(str(case / "local-kad-mixed-client-swarm-result.json"), case, "Kad report")
     data = _json_object_file(report, "Kad report")
@@ -7306,7 +7304,13 @@ def _kad_native_case(run: Path, client: str, enabled: bool) -> dict[str, Any]:
         or data.get("network_class") != "local-live-stack"
     ):
         raise ValueError("Expected a passed local Kad case")
-    result = _object(_object(data.get("checks"), "checks").get("nativeFirewall"), name)
+    return case, report, _object(_object(data.get("checks"), "checks").get(key), name)
+
+
+def _kad_native_case(run: Path, client: str, enabled: bool) -> dict[str, Any]:
+    """Read one terminal LAN report and verify a single contiguous process trace."""
+    name = f"native-kad-verify-{client}-{'enabled' if enabled else 'disabled'}"
+    case, report, result = _kad_case_files(run, name, "nativeFirewall")
     proof = _object(result.get("nativePeer"), "native peer")
     oracle = _object(proof.get("oracle"), "native oracle")
     identifier = "stock_emule" if client == "stock" else "amule"
@@ -7339,8 +7343,58 @@ def _kad_native_case(run: Path, client: str, enabled: bool) -> dict[str, Any]:
     pid, run_id, _ = identities[0]
     snapshot = diag_event_runs.load_exact_diag_run_snapshot(files, client="rust", process_id=pid, run_id=run_id)
     _kad_native_transcript(list(snapshot.records), proof, enabled=enabled, profile_id=oracle["profile_id"])
+    return _kad_receipt(run, report, client, result, proof, oracle)
+
+
+def _kad_replay_case(run: Path, client: str, route: int) -> dict[str, Any]:
+    """Only Rust supplies the record. The downloader has no other source or server result."""
+    from emule_test_harness import native_kad_source_replay as replay
+
+    selector = "stock" if client == "stock" else "source"
+    name = f"native-kad-{selector}-replay-{'direct' if route == 1 else 'buddy'}"
+    case, report, result = _kad_case_files(run, name, "sourceReplay")
+    source = replay.Source(**_object(result.get("fixture"), "fixture"))
+    proof = _object(result.get("transfer"), "native source transfer")
+    oracle = _object(proof.get("identity"), "independent reader")
+    expected = "stock_emule" if client == "stock" else "amule"
+    if (
+        route != source.route or oracle.get("key") != expected or oracle.get("available") is not True
+        or result.get("publishedOnce") is not True or result.get("historicalTagsReplayed") is not True
+        or result.get("publisherEndpoint") != [source.host, source.tcp]
+        or _object(proof.get("cleanup"), "reader teardown").get("ok") is not True
+    ):
+        raise ValueError("Expected the assigned source, route and native reader")
+    digest = _lower_hex(result.get("sourceReplySha256"), SHA256_PATTERN, "restored source result")
+    _lower_hex(result.get("canonicalSavedTagsSha256"), SHA256_PATTERN, "canonical source tags")
+    if digest != result.get("beforeRestartSha256"):
+        raise ValueError("Source reply changed after restart")
+    pids = result.get("cleanShutdownPids")
+    if not isinstance(pids, list) or len(pids) != 2:
+        raise ValueError("Expected publication and recovery processes")
+    traces = []
+    for phase, pid in zip(("publication", "recovery"), pids):
+        directory = _directory_within(str(case / "diagnostics" / phase), case, phase)
+        log = _path_within(str(case / f"rust-index-{phase}.out"), case, "index log")
+        if "isolated diagnostics disabled optional public STUN probes" not in log.read_text(encoding="utf-8"):
+            raise ValueError("Missing public STUN isolation")
+        traces.append(replay.read_index_trace(directory, _positive_int(pid, phase)))
+    if traces[0][0]["runId"] == traces[1][0]["runId"]:
+        raise ValueError("Expected a fresh process after shutdown")
+    reader = proof.get("readerKadEndpoint")
+    if not isinstance(reader, str) or reader.partition(":")[0] in {source.host, source.relay_ip, source.decoy_ip}:
+        raise ValueError("Expected a separate native reader")
+    history = replay.source_history(*traces, reader, source, digest)
+    if result.get("history") != history:
+        raise ValueError("Source trace and reported lookup differ")
+    replay.verify_transfer(proof, source)
+    return _kad_receipt(run, report, client, result, proof, oracle)
+
+
+def _kad_receipt(
+    run: Path, report: Path, client: str, result: dict, proof: dict, oracle: dict,
+) -> dict[str, Any]:
     return {
-        "artifactLocator": f"output-root:reports/live-e2e-suite/{run.name}/{name}/{report.name}",
+        "artifactLocator": f"output-root:reports/live-e2e-suite/{run.name}/{report.parent.name}/{report.name}",
         "artifactSha256": _file_sha256(report),
         "runnerRevision": _lower_hex(result.get("runnerRevision"), GIT_REVISION_PATTERN, "runner revision"),
         "subjects": [
@@ -7358,7 +7412,7 @@ def _kad_native_case(run: Path, client: str, enabled: bool) -> dict[str, Any]:
     }
 
 
-def build_kad_registration(run: Path, *, output_root: Path) -> dict[str, Any]:
+def build_kad_registration(run: Path, *, output_root: Path, source_replay: bool = False) -> dict[str, Any]:
     """Register only frozen stock claims, requiring the independent aMule comparison too."""
     root = output_root.resolve()
     if "latest" in run.parts:
@@ -7367,8 +7421,21 @@ def build_kad_registration(run: Path, *, output_root: Path) -> dict[str, Any]:
     stamp = RUN_DIRECTORY_PATTERN.match(run.name)
     if run.parent != root / "reports" / "live-e2e-suite" or stamp is None:
         raise ValueError("Expected an immutable Kad LAN run under reports/live-e2e-suite")
-    stock = [_kad_native_case(run, "stock", enabled) for enabled in (False, True)]
-    independent = [_kad_native_case(run, "amule", enabled) for enabled in (False, True)]
+    if source_replay:
+        stock = [_kad_replay_case(run, "stock", route) for route in (1, 3)]
+        independent = [_kad_replay_case(run, "amule", route) for route in (1, 3)]
+        labels = ("source-direct", "source-buddy")
+        claims = {
+            "kad.flow.search": (
+                "Stock requested the exact target and size from a restarted Rust index. "
+                "Each matched reply led to the expected direct or Buddy route and a verified native download."
+            ),
+        }
+    else:
+        labels = ("disabled", "enabled")
+        claims = _KAD_CLAIMS
+        stock = [_kad_native_case(run, "stock", enabled) for enabled in (False, True)]
+        independent = [_kad_native_case(run, "amule", enabled) for enabled in (False, True)]
     cases = stock + independent
     if (
         stock[0]["subjects"][1]["sourceRevision"] != "c547b7cf2b6b59d971600111e425330ec8d2944d"
@@ -7379,9 +7446,9 @@ def build_kad_registration(run: Path, *, output_root: Path) -> dict[str, Any]:
     ):
         raise ValueError("Expected distinct reports on one Rust, stock, aMule and runner build set")
     layers = ["codec-transcript", "deterministic-state-machine", "local-cross-client"]
-    for case, mode in zip(stock, ("disabled", "enabled")):
+    for case, mode in zip(stock, labels):
         case.update({
-            "coverageIds": sorted(_KAD_CLAIMS),
+            "coverageIds": sorted(claims),
             "evidenceLayers": layers,
             "profileAuthority": PROFILE_AUTHORITY,
             "receiptId": f"rust-stock-kad-{mode}-{stamp.group('stamp').lower()}",
@@ -7393,7 +7460,7 @@ def build_kad_registration(run: Path, *, output_root: Path) -> dict[str, Any]:
                 "coverageId": name, "evidenceLayers": layers, "reason": reason,
                 "receiptIds": [case["receiptId"] for case in stock], "verdict": "parity",
             }
-            for name, reason in _KAD_CLAIMS.items()
+            for name, reason in claims.items()
         ],
         "evidenceReceipts": stock,
         "independentComparisons": independent,
@@ -7402,13 +7469,15 @@ def build_kad_registration(run: Path, *, output_root: Path) -> dict[str, Any]:
 
 def run_kad_registration_cli(argv: list[str] | None = None) -> int:
     """Print registration rows without modifying either the evidence or the catalog."""
-    parser = argparse.ArgumentParser(description="Recheck native Kad firewall and HELLO receipts.")
+    parser = argparse.ArgumentParser(description="Recheck native Kad firewall, HELLO or source-replay receipts.")
+    parser.add_argument("--source-replay", action="store_true", help="Verify the two restored source routes")
     parser.add_argument("--run", type=Path, required=True)
     args = parser.parse_args(argv)
     inherited = os.environ.get("EMULEBB_WORKSPACE_OUTPUT_ROOT")
     if not inherited:
         parser.error("EMULEBB_WORKSPACE_OUTPUT_ROOT is required")
-    print(json.dumps(build_kad_registration(args.run, output_root=Path(inherited)), indent=2, sort_keys=True))
+    registration = build_kad_registration(args.run, output_root=Path(inherited), source_replay=args.source_replay)
+    print(json.dumps(registration, indent=2, sort_keys=True))
     return 0
 
 

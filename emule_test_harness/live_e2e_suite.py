@@ -227,6 +227,10 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-verify-stock-enabled",
         "native-kad-verify-amule-disabled",
         "native-kad-verify-amule-enabled",
+        "native-kad-source-replay-direct",
+        "native-kad-source-replay-buddy",
+        "native-kad-stock-replay-direct",
+        "native-kad-stock-replay-buddy",
         "native-kad-ingress-admission",
         "native-download-slot-recycle",
         "local-kad-swarm",
@@ -494,6 +498,34 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-verify-amule-enabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-source-replay-direct",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-source-replay-buddy",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-replay-direct",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-replay-buddy",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1415,7 +1447,7 @@ def build_suite_command(
         command.append("--require-optional-clients")
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation"}
-        or spec.name.startswith("native-kad-verify-amule-")
+        or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
     ):
         command.extend(["--amule-revision", amule_revision])
     native_matrix_selection = multi_client_native_sx2 or multi_client_native_size_boundary
@@ -1466,6 +1498,9 @@ def build_suite_command(
     }.get(spec.name)
     if firewall_case:
         command.extend(["--native-firewall-case", firewall_case])
+    if spec.name.startswith(("native-kad-source-replay-", "native-kad-stock-replay-")):
+        prefix = "stock-" if spec.name.startswith("native-kad-stock-") else ""
+        command.extend(["--native-source-replay", prefix + spec.name.rsplit("-", 1)[1]])
     if spec.name == "native-kad-ingress-admission":
         command.append("--native-ingress-admission")
     if spec.name in ED2K_SERVER_EXE_SUITE_NAMES and ed2k_server_exe is not None:

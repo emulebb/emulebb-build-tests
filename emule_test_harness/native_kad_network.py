@@ -18,7 +18,7 @@ class NativeKadNetwork:
     helpers: list[str]
 
 
-def acquire(owned: ExitStack, network: str) -> NativeKadNetwork:
+def acquire(owned: ExitStack, network: str, *, reader_seeds: bool = False) -> NativeKadNetwork:
     """Keep both clients, indexes and all relay candidates on the same host."""
     _, bridge = ed2k_server.resolve_managed_server_windows_route()
     address = ipaddress.IPv4Address(bridge)
@@ -27,12 +27,15 @@ def acquire(owned: ExitStack, network: str) -> NativeKadNetwork:
     # aMule rejects loopback Kad routes. Keep the observed source and
     # Buddy addresses intact all the way through the independent read.
     aliases = owned.enter_context(LanIpPool(bridge, prefix_length=32, candidate_network=network))
-    hosts = aliases.acquire(5, probe_lan=False)
+    hosts = aliases.acquire(7 if reader_seeds else 5, probe_lan=False)
     # Windows will not send to loopback from a TEST-NET source. Use
     # the managed private bridge with the normal LAN address checks.
     private = owned.enter_context(LanIpPool(
         bridge, prefix_length=32, candidate_network=str(ipaddress.ip_network(f"{bridge}/24", strict=False)),
     ))
+    if reader_seeds:
+        # The reader's nodes URL and both supporting indexes must be TEST-NET-2.
+        return NativeKadNetwork(hosts[0], private.acquire(1), hosts[1:5], hosts[5:])
     # Use ten distinct private peers for FINDBUDDY. Public contacts
     # outside the search tolerance only participate in the routing walk.
     local = private.acquire(11)

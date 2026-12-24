@@ -33,6 +33,7 @@ from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noq
 from emule_test_harness.native_kad_admission import (  # noqa: E402
     BENCHMARK_NETWORK, accept_plain_server_login, observe_tracking,
 )
+from emule_test_harness import native_kad_source_replay  # noqa: E402
 from emule_test_harness.native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags  # noqa: E402
 from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME, fixture_targets  # noqa: E402
 from emule_test_harness.native_kad_rotation import RotationOffers, RotationPeer, observe_rotation  # noqa: E402
@@ -94,6 +95,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "disconnect", "keyed-probe", "silent", "buddy", "buddy-rotation", "correlation",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
+    native.add_argument("--native-source-replay", choices=("direct", "buddy", "stock-direct", "stock-buddy"))
     native.add_argument("--native-ingress-admission", action="store_true")
     return parser.parse_args(argv)
 
@@ -880,7 +882,7 @@ def main(argv: list[str] | None = None) -> int:
         app_exe=args.app_exe,
         artifacts_dir=args.artifacts_dir,
         keep_artifacts=args.keep_artifacts,
-        require_app_exe=not (args.native_firewall_case or args.native_ingress_admission),
+        require_app_exe=not (args.native_firewall_case or args.native_ingress_admission or args.native_source_replay),
     )
     report: dict[str, object] = {
         "suite": SUITE_NAME,
@@ -893,6 +895,17 @@ def main(argv: list[str] | None = None) -> int:
     current_phase = "initializing"
 
     try:
+        if args.native_source_replay:
+            current_phase = f"native_source_replay_{args.native_source_replay}"
+            report["checks"]["sourceReplay"] = native_kad_source_replay.observe(
+                dtt=dtt, paths=paths, args=args, runner_revision=dtt.git_head_revision(REPO_ROOT),
+                rust_repo=dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust"),
+                route=1 if args.native_source_replay.endswith("direct") else 3,
+                stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                if args.native_source_replay.startswith("stock-") else None,
+            )
+            report["status"] = "passed"
+            return 0
         if args.native_ingress_admission:
             current_phase = "native_ingress_admission"
             report["checks"]["nativeIngressAdmission"] = observe_native_ingress_admission(paths, args)

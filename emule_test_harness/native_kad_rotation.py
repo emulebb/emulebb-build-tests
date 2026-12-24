@@ -9,6 +9,7 @@ import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import amule_client, buddy_callback_probe, ed2k_wire, kad_nodes, native_server_login
@@ -157,33 +158,80 @@ class ReaderIndex(LocalKadPeer):
         return reply
 
 
+def start_reader(
+    owned: ExitStack, *, dtt, paths, args, reader: str, indexes, file_name: str, file_size: int,
+    target_hash: str, report: dict, stock_seed: Path | None = None,
+):
+    """Start a fresh official reader with an isolated HighID login and no server sources."""
+    identity = "amule" if stock_seed is None else "stock_emule"
+    native = dtt.resolve_client2_availability(
+        paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
+    )
+    if not native.available or not native.executable:
+        raise RuntimeError(f"Missing {identity} Kad reader: {native.reason}")
+    root = paths.source_artifacts_dir / "native-kad-reader"
+    if stock_seed is None:
+        if not native.build_receipt or not native.control_executable:
+            raise RuntimeError("Need the official aMule build and its matched control executable")
+        profile_id = "native-amule-reader"
+        profile = dtt.prepare_amule_profile(root, profile_id)
+        dtt.live_common.write_preferences_dat(
+            profile["config_dir"] / "preferences.dat", user_hash=deterministic_user_hash(profile_id),
+        )
+        report["controlSha256"] = dtt.file_sha256(native.control_executable)
+    else:
+        profile = dtt.live_common.prepare_scenario_profile(stock_seed, root, [], "native-stock-reader")
+    config = Path(profile["config_dir"])
+    reader_hash = dtt.native_network_user_hash(config, identity)
+    cleanup: dict[str, object] = {}
+    report.update({
+        "identity": native.as_report(),
+        "executableSha256": dtt.file_sha256(native.executable),
+        "cleanup": cleanup,
+    })
+    contacts = [kad_nodes.BootstrapContact(i.bind_ip, i.udp_port, i.tcp_port) for i in indexes]
+    (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
+        contacts, node_ids=[i.node_id for i in indexes],
+    ))
+    ports = dtt.choose_distinct_ports(reader)
+    server = owned.enter_context(socket.create_server((reader, ports["ed2k_tcp"])))
+    server.settimeout(30)
+    dtt.write_server_met(config / "server.met", address=reader, port=ports["ed2k_tcp"], name="isolated-high-id")
+    holder = ExitStack()
+    owned.callback(holder.close)
+    app = dtt.launch_native_server_fixture(
+        owned, native, profile, args, ports, reader, root / "empty-share", cleanup=cleanup,
+        local_kad_seed=(indexes[0].bind_ip, urlsplit(indexes[0].nodes_url).port),
+    )
+    stream, peer = server.accept()
+    holder.enter_context(stream)
+    if peer[0] != reader:
+        raise RuntimeError("Native reader did not bind its owned test address")
+    login, _ = native_server_login.send_assignment(
+        stream, time.monotonic() + 15, expected_user_hash=reader_hash, flags=0,
+    )
+    if login["tcp_port"] != ports["client2_tcp"]:
+        raise RuntimeError("Unexpected native reader TCP identity")
+    link = amule_client.file_link(file_name, file_size, target_hash)
+    report["sourceFreeLink"] = True
+    if stock_seed is not None:
+        dtt.submit_stock_download_link(app, link)
+        return ports, reader_hash, Path(profile["incoming_dir"]), lambda: "stock link submitted"
+    control = {"ec_port": ports["client2_ec"], "ec_password": args.api_key}
+    amule_client.wait_for_control(native.control_executable, **control, timeout_seconds=30)
+    amule_client.run_command(native.control_executable, **control, command=f"add {link}")
+    return ports, reader_hash, profile["incoming_dir"], lambda: amule_client.run_command(
+        native.control_executable, **control, command="status",
+    )
+
+
 def independent_reader(
     *, dtt, paths, args, reserve: RotationPeer, entry: RelayPublication, target_hash: str, file_size: int,
 ) -> dict[str, object]:
     """Use the official reader, a source-free link, and only private test services."""
-    native = dtt.resolve_client2_availability(
-        paths.workspace_root, args.configuration, None, "amule", amule_revision=args.amule_revision,
-    )
-    if not native.available or not native.executable or not native.control_executable or not native.build_receipt:
-        raise RuntimeError(f"Current official aMule binaries required for the Kad reader: {native.reason}")
     if entry.size not in {0, file_size} or not reserve.offers.buddy_id:
         raise RuntimeError("The daemon's publication has the wrong size or no Buddy identifier")
-    root = paths.source_artifacts_dir / "native-kad-reader"
-    profile_id = "native-amule-reader"
-    profile = dtt.prepare_amule_profile(root, profile_id)
-    config = profile["config_dir"]
-    dtt.live_common.write_preferences_dat(
-        config / "preferences.dat", user_hash=deterministic_user_hash(profile_id),
-    )
-    reader_hash = dtt.native_network_user_hash(config, "amule")
-    cleanup: dict[str, object] = {}
-    report = {
-        "identity": native.as_report(),
-        "executableSha256": dtt.file_sha256(native.executable),
-        "controlSha256": dtt.file_sha256(native.control_executable),
-        "sourceRecordSha256": entry.digest(),
-        "cleanup": cleanup,
-    }
+    report = {"sourceRecordSha256": entry.digest()}
     with ExitStack() as owned:
         reader, *addresses = reserve.offers.reader_hosts
         indexes = []
@@ -192,33 +240,10 @@ def independent_reader(
             owned.callback(index.close)
             indexes.append(index)
             index.start()
-        contacts = [kad_nodes.BootstrapContact(i.bind_ip, i.udp_port, i.tcp_port) for i in indexes]
-        (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
-            contacts, node_ids=[i.node_id for i in indexes],
-        ))
-        ports = dtt.choose_distinct_ports(reader)
-        server = owned.enter_context(socket.create_server((reader, ports["ed2k_tcp"])))
-        server.settimeout(30)
-        dtt.write_server_met(config / "server.met", address=reader, port=ports["ed2k_tcp"], name="isolated-high-id")
-        holder = ExitStack()
-        owned.callback(holder.close)
-        dtt.launch_native_server_fixture(
-            owned, native, profile, args, ports, reader, root / "empty-share", cleanup=cleanup,
-            local_kad_seed=(indexes[0].bind_ip, urlsplit(indexes[0].nodes_url).port),
+        ports, reader_hash, _, status = start_reader(
+            owned, dtt=dtt, paths=paths, args=args, reader=reader, indexes=indexes,
+            file_name="buddy-callback-payload.bin", file_size=file_size, target_hash=target_hash, report=report,
         )
-        stream, peer = server.accept()
-        holder.enter_context(stream)
-        if peer[0] != reader:
-            raise RuntimeError("Native reader did not bind its owned test address")
-        login, _ = native_server_login.send_assignment(
-            stream, time.monotonic() + 15, expected_user_hash=reader_hash, flags=0,
-        )
-        if login["tcp_port"] != ports["client2_tcp"]:
-            raise RuntimeError("Unexpected native reader TCP identity")
-        control = {"ec_port": ports["client2_ec"], "ec_password": args.api_key}
-        amule_client.wait_for_control(native.control_executable, **control, timeout_seconds=30)
-        link = amule_client.file_link("buddy-callback-payload.bin", file_size, target_hash)
-        amule_client.run_command(native.control_executable, **control, command=f"add {link}")
         callback = buddy_callback_probe.encode_callback_request(
             buddy_id=reserve.offers.buddy_id, file_hash=bytes.fromhex(target_hash),
             requester_tcp_port=ports["client2_tcp"],
@@ -229,13 +254,12 @@ def independent_reader(
             )
         except (ValueError, RuntimeError, TimeoutError) as exc:
             observations = [i.evidence() for i in indexes]
-            status = amule_client.run_command(native.control_executable, **control, command="status")
-            raise RuntimeError(f"{exc}. aMule status {status!r}. Local indexes {observations!r}") from exc
+            raise RuntimeError(f"{exc}. aMule status {status()!r}. Local indexes {observations!r}") from exc
         replies = sum(i.returned.is_set() for i in indexes)
         if not replies:
             raise RuntimeError("No reader request recovered the independently captured source record")
         report.update(
-            sourceFreeLink=True, matchedSourceIndexes=replies, callbackBytes=length,
+            matchedSourceIndexes=replies, callbackBytes=length,
             matchedBuddyID=True, matchedFileHash=True, matchedReaderTcpPort=True,
             destinationUdpPort=entry.buddy_port, retiredPortUsed=False,
         )
