@@ -65,6 +65,9 @@ class BuddyCandidate(LocalKadPeer):
         self.offers = offers
         self.user_hash = b"buddy-fixture" + socket.inet_aton(self.bind_ip)[1:]
 
+    def _advertised_port(self) -> int:
+        return self.udp_port
+
     def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
         if packet[:2] != b"\xe4\x51":
             return super()._kad_reply(packet, peer)
@@ -90,7 +93,7 @@ class BuddyCandidate(LocalKadPeer):
             user_hash=self.user_hash,
             client_id=int.from_bytes(socket.inet_aton(self.bind_ip), "little"),
             tcp_port=self.tcp_port,
-            kad_udp_port=self.udp_port,
+            kad_udp_port=self._advertised_port(),
         ))
         with self.offers._lock:
             self.offers._reserved_socket = stream

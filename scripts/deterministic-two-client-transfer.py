@@ -4059,6 +4059,7 @@ def launch_native_server_fixture(
     owned: ExitStack, native: ClientAvailability, profile: dict, args: argparse.Namespace,
     ports: dict[str, int], bind_address: str, shared_dir: Path, *, automatic_smart_id: bool = False,
     cleanup: dict | None = None,
+    local_kad_seed: tuple[str, int] | None = None,
 ) -> None:
     """Start and tear down a native client through the existing profile adapters."""
     if native.executable is None:
@@ -4073,6 +4074,7 @@ def launch_native_server_fixture(
             tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
             ec_port=ports["client2_ec"], ec_password=args.api_key, bind_address=bind_address,
             create_sparse_files=False, automatic_smart_id=automatic_smart_id,
+            local_kad_seed=local_kad_seed,
         )
         app = amule_client.launch_daemon(native.executable, config_dir)
     else:

@@ -236,9 +236,13 @@ class LocalKadPeer:
                     reply = encode_receiver_key_packet(
                         reply, sender_key, secrets.randbits(16), sender_key=self._receiver_key,
                     )
-                self._udp.sendto(reply, peer)
+                self._reply_socket(plaintext).sendto(reply, peer)
         except (ValueError, ed2k_wire.Ed2kWireError, struct.error):
             self._counts["malformedKadPackets"] += 1
+
+    def _reply_socket(self, _request: bytes) -> socket.socket:
+        """Keep replies on this contact unless a fixture explicitly rebinds."""
+        return self._udp
 
     def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
         """Handle the bounded stock Kad2 variants used by the local proof.

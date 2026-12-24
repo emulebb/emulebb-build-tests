@@ -48,6 +48,7 @@ def configure_profile(
     flush_partial_fixture: bool = False,
     bind_address: str = "",
     automatic_smart_id: bool = False,
+    local_kad_seed: tuple[str, int] | None = None,
 ) -> None:
     """Writes the minimal deterministic profile consumed by official `amuled`."""
 
@@ -55,6 +56,15 @@ def configure_profile(
         directory.mkdir(parents=True, exist_ok=True)
     password_hash = _ec_password_digest(ec_password)
     smart_id_settings = "SmartIdCheck=1\nSmartIdState=0\nScoresystem=0\n" if automatic_smart_id else ""
+    kad_settings = "ConnectToKad=0"
+    if local_kad_seed is not None:
+        import ipaddress
+
+        host, port = local_kad_seed
+        if (ipaddress.IPv4Address(host) not in ipaddress.IPv4Network("198.51.100.0/24")
+                or not 1 <= port <= 65535 or not (config_dir / "nodes.dat").is_file()):
+            raise ValueError("An isolated aMule Kad profile requires local TEST-NET-2 seeds and nodes.dat")
+        kad_settings = f"ConnectToKad=1\nKadNodesUrl=http://{host}:{port}/nodes.dat"
     config = f"""[eMule]
 Nick={nick}
 Language=en_US
@@ -73,7 +83,7 @@ AddServerListFromClient=0
 SafeServerConnect={int(automatic_smart_id)}
 {smart_id_settings}AutoConnectStaticOnly=0
 UPnPEnabled=0
-ConnectToKad=0
+{kad_settings}
 ConnectToED2K=1
 TempDir={_config_path(temp_dir)}
 IncomingDir={_config_path(incoming_dir)}
@@ -103,7 +113,7 @@ AuthFailureThreshold=10
 AuthLockoutSeconds=30
 [Obfuscation]
 IsClientCryptLayerSupported=1
-IsCryptLayerRequested={int(not automatic_smart_id)}
+IsCryptLayerRequested={int(not automatic_smart_id and local_kad_seed is None)}
 IsClientCryptLayerRequired=0
 CryptoPaddingLenght=254
 """

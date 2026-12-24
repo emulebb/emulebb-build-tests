@@ -135,9 +135,10 @@ class LanIpPool:
         """Aliases ``count`` free addresses onto the interface and returns them."""
 
         if not probe_lan and (
-            self.prefix_length != 32 or self.candidate_network != "192.0.2.0/24"
+            self.prefix_length != 32
+            or self.candidate_network not in {"192.0.2.0/24", "198.51.100.0/24"}
         ):
-            raise ValueError("Unprobed aliases must use isolated TEST-NET-1 host addresses")
+            raise ValueError("Unprobed aliases must use isolated TEST-NET-1 or TEST-NET-2 host addresses")
         self._disable_dad()
         assigned = _assigned_ips(self.interface_index if probe_lan else None)
         acquired: list[str] = []

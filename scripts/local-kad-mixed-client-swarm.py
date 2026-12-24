@@ -32,6 +32,7 @@ from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noq
 from emule_test_harness.native_kad_admission import BENCHMARK_NETWORK, observe_tracking  # noqa: E402
 from emule_test_harness.native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags  # noqa: E402
 from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME, fixture_targets  # noqa: E402
+from emule_test_harness.native_kad_rotation import RotationOffers, RotationPeer, observe_rotation  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     RustRestFailure, publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected,
 )
@@ -85,7 +86,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bootstrap-throttle-seconds", type=float, default=DEFAULT_BOOTSTRAP_THROTTLE_SECONDS)
     parser.add_argument("--min-contacts-per-emule-client", type=int, default=DEFAULT_MIN_CONTACTS_PER_EMULE_CLIENT)
     native = parser.add_mutually_exclusive_group()
-    native.add_argument("--native-firewall-case", choices=("disconnect", "keyed-probe", "silent", "buddy", "correlation"))
+    native.add_argument("--native-firewall-case", choices=("disconnect", "keyed-probe", "silent", "buddy", "buddy-rotation", "correlation"))
     native.add_argument("--native-ingress-admission", action="store_true")
     return parser.parse_args(argv)
 
@@ -314,7 +315,11 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     arm_referrals = threading.Event()
     referral_used = threading.Event()
     referral_lock = threading.Lock()
-    offers = OutboundBuddyOffers() if args.native_firewall_case == "buddy" else None
+    offers = None
+    if args.native_firewall_case == "buddy-rotation":
+        offers = RotationOffers()
+    elif args.native_firewall_case == "buddy":
+        offers = OutboundBuddyOffers()
     correlation = fixture_targets() if args.native_firewall_case == "correlation" else None
     firewall_case = args.native_firewall_case
     if offers:
@@ -370,7 +375,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                     continue
                 used_prefixes.add(prefix)
             elif offers:
-                reporter = BuddyCandidate(f"127.0.0.{suffix}", {bind}, offers=offers, **reporter_options)
+                participant = RotationPeer if isinstance(offers, RotationOffers) else BuddyCandidate
+                reporter = participant(f"127.0.0.{suffix}", {bind}, offers=offers, **reporter_options)
             else:
                 reporter = LocalKadPeer(f"127.0.0.{suffix}", {bind}, **reporter_options)
             owned.callback(reporter.close)
@@ -516,6 +522,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         if offers:
             report["buddy"] = observe_outbound_buddy(
                 offers, reporters, paths.source_artifacts_dir, base, args.api_key, bind, tcp_port, login["user_hash"],
+                paths=paths, args=args,
             )
         if correlation:
             report["targetCorrelation"] = observe_target_correlation(
@@ -589,6 +596,7 @@ def observe_outbound_buddy(
     bind: str,
     tcp_port: int,
     user_hash: str,
+    *, paths=None, args=None,
 ) -> dict[str, object]:
     """Prove outgoing HELLO readiness, callback relay, and withdrawn publish eligibility."""
     if not offers.first_hello.wait(55) or not offers.reserve_offer.wait(3):
@@ -642,6 +650,17 @@ def observe_outbound_buddy(
                 or payload[1:17].hex().upper() != user_hash
             ):
                 raise RuntimeError("Native requester did not receive the verified daemon's callback HELLO")
+
+    if isinstance(offers, RotationOffers):
+        assert isinstance(offers.reserve, RotationPeer)
+        rotation = observe_rotation(
+            dtt=dtt, paths=paths, args=args, reserve=offers.reserve, reporters=reporters,
+            target_hash=first_hash, bind=bind, tcp_port=tcp_port, previous=expected_tags,
+        )
+        return {
+            "advertisedDuringInitialHandshake": False, "reserveHelloVerified": True,
+            "sourcePublication": publication, "callbackHelloMatched": True, "rotation": rotation,
+        }
 
     offers.close_reserve.set()
     wait_for(

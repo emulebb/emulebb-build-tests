@@ -221,6 +221,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-firewall-keyed-probe",
         "native-kad-firewall-silence",
         "native-kad-buddy-readiness",
+        "native-kad-buddy-rotation",
         "native-kad-target-correlation",
         "native-kad-ingress-admission",
         "native-download-slot-recycle",
@@ -447,6 +448,13 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-buddy-readiness",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-rotation",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1414,6 +1422,7 @@ def build_suite_command(
         "native-kad-firewall-keyed-probe": "keyed-probe",
         "native-kad-firewall-silence": "silent",
         "native-kad-buddy-readiness": "buddy",
+        "native-kad-buddy-rotation": "buddy-rotation",
         "native-kad-target-correlation": "correlation",
     }.get(spec.name)
     if firewall_case:
