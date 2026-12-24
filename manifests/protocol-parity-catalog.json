@@ -310,7 +310,8 @@
       ],
       "reason": "Rust and frozen stock each preserved the prefix and completed via a same-socket regrant.",
       "receiptIds": [
-        "rust-stock-download-slot-recycle-20261127t133448z"
+        "rust-stock-download-slot-recycle-20261127t133448z",
+        "rust-stock-download-slot-recycle-20261224t074903z"
       ],
       "verdict": "parity"
     },
@@ -318,14 +319,20 @@
       "coverageId": "kad.ingress.admission",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
       "reason": "Rust state-machine tests verified admission before sender-state changes and one-time pending correlation. On the isolated tracked route Rust and MFC each reported an anti-flood drop, answered one of twelve tracked pings, and still answered the separate control peer.",
-      "receiptIds": ["rust-mfc-kad-ingress-20261129t060005z"],
+      "receiptIds": [
+        "rust-mfc-kad-ingress-20261129t060005z",
+        "rust-mfc-kad-ingress-20261224t080204z"
+      ],
       "verdict": "parity"
     },
     {
       "coverageId": "kad.ingress.port53-verify-key",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine", "local-cross-client"],
       "reason": "Rust and MFC both answered the ordinary port control, rejected plaintext and encrypted zero-key traffic from source port 53, and answered the nonzero-key control from that port.",
-      "receiptIds": ["rust-mfc-kad-ingress-20261129t060005z"],
+      "receiptIds": [
+        "rust-mfc-kad-ingress-20261129t060005z",
+        "rust-mfc-kad-ingress-20261224t080204z"
+      ],
       "verdict": "parity"
     },
     {
@@ -483,7 +490,10 @@
       "coverageId": "server.offer.legacy-soft-budget",
       "evidenceLayers": ["codec-transcript", "deterministic-state-machine"],
       "reason": "With 1,000 catalog files and the server extension disabled, Rust sent 200 and then 150 wire records. The server indexed 350 files, and Rust sent no further offer for 62 seconds. The same limits and packet counts held after reconnect.",
-      "receiptIds": ["rust-ed2k-server-legacy-offers-20261128t195421z"],
+      "receiptIds": [
+        "rust-ed2k-server-legacy-offers-20261128t195421z",
+        "rust-ed2k-server-legacy-offers-20261224t074903z"
+      ],
       "verdict": "parity"
     },
     {
@@ -2564,6 +2574,90 @@
           "authorityId": "rust-product",
           "executableSha256": "b1d8d38f178e89cf5483f46b84d5561f6d522dc69e830ef75cd7764932a99a67",
           "sourceRevision": "6cb3c52a2bd32b815bf6668b28c2f145d56e1ed6"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T074903Z-emulebb-main-release-19988/native-download-slot-recycle/deterministic-two-client-transfer-result.json",
+      "artifactSha256": "ffe094432ca200511aeb0a871d1f16cef959b617a250e15b41c3f974266bab6a",
+      "coverageIds": [
+        "download.slot-recycle-regrant"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine",
+        "local-cross-client"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-stock-download-slot-recycle-20261224t074903z",
+      "runnerPath": "scripts/deterministic-two-client-transfer.py",
+      "runnerRevision": "3ae3cc66a0dba62a4476bb9ec5f1f498f9a37763",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3f4fc50004246055aa4da4856674737e1ac5ec58087f24acdcd47cf3368af42f",
+          "sourceRevision": "c846eec43161c534b697b704c690605ad4207678"
+        },
+        {
+          "authorityId": "stock-instrumented",
+          "executableSha256": "fa775bad9a66719cb0fcd6ab81fd15f716a421e0f5c78aeede3547a228878e2b",
+          "sourceRevision": "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T074903Z-emulebb-main-release-19988/native-ed2k-legacy-offers/deterministic-two-client-transfer-result.json",
+      "artifactSha256": "e695dd9e9662ed964fba372395b034afe7e5b6738f7df4c566b122d5232f10db",
+      "coverageIds": [
+        "server.offer.legacy-soft-budget"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-ed2k-server-legacy-offers-20261224t074903z",
+      "runnerPath": "scripts/deterministic-two-client-transfer.py",
+      "runnerRevision": "3ae3cc66a0dba62a4476bb9ec5f1f498f9a37763",
+      "subjects": [
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3f4fc50004246055aa4da4856674737e1ac5ec58087f24acdcd47cf3368af42f",
+          "sourceRevision": "c846eec43161c534b697b704c690605ad4207678"
+        },
+        {
+          "authorityId": "ed2k-server-dependency",
+          "executableSha256": "13de9c3add8d10bf551e79736b9795b901a6119dcfa0d6f34bb038c23e76e2bd",
+          "sourceRevision": "c0796bd1ac95e71b970608a58045f62c0d6019b3"
+        }
+      ]
+    },
+    {
+      "artifactLocator": "output-root:reports/live-e2e-suite/20261224T080204Z-emulebb-main-release-21188/native-kad-ingress-admission/local-kad-mixed-client-swarm-result.json",
+      "artifactSha256": "64d8af72b61d48762b9647107eec256ac63d8c689cf9e652f2f3a08c55d9daaf",
+      "coverageIds": [
+        "kad.ingress.admission",
+        "kad.ingress.port53-verify-key"
+      ],
+      "evidenceLayers": [
+        "codec-transcript",
+        "deterministic-state-machine",
+        "local-cross-client"
+      ],
+      "profileAuthority": "harness-generated-ephemeral-local-profiles",
+      "receiptId": "rust-mfc-kad-ingress-20261224t080204z",
+      "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
+      "runnerRevision": "b3ae109bd1eb6a0431a4aaa18a88b520b7dc58e7",
+      "subjects": [
+        {
+          "authorityId": "mfc-oracle",
+          "executableSha256": "bb0f67c1535cd5337680fc1a0b83cf8a80cabe0e6087f398c38a9fbfcf8d57f2",
+          "sourceRevision": "6950f5b9847ddecad4fd06dce3158fb153ecd538"
+        },
+        {
+          "authorityId": "rust-product",
+          "executableSha256": "3f4fc50004246055aa4da4856674737e1ac5ec58087f24acdcd47cf3368af42f",
+          "sourceRevision": "c846eec43161c534b697b704c690605ad4207678"
         }
       ]
     }

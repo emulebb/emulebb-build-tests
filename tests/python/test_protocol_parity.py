@@ -318,7 +318,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.login.request",
         "transfer.block.uncompressed",
     ]
-    assert len(payload["evidenceReceipts"]) == 32
+    assert len(payload["evidenceReceipts"]) == 35
     assert payload["evidenceReceipts"][21]["coverageIds"] == ["client-udp.queue-full"]
     assert payload["evidenceReceipts"][22]["coverageIds"] == [
         "client-udp.file-not-found"
@@ -347,6 +347,13 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "kad.ingress.port53-verify-key",
     ]
     assert [subject["authorityId"] for subject in mixed_ingress["subjects"]] == ["mfc-oracle", "rust-product"]
+    for previous, current in ((28, 32), (29, 33), (31, 34)):
+        original = payload["evidenceReceipts"][previous]
+        repeated = payload["evidenceReceipts"][current]
+        assert repeated["coverageIds"] == original["coverageIds"]
+        assert [s["authorityId"] for s in repeated["subjects"]] == [s["authorityId"] for s in original["subjects"]]
+        assert repeated["artifactSha256"] != original["artifactSha256"]
+        assert repeated["runnerRevision"] != original["runnerRevision"]
     assert [
         subject["authorityId"]
         for subject in payload["evidenceReceipts"][24]["subjects"]
