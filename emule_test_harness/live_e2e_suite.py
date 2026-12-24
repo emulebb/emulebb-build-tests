@@ -125,6 +125,20 @@ NATIVE_ED2K_LEGACY_OFFERS_SUITE = "native-ed2k-legacy-offers"
 NATIVE_ED2K_UNLIMITED_OFFERS_SUITE = "native-ed2k-unlimited-offers"
 NATIVE_ED2K_PHRASE_SEARCH_SUITE = "native-ed2k-phrase-search"
 NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
+NATIVE_QUEUED_CALLBACK_SUITES = tuple(
+    f"native-kad-queued-callback-{policy}"
+    for policy in (
+        "disabled", "optional", "required", "missing-address", "required-missing-address",
+        "disabled-missing-address", "peer-disabled", "peer-disabled-missing-address",
+    )
+)
+NATIVE_DIRECT_CALLBACK_SUITES = tuple(
+    f"native-kad-direct-callback-{policy}"
+    for policy in (
+        "disabled", "optional", "required", "disabled-required", "missing-address", "required-missing-address",
+        "disabled-missing-address", "disabled-required-missing-address", "peer-disabled", "peer-disabled-missing-address",
+    )
+)
 ED2K_SERVER_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
     "native-ed2k-secure-ident-stock",
@@ -233,6 +247,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-source-replay-buddy",
         "native-kad-stock-replay-direct",
         "native-kad-stock-replay-buddy",
+        *NATIVE_DIRECT_CALLBACK_SUITES,
+        *NATIVE_QUEUED_CALLBACK_SUITES,
         "native-kad-ingress-admission",
         "native-ed2k-secure-ident-stock",
         "native-ed2k-secure-ident-amule",
@@ -548,6 +564,16 @@ SUITE_SPECS = (
         category="protocol",
         network_scope="lan",
         default_enabled=False,
+    ),
+    *(
+        SuiteSpec(
+            name=name,
+            script_name="local-kad-mixed-client-swarm.py",
+            category="protocol",
+            network_scope="lan",
+            default_enabled=False,
+        )
+        for name in (*NATIVE_DIRECT_CALLBACK_SUITES, *NATIVE_QUEUED_CALLBACK_SUITES)
     ),
     SuiteSpec(
         name="native-kad-ingress-admission",
@@ -1525,6 +1551,10 @@ def build_suite_command(
     if spec.name.startswith(("native-kad-source-replay-", "native-kad-stock-replay-")):
         prefix = "stock-" if spec.name.startswith("native-kad-stock-") else ""
         command.extend(["--native-source-replay", prefix + spec.name.rsplit("-", 1)[1]])
+    if spec.name.startswith("native-kad-direct-callback-"):
+        command.extend(["--native-direct-callback", spec.name.removeprefix("native-kad-direct-callback-")])
+    if spec.name.startswith("native-kad-queued-callback-"):
+        command.extend(["--native-queued-callback", spec.name.removeprefix("native-kad-queued-callback-")])
     if spec.name == "native-kad-ingress-admission":
         command.append("--native-ingress-admission")
     if spec.name in ED2K_SERVER_EXE_SUITE_NAMES and ed2k_server_exe is not None:

@@ -74,6 +74,7 @@ class LocalKadPeer:
         firewall_reply: Literal["probe", "keyed-probe", "disconnect", "silent", "reject-hello"] = "probe",
         reported_udp_port: int | None = None,
         nodes_contacts: Callable[[], list[BootstrapContact]] | None = None,
+        nodes_ids: Callable[[], list[bytes]] | None = None,
     ) -> None:
         self.bind_ip = str(ipaddress.IPv4Address(bind_ip))
         self.allowed_peers = {str(ipaddress.IPv4Address(ip)) for ip in allowed_peers}
@@ -123,7 +124,7 @@ class LocalKadPeer:
                         )
                     ]
                 )
-                body = encode_nodes_dat(contacts)
+                body = encode_nodes_dat(contacts, node_ids=nodes_ids() if nodes_ids else None)
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()

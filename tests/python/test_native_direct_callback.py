@@ -1,0 +1,201 @@
+"""Require distinct causal evidence for direct callback policy, UDP delivery and the returning peer."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+
+import pytest
+
+from emule_test_harness import native_direct_callback as callback
+from emule_test_harness.native_kad_interop import NativeKadPeer
+
+pytestmark = pytest.mark.unit
+
+PEER = NativeKadPeer("198.51.100.7", 4651, 4664, b"K" * 16, bytes(range(16)))
+EXPECTED = callback.direct_callback_probe.encode_direct_callback_request(
+    tcp_port=4662, user_hash=b"A" * 16, connect_options=3,
+)
+
+def test_independent_capture_requires_both_controls_and_one_source_port():
+    controls = "192.0.2.1"
+    start = f"{controls}\t12\t{b'callback-start'.hex()}\n"
+    end = f"{controls}\t12\t{b'callback-end'.hex()}\n"
+    packet = f"{PEER.bind_ip}\t1025\t{EXPECTED.hex()}\n"
+    kwargs = dict(peer=PEER.bind_ip, control=controls, source_port=1025)
+    assert callback.capture_frames(start + packet + end, **kwargs) == [EXPECTED]
+    assert callback.capture_frames(start + end, **kwargs) == []
+    for invalid in (
+        "", start, end, packet, start + packet, start + end + packet, packet + start + end,
+        start + start + end, start + packet.replace("1025", "1026") + end,
+    ):
+        with pytest.raises(ValueError):
+            callback.capture_frames(invalid, **kwargs)
+
+
+def test_source_index_bootstrap_uses_the_advertised_file_range():
+    from urllib.request import ProxyHandler, build_opener
+
+    servers = []
+    contact = callback.kad_nodes.BootstrapContact
+    index = callback.SourceIndex(
+        "127.0.0.1", {"127.0.0.1"}, nodes_ids=lambda: [p.node_id for p in servers],
+        nodes_contacts=lambda: [contact(p.bind_ip, p.udp_port, p.tcp_port) for p in servers],
+    )
+    servers.append(index)
+    try:
+        index.prepare(PEER, b"F" * 16, 123, 1)
+        index.start()
+        with build_opener(ProxyHandler({})).open(index.nodes_url, timeout=5) as response:
+            assert response.read()[12:28] == index.node_id
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("advertised", [None, "198.51.100.22"])
+def test_callback_requires_real_address_state(monkeypatch, advertised):
+    evidence = {
+        "stun": None, "ed2kServer": {"source": "ed2k_server", "publicIp": advertised} if advertised else None,
+    }
+    monkeypatch.setattr(callback.rest, "request_json", lambda *_: {"diagnostics": {"egress": evidence}})
+    assert callback.address_evidence("", "", advertised) == advertised
+    with pytest.raises(ValueError):
+        callback.address_evidence("", "", None if advertised else "192.0.2.7")
+    evidence["stun"] = {"source": "stun", "publicIp": "192.0.2.1"}
+    with pytest.raises(ValueError):
+        callback.address_evidence("", "", advertised)
+
+
+def _pair() -> list[dict]:
+    operation = "direct_callback_request"
+    row = {
+        "seq": 10, "family": "ed2k_client_udp", "event": "packet",
+        "keys": {"peer": PEER.udp, "sendAttemptId": 12, "protocolMarker": 0xc5, "opcode": 0x95},
+        "body": {
+            "direction": "send", "outcome": "attempted", "opcodeName": "OP_DIRECTCALLBACKREQ",
+            "role": operation, "phase": operation, "sendAttemptId": 12, "payloadHexTruncated": False,
+            "payloadLen": 19, "payloadHex": EXPECTED[2:].hex(), "rawHex": EXPECTED.hex(), "rawLen": 21,
+            "transportMode": "plaintext", "obfuscated": False,
+        },
+    }
+    sent = deepcopy(row)
+    sent.update(seq=11, event="send_outcome")
+    sent["body"].update(deliveryKnown=True, outcome="send_succeeded")
+    return [row, sent]
+
+
+def test_match_exact_datagram_outcome_and_expected_options() -> None:
+    args = dict(captured=[EXPECTED], endpoint=PEER.udp, expected=EXPECTED, mode="plaintext")
+    assert callback.originated_udp(_pair(), **args)["sent"] == 11
+    for change in [
+        {"captured": []}, {"captured": [EXPECTED, EXPECTED]}, {"captured": [EXPECTED[:-1]]},
+        {"endpoint": PEER.tcp}, {"expected": EXPECTED[:-1]}, {"mode": "obfuscated"}, {"mode": "refused"},
+    ]:
+        with pytest.raises(ValueError):
+            callback.originated_udp(_pair(), **{**args, **change})
+    for key, value in [("deliveryKnown", False), ("outcome", "send_failed"), ("sendAttemptId", 13)]:
+        rows = _pair()
+        rows[1]["body"][key] = value
+        with pytest.raises(ValueError):
+            callback.originated_udp(rows, **args)
+    refused = {**args, "mode": "refused", "captured": []}
+    assert callback.originated_udp([], **refused)["datagrams"] == 0
+    with pytest.raises(ValueError):
+        callback.originated_udp(_pair()[:1], **refused)
+    with pytest.raises(ValueError):
+        callback.originated_udp([], **{**refused, "captured": [EXPECTED]})
+
+
+def test_source_selects_only_the_native_low_id_endpoint() -> None:
+    from emule_test_harness import ed2k_wire
+
+    entry = callback.type_six_source(b"X" * 16, 134, PEER, 7)
+    assert entry[:16] == b"X" * 16
+    assert entry[16:32] == callback.wire_id(PEER.user_hash, "user")
+    values = ed2k_wire.decode_tag_sequence(entry[33:], entry[32])
+    assert len(values) == 5
+    assert {tag: value for tag, value, _ in values} == {
+        0xff: 6, 0xfd: PEER.tcp_port, 0xfc: PEER.udp_port, 0xf3: 15, 2: 134,
+    }
+
+
+def test_callback_requires_new_hello_and_matching_file_request() -> None:
+    def packet(seq, operation, data, send=False):
+        return {
+            "seq": seq, "family": "ed2k_tcp", "event": "packet", "keys": {"peer": PEER.tcp},
+            "body": {"opcodeName": operation, "payloadHex": data.hex(), "flow": "listener",
+                     "direction": "send" if send else "recv", "outcome": "send_succeeded" if send else "accepted",
+                     "obfuscated": False},
+        }
+
+    hello = packet(20, "OP_HELLO", b"\x10" + PEER.user_hash)
+    response = packet(21, "OP_HELLOANSWER", b"R" * 16, True)
+    request = packet(22, "OP_REQUESTPARTS", b"F" * 16, True)
+    args = dict(peer=PEER, after=10, file_hash=b"F" * 16)
+    assert callback.connected_back([hello, response, request], **args)["incomingHello"] == 20
+    with pytest.raises(ValueError, match="transport violates"):
+        callback.connected_back([hello, response, request], expected_obfuscation=True, **args)
+    assert callback.connected_back(
+        [hello, response, request], expected_obfuscation=False, **args,
+    )["tcpObfuscated"] is False
+    with pytest.raises(ValueError):
+        callback.connected_back([hello, request], **args)
+    inconsistent = dict(response, body={**response["body"], "obfuscated": True})
+    with pytest.raises(ValueError):
+        callback.connected_back([hello, inconsistent, request], **args)
+    for change in [{"after": 20}, {"upload": True}, {"file_hash": b"N" * 16}]:
+        with pytest.raises(ValueError):
+            callback.connected_back([hello, response, request], **{**args, **change})
+    grant = packet(23, "OP_ACCEPTUPLOADREQ", b"", True)
+    parts = packet(24, "OP_REQUESTPARTS", b"F" * 16)
+    assert callback.connected_back([hello, response, grant, parts], upload=True, **args)["promotedGrant"] == 23
+    for extra in ([], [packet(22, "OP_STARTUPLOADREQ", b"F" * 16), grant]):
+        with pytest.raises(ValueError):
+            callback.connected_back([hello, response, *extra, parts], upload=True, **args)
+    hello["body"]["payloadHex"] = "10" + "00" * 16
+    with pytest.raises(ValueError):
+        callback.connected_back([hello, response, request], **args)
+
+
+def waiter_hello(*, client=7, crypt=1, direct=True, user=PEER.user_hash, udp=PEER.udp_port):
+    wire = callback.wire
+    bits = (int(direct) << 12) | (crypt << 7) | 9
+    return wire.peer_hello_payload(
+        user, client, PEER.tcp_port,
+        ((wire.CT_EMULE_MISCOPTIONS2, bits), (wire.CT_EMULE_UDPPORTS, (1234 << 16) | udp)),
+    )
+
+
+@pytest.mark.parametrize("change", [
+    {"client": 0}, {"client": 0x02030405}, {"crypt": 7}, {"direct": False},
+    {"user": b"X" * 16}, {"udp": 1234},
+])
+def test_queued_callback_requires_a_real_low_id_and_direct_udp_advertisement(change):
+    with pytest.raises(ValueError):
+        callback.check_waiter_hello(waiter_hello(**change), PEER, 1)
+
+
+def test_queue_rank_matches_the_incoming_file_request_before_detaching():
+    def sent(seq, opcode, payload):
+        return {
+            "seq": seq, "event": "packet", "family": "ed2k_tcp", "keys": {"peer": PEER.tcp},
+            "body": {
+                "flow": "listener", "direction": "send" if seq == 3 else "recv",
+                "outcome": "send_succeeded" if seq == 3 else "accepted",
+                "opcodeName": opcode, "payloadHex": payload.hex(),
+            },
+        }
+
+    hello = sent(1, "OP_HELLO", waiter_hello())
+    request = sent(2, "OP_STARTUPLOADREQ", b"F" * 16)
+    rank = sent(3, "OP_QUEUERANKING", b"\1" + bytes(11))
+    rows = [hello, request, rank]
+    result = callback.queued_exchange(rows, PEER, 1, b"F" * 16)
+    assert result["advertised"]["clientUdp"] == PEER.udp_port
+    assert result["rankSequence"] == 3
+    with pytest.raises(ValueError):
+        callback.queued_exchange(rows, PEER, 1, b"X" * 16)
+    with pytest.raises(ValueError):
+        callback.queued_exchange([hello, rank], PEER, 1, b"F" * 16)
+    assert not callback.queued_exchange([hello, request], PEER, 1, b"F" * 16)
+    rank["keys"]["peer"] = PEER.udp
+    assert not callback.queued_exchange(rows, PEER, 1, b"F" * 16)

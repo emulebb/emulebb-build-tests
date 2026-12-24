@@ -424,7 +424,9 @@ def find_upload_waiter(
         if str(row.get("address") or "").casefold() == requester_host.casefold()
         and row.get("port") == requester_port
         and str(row.get("requestedFileHash") or "").casefold() == normalized_hash
-        and row.get("waitingQueue") is True
+        # MFC exposes a membership flag. The paginated Rust endpoint
+        # uses the transfer state and never emits that MFC field.
+        and (row["waitingQueue"] is True if "waitingQueue" in row else row.get("uploadState") == "queued")
         and isinstance(row.get("id"), str)
         and bool(str(row["id"]).strip())
     ]

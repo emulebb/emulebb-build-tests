@@ -1604,6 +1604,47 @@ def test_native_kad_pairs_cover_both_ed2k_preferences(tmp_path: Path, peer: str,
         assert "--amule-revision" not in command
 
 
+@pytest.mark.parametrize("kind", [
+    "disabled", "optional", "required", "disabled-required", "missing-address", "required-missing-address",
+    "disabled-missing-address", "disabled-required-missing-address", "peer-disabled", "peer-disabled-missing-address",
+])
+def test_native_callback_discovery_selects_the_requested_policy(tmp_path: Path, kind: str) -> None:
+    spec = suite_spec("native-kad-direct-callback-" + kind)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10",
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert command[command.index("--native-direct-callback") + 1] == kind
+    assert "--amule-revision" not in command
+
+
+@pytest.mark.parametrize("kind", [
+    "disabled", "optional", "required", "missing-address", "required-missing-address", "disabled-missing-address", "peer-disabled", "peer-disabled-missing-address",
+])
+def test_native_callback_queue_selects_the_requested_policy(tmp_path: Path, kind: str) -> None:
+    spec = suite_spec("native-kad-queued-callback-" + kind)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10",
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert command[command.index("--native-queued-callback") + 1] == kind
+    assert "--amule-revision" not in command
+
+
 @pytest.mark.parametrize(("kind", "suite_name"), [
     ("direct", "source-replay-direct"), ("buddy", "source-replay-buddy"),
     ("stock-direct", "stock-replay-direct"), ("stock-buddy", "stock-replay-buddy"),

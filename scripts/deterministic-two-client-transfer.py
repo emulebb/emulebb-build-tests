@@ -4141,6 +4141,7 @@ def launch_native_server_fixture(
     ports: dict[str, int], bind_address: str, shared_dir: Path, *, automatic_smart_id: bool = False,
     cleanup: dict | None = None,
     local_kad_seed: tuple[str, int] | None = None,
+    crypt_options: int = 0,
 ):
     """Start and tear down a native client through the existing profile adapters."""
     if native.executable is None:
@@ -4163,7 +4164,8 @@ def launch_native_server_fixture(
             config_dir=config_dir, app_exe=native.executable, nick=native.identity.nick,
             tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
             ed2k_enabled=True, autoconnect=True, p2p_bind_addr=bind_address,
-            crypt_layer_supported=False, crypt_layer_requested=False, crypt_layer_required=False,
+            crypt_layer_supported=bool(crypt_options & 1), crypt_layer_requested=bool(crypt_options & 2),
+            crypt_layer_required=bool(crypt_options & 4),
             network_kademlia=local_kad_seed is not None,
         )
         if local_kad_seed is not None:

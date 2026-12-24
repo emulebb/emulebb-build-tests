@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import socket
 import struct
+import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ class NativeKadPeer:
     tcp_port: int
     udp_port: int
     node_id: bytes
+    user_hash: bytes = b""
 
     @property
     def udp(self) -> str:
@@ -129,10 +131,67 @@ def hello_evidence(events: list[dict], peer: NativeKadPeer, after: int) -> dict 
     return None
 
 
+@dataclass
+class NativeWaiter:
+    """Optional stock process and its local login for a queued callback test."""
+
+    tester_ips: list[str]
+    process: object | None = None
+    incoming: Path | None = None
+    stream: socket.socket | None = None
+
+    def ready(self, testers: list[LocalKadPeer], witnesses: list[LocalKadPeer], peer: NativeKadPeer) -> dict | None:
+        observed = [t.evidence() for t in testers]
+        trial = next((t for t in observed if t.get("keyedUdpProbeReplies")), None)
+        if not trial:
+            return None
+        requests = trial["firewallRequestDetails"]
+        if (
+            len(requests) != 1 or requests[0]["internalPort"] != peer.udp_port
+            or requests[0]["priorUdp"] or not requests[0]["senderKeyPresent"]
+            or sum(bool(w.evidence().get("pongReplies")) for w in witnesses + testers) < 2
+        ):
+            raise ValueError("Expected an unbiased stock firewall probe after independent PONGs")
+        return trial
+
+
+def require_stock_obfuscation(dtt, process) -> None:
+    """Require obfuscation after stock logs in to the isolated plaintext server."""
+    import win32con
+    import win32gui
+
+    # A required profile tries an obfuscated server login. ClientList.cpp
+    # also cannot dial unknown UDP testers in required mode. Apply the
+    # native setting after these steps, before any callback or file request.
+    ui = dtt.load_script_module("stock_waiter_settings", "preference-ui-e2e.py")
+    main, pid = dtt.stock_process_main_window(process)
+    dialog = ui.open_preferences(main.handle, pid)
+    try:
+        # PreferencesDlg.cpp registers Security at index 11. The controls
+        # below are IDC_ENABLEOBFUSCATION and IDC_ONLYOBFUSCATED.
+        win32gui.SendMessage(dialog, win32con.WM_USER + 101, 11, 0)  # PSM_SETCURSEL
+        for control in (2136, 2137):
+            button = ui.find_control(dialog, control, "Button")
+            ui.assert_control_enabled(button, True, "stock obfuscation control")
+            ui.ensure_checkbox(button, True)
+            if win32gui.SendMessage(button, ui.BM_GETCHECK, 0, 0) != ui.BST_CHECKED:
+                raise ValueError("Native obfuscation requirement not selected")
+        ui.click_button(ui.find_control(dialog, ui.IDOK, "Button"))
+        ui.wait_for(
+            lambda: True if not win32gui.IsWindow(dialog) else None,
+            timeout=20, interval=0.2, description="stock preferences applied",
+        )
+    finally:
+        if win32gui.IsWindow(dialog):
+            ui.click_button(ui.find_control(dialog, ui.IDCANCEL, "Button"))
+
+
 def start_native_helper(
     owned: ExitStack, *, dtt, paths, args, identity: str, seed_dir: Path, hosts: list[str], report: dict,
+    callback_share: Path | None = None, crypt_options: int = 0,
+    waiter: NativeWaiter | None = None,
 ) -> NativeKadPeer:
-    """Launch an isolated HighID counterpart that has no route to the requester in its Kad table."""
+    """Use a HighID helper for firewall tests or a fresh LowID source for a direct callback."""
     native = dtt.resolve_client2_availability(
         paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
     )
@@ -154,14 +213,37 @@ def start_native_helper(
     peer_hash = dtt.native_network_user_hash(config, identity)
     ports = dtt.choose_distinct_ports(helper)
     peer = NativeKadPeer(
-        helper, ports["client2_tcp"], ports["client2_udp"], hashlib.sha256(profile_id.encode()).digest()[:16],
+        helper, ports["client2_tcp"], ports["client2_udp"], hashlib.sha256(profile_id.encode()).digest()[:16], peer_hash,
     )
     # CPrefs::ReadFile consumes the last address, a reserved port and the
     # native UInt128. Both oracles use this same on-disk word order.
     (config / "preferencesKad.dat").write_bytes(bytes(6) + peer.node_id + bytes(1))
+    testers = []
+    referrals = {}
+    assign_referral = threading.Lock()
+    if waiter is not None:
+        if identity != "stock_emule" or callback_share is None:
+            raise ValueError("A queued waiter must use a dedicated stock LowID")
+        for ip in waiter.tester_ips:
+            tester = LocalKadPeer(ip, {helper}, firewall_reply="keyed-probe")
+            owned.callback(tester.close)
+            tester.start()
+            testers.append(tester)
+
+    def refer_tester(target):
+        # Stock starts random maintenance lookups around the same time
+        # as the firewall query. Only the latter never enters the normal
+        # routing table. Allocate by target so no other lookup warms its IP.
+        if not testers or target == peer.node_id:
+            return ()
+        with assign_referral:
+            if target not in referrals and len(referrals) < len(testers):
+                referrals[target] = (testers[len(referrals)],)
+            return referrals.get(target, ())
+
     witnesses = []
     for ip in addresses:
-        witness = LocalKadPeer(ip, {helper})
+        witness = LocalKadPeer(ip, {helper}, route_referrals=refer_tester)
         owned.callback(witness.close)
         witnesses.append(witness)
         witness.start()
@@ -180,8 +262,14 @@ def start_native_helper(
     )
     session = ExitStack()
     owned.callback(session.close)
-    dtt.launch_native_server_fixture(
-        owned, native, profile, args, ports, helper, root / "empty-share", cleanup=cleanup,
+    shared_dir = callback_share if callback_share is not None else root / "empty-share"
+    if callback_share is not None and identity == "stock_emule":
+        dtt.live_common.write_shared_directories_file(
+            config / "shareddir.dat", [dtt.live_common.win_path(shared_dir, trailing_slash=True)],
+        )
+    app = dtt.launch_native_server_fixture(
+        owned, native, profile, args, ports, helper, shared_dir, cleanup=cleanup,
+        crypt_options=1 if identity == "stock_emule" and crypt_options == 7 else crypt_options,
         local_kad_seed=(witnesses[0].bind_ip, urlsplit(witnesses[0].nodes_url).port),
     )
     stream, remote = server.accept()
@@ -189,7 +277,8 @@ def start_native_helper(
     if remote[0] != helper:
         raise RuntimeError("Native login came from an unrelated host")
     login, _ = native_server_login.send_assignment(
-        stream, time.monotonic() + 15, expected_user_hash=peer_hash, flags=0,
+        stream, time.monotonic() + 15, expected_user_hash=peer_hash, flags=0x400 if waiter is not None else 0,
+        assigned_id=7 if callback_share is not None else None,
     )
     if login["tcp_port"] != peer.tcp_port:
         raise RuntimeError("Native login named a different TCP port")
@@ -198,9 +287,27 @@ def start_native_helper(
             native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key, timeout_seconds=30,
         )
     wait_for(
-        lambda: any(w.evidence().get("priorUdpPackets") for w in witnesses),
+        lambda: any(w.evidence().get("priorUdpPackets") for w in witnesses) or None,
         interval_seconds=0.25, timeout_seconds=60, description="native helper using its own isolated Kad network",
     )
+    if waiter is not None:
+        try:
+            report["firewallProbe"] = wait_for(
+                lambda: waiter.ready(testers, witnesses, peer),
+                interval_seconds=0.25, timeout_seconds=args.kad_running_timeout_seconds, retry_exceptions=(),
+                description="stock checking its own UDP port with a fresh tester",
+            )
+        except Exception as error:
+            stats = [{key: val for key, val in t.evidence().items()
+                      if key not in {"role", "transport", "sourceShapes", "lastSourceReplyHex"}}
+                     for t in testers + witnesses]
+            raise ValueError(f"Stock probe failed: {error}. Distinct referrals {len(referrals)}: {stats}") from error
+        waiter.process = app
+        waiter.incoming = Path(profile["incoming_dir"])
+        waiter.stream = stream
+    if identity == "stock_emule" and crypt_options == 7:
+        require_stock_obfuscation(dtt, app)
+        report["requiredAfterLogin"] = True
     return peer
 
 

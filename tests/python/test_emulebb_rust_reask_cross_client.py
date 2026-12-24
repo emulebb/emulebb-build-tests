@@ -762,6 +762,20 @@ def test_upload_waiter_identity_requires_exact_requester_and_file() -> None:
     }
 
 
+@pytest.mark.parametrize("state", ["queued", "connecting", "uploading", None])
+def test_upload_waiter_recognizes_the_current_rust_page_contract(state) -> None:
+    module = _load_module()
+    row = {
+        "id": "exact-waiter", "address": "198.51.100.20", "port": 4662,
+        "requestedFileHash": FILE_HASH, "uploadState": state, "connected": False,
+    }
+    args = dict(file_hash=FILE_HASH, requester_tcp_endpoint="198.51.100.20:4662")
+    page = {"data": [row], "meta": {"nextCursor": None, "hasMore": False}}
+    assert bool(module.find_upload_waiter(page, **args)) == (state == "queued")
+    row["waitingQueue"] = False
+    assert not module.find_upload_waiter(page, **args)
+
+
 def test_upload_waiter_removal_requires_confirmed_absence(monkeypatch) -> None:
     module = _load_module()
     calls: list[str] = []

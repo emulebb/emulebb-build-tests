@@ -18,7 +18,9 @@ class NativeKadNetwork:
     helpers: list[str]
 
 
-def acquire(owned: ExitStack, network: str, *, reader_seeds: bool = False) -> NativeKadNetwork:
+def acquire(
+    owned: ExitStack, network: str, *, reader_seeds: bool = False, callback_waiter: bool = False,
+) -> NativeKadNetwork:
     """Keep both clients, indexes and all relay candidates on the same host."""
     _, bridge = ed2k_server.resolve_managed_server_windows_route()
     address = ipaddress.IPv4Address(bridge)
@@ -40,5 +42,7 @@ def acquire(owned: ExitStack, network: str, *, reader_seeds: bool = False) -> Na
     # outside the search tolerance only participate in the routing walk.
     local = private.acquire(11)
     other = owned.enter_context(LanIpPool(bridge, prefix_length=32, candidate_network="192.0.2.0/24"))
-    helpers = [local[0], other.acquire(1, probe_lan=False)[0]]
+    # The first TEST-NET-1 host is the capture control. Give concurrent
+    # native bootstrap and firewall lookups disjoint referral addresses.
+    helpers = [local[0], *other.acquire(5 if callback_waiter else 1, probe_lan=False)]
     return NativeKadNetwork(hosts[0], local[1:], hosts[1:], helpers)
