@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -27,6 +28,8 @@ from emule_test_harness import rust_local_ed2k  # noqa: E402
 from emule_test_harness import rust_metadata  # noqa: E402
 from emule_test_harness.rust_rest_contract import iter_library_files  # noqa: E402
 from emule_test_harness import kad_nodes  # noqa: E402
+from emule_test_harness import native_kad_network  # noqa: E402
+from emule_test_harness.local_kad_peer import LocalKadPeer  # noqa: E402
 from emule_test_harness import rust_upload_soak  # noqa: E402
 from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
 from emule_test_harness.script_modules import load_script_module  # noqa: E402
@@ -539,6 +542,29 @@ def current_kad_packet_records(
     ]
 
 
+RUST_KAD_READY_CONTACTS = 10
+
+
+def start_local_kad_witnesses(owned: ExitStack, client_addresses: set[str]) -> tuple[str, frozenset[str]]:
+    """Supply production bootstrap depth while the two clients own the exchange."""
+    peers: list[LocalKadPeer] = []
+
+    def contacts() -> list[kad_nodes.BootstrapContact]:
+        return [kad_nodes.BootstrapContact(p.bind_ip, p.udp_port, p.tcp_port) for p in peers]
+
+    for host in native_kad_network.acquire_private_peers(owned, RUST_KAD_READY_CONTACTS):
+        peer = LocalKadPeer(host, client_addresses, nodes_contacts=contacts)
+        owned.callback(peer.close)
+        peers.append(peer)
+        peer.start()
+    return peers[0].nodes_url, frozenset(f"{p.bind_ip}:{p.udp_port}" for p in peers)
+
+
+def kad_packet_peer(record: dict[str, object]) -> str:
+    keys = record.get("keys")
+    return str(keys.get("peer") or "") if isinstance(keys, dict) else ""
+
+
 def audit_local_kad_diagnostics(
     rust_dir: Path,
     mfc_dir: Path,
@@ -547,8 +573,12 @@ def audit_local_kad_diagnostics(
     mfc_endpoint: str,
     rust_process_id: int,
     mfc_process_id: int,
+    witness_endpoints: frozenset[str] = frozenset(),
 ) -> dict[str, int]:
     """Fail a local-only run as soon as either client reaches a nonlocal Kad peer."""
+
+    if witness_endpoints.intersection((rust_endpoint, mfc_endpoint)) or rust_endpoint == mfc_endpoint:
+        raise RuntimeError("Local Kad isolation requires distinct client and witness endpoints")
 
     counts = {"rustPackets": 0, "mfcPackets": 0}
     for side, directory, process_id, count_key, expected_peer in (
@@ -561,9 +591,8 @@ def audit_local_kad_diagnostics(
             process_id=process_id,
         ):
             counts[count_key] += 1
-            keys = record.get("keys") or {}
-            peer = str(keys.get("peer") or "") if isinstance(keys, dict) else ""
-            if peer != expected_peer:
+            peer = kad_packet_peer(record)
+            if peer != expected_peer and peer not in witness_endpoints:
                 raise RuntimeError(
                     f"Local Kad isolation failed: {side} packet reached a nonlocal peer."
                 )
@@ -574,8 +603,9 @@ def local_kad_exchange_evidence(
     rust_dir: Path,
     *,
     process_id: int,
+    mfc_endpoint: str,
 ) -> dict[str, int] | None:
-    """Require decoded two-way Kad bootstrap, not contact-count-only readiness."""
+    """Only a direct, decoded Rust/MFC exchange can satisfy the bootstrap proof."""
 
     required = {
         "send:KADEMLIA2_BOOTSTRAP_REQ",
@@ -589,10 +619,15 @@ def local_kad_exchange_evidence(
         side="rust",
         process_id=process_id,
     ):
+        if kad_packet_peer(record) != mfc_endpoint:
+            continue
         body = record.get("body") or {}
         if not isinstance(body, dict):
             continue
-        key = f"{body.get('direction')}:{body.get('opcodeName')}"
+        direction = body.get("direction")
+        if (direction, body.get("outcome")) not in (("send", "send_succeeded"), ("recv", "accepted")):
+            continue
+        key = f"{direction}:{body.get('opcodeName')}"
         counts[key] = counts.get(key, 0) + 1
     return {key: counts[key] for key in sorted(required)} if required.issubset(counts) else None
 
@@ -1580,6 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
     rust_process: subprocess.Popen[str] | None = None
     emulebb_app = None
     high_id_pool = None
+    owned = ExitStack()
     current_phase = "initializing"
 
     try:
@@ -1630,6 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
         if not (args.p2p_bind_interface_name or args.p2p_bind_interface_address):
             current_phase = "provision_local_peers"
             high_id_pool, p2p_address, _ = dtt.provision_windows_high_id_address()
+            owned.callback(high_id_pool.release)
             (rust_address,) = high_id_pool.acquire(1)
             report["network"]["p2p_bind_interface_address"] = p2p_address
         else:
@@ -1848,33 +1885,50 @@ def main(argv: list[str] | None = None) -> int:
                 {"address": client_p2p_address, "port": ports["client1_udp"]},
             )
 
+            rust_endpoint = f"{rust_address}:{rust_kad_port}"
+            mfc_endpoint = f"{client_p2p_address}:{mfc_spec.udp_port}"
+            nodes_url, witnesses = start_local_kad_witnesses(owned, {rust_address, client_p2p_address})
+            report["checks"]["rust_local_kad_witnesses"] = kad_request(
+                rust_base_url, "POST", "/api/v1/kad/operations/import-nodes-url", args.api_key,
+                {"url": nodes_url},
+            )
+
+            def audit_kad_peers() -> None:
+                report["checks"]["local_kad_isolation"] = audit_local_kad_diagnostics(
+                    rust_packet_dir,
+                    Path(emulebb["profile_base"]) / "logs",
+                    rust_endpoint=rust_endpoint,
+                    mfc_endpoint=mfc_endpoint,
+                    rust_process_id=rust_process.pid,
+                    mfc_process_id=mfc_process_id,
+                    witness_endpoints=witnesses,
+                )
+
             def local_kad_ready() -> dict[str, object] | None:
-                if args.diagnostics:
-                    report["checks"]["local_kad_isolation"] = audit_local_kad_diagnostics(
-                        rust_packet_dir,
-                        Path(emulebb["profile_base"]) / "logs",
-                        rust_endpoint=f"{rust_address}:{rust_kad_port}",
-                        mfc_endpoint=f"{client_p2p_address}:{mfc_spec.udp_port}",
-                        rust_process_id=rust_process.pid,
-                        mfc_process_id=mfc_process_id,
-                    )
+                audit_kad_peers()
                 mfc = kad_request(emulebb_base_url, "GET", "/api/v1/kad", args.api_key)
                 rust = kad_request(rust_base_url, "GET", "/api/v1/kad", args.api_key)
-                exchange = (
-                    local_kad_exchange_evidence(
-                        rust_packet_dir,
-                        process_id=rust_process.pid,
-                    )
-                    if args.diagnostics
-                    else None
+                exchange = local_kad_exchange_evidence(
+                    rust_packet_dir, process_id=rust_process.pid, mfc_endpoint=mfc_endpoint,
                 )
-                if exchange and all(bool(row.get("connected")) and int(row.get("contactCount") or 0) > 0 for row in (mfc, rust)):
-                    return {"mfc": local_kad.compact_local_kad_status(mfc),
-                            "rust": local_kad.compact_local_kad_status(rust), "exchange": exchange}
+                state = {
+                    "mfc": local_kad.compact_local_kad_status(mfc),
+                    "rust": local_kad.compact_local_kad_status(rust),
+                    "exchange": exchange,
+                }
+                if (
+                    exchange
+                    and mfc.get("connected") is True and int(mfc.get("contactCount") or 0) > 0
+                    and rust.get("connected") is True and int(rust.get("contactCount") or 0) >= RUST_KAD_READY_CONTACTS
+                ):
+                    report["checks"].pop("local_kad_pending", None)
+                    return state
+                report["checks"]["local_kad_pending"] = state
                 return None
 
-            report["checks"]["local_kad_ready"] = live_common.wait_for(
-                local_kad_ready, args.kad_connect_timeout_seconds, 2.0, "Rust/MFC local Kad connectivity"
+            report["checks"]["local_kad_ready"] = rust_local_ed2k.wait_for(
+                local_kad_ready, timeout_seconds=args.kad_connect_timeout_seconds, interval_seconds=2.0,
+                description="Rust/MFC local Kad connectivity", retry_exceptions=(OSError,),
             )
         current_phase = "mfc_server_connect"
         report["checks"]["emulebb_server_connect"] = dtt.add_and_connect_server(
@@ -2047,6 +2101,8 @@ def main(argv: list[str] | None = None) -> int:
             report["checks"]["diagnostics_capture"] = require_diagnostics(
                 rust_packet_dir, Path(emulebb["profile_base"]) / "logs", kad_required=args.rust_kad_enabled,
             )
+        if args.rust_kad_enabled:
+            audit_kad_peers()
         report["checks"]["ed2k_server_stats_final"] = ed2k_harness.admin_request(admin_base_url, args.api_key, "/api/stats")
         report["status"] = "passed"
         return 0
@@ -2071,8 +2127,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 ed2k_harness.stop_process(server_process)
             finally:
+                owned.close()
                 if high_id_pool is not None:
-                    high_id_pool.release()
                     cleanup["local_peer_addresses"] = {"released": True}
         report["cleanup"] = cleanup
         report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")

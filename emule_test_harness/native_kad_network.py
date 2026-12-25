@@ -18,23 +18,37 @@ class NativeKadNetwork:
     helpers: list[str]
 
 
+def _private_bridge() -> str:
+    _, bridge = ed2k_server.resolve_managed_server_windows_route()
+    address = ipaddress.IPv4Address(bridge)
+    if not any(address in ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise RuntimeError("Local Kad requires the private Windows/WSL bridge")
+    return bridge
+
+
+def _private_pool(owned: ExitStack, bridge: str) -> LanIpPool:
+    # Windows will not send to loopback from a TEST-NET source. Keep the
+    # private bridge's normal address checks and release all aliases together.
+    return owned.enter_context(LanIpPool(
+        bridge, prefix_length=32, candidate_network=str(ipaddress.ip_network(f"{bridge}/24", strict=False)),
+    ))
+
+
+def acquire_private_peers(owned: ExitStack, count: int) -> list[str]:
+    """Allocate only the local witnesses when both clients already own addresses."""
+    return _private_pool(owned, _private_bridge()).acquire(count)
+
+
 def acquire(
     owned: ExitStack, network: str, *, reader_seeds: bool = False, callback_waiter: bool = False,
 ) -> NativeKadNetwork:
     """Keep both clients, indexes and all relay candidates on the same host."""
-    _, bridge = ed2k_server.resolve_managed_server_windows_route()
-    address = ipaddress.IPv4Address(bridge)
-    if not any(address in ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
-        raise RuntimeError("The Kad reader requires the private Windows/WSL bridge")
+    bridge = _private_bridge()
     # aMule rejects loopback Kad routes. Keep the observed source and
     # Buddy addresses intact all the way through the independent read.
     aliases = owned.enter_context(LanIpPool(bridge, prefix_length=32, candidate_network=network))
     hosts = aliases.acquire(7 if reader_seeds else 5, probe_lan=False)
-    # Windows will not send to loopback from a TEST-NET source. Use
-    # the managed private bridge with the normal LAN address checks.
-    private = owned.enter_context(LanIpPool(
-        bridge, prefix_length=32, candidate_network=str(ipaddress.ip_network(f"{bridge}/24", strict=False)),
-    ))
+    private = _private_pool(owned, bridge)
     if reader_seeds:
         # The reader's nodes URL and both supporting indexes must be TEST-NET-2.
         return NativeKadNetwork(hosts[0], private.acquire(1), hosts[1:5], hosts[5:])

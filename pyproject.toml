@@ -48,8 +48,17 @@ testpaths = [
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
 ]
+"emule_test_harness/local_kad_peer.py" = [
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_local_kad_mixed_client_swarm.py",
+]
 "emule_test_harness/mechanical_guest_volume.py" = [
     "test_windows_x86_replay_media.py",
+]
+"emule_test_harness/native_kad_network.py" = [
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_rotation.py",
 ]
 "emule_test_harness/paths.py" = [
     "test_bounded_process_output.py",

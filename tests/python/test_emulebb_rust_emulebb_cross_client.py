@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
@@ -585,6 +586,17 @@ def test_local_kad_diagnostics_audit_rejects_nonlocal_contacts(tmp_path: Path) -
         "rustPackets": 1, "mfcPackets": 1,
     }
 
+    args = dict(
+        rust_endpoint="10.1.2.4:4001", mfc_endpoint="10.1.2.3:4000",
+        rust_process_id=41, mfc_process_id=42, witness_endpoints=frozenset({"10.1.2.5:4500"}),
+    )
+    peers["rust"] = "10.1.2.5:4500"
+    assert module.audit_local_kad_diagnostics(rust_dir, mfc_dir, **args)["rustPackets"] == 1
+    for unexpected in ("10.1.2.4:4001", "10.1.2.5:4501", ""):
+        peers["rust"] = unexpected
+        with pytest.raises(RuntimeError, match="nonlocal peer"):
+            module.audit_local_kad_diagnostics(rust_dir, mfc_dir, **args)
+
     peers["rust"] = "8.8.8.8:4000"
     with pytest.raises(RuntimeError, match="nonlocal peer"):
         module.audit_local_kad_diagnostics(
@@ -613,18 +625,55 @@ def test_local_kad_exchange_requires_decoded_two_way_bootstrap(tmp_path: Path) -
         ("recv", "KADEMLIA2_BOOTSTRAP_REQ"),
         ("send", "KADEMLIA2_BOOTSTRAP_RES"),
     ]
+    mfc = "10.1.2.3:4000"
     records = [
-        {"body": {"direction": direction, "opcodeName": opcode}}
+        {"keys": {"peer": mfc}, "body": {
+            "direction": direction, "opcodeName": opcode,
+            "outcome": "send_succeeded" if direction == "send" else "accepted",
+        }}
         for direction, opcode in pairs
     ]
     module.current_kad_packet_records = lambda *_args, **_kwargs: list(records)
-    assert module.local_kad_exchange_evidence(tmp_path, process_id=41) is None
-    records.append(
-        {"body": {"direction": "recv", "opcodeName": "KADEMLIA2_BOOTSTRAP_RES"}}
-    )
-    assert module.local_kad_exchange_evidence(tmp_path, process_id=41) == {
+    options = {"process_id": 41, "mfc_endpoint": mfc}
+    assert module.local_kad_exchange_evidence(tmp_path, **options) is None
+    response = {"direction": "recv", "opcodeName": "KADEMLIA2_BOOTSTRAP_RES", "outcome": "accepted"}
+    records.extend([
+        {"keys": {"peer": "10.1.2.5:4500"}, "body": response},
+        {"keys": {"peer": mfc}, "body": {**response, "outcome": "rejected"}},
+    ])
+    assert module.local_kad_exchange_evidence(tmp_path, **options) is None
+    records.append({"keys": {"peer": mfc}, "body": response})
+    assert module.local_kad_exchange_evidence(tmp_path, **options) == {
         f"{direction}:{opcode}": 1 for direction, opcode in pairs + [("recv", "KADEMLIA2_BOOTSTRAP_RES")]
     }
+
+
+def test_local_kad_witnesses_release_partial_setup(monkeypatch) -> None:
+    module = load_suite_module()
+    closed = []
+
+    class Witness:
+        def __init__(self, host, clients, *, nodes_contacts):
+            self.bind_ip = host
+            self.udp_port, self.tcp_port = 4000, 4001
+            self.contacts = nodes_contacts
+            assert clients == {"192.0.2.241", "192.0.2.242"}
+
+        def start(self):
+            if len(self.contacts()) == 3:
+                raise RuntimeError("third witness failed")
+
+        def close(self):
+            closed.append(self.bind_ip)
+
+    monkeypatch.setattr(module, "LocalKadPeer", Witness)
+    monkeypatch.setattr(
+        module.native_kad_network, "acquire_private_peers",
+        lambda _owned, count: [f"10.0.0.{i + 1}" for i in range(count)],
+    )
+    with pytest.raises(RuntimeError, match="third witness failed"), ExitStack() as owned:
+        module.start_local_kad_witnesses(owned, {"192.0.2.241", "192.0.2.242"})
+    assert closed == ["10.0.0.3", "10.0.0.2", "10.0.0.1"]
 
 
 def test_cross_client_shared_root_uses_current_object_contract(monkeypatch, tmp_path: Path) -> None:

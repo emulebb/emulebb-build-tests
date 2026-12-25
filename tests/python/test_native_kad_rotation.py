@@ -234,6 +234,15 @@ def test_reader_aliases_remain_local_host_routes(monkeypatch) -> None:
         assert checked == [offers.helpers[0], *offers.reporters]
         assert len(offers.reader_hosts) == 4
         assert len({publisher, *offers.reporters, *offers.reader_hosts, *offers.helpers}) == 17
+    checked.clear()
+    with ExitStack() as owned:
+        helpers = native_kad_network.acquire_private_peers(owned, 10)
+        assert len(set(helpers)) == 10
+        assert helpers == checked
+        assert all(host.startswith("172.17.128.") for host in helpers)
+    monkeypatch.setattr(ed2k_server, "resolve_managed_server_windows_route", lambda: ("192.0.2.2", "192.0.2.1"))
+    with ExitStack() as owned, pytest.raises(RuntimeError, match="private Windows/WSL bridge"):
+        native_kad_network.acquire_private_peers(owned, 10)
     with lan_ip_pool.LanIpPool("172.17.128.1", prefix_length=32, candidate_network="198.51.100.0/24") as pool:
         assert pool.acquire(2, probe_lan=False) == ["198.51.100.211", "198.51.100.212"]
     assert all("Test-Connection" not in command for command in commands)
