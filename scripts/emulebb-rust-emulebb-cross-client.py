@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -18,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from emule_test_harness.ed2k_file_observer import Ed2kFileObserver  # noqa: E402
 from emule_test_harness import ed2k_server as ed2k_harness  # noqa: E402
+from emule_test_harness import client_udp_diagnostic_evidence as client_udp  # noqa: E402
 from emule_test_harness import converged_live_wire  # noqa: E402
 from emule_test_harness import diag_event_diff  # noqa: E402
 from emule_test_harness import diag_event_runs  # noqa: E402
@@ -186,13 +188,35 @@ def disconnect_mfc_servers(
     return summary
 
 
-def require_diagnostics(rust_dir: Path, mfc_dir: Path, *, kad_required: bool) -> dict[str, object]:
+def exercise_local_missing_file(address: str, port: int) -> dict[str, object]:
+    """Exercise the shared UDP listener even if a short transfer needs no queue reask."""
+    # Use the clear v1 request from the stock corpus. This separate negative
+    # control does not claim either client queued for the other client's file.
+    request = bytes((client_udp.OP_EMULEPROT, client_udp.OP_REASKFILEPING)) + bytes(range(16))
+    expected = bytes((client_udp.OP_EMULEPROT, client_udp.OP_FILENOTFOUND))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        # Bind locally before sending and accept a reply only from that listener.
+        peer.bind((address, 0))
+        peer.connect((address, port))
+        peer.settimeout(10.0)
+        peer.send(request)
+        reply = peer.recv(64)
+    if reply != expected:
+        raise RuntimeError("Local eD2K UDP missing-file request did not return OP_FILENOTFOUND")
+    return {"request": "OP_REASKFILEPING", "reply": "OP_FILENOTFOUND", "version": 1}
+
+
+def require_diagnostics(
+    rust_dir: Path, mfc_dir: Path, *, kad_required: bool, rust_process_id: int, mfc_process_id: int,
+) -> dict[str, object]:
     """Reject silent/incomplete diagnostics builds and return compact capture counts."""
 
     counts: dict[str, object] = {}
     diag_records: dict[str, list[dict[str, object]]] = {}
-    for side, directory in (("rust", rust_dir), ("emule", mfc_dir)):
-        records = converged_live_wire.load_current_diag_records(directory, side=side)
+    for side, directory, process_id in (
+        ("rust", rust_dir, rust_process_id), ("emule", mfc_dir, mfc_process_id),
+    ):
+        records = converged_live_wire.load_current_diag_records(directory, side=side, process_id=process_id)
         diag_records[side] = records
         packet_count = len(diag_event_diff.ed2k_tcp_packet_views(records))
         diag_count = len(records)
@@ -1413,6 +1437,27 @@ def verify_rust_same_session_republish(
     }
 
 
+def shutdown_rust_client(
+    process: subprocess.Popen[str], base_url: str, api_key: str,
+) -> tuple[dict[str, object], int]:
+    """Require the daemon to flush and exit before reading the last log segment."""
+    shutdown_request = request_json(
+        base_url,
+        "POST",
+        "/api/v1/app/shutdown",
+        api_key,
+        {"confirmShutdown": True},
+    )
+    try:
+        shutdown_return_code = process.wait(timeout=30.0)
+    except subprocess.TimeoutExpired as exc:
+        rust_client.stop_process_tree(process)
+        raise RuntimeError("eMuleBB Rust did not exit after REST shutdown.") from exc
+    if shutdown_return_code != 0:
+        raise RuntimeError(f"eMuleBB Rust exited {shutdown_return_code} after REST shutdown.")
+    return shutdown_request, shutdown_return_code
+
+
 def recycle_rust_publisher(
     *,
     process: subprocess.Popen[str],
@@ -1448,20 +1493,7 @@ def recycle_rust_publisher(
         "Rust ED2K publisher endpoint publication",
     )
 
-    shutdown_request = request_json(
-        base_url,
-        "POST",
-        "/api/v1/app/shutdown",
-        api_key,
-        {"confirmShutdown": True},
-    )
-    try:
-        shutdown_return_code = process.wait(timeout=30.0)
-    except subprocess.TimeoutExpired as exc:
-        rust_client.stop_process_tree(process)
-        raise RuntimeError("eMuleBB Rust did not exit after REST shutdown.") from exc
-    if shutdown_return_code != 0:
-        raise RuntimeError(f"eMuleBB Rust exited {shutdown_return_code} after REST shutdown.")
+    shutdown_request, shutdown_return_code = shutdown_rust_client(process, base_url, api_key)
     withdrawn_client = server_control.wait_for_client_absent(client_nick, withdraw_timeout_seconds)
     withdrawn_endpoint = file_observer.wait_for_source_absent(
         transfer_hash, file_size,
@@ -1616,6 +1648,7 @@ def main(argv: list[str] | None = None) -> int:
     emulebb_app = None
     high_id_pool = None
     owned = ExitStack()
+    cleanup: dict[str, object] = {}
     current_phase = "initializing"
 
     try:
@@ -1938,6 +1971,12 @@ def main(argv: list[str] | None = None) -> int:
             port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
         )
+        if args.diagnostics:
+            current_phase = "client_udp_missing_file"
+            report["checks"]["local_client_udp"] = {
+                "rust": exercise_local_missing_file(rust_address, rust_kad_port),
+                "mfc": exercise_local_missing_file(client_p2p_address, mfc_spec.udp_port),
+            }
         current_phase = "rust_to_mfc"
         report["checks"]["emulebb_transfer_add"] = dtt.add_transfer(
             emulebb_base_url, args.api_key, link, transfer_hash
@@ -2097,13 +2136,23 @@ def main(argv: list[str] | None = None) -> int:
                 "diagnostics": release_evidence,
             }
         report["checks"]["rust_emulebb_cross_client_requirements"] = require_cross_client_requirements(report)
+        report["checks"]["ed2k_server_stats_final"] = ed2k_harness.admin_request(admin_base_url, args.api_key, "/api/stats")
         if args.diagnostics:
+            # The active MFC health sidecar can lag several fast rotations.
+            # Stop both writers before the final strict, process-pinned audit.
+            current_phase = "diagnostics_shutdown"
+            live_common.close_app_cleanly(emulebb_app)
+            emulebb_app = None
+            cleanup[CLIENT_EMULEBB.profile_id] = {"ok": True}
+            _, code = shutdown_rust_client(rust_process, rust_base_url, args.api_key)
+            cleanup[CLIENT_RUST.profile_id] = {"ok": True, "returnCode": code}
+            current_phase = "diagnostics_capture"
             report["checks"]["diagnostics_capture"] = require_diagnostics(
                 rust_packet_dir, Path(emulebb["profile_base"]) / "logs", kad_required=args.rust_kad_enabled,
+                rust_process_id=rust_process.pid, mfc_process_id=mfc_process_id,
             )
-        if args.rust_kad_enabled:
-            audit_kad_peers()
-        report["checks"]["ed2k_server_stats_final"] = ed2k_harness.admin_request(admin_base_url, args.api_key, "/api/stats")
+            if args.rust_kad_enabled:
+                audit_kad_peers()
         report["status"] = "passed"
         return 0
     except Exception as exc:
@@ -2114,7 +2163,6 @@ def main(argv: list[str] | None = None) -> int:
             report["checks"]["transfer_completion_timeout"] = {"observations": exc.observations}
         return 1
     finally:
-        cleanup: dict[str, object] = {}
         if emulebb_app is not None:
             try:
                 live_common.close_app_cleanly(emulebb_app)

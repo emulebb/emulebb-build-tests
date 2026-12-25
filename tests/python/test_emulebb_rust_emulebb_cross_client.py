@@ -706,6 +706,54 @@ def test_publish_rejects_wrong_creation_or_scan_status(monkeypatch, tmp_path, ro
 
 
 
+@pytest.mark.parametrize("reply", [b"\xc5\x92", b"\xc5\x92\x00", b"\xc5\x93", b""])
+def test_local_missing_file_requires_exact_client_udp_reply(monkeypatch, reply) -> None:
+    module = load_suite_module()
+    calls = []
+
+    class Peer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            calls.append("closed")
+
+        def bind(self, endpoint):
+            calls.append(("bind", endpoint))
+
+        def connect(self, endpoint):
+            calls.append(("connect", endpoint))
+
+        def settimeout(self, timeout):
+            assert timeout > 0
+
+        def send(self, packet):
+            calls.append(("send", packet))
+
+        def recv(self, size):
+            assert size > len(reply)
+            return reply
+
+    monkeypatch.setattr(module.socket, "socket", lambda *_args: Peer())
+    if reply == b"\xc5\x92":
+        assert module.exercise_local_missing_file("192.0.2.241", 4672)["reply"] == "OP_FILENOTFOUND"
+    else:
+        with pytest.raises(RuntimeError, match="OP_FILENOTFOUND"):
+            module.exercise_local_missing_file("192.0.2.241", 4672)
+    assert calls == [
+        ("bind", ("192.0.2.241", 0)), ("connect", ("192.0.2.241", 4672)),
+        ("send", b"\xc5\x90" + bytes(range(16))), "closed",
+    ]
+
+
+def test_diagnostics_reject_unclean_daemon_shutdown(monkeypatch) -> None:
+    module = load_suite_module()
+    monkeypatch.setattr(module, "request_json", lambda *_args: {"ok": True})
+    process = SimpleNamespace(wait=lambda timeout: 1)
+    with pytest.raises(RuntimeError, match="exited 1"):
+        module.shutdown_rust_client(process, "http://127.0.0.1:4711", "key")
+
+
 def test_cross_client_diagnostics_require_both_unified_peer_streams(tmp_path: Path) -> None:
     module = load_suite_module()
     rust = tmp_path / "rust"
@@ -714,7 +762,7 @@ def test_cross_client_diagnostics_require_both_unified_peer_streams(tmp_path: Pa
     mfc.mkdir()
 
     with pytest.raises(DiagnosticTraceError, match="rust diagnostics"):
-        module.require_diagnostics(rust, mfc, kad_required=False)
+        module.require_diagnostics(rust, mfc, kad_required=False, rust_process_id=41, mfc_process_id=42)
 
 
 def test_cross_client_diagnostics_require_client_udp_family_on_both_sides(
@@ -723,7 +771,8 @@ def test_cross_client_diagnostics_require_client_udp_family_on_both_sides(
 ) -> None:
     module = load_suite_module()
     clear_frame = ed2k_tcp_clear_frame(0xE3, 0x01, b"")
-    def diag_records(_directory, *, side):
+    def diag_records(_directory, *, side, process_id):
+        assert process_id == (41 if side == "rust" else 42)
         family = "ed2k_client_udp" if side == "rust" else "sched"
         return [
             {
@@ -777,7 +826,7 @@ def test_cross_client_diagnostics_require_client_udp_family_on_both_sides(
     )
 
     with pytest.raises(RuntimeError, match="required-family"):
-        module.require_diagnostics(tmp_path / "rust", tmp_path / "mfc", kad_required=False)
+        module.require_diagnostics(tmp_path / "rust", tmp_path / "mfc", kad_required=False, rust_process_id=41, mfc_process_id=42)
 
 
 def test_cross_client_diagnostics_load_all_segments_and_mfc_health(tmp_path: Path) -> None:
@@ -920,7 +969,18 @@ def test_cross_client_diagnostics_load_all_segments_and_mfc_health(tmp_path: Pat
     )
     (mfc / "emulebb-verbose.log").write_text("Connected\n", encoding="utf-8")
 
-    assert module.require_diagnostics(rust, mfc, kad_required=False) == {
+    with pytest.raises(DiagnosticTraceError, match="mfc|emule"):
+        module.require_diagnostics(rust, mfc, kad_required=False, rust_process_id=41, mfc_process_id=43)
+    health = mfc / "emulebb-mfc-diag-health.json"
+    saved = health.read_text(encoding="utf-8")
+    stale = json.loads(saved)
+    stale["activeSegmentId"] = 0
+    stale["activeFileName"] = "emulebb-mfc-diag-42-mfc-run-000000.jsonl"
+    health.write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(DiagnosticTraceError, match="identity mismatch"):
+        module.require_diagnostics(rust, mfc, kad_required=False, rust_process_id=41, mfc_process_id=42)
+    health.write_text(saved, encoding="utf-8")
+    assert module.require_diagnostics(rust, mfc, kad_required=False, rust_process_id=41, mfc_process_id=42) == {
         "rust": {
             "packetRecords": 1,
             "eventRecords": 6,
