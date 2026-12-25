@@ -125,6 +125,7 @@ NATIVE_ED2K_LEGACY_OFFERS_SUITE = "native-ed2k-legacy-offers"
 NATIVE_ED2K_UNLIMITED_OFFERS_SUITE = "native-ed2k-unlimited-offers"
 NATIVE_ED2K_PHRASE_SEARCH_SUITE = "native-ed2k-phrase-search"
 NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
+NATIVE_DUPLICATE_BLOCKS = "native-ed2k-duplicate-blocks"
 NATIVE_QUEUED_CALLBACK_SUITES = tuple(
     f"native-kad-queued-callback-{policy}"
     for policy in (
@@ -141,6 +142,7 @@ NATIVE_DIRECT_CALLBACK_SUITES = tuple(
 )
 ED2K_SERVER_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
+    NATIVE_DUPLICATE_BLOCKS,
     "native-ed2k-secure-ident-stock",
     "native-ed2k-secure-ident-amule",
     "native-ed2k-queued-grant-stock",
@@ -160,6 +162,7 @@ ED2K_SERVER_EXE_SUITE_NAMES = {
 }
 CLIENT2_APP_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
+    NATIVE_DUPLICATE_BLOCKS,
     "multi-client-p2p-matrix",
     "godzilla-local-swarm",
     "local-ed2k-search-soak",
@@ -228,6 +231,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "auto-browse-live",
         "category-incoming-path-matrix",
         "deterministic-two-client-transfer",
+        NATIVE_DUPLICATE_BLOCKS,
         "disk-space-guard-live",
         "godzilla-local-swarm",
         "local-dumps-crash-smoke",
@@ -361,6 +365,13 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="deterministic-two-client-transfer",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name=NATIVE_DUPLICATE_BLOCKS,
         script_name="deterministic-two-client-transfer.py",
         category="protocol",
         network_scope="lan",
@@ -1556,6 +1567,11 @@ def build_suite_command(
             command.extend(["--require-scenario", "rust-downloads-from-amule"])
     if spec.name == "deterministic-two-client-transfer":
         command.extend(["--protocol-case", "obfuscated-preferred"])
+    if spec.name == NATIVE_DUPLICATE_BLOCKS:
+        command.extend([
+            "--protocol-case", "plain-server-plain-clients", "--verify-duplicate-blocks",
+            "--fixture-size-bytes", "12582912",
+        ])
     if spec.name == NATIVE_ED2K_LEGACY_OFFERS_SUITE:
         command.extend(["--client2-identity", "stock_emule", "--verify-legacy-offer-budget"])
     if spec.name == NATIVE_ED2K_UNLIMITED_OFFERS_SUITE:
@@ -1618,6 +1634,7 @@ def build_suite_command(
         spec.name
         in {
             "deterministic-two-client-transfer",
+            NATIVE_DUPLICATE_BLOCKS,
             "multi-client-p2p-matrix",
             "godzilla-local-swarm",
             "local-ed2k-search-soak",
@@ -1634,6 +1651,7 @@ def build_suite_command(
         spec.name
         in {
             "deterministic-two-client-transfer",
+            NATIVE_DUPLICATE_BLOCKS,
             "multi-client-p2p-matrix",
             "godzilla-local-swarm",
             "local-ed2k-search-soak",

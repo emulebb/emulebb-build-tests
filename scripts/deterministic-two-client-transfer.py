@@ -56,6 +56,7 @@ from emule_test_harness import server_udp_metadata_diagnostic_evidence  # noqa: 
 from emule_test_harness import server_udp_source_diagnostic_evidence  # noqa: E402
 from emule_test_harness import scripted_ed2k_udp_source  # noqa: E402
 from emule_test_harness import transfer_diagnostic_evidence  # noqa: E402
+from emule_test_harness import duplicate_block_evidence  # noqa: E402
 from emule_test_harness.ini import read_ini_text  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
 from emule_test_harness import native_queued_grant  # noqa: E402
@@ -281,6 +282,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-automatic-peer-browse", action="store_true")
     parser.add_argument("--verify-native-identity", action="store_true")
     parser.add_argument("--verify-queued-grant", action="store_true")
+    parser.add_argument("--verify-duplicate-blocks", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
     parser.add_argument("--verify-download-slot-recycle", action="store_true")
@@ -327,6 +329,13 @@ def historical_server_allowed(args: argparse.Namespace) -> bool:
 
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects unsupported deterministic transfer evidence combinations."""
+
+    if args.verify_duplicate_blocks and (
+        args.client2_identity != "mfc_oracle" or args.protocol_case != "plain-server-plain-clients"
+        or args.transfer_scenario != FULL_METADATA_LINK or args.verify_source_lifecycle
+        or args.fixture_size_bytes < duplicate_block_evidence.FOLLOW_UP[1]
+    ):
+        raise ValueError("Duplicate blocks require the full-link plaintext MFC case with a second part")
 
     if args.verify_queued_grant and (
         args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
@@ -770,6 +779,7 @@ def collect_transfer_diagnostics(
     rust_process_id: int,
     mfc_diagnostics_dir: Path,
     mfc_process_id: int,
+    verify_duplicate_blocks: bool = False,
 ) -> dict[str, object]:
     """Loads the two current runs and builds the exact-hash transfer gate."""
 
@@ -895,6 +905,11 @@ def collect_transfer_diagnostics(
             "selectedSegments": [str(path) for path in mfc_capture.selected_segments],
         },
     }
+    if verify_duplicate_blocks:
+        evidence["duplicateBlocks"] = {
+            "rust": duplicate_block_evidence.rejections(rust_capture.records, file_hash),
+            "mfc": duplicate_block_evidence.rejections(mfc_capture.records, file_hash),
+        }
     return evidence
 
 
@@ -7193,6 +7208,20 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     witnesses[identity] = witness
                 report["checks"]["native_download_slot_recycle"] = witnesses
+        if args.verify_duplicate_blocks:
+            current_phase = "duplicate_block_uploads"
+            _, route_address = ed2k_server.resolve_managed_server_windows_route()
+            with LanIpPool(
+                route_address, prefix_length=32, candidate_network=AMULE_BROWSE_HIGH_ID_NETWORK,
+                first_octet4=RELAYED_REASK_HIGH_ID_FIRST_OCTET4, last_octet4=RELAYED_REASK_HIGH_ID_LAST_OCTET4,
+            ) as source_pool:
+                (address,) = source_pool.acquire(1, probe_lan=False)
+                observations = report["checks"]["duplicateBlockUploads"] = {}
+                for client, port in (("rust", ports["client1_tcp"]), ("mfc", ports["client2_tcp"])):
+                    current_phase = f"duplicate_block_uploads_{client}"
+                    observations[client] = duplicate_block_evidence.observe(
+                        host=p2p_address, port=port, source=address, file_hash=transfer_hash, fixture=fixture_file,
+                    )
         final_transfer = rest_smoke.http_request(
             base_url, f"/api/v1/downloads/{download_id}", api_key=args.api_key
         )
@@ -7246,6 +7275,7 @@ def main(argv: list[str] | None = None) -> int:
                 rust_process_id=int(client1_process.pid),
                 mfc_diagnostics_dir=Path(client2["log_dir"]),
                 mfc_process_id=client2_process_id,
+                verify_duplicate_blocks=args.verify_duplicate_blocks,
             )
             diagnostics["externalAuthorities"] = {
                 "wirePublication": report["checks"]["client2_server_file"],
@@ -7310,7 +7340,7 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.verify_rust_wire_identity,
                 build_version=version[1],
             )
-        if args.verify_queued_grant:
+        if args.verify_queued_grant or args.verify_duplicate_blocks:
             current_phase = "native_transfer_shutdown"
             _, code = rust_client.shutdown_via_rest(
                 client1_process, base_url, args.api_key, request_json=rust_local_ed2k.request_json,

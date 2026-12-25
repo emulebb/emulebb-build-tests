@@ -1399,6 +1399,21 @@ def test_non_search_scenarios_keep_the_multi_part_fixture_default() -> None:
     assert args.fixture_size_bytes == module.DEFAULT_FIXTURE_SIZE_BYTES
 
 
+def test_duplicate_blocks_need_the_mfc_oracle_and_the_same_completed_part():
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-duplicate-blocks",
+        "--protocol-case", "plain-server-plain-clients", "--fixture-size-bytes", "12582912",
+    ]
+    module.validate_args(module.parse_args(base))
+    for extra in (
+        ["--client2-identity", "stock_emule"], ["--verify-source-lifecycle"],
+        ["--protocol-case", "obfuscated-preferred"], ["--fixture-size-bytes", "9728001"],
+    ):
+        with pytest.raises(ValueError, match="Duplicate blocks"):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
 @pytest.mark.parametrize("peer", ["stock_emule", "amule"])
 def test_native_identity_requires_an_independent_fresh_peer(peer) -> None:
     module = load_suite_module()

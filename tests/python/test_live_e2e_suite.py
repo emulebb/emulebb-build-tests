@@ -1184,6 +1184,23 @@ def test_native_secure_ident_selected_without_overrides(tmp_path, peer, identity
     assert option_values(command, "--amule-revision") == (["b" * 40] if peer == "amule" else [])
 
 
+def test_duplicate_blocks_use_explicit_plain_mfc_diagnostics(tmp_path):
+    selected = suite_spec("native-ed2k-duplicate-blocks")
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", ed2k_server_exe=tmp_path / "server", client2_app_exe=tmp_path / "client",
+    )
+    assert not selected.default_enabled
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert "--verify-duplicate-blocks" in command
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--protocol-case") == ["plain-server-plain-clients"]
+    assert option_values(command, "--fixture-size-bytes") == ["12582912"]
+    assert option_values(command, "--ed2k-server-exe") == [str(tmp_path / "server")]
+    assert option_values(command, "--client2-app-exe") == [str(tmp_path / "client")]
+
+
 @pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
 def test_native_queued_grant_selected_without_overrides(tmp_path, peer, identity):
     selected = suite_spec("native-ed2k-queued-grant-" + peer)
