@@ -1121,6 +1121,7 @@ class Ed2kWireClient:
     timeout_seconds: float = 5.0
     transcript: list[dict[str, object]] = field(default_factory=list)
     peer_protocol: bool = field(default=False, kw_only=True)
+    source_address: tuple[str, int] | None = field(default=None, kw_only=True)
     _socket: socket.socket | None = field(default=None, init=False, repr=False)
 
     def __enter__(self) -> "Ed2kWireClient":
@@ -1136,7 +1137,7 @@ class Ed2kWireClient:
         if self._socket is not None:
             raise Ed2kWireError("eD2K wire client is already connected.")
         self._socket = socket.create_connection(
-            (self.host, self.port), timeout=self.timeout_seconds
+            (self.host, self.port), timeout=self.timeout_seconds, source_address=self.source_address
         )
         self._socket.settimeout(self.timeout_seconds)
 

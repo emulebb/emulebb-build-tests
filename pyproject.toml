@@ -42,6 +42,11 @@ testpaths = [
 
 # Fast local checks also select these consumers when only a shared source changes.
 [tool.emulebb.local-check.python-owners]
+"emule_test_harness/amule_client.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_native_kad_rotation.py",
+    "test_native_peer_listener.py",
+]
 "emule_test_harness/android_apk_lifecycle.py" = [
     "test_android_signed_smoke.py",
 ]
@@ -54,6 +59,10 @@ testpaths = [
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
 ]
+"emule_test_harness/ed2k_file_observer.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_native_queued_grant.py",
+]
 "emule_test_harness/ed2k_server.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_ed2k_file_observer.py",
@@ -64,6 +73,14 @@ testpaths = [
     "test_local_ed2k_search_soak.py",
     "test_radarr_sonarr_emulebb_live.py",
     "test_rust_ed2k_server.py",
+]
+"emule_test_harness/ed2k_wire.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_ed2k_file_observer.py",
+    "test_native_large_file_status.py",
+    "test_native_partial_publisher.py",
+    "test_native_peer_listener.py",
+    "test_native_queued_grant.py",
 ]
 "emule_test_harness/live_e2e_suite.py" = [
     "test_campaign_scenarios.py",
@@ -87,6 +104,9 @@ testpaths = [
     "test_native_kad_rotation.py",
 ]
 "emule_test_harness/native_peer_listener.py" = [
+    "test_deterministic_two_client_transfer.py",
+]
+"emule_test_harness/native_queued_grant.py" = [
     "test_deterministic_two_client_transfer.py",
 ]
 "emule_test_harness/netbsd_guest_boot.py" = [

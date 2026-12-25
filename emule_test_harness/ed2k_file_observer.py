@@ -256,15 +256,26 @@ def observe_filename_before_status(
 class Ed2kFilePeerObserver:
     """Observe sharing on one persistent peer connection using the wire client."""
 
-    def __init__(self, host: str, port: int, timeout_seconds: float = 5.0):
-        self.client = ed2k_wire.Ed2kWireClient(host, port, timeout_seconds, peer_protocol=True)
+    def __init__(
+        self, host: str, port: int, timeout_seconds: float = 5.0, *,
+        source_host: str | None = None, user_hash: bytes = OBSERVER_HASH, tcp_port: int = OBSERVER_PORT,
+    ):
+        from ipaddress import IPv4Address
+
+        self.client = ed2k_wire.Ed2kWireClient(
+            host, port, timeout_seconds, peer_protocol=True,
+            source_address=(source_host, 0) if source_host else None,
+        )
+        self.user_hash = user_hash
+        self.tcp_port = tcp_port
+        self.client_id = int.from_bytes(IPv4Address(source_host or "127.0.0.1").packed, "little")
 
     def __enter__(self):
         from .buddy_callback_probe import encode_hello_request
         try:
             self.client.connect()
             hello = ed2k_wire.decode_frame_bytes(encode_hello_request(
-                user_hash=OBSERVER_HASH, client_id=0x0100007F, tcp_port=OBSERVER_PORT))
+                user_hash=self.user_hash, client_id=self.client_id, tcp_port=self.tcp_port))
             self.client.send(hello.opcode, hello.payload)
             answer = self.client.receive_until({0x4C})
             if answer.marker != ed2k_wire.PROTO_EDONKEY or len(answer.payload) < 32:

@@ -49,6 +49,7 @@ def configure_profile(
     bind_address: str = "",
     automatic_smart_id: bool = False,
     local_kad_seed: tuple[str, int] | None = None,
+    queued_upload: bool = False,
 ) -> None:
     """Writes the minimal deterministic profile consumed by official `amuled`."""
 
@@ -68,7 +69,7 @@ def configure_profile(
     config = f"""[eMule]
 Nick={nick}
 Language=en_US
-MaxUpload={1024 if allow_peer_browse else 0}
+MaxUpload={4 if queued_upload else 1024 if allow_peer_browse else 0}
 MaxDownload=0
 Port={tcp_port}
 UDPPort={udp_port}
@@ -112,8 +113,8 @@ AuthFailureWindowSeconds=60
 AuthFailureThreshold=10
 AuthLockoutSeconds=30
 [Obfuscation]
-IsClientCryptLayerSupported=1
-IsCryptLayerRequested={int(not automatic_smart_id and local_kad_seed is None)}
+IsClientCryptLayerSupported={int(not queued_upload)}
+IsCryptLayerRequested={int(not queued_upload and not automatic_smart_id and local_kad_seed is None)}
 IsClientCryptLayerRequired=0
 CryptoPaddingLenght=254
 """

@@ -58,6 +58,7 @@ from emule_test_harness import scripted_ed2k_udp_source  # noqa: E402
 from emule_test_harness import transfer_diagnostic_evidence  # noqa: E402
 from emule_test_harness.ini import read_ini_text  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
+from emule_test_harness import native_queued_grant  # noqa: E402
 from emule_test_harness import native_windows_network  # noqa: E402
 from emule_test_harness import windows_processes  # noqa: E402
 from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
@@ -279,6 +280,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-disconnected-peer-browse", action="store_true")
     parser.add_argument("--verify-automatic-peer-browse", action="store_true")
     parser.add_argument("--verify-native-identity", action="store_true")
+    parser.add_argument("--verify-queued-grant", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
     parser.add_argument("--verify-download-slot-recycle", action="store_true")
@@ -314,8 +316,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def historical_server_allowed(args: argparse.Namespace) -> bool:
+    """Only explicit stock comparisons can opt into an archived upstream server."""
+    return (
+        args.client2_identity == "stock_emule"
+        and not args.verify_unlimited_offers and not args.verify_search_phrases
+        and not args.verify_native_identity and not args.verify_queued_grant
+    )
+
+
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects unsupported deterministic transfer evidence combinations."""
+
+    if args.verify_queued_grant and (
+        args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
+        or args.verify_legacy_offer_budget or args.verify_download_slot_recycle or args.verify_rust_wire_identity
+        or args.verify_search_phrases or args.verify_unlimited_offers or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_native_partial_threshold or args.verify_native_large_file_status or args.verify_native_identity
+        or args.verify_peer_browse or args.verify_source_lifecycle or args.fixture_size_bytes != 256 * 1024
+    ):
+        raise ValueError("Queued grant needs one fresh 256 KiB stock or aMule transfer")
 
     if args.verify_native_identity and (
         args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
@@ -4669,6 +4689,7 @@ def main(argv: list[str] | None = None) -> int:
     test_high_id_address: str | None = None
     native_sx2_callback = args.transfer_scenario == NATIVE_SX2_CALLBACK
     native_sx2_capture: native_windows_network.ManagedDumpcapCapture | None = None
+    grant_capture: native_windows_network.ManagedDumpcapCapture | None = None
     native_target_bind_address = ""
     verify_amule_browse = args.verify_peer_browse and args.client2_identity == "amule"
     # The baseline checks both directions. Each scale input selects its publisher.
@@ -4716,7 +4737,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not amule_availability.available:
                 raise RuntimeError(f"Could not verify the aMule reference client: {amule_availability.reason}")
-        if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback or args.verify_native_identity:
+        if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback or (
+            args.verify_native_identity or args.verify_queued_grant
+        ):
             if args.p2p_bind_interface_name or args.p2p_bind_interface_address:
                 raise ValueError(
                     "This scenario owns its deterministic HighID address; "
@@ -4728,7 +4751,7 @@ def main(argv: list[str] | None = None) -> int:
                 test_high_id_address,
                 windows_route_address,
             ) = provision_windows_high_id_address(
-                amule_source_link=verify_amule_browse or native_sx2_callback or args.verify_native_identity,
+                amule_source_link=verify_amule_browse or native_sx2_callback or args.verify_native_identity or args.verify_queued_grant,
             )
             p2p_address = test_high_id_address
             if native_sx2_callback:
@@ -4825,14 +4848,11 @@ def main(argv: list[str] | None = None) -> int:
             windows_client_address=server_connect_address,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
-            allow_historical=(
-                args.client2_identity == "stock_emule"
-                and not args.verify_unlimited_offers and not args.verify_search_phrases
-            ),
+            allow_historical=historical_server_allowed(args),
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
-                else not native_sx2_callback
+                else not (native_sx2_callback or args.verify_queued_grant)
             ),
             offerfiles_v1=args.verify_offerfiles_v1_stock_fallback,
             soft_limit_files=(
@@ -5277,7 +5297,7 @@ def main(argv: list[str] | None = None) -> int:
                 'network.p2p.udpPort': ports['client1_udp'],
                 'security.obfuscationEnabled': (
                     protocol_case.client_crypt_supported if protocol_case is not None
-                    else not (native_sx2_callback or args.verify_download_slot_recycle)
+                    else not (native_sx2_callback or args.verify_download_slot_recycle or args.verify_queued_grant)
                 ),
                 'network.servers.acceptServerListUpdates': args.transfer_scenario == SERVER_TCP_METADATA,
                 'network.connections.connectTimeoutSeconds': 10,
@@ -5373,7 +5393,9 @@ def main(argv: list[str] | None = None) -> int:
             # For the requester proof, reproduce the server-verified HighID
             # route instead of relying on Windows to select the managed alias.
             amule_bind_address = (
-                p2p_address if args.verify_native_identity or (verify_amule_browse and verify_reverse_browse)
+                p2p_address if args.verify_native_identity or args.verify_queued_grant or (
+                    verify_amule_browse and verify_reverse_browse
+                )
                 else native_target_bind_address
             )
             amule_client.configure_profile(
@@ -5391,9 +5413,10 @@ def main(argv: list[str] | None = None) -> int:
                 create_sparse_files=not (args.verify_native_large_file_status or args.verify_native_partial_threshold),
                 flush_partial_fixture=args.verify_native_partial_threshold,
                 bind_address=amule_bind_address,
+                queued_upload=args.verify_queued_grant,
             )
         else:
-            fixture_crypt_override = False if args.verify_download_slot_recycle else None
+            fixture_crypt_override = False if args.verify_download_slot_recycle or args.verify_queued_grant else None
             configure_client_profile(
                 config_dir=Path(client2["config_dir"]),
                 app_exe=client2_app_exe,
@@ -5436,6 +5459,11 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 add_servers_from_server=(args.transfer_scenario == SERVER_TCP_METADATA),
             )
+            if args.verify_queued_grant:
+                live_common.apply_emule_preferences(
+                    Path(client2["config_dir"]),
+                    (("UploadCapacityNew", "4"), ("MaxUpload", "4"), ("USSEnabled", "0")),
+                )
             if args.verify_peer_browse:
                 live_common.apply_emule_preferences(
                     Path(client2["config_dir"]), (("SeeShare", "0"), ("MaxUpload", "1024")),
@@ -6908,6 +6936,22 @@ def main(argv: list[str] | None = None) -> int:
                 "targetId": target_id, "serverIndexMissing": True, "peerFrames": receipt,
             }
             current_phase = "complete_native_sx2_callback_transfer"
+        elif args.verify_queued_grant:
+            current_phase = "native_queued_grant"
+            assigned = report["checks"]["client_id_classes"]["clients"]
+            if any(assigned[side]["high_id"] is not True for side in ("client1", "client2")):
+                raise RuntimeError("Native queue test requires two verified HighID clients")
+            holder_ips = test_high_id_pool.acquire(2, probe_lan=False)
+            grant_capture = native_queued_grant.start_capture(paths.source_artifacts_dir, p2p_address, ports)
+            grant = report["checks"]["native_queued_grant"] = {}
+            admission = native_queued_grant.queue_and_reask(
+                grant, holder_ips=holder_ips, host=p2p_address, ports=ports,
+                file_hash=transfer_hash, fixture=fixture_file,
+                add=lambda: add_download(base_url, args.api_key, direct_source_link, transfer_hash),
+                log_dir=rust_diagnostics_dir, process=client1_process,
+                base_url=base_url, api_key=args.api_key,
+            )
+            current_phase = "complete_native_queued_grant"
         else:
             intent = "stopped" if args.verify_disconnected_peer_browse else "started"
             admission = add_download(base_url, args.api_key, direct_source_link, transfer_hash, intent=intent)
@@ -6981,6 +7025,11 @@ def main(argv: list[str] | None = None) -> int:
                 network_capture.output_path, server=f"{server_address}:{ports['ed2k_tcp']}",
                 target_hash=target_user_hash, target_id=target_id,
                 requester=(p2p_address, ports["client1_tcp"]),
+            )
+        if args.verify_queued_grant:
+            current_phase = "verify_queued_grant"
+            native_queued_grant.verify_capture(
+                grant, grant_capture.stop().output_path, host=p2p_address, ports=ports, file_hash=transfer_hash,
             )
         if args.verify_source_lifecycle:
             report["source_lifecycle"]["completed"] = report["checks"][
@@ -7320,6 +7369,12 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     finally:
         close_results: dict[str, object] = {}
+        if grant_capture is not None and grant_capture.is_running:
+            try:
+                grant_capture.stop()
+                close_results["native_queued_capture"] = {"ok": True}
+            except Exception as exc:
+                close_results["native_queued_capture"] = {"ok": False, "message": str(exc)}
         if native_sx2_capture is not None and native_sx2_capture.is_running:
             try:
                 native_sx2_capture.stop()
@@ -7454,6 +7509,7 @@ def main(argv: list[str] | None = None) -> int:
                 else "native_sx2_high_id_address" if native_sx2_callback
                 else "native_smart_id_address" if args.transfer_scenario == NATIVE_SMART_ID
                 else "native_identity_high_id_address" if args.verify_native_identity
+                else "native_queued_high_id_address" if args.verify_queued_grant
                 else "amule_browse_high_id_address"
             )
             close_results[cleanup_key] = {

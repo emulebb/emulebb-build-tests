@@ -1406,12 +1406,32 @@ def test_native_identity_requires_an_independent_fresh_peer(peer) -> None:
         "--lan-bind-addr", "192.0.2.5", "--verify-native-identity", "--client2-identity", peer,
         "--fixture-size-bytes", "2097152",
     ]
-    module.validate_args(module.parse_args(base))
+    args = module.parse_args(base)
+    module.validate_args(args)
+    assert not module.historical_server_allowed(args)
     for extra in (
         ["--client2-identity", "mfc_oracle"], ["--verify-peer-browse"], ["--verify-native-large-file-status"],
         ["--verify-legacy-offer-budget"], ["--fixture-size-bytes", "16"],
     ):
         with pytest.raises(ValueError, match="Native identity"):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
+@pytest.mark.parametrize("peer", ["stock_emule", "amule"])
+def test_native_queued_grant_requires_an_independent_fresh_peer(peer) -> None:
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-queued-grant", "--client2-identity", peer,
+        "--fixture-size-bytes", "262144",
+    ]
+    args = module.parse_args(base)
+    module.validate_args(args)
+    assert not module.historical_server_allowed(args)
+    for extra in (
+        ["--client2-identity", "mfc_oracle"], ["--verify-peer-browse"], ["--verify-native-identity"], ["--verify-native-large-file-status"],
+        ["--verify-legacy-offer-budget"], ["--fixture-size-bytes", "16"],
+    ):
+        with pytest.raises(ValueError, match="Queued grant"):
             module.validate_args(module.parse_args([*base, *extra]))
 
 
