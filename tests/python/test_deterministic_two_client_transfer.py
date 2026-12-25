@@ -2512,6 +2512,24 @@ def test_server_udp_source_variants_use_one_scripted_causal_bilateral_path() -> 
     )
 
 
+def test_full_transfer_keeps_startup_packets_without_overriding_operator_limits(tmp_path: Path, monkeypatch):
+    module = load_suite_module()
+    retained = "EMULEBB_RUST_DIAG_RETAINED_SEGMENTS"
+    segment = "EMULEBB_RUST_DIAG_SEGMENT_BYTES"
+    monkeypatch.delenv(retained, raising=False)
+    monkeypatch.delenv(segment, raising=False)
+
+    child = module.rust_diagnostics_child_env(tmp_path, full_transfer=True)
+    assert int(child[retained]) * 64 * 1024 * 1024 >= module.DEFAULT_FIXTURE_SIZE_BYTES * 8
+    assert retained not in os.environ
+    assert retained not in module.rust_diagnostics_child_env(tmp_path)
+    monkeypatch.setenv(segment, "67108864")
+    assert retained not in module.rust_diagnostics_child_env(tmp_path, full_transfer=True)
+    monkeypatch.setenv(retained, "7")
+    monkeypatch.delenv(segment)
+    assert module.rust_diagnostics_child_env(tmp_path, full_transfer=True)[retained] == "7"
+
+
 def test_rust_diagnostics_child_env_does_not_mutate_parent(
     monkeypatch,
     tmp_path: Path,

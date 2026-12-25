@@ -2241,6 +2241,10 @@ def suite_p2p_bind_interface_name(spec: SuiteSpec, default_interface_name: str, 
 def suite_p2p_bind_interface_address(spec: SuiteSpec, lan_interface_address: str, vpn_interface_address: str = "") -> str | None:
     """Returns the resolved interface IPv4 to pass to child suites that need it."""
 
+    if spec.name == "deterministic-two-client-transfer":
+        # REST stays on the LAN. Let the managed server choose the P2P
+        # route to WSL unless the standalone client was explicitly bound.
+        return None
     if spec.network_scope == "lan" and lan_interface_address:
         return lan_interface_address
     return None

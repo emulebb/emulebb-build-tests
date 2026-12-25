@@ -521,10 +521,16 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError("Callback proof uses the single canonical plaintext case.")
 
 
-def rust_diagnostics_child_env(diagnostics_dir: Path) -> dict[str, str]:
+def rust_diagnostics_child_env(diagnostics_dir: Path, *, full_transfer: bool = False) -> dict[str, str]:
     """Builds a child-only Rust diagnostics environment without mutating operator state."""
 
-    return rust_client.local_packet_diagnostics_env(diagnostics_dir)
+    env = rust_client.local_packet_diagnostics_env(diagnostics_dir)
+    # Packet JSON includes the payload and both clear and wire frames in hex.
+    # The 132 MiB comparison needs its startup frames beyond the normal 8 x 64 MiB.
+    # Keep explicit operator limits and the daemon's default retention elsewhere.
+    if full_transfer and "EMULEBB_RUST_DIAG_SEGMENT_BYTES" not in env:
+        env.setdefault("EMULEBB_RUST_DIAG_RETAINED_SEGMENTS", "20")
+    return env
 
 
 def prepare_legacy_offer_catalog(
@@ -5282,7 +5288,12 @@ def main(argv: list[str] | None = None) -> int:
         rust_incoming.mkdir(parents=True, exist_ok=True)
         rust_output = paths.source_artifacts_dir / "rust-client.out"
         rust_diagnostics_dir = paths.source_artifacts_dir / "diagnostics" / "rust"
-        rust_diagnostics_env = rust_diagnostics_child_env(rust_diagnostics_dir)
+        rust_diagnostics_env = rust_diagnostics_child_env(
+            rust_diagnostics_dir,
+            full_transfer=(
+                args.client2_identity == "mfc_oracle" and args.fixture_size_bytes >= DEFAULT_FIXTURE_SIZE_BYTES
+            ),
+        )
         rust_server_entry = (
             ed2k_protocol_cases.rust_server_entry(
                 protocol_case,
@@ -7347,12 +7358,11 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.verify_rust_wire_identity,
                 build_version=version[1],
             )
-        if args.verify_queued_grant or args.verify_duplicate_blocks:
-            current_phase = "native_transfer_shutdown"
-            _, code = rust_client.shutdown_via_rest(
-                client1_process, base_url, args.api_key, request_json=rust_local_ed2k.request_json,
-            )
-            report["checks"]["client1_shutdown"] = {"returnCode": code}
+        current_phase = "native_transfer_shutdown"
+        _, code = rust_client.shutdown_via_rest(
+            client1_process, base_url, args.api_key, request_json=rust_local_ed2k.request_json,
+        )
+        report["checks"]["client1_shutdown"] = {"returnCode": code}
         report["status"] = "passed"
         return 0
     except Exception as exc:

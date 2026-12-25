@@ -748,7 +748,7 @@ def test_lan_network_context_reaches_local_child_suites(tmp_path: Path, monkeypa
     assert summary["network_context"]["lan_bind_address"] == "192.0.2.11"
     assert [suite["network_scope"] for suite in summary["suites"]] == ["lan", "lan"]
     assert option_values(commands[0], "--p2p-bind-interface-name") == []
-    assert option_values(commands[0], "--p2p-bind-interface-address") == ["192.0.2.11"]
+    assert option_values(commands[0], "--p2p-bind-interface-address") == []
     assert option_values(commands[0], "--lan-bind-addr") == ["192.0.2.11"]
     assert option_values(commands[1], "--lan-bind-addr") == ["192.0.2.11"]
     assert option_values(commands[1], "--p2p-bind-interface-address") == ["192.0.2.11"]
