@@ -334,8 +334,9 @@ def validate_args(args: argparse.Namespace) -> None:
         args.client2_identity != "mfc_oracle" or args.protocol_case != "plain-server-plain-clients"
         or args.transfer_scenario != FULL_METADATA_LINK or args.verify_source_lifecycle
         or args.fixture_size_bytes < duplicate_block_evidence.FOLLOW_UP[1]
+        or args.p2p_bind_interface_name or args.p2p_bind_interface_address or args.ed2k_server_connect_address
     ):
-        raise ValueError("Duplicate blocks require the full-link plaintext MFC case with a second part")
+        raise ValueError("Duplicate blocks need an isolated full-link plaintext MFC case with a second part")
 
     if args.verify_queued_grant and (
         args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
@@ -2606,7 +2607,12 @@ def provision_windows_high_id_address(*, amule_source_link: bool = False) -> tup
         first_octet4=RELAYED_REASK_HIGH_ID_FIRST_OCTET4,
         last_octet4=RELAYED_REASK_HIGH_ID_LAST_OCTET4,
     )
-    return pool, pool.acquire(1)[0], windows_route_address
+    try:
+        (address,) = pool.acquire(1, probe_lan=False)
+        return pool, address, windows_route_address
+    except BaseException:
+        pool.release()
+        raise
 
 
 def configure_client_profile(
@@ -4752,9 +4758,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not amule_availability.available:
                 raise RuntimeError(f"Could not verify the aMule reference client: {amule_availability.reason}")
-        if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback or (
-            args.verify_native_identity or args.verify_queued_grant
-        ):
+        use_test_net_2 = (
+            verify_amule_browse or native_sx2_callback or args.verify_native_identity
+            or args.verify_queued_grant or args.verify_duplicate_blocks
+        )
+        if args.transfer_scenario == RELAYED_REASK or use_test_net_2:
             if args.p2p_bind_interface_name or args.p2p_bind_interface_address:
                 raise ValueError(
                     "This scenario owns its deterministic HighID address; "
@@ -4766,7 +4774,7 @@ def main(argv: list[str] | None = None) -> int:
                 test_high_id_address,
                 windows_route_address,
             ) = provision_windows_high_id_address(
-                amule_source_link=verify_amule_browse or native_sx2_callback or args.verify_native_identity or args.verify_queued_grant,
+                amule_source_link=use_test_net_2,
             )
             p2p_address = test_high_id_address
             if native_sx2_callback:
@@ -7210,18 +7218,13 @@ def main(argv: list[str] | None = None) -> int:
                 report["checks"]["native_download_slot_recycle"] = witnesses
         if args.verify_duplicate_blocks:
             current_phase = "duplicate_block_uploads"
-            _, route_address = ed2k_server.resolve_managed_server_windows_route()
-            with LanIpPool(
-                route_address, prefix_length=32, candidate_network=AMULE_BROWSE_HIGH_ID_NETWORK,
-                first_octet4=RELAYED_REASK_HIGH_ID_FIRST_OCTET4, last_octet4=RELAYED_REASK_HIGH_ID_LAST_OCTET4,
-            ) as source_pool:
-                (address,) = source_pool.acquire(1, probe_lan=False)
-                observations = report["checks"]["duplicateBlockUploads"] = {}
-                for client, port in (("rust", ports["client1_tcp"]), ("mfc", ports["client2_tcp"])):
-                    current_phase = f"duplicate_block_uploads_{client}"
-                    observations[client] = duplicate_block_evidence.observe(
-                        host=p2p_address, port=port, source=address, file_hash=transfer_hash, fixture=fixture_file,
-                    )
+            (address,) = test_high_id_pool.acquire(1, probe_lan=False)
+            observations = report["checks"]["duplicateBlockUploads"] = {}
+            for client, port in (("rust", ports["client1_tcp"]), ("mfc", ports["client2_tcp"])):
+                current_phase = f"duplicate_block_uploads_{client}"
+                observations[client] = duplicate_block_evidence.observe(
+                    host=p2p_address, port=port, source=address, file_hash=transfer_hash, fixture=fixture_file,
+                )
         final_transfer = rest_smoke.http_request(
             base_url, f"/api/v1/downloads/{download_id}", api_key=args.api_key
         )

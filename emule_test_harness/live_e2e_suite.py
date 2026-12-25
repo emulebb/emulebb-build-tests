@@ -1634,7 +1634,6 @@ def build_suite_command(
         spec.name
         in {
             "deterministic-two-client-transfer",
-            NATIVE_DUPLICATE_BLOCKS,
             "multi-client-p2p-matrix",
             "godzilla-local-swarm",
             "local-ed2k-search-soak",
@@ -1651,7 +1650,6 @@ def build_suite_command(
         spec.name
         in {
             "deterministic-two-client-transfer",
-            NATIVE_DUPLICATE_BLOCKS,
             "multi-client-p2p-matrix",
             "godzilla-local-swarm",
             "local-ed2k-search-soak",

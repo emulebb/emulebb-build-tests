@@ -1409,6 +1409,8 @@ def test_duplicate_blocks_need_the_mfc_oracle_and_the_same_completed_part():
     for extra in (
         ["--client2-identity", "stock_emule"], ["--verify-source-lifecycle"],
         ["--protocol-case", "obfuscated-preferred"], ["--fixture-size-bytes", "9728001"],
+        ["--p2p-bind-interface-address", "192.0.2.5"], ["--p2p-bind-interface-name", "Ethernet"],
+        ["--ed2k-server-connect-address", "192.0.2.6"],
     ):
         with pytest.raises(ValueError, match="Duplicate blocks"):
             module.validate_args(module.parse_args([*base, *extra]))
@@ -2145,8 +2147,8 @@ def test_provision_windows_high_id_address_uses_wsl_route_alias(
         def __init__(self, address: str, **kwargs) -> None:
             constructed.append({"address": address, **kwargs})
 
-        def acquire(self, count: int) -> list[str]:
-            assert count == 1
+        def acquire(self, count: int, *, probe_lan: bool) -> list[str]:
+            assert count == 1 and not probe_lan
             return [expected_alias]
 
     monkeypatch.setattr(
@@ -2170,6 +2172,25 @@ def test_provision_windows_high_id_address_uses_wsl_route_alias(
             "last_octet4": 250,
         }
     ]
+
+
+def test_high_id_pool_released_on_interrupted_alias_setup(monkeypatch):
+    module = load_suite_module()
+    released = []
+
+    class FailingPool:
+        def acquire(self, count, *, probe_lan):
+            raise OSError("failed to add address")
+
+        def release(self):
+            released.append(self)
+
+    pool = FailingPool()
+    monkeypatch.setattr(module, "LanIpPool", lambda *args, **kwargs: pool)
+    monkeypatch.setattr(module.ed2k_server, "resolve_managed_server_windows_route", lambda: ("172.20.32.2", "172.20.16.1"))
+    with pytest.raises(OSError, match="failed to add address"):
+        module.provision_windows_high_id_address()
+    assert released == [pool]
 
 
 def test_write_server_met_keeps_numeric_server_as_numeric_ip(tmp_path: Path) -> None:

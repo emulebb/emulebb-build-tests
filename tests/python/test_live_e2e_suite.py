@@ -1190,11 +1190,14 @@ def test_duplicate_blocks_use_explicit_plain_mfc_diagnostics(tmp_path):
         spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
         workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
         lan_bind_addr="192.0.2.5", ed2k_server_exe=tmp_path / "server", client2_app_exe=tmp_path / "client",
+        p2p_bind_interface_address="192.0.2.5", p2p_bind_interface_name="Ethernet",
     )
     assert not selected.default_enabled
     assert script_name(command) == "deterministic-two-client-transfer.py"
     assert "--verify-duplicate-blocks" in command
     assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert "--p2p-bind-interface-name" not in command
+    assert "--p2p-bind-interface-address" not in command
     assert option_values(command, "--protocol-case") == ["plain-server-plain-clients"]
     assert option_values(command, "--fixture-size-bytes") == ["12582912"]
     assert option_values(command, "--ed2k-server-exe") == [str(tmp_path / "server")]
