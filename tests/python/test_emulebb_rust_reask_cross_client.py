@@ -732,6 +732,43 @@ def test_mfc_queue_identity_requires_exact_onqueue_highid_source() -> None:
     )
 
 
+@pytest.mark.parametrize("mfc", [False, True])
+def test_upload_waiter_absence_checks_later_pages(monkeypatch, mfc):
+    module = _load_module()
+    calls = []
+    exact = {"id": "waiter", "requestedFileHash": FILE_HASH, "address": "127.0.0.20", "port": 4662}
+    unrelated = dict(exact, port=4663)
+    if mfc:
+        exact["waitingQueue"] = True
+        pages = iter([
+            {"data": {"items": [unrelated], "offset": 0, "total": 2}},
+            {"data": {"items": [exact], "offset": 1, "total": 2}},
+            {"data": {"items": [], "offset": 0, "total": 0}},
+        ])
+    else:
+        exact["uploadState"] = "queued"
+        pages = iter([
+            {"data": [unrelated], "meta": {"hasMore": True, "nextCursor": "x+/="}},
+            {"data": [exact], "meta": {"hasMore": False, "nextCursor": None}},
+            {"data": [], "meta": {"hasMore": False, "nextCursor": None}},
+        ])
+
+    def request(_base, method, path, _key, *, include_meta):
+        assert method == "GET" and include_meta
+        calls.append(path)
+        return next(pages)
+
+    monkeypatch.setattr(module.cc, "request_json", request)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    module.wait_for_upload_waiter_absent(
+        "http://responder.test", "key", file_hash=FILE_HASH,
+        requester_tcp_endpoint="127.0.0.20:4662", timeout=1,
+    )
+    path = "/api/v1/upload-queue?limit=200"
+    assert calls == [path, path + ("&offset=1" if mfc else "&cursor=x%2B%2F%3D"), path]
+
+
+
 def test_upload_waiter_identity_requires_exact_requester_and_file() -> None:
     module = _load_module()
     rows = {
@@ -794,7 +831,7 @@ def test_upload_waiter_removal_requires_confirmed_absence(monkeypatch) -> None:
     monkeypatch.setattr(
         module.cc,
         "request_json",
-        lambda *_args, **_kwargs: {"data": {"items": []}},
+        lambda *_args, **_kwargs: {"data": {"items": [], "total": 0, "offset": 0}},
     )
     waiter = {
         "id": "12345678-1234-4234-8234-123456789abc",
@@ -969,11 +1006,7 @@ def test_rust_shared_root_withdrawal_uses_production_configuration(
         "clear_explicit_library_roots",
         lambda *_args, **_kwargs: {"removed": ["1"]},
     )
-    monkeypatch.setattr(
-        module,
-        "reload_shared_catalog",
-        lambda *_args, **_kwargs: {"status": 200, "json": {"ok": True}},
-    )
+    monkeypatch.setattr(module.cc, "request_rust_scan", lambda *_args: {"ok": True})
 
     assert module.withdraw_rust_shared_root(
         "http://responder.test",
@@ -987,7 +1020,7 @@ def test_rust_shared_root_withdrawal_uses_production_configuration(
         "fixturePath": str(fixture.resolve()),
         "libraryRoots": {"removed": ["1"]},
         "presentBefore": True,
-        "reloadResponse": {"status": 200, "json": {"ok": True}},
+        "reloadResponse": {"status": 202, "json": {"ok": True}},
         "absentAfter": True,
     }
     assert fixture.read_bytes() == b"fixture"
@@ -1191,7 +1224,8 @@ def test_runner_loads_the_accepted_stock_client_udp_record() -> None:
 def test_rust_download_creation_captures_native_job_id(monkeypatch):
     module = _load_module()
     calls = []
-    def request(*args):
+    def request(*args, expected_status):
+        assert expected_status == 201
         calls.append(args)
         return {"data": {"id": "7", "hash": FILE_HASH}}
     monkeypatch.setattr(module.cc, "request_json", request)
@@ -1211,7 +1245,8 @@ def test_rust_source_absence_requires_all_pages(monkeypatch):
         {"data": [exact], "meta": {"hasMore": False, "nextCursor": None}},
         {"data": [], "meta": {"hasMore": False, "nextCursor": None}},
     ])
-    def request(*args):
+    def request(*args, include_meta):
+        assert include_meta
         calls.append(args[2])
         return next(pages)
     monkeypatch.setattr(module.cc, "request_json", request)
@@ -1228,7 +1263,7 @@ def test_rust_source_absence_requires_all_pages(monkeypatch):
 def test_rust_source_absence_refuses_nonadvancing_cursor(monkeypatch):
     module = _load_module()
     monkeypatch.setattr(module, "download_detail", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(module.cc, "request_json", lambda *_args: {
+    monkeypatch.setattr(module.cc, "request_json", lambda *_args, **_kwargs: {
         "data": [{"address": "127.0.0.11"}], "meta": {"hasMore": True, "nextCursor": "same"}})
     with pytest.raises(RuntimeError, match="did not advance"):
         module.wait_for_rust_source_absent("http://requester.test", "secret", download_id="7",

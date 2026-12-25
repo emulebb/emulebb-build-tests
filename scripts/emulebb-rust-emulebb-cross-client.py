@@ -1076,6 +1076,20 @@ def wait_for_rust_shared_file(
     return live_common.wait_for(resolve, timeout_seconds, 1.0, f"Rust shared-file {file_name!r}")
 
 
+def register_rust_shared_root(base_url: str, api_key: str, root: Path) -> dict[str, object]:
+    """Create one explicit library root for a fresh test profile."""
+    return request_json(
+        base_url, "POST", "/api/v1/library/roots", api_key,
+        {"path": str(root), "watchEnabled": False}, expected_status=201,
+    )
+
+
+def request_rust_scan(base_url: str, api_key: str) -> dict[str, object]:
+    """Check acceptance only. Each scenario waits for its own catalog state."""
+    return request_json(base_url, "POST", "/api/v1/library/scan", api_key, expected_status=202)
+
+
+
 def publish_rust_shared_tree(
     base_url: str,
     api_key: str,
@@ -1086,17 +1100,8 @@ def publish_rust_shared_tree(
 ) -> dict[str, object]:
     """Configures and reloads one current Rust shared-directory root."""
 
-    directories = request_json(
-        base_url,
-        "POST", "/api/v1/library/roots", api_key,
-        {"path": str(root), "watchEnabled": False},
-    )
-    reload_result = request_json(
-        base_url,
-        "POST",
-        "/api/v1/library/scan",
-        api_key,
-    )
+    directories = register_rust_shared_root(base_url, api_key, root)
+    reload_result = request_rust_scan(base_url, api_key)
     shared_files = wait_for_rust_shared_file(
         base_url,
         api_key,
@@ -1287,12 +1292,7 @@ def verify_rust_same_session_republish(
     )
 
     clear_roots = rust_local_ed2k.clear_explicit_library_roots(base_url, api_key)
-    clear_reload = request_json(
-        base_url,
-        "POST",
-        "/api/v1/library/scan",
-        api_key,
-    )
+    clear_reload = request_rust_scan(base_url, api_key)
     local_absence = wait_for_rust_shared_file_absent(
         base_url,
         api_key,
@@ -1311,17 +1311,8 @@ def verify_rust_same_session_republish(
         port=endpoint_port,
     )
 
-    restore_roots = request_json(
-        base_url,
-        "POST", "/api/v1/library/roots", api_key,
-        {"path": str(shared_root), "watchEnabled": False},
-    )
-    restore_reload = request_json(
-        base_url,
-        "POST",
-        "/api/v1/library/scan",
-        api_key,
-    )
+    restore_roots = register_rust_shared_root(base_url, api_key, shared_root)
+    restore_reload = request_rust_scan(base_url, api_key)
     local_republish = wait_for_rust_shared_file(
         base_url,
         api_key,

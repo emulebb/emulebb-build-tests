@@ -71,7 +71,6 @@ QUEUED_SOURCE_REASK_PATH = "/api/v1/diagnostics/protocol-controls/queued-source-
 QUEUE_PRESSURE_PATH = "/api/v1/diagnostics/protocol-fixtures/client-udp-queue-pressure"
 MFC_SHARED_FILES_PATH = "/api/v1/shared-files?offset=0&limit=100"
 MFC_SHARED_RELOAD_PATH = "/api/v1/shared-files/operations/reload"
-RUST_SHARED_RELOAD_PATH = "/api/v1/library/scan"
 STOCK_CLIENT_UDP_RECORD_ID = "stock.client-udp.corpus"
 PROTOCOL_CATALOG_PATH = REPO_ROOT / "manifests" / "protocol-parity-catalog.json"
 CLIENT_EMULEBB = CLIENT_IDENTITIES["emulebb"]
@@ -443,6 +442,62 @@ def find_upload_waiter(
     }
 
 
+def reask_pages(base_url: str, api_key: str, path: str, *, deadline: float):
+    """Stream the Rust cursor or MFC queue offset pages before proving absence."""
+    offset = 0
+    cursor = None
+    while True:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("reask collection traversal did not finish")
+        query = "?limit=200"
+        if cursor is not None:
+            query += "&cursor=" + quote(cursor, safe="")
+        elif offset:
+            query += f"&offset={offset}"
+        page = cc.request_json(base_url, "GET", path + query, api_key, include_meta=True)
+        data = page.get("data")
+        if isinstance(data, dict) and path == "/api/v1/upload-queue" and cursor is None:
+            rows = data.get("items")
+            total = data.get("total")
+            if (data.get("offset") != offset or type(total) is not int or total < 0
+                    or not isinstance(rows, list) or len(rows) > 200
+                    or not all(isinstance(row, dict) for row in rows)):
+                raise RuntimeError("invalid MFC upload queue page")
+            yield rows
+            offset += len(rows)
+            if offset >= total:
+                return
+            if not rows:
+                raise RuntimeError("upload queue offset did not advance")
+            continue
+        meta = page.get("meta")
+        if (offset or not isinstance(data, list) or len(data) > 200
+                or not all(isinstance(row, dict) for row in data)
+                or not isinstance(meta, dict) or "nextCursor" not in meta):
+            raise RuntimeError("Rust reask evidence requires a cursor page")
+        yield data
+        more, next_cursor = meta.get("hasMore"), meta["nextCursor"]
+        if more is False and next_cursor is None:
+            return
+        if (more is not True or not data or not isinstance(next_cursor, str)
+                or not 0 < len(next_cursor) <= 512 or next_cursor == cursor):
+            raise RuntimeError("Rust reask evidence cursor did not advance")
+        cursor = next_cursor
+
+
+def read_upload_waiter(base_url: str, api_key: str, *, file_hash: str,
+                       requester_tcp_endpoint: str, deadline: float) -> dict[str, object] | None:
+    """Inspect the complete queue when the waiter is absent from the first page."""
+    for rows in reask_pages(base_url, api_key, "/api/v1/upload-queue", deadline=deadline):
+        waiter = find_upload_waiter(
+            rows, file_hash=file_hash, requester_tcp_endpoint=requester_tcp_endpoint,
+        )
+        if waiter is not None:
+            return waiter
+    return None
+
+
+
 def wait_for_upload_waiter(
     base_url: str,
     api_key: str,
@@ -453,16 +508,9 @@ def wait_for_upload_waiter(
 ) -> dict[str, object]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        payload = cc.request_json(
-            base_url,
-            "GET",
-            "/api/v1/upload-queue",
-            api_key,
-        )
-        waiter = find_upload_waiter(
-            payload,
-            file_hash=file_hash,
-            requester_tcp_endpoint=requester_tcp_endpoint,
+        waiter = read_upload_waiter(
+            base_url, api_key, file_hash=file_hash, requester_tcp_endpoint=requester_tcp_endpoint,
+            deadline=deadline,
         )
         if waiter is not None:
             return waiter
@@ -480,16 +528,9 @@ def wait_for_upload_waiter_absent(
 ) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        payload = cc.request_json(
-            base_url,
-            "GET",
-            "/api/v1/upload-queue",
-            api_key,
-        )
-        waiter = find_upload_waiter(
-            payload,
-            file_hash=file_hash,
-            requester_tcp_endpoint=requester_tcp_endpoint,
+        waiter = read_upload_waiter(
+            base_url, api_key, file_hash=file_hash, requester_tcp_endpoint=requester_tcp_endpoint,
+            deadline=deadline,
         )
         if waiter is None:
             return
@@ -934,17 +975,8 @@ def start_rust(
     try:
         cc.wait_for_rust_rest(base_url, process, out_path, api_key, 60.0)
         if shared_dir is not None:
-            cc.request_json(
-                base_url,
-                "POST", "/api/v1/library/roots", api_key,
-                {"path": str(Path(shared_dir).resolve()), "watchEnabled": False},
-            )
-            cc.request_json(
-                base_url,
-                "POST",
-                "/api/v1/library/scan",
-                api_key,
-            )
+            cc.register_rust_shared_root(base_url, api_key, Path(shared_dir).resolve())
+            cc.request_rust_scan(base_url, api_key)
         cc.request_json(base_url, "POST", "/api/v1/servers/operations/connect", api_key)
         cc.wait_for_rust_ed2k_connected(base_url, api_key, 120.0)
     except Exception:
@@ -1037,7 +1069,7 @@ def reload_shared_catalog(
     *,
     reload_path: str,
 ) -> dict[str, object]:
-    """Invoke one client's production shared-catalog reload operation."""
+    """Invoke the MFC client's production shared-catalog reload operation."""
 
     response = dtt.retry_rest_request(
         base_url,
@@ -1155,11 +1187,7 @@ def withdraw_rust_shared_root(
         timeout=timeout,
     )
     library_roots = cc.rust_local_ed2k.clear_explicit_library_roots(base_url, api_key)
-    reload_response = reload_shared_catalog(
-        base_url,
-        api_key,
-        reload_path=RUST_SHARED_RELOAD_PATH,
-    )
+    reload_response = {"status": 202, "json": cc.request_rust_scan(base_url, api_key)}
     wait_for_rust_library_presence(
         base_url,
         api_key,
@@ -1208,8 +1236,10 @@ def find_transfer_source(
 
 def create_rust_download(base_url: str, api_key: str, link: str, file_hash: str) -> str:
     """Capture the exact Rust job while retaining protocol hash evidence separately."""
-    payload = cc.request_json(base_url, "POST", "/api/v1/downloads", api_key,
-                              {"source": {"type": "ed2k-link", "link": link}, "intent": "started"})
+    payload = cc.request_json(
+        base_url, "POST", "/api/v1/downloads", api_key,
+        {"source": {"type": "ed2k-link", "link": link}, "intent": "started"}, expected_status=201,
+    )
     return require_download_id(_api_data(payload), expected_hash=file_hash)
 
 
@@ -1220,30 +1250,12 @@ def wait_for_rust_source_absent(base_url: str, api_key: str, *, download_id: str
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         download_detail(base_url, api_key, download_id, expected_hash=file_hash)
-        cursor = None
-        found = False
-        while True:
-            path = f"/api/v1/downloads/{download_id}/sources?limit=200"
-            if cursor is not None:
-                path += "&cursor=" + quote(cursor, safe="")
-            payload = cc.request_json(base_url, "GET", path, api_key)
-            if (not isinstance(payload, dict) or not isinstance(payload.get("data"), list)
-                    or not isinstance(payload.get("meta"), dict)):
-                raise RuntimeError("Rust source evidence requires a cursor page")
-            if find_transfer_source(payload, source_tcp_endpoint=source_tcp_endpoint,
+        path = f"/api/v1/downloads/{download_id}/sources"
+        for rows in reask_pages(base_url, api_key, path, deadline=deadline):
+            if find_transfer_source(rows, source_tcp_endpoint=source_tcp_endpoint,
                                     source_user_hash=source_user_hash) is not None:
-                found = True
                 break
-            meta = payload["meta"]
-            if meta.get("hasMore") is False:
-                break
-            next_cursor = meta.get("nextCursor")
-            if (meta.get("hasMore") is not True or not payload["data"]
-                    or not isinstance(next_cursor, str) or not 0 < len(next_cursor) <= 512
-                    or next_cursor == cursor):
-                raise RuntimeError("Rust source evidence cursor did not advance")
-            cursor = next_cursor
-        if not found:
+        else:
             return {"downloadId": download_id, "fileHash": file_hash,
                     "sourceTcpEndpoint": source_tcp_endpoint,
                     "sourceUserHash": source_user_hash, "verifiedAbsent": True}

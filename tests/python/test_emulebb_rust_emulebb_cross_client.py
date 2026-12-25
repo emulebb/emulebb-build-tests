@@ -449,8 +449,8 @@ def test_same_session_republish_reoffers_without_duplicate_source(monkeypatch, t
     monkeypatch.setattr(
         module,
         "request_json",
-        lambda _base_url, method, path, _api_key, body=None: calls.append(("request", method, path, body))
-        or {"ok": True},
+        lambda _base_url, method, path, _api_key, body=None, *, expected_status:
+            calls.append(("request", method, path, body, expected_status)) or {"ok": True},
     )
     monkeypatch.setattr(
         module.rust_local_ed2k, "clear_explicit_library_roots",
@@ -497,6 +497,7 @@ def test_same_session_republish_reoffers_without_duplicate_source(monkeypatch, t
     assert result["same_session"] is True
     assert result["source_count"] == 1
     assert result["republished"]["offer"]["count"] == 2
+    assert [row[4] for row in calls if row[:2] == ("request", "POST")] == [202, 201, 202]
     assert [call[0] for call in calls] == [
         "client",
         "file",
@@ -607,6 +608,22 @@ def test_cross_client_shared_root_uses_current_object_contract(monkeypatch, tmp_
 
     assert calls[0][0][1:3] == ("POST", "/api/v1/library/roots")
     assert calls[0][0][4] == {"path": str(tmp_path), "watchEnabled": False}
+    assert calls[0][1] == {"expected_status": 201}
+    assert calls[1][0][1:3] == ("POST", "/api/v1/library/scan")
+    assert calls[1][1] == {"expected_status": 202}
+
+
+@pytest.mark.parametrize("root_status,scan_status", [(200, 202), (201, 200)])
+def test_publish_rejects_wrong_creation_or_scan_status(monkeypatch, tmp_path, root_status, scan_status):
+    module = load_suite_module()
+    statuses = iter([root_status, scan_status])
+    monkeypatch.setattr(module.dtt, "retry_rest_request", lambda *a, **kw: {"status": next(statuses)})
+    monkeypatch.setattr(module.dtt.rest_smoke, "require_json_object", lambda *_args: {"id": "1"})
+    with pytest.raises(RuntimeError, match="REST request failed: POST /api/v1/library/"):
+        module.publish_rust_shared_tree(
+            "http://rust.test", "key", root=tmp_path, file_name="fixture.bin", timeout_seconds=1.0,
+        )
+
 
 
 def test_cross_client_diagnostics_require_both_unified_peer_streams(tmp_path: Path) -> None:
@@ -1202,7 +1219,7 @@ def test_publish_rust_shared_tree_configures_current_root_and_returns_link(monke
     def fake_request_json(_base_url, method, path, _api_key, body=None, **kwargs):
         calls.append((method, path, body))
         if path == "/api/v1/library/roots":
-                return {"id": "1", **body}
+            return {"id": "1", **body}
         if path == "/api/v1/library/scan":
             return {"ok": True}
         if path.startswith("/api/v1/library/files?"):
