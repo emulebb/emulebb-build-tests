@@ -16,6 +16,7 @@ import shlex
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 from uuid import uuid4
 
 APPLICATION_ID = "org.emulebb.android"
@@ -166,12 +167,52 @@ def admit_production_certificate(payload: dict, *, expected_cert_sha256: str) ->
 
 
 def admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                  expected_cert_sha256: str, universal_api28: bool = False) -> dict:
-    """Bind immutable release identities to one bounded, source-built signed APK."""
-    return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
-                          expected_cert_sha256=expected_cert_sha256, debug=False,
-                          abis=TV_DEVELOPMENT_ABIS if universal_api28 else PRODUCTION_ABIS,
-                          min_sdk=28 if universal_api28 else 31)
+                  expected_cert_sha256: str, universal_api28: bool = False, standalone_abi: str | None = None) -> dict:
+    """Bind the release receipt and all its sibling APKs before selecting install bytes."""
+    if standalone_abi is not None and (not universal_api28 or standalone_abi not in TV_DEVELOPMENT_ABIS):
+        raise ValueError("Select a supported standalone API 28 ABI")
+    value = _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
+                           expected_cert_sha256=expected_cert_sha256, debug=False,
+                           abis=TV_DEVELOPMENT_ABIS if universal_api28 else PRODUCTION_ABIS,
+                           min_sdk=28 if universal_api28 else 31)
+    version = value["buildIdentity"]["version"]
+    # Earlier tag and nightly receipts are pinned by their callers. They predate
+    # standalone APKs and must never be treated as a standalone selection.
+    if not universal_api28 or (standalone_abi is None and "standaloneApks" not in value
+                               and re.fullmatch(r"0\.1\.[01](?:-[A-Za-z0-9.-]+)?", version)):
+        return value
+    records = value.get("standaloneApks")
+    stem = f"emulebb-rust-v{version}-android-"
+    if (not isinstance(records, dict) or set(records) != set(TV_DEVELOPMENT_ABIS)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version)
+            or value["apk"]["path"] != stem + "universal.apk"):
+        raise RuntimeError("API 28 receipt requires the exact standalone APK inventory")
+    for abi, item in records.items():
+        if (not isinstance(item, dict) or set(item) != {"path", "sha256", "sizeBytes"}
+                or item["path"] != stem + abi + ".apk"):
+            raise RuntimeError("Invalid standalone APK identity")
+        verified_apk(root / item["path"], item, abi)
+    if standalone_abi is None:
+        return value
+    selected = records[standalone_abi]
+    return {**value, "apk": selected, "abis": [standalone_abi], "payloadPath": str(root / selected["path"])}
+
+
+def verified_apk(path: Path, item: dict, abi: str) -> None:
+    """Check retained singleton bytes and JNI selection, independently of the archive's name."""
+    size, digest = item.get("sizeBytes"), item.get("sha256")
+    if (type(size) is not int or not 0 < size <= 512 * 1024**2 or not isinstance(digest, str)
+            or re.fullmatch("[0-9a-f]{64}", digest) is None or path.is_symlink() or not path.is_file()
+            or path.stat().st_size != size):
+        raise RuntimeError("Standalone APK is missing, redirected or changed")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise RuntimeError("Standalone APK payload hash differs")
+        with zipfile.ZipFile(stream) as archive:
+            libraries = [name for name in archive.namelist() if name.startswith("lib/") and not name.endswith("/")]
+    jni = f"lib/{abi}/libemulebb_android.so"
+    if sorted(libraries) not in ([jni], sorted([jni, f"lib/{abi}/libc++_shared.so"])):
+        raise RuntimeError("Standalone APK must contain only the selected native ABI")
 
 
 def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,

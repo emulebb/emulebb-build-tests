@@ -1,0 +1,330 @@
+"""Local-only signed APK smoke for Builder's fresh read-only emulator.
+
+The hosted API 34 qualification remains responsible for transfer and migration
+proof. This lane exercises actual package replacement and the bundled WebUI.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from .android_adb_failure import AdbOperationFailure
+from .android_apk_device import existing_adb_server_version
+from .android_apk_lifecycle import APPLICATION_ID, TV_DEVELOPMENT_ABIS, ProductionUi, _request, admit_payload, verified_apk
+from .android_apk_upgrade import PROFILE, capture_stopped_profile, require_upgrade_pair
+from .android_emulator import _app_identity
+from .paths import get_workspace_output_root
+from .rust_local_ed2k import request_json
+from .rust_rest_contract import settings_patch
+
+
+PREFIX = ("-s", "emulator-5580")
+ARM64 = "arm64-v8a"
+
+
+def _admit_test_apk(manifest: Path, digest: str, source: str, signer: str) -> dict:
+    """Keep a locally signed F-Droid copy outside all production and debug admission paths."""
+    if (manifest.is_symlink() or not manifest.is_file() or not 0 < manifest.stat().st_size <= 65536
+            or not re.fullmatch("[a-f0-9]{40}", source) or not re.fullmatch("[a-f0-9]{64}", signer)):
+        raise ValueError("Select the bounded test receipt, source and disposable certificate")
+    raw = manifest.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise RuntimeError("F-Droid test receipt hash differs")
+    value = json.loads(raw)
+    identity, item = value["buildIdentity"], value["apk"]
+    if (value.get("schema") != "emulebb.android.fdroid-test-apk/1" or value.get("publishable") is not False
+            or value.get("status") != "passed" or value.get("debug") is not False
+            or value.get("applicationId") != APPLICATION_ID or value.get("abis") != [ARM64]
+            or value.get("minSdk") != 28 or value.get("targetSdk") != 37 or value.get("signerSha256") != signer
+            or type(value.get("versionCode")) is not int or not 0 < value["versionCode"] <= 2_100_000_000
+            or identity.get("channel") != "stable" or identity.get("sourceRevision") != source
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", identity.get("version", ""))
+            or not re.fullmatch("[a-f0-9]{64}", value.get("unsignedSha256", ""))
+            or value["unsignedSha256"] == item.get("sha256") or item.get("path") != "arm64-test.apk"):
+        raise RuntimeError("F-Droid smoke requires the exact local test-signed ARM64 release")
+    path = manifest.parent / item["path"]
+    verified_apk(path, item, ARM64)
+    return {**value, "payloadPath": str(path)}
+
+
+def _adb(adb: Path, port: int):
+    """Issue commands only to the already-running Builder ADB server and emulator."""
+    if (not adb.is_absolute() or not adb.is_file() or not 1024 <= port <= 65535 or port == 5037
+            or os.environ.get("ANDROID_ADB_SERVER_PORT") != str(port) or os.environ.get("ADB_USB") != "0"):
+        raise ValueError("The signed smoke requires Builder's private emulator server")
+    version = subprocess.run([adb, "version"], check=True, capture_output=True, text=True, timeout=10)
+    match = re.search(r"Android Debug Bridge version 1\.0\.(\d+)\b", version.stdout)
+    if not match:
+        raise RuntimeError("Unknown local ADB tool")
+
+    def command(*args, timeout=20, check=True):
+        if args[:2] != PREFIX or existing_adb_server_version(port) != int(match[1]):
+            raise RuntimeError("Owned emulator transport changed")
+        result = subprocess.run([adb, "-P", str(port), *args], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=timeout)
+        excessive = max(len(result.stdout), len(result.stderr)) > 1024 * 1024
+        if excessive or check and result.returncode:
+            raise AdbOperationFailure(args[2:], exit_code=result.returncode, stderr=result.stderr + result.stdout,
+                                      output_bound=excessive, message="Owned emulator operation failed")
+        return "" if result.returncode else result.stdout.decode("utf-8").strip()
+
+    return command
+
+
+def _offline(shell, *, install=False):
+    """Reject non-loopback traffic from the entire disposable guest, including DNS."""
+    for tool in ("iptables", "ip6tables"):
+        rule = ("!", "-o", "lo", "-j", "DROP")
+        if install:
+            shell(tool, "-w", "5", "-I", "OUTPUT", "1", *rule)
+        shell(tool, "-w", "5", "-C", "OUTPUT", *rule)
+        if shell(tool, "-w", "5", "-S", "OUTPUT", "1").split() != ["-A", "OUTPUT", *rule]:
+            raise RuntimeError("Guest egress denial is not the first output rule")
+
+
+def _prepare(command, shell, api, abi, evidence):
+    if (shell("getprop", "ro.kernel.qemu") != "1" or shell("getprop", "ro.debuggable") != "1"
+            or shell("getprop", "sys.boot_completed") != "1" or shell("getprop", "ro.build.version.sdk") != str(api)
+            or shell("id", "-u") != "2000" or shell("am", "get-current-user") != "0"
+            or shell("pm", "list", "packages", "-u", APPLICATION_ID)):
+        raise RuntimeError("Select an empty, debuggable Android emulator owned by Builder")
+    host = shell("getprop", "ro.product.cpu.abi")
+    advertised = shell("getprop", "ro.product.cpu.abilist").split(",")
+    bridge = shell("getprop", "ro.dalvik.vm.native.bridge")
+    if host != "x86_64" or not all(re.fullmatch("[a-zA-Z0-9_-]{1,32}", item) for item in advertised):
+        raise RuntimeError("Unknown emulator architecture")
+    translated = host != abi
+    evidence.update(guestAbi=host, advertisedAbis=advertised, nativeBridge=bool(bridge and bridge != "0"))
+    if abi not in advertised or translated and not evidence["nativeBridge"]:
+        raise RuntimeError("This guest cannot execute the selected ABI")
+    evidence["executionMode"] = "translated" if translated else "native"
+    command(*PREFIX, "root")
+    command(*PREFIX, "wait-for-device", timeout=45)
+    if shell("id", "-u") != "0":
+        raise RuntimeError("Fresh emulator requires guest-level offline enforcement")
+    _offline(shell, install=True)
+    evidence["guestEgress"] = "non-loopback-ipv4-and-ipv6-blocked"
+    shell("input", "keyevent", "KEYCODE_WAKEUP")
+    shell("wm", "dismiss-keyguard")
+
+
+def _installed(shell, package, abi):
+    paths = shell("pm", "path", APPLICATION_ID).splitlines()
+    if len(paths) != 1 or not paths[0].startswith("package:/data/app/"):
+        raise RuntimeError("Expected a single installed base APK")
+    digest = shell("sha256sum", shlex.quote(paths[0][8:])).split()[0]
+    details = shell("dumpsys", "package", APPLICATION_ID)
+    uid = re.fullmatch(r"package:" + re.escape(APPLICATION_ID) + r" uid:([0-9]+)",
+                       shell("pm", "list", "packages", "-U", APPLICATION_ID))
+    if (not uid or not 10000 <= int(uid[1]) < 100000 or digest != package["apk"]["sha256"]
+            or re.findall(r"\bversionCode=(\d+)\b", details) != [str(package["versionCode"])]
+            or re.findall(r"(?m)^\s*versionName=(\S+)", details) != [package["buildIdentity"]["version"]]
+            or re.findall(r"(?m)^\s*primaryCpuAbi=(\S+)", details) != [abi]):
+        raise RuntimeError("Installed package bytes, identity or selected ABI differ")
+    return {"installedAbi": abi, "apkSha256": digest, "uid": int(uid[1]), "versionCode": package["versionCode"],
+            "buildIdentity": package["buildIdentity"]}
+
+
+def _foreground(shell, uid):
+    service = shell("dumpsys", "activity", "services", APPLICATION_ID + "/.DaemonService")
+    pid = shell("pidof", APPLICATION_ID + ":daemon")
+    if (not re.fullmatch(r"[1-9][0-9]*", pid) or not re.search(r"\bisForeground=true\b", service)
+            or not re.search(r"(?m)^Uid:\s+" + str(uid) + r"\b", shell("cat", f"/proc/{pid}/status"))):
+        raise RuntimeError("The signed daemon is not running as a foreground service under the package UID")
+
+
+def _webui(base, key, capture):
+    """Load the actual APK assets. Only fresh, empty Search and Downloads may produce images."""
+    from playwright.sync_api import sync_playwright
+    from .rust_webui_live_proof import browser_api_key_write_script
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--disable-background-networking"])
+        try:
+            page = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=3,
+                                    is_mobile=True, has_touch=True, service_workers="block")
+            page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/")
+                       else route.abort())
+            for path, label in (("/searches", "Search"), ("/downloads", "Downloads")):
+                page.goto(base + path)
+                if path == "/searches":
+                    page.evaluate(browser_api_key_write_script(key))
+                    page.reload()
+                nav = page.get_by_role("navigation", name="Phone views")
+                nav.get_by_role("link", name=label, exact=True).wait_for(state="visible")
+                if label == "Search":
+                    page.get_by_role("heading", name="Search", exact=True).wait_for(state="visible")
+                else:
+                    page.get_by_role("table", name="Downloads", exact=True).get_by_text(
+                        "No downloads.", exact=True).wait_for(state="visible")
+                if (page.url != base + path or page.get_by_placeholder("X-API-Key").is_visible()
+                        or key in page.locator("body").inner_text()
+                        or page.locator("input[type=password]:visible").count()):
+                    raise RuntimeError("Unexpected authentication or sensitive browser surface")
+                if capture:
+                    page.screenshot(path=str(capture / f"phone-{label.lower()}.png"), animations="disabled",
+                                    caret="hide", full_page=False)
+        finally:
+            browser.close()
+
+
+def _exercise(command, args, candidate, baseline, evidence):
+    ui = ProductionUi(command, prefix=PREFIX)
+    shell = ui.shell
+    evidence["phase"] = "guest-isolation"
+    _prepare(command, shell, args.expected_api, args.abi, evidence)
+    port = command(*PREFIX, "forward", "--no-rebind", "tcp:0", "tcp:20017")
+    if not re.fullmatch("[1-9][0-9]*", port) or int(port) > 65535:
+        raise RuntimeError("Expected a private guest REST forward")
+    key, prior_state, uid = None, None, None
+    nickname = "Upgrade " + uuid4().hex[:12]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for stage, package in (("baseline", baseline), ("candidate", candidate)):
+            if package is None:
+                continue
+            evidence["phase"] = stage + "-install"
+            _offline(shell)
+            # For a translated run, make the old universal package use the same
+            # supported ABI as the replacement. The standalone chooses its own ABI.
+            flags = ("-r",) if uid is not None else ()
+            if stage == "baseline" and evidence.get("executionMode") == "translated":
+                flags = ("--abi", args.abi)
+            result = command(*PREFIX, "install", "--no-streaming", *flags, package["payloadPath"], timeout=120)
+            if result.splitlines()[-1:] != ["Success"]:
+                raise RuntimeError("Android package manager rejected the signed APK")
+            installed = evidence[stage] = _installed(shell, package, args.abi)
+            if uid is not None and installed["uid"] != uid:
+                raise RuntimeError("Package replacement changed the Android UID")
+            uid = installed["uid"]
+            if args.expected_api >= 30:
+                shell("appops", "set", APPLICATION_ID, "MANAGE_EXTERNAL_STORAGE", "allow")
+            if args.expected_api >= 33:
+                shell("pm", "grant", APPLICATION_ID, "android.permission.POST_NOTIFICATIONS")
+            if args.expected_api >= 37:
+                shell("pm", "grant", APPLICATION_ID, "android.permission.ACCESS_LOCAL_NETWORK")
+            shell("dumpsys", "deviceidle", "whitelist", "+" + APPLICATION_ID)
+            evidence["phase"] = stage + "-start"
+            _offline(shell)
+            shell("am", "start", "-W", "-n", APPLICATION_ID + "/.MainActivity")
+            ui.wait_state("Stopped")
+            generated = ui.find("api_key", enabled=True).get("text", "")
+            if not re.fullmatch("[!-~]{32,}", generated) or key is not None and generated != key:
+                raise RuntimeError("Generated bootstrap authentication changed during upgrade")
+            key = generated
+            ui.click("start_service")
+            ui.wait_state("Running")
+            _foreground(shell, uid)
+            evidence["phase"] = stage + "-readiness"
+            status, raw = _request(int(port), "/api/v1/app", key)
+            if status != 200 or _request(int(port), "/api/v1/app")[0] != 401:
+                raise RuntimeError("Expected the same authenticated daemon API")
+            _app_identity(json.loads(raw), package["buildIdentity"])
+            status, html = _request(int(port), "/")
+            if status != 200 or b"<html" not in html.lower():
+                raise RuntimeError("Missing bundled WebUI")
+            installed.update(foregroundService=True, authenticated=True, bundledWebui=True)
+            if baseline is not None:
+                evidence["phase"] = stage + "-settings"
+                status, raw = _request(int(port), "/api/v1/settings", key)
+                if status != 200:
+                    raise RuntimeError("Settings did not load")
+                settings = json.loads(raw)
+                if stage == "baseline":
+                    patch = settings_patch(settings, set_values={"network": {"nickname": nickname}})
+                    changed = request_json(base, "PATCH", "/api/v1/settings", key, patch)
+                    if changed["application"]["failed"]:
+                        raise RuntimeError("Baseline profile setting was rejected")
+                elif settings["data"]["effective"]["network"]["nickname"] != nickname:
+                    raise RuntimeError("The updated daemon did not use the persisted profile setting")
+            if stage == "candidate":
+                evidence["phase"] = stage + "-browser"
+                _webui(base, key, args.report.parent if args.capture_webui else None)
+                installed.update(renderedWebui=True, capturedWebui=args.capture_webui)
+            evidence["phase"] = stage + "-stop"
+            _offline(shell)
+            ui.click("stop_service")
+            ui.wait_state("Stopped")
+            installed["gracefulStop"] = True
+            if baseline is not None:
+                evidence["phase"] = stage + "-profile"
+                with TemporaryDirectory(dir=args.report.parent) as scratch:
+                    state = capture_stopped_profile(command, PREFIX, PROFILE, Path(scratch) / "profile")
+                if not state[1] or state[2]["network"]["nickname"] != nickname:
+                    raise RuntimeError("Stopped package did not persist the configured profile")
+                installed["profileSchema"] = state[0]
+                if prior_state is not None:
+                    if prior_state[1:] != state[1:]:
+                        raise RuntimeError("Profile UUID or persisted application settings changed")
+                    evidence.update(sameUid=True, sameProfile=True, sameSettings=True, sameBootstrapKey=True)
+                prior_state = state
+    finally:
+        command(*PREFIX, "forward", "--remove", f"tcp:{port}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adb", type=Path, required=True)
+    parser.add_argument("--serial", choices=[PREFIX[1]], required=True)
+    parser.add_argument("--server-port", type=int, required=True)
+    parser.add_argument("--expected-api", type=int, choices=(28, 30, 34, 37), required=True)
+    parser.add_argument("--abi", choices=TV_DEVELOPMENT_ABIS, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--expected-cert-sha256", required=True)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-source-sha")
+    parser.add_argument("--baseline-manifest-sha256")
+    parser.add_argument("--fdroid", action="store_true")
+    parser.add_argument("--capture-webui", action="store_true")
+    args = parser.parse_args()
+    output = get_workspace_output_root().resolve()
+    inputs = (args.baseline, args.baseline_manifest_sha256, args.baseline_source_sha)
+    if (args.fdroid and (any(inputs) or args.abi != ARM64) or not args.fdroid and not all(inputs)
+            or args.report.exists() or args.report.is_symlink() or args.report.parent.is_symlink()
+            or not re.fullmatch("[a-f0-9]{64}", args.expected_cert_sha256)
+            or not re.fullmatch("[a-f0-9]{64}", args.manifest_sha256)
+            or args.report.parent.resolve().parent != output / "reports/android-signed-apk-smoke"
+            or not re.fullmatch("[a-f0-9]{32}", args.report.parent.name)
+            or any(path is not None and not path.resolve().is_relative_to(output)
+                   for path in (args.manifest, args.baseline))):
+        parser.error("Use Builder with an isolated output directory and exactly one signed test mode")
+    evidence = {"schema": "emulebb.android.local-signed-smoke/1", "status": "failed", "phase": "admission",
+                "publishable": False, "scope": "fdroid-test" if args.fdroid else "github-standalone-upgrade",
+                "requestedAbi": args.abi, "androidApiLevel": args.expected_api, "signerSha256": args.expected_cert_sha256,
+                "manifestSha256": args.manifest_sha256}
+    try:
+        baseline = None
+        if args.fdroid:
+            candidate = _admit_test_apk(args.manifest, args.manifest_sha256, args.source_sha, args.expected_cert_sha256)
+            evidence["unsignedSha256"] = candidate["unsignedSha256"]
+        else:
+            candidate = admit_payload(args.manifest.parent, args.manifest.name, source_sha=args.source_sha,
+                manifest_sha256=args.manifest_sha256, expected_cert_sha256=args.expected_cert_sha256,
+                universal_api28=True, standalone_abi=args.abi)
+            baseline = admit_payload(args.baseline.parent, args.baseline.name, source_sha=args.baseline_source_sha,
+                manifest_sha256=args.baseline_manifest_sha256, expected_cert_sha256=args.expected_cert_sha256,
+                universal_api28=True)
+            require_upgrade_pair(baseline, candidate)
+            evidence["baselineManifestSha256"] = args.baseline_manifest_sha256
+        _exercise(_adb(args.adb, args.server_port), args, candidate, baseline, evidence)
+        evidence.update(status="passed", phase="complete")
+    except Exception as error:
+        if isinstance(error, AdbOperationFailure):
+            evidence["adbFailure"] = error.safe_failure
+        # Never retain raw browser, service, XML, settings or ADB diagnostics.
+        raise RuntimeError("Local signed APK smoke failed at " + evidence["phase"]) from None
+    finally:
+        with args.report.open("x", encoding="utf-8") as stream:
+            json.dump(evidence, stream, indent=2)
+            stream.write("\n")

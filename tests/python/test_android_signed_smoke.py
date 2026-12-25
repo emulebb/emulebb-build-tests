@@ -1,0 +1,131 @@
+"""Offline signed-emulator admission, package identity and continuity contracts."""
+from __future__ import annotations
+
+import hashlib
+import json
+from types import SimpleNamespace
+import zipfile
+
+import pytest
+
+from emule_test_harness import android_signed_smoke as smoke
+
+
+def test_local_fdroid_copy_is_bound_to_its_own_signer_and_native_abi(tmp_path):
+    apk = tmp_path / "arm64-test.apk"
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr("lib/arm64-v8a/libemulebb_android.so", b"test fixture")
+    item = {"path": apk.name, "sizeBytes": apk.stat().st_size, "sha256": hashlib.sha256(apk.read_bytes()).hexdigest()}
+    value = {"schema": "emulebb.android.fdroid-test-apk/1", "publishable": False, "status": "passed",
+             "applicationId": smoke.APPLICATION_ID, "abis": [smoke.ARM64], "signerSha256": "a" * 64,
+             "debug": False, "minSdk": 28, "targetSdk": 37, "versionCode": 1002, "unsignedSha256": "f" * 64,
+             "buildIdentity": {"version": "0.1.2", "channel": "stable", "sourceRevision": "c" * 40}, "apk": item}
+    path = tmp_path / "manifest.json"
+
+    def admit(**changes):
+        raw = json.dumps({**value, **changes}).encode()
+        path.write_bytes(raw)
+        return smoke._admit_test_apk(path, hashlib.sha256(raw).hexdigest(), "c" * 40, "a" * 64)
+
+    assert admit()["payloadPath"] == str(apk)
+    for bad in ({"debug": True}, {"publishable": True}, {"abis": ["x86_64"]}, {"signerSha256": "f" * 64},
+                {"schema": "emulebb.android.apk-package/2"}, {"unsignedSha256": item["sha256"]}):
+        with pytest.raises(RuntimeError, match="F-Droid"):
+            admit(**bad)
+    apk.write_bytes(b"substitute")
+    with pytest.raises(RuntimeError, match="changed"):
+        admit()
+
+
+def test_guest_requires_non_loopback_denial_for_both_protocols():
+    seen = []
+
+    def shell(tool, *args):
+        seen.append((tool, args[2]))
+        if "-S" in args:
+            return "-A OUTPUT ! -o lo -j DROP"
+
+    smoke._offline(shell, install=True)
+    assert seen == [(tool, action) for tool in ("iptables", "ip6tables") for action in ("-I", "-C", "-S")]
+    with pytest.raises(RuntimeError, match="first output rule"):
+        smoke._offline(lambda *args: "-A OUTPUT -j ACCEPT")
+
+
+def test_unavailable_native_bridge_rejects_arm_before_installing_anything():
+    properties = {"ro.kernel.qemu": "1", "ro.debuggable": "1", "sys.boot_completed": "1",
+                  "ro.build.version.sdk": "37", "ro.product.cpu.abi": "x86_64",
+                  "ro.product.cpu.abilist": "x86_64,arm64-v8a", "ro.dalvik.vm.native.bridge": "0"}
+
+    def shell(*args):
+        if args[0] == "getprop":
+            return properties[args[1]]
+        return {"id": "2000", "am": "0", "pm": ""}[args[0]]
+
+    evidence = {}
+    with pytest.raises(RuntimeError, match="cannot execute"):
+        smoke._prepare(lambda *args: pytest.fail("ADB state changed"), shell, 37, smoke.ARM64, evidence)
+    assert evidence["guestAbi"] == "x86_64" and not evidence["nativeBridge"]
+
+
+@pytest.mark.parametrize("broken", [None, "uid", "credential", "uuid", "settings"])
+def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken):
+    installs, fixture, evidence = [], {}, {}
+    key = "a" * 40
+    args = SimpleNamespace(abi="x86_64", expected_api=28, capture_webui=False, report=tmp_path / "report.json")
+    candidate = {"payloadPath": "single.apk", "buildIdentity": {"version": "0.1.2"}}
+    baseline = {"payloadPath": "universal.apk", "buildIdentity": {"version": "0.1.1"}}
+
+    def command(*arguments, **kwargs):
+        assert arguments[:2] == smoke.PREFIX
+        if arguments[2] == "forward":
+            return "8011"
+        assert arguments[2] == "install"
+        installs.append(arguments[3:])
+        return "Success"
+
+    def request(port, path, supplied=None):
+        if path == "/":
+            return 200, b"<html>"
+        if supplied is None:
+            return 401, b""
+        name = "reset" if broken == "settings" else fixture.get("nickname")
+        return 200, json.dumps({"data": {"effective": {"network": {"nickname": name}}},
+                                "meta": {"settingsRevision": "1"}}).encode()
+
+    def patch(base, method, path, supplied, body):
+        fixture.update(body["set"]["network"])
+        return {"application": {"failed": []}}
+
+    def profile(*args):
+        return 150, "other" if broken == "uuid" and len(installs) == 2 else "id", {"network": fixture}
+
+    class UI:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def find(self, *args, **kwargs):
+            return {"text": key + ("x" if len(installs) == 2 and broken == "credential" else "")}
+
+        def shell(self, *args, **kwargs):
+            pass
+
+        click = wait_state = shell
+
+    for name in ("_prepare", "_offline", "_webui", "_app_identity", "_foreground"):
+        monkeypatch.setattr(smoke, name, lambda *args: None)
+    monkeypatch.setattr(smoke, "ProductionUi", UI)
+    monkeypatch.setattr(smoke, "_request", request)
+    monkeypatch.setattr(smoke, "request_json", patch)
+    monkeypatch.setattr(smoke, "capture_stopped_profile", profile)
+    monkeypatch.setattr(smoke, "_installed", lambda *args: {"uid": 10000 + (len(installs) if broken == "uid" else 0)})
+    if broken:
+        with pytest.raises(RuntimeError, match="UID|authentication|UUID|setting"):
+            smoke._exercise(command, args, candidate, baseline, evidence)
+        assert "sameProfile" not in evidence
+    else:
+        smoke._exercise(command, args, candidate, baseline, evidence)
+        assert installs[0][-1] == "universal.apk"
+        assert installs[1] == ("--no-streaming", "-r", "single.apk")
+        assert evidence["sameUid"] and evidence["sameProfile"] and evidence["sameBootstrapKey"]
+        assert evidence["sameSettings"] and evidence["candidate"]["renderedWebui"]
+    assert key not in json.dumps(evidence)

@@ -54,6 +54,10 @@ def test_migration_snapshot_readback_preserves_the_standalone_restore_files(tmp_
     assert _capture_profile(Guest(), "/guest/backup", captured) == (147, "profile-fixture", {})
     assert {file.name for file in captured.iterdir()} == {DATABASE, BOOTSTRAP}
     assert (captured / DATABASE).read_bytes() == (guest_backup / DATABASE).read_bytes()
+    local = tmp_path / "without-bootstrap"
+    assert upgrade.capture_stopped_profile(Guest.command, ("-s", "emulator-5580"), "/guest/backup", local) == (
+        147, "profile-fixture", {})
+    assert {file.name for file in local.iterdir()} == {DATABASE}
 
 
 def test_upgrade_install_failure_keeps_only_the_fixed_package_manager_reason():

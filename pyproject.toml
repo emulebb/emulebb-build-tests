@@ -42,6 +42,12 @@ testpaths = [
 
 # Fast local checks also select these consumers when only a shared source changes.
 [tool.emulebb.local-check.python-owners]
+"emule_test_harness/android_apk_lifecycle.py" = [
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/android_apk_upgrade.py" = [
+    "test_android_signed_smoke.py",
+]
 "emule_test_harness/bounded_process_output.py" = [
     "test_android_emulator.py",
     "test_launch_soak.py",
@@ -121,4 +127,7 @@ testpaths = [
 ]
 "scripts/radarr-sonarr-emulebb-live.py" = [
     "test_ed2k_server.py",
+]
+"scripts/smoke-android-signed-apk.py" = [
+    "test_android_signed_smoke.py",
 ]

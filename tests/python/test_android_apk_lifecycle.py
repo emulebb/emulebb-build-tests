@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 from runpy import run_path
+import zipfile
 
 import pytest
 
@@ -564,6 +565,66 @@ def test_api28_universal_debug_smoke_requires_the_complete_abi_inventory(tmp_pat
 
 def universal_payload(tmp_path, **changes):
     return payload(tmp_path, lambda value: value.update({"minSdk": 28, "abis": list(subject.TV_DEVELOPMENT_ABIS), **changes}))
+
+
+def standalone_payload(root, *, changed=None, swapped=False):
+    version = "0.1.2-nightly.20261225.abcdef1"
+    stem = f"emulebb-rust-v{version}-android-"
+    records = {}
+    for abi in subject.TV_DEVELOPMENT_ABIS:
+        apk = root / (stem + abi + ".apk")
+        with zipfile.ZipFile(apk, "w") as archive:
+            target = "arm64-v8a" if swapped else abi
+            archive.writestr(f"lib/{target}/libemulebb_android.so", b"fixture")
+        records[abi] = {"path": apk.name, "sizeBytes": apk.stat().st_size,
+                        "sha256": hashlib.sha256(apk.read_bytes()).hexdigest()}
+
+    def update(value):
+        value.update(minSdk=28, abis=list(subject.TV_DEVELOPMENT_ABIS), standaloneApks=records)
+        value["buildIdentity"].update(version=version, channel="nightly")
+        if changed:
+            changed(value)
+
+    return payload(root, update, apk_basename=stem + "universal.apk")
+
+
+@pytest.mark.parametrize("abi", subject.TV_DEVELOPMENT_ABIS)
+def test_signed_standalone_admission_checks_all_siblings_even_for_universal(tmp_path, abi):
+    options = dict(source_sha=SOURCE, manifest_sha256=standalone_payload(tmp_path),
+                   expected_cert_sha256="b" * 64, universal_api28=True)
+    universal = subject.admit_payload(tmp_path, "manifest.json", **options)
+    selected = subject.admit_payload(tmp_path, "manifest.json", standalone_abi=abi, **options)
+    assert selected["abis"] == [abi]
+    assert selected["apk"] == universal["standaloneApks"][abi]
+    assert selected["payloadPath"] == str(tmp_path / selected["apk"]["path"])
+    assert selected["versionCode"] == universal["versionCode"]
+    sibling = next(item for other, item in universal["standaloneApks"].items() if other != abi)
+    path = tmp_path / sibling["path"]
+    path.write_bytes(bytes(path.stat().st_size))
+    for selection in [None, abi]:
+        with pytest.raises(RuntimeError, match="hash differs"):
+            subject.admit_payload(tmp_path, "manifest.json", standalone_abi=selection, **options)
+
+
+@pytest.mark.parametrize("changed", [
+    lambda value: value.pop("standaloneApks"),
+    lambda value: value["standaloneApks"].pop("armeabi-v7a"),
+    lambda value: value["standaloneApks"]["x86_64"].update(path="../bad.apk"),
+    lambda value: value["standaloneApks"]["x86_64"].update(sizeBytes=True),
+])
+def test_signed_new_receipts_reject_missing_or_unsafe_standalones(tmp_path, changed):
+    with pytest.raises(RuntimeError, match="[Ss]tandalone"):
+        subject.admit_payload(tmp_path, "manifest.json", source_sha=SOURCE, expected_cert_sha256="b" * 64,
+                              universal_api28=True, manifest_sha256=standalone_payload(tmp_path, changed=changed))
+
+
+def test_standalone_admission_rejects_swapped_abi_and_legacy_selection(tmp_path):
+    options = dict(source_sha=SOURCE, expected_cert_sha256="b" * 64, standalone_abi="x86_64", universal_api28=True)
+    with pytest.raises(RuntimeError, match="selected native ABI"):
+        subject.admit_payload(tmp_path, "manifest.json", manifest_sha256=standalone_payload(tmp_path, swapped=True),
+                              **options)
+    with pytest.raises(RuntimeError, match="inventory"):
+        subject.admit_payload(tmp_path, "manifest.json", manifest_sha256=universal_payload(tmp_path), **options)
 
 
 def test_signed_universal_api28_admission_requires_trusted_opt_in(tmp_path):

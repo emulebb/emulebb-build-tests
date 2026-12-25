@@ -52,16 +52,23 @@ def require_upgrade_pair(baseline: dict, candidate: dict) -> None:
 
 def _capture_profile(guest: OwnedAndroidSnapshot, source: str, destination: Path) -> tuple[int, str, dict]:
     """Read one stopped profile or migration backup without exposing private bytes in ADB output."""
+    return capture_stopped_profile(guest.command, PREFIX, source, destination, include_bootstrap=True)
+
+
+def capture_stopped_profile(command, prefix, source: str, destination: Path, *,
+                            include_bootstrap: bool = False) -> tuple[int, str, dict]:
+    """Inspect one owned guest's closed database with its sidecars, omitting the API key by default."""
     destination.mkdir(mode=0o700)
     sidecars = (DATABASE + "-wal", DATABASE + "-shm")
-    for name in (DATABASE, BOOTSTRAP, *sidecars):
+    selected = (DATABASE, BOOTSTRAP) if include_bootstrap else (DATABASE,)
+    for name in (*selected, *sidecars):
         remote = f"{source}/{name}"
-        size = guest.command(*PREFIX, "shell", "stat", "-c", "%s", remote, check=False)
+        size = command(*prefix, "shell", "stat", "-c", "%s", remote, check=False)
         if not size and name.endswith(("-wal", "-shm")):
             continue
         if re.fullmatch(r"[0-9]{1,8}", size) is None or int(size) > 64 * 1024**2:
             raise RuntimeError("Owned Android profile file is missing or exceeds its test bound")
-        guest.command(*PREFIX, "pull", remote, str(destination / name), timeout=60)
+        command(*prefix, "pull", remote, str(destination / name), timeout=60)
         if (destination / name).stat().st_size != int(size):
             raise RuntimeError("Stopped Android profile file changed during readback")
     database = (destination / DATABASE).as_uri() + "?mode=ro"
