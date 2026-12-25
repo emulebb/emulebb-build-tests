@@ -301,7 +301,7 @@ def _exercise(command, args, candidate, baseline, evidence):
             evidence["phase"] = stage + "-install"
             _offline(shell, args.expected_api)
             flags = ("-r",) if uid is not None else ()
-            if stage == "baseline" and expected_abi != evidence["guestAbi"]:
+            if len(package["abis"]) > 1 and expected_abi != evidence["guestAbi"]:
                 flags += ("--abi", expected_abi)
             result = command(*PREFIX, "install", "--no-streaming", *flags, package["payloadPath"], timeout=120)
             if result.splitlines()[-1:] != ["Success"]:
@@ -415,12 +415,13 @@ def main():
     parser.add_argument("--baseline-source-sha")
     parser.add_argument("--baseline-manifest-sha256")
     parser.add_argument("--baseline-abi", choices=("matching", "guest-default", "reselect"), default="matching")
+    parser.add_argument("--universal-api28", action="store_true")
     parser.add_argument("--fdroid", action="store_true")
     parser.add_argument("--capture-webui", action="store_true")
     args = parser.parse_args()
     output = get_workspace_output_root().resolve()
     inputs = (args.baseline, args.baseline_manifest_sha256, args.baseline_source_sha)
-    if (args.fdroid and (any(inputs) or args.baseline_abi != "matching" or args.abi != ARM64)
+    if (args.fdroid and (args.universal_api28 or any(inputs) or args.baseline_abi != "matching" or args.abi != ARM64)
             or not args.fdroid and not all(inputs) or args.baseline_abi == "reselect" and args.abi == "x86_64"
             or args.report.exists() or args.report.is_symlink() or args.report.parent.is_symlink()
             or not re.fullmatch("[a-f0-9]{64}", args.expected_cert_sha256)
@@ -430,8 +431,9 @@ def main():
             or any(path is not None and not path.resolve().is_relative_to(output)
                    for path in (args.manifest, args.baseline))):
         parser.error("Use Builder with an isolated output directory and exactly one signed test mode")
+    scope = "github-universal-upgrade" if args.universal_api28 else "github-standalone-upgrade"
     evidence = {"schema": "emulebb.android.local-signed-smoke/1", "status": "failed", "phase": "admission",
-                "publishable": False, "scope": "fdroid-test" if args.fdroid else "github-standalone-upgrade",
+                "publishable": False, "scope": "fdroid-test" if args.fdroid else scope,
                 "requestedAbi": args.abi, "androidApiLevel": args.expected_api, "signerSha256": args.expected_cert_sha256,
                 "manifestSha256": args.manifest_sha256}
     try:
@@ -442,7 +444,7 @@ def main():
         else:
             candidate = admit_payload(args.manifest.parent, args.manifest.name, source_sha=args.source_sha,
                 manifest_sha256=args.manifest_sha256, expected_cert_sha256=args.expected_cert_sha256,
-                universal_api28=True, standalone_abi=args.abi)
+                universal_api28=True, standalone_abi=None if args.universal_api28 else args.abi)
             baseline = admit_payload(args.baseline.parent, args.baseline.name, source_sha=args.baseline_source_sha,
                 manifest_sha256=args.baseline_manifest_sha256, expected_cert_sha256=args.expected_cert_sha256,
                 universal_api28=True)

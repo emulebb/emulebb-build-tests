@@ -161,17 +161,21 @@ def test_bootstrap_diagnostics_only_report_presence():
     assert smoke._bootstrap_progress(check) == {"directory": "present", "settings": "unknown"}
 
 
+@pytest.mark.parametrize("universal", [False, True])
 @pytest.mark.parametrize("selection", ["matching", "guest-default", "reselect"])
 @pytest.mark.parametrize("broken", [
     None, "uid", "credential", "uuid", "settings", "lost-forward", "combined", "job", "intent", "state", "size",
 ])
-def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, selection):
+def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, selection, universal):
     installs, fixture, evidence = [], {}, {}
     key = "a" * 40
     args = SimpleNamespace(abi="arm64-v8a", expected_api=34, capture_webui=False,
                            baseline_abi=selection, report=tmp_path / "report.json")
-    candidate = {"payloadPath": "single.apk", "buildIdentity": {"version": "0.1.2"}}
-    baseline = {"payloadPath": "universal.apk", "buildIdentity": {"version": "0.1.1"}}
+    candidate_name = "new-universal.apk" if universal else "single.apk"
+    candidate = {"payloadPath": candidate_name, "buildIdentity": {"version": "0.1.2"},
+                 "abis": smoke.TV_DEVELOPMENT_ABIS if universal else [args.abi]}
+    baseline = {"payloadPath": "universal.apk", "buildIdentity": {"version": "0.1.1"},
+                "abis": smoke.TV_DEVELOPMENT_ABIS}
 
     def command(*arguments, **kwargs):
         assert arguments[:2] == smoke.PREFIX
@@ -262,7 +266,8 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
         if selection == "reselect":
             assert installs[1] == ("--no-streaming", "-r", "--abi", "arm64-v8a", "universal.apk")
             assert "initial" in evidence and evidence["baseline"]["gracefulStop"]
-        assert installs[-1] == ("--no-streaming", "-r", "single.apk")
+        candidate_args = ("--abi", "arm64-v8a") if universal else ()
+        assert installs[-1] == ("--no-streaming", "-r", *candidate_args, candidate_name)
         assert evidence["sameUid"] and evidence["sameProfile"] and evidence["sameBootstrapKey"]
         assert evidence["sameSettings"] and evidence["candidate"]["renderedWebui"]
         assert evidence["sameStoppedDownload"]
