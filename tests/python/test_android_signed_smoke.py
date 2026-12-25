@@ -67,6 +67,45 @@ def test_unavailable_native_bridge_rejects_arm_before_installing_anything():
     assert evidence["guestAbi"] == "x86_64" and not evidence["nativeBridge"]
 
 
+@pytest.mark.parametrize("api", [34, 37])
+def test_only_16k_local_guest_uses_a_compact_launcher_view(monkeypatch, api):
+    root = False
+    calls = []
+    properties = {"ro.kernel.qemu": "1", "ro.debuggable": "1", "sys.boot_completed": "1",
+                  "ro.build.version.sdk": str(api), "ro.product.cpu.abi": "x86_64",
+                  "ro.product.cpu.abilist": "x86_64,arm64-v8a", "ro.dalvik.vm.native.bridge": "bridge"}
+
+    def shell(*args):
+        calls.append(args)
+        if args[0] == "getprop":
+            return properties[args[1]]
+        return {"id": "0" if root else "2000", "am": "0", "pm": "", "input": "", "wm": "Override density: 240"}[args[0]]
+
+    def command(*args, **kwargs):
+        nonlocal root
+        if args[-1] == "root":
+            root = True
+
+    monkeypatch.setattr(smoke, "_offline", lambda *args, **kwargs: None)
+    evidence = {}
+    smoke._prepare(command, shell, api, smoke.ARM64, evidence)
+    assert evidence["executionMode"] == "translated"
+    assert (("wm", "density", "240") in calls) == (api == 37)
+    assert evidence.get("guestDensityDpi") == (240 if api == 37 else None)
+
+
+def test_loader_status_is_scoped_to_the_admitted_uid_and_discards_dynamic_text():
+    def shell(*args):
+        assert "--uid=12345" in args and "-t" in args
+        return ("libemulebb_android.so: dlopen failed: cannot locate symbol secret\n"
+                "unrelated.so: ok")
+
+    assert smoke._loader_status(shell, 12345) == "missing-symbol"
+    assert smoke._loader_status(lambda *args: "arbitrary private text", 12345) == "unclassified"
+    assert smoke._loader_status(lambda *args: "Z" * 65537, 12345) == "unavailable"
+    assert smoke._loader_status(lambda *args: pytest.fail("unexpected read"), 0) == "unavailable"
+
+
 @pytest.mark.parametrize("readable", [True, False])
 def test_startup_failure_retains_only_closed_service_facts(readable):
     secret = "credential-do-not-retain"
@@ -97,8 +136,11 @@ def test_startup_failure_retains_only_closed_service_facts(readable):
         assert failure["postFailureUi"] == {"servicePhase": "Failed", "errorCategory": "native-library-unavailable"}
     else:
         assert "postFailureUi" not in failure
-    failure2 = smoke._failure(UI(), "candidate-credential", RuntimeError(secret))
-    assert failure2 == {"code": "other", "stage": "candidate-credential"}
+    failure2 = smoke._failure(UI(), "candidate-credential", RuntimeError("APK UI must expose a valid generated API key"))
+    assert failure2["code"] == "invalid-generated-key"
+    assert failure2.get("postFailureUi") == failure.get("postFailureUi")
+    assert smoke._failure(UI(), "candidate-install", RuntimeError(secret)) == {
+        "code": "other", "stage": "candidate-install"}
     assert secret not in json.dumps([failure, failure2])
 
 

@@ -20,7 +20,7 @@ from .android_adb_failure import AdbOperationFailure
 from .android_apk_device import existing_adb_server_version
 from .android_apk_lifecycle import (
     APPLICATION_ID, SETUP_SERVICE_PHASES, TV_DEVELOPMENT_ABIS, ProductionUi, _initial_visibility_facts,
-    _lifecycle_failure, _post_failure_ui, _request, _startup_routes, admit_payload, verified_apk,
+    _diagnostic_read, _lifecycle_failure, _post_failure_ui, _request, _startup_routes, admit_payload, verified_apk,
 )
 from .android_apk_upgrade import PROFILE, capture_stopped_profile, require_upgrade_pair
 from .android_emulator import _app_identity
@@ -117,6 +117,13 @@ def _prepare(command, shell, api, abi, evidence):
     evidence["guestEgress"] = "non-loopback-ipv4-and-ipv6-blocked"
     shell("input", "keyevent", "KEYCODE_WAKEUP")
     shell("wm", "dismiss-keyguard")
+    if api == 37:
+        # This disposable 16 KiB image loses its input transport during long
+        # scroll sequences. Fit the launcher and service controls in one view.
+        shell("wm", "density", "240")
+        if not re.search(r"(?m)^Override density: 240$", shell("wm", "density")):
+            raise RuntimeError("Signed guest did not apply the test display density")
+        evidence["guestDensityDpi"] = 240
 
 
 def _installed(shell, package, abi):
@@ -179,12 +186,39 @@ def _webui(base, key, capture):
             browser.close()
 
 
-def _failure(ui, phase, error):
+def _loader_status(shell, uid):
+    """Only classify this guest app's library load. Discard all linker text."""
+    if type(uid) is not int or not 10000 <= uid < 100000:
+        return "unavailable"
+    messages = _diagnostic_read(shell, "logcat", "-b", "main", "-d", "--uid=" + str(uid),
+                                "-t", "80", "-s", "nativeloader:V", "linker:V", "ndk_translation:V")
+    if not messages:
+        return "unavailable"
+    for line in reversed(messages.splitlines()):
+        if "libemulebb_android.so" not in line:
+            continue
+        for phrase, category in (
+            ("cannot locate symbol", "missing-symbol"),
+            ("not accessible for the namespace", "namespace"),
+            ("wrong ELF class", "elf-class"),
+            ("is for EM_", "architecture"),
+            ("not found", "missing-library"),
+            ("dlopen failed", "load-failed"),
+            (": ok", "loaded"),
+        ):
+            if phrase in line:
+                return category
+    return "unclassified"
+
+
+def _failure(ui, phase, error, uid=None):
     """Reuse the production harness's closed classifications. Keep arbitrary UI and error text in memory."""
     failure = _lifecycle_failure(error, phase, {})
     if failure["code"] in {"device-locked", "app-not-visible"}:
         failure["visibility"] = _initial_visibility_facts(ui.shell)
-    if phase.endswith(("-running", "-stop")):
+    if phase.endswith("-credential") and uid is not None:
+        failure["nativeLoader"] = _loader_status(ui.shell, uid)
+    if phase.endswith(("-credential", "-running", "-stop")):
         network = getattr(ui, "setup_observation", {}).get("networkWait", {})
         state = network.get("state")
         if state in {"waiting", "not-waiting", "unavailable"}:
@@ -243,7 +277,9 @@ def _exercise(command, args, candidate, baseline, evidence):
             ui.wait_state("Stopped")
             evidence["phase"] = stage + "-credential"
             generated = ui.find("api_key", enabled=True).get("text", "")
-            if not re.fullmatch("[!-~]{32,}", generated) or key is not None and generated != key:
+            if not re.fullmatch("[!-~]{32,}", generated):
+                raise RuntimeError("APK UI must expose a valid generated API key")
+            if key is not None and generated != key:
                 raise RuntimeError("Generated bootstrap authentication changed during upgrade")
             key = generated
             evidence["phase"] = stage + "-start"
@@ -296,7 +332,7 @@ def _exercise(command, args, candidate, baseline, evidence):
                     evidence.update(sameUid=True, sameProfile=True, sameSettings=True, sameBootstrapKey=True)
                 prior_state = state
     except Exception as error:
-        evidence["failure"] = _failure(ui, evidence["phase"], error)
+        evidence["failure"] = _failure(ui, evidence["phase"], error, uid)
         raise
     finally:
         try:
