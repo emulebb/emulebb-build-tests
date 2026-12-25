@@ -4101,6 +4101,65 @@ def test_add_download_captures_allocated_job_id_from_current_response(monkeypatc
                     "link": "ed2k://|file|a|1|" + file_hash + "|/"}, "intent": "started"})]
 
 
+@pytest.mark.parametrize("saturate", [False, True])
+def test_add_download_records_bounded_retries_for_uncommitted_capacity_refusal(monkeypatch, saturate):
+    module = load_suite_module()
+    file_hash = "a1" * 16
+    calls, sleeps = [], []
+
+    def request(_base, path, **kwargs):
+        calls.append((path, kwargs["json_body"]))
+        if saturate or len(calls) <= 2:
+            return {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {}}}}
+        return {"status": 201, "raw_json": {"data": {"id": "42", "hash": file_hash}, "meta": {"apiVersion": "v1"}}}
+
+    monkeypatch.setattr(module.rest_smoke, "http_request", request)
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+
+    def submit():
+        return module.add_download("http://127.0.0.1:4711", "key", "ed2k://|file|a|1|" + file_hash + "|/",
+                                   file_hash, intent="stopped")
+
+    if saturate:
+        with pytest.raises(AssertionError, match="PERSISTENCE_BUSY"):
+            submit()
+        assert len(calls) == 5 and sleeps == [0.25, 0.5, 1.0, 2.0]
+    else:
+        result = submit()
+        assert len(calls) == 3 and sleeps == [0.25, 0.5]
+        assert result["jobId"] == "42"
+        assert result["busyRetries"] == [
+            {"status": 503, "code": "PERSISTENCE_BUSY", "retryAfterSeconds": delay} for delay in sleeps
+        ]
+    assert calls == [calls[0]] * len(calls)
+    assert calls[0][1]["intent"] == "stopped"
+
+
+@pytest.mark.parametrize("response", [
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {"committed": True}}}},
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY"}}},
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_CLOSING", "details": {}}}},
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_UNAVAILABLE", "details": {}}}},
+    {"status": 500, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {}}}},
+    TimeoutError("lost response"),
+])
+def test_add_download_never_replays_an_ambiguous_or_terminal_result(monkeypatch, response):
+    module = load_suite_module()
+    calls = []
+
+    def request(*args, **kwargs):
+        calls.append(args)
+        if isinstance(response, TimeoutError):
+            raise response
+        return response
+
+    monkeypatch.setattr(module.rest_smoke, "http_request", request)
+    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(TimeoutError if isinstance(response, TimeoutError) else AssertionError):
+        module.add_download("http://127.0.0.1:4711", "key", "link", "a1" * 16)
+    assert len(calls) == 1
+
+
 def test_rust_source_wait_uses_captured_job_id_and_paged_source_rows(monkeypatch):
     module = load_suite_module()
     file_hash = module.SERVER_SOURCE_FILE_HASH.hex()

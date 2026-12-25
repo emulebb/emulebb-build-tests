@@ -3001,21 +3001,40 @@ def add_transfer(
 def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
                  intent: str = "started") -> dict[str, object]:
     """Admit one Rust job and retain the allocated ID returned by the daemon."""
-    result = rest_smoke.http_request(
-        base_url, "/api/v1/downloads", method="POST", api_key=api_key,
-        json_body={"source": {"type": "ed2k-link", "link": link}, "intent": intent},
-        request_timeout_seconds=30.0,
-    )
-    status = result.get("status")
-    if status not in (200, 201):
-        raise AssertionError(rest_smoke.compact_http_result(result))
+    # Same bounded backoff as release smoke. Retry only an unambiguous
+    # refusal before creation. A lost reply can mean the job already exists.
+    retry_delays = (0.25, 0.5, 1.0, 2.0)
+    refusals = []
+    for attempt in range(len(retry_delays) + 1):
+        result = rest_smoke.http_request(
+            base_url, "/api/v1/downloads", method="POST", api_key=api_key,
+            json_body={"source": {"type": "ed2k-link", "link": link}, "intent": intent},
+            request_timeout_seconds=30.0,
+        )
+        status = result.get("status")
+        if status in (200, 201):
+            break
+        raw = result.get("raw_json")
+        error = raw.get("error") if isinstance(raw, dict) else None
+        if (
+            status != 503 or not isinstance(error, dict)
+            or error.get("code") != "PERSISTENCE_BUSY" or error.get("details") != {}
+            or attempt == len(retry_delays)
+        ):
+            raise AssertionError({"response": rest_smoke.compact_http_result(result), "busyRetries": refusals})
+        delay = retry_delays[attempt]
+        refusals.append({"status": status, "code": error["code"], "retryAfterSeconds": delay})
+        time.sleep(delay)
     item = response_payload(result, status)
     job_id = item.get("id") if isinstance(item, dict) else None
     if (not isinstance(job_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", job_id)
             or int(job_id) > 9223372036854775807
             or item.get("hash") != expected_hash.lower()):
         raise AssertionError(rest_smoke.compact_http_result(result))
-    return {"response": rest_smoke.compact_http_result(result), "item": item, "jobId": job_id}
+    return {
+        "response": rest_smoke.compact_http_result(result), "item": item, "jobId": job_id,
+        "busyRetries": refusals,
+    }
 
 
 def wait_for_download(base_url: str, api_key: str, *, download_id: str,
