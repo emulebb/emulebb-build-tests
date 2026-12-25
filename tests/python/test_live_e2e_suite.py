@@ -1617,6 +1617,22 @@ def test_native_kad_pairs_cover_both_ed2k_preferences(tmp_path: Path, peer: str,
         assert "--amule-revision" not in command
 
 
+@pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
+def test_native_peer_listener_uses_only_the_owned_server_and_selected_client(tmp_path: Path, peer, identity):
+    spec = suite_spec("native-ed2k-listener-" + peer)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.10", amule_revision="c" * 40,
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert option_values(command, "--client2-identity") == [identity]
+    assert option_values(command, "--transfer-scenario") == ["native-peer-listener"]
+    assert option_values(command, "--amule-revision") == (["c" * 40] if peer == "amule" else [])
+    assert "--ed2k-server-exe" not in command
+
+
 @pytest.mark.parametrize("kind", [
     "disabled", "optional", "required", "disabled-required", "missing-address", "required-missing-address",
     "disabled-missing-address", "disabled-required-missing-address", "peer-disabled", "peer-disabled-missing-address",

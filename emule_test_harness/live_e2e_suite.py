@@ -251,6 +251,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         *NATIVE_DIRECT_CALLBACK_SUITES,
         *NATIVE_QUEUED_CALLBACK_SUITES,
         "native-kad-ingress-admission",
+        "native-ed2k-listener-stock",
+        "native-ed2k-listener-amule",
         "native-ed2k-secure-ident-stock",
         "native-ed2k-secure-ident-amule",
         "native-download-slot-recycle",
@@ -443,6 +445,20 @@ SUITE_SPECS = (
     SuiteSpec(
         name="local-kad-mixed-client-swarm",
         script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-listener-stock",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-listener-amule",
+        script_name="deterministic-two-client-transfer.py",
         category="protocol",
         network_scope="lan",
         default_enabled=False,
@@ -1500,7 +1516,7 @@ def build_suite_command(
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation"}
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
-        or spec.name == "native-ed2k-secure-ident-amule"
+        or spec.name in {"native-ed2k-secure-ident-amule", "native-ed2k-listener-amule"}
     ):
         command.extend(["--amule-revision", amule_revision])
     native_matrix_selection = multi_client_native_sx2 or multi_client_native_size_boundary
@@ -1531,6 +1547,9 @@ def build_suite_command(
             "--protocol-case", "plain-server-plain-clients",
             "--transfer-scenario", "buddy-callback",
         ])
+    if spec.name in {"native-ed2k-listener-stock", "native-ed2k-listener-amule"}:
+        identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
+        command.extend(["--client2-identity", identity, "--transfer-scenario", "native-peer-listener"])
     if spec.name in {"native-ed2k-secure-ident-stock", "native-ed2k-secure-ident-amule"}:
         identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
         command.extend([

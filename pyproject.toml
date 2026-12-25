@@ -65,6 +65,15 @@ testpaths = [
     "test_radarr_sonarr_emulebb_live.py",
     "test_rust_ed2k_server.py",
 ]
+"emule_test_harness/live_e2e_suite.py" = [
+    "test_campaign_scenarios.py",
+    "test_live_bind_policy_static.py",
+    "test_run_live_e2e_suite_script.py",
+    "test_scenario_matrix.py",
+    "test_test_inventory.py",
+    "test_windows_vm_host.py",
+    "test_windows_vm_profile_smoke.py",
+]
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
@@ -76,6 +85,9 @@ testpaths = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_rotation.py",
+]
+"emule_test_harness/native_peer_listener.py" = [
+    "test_deterministic_two_client_transfer.py",
 ]
 "emule_test_harness/netbsd_guest_boot.py" = [
     "test_bsd_install_media.py",

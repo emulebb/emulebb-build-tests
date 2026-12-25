@@ -258,9 +258,10 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
     ))
 
 
-def test_native_smart_id_rejects_managed_server_and_manual_bind_options() -> None:
+@pytest.mark.parametrize("scenario", ["native-smart-id", "native-peer-listener"])
+def test_native_peer_cases_reject_managed_server_and_manual_bind_options(scenario: str) -> None:
     module = load_suite_module()
-    base = ["--lan-bind-addr", "127.0.0.1", "--transfer-scenario", module.NATIVE_SMART_ID]
+    base = ["--lan-bind-addr", "127.0.0.1", "--transfer-scenario", scenario]
     with pytest.raises(ValueError, match="separate stock eMule or aMule"):
         module.validate_args(module.parse_args(base))
     for override in ("--p2p-bind-interface-address", "--ed2k-server-connect-address", "--ed2k-server-exe"):

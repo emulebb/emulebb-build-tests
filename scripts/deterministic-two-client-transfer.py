@@ -109,6 +109,7 @@ SERVER_CALLBACK_REPLY = "server-callback-reply"
 NATIVE_SX2_CALLBACK = "native-sx2-callback"
 NATIVE_SERVER_SIZE_BOUNDARY = "native-server-size-boundary"
 NATIVE_SMART_ID = "native-smart-id"
+NATIVE_PEER_LISTENER = "native-peer-listener"
 NATIVE_SX2_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
 DIRECT_CALLBACK = "direct-callback"
 BUDDY_CALLBACK = "buddy-callback"
@@ -185,6 +186,7 @@ TRANSFER_SCENARIOS = (
     NATIVE_SX2_CALLBACK,
     NATIVE_SERVER_SIZE_BOUNDARY,
     NATIVE_SMART_ID,
+    NATIVE_PEER_LISTENER,
     DIRECT_CALLBACK,
     BUDDY_CALLBACK,
     RELAYED_REASK,
@@ -355,16 +357,16 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.verify_download_slot_recycle and args.client2_identity != "stock_emule":
         raise ValueError("Download slot recycle comparison requires the stock eMule adapter")
 
-    if args.transfer_scenario in {NATIVE_SX2_CALLBACK, NATIVE_SERVER_SIZE_BOUNDARY, NATIVE_SMART_ID} and (
+    if args.transfer_scenario in {NATIVE_SX2_CALLBACK, NATIVE_SERVER_SIZE_BOUNDARY, NATIVE_SMART_ID, NATIVE_PEER_LISTENER} and (
         args.client2_identity not in {"stock_emule", "amule"} or args.verify_source_lifecycle
     ):
         raise ValueError("The selected native protocol case requires a separate stock eMule or aMule profile.")
 
-    if args.transfer_scenario == NATIVE_SMART_ID and (
+    if args.transfer_scenario in {NATIVE_SMART_ID, NATIVE_PEER_LISTENER} and (
         args.p2p_bind_interface_name or args.p2p_bind_interface_address or args.ed2k_server_connect_address
         or args.ed2k_server_exe or args.ed2k_server_repo
     ):
-        raise ValueError("Native Smart ID owns the isolated test address and scripted server endpoints.")
+        raise ValueError("The native fixture owns the isolated test address and scripted server endpoints.")
 
     browse_bucket_counts = (args.native_browse_buckets, args.native_reverse_browse_buckets)
     if args.verify_disconnected_peer_browse and (not args.verify_peer_browse or any(browse_bucket_counts)):
@@ -4681,6 +4683,13 @@ def main(argv: list[str] | None = None) -> int:
     current_phase = "initializing"
 
     try:
+        if args.transfer_scenario == NATIVE_PEER_LISTENER:
+            from emule_test_harness import native_peer_listener
+
+            current_phase = "native_peer_listener"
+            native_peer_listener.observe(sys.modules[__name__], paths, args, profile_seed_dir, report["checks"])
+            report["status"] = "passed"
+            return 0
         if args.transfer_scenario == NATIVE_SMART_ID:
             current_phase = "native_smart_id"
             test_high_id_pool, test_high_id_address, _ = provision_windows_high_id_address(amule_source_link=True)
