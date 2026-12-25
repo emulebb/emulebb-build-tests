@@ -305,11 +305,8 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         build,
     )
     monkeypatch.setattr(module, "get_workspace_output_root", lambda: output_root)
-    monkeypatch.setattr(
-        module.converged_live_wire,
-        "resolve_rust_diagnostics_exe",
-        lambda _root: rust_exe,
-    )
+    runtime = {"source": {"revision": "1" * 40}, "receipt": "verified stage"}
+    monkeypatch.setattr(module.rust_client, "resolve_diagnostics_executable", lambda repo, root: (rust_exe, runtime))
     monkeypatch.setattr(
         module.rust_ed2k, "resolve_server_exe", lambda _override: server_exe
     )
@@ -346,11 +343,17 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         "sourceClean": True,
     }
     assert result.report["rustDiagnostics"]["build"]["sourceRevision"] == "1" * 40
+    assert result.report["rustDiagnostics"]["receipt"] == runtime["receipt"]
     assert result.report["mfcDiagnostics"]["build"]["sourceRevision"] == "2" * 40
     assert result.report["ed2kServer"]["build"]["sourceRevision"] == "3" * 40
     assert result.report["ed2kServer"]["sourceBuild"] == server_receipt
 
     calls.clear()
+    runtime["source"]["revision"] = "2" * 40
+    with pytest.raises(RuntimeError, match="must match the campaign build"):
+        module.prepare_authoritative_builds(paths)
+    calls.clear()
+    runtime["source"]["revision"] = "1" * 40
     server_receipt["sourceRevision"] = "7" * 40
     with pytest.raises(RuntimeError, match="official upstream tip and campaign Builder"):
         module.prepare_authoritative_builds(paths)
@@ -362,7 +365,7 @@ def test_every_campaign_rust_process_uses_the_authoritative_diagnostics_binary()
     module = _load_module()
     source = inspect.getsource(module.start_rust)
 
-    assert "resolve_rust_diagnostics_exe" in source
+    assert "rust_client.resolve_diagnostics_executable(repo," in source
     assert "resolve_rust_regular_exe" not in source
     assert "rust_client.local_packet_diagnostics_env(packet_dir)" in source
     assert "env=env" in source

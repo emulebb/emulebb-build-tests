@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -30,7 +29,8 @@ from emule_test_harness import kad_nodes  # noqa: E402
 from emule_test_harness import rust_upload_soak  # noqa: E402
 from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
 from emule_test_harness.script_modules import load_script_module  # noqa: E402
-from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_manifest_repo  # noqa: E402
+from emule_test_harness.multi_client import CLIENT_IDENTITIES  # noqa: E402
+from emule_test_harness.workspace_layout import resolve_selected_workspace_repo  # noqa: E402
 
 
 harness_cli_common = load_script_module("harness_cli_common", "harness-cli-common.py")
@@ -595,23 +595,7 @@ def local_kad_exchange_evidence(
     return {key: counts[key] for key in sorted(required)} if required.issubset(counts) else None
 
 
-def wait_for_rust_rest(
-    base_url: str,
-    process: subprocess.Popen[str],
-    output_path: Path,
-    api_key: str,
-    timeout_seconds: float,
-) -> dict[str, object]:
-    def resolve():
-        if process.poll() is not None:
-            raise RuntimeError(f"emulebb-rust exited early with code {process.returncode}: {output_path.read_text(encoding='utf-8', errors='replace')[-2000:]}")
-        try:
-            payload = request_json(base_url, "GET", "/api/v1/app", api_key)
-        except (OSError, RuntimeError):
-            return None
-        return payload
-
-    return live_common.wait_for(resolve, timeout_seconds, 0.5, "emulebb-rust REST ready")
+wait_for_rust_rest = rust_local_ed2k.wait_for_rest_ready
 
 
 def wait_for_rust_ed2k_connected(base_url: str, api_key: str, timeout_seconds: float) -> dict[str, object]:
@@ -1407,6 +1391,7 @@ def recycle_rust_publisher(
     process: subprocess.Popen[str],
     executable: Path,
     profile_dir: Path,
+    env: dict[str, str],
     output_path: Path,
     base_url: str,
     api_key: str,
@@ -1461,6 +1446,7 @@ def recycle_rust_publisher(
         executable,
         profile_dir,
         output_path,
+        env=env,
     )
     try:
         rest_ready = wait_for_rust_rest(
@@ -1632,9 +1618,17 @@ def main(argv: list[str] | None = None) -> int:
         }
         report["rust_kad_enabled"] = bool(args.rust_kad_enabled)
 
-        rust_repo = resolve_manifest_repo(paths.workspace_root, "emulebb_rust")
+        current_phase = "verify_rust_runtime"
+        rust_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
         if not (rust_repo / "Cargo.toml").is_file():
             raise RuntimeError(f"emulebb-rust repo is missing Cargo.toml: {rust_repo}")
+        rust_exe, identity = rust_client.resolve_diagnostics_executable(rust_repo, get_workspace_output_root())
+        report["checks"]["rust_runtime"] = {
+            "path": str(rust_exe),
+            "sha256": dtt.file_sha256(rust_exe),
+            "source": str(rust_repo),
+            **({"sourceRevision": identity["source"]["revision"], "receipt": identity["receipt"]} if identity else {}),
+        }
 
         server_dir = paths.source_artifacts_dir / "ed2k-server"
         current_phase = "start_ed2k_server"
@@ -1696,22 +1690,12 @@ def main(argv: list[str] | None = None) -> int:
         report["checks"]["rust_local_discovery"] = rust_metadata.read_discovery_snapshot(
             rust_repo, rust_profile / rust_metadata.RUST_PROFILE_METADATA_FILE)
         current_phase = "launch_rust"
-        os.environ["RUST_LOG"] = "info,emulebb_core=debug,emulebb_kad_net=debug,emulebb_kad_dht=debug"
-        output_root = get_workspace_output_root()
-        rust_exe = (
-            converged_live_wire.resolve_rust_diagnostics_exe(output_root)
-            if args.diagnostics else converged_live_wire.resolve_rust_regular_exe(output_root)
-        )
-        if args.diagnostics:
-            # Capture Rust's unified diagnostic segments for upload-path parity.
-            # The MFC diagnostics executable writes its unified segments under
-            # the isolated profile log directory.
-            rust_packet_dir = paths.source_artifacts_dir / "rust-packet-dump"
-            rust_packet_dir.mkdir(parents=True, exist_ok=True)
-            os.environ["EMULEBB_RUST_LOG_DIR"] = str(rust_packet_dir)
-            report["rust_packet_dump_dir"] = str(rust_packet_dir)
+        rust_packet_dir = paths.source_artifacts_dir / "rust-packet-dump"
+        env = rust_client.local_packet_diagnostics_env(rust_packet_dir)
+        env["RUST_LOG"] = "info,emulebb_core=debug,emulebb_kad_net=debug,emulebb_kad_dht=debug"
+        report["rust_packet_dump_dir"] = str(rust_packet_dir)
         rust_process = rust_client.start_rust_client_executable(
-            rust_exe, rust_profile, paths.source_artifacts_dir / "rust.out"
+            rust_exe, rust_profile, paths.source_artifacts_dir / "rust.out", env=env,
         )
         rust_base_url = f"http://{args.lan_bind_addr}:{rust_rest_port}"
         report["checks"]["rust_rest_ready"] = wait_for_rust_rest(
@@ -1762,6 +1746,7 @@ def main(argv: list[str] | None = None) -> int:
             rust_process, lifecycle = recycle_rust_publisher(
                 process=rust_process,
                 executable=rust_exe,
+                env=env,
                 profile_dir=rust_profile,
                 output_path=paths.source_artifacts_dir / "rust.out",
                 base_url=rust_base_url,

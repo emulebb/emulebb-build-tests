@@ -18,6 +18,35 @@ from emule_test_harness.kad_nodes import BootstrapContact
 from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
 
 
+def test_diagnostics_selection_cannot_fall_back_to_an_existing_shared_stage(tmp_path, monkeypatch):
+    from emule_test_harness import converged_live_wire, multi_client
+
+    canonical = tmp_path / "repos" / "emulebb-rust"
+    source = tmp_path / "workspaces" / "agents" / "test" / "emulebb-rust"
+    output = tmp_path / "output"
+    shared = output.joinpath(*converged_live_wire.RUST_DIAGNOSTICS_EXE_STAGED_PARTS)
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(b"old build")
+    identity = {"executable": str(output / "owned" / "diagnostics.exe")}
+    monkeypatch.setattr(rust_client, "get_required_emule_workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(multi_client, "resolve_manifest_repo", lambda root, key: canonical)
+    assert rust_client.resolve_diagnostics_executable(canonical, output) == (shared, None)
+
+    def verify(repo, root, *, diagnostics):
+        assert (repo, root, diagnostics) == (source, output, True)
+        return identity
+
+    monkeypatch.setattr(rust_client, "verified_runtime_stage", verify)
+    assert rust_client.resolve_diagnostics_executable(source, output) == (Path(identity["executable"]), identity)
+
+    def stale(*args, **kwargs):
+        raise RuntimeError("stale stage")
+
+    monkeypatch.setattr(rust_client, "verified_runtime_stage", stale)
+    with pytest.raises(RuntimeError, match="stale stage"):
+        rust_client.resolve_diagnostics_executable(source, output)
+
+
 def test_container_setup_uses_offline_settings_before_publishing_fixture_ownership() -> None:
     value = "sample name; $(sample) 'quoted'"
     script = rust_client.container_profile_setup_script({"network.nickname": value}, uid=1234, gid=1235)
@@ -1065,7 +1094,9 @@ def test_start_rust_client_executable_append_keeps_restart_log(
     output_path.write_text("first run\n", encoding="utf-8")
     monkeypatch.setattr(rust_client.subprocess, "Popen", fake_popen)
 
-    rust_client.start_rust_client_executable_append(executable, tmp_path / "profile", output_path)
+    env = rust_client.local_packet_diagnostics_env(tmp_path / "diagnostics")
+    rust_client.start_rust_client_executable_append(executable, tmp_path / "profile", output_path, env=env)
+    assert calls[0]["env"]["EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN"] == "1"
 
     assert calls[0]["command"] == [str(executable), "--profile", str(tmp_path / "profile")]
     assert calls[0]["stdout"].mode == "a"

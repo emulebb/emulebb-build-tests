@@ -300,7 +300,7 @@ def test_recycle_rust_publisher_proves_withdrawal_and_republication(monkeypatch,
     monkeypatch.setattr(
         module.rust_client,
         "start_rust_client_executable_append",
-        lambda executable, profile, output: calls.append(("launch", executable, profile, output)) or new_process,
+        lambda executable, profile, output, *, env: calls.append(("launch", executable, profile, output, env)) or new_process,
     )
     monkeypatch.setattr(
         module,
@@ -315,9 +315,11 @@ def test_recycle_rust_publisher_proves_withdrawal_and_republication(monkeypatch,
         or {"stats": {"ed2kConnected": True}},
     )
 
+    env = module.rust_client.local_packet_diagnostics_env(tmp_path / "diagnostics")
     relaunched, report = module.recycle_rust_publisher(
         process=old_process,
         executable=tmp_path / "emulebb-rust.exe",
+        env=env,
         profile_dir=tmp_path / "profile",
         output_path=tmp_path / "rust.out",
         base_url="http://192.0.2.10:4711",
@@ -332,6 +334,7 @@ def test_recycle_rust_publisher_proves_withdrawal_and_republication(monkeypatch,
         publish_timeout_seconds=40.0,
     )
 
+    assert calls[7][-1] == env
     assert relaunched is new_process
     assert report["required_by_adapter"] is False
     assert report["withdrawn"]["client"]["absent"] is True
@@ -1587,8 +1590,9 @@ def test_rust_emulebb_manifest_metadata_accepts_empty_single_part_hashsets(tmp_p
     assert metadata["aichHashsetCount"] == 0
 
 
+@pytest.mark.parametrize("stale", [False, True])
 def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, stale: bool
 ) -> None:
     module = load_suite_module()
     workspace = tmp_path / "workspace"
@@ -1611,7 +1615,18 @@ def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
     monkeypatch.setattr(module.harness_cli_common, "publish_run_artifacts", lambda _paths: None)
     monkeypatch.setattr(module.harness_cli_common, "publish_latest_report", lambda _paths: None)
     monkeypatch.setattr(module.harness_cli_common, "cleanup_source_artifacts", lambda _paths: None)
-    monkeypatch.setattr(module, "resolve_manifest_repo", lambda _workspace, key: rust_repo if key == "emulebb_rust" else tmp_path / key)
+    executable = tmp_path / "selected.exe"
+    executable.write_bytes(b"current")
+
+    def select(repo, output):
+        assert repo == rust_repo and output == tmp_path
+        if stale:
+            raise RuntimeError("stale stage")
+        return executable, {"source": {"revision": "3" * 40}, "receipt": "selected receipt"}
+
+    monkeypatch.setattr(module, "resolve_selected_workspace_repo", lambda caller, name: rust_repo)
+    monkeypatch.setattr(module, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(module.rust_client, "resolve_diagnostics_executable", select)
     monkeypatch.setattr(
         module.dtt,
         "choose_distinct_ports",
@@ -1663,6 +1678,15 @@ def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
     )
 
     assert exit_code == 1
+    if stale:
+        assert calls["report"]["current_phase"] == "verify_rust_runtime"
+        assert calls["report"]["error"]["message"] == "stale stage"
+        assert "ed2k_launch" not in calls and "rust_profile" not in calls
+        return
+    runtime = calls["report"]["checks"]["rust_runtime"]
+    assert runtime["sourceRevision"] == "3" * 40
+    assert runtime["path"] == str(executable)
+    assert calls["rust_profile"]["rust_repo"] == rust_repo
     assert calls["ed2k_launch"]["admin_address"] == "192.0.2.10"
     assert calls["ed2k_launch"]["ed2k_address"] == "198.51.100.20"
     assert calls["stopped"] == [server_process]

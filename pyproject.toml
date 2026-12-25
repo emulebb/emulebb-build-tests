@@ -55,7 +55,14 @@ testpaths = [
     "test_bounded_process_output.py",
     "test_persisted_soak_controller.py",
 ]
+"emule_test_harness/rust_client.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_reask_cross_client.py",
+]
 "emule_test_harness/rust_local_ed2k.py" = [
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_reask_cross_client.py",
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",
 ]

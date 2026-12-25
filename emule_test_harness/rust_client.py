@@ -95,6 +95,19 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
     return data
 
 
+def resolve_diagnostics_executable(rust_repo: Path, output_root: Path) -> tuple[Path, dict | None]:
+    """Pair the selected source with its own executable before starting any test peer."""
+    from . import converged_live_wire
+    from .multi_client import resolve_manifest_repo
+
+    canonical = resolve_manifest_repo(get_required_emule_workspace_root(), "emulebb_rust")
+    if rust_repo.resolve() == canonical:
+        return converged_live_wire.resolve_rust_diagnostics_exe(output_root), None
+    # A missing, stale or wrong-flavor registered build must stop the test.
+    identity = verified_runtime_stage(rust_repo, output_root, diagnostics=True)
+    return Path(identity["executable"]), identity
+
+
 def write_private_text(path: Path, contents: str) -> None:
     """Restrict access to the credential file before writing its contents."""
 
@@ -291,6 +304,8 @@ def start_rust_client_executable_append(
     executable: Path,
     profile_dir: Path,
     output_path: Path,
+    *,
+    env: dict[str, str] | None = None,
 ) -> subprocess.Popen[str]:
     """Restarts a staged `emulebb-rust` executable while preserving its harness log."""
 
@@ -298,7 +313,7 @@ def start_rust_client_executable_append(
         raise RuntimeError(f"eMuleBB Rust executable was not found at '{executable}'.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_handle = output_path.open("a", encoding="utf-8")
-    return start_rust_client_executable_with_output(executable, profile_dir, output_handle)
+    return start_rust_client_executable_with_output(executable, profile_dir, output_handle, env=env)
 
 
 def spawn_rust_daemon(

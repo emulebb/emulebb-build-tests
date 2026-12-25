@@ -2208,7 +2208,7 @@ def test_deterministic_transfer_uses_canonical_server_facade() -> None:
     assert script_text.count("p2p_bind_addr=native_target_bind_address or p2p_address") == 1
     assert "'network.p2p.bindIp': p2p_address" in script_text
     assert "rust_client.start_rust_client_executable(" in script_text
-    assert "converged_live_wire.resolve_rust_diagnostics_exe(" in script_text
+    assert "rust_client.resolve_diagnostics_executable(rust_repo," in script_text
     assert "converged_live_wire.resolve_rust_regular_exe(" not in script_text
     assert (
         "transfer_diagnostic_evidence.require_transfer_diagnostic_evidence("

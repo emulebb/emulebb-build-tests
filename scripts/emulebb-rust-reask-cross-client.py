@@ -821,9 +821,9 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
         label="ed2k-server dependency",
     )
 
-    rust_exe = converged_live_wire.resolve_rust_diagnostics_exe(
-        get_workspace_output_root()
-    )
+    rust_exe, runtime = rust_client.resolve_diagnostics_executable(rust_repo, get_workspace_output_root())
+    if runtime and runtime["source"]["revision"] != rust_build["sourceRevision"]:
+        raise RuntimeError("The Rust diagnostics stage must match the campaign build")
     mfc_exe = paths.app_exe.resolve()
     server_exe = rust_ed2k.resolve_server_exe(None)
     for label, executable in (
@@ -858,6 +858,7 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
                 "path": str(rust_exe),
                 "sha256": dtt.file_sha256(rust_exe),
                 "build": rust_build,
+                **({"receipt": runtime["receipt"]} if runtime else {}),
             },
             "mfcDiagnostics": {
                 "path": str(mfc_exe),
@@ -923,9 +924,7 @@ def start_rust(
         },
     )
     out_path = paths.source_artifacts_dir / f"rust-{label}.out"
-    executable = converged_live_wire.resolve_rust_diagnostics_exe(
-        get_workspace_output_root()
-    )
+    executable, _ = rust_client.resolve_diagnostics_executable(repo, get_workspace_output_root())
     packet_dir = paths.source_artifacts_dir / f"rust-{label}-packet-dump"
     env = rust_client.local_packet_diagnostics_env(packet_dir)
     env["RUST_LOG"] = RUST_LOG

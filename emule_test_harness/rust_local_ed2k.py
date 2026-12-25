@@ -251,6 +251,7 @@ def wait_for_rest_ready(
         timeout_seconds=timeout_seconds,
         interval_seconds=0.5,
         description="emulebb-rust REST ready",
+        retry_exceptions=(),  # The probe handles connection errors. Process exit is terminal.
     )
 
 
