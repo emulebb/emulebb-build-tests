@@ -418,6 +418,27 @@ def start_rust_client_with_output(
     )
 
 
+def shutdown_via_rest(
+    process: subprocess.Popen[str], base_url: str, api_key: str, *, request_json,
+) -> tuple[dict[str, object], int]:
+    """Require the daemon to flush and exit before reading the last log segment."""
+    shutdown_request = request_json(
+        base_url,
+        "POST",
+        "/api/v1/app/shutdown",
+        api_key,
+        {"confirmShutdown": True},
+    )
+    try:
+        shutdown_return_code = process.wait(timeout=30.0)
+    except subprocess.TimeoutExpired as exc:
+        stop_process_tree(process)
+        raise RuntimeError("eMuleBB Rust did not exit after REST shutdown.") from exc
+    if shutdown_return_code != 0:
+        raise RuntimeError(f"eMuleBB Rust exited {shutdown_return_code} after REST shutdown.")
+    return shutdown_request, shutdown_return_code
+
+
 def stop_process_tree(process: subprocess.Popen | None, *, timeout_seconds: float = 10.0) -> None:
     """Stops a launched process and its children."""
 

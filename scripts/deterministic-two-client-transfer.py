@@ -7310,6 +7310,12 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.verify_rust_wire_identity,
                 build_version=version[1],
             )
+        if args.verify_queued_grant:
+            current_phase = "native_transfer_shutdown"
+            _, code = rust_client.shutdown_via_rest(
+                client1_process, base_url, args.api_key, request_json=rust_local_ed2k.request_json,
+            )
+            report["checks"]["client1_shutdown"] = {"returnCode": code}
         report["status"] = "passed"
         return 0
     except Exception as exc:

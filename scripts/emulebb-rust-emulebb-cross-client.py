@@ -1440,22 +1440,7 @@ def verify_rust_same_session_republish(
 def shutdown_rust_client(
     process: subprocess.Popen[str], base_url: str, api_key: str,
 ) -> tuple[dict[str, object], int]:
-    """Require the daemon to flush and exit before reading the last log segment."""
-    shutdown_request = request_json(
-        base_url,
-        "POST",
-        "/api/v1/app/shutdown",
-        api_key,
-        {"confirmShutdown": True},
-    )
-    try:
-        shutdown_return_code = process.wait(timeout=30.0)
-    except subprocess.TimeoutExpired as exc:
-        rust_client.stop_process_tree(process)
-        raise RuntimeError("eMuleBB Rust did not exit after REST shutdown.") from exc
-    if shutdown_return_code != 0:
-        raise RuntimeError(f"eMuleBB Rust exited {shutdown_return_code} after REST shutdown.")
-    return shutdown_request, shutdown_return_code
+    return rust_client.shutdown_via_rest(process, base_url, api_key, request_json=request_json)
 
 
 def recycle_rust_publisher(

@@ -18,6 +18,33 @@ from emule_test_harness.kad_nodes import BootstrapContact
 from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
 
 
+@pytest.mark.parametrize("outcome", [0, 1, "stuck"])
+def test_rest_shutdown_requires_success_and_reaps_a_stuck_child(monkeypatch, outcome):
+    from unittest.mock import Mock
+
+    child = Mock()
+    request = Mock(return_value={"ok": True})
+    fallback = Mock()
+    monkeypatch.setattr(rust_client, "stop_process_tree", fallback)
+    if outcome == "stuck":
+        child.wait.side_effect = subprocess.TimeoutExpired("emulebb-rust", 30)
+    else:
+        child.wait.return_value = outcome
+    args = (child, "http://127.0.0.1:4711", "key")
+    if outcome == 0:
+        assert rust_client.shutdown_via_rest(*args, request_json=request) == ({"ok": True}, 0)
+    else:
+        with pytest.raises(RuntimeError, match="did not exit" if outcome == "stuck" else "exited 1"):
+            rust_client.shutdown_via_rest(*args, request_json=request)
+    request.assert_called_once_with(args[1], "POST", "/api/v1/app/shutdown", "key", {"confirmShutdown": True})
+    child.wait.assert_called_once_with(timeout=30.0)
+    if outcome == "stuck":
+        fallback.assert_called_once_with(child)
+    else:
+        fallback.assert_not_called()
+
+
+
 def test_diagnostics_selection_cannot_fall_back_to_an_existing_shared_stage(tmp_path, monkeypatch):
     from emule_test_harness import converged_live_wire
 
