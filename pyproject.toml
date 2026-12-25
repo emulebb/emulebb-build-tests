@@ -48,6 +48,17 @@ testpaths = [
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
 ]
+"emule_test_harness/ed2k_server.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_ed2k_file_observer.py",
+    "test_ed2k_server.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_reask_cross_client.py",
+    "test_local_ed2k_chaos_mode.py",
+    "test_local_ed2k_search_soak.py",
+    "test_radarr_sonarr_emulebb_live.py",
+    "test_rust_ed2k_server.py",
+]
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
@@ -68,6 +79,10 @@ testpaths = [
     "test_deterministic_two_client_transfer.py",
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_emulebb_rust_reask_cross_client.py",
+]
+"emule_test_harness/rust_ed2k.py" = [
+    "test_ed2k_server.py",
+    "test_rust_ed2k_server.py",
 ]
 "emule_test_harness/rust_local_ed2k.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",

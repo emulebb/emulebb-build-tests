@@ -2479,45 +2479,6 @@ def test_rust_diagnostics_child_env_does_not_mutate_parent(
     assert os.environ[isolated] == "0"
 
 
-def test_wait_for_server_file_endpoint_reuses_shared_admin_polling(monkeypatch) -> None:
-    expected = {
-        "hash": "00112233445566778899AABBCCDDEEFF",
-        "name": "fixture.bin",
-        "endpoints": [{"host": "192.0.2.10", "port": 4662}],
-    }
-    calls: list[tuple[object, ...]] = []
-
-    class FakeControl:
-        @staticmethod
-        def wait_for_file_endpoint(*args: object) -> dict[str, object]:
-            calls.append(args)
-            return expected
-
-    monkeypatch.setattr(
-        ed2k_harness, "ed2k_server_control", lambda *_args: FakeControl()
-    )
-
-    row = ed2k_harness.wait_for_server_file_endpoint(
-        "http://192.0.2.10:8080",
-        "secret",
-        "00112233445566778899aabbccddeeff",
-        "192.0.2.10",
-        4662,
-        1.0,
-    )
-
-    assert row["name"] == "fixture.bin"
-    assert calls == [
-        (
-            "00112233445566778899aabbccddeeff",
-            "192.0.2.10",
-            4662,
-            1.0,
-            "ED2K server file endpoint publication",
-        )
-    ]
-
-
 def test_parse_exported_ed2k_file_link() -> None:
     module = load_suite_module()
 

@@ -398,10 +398,8 @@ def main(argv: list[str] | None = None) -> int:
             args.server_connect_timeout_seconds,
         )
         report["checks"]["harness_server_file"] = ed2k_harness.wait_for_server_file(
-            admin_base_url,
-            args.api_key,
-            transfer_hash,
-            args.server_publish_timeout_seconds,
+            ed2k_server, transfer_hash, file_size=int(link_info["size"]),
+            timeout_seconds=args.server_publish_timeout_seconds,
         )
 
         current_phase = "launch_emulebb"

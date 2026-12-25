@@ -591,40 +591,6 @@ class RustEd2kAdminError(RuntimeError):
         super().__init__(f"Rust ED2K admin request failed: {path} status={status_code} body={body!r}")
 
 
-def normalize_file_response(payload: dict[str, Any]) -> dict[str, Any]:
-    """Normalizes the Rust exact-file response to the provider-neutral shape."""
-
-    native_sources = payload.get("sources")
-    endpoints: list[dict[str, Any]] = []
-    if isinstance(native_sources, list):
-        for source in native_sources:
-            if not isinstance(source, dict):
-                continue
-            endpoints.append(
-                {
-                    "host": str(source.get("ip") or ""),
-                    "port": int(source.get("port") or 0),
-                    "complete": bool(source.get("complete")),
-                    "user_hash": str(source.get("user_hash") or "").upper(),
-                }
-            )
-    source_count = payload.get("source_count")
-    complete_source_count = payload.get("complete_source_count")
-    return {
-        "hash": str(payload.get("hash") or "").upper(),
-        "name": str(payload.get("name") or ""),
-        "size": int(payload.get("size") or 0),
-        "sources": int(source_count) if source_count is not None else len(endpoints),
-        "complete_sources": (
-            int(complete_source_count)
-            if complete_source_count is not None
-            else sum(1 for endpoint in endpoints if endpoint["complete"])
-        ),
-        "endpoints": endpoints,
-        "sources_truncated": bool(payload.get("sources_truncated")),
-    }
-
-
 @dataclass(frozen=True)
 class RustEd2kServerControl:
     """Semantic control adapter over the Rust server's native admin API."""
@@ -646,17 +612,6 @@ class RustEd2kServerControl:
             normalized["client_name"] = str(row.get("nick") or "")
             clients.append(normalized)
         return clients
-
-    def get_file(self, file_hash: str) -> dict[str, Any] | None:
-        try:
-            payload = admin_request(self.admin_base_url, f"/api/files/{file_hash.upper()}")
-        except RustEd2kAdminError as exc:
-            if exc.status_code == 404:
-                return None
-            raise
-        if not isinstance(payload, dict):
-            raise RuntimeError(f"Rust ED2K file response was not an object: {payload!r}")
-        return normalize_file_response(payload)
 
     def wait_for_client(self, name_fragment: str, timeout_seconds: float) -> dict[str, Any]:
         observations: list[dict[str, object]] = []
@@ -748,91 +703,6 @@ class RustEd2kServerControl:
             1.0,
             f"ED2K client {name_fragment!r} shared-file publication",
         )
-
-    def wait_for_file(self, file_hash: str, timeout_seconds: float) -> dict[str, Any]:
-        observations: list[dict[str, object]] = []
-
-        def resolve():
-            row = self.get_file(file_hash)
-            if row is not None:
-                result = dict(row)
-                result["observations"] = observations
-                return result
-            observations.append({"observed_at": round(time.time(), 3), "indexed": False})
-            return None
-
-        return live_common.wait_for(resolve, timeout_seconds, 1.0, "ED2K server file publication")
-
-    def wait_for_file_endpoint(
-        self,
-        file_hash: str,
-        host: str,
-        port: int,
-        timeout_seconds: float,
-        description: str = "ED2K server file endpoint publication",
-    ) -> dict[str, Any]:
-        def resolve():
-            row = self.get_file(file_hash)
-            if row is None:
-                return None
-            endpoints = row.get("endpoints")
-            if not isinstance(endpoints, list):
-                return None
-            if any(
-                isinstance(endpoint, dict)
-                and endpoint.get("host") == host
-                and int(endpoint.get("port") or 0) == port
-                for endpoint in endpoints
-            ):
-                return row
-            return None
-
-        return live_common.wait_for(resolve, timeout_seconds, 1.0, description)
-
-    def wait_for_file_endpoint_absent(
-        self,
-        file_hash: str,
-        host: str,
-        port: int,
-        timeout_seconds: float,
-        description: str = "ED2K server file endpoint withdrawal",
-    ) -> dict[str, Any]:
-        """Waits until one exact published endpoint is absent from a file."""
-
-        observations: list[dict[str, object]] = []
-
-        def resolve():
-            row = self.get_file(file_hash)
-            if row is None:
-                observations.append(
-                    {
-                        "indexed": False,
-                        "endpoint_present": False,
-                        "observed_at": round(time.time(), 3),
-                    }
-                )
-                return {"absent": True, "file": None, "observations": observations}
-            endpoints = row.get("endpoints")
-            endpoint_rows = endpoints if isinstance(endpoints, list) else []
-            endpoint_present = any(
-                isinstance(endpoint, dict)
-                and endpoint.get("host") == host
-                and int(endpoint.get("port") or 0) == port
-                for endpoint in endpoint_rows
-            )
-            observations.append(
-                {
-                    "indexed": True,
-                    "endpoint_count": len(endpoint_rows),
-                    "endpoint_present": endpoint_present,
-                    "observed_at": round(time.time(), 3),
-                }
-            )
-            if endpoint_present:
-                return None
-            return {"absent": True, "file": row, "observations": observations}
-
-        return live_common.wait_for(resolve, timeout_seconds, 1.0, description)
 
 
 def launch_server(

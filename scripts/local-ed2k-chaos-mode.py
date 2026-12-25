@@ -431,10 +431,8 @@ def run_local_ed2k_chaos(args: argparse.Namespace) -> dict[str, object]:
             args.server_connect_timeout_seconds,
         )
         report["checks"]["harness_server_file"] = ed2k_harness.wait_for_server_file(
-            admin_base_url,
-            args.api_key,
-            transfer_hash,
-            args.server_publish_timeout_seconds,
+            ed2k_server, transfer_hash, file_size=int(link_info["size"]),
+            timeout_seconds=args.server_publish_timeout_seconds,
         )
 
         temp_lock = stack.enter_context(locked_probe_file(storage["initial_temp"] / "locked-temp-probe.bin"))

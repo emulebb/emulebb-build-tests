@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Protocol
 
+from .ed2k_file_observer import Ed2kFileObserver
+
 
 ED2K_SERVER_EXE_ENV = "EMULEBB_TEST_RUST_ED2K_SERVER_EXE"
 
@@ -53,13 +55,11 @@ class UnsupportedEd2kServerCapability(RuntimeError):
 
 
 class Ed2kServerControl(Protocol):
-    """Semantic observation operations normalized across server providers."""
+    """Read server and client statistics. File observations use the wire protocol."""
 
     def stats(self) -> dict[str, Any]: ...
 
     def list_clients(self) -> list[dict[str, Any]]: ...
-
-    def get_file(self, file_hash: str) -> dict[str, Any] | None: ...
 
     def wait_for_client(self, name_fragment: str, timeout_seconds: float) -> dict[str, Any]: ...
 
@@ -74,26 +74,6 @@ class Ed2kServerControl(Protocol):
         name_fragment: str,
         minimum_shared_files: int,
         timeout_seconds: float,
-    ) -> dict[str, Any]: ...
-
-    def wait_for_file(self, file_hash: str, timeout_seconds: float) -> dict[str, Any]: ...
-
-    def wait_for_file_endpoint(
-        self,
-        file_hash: str,
-        host: str,
-        port: int,
-        timeout_seconds: float,
-        description: str = "ED2K server file endpoint publication",
-    ) -> dict[str, Any]: ...
-
-    def wait_for_file_endpoint_absent(
-        self,
-        file_hash: str,
-        host: str,
-        port: int,
-        timeout_seconds: float,
-        description: str = "ED2K server file endpoint withdrawal",
     ) -> dict[str, Any]: ...
 
 
@@ -239,16 +219,15 @@ def wait_for_server_client(
 
 
 def wait_for_server_file(
-    admin_base_url: str,
-    admin_secret: str,
+    server: Ed2kServerLaunch,
     file_hash: str,
+    *,
+    file_size: int,
     timeout_seconds: float,
 ) -> dict[str, Any]:
-    """Waits until the Rust server indexes a file hash."""
-
-    return ed2k_server_control(admin_base_url, admin_secret).wait_for_file(
-        file_hash,
-        timeout_seconds,
+    """Prove the exact file on the managed server's eD2K listener."""
+    return Ed2kFileObserver(server.ed2k_host, server.ed2k_port).wait_for_file(
+        file_hash, file_size, timeout_seconds,
     )
 
 
@@ -282,26 +261,6 @@ def resolve_route_bind_ip(server_host: str, server_port: int) -> str:
     if not address or address == "0.0.0.0" or address.startswith("127."):
         raise RuntimeError(f"Managed ED2K server route resolved to an invalid client bind address: {address!r}")
     return address
-
-
-def wait_for_server_file_endpoint(
-    admin_base_url: str,
-    admin_secret: str,
-    file_hash: str,
-    host: str,
-    port: int,
-    timeout_seconds: float,
-    description: str = "ED2K server file endpoint publication",
-) -> dict[str, Any]:
-    """Waits until the Rust server advertises one exact source endpoint."""
-
-    return ed2k_server_control(admin_base_url, admin_secret).wait_for_file_endpoint(
-        file_hash,
-        host,
-        port,
-        timeout_seconds,
-        description,
-    )
 
 
 def stop_process(process: subprocess.Popen | None, *, timeout_seconds: float = 10.0) -> None:

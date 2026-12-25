@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from emule_test_harness import rust_ed2k
+from emule_test_harness import ed2k_server, ed2k_wire, rust_ed2k
 from emule_test_harness.ed2k_server import UnsupportedEd2kServerCapability
-from emule_test_harness.paths import get_workspace_output_root
+from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root
 
 
 class FakeProcess:
@@ -183,89 +183,6 @@ def test_rust_control_normalizes_stats_and_clients(monkeypatch) -> None:
 
 
 @pytest.mark.unit
-def test_rust_control_normalizes_exact_file_and_missing_response(monkeypatch) -> None:
-    file_hash = "00112233445566778899aabbccddeeff"
-    payload = {
-        "hash": file_hash,
-        "name": "fixture.bin",
-        "size": 123,
-        "source_count": 2,
-        "complete_source_count": 1,
-        "sources_truncated": False,
-        "sources": [
-            {
-                "user_hash": "aabbccddeeff00112233445566778899",
-                "ip": "192.0.2.10",
-                "port": 4662,
-                "complete": True,
-            },
-            "ignored",
-        ],
-    }
-
-    def fake_request(_base, path, **_kwargs):
-        if path.endswith("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"):
-            raise rust_ed2k.RustEd2kAdminError(path, 404, b'{"error":"file is not indexed"}')
-        return payload
-
-    monkeypatch.setattr(rust_ed2k, "admin_request", fake_request)
-    control = rust_ed2k.RustEd2kServerControl("http://127.0.0.1:8080")
-
-    assert control.get_file(file_hash) == {
-        "hash": file_hash.upper(),
-        "name": "fixture.bin",
-        "size": 123,
-        "sources": 2,
-        "complete_sources": 1,
-        "endpoints": [
-            {
-                "host": "192.0.2.10",
-                "port": 4662,
-                "complete": True,
-                "user_hash": "AABBCCDDEEFF00112233445566778899",
-            }
-        ],
-        "sources_truncated": False,
-    }
-    assert control.get_file("ff" * 16) is None
-
-
-@pytest.mark.unit
-def test_rust_control_waits_for_file_and_exact_endpoint(monkeypatch) -> None:
-    file_hash = "00112233445566778899aabbccddeeff"
-    responses = [
-        None,
-        {
-            "hash": file_hash.upper(),
-            "endpoints": [{"host": "192.0.2.10", "port": 4662}],
-        },
-    ]
-    monkeypatch.setattr(
-        rust_ed2k.RustEd2kServerControl,
-        "get_file",
-        lambda *_args: responses.pop(0),
-    )
-    monkeypatch.setattr(
-        rust_ed2k.live_common,
-        "wait_for",
-        lambda resolve, *_args: resolve() or resolve(),
-    )
-    control = rust_ed2k.RustEd2kServerControl("http://127.0.0.1:8080")
-
-    row = control.wait_for_file(file_hash, 1.0)
-    assert row["observations"][0]["indexed"] is False
-
-    responses.append(
-        {
-            "hash": file_hash.upper(),
-            "endpoints": [{"host": "192.0.2.10", "port": 4662}],
-        }
-    )
-    endpoint_row = control.wait_for_file_endpoint(file_hash, "192.0.2.10", 4662, 1.0)
-    assert endpoint_row["hash"] == file_hash.upper()
-
-
-@pytest.mark.unit
 def test_rust_control_waits_for_client_withdrawal(monkeypatch) -> None:
     responses = [
         [{"client_name": "eMuleBB Lifecycle Publisher"}],
@@ -311,65 +228,6 @@ def test_rust_control_waits_for_client_shared_files(monkeypatch) -> None:
 
     assert result["shared_files"] == 1
     assert [row["shared_files"] for row in result["observations"]] == [0, 1]
-
-
-@pytest.mark.unit
-def test_rust_control_waits_for_exact_endpoint_withdrawal(monkeypatch) -> None:
-    file_hash = "00112233445566778899aabbccddeeff"
-    responses = [
-        {
-            "hash": file_hash.upper(),
-            "endpoints": [{"host": "192.0.2.10", "port": 4662}],
-        },
-        {
-            "hash": file_hash.upper(),
-            "endpoints": [{"host": "192.0.2.11", "port": 4662}],
-        },
-    ]
-    monkeypatch.setattr(
-        rust_ed2k.RustEd2kServerControl,
-        "get_file",
-        lambda *_args: responses.pop(0),
-    )
-    monkeypatch.setattr(
-        rust_ed2k.live_common,
-        "wait_for",
-        lambda resolve, *_args: resolve() or resolve(),
-    )
-    control = rust_ed2k.RustEd2kServerControl("http://127.0.0.1:8080")
-
-    result = control.wait_for_file_endpoint_absent(file_hash, "192.0.2.10", 4662, 1.0)
-
-    assert result["absent"] is True
-    assert result["file"]["endpoints"] == [{"host": "192.0.2.11", "port": 4662}]
-    assert [row["endpoint_present"] for row in result["observations"]] == [True, False]
-
-
-@pytest.mark.unit
-def test_rust_control_treats_unindexed_file_as_withdrawn_endpoint(monkeypatch) -> None:
-    monkeypatch.setattr(
-        rust_ed2k.RustEd2kServerControl,
-        "get_file",
-        lambda *_args: None,
-    )
-    monkeypatch.setattr(
-        rust_ed2k.live_common,
-        "wait_for",
-        lambda resolve, *_args: resolve(),
-    )
-    control = rust_ed2k.RustEd2kServerControl("http://127.0.0.1:8080")
-
-    result = control.wait_for_file_endpoint_absent(
-        file_hash="ff" * 16,
-        host="192.0.2.10",
-        port=4662,
-        timeout_seconds=1.0,
-    )
-
-    assert result["absent"] is True
-    assert result["file"] is None
-    assert result["observations"][0]["indexed"] is False
-    assert result["observations"][0]["endpoint_present"] is False
 
 
 @pytest.mark.unit
@@ -742,23 +600,19 @@ def test_rust_server_live_wsl_smoke() -> None:
     if shutil.which("wsl.exe") is None:
         pytest.skip("WSL is unavailable")
     output_root = get_workspace_output_root()
-    server_exe = output_root / "tools" / "ed2k-server" / "bin" / "ed2k-server"
-    if not server_exe.is_file():
-        pytest.skip(f"staged Rust ED2K server is unavailable: {server_exe}")
     server_dir = output_root / "test-runs" / "rust-ed2k-live-smoke" / uuid.uuid4().hex
     ed2k_port = available_local_port(udp_offsets=(4, 8, 12, 14))
     admin_port = available_local_port()
     launch = None
     try:
         launch = rust_ed2k.launch_server(
-            workspace_root=Path("unused-with-explicit-executable"),
+            workspace_root=get_required_emule_workspace_root(),
             server_dir=server_dir,
             ed2k_port=ed2k_port,
             admin_port=admin_port,
             admin_secret="unused",
             admin_address="127.0.0.1",
             ed2k_address="127.0.0.1",
-            exe_override=str(server_exe),
             health_timeout_seconds=30.0,
         )
         control = rust_ed2k.create_server_control(launch.admin_base_url, "unused")
@@ -767,7 +621,15 @@ def test_rust_server_live_wsl_smoke() -> None:
         assert launch.health["data"]["ready"] is True
         assert stats["ok"] is True
         assert "bytes_in" in stats["data"]
-        assert control.get_file("00" * 16) is None
+        file_hash = bytes.fromhex("be23746312138e6fb6be81e69c37e261")
+        with ed2k_wire.Ed2kWireClient(launch.ed2k_host, launch.ed2k_port) as publisher:
+            publisher.login(user_hash=uuid.uuid4().bytes, tcp_port=2, nickname="local-smoke-publisher")
+            publisher.offer_file(file_hash=file_hash, name="local-wire-smoke.bin", size=4194304)
+            row = ed2k_server.wait_for_server_file(
+                launch, file_hash.hex(), file_size=4194304, timeout_seconds=15.0,
+            )
+            assert row["indexed"] and row["hash"] == file_hash.hex().upper()
+            assert row["size"] == 4194304 and row["name"] == "local-wire-smoke.bin"
     finally:
         if launch is not None:
             rust_ed2k.stop_process(launch.process)

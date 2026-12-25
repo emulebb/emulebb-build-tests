@@ -314,7 +314,7 @@ def write_compressible(path: Path, size: int) -> str:
     return digest.hexdigest()
 
 
-def share_fixture(uploader: SwarmClient, *, api_key: str, admin_base_url: str, artifacts: Path, size: int, timeout: float, compressible: bool = False) -> dict:
+def share_fixture(uploader: SwarmClient, *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, timeout: float, compressible: bool = False) -> dict:
     """Publishes one fixture on the uploader and returns its ed2k link + hash + sha256."""
 
     share_root = artifacts / f"{uploader.name}-share"
@@ -338,7 +338,7 @@ def share_fixture(uploader: SwarmClient, *, api_key: str, admin_base_url: str, a
         link = str(dtt.wait_for_emule_shared_file_link(uploader.base_url, api_key, file_name=name, timeout_seconds=timeout)["link"])
     link_info = dtt.parse_ed2k_file_link(link)
     file_hash = str(link_info["hash"])
-    ed2k_harness.wait_for_server_file(admin_base_url, api_key, file_hash, timeout)
+    ed2k_harness.wait_for_server_file(server, file_hash, file_size=int(link_info["size"]), timeout_seconds=timeout)
     return {"link": link, "hash": file_hash, "size": int(link_info["size"]), "name": str(link_info["name"]), "sha256": sha256}
 
 
@@ -409,11 +409,11 @@ def print_serving_diff(rust_up: SwarmClient | None, mfc_up: SwarmClient | None) 
             "rustServing": rs, "mfcServing": ms}
 
 
-def cell_transfer(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str, admin_base_url: str, artifacts: Path, size: int, timeout: float, compressible: bool = False) -> dict:
+def cell_transfer(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, timeout: float, compressible: bool = False) -> dict:
     """One transfer cell: uploader shares a fixture, each downloader fetches + verifies."""
 
     print(f"[cell:transfer] uploader={uploader.name} downloaders={[d.name for d in downloaders]} size={size} compressible={compressible}", flush=True)
-    share = share_fixture(uploader, api_key=api_key, admin_base_url=admin_base_url, artifacts=artifacts, size=size, timeout=timeout, compressible=compressible)
+    share = share_fixture(uploader, api_key=api_key, server=server, artifacts=artifacts, size=size, timeout=timeout, compressible=compressible)
     results = []
     for d in downloaders:
         r = download_and_verify(d, share, api_key=api_key, timeout=timeout)
@@ -453,7 +453,7 @@ def scan_rust_upload_queue_evidence(uploader: SwarmClient) -> dict:
     return ev
 
 
-def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str, admin_base_url: str, artifacts: Path, size: int, slot_cap: int, timeout: float) -> dict:
+def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, slot_cap: int, timeout: float) -> dict:
     """Queuing cell: cap the uploader's slots below the downloader count so a real
     upload queue forms, then OBSERVE the queue (waitingSessions + OP_QUEUERANKING)
     over a bounded window rather than block on slow serialized completion. This is
@@ -463,7 +463,7 @@ def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_k
     print(f"[cell:queuing] uploader={uploader.name} slot_cap={slot_cap} downloaders={len(downloaders)} size={size}", flush=True)
     if uploader.kind != "rust":
         set_max_upload_slots(uploader, slot_cap)
-    share = share_fixture(uploader, api_key=api_key, admin_base_url=admin_base_url, artifacts=artifacts, size=size, timeout=timeout)
+    share = share_fixture(uploader, api_key=api_key, server=server, artifacts=artifacts, size=size, timeout=timeout)
     # Kick all downloads together so more peers than slots contend -> queue forms.
     for d in downloaders:
         dtt.add_transfer(d.base_url, api_key, share["link"], share["hash"])
@@ -574,10 +574,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[swarm] roster: {connected}/{len(clients)} connected to the local server", flush=True)
 
         if args.cell and connected == len(clients):
-            admin_base_url = ed2k_server.admin_base_url
             rusts = [c for c in clients if c.kind == "rust"]
             mfcs = [c for c in clients if c.kind == "mfc"]
-            common = dict(api_key=args.api_key, admin_base_url=admin_base_url, artifacts=artifacts,
+            common = dict(api_key=args.api_key, server=ed2k_server, artifacts=artifacts,
                           size=args.fixture_size_bytes, timeout=args.transfer_timeout_seconds)
             cells_out: list[dict] = []
             for cellname in args.cell:

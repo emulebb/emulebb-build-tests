@@ -1,8 +1,48 @@
 from __future__ import annotations
 
+import ast
+import inspect
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from emule_test_harness import ed2k_server
+
+
+@pytest.mark.unit
+def test_wait_for_server_file_uses_the_launched_wire_endpoint(monkeypatch):
+    server = SimpleNamespace(ed2k_host="192.0.2.4", ed2k_port=4661)
+    digest = "ab" * 16
+    expected = {"indexed": True, "hash": digest, "size": 42}
+
+    def wait(observer, file_hash, size, timeout):
+        assert (observer.host, observer.port) == (server.ed2k_host, server.ed2k_port)
+        assert (file_hash, size, timeout) == (digest, 42, 10)
+        return expected
+
+    monkeypatch.setattr(ed2k_server.Ed2kFileObserver, "wait_for_file", wait)
+    result = ed2k_server.wait_for_server_file(server, digest, file_size=42, timeout_seconds=10)
+    assert result is expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("script", [
+    "local-ed2k-chaos-mode.py", "local-ed2k-search-soak.py",
+    "local-parity-swarm-matrix.py", "radarr-sonarr-emulebb-live.py",
+])
+def test_local_file_waits_use_the_current_observer_signature(script):
+    path = Path(__file__).resolve().parents[2] / "scripts" / script
+    calls = [
+        item for item in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)
+        and item.func.attr == "wait_for_server_file"
+    ]
+    assert len(calls) == 1
+    call = calls[0]
+    inspect.signature(ed2k_server.wait_for_server_file).bind(
+        *call.args, **{kw.arg: kw.value for kw in call.keywords}
+    )
 
 
 @pytest.mark.unit

@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness import ed2k_server as ed2k_harness  # noqa: E402
+from emule_test_harness.multi_client import CLIENT_IDENTITIES  # noqa: E402
 from emule_test_harness import live_env
 from emule_test_harness.admin_volume_fixtures import (  # noqa: E402
     AdminVolumeFixture,
@@ -4802,7 +4803,7 @@ def main() -> int:
                 seed_config_dir,
                 artifacts_dir,
                 [],
-                dtt.CLIENT02.profile_id,
+                CLIENT_IDENTITIES["mfc_oracle"].profile_id,
             )
             client2_app_exe = dtt.resolve_client2_app_exe(paths.workspace_root, args.configuration, args.client2_app_exe)
             dtt.configure_client_profile(
@@ -4821,7 +4822,7 @@ def main() -> int:
             dtt.configure_client_profile(
                 config_dir=Path(seed_profile["config_dir"]),
                 app_exe=client2_app_exe,
-                nick=dtt.CLIENT02.nick,
+                nick=CLIENT_IDENTITIES["mfc_oracle"].nick,
                 tcp_port=local_ports["client2_tcp"],
                 udp_port=local_ports["client2_udp"],
                 ed2k_enabled=True,
@@ -4886,14 +4887,12 @@ def main() -> int:
             report["checks"]["local_ed2k_seed_client"] = ed2k_harness.wait_for_server_client(
                 local_admin_base_url,
                 args.emule_api_key,
-                dtt.CLIENT02.nick,
+                CLIENT_IDENTITIES["mfc_oracle"].nick,
                 args.emule_connection_timeout_seconds,
             )
             report["checks"]["local_ed2k_seed_file"] = ed2k_harness.wait_for_server_file(
-                local_admin_base_url,
-                args.emule_api_key,
-                str(link_info["hash"]),
-                args.result_timeout_seconds,
+                local_ed2k_server, str(link_info["hash"]), file_size=int(link_info["size"]),
+                timeout_seconds=args.result_timeout_seconds,
             )
 
         record_phase("launch_emule")
