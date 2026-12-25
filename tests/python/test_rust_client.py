@@ -19,7 +19,7 @@ from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
 
 
 def test_diagnostics_selection_cannot_fall_back_to_an_existing_shared_stage(tmp_path, monkeypatch):
-    from emule_test_harness import converged_live_wire, multi_client
+    from emule_test_harness import converged_live_wire
 
     canonical = tmp_path / "repos" / "emulebb-rust"
     source = tmp_path / "workspaces" / "agents" / "test" / "emulebb-rust"
@@ -29,9 +29,6 @@ def test_diagnostics_selection_cannot_fall_back_to_an_existing_shared_stage(tmp_
     shared.write_bytes(b"old build")
     identity = {"executable": str(output / "owned" / "diagnostics.exe")}
     monkeypatch.setattr(rust_client, "get_required_emule_workspace_root", lambda: tmp_path)
-    monkeypatch.setattr(multi_client, "resolve_manifest_repo", lambda root, key: canonical)
-    assert rust_client.resolve_diagnostics_executable(canonical, output) == (shared, None)
-
     def verify(repo, root, *, diagnostics):
         assert (repo, root, diagnostics) == (source, output, True)
         return identity
@@ -45,6 +42,15 @@ def test_diagnostics_selection_cannot_fall_back_to_an_existing_shared_stage(tmp_
     monkeypatch.setattr(rust_client, "verified_runtime_stage", stale)
     with pytest.raises(RuntimeError, match="stale stage"):
         rust_client.resolve_diagnostics_executable(source, output)
+
+    workspace = tmp_path / "workspaces" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "deps.json").write_text(
+        json.dumps({"workspace": {"repos": {"emulebb_rust": "../../repos/emulebb-rust"}}}), encoding="utf-8",
+    )
+    assert rust_client.resolve_diagnostics_executable(canonical, output) == (shared, None)
+    with pytest.raises(RuntimeError, match="selected workspace source"):
+        rust_client.resolve_diagnostics_executable(tmp_path / "other", output)
 
 
 def test_container_setup_uses_offline_settings_before_publishing_fixture_ownership() -> None:

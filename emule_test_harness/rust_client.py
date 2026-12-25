@@ -98,14 +98,18 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
 def resolve_diagnostics_executable(rust_repo: Path, output_root: Path) -> tuple[Path, dict | None]:
     """Pair the selected source with its own executable before starting any test peer."""
     from . import converged_live_wire
-    from .multi_client import resolve_manifest_repo
+    from .workspace_layout import WORKSPACE_NAME, resolve_workspace_repo
 
-    canonical = resolve_manifest_repo(get_required_emule_workspace_root(), "emulebb_rust")
-    if rust_repo.resolve() == canonical:
-        return converged_live_wire.resolve_rust_diagnostics_exe(output_root), None
-    # A missing, stale or wrong-flavor registered build must stop the test.
-    identity = verified_runtime_stage(rust_repo, output_root, diagnostics=True)
-    return Path(identity["executable"]), identity
+    root = get_required_emule_workspace_root()
+    source = rust_repo.resolve()
+    if source.is_relative_to(root / "workspaces" / "agents"):
+        # A missing, stale or wrong-flavor registered build must stop the test.
+        identity = verified_runtime_stage(source, output_root, diagnostics=True)
+        return Path(identity["executable"]), identity
+    canonical = resolve_workspace_repo(root / "workspaces" / WORKSPACE_NAME, "emulebb_rust")
+    if source != canonical:
+        raise RuntimeError("Rust diagnostics require a selected workspace source")
+    return converged_live_wire.resolve_rust_diagnostics_exe(output_root), None
 
 
 def write_private_text(path: Path, contents: str) -> None:
