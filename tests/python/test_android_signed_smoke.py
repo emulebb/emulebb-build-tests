@@ -67,7 +67,42 @@ def test_unavailable_native_bridge_rejects_arm_before_installing_anything():
     assert evidence["guestAbi"] == "x86_64" and not evidence["nativeBridge"]
 
 
-@pytest.mark.parametrize("broken", [None, "uid", "credential", "uuid", "settings"])
+@pytest.mark.parametrize("readable", [True, False])
+def test_startup_failure_retains_only_closed_service_facts(readable):
+    secret = "credential-do-not-retain"
+
+    class UI:
+        setup_observation = {"networkWait": {"state": "not-waiting", "phase": "Failed", "text": secret}}
+
+        def inspect(self):
+            if not readable:
+                raise ValueError(secret)
+            return {"api_key": {"text": secret}}
+
+        def find(self, name):
+            assert name == "service_status"
+            return {"text": "Failed"}
+
+        def elements(self):
+            return [{"resource-id": smoke.APPLICATION_ID + ":id/service_status"},
+                    {"package": smoke.APPLICATION_ID, "class": "android.widget.TextView",
+                     "text": "Cannot load the packaged native daemon"},
+                    {"text": secret}]
+
+    error = RuntimeError("APK did not reach expected service state: Running")
+    failure = smoke._failure(UI(), "baseline-running", error)
+    assert failure["code"] == "expected-state-not-reached"
+    assert failure["networkWait"] == {"state": "not-waiting", "phase": "Failed"}
+    if readable:
+        assert failure["postFailureUi"] == {"servicePhase": "Failed", "errorCategory": "native-library-unavailable"}
+    else:
+        assert "postFailureUi" not in failure
+    failure2 = smoke._failure(UI(), "candidate-credential", RuntimeError(secret))
+    assert failure2 == {"code": "other", "stage": "candidate-credential"}
+    assert secret not in json.dumps([failure, failure2])
+
+
+@pytest.mark.parametrize("broken", [None, "uid", "credential", "uuid", "settings", "lost-forward", "combined"])
 def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken):
     installs, fixture, evidence = [], {}, {}
     key = "a" * 40
@@ -78,6 +113,8 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
     def command(*arguments, **kwargs):
         assert arguments[:2] == smoke.PREFIX
         if arguments[2] == "forward":
+            if arguments[3] == "--remove" and broken in {"lost-forward", "combined"}:
+                raise RuntimeError("forward failed " + key)
             return "8011"
         assert arguments[2] == "install"
         installs.append(arguments[3:])
@@ -104,7 +141,7 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
             pass
 
         def find(self, *args, **kwargs):
-            return {"text": key + ("x" if len(installs) == 2 and broken == "credential" else "")}
+            return {"text": key + ("x" if len(installs) == 2 and broken in {"credential", "combined"} else "")}
 
         def shell(self, *args, **kwargs):
             pass
@@ -118,10 +155,17 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
     monkeypatch.setattr(smoke, "request_json", patch)
     monkeypatch.setattr(smoke, "capture_stopped_profile", profile)
     monkeypatch.setattr(smoke, "_installed", lambda *args: {"uid": 10000 + (len(installs) if broken == "uid" else 0)})
-    if broken:
+    if broken == "lost-forward":
+        with pytest.raises(RuntimeError, match="forward failed"):
+            smoke._exercise(command, args, candidate, baseline, evidence)
+        assert evidence["phase"] == "remove-forward"
+    elif broken:
         with pytest.raises(RuntimeError, match="UID|authentication|UUID|setting"):
             smoke._exercise(command, args, candidate, baseline, evidence)
         assert "sameProfile" not in evidence
+        if broken == "combined":
+            assert evidence["failure"]["stage"] == "candidate-credential"
+            assert evidence["forwardRemovalFailure"] == {"code": "other", "stage": "remove-forward"}
     else:
         smoke._exercise(command, args, candidate, baseline, evidence)
         assert installs[0][-1] == "universal.apk"

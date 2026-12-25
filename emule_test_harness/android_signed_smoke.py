@@ -18,7 +18,10 @@ from uuid import uuid4
 
 from .android_adb_failure import AdbOperationFailure
 from .android_apk_device import existing_adb_server_version
-from .android_apk_lifecycle import APPLICATION_ID, TV_DEVELOPMENT_ABIS, ProductionUi, _request, admit_payload, verified_apk
+from .android_apk_lifecycle import (
+    APPLICATION_ID, SETUP_SERVICE_PHASES, TV_DEVELOPMENT_ABIS, ProductionUi, _initial_visibility_facts,
+    _lifecycle_failure, _post_failure_ui, _request, _startup_routes, admit_payload, verified_apk,
+)
 from .android_apk_upgrade import PROFILE, capture_stopped_profile, require_upgrade_pair
 from .android_emulator import _app_identity
 from .paths import get_workspace_output_root
@@ -176,6 +179,28 @@ def _webui(base, key, capture):
             browser.close()
 
 
+def _failure(ui, phase, error):
+    """Reuse the production harness's closed classifications. Keep arbitrary UI and error text in memory."""
+    failure = _lifecycle_failure(error, phase, {})
+    if failure["code"] in {"device-locked", "app-not-visible"}:
+        failure["visibility"] = _initial_visibility_facts(ui.shell)
+    if phase.endswith(("-running", "-stop")):
+        network = getattr(ui, "setup_observation", {}).get("networkWait", {})
+        state = network.get("state")
+        if state in {"waiting", "not-waiting", "unavailable"}:
+            failure["networkWait"] = {"state": state}
+            if network.get("phase") in SETUP_SERVICE_PHASES:
+                failure["networkWait"]["phase"] = network["phase"]
+            if state == "waiting":
+                failure["startupRoutes"] = _startup_routes(ui.shell)
+        try:
+            if ui.inspect():
+                failure["postFailureUi"] = _post_failure_ui(ui)
+        except Exception:
+            pass
+    return failure
+
+
 def _exercise(command, args, candidate, baseline, evidence):
     ui = ProductionUi(command, prefix=PREFIX)
     shell = ui.shell
@@ -212,16 +237,20 @@ def _exercise(command, args, candidate, baseline, evidence):
             if args.expected_api >= 37:
                 shell("pm", "grant", APPLICATION_ID, "android.permission.ACCESS_LOCAL_NETWORK")
             shell("dumpsys", "deviceidle", "whitelist", "+" + APPLICATION_ID)
-            evidence["phase"] = stage + "-start"
+            evidence["phase"] = stage + "-launcher"
             _offline(shell)
             shell("am", "start", "-W", "-n", APPLICATION_ID + "/.MainActivity")
             ui.wait_state("Stopped")
+            evidence["phase"] = stage + "-credential"
             generated = ui.find("api_key", enabled=True).get("text", "")
             if not re.fullmatch("[!-~]{32,}", generated) or key is not None and generated != key:
                 raise RuntimeError("Generated bootstrap authentication changed during upgrade")
             key = generated
+            evidence["phase"] = stage + "-start"
             ui.click("start_service")
+            evidence["phase"] = stage + "-running"
             ui.wait_state("Running")
+            evidence["phase"] = stage + "-foreground"
             _foreground(shell, uid)
             evidence["phase"] = stage + "-readiness"
             status, raw = _request(int(port), "/api/v1/app", key)
@@ -266,8 +295,19 @@ def _exercise(command, args, candidate, baseline, evidence):
                         raise RuntimeError("Profile UUID or persisted application settings changed")
                     evidence.update(sameUid=True, sameProfile=True, sameSettings=True, sameBootstrapKey=True)
                 prior_state = state
+    except Exception as error:
+        evidence["failure"] = _failure(ui, evidence["phase"], error)
+        raise
     finally:
-        command(*PREFIX, "forward", "--remove", f"tcp:{port}")
+        try:
+            command(*PREFIX, "forward", "--remove", f"tcp:{port}")
+        except Exception as error:
+            # A transport loss can fail the active step and then the removal.
+            # Report both while keeping the original stage and failure primary.
+            if "failure" not in evidence:
+                evidence["phase"] = "remove-forward"
+                raise
+            evidence["forwardRemovalFailure"] = _lifecycle_failure(error, "remove-forward", {})
 
 
 def main():
