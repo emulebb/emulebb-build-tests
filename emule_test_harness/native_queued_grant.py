@@ -43,28 +43,42 @@ def queue_and_reask(
     with fixture.open("rb") as stream:
         prefix = stream.read(1024)
     receipt["holders"] = []
+    holders = []
     with ExitStack() as active:
         for slot, address in enumerate(holder_ips):
             if slot:
                 # Official aMule paces consecutive admissions even with both slots available.
                 time.sleep(1.25)
+            progress = {"host": address, "phase": "connect"}
+            receipt["holders"].append(progress)
             peer = active.enter_context(Ed2kFilePeerObserver(
                 host, ports["client2_tcp"], timeout_seconds=15, source_host=address,
                 user_hash=hashlib.sha256(address.encode("ascii")).digest()[:16], tcp_port=5101 + slot,
             ))
-            if not peer.filename_available(file_hash) or not peer.start_upload(file_hash):
+            progress["phase"] = "filename"
+            if not peer.filename_available(file_hash):
+                raise RuntimeError(f"Native holder {slot + 1} could not find the file")
+            progress["phase"] = "grant"
+            if not peer.start_upload(file_hash):
                 raise RuntimeError(f"Native uploader did not grant holder {slot + 1}")
+            progress["phase"] = "payload"
             if peer.request_range(file_hash, 0, len(prefix)) != prefix:
                 raise RuntimeError(f"Native holder {slot + 1} did not receive the real file")
-            peer.send_range_request(file_hash, [(1024, 131072), (131072, 262144)])
-            receipt["holders"].append({"host": address, "verifiedBytes": len(prefix)})
+            progress.update(phase="verified", verifiedBytes=len(prefix))
+            holders.append(peer)
+        # The first upload can consume the entire 4 KiB/s budget. Verify
+        # both prefixes before asking either peer for a sustained transfer.
+        for peer in holders:
+            peer.send_range_request(file_hash, [(len(prefix), 131072), (131072, 262144)])
         admission = add()
         match = dict(
             side="rust", file_hash=file_hash, source_tcp_endpoint=tcp,
-            source_udp_version=4, timeout=40, process=process,
+            source_udp_version=4, process=process,
         )
+        # A live TCP queue remains available for a late grant for 75 s.
+        # Wait for actual detachment, as the direct reask harness does.
         registration = receipt["registration"] = reask.wait_for_udp_reask_registration(
-            log_dir, **match, source_udp_endpoint=endpoint,
+            log_dir, **match, source_udp_endpoint=endpoint, timeout=180,
         )
         request = reask.queued_source_reask_request(
             file_hash=file_hash, source_tcp_endpoint=tcp, source_udp_endpoint=endpoint,
@@ -73,7 +87,7 @@ def queue_and_reask(
         response = reask.trigger_queued_source_reask(base_url, api_key, request)
         receipt["controlStatus"] = response["response"]["status"]
         applied, _ = reask.wait_for_udp_reask_applied(
-            log_dir, **match, source_user_hash=registration["sourceUserHash"], reply_opcode=udp.OP_REASKACK,
+            log_dir, **match, source_user_hash=registration["sourceUserHash"], reply_opcode=udp.OP_REASKACK, timeout=40,
         )
         body = applied["body"]
         rank = body.get("queueRank")

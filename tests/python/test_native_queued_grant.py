@@ -67,3 +67,39 @@ def test_every_transition_is_required(missing):
     del rows[missing]
     with pytest.raises((RuntimeError, ValueError, wire.Ed2kWireError)):
         receipt(rows)
+
+
+def test_queue_holders_each_serve_a_prefix_before_the_bulk_requests(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    fixture = tmp_path / "file.bin"
+    fixture.write_bytes(b"x" * 262144)
+    calls = []
+    observers = [MagicMock(), MagicMock()]
+    for index, observer in enumerate(observers):
+        observer.__enter__.return_value = observer
+        observer.request_range.side_effect = lambda *args, i=index: calls.append(("prefix", i)) or b"x" * 1024
+        observer.send_range_request.side_effect = lambda *args, i=index: calls.append(("bulk", i))
+    iterator = iter(observers)
+    monkeypatch.setattr(grant, "Ed2kFilePeerObserver", lambda *args, **kwargs: next(iterator))
+    monkeypatch.setattr(grant.time, "sleep", lambda _: None)
+    reask = MagicMock()
+    monkeypatch.setattr(grant, "load_script_module", lambda *args: reask)
+    reask.wait_for_udp_reask_registration.return_value = {"sourceUserHash": PEER.hex()}
+    reask.trigger_queued_source_reask.return_value = {"response": {"status": 200}}
+    reask.wait_for_udp_reask_applied.return_value = ({"seq": 7, "body": {
+        "queueRank": 1, "queueRankApplied": True, "remoteQueueFullAfter": False,
+        "sourceUdpEndpoint": "192.0.2.1:2223",
+    }}, [])
+    result = {}
+    grant.queue_and_reask(
+        result, holder_ips=["192.0.2.2", "192.0.2.3"], host="192.0.2.1", ports=PORTS, file_hash=FILE.hex(),
+        fixture=fixture, add=lambda: calls.append(("add", None)), log_dir=tmp_path, process=None,
+        base_url="http://127.0.0.1", api_key="local",
+    )
+    assert calls == [("prefix", 0), ("prefix", 1), ("bulk", 0), ("bulk", 1), ("add", None)]
+    assert all(h["verifiedBytes"] == 1024 for h in result["holders"])
+    assert reask.wait_for_udp_reask_registration.call_args.kwargs["timeout"] > 75
+    assert reask.trigger_queued_source_reask.call_count == 1
+    for observer in observers:
+        observer.__exit__.assert_called_once()
