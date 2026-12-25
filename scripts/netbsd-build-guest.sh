@@ -24,7 +24,7 @@ builder="cd '$work/builder' && exec '$python' -B -m emule_workspace.bsd_native_s
 
 stage=toolchain
 case "$architecture:$3" in
-    x64:1.100.1|x64:1.98.1|arm64:1.98.1) ;;
+    x64:1.101.0|x64:1.98.1|arm64:1.98.1) ;;
     *) exit 1 ;;
 esac
 su -m nobody -c "$builder admit-toolchain $tools --slug netbsd-$architecture --rust-version $3 \

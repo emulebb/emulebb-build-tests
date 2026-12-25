@@ -65,9 +65,9 @@ _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_BUILD_OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([0-9]{1,9}) ([a-f0-9]{64})\r?\n", re.M,
 )
 _RUST_INPUTS = {
-    ("x64", "1.100.1"): (
-        ("rust-1.100.1-x86_64-unknown-netbsd.tar.xz", "sha256",
-         "125349138eabf5bf712082d185d47d9532b36826c4af5d4fda037dd359b60a6d"),
+    ("x64", "1.101.0"): (
+        ("rust-1.101.0-x86_64-unknown-netbsd.tar.xz", "sha256",
+         "07e1a5eae1b2a59f9d2a3b918e966df21644a956d02797b2d8bd3822f115ccbd"),
     ),
     ("x64", "1.98.1"): (
         ("rust-1.98.1-x86_64-unknown-netbsd.tar.xz", "sha256",
@@ -124,7 +124,7 @@ def _rust_version(architecture: str, source_revision: str) -> str:
     """Keep pkgsrc ARM64 and the archived schema-147 source on their admitted compiler."""
     if architecture == "arm64" or source_revision == "1279550349faca5fbad70d7273a91a7de556f700":
         return "1.98.1"
-    return "1.100.1"
+    return "1.101.0"
 
 
 def _rust_disc(source: Path, scratch: Path, architecture: str, rust_version: str, pkgsrc: Input | None = None,

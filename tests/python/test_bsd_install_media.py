@@ -24,8 +24,8 @@ from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_to
 
 
 @pytest.mark.parametrize(("architecture", "revision", "version"), [
-    ("x64", "", "1.100.1"),
-    ("x64", "b" * 40, "1.100.1"),
+    ("x64", "", "1.101.0"),
+    ("x64", "b" * 40, "1.101.0"),
     ("x64", "1279550349faca5fbad70d7273a91a7de556f700", "1.98.1"),
     ("arm64", "b" * 40, "1.98.1"),
 ])
@@ -43,10 +43,10 @@ def test_netbsd_rust_inputs_follow_the_selected_source(tmp_path, architecture, r
 
 @pytest.mark.parametrize(("expected", "rustc", "cargo", "accepted"), [
     ("1.98.1", "1.98.1", "1.98.1", True),
-    ("1.100.1", "1.100.1", "1.100.1", True),
-    ("1.100.1", "1.98.1", "1.100.1", False),
-    ("1.100.1", "1.100.1", "1.100.10", False),
-    ("1.98.1", "1.98.1", "1.100.1", False),
+    ("1.101.0", "1.101.0", "1.101.0", True),
+    ("1.101.0", "1.98.1", "1.101.0", False),
+    ("1.101.0", "1.101.0", "1.101.01", False),
+    ("1.98.1", "1.98.1", "1.101.0", False),
 ])
 def test_netbsd_guest_requires_matching_rust_and_cargo(expected, rustc, cargo, accepted):
     guest = Path(__file__).resolve().parents[2] / "scripts/netbsd-toolchain-guest.sh"

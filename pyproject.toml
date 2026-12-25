@@ -71,6 +71,9 @@ testpaths = [
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_rotation.py",
 ]
+"emule_test_harness/netbsd_guest_boot.py" = [
+    "test_bsd_install_media.py",
+]
 "emule_test_harness/paths.py" = [
     "test_bounded_process_output.py",
     "test_persisted_soak_controller.py",
