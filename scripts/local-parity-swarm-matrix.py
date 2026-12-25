@@ -533,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
             exe_override=args.ed2k_server_exe,
         )
         server_process = ed2k_server.process
-        print(f"[swarm] ed2k_server server on {server_ip}:{server_ed2k} (admin {server_admin})", flush=True)
+        print(f"[swarm] ed2k_server server on {ed2k_server.ed2k_host}:{ed2k_server.ed2k_port} (admin {ed2k_server.admin_base_url})", flush=True)
 
         ip_iter = iter(client_ips)
         for i in range(args.mfc_count):
@@ -542,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
             c = SwarmClient("mfc", i, ip, tcp, udp, rest, args.api_key)
             print(f"[swarm] launching {c.name} on {ip} (tcp {tcp}/udp {udp}/rest {rest})", flush=True)
             launch_mfc(c, app_exe=Path(args.app_exe), seed_dir=seed_dir, artifacts=artifacts,
-                       server_ip=server_ip, ed2k_port=server_ed2k, timeout=args.rest_ready_timeout_seconds,
+                       server_ip=ed2k_server.ed2k_host, ed2k_port=ed2k_server.ed2k_port, timeout=args.rest_ready_timeout_seconds,
                        crypt=args.crypt == "on")
             clients.append(c)
         # The queuing cell uses the first rust as the slot-capped uploader; the slot
@@ -557,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[swarm] launching {c.name} on {ip} (ed2k {tcp}/kad {kad}/rest {rest})"
                   + (f" uploadSlots={slots}" if slots is not None else ""), flush=True)
             launch_rust(c, rust_exe=rust_exe, rust_repo=rust_repo, artifacts=artifacts,
-                        server_ip=server_ip, ed2k_port=server_ed2k, kad_port=kad,
+                        server_ip=ed2k_server.ed2k_host, ed2k_port=ed2k_server.ed2k_port, kad_port=kad,
                         timeout=args.server_connect_timeout_seconds, base_upload_slots=slots,
                         crypt=args.crypt == "on")
             clients.append(c)

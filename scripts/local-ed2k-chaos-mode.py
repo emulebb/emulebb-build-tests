@@ -396,8 +396,8 @@ def run_local_ed2k_chaos(args: argparse.Namespace) -> dict[str, object]:
         )
         dtt.write_server_met(
             Path(client2["config_dir"]) / "server.met",
-            address=p2p_address,
-            port=ports["ed2k_tcp"],
+            address=ed2k_server.ed2k_host,
+            port=ed2k_server.ed2k_port,
             name="emulebb-local-e2e",
         )
         report["checks"]["corrupt_startup_metadata"] = corrupt_config_metadata(Path(client1["config_dir"]))
@@ -449,8 +449,8 @@ def run_local_ed2k_chaos(args: argparse.Namespace) -> dict[str, object]:
         report["checks"]["initial_server_connect_after_corrupt_server_met"] = dtt.add_and_connect_server(
             base_url,
             args.api_key,
-            address=p2p_address,
-            port=ports["ed2k_tcp"],
+            address=ed2k_server.ed2k_host,
+            port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
         )
         report["checks"]["initial_server_client"] = ed2k_harness.wait_for_server_client(
@@ -480,8 +480,8 @@ def run_local_ed2k_chaos(args: argparse.Namespace) -> dict[str, object]:
         report["checks"]["restart_server_connect"] = dtt.add_and_connect_server(
             base_url,
             args.api_key,
-            address=p2p_address,
-            port=ports["ed2k_tcp"],
+            address=ed2k_server.ed2k_host,
+            port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
         )
         report["checks"]["restart_add_or_resume"] = add_or_resume_after_churn(base_url, args.api_key, exported_link, transfer_hash)

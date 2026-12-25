@@ -46,6 +46,33 @@ def test_local_file_waits_use_the_current_observer_signature(script):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("script", [
+    "local-ed2k-chaos-mode.py", "local-ed2k-search-soak.py",
+    "local-parity-swarm-matrix.py", "radarr-sonarr-emulebb-live.py",
+    "godzilla-local-swarm.py",
+])
+def test_local_clients_follow_the_launched_listener_even_on_a_different_wsl_host(script):
+    path = Path(__file__).resolve().parents[2] / "scripts" / script
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    launch, = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute)
+        and node.value.func.attr == "launch_ed2k_server"
+    ]
+    server = launch.targets[0].id
+    calls = [
+        call for call in ast.walk(tree) if isinstance(call, ast.Call) and call.lineno > launch.lineno
+        and (isinstance(call.func, ast.Attribute) and call.func.attr in {"write_server_met", "add_and_connect_server"}
+             or isinstance(call.func, ast.Name) and call.func.id in {"launch_rust", "launch_mfc"})
+    ]
+    assert calls
+    for call in calls:
+        fields = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+        assert fields.get("address", fields.get("server_ip")) == f"{server}.ed2k_host"
+        assert fields.get("port", fields.get("ed2k_port")) == f"{server}.ed2k_port"
+
+
+@pytest.mark.unit
 def test_require_published_endpoint_uses_server_observed_host() -> None:
     endpoint = ed2k_server.require_published_endpoint(
         {

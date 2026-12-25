@@ -356,8 +356,8 @@ def main(argv: list[str] | None = None) -> int:
         for profile in (client1, client2):
             dtt.write_server_met(
                 Path(profile["config_dir"]) / "server.met",
-                address=p2p_address,
-                port=ports["ed2k_tcp"],
+                address=ed2k_server.ed2k_host,
+                port=ed2k_server.ed2k_port,
                 name="emulebb-local-e2e",
             )
         fixture_file = paths.source_artifacts_dir / "client2-shared" / SOAK_DOWNLOAD_NAME
@@ -411,8 +411,8 @@ def main(argv: list[str] | None = None) -> int:
         report["checks"]["emulebb_server_connect"] = dtt.add_and_connect_server(
             base_url,
             args.api_key,
-            address=p2p_address,
-            port=ports["ed2k_tcp"],
+            address=ed2k_server.ed2k_host,
+            port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
         )
         report["checks"]["emulebb_server_client"] = ed2k_harness.wait_for_server_client(

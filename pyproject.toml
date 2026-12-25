@@ -100,6 +100,22 @@ testpaths = [
 "emule_test_harness/windows_x86_replay_receipt.py" = [
     "test_windows_x86_replay_media.py",
 ]
+"scripts/godzilla-local-swarm.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_ed2k_server.py",
+]
+"scripts/local-ed2k-chaos-mode.py" = [
+    "test_ed2k_server.py",
+]
+"scripts/local-ed2k-search-soak.py" = [
+    "test_ed2k_server.py",
+]
+"scripts/local-parity-swarm-matrix.py" = [
+    "test_ed2k_server.py",
+]
 "scripts/qualify-windows-x86-nightly.py" = [
     "test_windows_x86_replay_media.py",
+]
+"scripts/radarr-sonarr-emulebb-live.py" = [
+    "test_ed2k_server.py",
 ]

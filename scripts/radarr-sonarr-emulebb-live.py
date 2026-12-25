@@ -4809,7 +4809,7 @@ def main() -> int:
             dtt.configure_client_profile(
                 config_dir=Path(profile["config_dir"]),
                 app_exe=paths.app_exe,
-                nick=dtt.CLIENT01.nick,
+                nick=CLIENT_IDENTITIES["emulebb"].nick,
                 tcp_port=local_ports["client1_tcp"],
                 udp_port=local_ports["client1_udp"],
                 ed2k_enabled=True,
@@ -4835,8 +4835,8 @@ def main() -> int:
             for config_dir in (Path(profile["config_dir"]), Path(seed_profile["config_dir"])):
                 dtt.write_server_met(
                     config_dir / "server.met",
-                    address=p2p_address,
-                    port=local_ports["ed2k_tcp"],
+                    address=local_ed2k_server.ed2k_host,
+                    port=local_ed2k_server.ed2k_port,
                     name="emulebb-local-e2e",
                 )
             local_ed2k_seed_app = live_common.launch_app(
@@ -4922,13 +4922,11 @@ def main() -> int:
             args.emule_api_key,
         )
         if args.deterministic_local_ed2k:
-            local_ed2k = report["deterministic_local_ed2k"]
-            local_ports = local_ed2k["ports"]  # type: ignore[index]
             report["checks"]["servers_connect"] = dtt.add_and_connect_server(
                 emule_base_url,
                 args.emule_api_key,
-                address=str(local_ed2k["p2p_address"]),  # type: ignore[index]
-                port=int(local_ports["ed2k_tcp"]),  # type: ignore[index]
+                address=local_ed2k_server.ed2k_host,
+                port=local_ed2k_server.ed2k_port,
                 timeout_seconds=args.emule_connection_timeout_seconds,
             )
         else:
