@@ -24,6 +24,15 @@ def rejections():
     ]
 
 
+def test_bilateral_transfer_keeps_unattributed_frames_and_excludes_only_the_observer():
+    request = {"family": "wire", "event": "packet", "keys": {"fileHash": FILE_HASH, "peerHash": "14" * 16}}
+    unknown = {"family": "wire", "event": "packet", "keys": {"fileHash": FILE_HASH}}
+    probe = {"family": "wire", "event": "packet", "keys": {"fileHash": FILE_HASH, "peerHash": evidence.OBSERVER_HASH.hex()}}
+    records = [request, probe, unknown, *rejections(), request]
+    assert evidence.transfer_records(records) == [request, unknown, request]
+    assert len(evidence.rejections(records, FILE_HASH)) == 2
+
+
 def test_only_rejections_for_the_current_observer_count():
     first, last = rejections()
     other = deepcopy(first)

@@ -803,6 +803,10 @@ def collect_transfer_diagnostics(
         raise RuntimeError("Rust diagnostic metadata lost the captured job identity or size.")
     verified_content = (manifest.get("verified_local_content")
                         if manifest.get("internal_storage_retired") is True else None)
+    rust_records, mfc_records = rust_capture.records, mfc_capture.records
+    if verify_duplicate_blocks:
+        rust_records = duplicate_block_evidence.transfer_records(rust_records)
+        mfc_records = duplicate_block_evidence.transfer_records(mfc_records)
     evidence = transfer_diagnostic_evidence.build_transfer_diagnostic_evidence(
         file_hash=file_hash,
         expected_file_name=expected_file_name,
@@ -811,8 +815,8 @@ def collect_transfer_diagnostics(
         expected_payload_encoding=expected_payload_encoding,
         rust_manifest=manifest,
         rust_verified_content=verified_content,
-        rust_records=rust_capture.records,
-        mfc_records=mfc_capture.records,
+        rust_records=rust_records,
+        mfc_records=mfc_records,
         metadata_recovery_required=metadata_recovery_required,
         expected_source_host=expected_source_host,
         expected_source_port=expected_source_port,

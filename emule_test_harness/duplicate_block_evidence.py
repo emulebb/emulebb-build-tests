@@ -34,6 +34,14 @@ def observe(*, host: str, port: int, source: str, file_hash: str, fixture: Path)
         return {"fileHash": file_hash.lower(), "peerHash": OBSERVER_HASH.hex(), "received": blocks}
 
 
+def transfer_records(records) -> list[dict]:
+    """Keep the original two-client transfer separate from the subsequent upload probe."""
+    # Both transfers use the same file. Only the dedicated observer's events
+    # belong to the second exchange. Keep unattributed frames in the exact check.
+    observer = OBSERVER_HASH.hex()
+    return [record for record in records if record.get("keys", {}).get("peerHash") != observer]
+
+
 def rejections(records, file_hash: str) -> list[dict]:
     """Validate rejection events in run order, excluding observe-only repeat events."""
     selected = [
