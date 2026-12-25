@@ -25,12 +25,13 @@ from .android_apk_lifecycle import (
 from .android_apk_upgrade import PROFILE, capture_stopped_profile, require_upgrade_pair
 from .android_emulator import _app_identity
 from .paths import get_workspace_output_root
-from .rust_local_ed2k import request_json
+from .rust_local_ed2k import request_json, require_download_id
 from .rust_rest_contract import settings_patch
 
 
 PREFIX = ("-s", "emulator-5580")
 ARM64 = "arm64-v8a"
+QUEUE_SAMPLE = "AndroidUpgradeSample.bin"
 
 
 def _admit_test_apk(manifest: Path, digest: str, source: str, signer: str) -> dict:
@@ -82,10 +83,14 @@ def _adb(adb: Path, port: int):
     return command
 
 
-def _offline(shell, *, install=False):
+def _offline(shell, api, *, install=False):
     """Reject non-loopback traffic from the entire disposable guest, including DNS."""
     for tool in ("iptables", "ip6tables"):
-        rule = ("!", "-o", "lo", "-j", "DROP")
+        # On API 37 fail promptly on guest network probes instead of holding
+        # framework callers in silent packet timeouts. No packet may leave.
+        reason = "icmp-port-unreachable" if tool == "iptables" else "icmp6-port-unreachable"
+        target = ("REJECT", "--reject-with", reason) if api == 37 else ("DROP",)
+        rule = ("!", "-o", "lo", "-j", *target)
         if install:
             shell(tool, "-w", "5", "-I", "OUTPUT", "1", *rule)
         shell(tool, "-w", "5", "-C", "OUTPUT", *rule)
@@ -113,17 +118,11 @@ def _prepare(command, shell, api, abi, evidence):
     command(*PREFIX, "wait-for-device", timeout=45)
     if shell("id", "-u") != "0":
         raise RuntimeError("Fresh emulator requires guest-level offline enforcement")
-    _offline(shell, install=True)
+    _offline(shell, api, install=True)
     evidence["guestEgress"] = "non-loopback-ipv4-and-ipv6-blocked"
     shell("input", "keyevent", "KEYCODE_WAKEUP")
     shell("wm", "dismiss-keyguard")
-    if api == 37:
-        # This disposable 16 KiB image loses its input transport during long
-        # scroll sequences. Fit the launcher and service controls in one view.
-        shell("wm", "density", "240")
-        if not re.search(r"(?m)^Override density: 240$", shell("wm", "density")):
-            raise RuntimeError("Signed guest did not apply the test display density")
-        evidence["guestDensityDpi"] = 240
+    evidence["guestEgressTarget"] = "REJECT" if api == 37 else "DROP"
 
 
 def _installed(shell, package, abi):
@@ -151,8 +150,8 @@ def _foreground(shell, uid):
         raise RuntimeError("The signed daemon is not running as a foreground service under the package UID")
 
 
-def _webui(base, key, capture):
-    """Load the actual APK assets. Only fresh, empty Search and Downloads may produce images."""
+def _webui(base, key, capture, expected_download=None):
+    """Render only our disposable app's empty listing or the single stopped test job."""
     from playwright.sync_api import sync_playwright
     from .rust_webui_live_proof import browser_api_key_write_script
 
@@ -173,8 +172,10 @@ def _webui(base, key, capture):
                 if label == "Search":
                     page.get_by_role("heading", name="Search", exact=True).wait_for(state="visible")
                 else:
-                    page.get_by_role("table", name="Downloads", exact=True).get_by_text(
-                        "No downloads.", exact=True).wait_for(state="visible")
+                    table = page.get_by_role("table", name="Downloads", exact=True)
+                    table.get_by_text(expected_download or "No downloads.", exact=True).wait_for(state="visible")
+                    if expected_download and table.locator("tbody > tr").count() != 1:
+                        raise RuntimeError("Only the retained sample should appear in this fresh guest")
                 if (page.url != base + path or page.get_by_placeholder("X-API-Key").is_visible()
                         or key in page.locator("body").inner_text()
                         or page.locator("input[type=password]:visible").count()):
@@ -190,8 +191,10 @@ def _loader_status(shell, uid):
     """Only classify this guest app's library load. Discard all linker text."""
     if type(uid) is not int or not 10000 <= uid < 100000:
         return "unavailable"
+    # A tail limit applies to the whole device before the UID filter. The
+    # admitted guest app has a fresh UID and _diagnostic_read bounds output.
     messages = _diagnostic_read(shell, "logcat", "-b", "main", "-d", "--uid=" + str(uid),
-                                "-t", "80", "-s", "nativeloader:V", "linker:V", "ndk_translation:V")
+                                "-s", "nativeloader:V", "linker:V", "ndk_translation:V")
     if not messages:
         return "unavailable"
     for line in reversed(messages.splitlines()):
@@ -235,6 +238,23 @@ def _failure(ui, phase, error, uid=None):
     return failure
 
 
+def _queue_witness(base, key, job_id):
+    """Keep one stopped eD2K job across replacement without contacting a peer."""
+    path = "/api/v1/downloads"
+    file_hash = "00112233445566778899aabbccddeeff"
+    if job_id is None:
+        link = f"ed2k://|file|{QUEUE_SAMPLE}|1|{file_hash}|/"
+        row = request_json(base, "POST", path, key,
+                           {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped"},
+                           expected_status=201)
+        job_id = require_download_id(row, expected_hash=file_hash)
+    row = request_json(base, "GET", f"{path}/{job_id}", key)
+    if (require_download_id(row, expected_hash=file_hash) != job_id or row.get("sizeBytes") != 1
+            or row.get("intent") != "stopped" or row.get("state") != "stopped"):
+        raise RuntimeError("Stopped download identity or state did not survive")
+    return job_id
+
+
 def _exercise(command, args, candidate, baseline, evidence):
     ui = ProductionUi(command, prefix=PREFIX)
     shell = ui.shell
@@ -243,7 +263,7 @@ def _exercise(command, args, candidate, baseline, evidence):
     port = command(*PREFIX, "forward", "--no-rebind", "tcp:0", "tcp:20017")
     if not re.fullmatch("[1-9][0-9]*", port) or int(port) > 65535:
         raise RuntimeError("Expected a private guest REST forward")
-    key, prior_state, uid = None, None, None
+    key, prior_state, uid, job_id = None, None, None, None
     nickname = "Upgrade " + uuid4().hex[:12]
     base = f"http://127.0.0.1:{port}"
     try:
@@ -251,16 +271,21 @@ def _exercise(command, args, candidate, baseline, evidence):
             if package is None:
                 continue
             evidence["phase"] = stage + "-install"
-            _offline(shell)
-            # For a translated run, make the old universal package use the same
-            # supported ABI as the replacement. The standalone chooses its own ABI.
+            _offline(shell, args.expected_api)
+            # In a translation guest, distinguish a same-ABI upgrade from a
+            # normal install of the universal package followed by an ABI switch.
             flags = ("-r",) if uid is not None else ()
-            if stage == "baseline" and evidence.get("executionMode") == "translated":
-                flags = ("--abi", args.abi)
+            expected_abi = args.abi
+            if stage == "baseline":
+                if args.guest_default_baseline:
+                    expected_abi = evidence["guestAbi"]
+                elif evidence.get("executionMode") == "translated":
+                    flags = ("--abi", args.abi)
+                evidence["baselineSelection"] = "guest-default" if args.guest_default_baseline else "matching"
             result = command(*PREFIX, "install", "--no-streaming", *flags, package["payloadPath"], timeout=120)
             if result.splitlines()[-1:] != ["Success"]:
                 raise RuntimeError("Android package manager rejected the signed APK")
-            installed = evidence[stage] = _installed(shell, package, args.abi)
+            installed = evidence[stage] = _installed(shell, package, expected_abi)
             if uid is not None and installed["uid"] != uid:
                 raise RuntimeError("Package replacement changed the Android UID")
             uid = installed["uid"]
@@ -272,7 +297,7 @@ def _exercise(command, args, candidate, baseline, evidence):
                 shell("pm", "grant", APPLICATION_ID, "android.permission.ACCESS_LOCAL_NETWORK")
             shell("dumpsys", "deviceidle", "whitelist", "+" + APPLICATION_ID)
             evidence["phase"] = stage + "-launcher"
-            _offline(shell)
+            _offline(shell, args.expected_api)
             shell("am", "start", "-W", "-n", APPLICATION_ID + "/.MainActivity")
             ui.wait_state("Stopped")
             evidence["phase"] = stage + "-credential"
@@ -310,12 +335,17 @@ def _exercise(command, args, candidate, baseline, evidence):
                         raise RuntimeError("Baseline profile setting was rejected")
                 elif settings["data"]["effective"]["network"]["nickname"] != nickname:
                     raise RuntimeError("The updated daemon did not use the persisted profile setting")
+                evidence["phase"] = stage + "-queue"
+                if stage == "candidate" and job_id is None:
+                    raise RuntimeError("Missing baseline download")
+                job_id = _queue_witness(base, key, job_id)
             if stage == "candidate":
                 evidence["phase"] = stage + "-browser"
-                _webui(base, key, args.report.parent if args.capture_webui else None)
+                _webui(base, key, args.report.parent if args.capture_webui else None,
+                       QUEUE_SAMPLE if job_id is not None else None)
                 installed.update(renderedWebui=True, capturedWebui=args.capture_webui)
             evidence["phase"] = stage + "-stop"
-            _offline(shell)
+            _offline(shell, args.expected_api)
             ui.click("stop_service")
             ui.wait_state("Stopped")
             installed["gracefulStop"] = True
@@ -329,7 +359,8 @@ def _exercise(command, args, candidate, baseline, evidence):
                 if prior_state is not None:
                     if prior_state[1:] != state[1:]:
                         raise RuntimeError("Profile UUID or persisted application settings changed")
-                    evidence.update(sameUid=True, sameProfile=True, sameSettings=True, sameBootstrapKey=True)
+                    evidence.update(sameUid=True, sameProfile=True, sameSettings=True, sameBootstrapKey=True,
+                                    sameStoppedDownload=True)
                 prior_state = state
     except Exception as error:
         evidence["failure"] = _failure(ui, evidence["phase"], error, uid)
@@ -361,12 +392,13 @@ def main():
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--baseline-source-sha")
     parser.add_argument("--baseline-manifest-sha256")
+    parser.add_argument("--guest-default-baseline", action="store_true")
     parser.add_argument("--fdroid", action="store_true")
     parser.add_argument("--capture-webui", action="store_true")
     args = parser.parse_args()
     output = get_workspace_output_root().resolve()
     inputs = (args.baseline, args.baseline_manifest_sha256, args.baseline_source_sha)
-    if (args.fdroid and (any(inputs) or args.abi != ARM64) or not args.fdroid and not all(inputs)
+    if (args.fdroid and (any(inputs) or args.guest_default_baseline or args.abi != ARM64) or not args.fdroid and not all(inputs)
             or args.report.exists() or args.report.is_symlink() or args.report.parent.is_symlink()
             or not re.fullmatch("[a-f0-9]{64}", args.expected_cert_sha256)
             or not re.fullmatch("[a-f0-9]{64}", args.manifest_sha256)

@@ -37,18 +37,23 @@ def test_local_fdroid_copy_is_bound_to_its_own_signer_and_native_abi(tmp_path):
         admit()
 
 
-def test_guest_requires_non_loopback_denial_for_both_protocols():
+@pytest.mark.parametrize("api", [28, 30, 34, 37])
+def test_guest_requires_non_loopback_denial_for_both_protocols(api):
     seen = []
 
     def shell(tool, *args):
+        reason = "icmp-port-unreachable" if tool == "iptables" else "icmp6-port-unreachable"
+        target = "REJECT --reject-with " + reason if api == 37 else "DROP"
+        rule = "! -o lo -j " + target
         seen.append((tool, args[2]))
         if "-S" in args:
-            return "-A OUTPUT ! -o lo -j DROP"
+            return "-A OUTPUT " + rule
+        assert " ".join(args).endswith(rule)
 
-    smoke._offline(shell, install=True)
+    smoke._offline(shell, api, install=True)
     assert seen == [(tool, action) for tool in ("iptables", "ip6tables") for action in ("-I", "-C", "-S")]
     with pytest.raises(RuntimeError, match="first output rule"):
-        smoke._offline(lambda *args: "-A OUTPUT -j ACCEPT")
+        smoke._offline(lambda *args: "-A OUTPUT -j ACCEPT", api)
 
 
 def test_unavailable_native_bridge_rejects_arm_before_installing_anything():
@@ -68,7 +73,7 @@ def test_unavailable_native_bridge_rejects_arm_before_installing_anything():
 
 
 @pytest.mark.parametrize("api", [34, 37])
-def test_only_16k_local_guest_uses_a_compact_launcher_view(monkeypatch, api):
+def test_only_16k_guest_uses_immediate_network_rejection(monkeypatch, api):
     root = False
     calls = []
     properties = {"ro.kernel.qemu": "1", "ro.debuggable": "1", "sys.boot_completed": "1",
@@ -86,17 +91,17 @@ def test_only_16k_local_guest_uses_a_compact_launcher_view(monkeypatch, api):
         if args[-1] == "root":
             root = True
 
-    monkeypatch.setattr(smoke, "_offline", lambda *args, **kwargs: None)
+    monkeypatch.setattr(smoke, "_offline", lambda shell, version, **kw: calls.append(("isolate", version)))
     evidence = {}
     smoke._prepare(command, shell, api, smoke.ARM64, evidence)
     assert evidence["executionMode"] == "translated"
-    assert (("wm", "density", "240") in calls) == (api == 37)
-    assert evidence.get("guestDensityDpi") == (240 if api == 37 else None)
+    assert ("isolate", api) in calls
+    assert evidence["guestEgressTarget"] == ("REJECT" if api == 37 else "DROP")
 
 
 def test_loader_status_is_scoped_to_the_admitted_uid_and_discards_dynamic_text():
     def shell(*args):
-        assert "--uid=12345" in args and "-t" in args
+        assert "--uid=12345" in args and "-t" not in args
         return ("libemulebb_android.so: dlopen failed: cannot locate symbol secret\n"
                 "unrelated.so: ok")
 
@@ -144,11 +149,15 @@ def test_startup_failure_retains_only_closed_service_facts(readable):
     assert secret not in json.dumps([failure, failure2])
 
 
-@pytest.mark.parametrize("broken", [None, "uid", "credential", "uuid", "settings", "lost-forward", "combined"])
-def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken):
+@pytest.mark.parametrize("guest_default", [False, True])
+@pytest.mark.parametrize("broken", [
+    None, "uid", "credential", "uuid", "settings", "lost-forward", "combined", "job", "intent", "state", "size",
+])
+def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, guest_default):
     installs, fixture, evidence = [], {}, {}
     key = "a" * 40
-    args = SimpleNamespace(abi="x86_64", expected_api=28, capture_webui=False, report=tmp_path / "report.json")
+    args = SimpleNamespace(abi="arm64-v8a", expected_api=34, capture_webui=False,
+                           guest_default_baseline=guest_default, report=tmp_path / "report.json")
     candidate = {"payloadPath": "single.apk", "buildIdentity": {"version": "0.1.2"}}
     baseline = {"payloadPath": "universal.apk", "buildIdentity": {"version": "0.1.1"}}
 
@@ -171,9 +180,24 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
         return 200, json.dumps({"data": {"effective": {"network": {"nickname": name}}},
                                 "meta": {"settingsRevision": "1"}}).encode()
 
-    def patch(base, method, path, supplied, body):
-        fixture.update(body["set"]["network"])
-        return {"application": {"failed": []}}
+    job = {"id": "17", "hash": "00112233445566778899aabbccddeeff", "sizeBytes": 1,
+           "intent": "stopped", "state": "stopped"}
+    queue_reads = []
+
+    def api_call(base, method, path, supplied, body=None, **options):
+        if method == "PATCH":
+            fixture.update(body["set"]["network"])
+            return {"application": {"failed": []}}
+        assert supplied == key
+        if method == "POST":
+            assert len(installs) == 1 and path == "/api/v1/downloads" and options["expected_status"] == 201
+            assert body["intent"] == "stopped" and job["hash"] in body["source"]["link"]
+            return job
+        assert method == "GET" and path == "/api/v1/downloads/17"
+        queue_reads.append(len(installs))
+        overrides = {"job": {"id": "18"}, "intent": {"intent": "started"}, "state": {"state": "paused"},
+                     "size": {"sizeBytes": 2}}
+        return {**job, **(overrides.get(broken, {}) if len(installs) == 2 else {})}
 
     def profile(*args):
         return 150, "other" if broken == "uuid" and len(installs) == 2 else "id", {"network": fixture}
@@ -190,19 +214,28 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
 
         click = wait_state = shell
 
-    for name in ("_prepare", "_offline", "_webui", "_app_identity", "_foreground"):
+    def prepare(*args):
+        evidence.update(executionMode="translated", guestAbi="x86_64")
+
+    def installed(shell, package, abi):
+        expected = "x86_64" if len(installs) == 1 and guest_default else "arm64-v8a"
+        assert abi == expected
+        return {"uid": 10000 + (len(installs) if broken == "uid" else 0)}
+
+    monkeypatch.setattr(smoke, "_prepare", prepare)
+    for name in ("_offline", "_webui", "_app_identity", "_foreground"):
         monkeypatch.setattr(smoke, name, lambda *args: None)
     monkeypatch.setattr(smoke, "ProductionUi", UI)
     monkeypatch.setattr(smoke, "_request", request)
-    monkeypatch.setattr(smoke, "request_json", patch)
+    monkeypatch.setattr(smoke, "request_json", api_call)
     monkeypatch.setattr(smoke, "capture_stopped_profile", profile)
-    monkeypatch.setattr(smoke, "_installed", lambda *args: {"uid": 10000 + (len(installs) if broken == "uid" else 0)})
+    monkeypatch.setattr(smoke, "_installed", installed)
     if broken == "lost-forward":
         with pytest.raises(RuntimeError, match="forward failed"):
             smoke._exercise(command, args, candidate, baseline, evidence)
         assert evidence["phase"] == "remove-forward"
     elif broken:
-        with pytest.raises(RuntimeError, match="UID|authentication|UUID|setting"):
+        with pytest.raises(RuntimeError, match="UID|authentication|UUID|setting|download"):
             smoke._exercise(command, args, candidate, baseline, evidence)
         assert "sameProfile" not in evidence
         if broken == "combined":
@@ -210,8 +243,11 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
             assert evidence["forwardRemovalFailure"] == {"code": "other", "stage": "remove-forward"}
     else:
         smoke._exercise(command, args, candidate, baseline, evidence)
-        assert installs[0][-1] == "universal.apk"
+        abi_args = () if guest_default else ("--abi", "arm64-v8a")
+        assert installs[0] == ("--no-streaming", *abi_args, "universal.apk")
+        assert evidence["baselineSelection"] == ("guest-default" if guest_default else "matching")
         assert installs[1] == ("--no-streaming", "-r", "single.apk")
         assert evidence["sameUid"] and evidence["sameProfile"] and evidence["sameBootstrapKey"]
         assert evidence["sameSettings"] and evidence["candidate"]["renderedWebui"]
+        assert evidence["sameStoppedDownload"] and queue_reads == [1, 2]
     assert key not in json.dumps(evidence)
