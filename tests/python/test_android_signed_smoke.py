@@ -43,7 +43,7 @@ def test_guest_requires_non_loopback_denial_for_both_protocols(api):
 
     def shell(tool, *args):
         reason = "icmp-port-unreachable" if tool == "iptables" else "icmp6-port-unreachable"
-        target = "REJECT --reject-with " + reason if api == 37 else "DROP"
+        target = "REJECT --reject-with " + reason if api != 34 else "DROP"
         rule = "! -o lo -j " + target
         seen.append((tool, args[2]))
         if "-S" in args:
@@ -72,8 +72,8 @@ def test_unavailable_native_bridge_rejects_arm_before_installing_anything():
     assert evidence["guestAbi"] == "x86_64" and not evidence["nativeBridge"]
 
 
-@pytest.mark.parametrize("api", [34, 37])
-def test_only_16k_guest_uses_immediate_network_rejection(monkeypatch, api):
+@pytest.mark.parametrize("api", [30, 34, 37])
+def test_owned_guest_keeps_network_checks_offline(monkeypatch, api):
     root = False
     calls = []
     properties = {"ro.kernel.qemu": "1", "ro.debuggable": "1", "sys.boot_completed": "1",
@@ -84,7 +84,10 @@ def test_only_16k_guest_uses_immediate_network_rejection(monkeypatch, api):
         calls.append(args)
         if args[0] == "getprop":
             return properties[args[1]]
-        return {"id": "0" if root else "2000", "am": "0", "pm": "", "input": "", "wm": "Override density: 240"}[args[0]]
+        if args[0] == "settings":
+            assert api == 30 and not root and args[2:4] == ("global", "captive_portal_mode")
+            return "0"
+        return {"id": "0" if root else "2000", "am": "0", "pm": "", "input": "", "wm": ""}[args[0]]
 
     def command(*args, **kwargs):
         nonlocal root
@@ -96,7 +99,8 @@ def test_only_16k_guest_uses_immediate_network_rejection(monkeypatch, api):
     smoke._prepare(command, shell, api, smoke.ARM64, evidence)
     assert evidence["executionMode"] == "translated"
     assert ("isolate", api) in calls
-    assert evidence["guestEgressTarget"] == ("REJECT" if api == 37 else "DROP")
+    assert evidence["guestEgressTarget"] == ("REJECT" if api != 34 else "DROP")
+    assert (("settings", "put", "global", "captive_portal_mode", "0") in calls) == (api == 30)
 
 
 def test_loader_status_is_scoped_to_the_admitted_uid_and_discards_dynamic_text():
@@ -149,15 +153,23 @@ def test_startup_failure_retains_only_closed_service_facts(readable):
     assert secret not in json.dumps([failure, failure2])
 
 
-@pytest.mark.parametrize("guest_default", [False, True])
+def test_bootstrap_diagnostics_only_report_presence():
+    def check(*args):
+        assert args[0] == "test" and args[1] in {"-d", "-s"}
+        return "present" if args[1] == "-d" else "do not retain this error"
+
+    assert smoke._bootstrap_progress(check) == {"directory": "present", "settings": "unknown"}
+
+
+@pytest.mark.parametrize("selection", ["matching", "guest-default", "reselect"])
 @pytest.mark.parametrize("broken", [
     None, "uid", "credential", "uuid", "settings", "lost-forward", "combined", "job", "intent", "state", "size",
 ])
-def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, guest_default):
+def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, selection):
     installs, fixture, evidence = [], {}, {}
     key = "a" * 40
     args = SimpleNamespace(abi="arm64-v8a", expected_api=34, capture_webui=False,
-                           guest_default_baseline=guest_default, report=tmp_path / "report.json")
+                           baseline_abi=selection, report=tmp_path / "report.json")
     candidate = {"payloadPath": "single.apk", "buildIdentity": {"version": "0.1.2"}}
     baseline = {"payloadPath": "universal.apk", "buildIdentity": {"version": "0.1.1"}}
 
@@ -218,7 +230,7 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
         evidence.update(executionMode="translated", guestAbi="x86_64")
 
     def installed(shell, package, abi):
-        expected = "x86_64" if len(installs) == 1 and guest_default else "arm64-v8a"
+        expected = "x86_64" if len(installs) == 1 and selection != "matching" else "arm64-v8a"
         assert abi == expected
         return {"uid": 10000 + (len(installs) if broken == "uid" else 0)}
 
@@ -239,15 +251,20 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
             smoke._exercise(command, args, candidate, baseline, evidence)
         assert "sameProfile" not in evidence
         if broken == "combined":
-            assert evidence["failure"]["stage"] == "candidate-credential"
+            failed_stage = "baseline" if selection == "reselect" else "candidate"
+            assert evidence["failure"]["stage"] == failed_stage + "-credential"
             assert evidence["forwardRemovalFailure"] == {"code": "other", "stage": "remove-forward"}
     else:
         smoke._exercise(command, args, candidate, baseline, evidence)
-        abi_args = () if guest_default else ("--abi", "arm64-v8a")
+        abi_args = ("--abi", "arm64-v8a") if selection == "matching" else ()
         assert installs[0] == ("--no-streaming", *abi_args, "universal.apk")
-        assert evidence["baselineSelection"] == ("guest-default" if guest_default else "matching")
-        assert installs[1] == ("--no-streaming", "-r", "single.apk")
+        assert evidence["baselineSelection"] == selection
+        if selection == "reselect":
+            assert installs[1] == ("--no-streaming", "-r", "--abi", "arm64-v8a", "universal.apk")
+            assert "initial" in evidence and evidence["baseline"]["gracefulStop"]
+        assert installs[-1] == ("--no-streaming", "-r", "single.apk")
         assert evidence["sameUid"] and evidence["sameProfile"] and evidence["sameBootstrapKey"]
         assert evidence["sameSettings"] and evidence["candidate"]["renderedWebui"]
-        assert evidence["sameStoppedDownload"] and queue_reads == [1, 2]
+        assert evidence["sameStoppedDownload"]
+        assert queue_reads == ([1, 2, 3] if selection == "reselect" else [1, 2])
     assert key not in json.dumps(evidence)
