@@ -15,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from emule_test_harness.ed2k_file_observer import Ed2kFileObserver  # noqa: E402
 from emule_test_harness import ed2k_server as ed2k_harness  # noqa: E402
 from emule_test_harness import converged_live_wire  # noqa: E402
 from emule_test_harness import diag_event_diff  # noqa: E402
@@ -542,16 +543,17 @@ def audit_local_kad_diagnostics(
     rust_dir: Path,
     mfc_dir: Path,
     *,
-    expected_ip: str,
+    rust_endpoint: str,
+    mfc_endpoint: str,
     rust_process_id: int,
     mfc_process_id: int,
 ) -> dict[str, int]:
     """Fail a local-only run as soon as either client reaches a nonlocal Kad peer."""
 
     counts = {"rustPackets": 0, "mfcPackets": 0}
-    for side, directory, process_id, count_key in (
-        ("rust", rust_dir, rust_process_id, "rustPackets"),
-        ("emule", mfc_dir, mfc_process_id, "mfcPackets"),
+    for side, directory, process_id, count_key, expected_peer in (
+        ("rust", rust_dir, rust_process_id, "rustPackets", mfc_endpoint),
+        ("emule", mfc_dir, mfc_process_id, "mfcPackets", rust_endpoint),
     ):
         for record in current_kad_packet_records(
             directory,
@@ -561,7 +563,7 @@ def audit_local_kad_diagnostics(
             counts[count_key] += 1
             keys = record.get("keys") or {}
             peer = str(keys.get("peer") or "") if isinstance(keys, dict) else ""
-            if peer.rsplit(":", 1)[0] != expected_ip:
+            if peer != expected_peer:
                 raise RuntimeError(
                     f"Local Kad isolation failed: {side} packet reached a nonlocal peer."
                 )
@@ -664,7 +666,7 @@ def download_emulebb_fixture_to_rust(
     *,
     emulebb_base_url: str,
     rust_base_url: str,
-    admin_base_url: str,
+    file_observer: Ed2kFileObserver,
     api_key: str,
     fixture_path: Path,
     fixture_sha256: str,
@@ -690,11 +692,8 @@ def download_emulebb_fixture_to_rust(
     link = str(shared_file_link["link"])
     link_info = dtt.parse_ed2k_file_link(link)
     transfer_hash = str(link_info["hash"])
-    server_file = ed2k_harness.wait_for_server_file(
-        admin_base_url,
-        api_key,
-        transfer_hash,
-        server_publish_timeout_seconds,
+    server_file = file_observer.wait_for_file(
+        transfer_hash, int(link_info["size"]), server_publish_timeout_seconds,
     )
     search = rust_local_ed2k.wait_for_server_search_result(
         rust_base_url,
@@ -1264,6 +1263,8 @@ def verify_rust_same_session_republish(
     client_nick: str,
     endpoint_port: int,
     server_control: ed2k_harness.Ed2kServerControl,
+    file_observer: Ed2kFileObserver,
+    file_size: int,
     timeout_seconds: float,
 ) -> dict[str, object]:
     """Unshares and re-shares one file without reconnecting, proving source deduplication."""
@@ -1286,7 +1287,7 @@ def verify_rust_same_session_republish(
         timeout_seconds,
     )
     initial_file = require_single_source_endpoint(
-        server_control.get_file(transfer_hash),
+        file_observer.observe(transfer_hash, file_size),
         host=observed_host,
         port=endpoint_port,
     )
@@ -1306,7 +1307,7 @@ def verify_rust_same_session_republish(
         timeout_seconds,
     )
     retained_server_file = require_single_source_endpoint(
-        server_control.get_file(transfer_hash),
+        file_observer.observe(transfer_hash, file_size),
         host=observed_host,
         port=endpoint_port,
     )
@@ -1331,7 +1332,7 @@ def verify_rust_same_session_republish(
         timeout_seconds,
     )
     final_file = require_single_source_endpoint(
-        server_control.get_file(transfer_hash),
+        file_observer.observe(transfer_hash, file_size),
         host=observed_host,
         port=endpoint_port,
     )
@@ -1390,6 +1391,8 @@ def recycle_rust_publisher(
     transfer_hash: str,
     endpoint_port: int,
     server_control: ed2k_harness.Ed2kServerControl,
+    file_observer: Ed2kFileObserver,
+    file_size: int,
     rest_ready_timeout_seconds: float,
     connect_timeout_seconds: float,
     withdraw_timeout_seconds: float,
@@ -1401,9 +1404,9 @@ def recycle_rust_publisher(
     observed_host = str(initial_client.get("ip") or "")
     if not observed_host:
         raise RuntimeError(f"Rust publisher observation has no server-visible IP: {initial_client!r}")
-    initial_file = server_control.wait_for_file(transfer_hash, publish_timeout_seconds)
-    initial_endpoint = server_control.wait_for_file_endpoint(
-        transfer_hash,
+    initial_file = file_observer.wait_for_file(transfer_hash, file_size, publish_timeout_seconds)
+    initial_endpoint = file_observer.wait_for_source(
+        transfer_hash, file_size,
         observed_host,
         endpoint_port,
         publish_timeout_seconds,
@@ -1425,8 +1428,8 @@ def recycle_rust_publisher(
     if shutdown_return_code != 0:
         raise RuntimeError(f"eMuleBB Rust exited {shutdown_return_code} after REST shutdown.")
     withdrawn_client = server_control.wait_for_client_absent(client_nick, withdraw_timeout_seconds)
-    withdrawn_endpoint = server_control.wait_for_file_endpoint_absent(
-        transfer_hash,
+    withdrawn_endpoint = file_observer.wait_for_source_absent(
+        transfer_hash, file_size,
         observed_host,
         endpoint_port,
         withdraw_timeout_seconds,
@@ -1450,9 +1453,9 @@ def recycle_rust_publisher(
         reconnect = request_json(base_url, "POST", "/api/v1/servers/operations/connect", api_key)
         connected = wait_for_rust_ed2k_connected(base_url, api_key, connect_timeout_seconds)
         reconnected_client = server_control.wait_for_client_shared_files(client_nick, 1, publish_timeout_seconds)
-        republished_file = server_control.wait_for_file(transfer_hash, publish_timeout_seconds)
-        republished_endpoint = server_control.wait_for_file_endpoint(
-            transfer_hash,
+        republished_file = file_observer.wait_for_file(transfer_hash, file_size, publish_timeout_seconds)
+        republished_endpoint = file_observer.wait_for_source(
+            transfer_hash, file_size,
             observed_host,
             endpoint_port,
             publish_timeout_seconds,
@@ -1576,6 +1579,7 @@ def main(argv: list[str] | None = None) -> int:
     server_process: subprocess.Popen | None = None
     rust_process: subprocess.Popen[str] | None = None
     emulebb_app = None
+    high_id_pool = None
     current_phase = "initializing"
 
     try:
@@ -1621,6 +1625,18 @@ def main(argv: list[str] | None = None) -> int:
             **({"sourceRevision": identity["source"]["revision"], "receipt": identity["receipt"]} if identity else {}),
         }
 
+        # The managed upstream server does not probe private WSL addresses.
+        # Use separate host-only HighID aliases unless the caller owns the binding.
+        if not (args.p2p_bind_interface_name or args.p2p_bind_interface_address):
+            current_phase = "provision_local_peers"
+            high_id_pool, p2p_address, _ = dtt.provision_windows_high_id_address()
+            (rust_address,) = high_id_pool.acquire(1)
+            report["network"]["p2p_bind_interface_address"] = p2p_address
+        else:
+            rust_address = p2p_address
+        client_p2p_address = p2p_address
+        report["network"]["rust_p2p_address"] = rust_address
+
         server_dir = paths.source_artifacts_dir / "ed2k-server"
         current_phase = "start_ed2k_server"
         ed2k_server = ed2k_harness.launch_ed2k_server(
@@ -1631,6 +1647,8 @@ def main(argv: list[str] | None = None) -> int:
             token=args.api_key,
             admin_address=args.lan_bind_addr,
             ed2k_address=p2p_address,
+            advertised_address_override=p2p_address if high_id_pool is not None else None,
+            hairpin_lan_clients=high_id_pool is not None,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
         )
@@ -1638,7 +1656,7 @@ def main(argv: list[str] | None = None) -> int:
         admin_base_url = ed2k_server.admin_base_url
         server_address = ed2k_server.ed2k_host
         server_endpoint = f"{server_address}:{ed2k_server.ed2k_port}"
-        client_p2p_address = ed2k_harness.resolve_route_bind_ip(server_address, ed2k_server.ed2k_port)
+        file_observer = Ed2kFileObserver(server_address, ed2k_server.ed2k_port)
         report["network"]["server_endpoint"] = server_endpoint
         report["network"]["client_p2p_address"] = client_p2p_address
         report["checks"]["server_build"] = ed2k_server.build
@@ -1670,7 +1688,7 @@ def main(argv: list[str] | None = None) -> int:
                     'transfers.upload.baseSlots': 1}
                    if args.verify_completed_download_release else {}),
                 'network.kadEnabled': bool(args.rust_kad_enabled),
-                'network.p2p.bindIp': client_p2p_address,
+                'network.p2p.bindIp': rust_address,
                 'network.p2p.tcpPort': rust_ed2k_port,
                 'network.nickname': rust_spec.nick,
                 'network.p2p.udpPort': rust_kad_port,
@@ -1716,7 +1734,10 @@ def main(argv: list[str] | None = None) -> int:
         link_info = dtt.parse_ed2k_file_link(link)
         transfer_hash = str(link_info["hash"])
         report["checks"]["rust_shared_file"] = rust_file
-        report["checks"]["rust_server_file"] = ed2k_harness.wait_for_server_file(admin_base_url, args.api_key, transfer_hash, args.server_publish_timeout_seconds)
+        current_phase = "rust_wire_publication"
+        report["checks"]["rust_server_file"] = file_observer.wait_for_file(
+            transfer_hash, int(link_info["size"]), args.server_publish_timeout_seconds,
+        )
         server_control = ed2k_harness.ed2k_server_control(admin_base_url, args.api_key)
         if args.verify_same_session_republish:
             current_phase = "rust_same_session_republish"
@@ -1730,6 +1751,7 @@ def main(argv: list[str] | None = None) -> int:
                 client_nick=CLIENT_RUST.nick,
                 endpoint_port=rust_ed2k_port,
                 server_control=server_control,
+                file_observer=file_observer, file_size=int(link_info["size"]),
                 timeout_seconds=args.server_publish_timeout_seconds,
             )
         if args.verify_source_lifecycle:
@@ -1746,6 +1768,7 @@ def main(argv: list[str] | None = None) -> int:
                 transfer_hash=transfer_hash,
                 endpoint_port=rust_ed2k_port,
                 server_control=server_control,
+                file_observer=file_observer, file_size=int(link_info["size"]),
                 rest_ready_timeout_seconds=args.rest_ready_timeout_seconds,
                 connect_timeout_seconds=args.server_connect_timeout_seconds,
                 withdraw_timeout_seconds=args.source_withdraw_timeout_seconds,
@@ -1793,11 +1816,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         report["checks"]["mfc_local_nodes_fixture"] = local_kad.write_nodes_dat(
             Path(emulebb["config_dir"]) / "nodes.dat",
-            owner=mfc_spec, peers=[mfc_spec, rust_spec], peer_address=client_p2p_address,
+            owner=mfc_spec, peers=[mfc_spec, rust_spec], peer_address=rust_address,
         )
         report["checks"]["mfc_local_nodes_preflight"] = local_kad.validate_local_nodes_dat(
             Path(emulebb["config_dir"]) / "nodes.dat",
-            peer_address=client_p2p_address, expected_udp_ports={rust_spec.udp_port},
+            peer_address=rust_address, expected_udp_ports={rust_spec.udp_port},
         )
         current_phase = "launch_emulebb"
         emulebb_app = live_common.launch_app(paths.app_exe, Path(emulebb["profile_base"]), minimized_to_tray=True)
@@ -1809,6 +1832,7 @@ def main(argv: list[str] | None = None) -> int:
             dtt.rest_smoke.wait_for_rest_ready(emulebb_base_url, args.api_key, args.rest_ready_timeout_seconds)
         )
         if args.rust_kad_enabled:
+            current_phase = "local_kad_exchange"
             report["checks"]["mfc_kad_start"] = kad_request(
                 emulebb_base_url, "POST", "/api/v1/kad/operations/start", args.api_key, {}
             )
@@ -1817,7 +1841,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             report["checks"]["mfc_to_rust_kad_bootstrap"] = kad_request(
                 emulebb_base_url, "POST", "/api/v1/kad/operations/bootstrap", args.api_key,
-                {"address": client_p2p_address, "port": rust_kad_port},
+                {"address": rust_address, "port": rust_kad_port},
             )
             report["checks"]["rust_to_mfc_kad_bootstrap"] = kad_request(
                 rust_base_url, "POST", "/api/v1/kad/operations/bootstrap", args.api_key,
@@ -1829,7 +1853,8 @@ def main(argv: list[str] | None = None) -> int:
                     report["checks"]["local_kad_isolation"] = audit_local_kad_diagnostics(
                         rust_packet_dir,
                         Path(emulebb["profile_base"]) / "logs",
-                        expected_ip=client_p2p_address,
+                        rust_endpoint=f"{rust_address}:{rust_kad_port}",
+                        mfc_endpoint=f"{client_p2p_address}:{mfc_spec.udp_port}",
                         rust_process_id=rust_process.pid,
                         mfc_process_id=mfc_process_id,
                     )
@@ -1851,6 +1876,7 @@ def main(argv: list[str] | None = None) -> int:
             report["checks"]["local_kad_ready"] = live_common.wait_for(
                 local_kad_ready, args.kad_connect_timeout_seconds, 2.0, "Rust/MFC local Kad connectivity"
             )
+        current_phase = "mfc_server_connect"
         report["checks"]["emulebb_server_connect"] = dtt.add_and_connect_server(
             emulebb_base_url,
             args.api_key,
@@ -1858,21 +1884,22 @@ def main(argv: list[str] | None = None) -> int:
             port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
         )
+        current_phase = "rust_to_mfc"
         report["checks"]["emulebb_transfer_add"] = dtt.add_transfer(
             emulebb_base_url, args.api_key, link, transfer_hash
         )
         if args.verify_reflected_self_source:
             current_phase = "mfc_reflected_self_source"
-            server_control.wait_for_file_endpoint(
-                transfer_hash,
+            file_observer.wait_for_source(
+                transfer_hash, int(link_info["size"]),
                 client_p2p_address,
                 ports["client1_tcp"],
                 args.server_publish_timeout_seconds,
                 "MFC requester source publication",
             )
             disconnect_mfc_servers(emulebb_base_url, args.api_key)
-            server_control.wait_for_file_endpoint_absent(
-                transfer_hash,
+            file_observer.wait_for_source_absent(
+                transfer_hash, int(link_info["size"]),
                 client_p2p_address,
                 ports["client1_tcp"],
                 args.source_withdraw_timeout_seconds,
@@ -1891,8 +1918,8 @@ def main(argv: list[str] | None = None) -> int:
                 port=ed2k_server.ed2k_port,
                 timeout_seconds=args.server_connect_timeout_seconds,
             )
-            server_control.wait_for_file_endpoint(
-                transfer_hash,
+            file_observer.wait_for_source(
+                transfer_hash, int(link_info["size"]),
                 client_p2p_address,
                 ports["client1_tcp"],
                 args.server_publish_timeout_seconds,
@@ -1938,10 +1965,11 @@ def main(argv: list[str] | None = None) -> int:
             "sha256": emulebb_fixture_sha256,
             "unicode_name": True,
         }
+        current_phase = "mfc_to_rust"
         reverse_transfer = download_emulebb_fixture_to_rust(
             emulebb_base_url=emulebb_base_url,
             rust_base_url=rust_base_url,
-            admin_base_url=admin_base_url,
+            file_observer=file_observer,
             api_key=args.api_key,
             fixture_path=emulebb_fixture_path,
             fixture_sha256=emulebb_fixture_sha256,
@@ -1987,7 +2015,7 @@ def main(argv: list[str] | None = None) -> int:
             reuse_transfer = download_emulebb_fixture_to_rust(
                 emulebb_base_url=emulebb_base_url,
                 rust_base_url=rust_base_url,
-                admin_base_url=admin_base_url,
+                file_observer=file_observer,
                 api_key=args.api_key,
                 fixture_path=reuse_fixture_path,
                 fixture_sha256=reuse_fixture_sha256,
@@ -2037,8 +2065,15 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup[CLIENT_EMULEBB.profile_id] = {"ok": True}
             except Exception as exc:
                 cleanup[CLIENT_EMULEBB.profile_id] = {"ok": False, "type": type(exc).__name__, "message": str(exc)}
-        rust_client.stop_process_tree(rust_process)
-        ed2k_harness.stop_process(server_process)
+        try:
+            rust_client.stop_process_tree(rust_process)
+        finally:
+            try:
+                ed2k_harness.stop_process(server_process)
+            finally:
+                if high_id_pool is not None:
+                    high_id_pool.release()
+                    cleanup["local_peer_addresses"] = {"released": True}
         report["cleanup"] = cleanup
         report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         harness_cli_common.write_json_file(paths.source_artifacts_dir / "emulebb-rust-emulebb-cross-client-result.json", report)

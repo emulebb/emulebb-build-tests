@@ -2241,7 +2241,7 @@ def main(argv: list[str] | None = None) -> int:
             high_id_pool,
             high_id_address,
             _windows_route_address,
-        ) = dtt.provision_relayed_reask_high_id_address()
+        ) = dtt.provision_windows_high_id_address()
         peer_ips = high_id_pool.acquire(3)
         ports = dtt.choose_distinct_ports(args.lan_bind_addr)
         used_ports = set(ports.values())

@@ -2316,15 +2316,32 @@ def snapshot_directory(path: Path, *, hash_limit_bytes: int) -> list[dict[str, o
 
 
 def collect_client1_download_snapshot(
-    *,
-    base_url: str,
-    api_key: str,
-    download_id: str,
-    incoming_path: Path,
-    temp_dir: Path,
+    *, base_url: str, api_key: str, download_id: str, incoming_path: Path, temp_dir: Path,
     hash_limit_bytes: int,
 ) -> dict[str, object]:
-    """Collects REST and filesystem state for one Rust download job."""
+    """Inspect a Rust download using its allocated job ID."""
+    return _collect_download_snapshot(
+        base_url, api_key, "download", f"/api/v1/downloads/{download_id}",
+        incoming_path, temp_dir, hash_limit_bytes,
+    )
+
+
+def collect_client1_transfer_snapshot(
+    *, base_url: str, api_key: str, transfer_hash: str, incoming_path: Path, temp_dir: Path,
+    hash_limit_bytes: int,
+) -> dict[str, object]:
+    """Inspect an MFC transfer using its eD2K hash."""
+    return _collect_download_snapshot(
+        base_url, api_key, "transfer", f"/api/v1/transfers/{transfer_hash}",
+        incoming_path, temp_dir, hash_limit_bytes,
+    )
+
+
+def _collect_download_snapshot(
+    base_url: str, api_key: str, label: str, route: str, incoming_path: Path, temp_dir: Path,
+    hash_limit_bytes: int,
+) -> dict[str, object]:
+    """Record the requester REST evidence alongside the on-disk transfer state."""
 
     snapshot: dict[str, object] = {
         "observed_at": round(time.time(), 3),
@@ -2336,11 +2353,7 @@ def collect_client1_download_snapshot(
         ),
         "temp_dir": snapshot_directory(temp_dir, hash_limit_bytes=hash_limit_bytes),
     }
-    endpoints = {
-        "download": f"/api/v1/downloads/{download_id}",
-        "details": f"/api/v1/downloads/{download_id}/details",
-        "sources": f"/api/v1/downloads/{download_id}/sources",
-    }
+    endpoints = {label: route, "details": route + "/details", "sources": route + "/sources"}
     for name, endpoint in endpoints.items():
         try:
             snapshot[name] = compact_transfer_http(

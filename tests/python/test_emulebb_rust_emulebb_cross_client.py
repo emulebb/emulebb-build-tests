@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -98,6 +100,27 @@ def test_cross_client_script_uses_shared_ed2k_harness_launcher_boundary() -> Non
     assert "ed2k_harness.build_or_skip_ed2k_server_binary(" not in script_text
     assert "ed2k_harness.build_server_config(" not in script_text
     assert "ed2k_harness.start_ed2k_server(" not in script_text
+
+
+def test_transfer_helpers_accept_all_cross_client_call_sites() -> None:
+    """Include optional reuse and failure snapshots without launching the clients."""
+    module = load_suite_module()
+    tree = ast.parse(inspect.getsource(module.main))
+    checked = set()
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        if isinstance(call.func, ast.Name) and call.func.id == "download_emulebb_fixture_to_rust":
+            helper = module.download_emulebb_fixture_to_rust
+        elif (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+              and call.func.value.id == "dtt"):
+            helper = getattr(module.dtt, call.func.attr)
+        else:
+            continue
+        inspect.signature(helper).bind(*call.args, **{item.arg: item.value for item in call.keywords})
+        checked.add(helper.__name__)
+    assert {"download_emulebb_fixture_to_rust", "collect_client1_transfer_snapshot"} <= checked
+
 
 
 def test_cross_client_disables_rust_kad_by_default() -> None:
@@ -273,19 +296,23 @@ def test_recycle_rust_publisher_proves_withdrawal_and_republication(monkeypatch,
                 "shared_files": 1,
             }
 
-        def wait_for_file(self, file_hash, timeout):
-            calls.append(("file", file_hash, timeout))
-            return {"hash": file_hash, "sources": 1}
-
-        def wait_for_file_endpoint(self, file_hash, host, port, timeout, description):
-            calls.append(("endpoint", file_hash, host, port, timeout, description))
-            return {"hash": file_hash, "endpoints": [{"host": host, "port": port}]}
-
         def wait_for_client_absent(self, nick, timeout):
             calls.append(("client_absent", nick, timeout))
             return {"absent": True}
 
-        def wait_for_file_endpoint_absent(self, file_hash, host, port, timeout):
+    class Wire:
+        def wait_for_file(self, file_hash, size, timeout):
+            assert (file_hash, size) == (transfer_hash, 42)
+            calls.append(("file", file_hash, timeout))
+            return {"hash": file_hash, "sources": 1}
+
+        def wait_for_source(self, file_hash, size, host, port, timeout, description):
+            assert (file_hash, size) == (transfer_hash, 42)
+            calls.append(("endpoint", file_hash, host, port, timeout, description))
+            return {"hash": file_hash, "endpoints": [{"host": host, "port": port}]}
+
+        def wait_for_source_absent(self, file_hash, size, host, port, timeout):
+            assert (file_hash, size) == (transfer_hash, 42)
             calls.append(("endpoint_absent", file_hash, host, port, timeout))
             return {"absent": True}
 
@@ -328,6 +355,7 @@ def test_recycle_rust_publisher_proves_withdrawal_and_republication(monkeypatch,
         transfer_hash=transfer_hash,
         endpoint_port=4662,
         server_control=FakeControl(),
+        file_observer=Wire(), file_size=42,
         rest_ready_timeout_seconds=10.0,
         connect_timeout_seconds=20.0,
         withdraw_timeout_seconds=30.0,
@@ -437,7 +465,9 @@ def test_same_session_republish_reoffers_without_duplicate_source(monkeypatch, t
             calls.append(("client", nick, minimum, timeout))
             return next(clients)
 
-        def get_file(self, file_hash):
+    class Wire:
+        def observe(self, file_hash, size):
+            assert (file_hash, size) == (transfer_hash, 42)
             calls.append(("file", file_hash))
             return {
                 "hash": file_hash,
@@ -491,6 +521,7 @@ def test_same_session_republish_reoffers_without_duplicate_source(monkeypatch, t
         client_nick="cl-emulebb-rust-005",
         endpoint_port=4662,
         server_control=FakeControl(),
+        file_observer=Wire(), file_size=42,
         timeout_seconds=30.0,
     )
 
@@ -537,7 +568,7 @@ def test_local_kad_diagnostics_audit_rejects_nonlocal_contacts(tmp_path: Path) -
     mfc_dir = tmp_path / "mfc"
     rust_dir.mkdir()
     mfc_dir.mkdir()
-    peers = {"rust": "10.1.2.3:4000", "emule": "10.1.2.3:4001"}
+    peers = {"rust": "10.1.2.3:4000", "emule": "10.1.2.4:4001"}
 
     def current_packets(_directory, *, side, process_id):
         assert process_id in {41, 42}
@@ -547,7 +578,7 @@ def test_local_kad_diagnostics_audit_rejects_nonlocal_contacts(tmp_path: Path) -
     assert module.audit_local_kad_diagnostics(
         rust_dir,
         mfc_dir,
-        expected_ip="10.1.2.3",
+        rust_endpoint="10.1.2.4:4001", mfc_endpoint="10.1.2.3:4000",
         rust_process_id=41,
         mfc_process_id=42,
     ) == {
@@ -559,17 +590,17 @@ def test_local_kad_diagnostics_audit_rejects_nonlocal_contacts(tmp_path: Path) -
         module.audit_local_kad_diagnostics(
             rust_dir,
             mfc_dir,
-            expected_ip="10.1.2.3",
+            rust_endpoint="10.1.2.4:4001", mfc_endpoint="10.1.2.3:4000",
             rust_process_id=41,
             mfc_process_id=42,
         )
     peers["rust"] = "10.1.2.3:4000"
-    peers["emule"] = "8.8.8.8:4001"
+    peers["emule"] = "10.1.2.4:4000"
     with pytest.raises(RuntimeError, match="nonlocal peer"):
         module.audit_local_kad_diagnostics(
             rust_dir,
             mfc_dir,
-            expected_ip="10.1.2.3",
+            rust_endpoint="10.1.2.4:4001", mfc_endpoint="10.1.2.3:4000",
             rust_process_id=41,
             mfc_process_id=42,
         )
@@ -1484,7 +1515,9 @@ def test_cross_client_rust_download_captures_search_job_id(
     monkeypatch.setattr(module.dtt, "parse_ed2k_file_link", lambda link: {
         "hash": file_hash, "size": 7, "name": "fixture.bin",
     })
-    monkeypatch.setattr(module.ed2k_harness, "wait_for_server_file", lambda *args: {})
+    def wait_for_file(expected, size, timeout):
+        assert expected == file_hash and size == 7
+        return {"hash": expected}
     monkeypatch.setattr(module.rust_local_ed2k, "wait_for_server_search_result",
                         lambda *args, **kwargs: {"search": {"id": "1", "items": [{"id": "13", "hash": file_hash}]}})
     monkeypatch.setattr(module, "decoded_ed2k_link_name", lambda info: "fixture.bin")
@@ -1507,7 +1540,7 @@ def test_cross_client_rust_download_captures_search_job_id(
     def run():
         return module.download_emulebb_fixture_to_rust(
             emulebb_base_url="http://127.0.0.1:4711", rust_base_url="http://127.0.0.1:4712",
-            admin_base_url="http://127.0.0.1:4713", api_key="key", fixture_path=fixture,
+            file_observer=SimpleNamespace(wait_for_file=wait_for_file), api_key="key", fixture_path=fixture,
             fixture_sha256="sha256", rust_profile=tmp_path,
             rust_diagnostics_dir=tmp_path, rust_process_id=123,
             expected_source_endpoint="192.0.2.44:4662",
@@ -1607,9 +1640,9 @@ def test_rust_emulebb_manifest_metadata_accepts_empty_single_part_hashsets(tmp_p
     assert metadata["aichHashsetCount"] == 0
 
 
-@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("stale,explicit", [(False, False), (False, True), (True, False)])
 def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
-    monkeypatch, tmp_path: Path, stale: bool
+    monkeypatch, tmp_path: Path, stale: bool, explicit: bool
 ) -> None:
     module = load_suite_module()
     workspace = tmp_path / "workspace"
@@ -1660,6 +1693,16 @@ def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
     )
     monkeypatch.setattr(module, "choose_extra_port", lambda _lan_bind_addr, used_ports, *, udp=False: max(used_ports) + 1)
 
+    def provision():
+        calls["aliases"] = True
+        pool = SimpleNamespace(
+            acquire=lambda count: ["192.0.2.12"] if count == 1 else [],
+            release=lambda: calls["stopped"].append("released"),
+        )
+        return pool, "192.0.2.11", "172.17.128.1"
+
+    monkeypatch.setattr(module.dtt, "provision_windows_high_id_address", provision)
+
     def fake_launch_ed2k_server(**kwargs):
         calls["ed2k_launch"] = kwargs
         return SimpleNamespace(
@@ -1673,7 +1716,6 @@ def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
         )
 
     monkeypatch.setattr(module.ed2k_harness, "launch_ed2k_server", fake_launch_ed2k_server)
-    monkeypatch.setattr(module.ed2k_harness, "resolve_route_bind_ip", lambda _host, _port: "172.17.128.1")
     monkeypatch.setattr(module.ed2k_harness, "stop_process", lambda process: calls["stopped"].append(process))
     monkeypatch.setattr(module.rust_client, "stop_process_tree", lambda process: calls.setdefault("rust_stop", process))
     monkeypatch.setattr(module.dtt, "discover_interface_ipv4", lambda _name: "192.0.2.10")
@@ -1689,8 +1731,7 @@ def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
             "--lan-bind-addr",
             "192.0.2.10",
             "--diagnostics",
-            "--p2p-bind-interface-address",
-            "198.51.100.20",
+            *(["--p2p-bind-interface-address", "198.51.100.20"] if explicit else []),
         ]
     )
 
@@ -1698,18 +1739,21 @@ def test_cross_client_uses_shared_ed2k_harness_launcher_and_stops_it_on_failure(
     if stale:
         assert calls["report"]["current_phase"] == "verify_rust_runtime"
         assert calls["report"]["error"]["message"] == "stale stage"
-        assert "ed2k_launch" not in calls and "rust_profile" not in calls
+        assert "ed2k_launch" not in calls and "rust_profile" not in calls and "aliases" not in calls
         return
     runtime = calls["report"]["checks"]["rust_runtime"]
     assert runtime["sourceRevision"] == "3" * 40
     assert runtime["path"] == str(executable)
     assert calls["rust_profile"]["rust_repo"] == rust_repo
     assert calls["ed2k_launch"]["admin_address"] == "192.0.2.10"
-    assert calls["ed2k_launch"]["ed2k_address"] == "198.51.100.20"
-    assert calls["stopped"] == [server_process]
+    expected_bind = "198.51.100.20" if explicit else "192.0.2.11"
+    assert calls["ed2k_launch"]["ed2k_address"] == expected_bind
+    assert calls["ed2k_launch"]["advertised_address_override"] == (None if explicit else expected_bind)
+    assert calls["ed2k_launch"]["hairpin_lan_clients"] is (not explicit)
+    assert calls["stopped"] == ([server_process] if explicit else [server_process, "released"])
     assert calls["report"]["current_phase"] == "start_ed2k_server"
     assert calls["report"]["network"]["lan_bind_addr"] == "192.0.2.10"
-    assert calls["report"]["network"]["p2p_bind_interface_address"] == "198.51.100.20"
+    assert calls["report"]["network"]["p2p_bind_interface_address"] == expected_bind
     assert calls["report"]["network"]["server_endpoint"] == "172.17.142.32:4661"
-    assert calls["rust_profile"]["settings"]["network.p2p.bindIp"] == "172.17.128.1"
+    assert calls["rust_profile"]["settings"]["network.p2p.bindIp"] == (expected_bind if explicit else "192.0.2.12")
     assert calls["rust_profile"]["settings"]["network.nickname"] == module.CLIENT_RUST.nick

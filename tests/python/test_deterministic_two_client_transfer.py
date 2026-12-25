@@ -4413,8 +4413,9 @@ def test_wait_for_completed_file_timeout_carries_diagnostic_observations(
         raise AssertionError("Expected TransferCompletionTimeout")
 
 
+@pytest.mark.parametrize("mfc", [True, False])
 def test_collect_client1_download_snapshot_records_rest_and_workspace_files(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, mfc: bool
 ) -> None:
     module = load_suite_module()
     incoming_dir = tmp_path / "incoming"
@@ -4435,19 +4436,19 @@ def test_collect_client1_download_snapshot_records_rest_and_workspace_files(
 
     monkeypatch.setattr(module.rest_smoke, "http_request", fake_http_request)
 
-    snapshot = module.collect_client1_download_snapshot(
+    identity = {"transfer_hash": "ab" * 16} if mfc else {"download_id": "7"}
+    route = "/api/v1/transfers/" + "ab" * 16 if mfc else "/api/v1/downloads/7"
+    collect = module.collect_client1_transfer_snapshot if mfc else module.collect_client1_download_snapshot
+    snapshot = collect(
         base_url="http://127.0.0.1:4711",
         api_key="key",
-        download_id="7",
+        **identity,
         incoming_path=incoming_dir / "fixture.bin",
         temp_dir=temp_dir,
         hash_limit_bytes=10,
     )
 
-    assert requested_paths == [
-        "/api/v1/downloads/7",
-        "/api/v1/downloads/7/details",
-        "/api/v1/downloads/7/sources",
-    ]
+    assert requested_paths == [route, route + "/details", route + "/sources"]
+    assert ("transfer" if mfc else "download") in snapshot
     assert snapshot["incoming_file"]["exists"] is False
     assert snapshot["temp_dir"][0]["sha256"] == module.file_sha256(part_file)

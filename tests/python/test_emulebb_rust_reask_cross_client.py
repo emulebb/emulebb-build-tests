@@ -359,6 +359,13 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         module.prepare_authoritative_builds(paths)
 
 
+def test_reask_launch_uses_the_shared_windows_high_id_allocator():
+    module = _load_module()
+    assert callable(module.dtt.provision_windows_high_id_address)
+    assert "dtt.provision_windows_high_id_address()" in inspect.getsource(module.main)
+
+
+
 def test_every_campaign_rust_process_uses_the_authoritative_diagnostics_binary() -> (
     None
 ):
