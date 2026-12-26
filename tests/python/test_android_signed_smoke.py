@@ -169,7 +169,7 @@ def test_bootstrap_diagnostics_only_report_presence():
 def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, selection, universal):
     installs, fixture, evidence = [], {}, {}
     key = "a" * 40
-    args = SimpleNamespace(abi="arm64-v8a", expected_api=34, capture_webui=False,
+    args = SimpleNamespace(abi="arm64-v8a", expected_api=34, capture_webui=False, route_recovery=False,
                            baseline_abi=selection, report=tmp_path / "report.json")
     candidate_name = "new-universal.apk" if universal else "single.apk"
     candidate = {"payloadPath": candidate_name, "buildIdentity": {"version": "0.1.2"},
@@ -273,3 +273,64 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
         assert evidence["sameStoppedDownload"]
         assert queue_reads == ([1, 2, 3] if selection == "reselect" else [1, 2])
     assert key not in json.dumps(evidence)
+
+
+@pytest.mark.parametrize("broken", [None, "stale", "no-change", "restart", "new-process", "lost-job", "filter"])
+def test_only_continuous_service_and_matching_routes_prove_recovery(monkeypatch, broken):
+    trace, observation = [], {}
+    address = "10.0.2.17"
+    key = "disposable-credential"
+    clock = 0
+    online = True
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def shell(*args):
+        nonlocal online
+        trace.append(args)
+        if args[:2] == ("svc", "wifi"):
+            online = args[-1] == "enable"
+        if args[0] == "ip":
+            return f"12: wlan0    inet {address}/24 scope global wlan0" if online or broken == "no-change" else ""
+        return ""
+
+    def binding(base, method, path, supplied):
+        assert supplied == key and method == "GET" and path == "/api/v1/network"
+        ready = online or broken == "stale"
+        return {"binding": {"resolveResult": "default" if ready else "waiting",
+                            "activeConfiguredAddress": address if ready else ""}}
+
+    def queue(base, supplied, job_id):
+        assert supplied == key and job_id in (None, "job")
+        if not online and broken == "lost-job":
+            raise RuntimeError("missing download")
+        return "job"
+
+    def filter_check(target, api):
+        assert target is shell and api == 34
+        if broken == "filter" and not online:
+            raise RuntimeError("egress filter removed")
+        trace.append(("isolated",))
+
+    monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
+    monkeypatch.setattr(smoke, "_offline", filter_check)
+    monkeypatch.setattr(smoke, "_queue_witness", queue)
+    monkeypatch.setattr(smoke, "_foreground", lambda *_: "2" if not online and broken == "new-process" else "1")
+    monkeypatch.setattr(smoke, "_health_instance", lambda _: "new" if not online and broken == "restart" else "old")
+    monkeypatch.setattr(smoke, "request_json", binding)
+    args = (shell, 34, 10100, 8123, key, None, observation)
+    if broken:
+        with pytest.raises(RuntimeError, match="binding|restarted|foreground|download|egress"):
+            smoke._route_recovery(*args)
+        assert observation["phase"] != "complete"
+    else:
+        smoke._route_recovery(*args)
+        assert observation["phase"] == "complete"
+        assert observation["samples"]["offline"]["elapsedMs"] >= 5000
+        assert observation["samples"]["restored"]["boundToWifi"] and observation["reusedAddress"]
+        assert trace[0] == ("isolated",) and trace[-1] == ("isolated",)
+        assert [op[1:] for op in trace if op[0] == "svc"] == [
+            ("data", "disable"), ("wifi", "enable"), ("wifi", "disable"), ("wifi", "enable")]
+    assert all(secret not in json.dumps(observation) for secret in [key, address])

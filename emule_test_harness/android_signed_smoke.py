@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import re
 import shlex
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from uuid import uuid4
 
 from .android_adb_failure import AdbOperationFailure
@@ -154,6 +156,7 @@ def _foreground(shell, uid):
     if (not re.fullmatch(r"[1-9][0-9]*", pid) or not re.search(r"\bisForeground=true\b", service)
             or not re.search(r"(?m)^Uid:\s+" + str(uid) + r"\b", shell("cat", f"/proc/{pid}/status"))):
         raise RuntimeError("The signed daemon is not running as a foreground service under the package UID")
+    return pid
 
 
 def _webui(base, key, capture, expected_download=None):
@@ -272,6 +275,80 @@ def _queue_witness(base, key, job_id):
     return job_id
 
 
+def _health_instance(port):
+    """Distinguish a route replacement from an in-process daemon restart."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/healthz")
+        response = connection.getresponse()
+        instance = response.getheader("x-emulebb-instance")
+        if response.status != 204 or not instance:
+            raise RuntimeError("Missing the running REST instance")
+        return instance
+    finally:
+        connection.close()
+
+
+def _route_recovery(shell, api, uid, port, key, job_id, observation):
+    """Drop and restore only the disposable AVD's simulated Wi-Fi under the egress deny rules."""
+    _offline(shell, api)
+    instance = _health_instance(port)
+    pid = _foreground(shell, uid)
+    base = f"http://127.0.0.1:{port}"
+    job_id = _queue_witness(base, key, job_id)
+    # Do not use the emulator's cellular fallback or let Android reject the
+    # isolated guest network because an Internet probe failed.
+    shell("settings", "put", "global", "captive_portal_mode", "0")
+    shell("svc", "data", "disable")
+    observation["samples"] = {}
+    previous_address = None
+    for phase in ("before", "offline", "restored"):
+        connected = phase != "offline"
+        observation["phase"] = phase
+        _offline(shell, api)
+        started = time.monotonic()
+        shell("svc", "wifi", "enable" if connected else "disable")
+        _offline(shell, api)
+        stable_since = None
+        while True:
+            if _health_instance(port) != instance:
+                raise RuntimeError("Route loss restarted the daemon")
+            binding = request_json(base, "GET", "/api/v1/network", key)["binding"]
+            selected = binding["activeConfiguredAddress"]
+            state = binding["resolveResult"]
+            # Cross-check the app's actual admitted address against the kernel
+            # rather than treating acceptance of the svc request as a transition.
+            addresses = shell("ip", "-o", "-4", "address", "show")
+            wifi = set(re.findall(r"(?m)^\d+:\s+wlan\d+\s+inet\s+([0-9.]+)/", addresses))
+            now = time.monotonic()
+            observation["samples"][phase] = {
+                "elapsedMs": round((now - started) * 1000),
+                "state": state if state in {"waiting", "default", "resolved"} else "other",
+                "wifiAddress": bool(wifi), "bound": bool(selected), "boundToWifi": selected in wifi,
+            }
+            ready = (state == "default" and selected in wifi if connected
+                     else state == "waiting" and not wifi and selected == "")
+            if ready:
+                if stable_since is None:
+                    stable_since = now
+                # A callback alone can produce a momentary waiting state.
+                if now - stable_since >= (1 if connected else 5):
+                    break
+            else:
+                stable_since = None
+            if now - started > 75:
+                raise RuntimeError("Android binding did not follow the Wi-Fi transition")
+            time.sleep(0.5)
+        _offline(shell, api)
+        if _foreground(shell, uid) != pid:
+            raise RuntimeError("The foreground process changed during network recovery")
+        _queue_witness(base, key, job_id)
+        if phase == "before":
+            previous_address = selected
+    observation.update(phase="complete", reusedAddress=selected == previous_address, sameProcess=True,
+                       sameInstance=True, sameStoppedDownload=True)
+
+
 def _exercise(command, args, candidate, baseline, evidence):
     ui = ProductionUi(command, prefix=PREFIX)
     shell = ui.shell
@@ -365,6 +442,10 @@ def _exercise(command, args, candidate, baseline, evidence):
                 _webui(base, key, args.report.parent if args.capture_webui else None,
                        QUEUE_SAMPLE if job_id is not None else None)
                 installed.update(renderedWebui=True, capturedWebui=args.capture_webui)
+                if args.route_recovery:
+                    evidence["phase"] = "candidate-route-recovery"
+                    installed["routeRecovery"] = {}
+                    _route_recovery(shell, args.expected_api, uid, int(port), key, job_id, installed["routeRecovery"])
             evidence["phase"] = stage + "-stop"
             _offline(shell, args.expected_api)
             ui.click("stop_service")
@@ -418,6 +499,7 @@ def main():
     parser.add_argument("--universal-api28", action="store_true")
     parser.add_argument("--fdroid", action="store_true")
     parser.add_argument("--capture-webui", action="store_true")
+    parser.add_argument("--route-recovery", action="store_true")
     args = parser.parse_args()
     output = get_workspace_output_root().resolve()
     inputs = (args.baseline, args.baseline_manifest_sha256, args.baseline_source_sha)
