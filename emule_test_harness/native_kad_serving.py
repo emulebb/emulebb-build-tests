@@ -13,6 +13,10 @@ from dataclasses import dataclass, replace
 from . import buddy_callback_probe as wire, ed2k_wire, native_kad_rendezvous as relay_case, rust_local_ed2k as rest
 
 CONNECTIONS = 40
+LIMITS = {
+    "network.connections.maxConnections": CONNECTIONS,
+    "network.connections.maxHalfOpenConnections": 8,
+}
 CAPACITY = CONNECTIONS // 10
 PING_ROUND = 20
 ROUNDS = 2 * PING_ROUND + 1
@@ -284,7 +288,8 @@ def run(*, dtt, lab, relay, base, key, process):
         for link in links:
             if link.recv(1):
                 raise ValueError("Unexpected trailing payload during shutdown")
-    return {"sharedEndpoint": shared, "rounds": ROUNDS, "seconds": round(elapsed, 3), "logicalCpus": 1, "connectionLimit": CONNECTIONS,
+    return {"sharedEndpoint": shared, "rounds": ROUNDS, "seconds": round(elapsed, 3), "logicalCpus": 1,
+            "connectionLimit": CONNECTIONS, "halfOpenLimit": LIMITS["network.connections.maxHalfOpenConnections"],
             "capacityRefused": True, "totals": total, "last": last, "keepaliveRounds": 2, "pongs": CAPACITY, "cleanShutdown": True,
             "maxBatchSeconds": max(timings), "initial": observations[0], "final": observations[-1],
             "peakSampled": {field: max(row[field] for row in observations) for field in observations[0]}}

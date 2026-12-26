@@ -87,6 +87,9 @@ def test_account_for_every_delivery_and_refusal_without_counting_a_transfer():
 
 
 def test_schedule_includes_two_real_keepalives_under_per_ip_budgets():
+    total = serving.LIMITS["network.connections.maxConnections"]
+    assert serving.CAPACITY == total // 10 == len(serving.TRANSPORTS)
+    assert 0 < serving.LIMITS["network.connections.maxHalfOpenConnections"] <= total
     assert serving.ADDRESS_INTERVAL > 30
     assert 4 < serving.RETRY_INTERVAL < serving.ADDRESS_INTERVAL / 3
     assert 600 <= serving.PING_ROUND * serving.ADDRESS_INTERVAL < 780

@@ -501,7 +501,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 "network.p2p.bindIp": bind,
                 "network.p2p.tcpPort": tcp_port,
                 "network.p2p.udpPort": udp_port,
-                **({"network.connections.maxConnections": native_kad_serving.CONNECTIONS} if serving else {}),
+                **(native_kad_serving.LIMITS if serving else {}),
                 "security.obfuscationEnabled": correlation is not None or native_proof.get("ed2kObfuscation", False),
             },
         )
