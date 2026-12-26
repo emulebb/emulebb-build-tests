@@ -371,7 +371,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         if translated:
             modes = ()
         candidates = []
-        native_proof = {}
+        native_proof = {"ed2kObfuscation": isinstance(offers, RotationOffers)}
         if verify:
             _, oracle, setting = firewall_case.split("-")
             native_proof["ed2kObfuscation"] = setting == "enabled"
@@ -657,7 +657,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 )
             report["buddy"] = observe_outbound_buddy(
                 offers, reporters, paths.source_artifacts_dir, base, args.api_key, bind, tcp_port, login["user_hash"],
-                paths=paths, args=args, recovery=round_two,
+                paths=paths, args=args, recovery=round_two, pid=process.pid,
             )
         if correlation:
             report["targetCorrelation"] = observe_target_correlation(
@@ -731,7 +731,7 @@ def observe_outbound_buddy(
     bind: str,
     tcp_port: int,
     user_hash: str,
-    *, paths=None, args=None, recovery: RecoveryRound | None = None,
+    *, pid: int, paths=None, args=None, recovery: RecoveryRound | None = None,
 ) -> dict[str, object]:
     """Prove outgoing HELLO readiness, callback relay, and withdrawn publish eligibility."""
     if not offers.first_hello.wait(55) or not offers.reserve_offer.wait(3):
@@ -799,7 +799,7 @@ def observe_outbound_buddy(
         assert isinstance(offers.reserve, RotationPeer)
         rotation = observe_rotation(
             dtt=dtt, paths=paths, args=args, reserve=offers.reserve, reporters=reporters,
-            target_hash=first_hash, bind=bind, tcp_port=tcp_port, previous=expected_tags,
+            target_hash=first_hash, bind=bind, tcp_port=tcp_port, previous=expected_tags, pid=pid, publisher_hash=bytes.fromhex(user_hash),
         )
         return {
             "advertisedDuringInitialHandshake": False, "reserveHelloVerified": True,

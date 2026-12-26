@@ -41,7 +41,7 @@ class OutboundBuddyOffers:
             self.reserve = peer
         return self.first_hello.wait(3)
 
-    def relay(self, file_hash: bytes, requester: tuple[str, int]) -> None:
+    def relay(self, file_hash: bytes, requester: tuple[str, int], *, credentials: bytes = b"") -> bytes:
         """Send the selected file's callback over the established reserve link."""
         with self._lock:
             stream = self._reserved_socket
@@ -50,8 +50,11 @@ class OutboundBuddyOffers:
             raise RuntimeError("The reserve buddy is not attached")
         target = struct.pack("<IH", int(ipaddress.IPv4Address(requester[0])), requester[1])
         wire_hash = buddy_callback_probe._kad_uint128_wire_bytes(file_hash, "file_hash")
-        payload = buddy_id + wire_hash + target
+        if len(credentials) not in (0, 17):
+            raise ValueError("Incomplete Kad callback credentials")
+        payload = buddy_id + wire_hash + target + credentials
         stream.sendall(struct.pack("<BIB", ed2k_wire.PROTO_EMULE, len(payload) + 1, 0x99) + payload)
+        return payload
 
     def stop(self) -> None:
         self.fail_first.set()

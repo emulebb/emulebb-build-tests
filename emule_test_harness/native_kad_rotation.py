@@ -12,11 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import amule_client, buddy_callback_probe, ed2k_wire, kad_nodes, native_server_login
+from . import amule_client, buddy_callback_probe, ed2k_wire, kad_nodes, native_kad_interop, native_server_login
 from .live_profiles import deterministic_user_hash
 from .local_kad_peer import LocalKadPeer
 from .native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags
 from .rust_local_ed2k import wait_for
+from .transfer_diagnostic_evidence import (
+    COMPRESSED_PAYLOAD_OPCODES, UNCOMPRESSED_PAYLOAD_OPCODES, record_file_hash,
+)
 
 
 class RotationOffers(OutboundBuddyOffers):
@@ -64,7 +67,7 @@ class RotationPeer(BuddyCandidate):
 
     def await_callback(
         self, expected: bytes, source: tuple[str, int], reader_hash: bytes, *, timeout_seconds: float,
-    ) -> int:
+    ) -> bytes:
         """The held HELLO occupies this peer's normal UDP worker throughout the read."""
         replacement = self.offers.replacement
         if replacement is None:
@@ -82,7 +85,7 @@ class RotationPeer(BuddyCandidate):
                 if channel is self._udp:
                     raise RuntimeError("The native reader used the retired Buddy port")
                 validate_callback(packet, expected, reader_hash)
-                return len(packet)
+                return packet
         raise TimeoutError("No matching aMule callback arrived on either Buddy UDP port")
 
 
@@ -93,6 +96,65 @@ def validate_callback(packet: bytes, expected: bytes, reader_hash: bytes) -> Non
         raise ValueError("Wrong Buddy, file, TCP port or callback length")
     if tail and (tail[:4] != bytes(4) or tail[5:] != reader_hash):
         raise ValueError("Callback crypt fields did not match the native reader")
+
+
+def callback_transfer(
+    events: list[dict], *, relay: str, forwarded: bytes, reader: str, reader_hash: bytes,
+    publisher_hash: bytes, target_hash: str,
+) -> dict:
+    """Bind the exact forwarded request to the first encrypted upload on its TCP endpoint."""
+    received = []
+    peer_frames = []
+    for row in events:
+        if row.get("family") != "ed2k_tcp" or row.get("event") != "packet":
+            continue
+        body = row["body"]
+        endpoint = row["keys"].get("peer")
+        if (
+            endpoint == relay and body.get("flow") == "kad_buddy"
+            and body.get("opcodeName") == "OP_CALLBACK" and body.get("direction") == "recv"
+            and body.get("outcome") == "accepted"
+            and bytes.fromhex(body.get("payloadHex", "")) == forwarded
+        ):
+            received.append(row["seq"])
+        if endpoint == reader:
+            peer_frames.append(row)
+    if len(received) != 1:
+        raise ValueError("Expected one exact OP_CALLBACK on the replacement Buddy connection")
+
+    exchanges = (
+        ("hello", {"OP_HELLO"}, "send"),
+        ("answer", {"OP_HELLOANSWER"}, "recv"),
+        ("request", {"OP_REQUESTPARTS", "OP_REQUESTPARTS_I64"}, "recv"),
+        ("payload", COMPRESSED_PAYLOAD_OPCODES | UNCOMPRESSED_PAYLOAD_OPCODES, "send"),
+    )
+    proof = {"relay": received[0]}
+    for row in peer_frames:
+        body = row["body"]
+        opcode = body.get("opcodeName")
+        step, names, direction = exchanges[len(proof) - 1]
+        if opcode in {"OP_HELLO", "OP_HELLOANSWER"} and opcode not in names:
+            raise ValueError("Unexpected second session on the callback endpoint")
+        if opcode not in names:
+            continue
+        if (
+            row["seq"] <= max(proof.values())
+            or body.get("flow") != "listener" or body.get("direction") != direction
+            or body.get("obfuscated") is not True or body.get("transportMode") != "obfuscated"
+            or body.get("outcome") != ("send_succeeded" if direction == "send" else "accepted")
+        ):
+            raise ValueError(f"Invalid {step} direction, order or TCP obfuscation")
+        data = bytes.fromhex(body.get("payloadHex", ""))
+        if step == "hello" and data[:17] != b"\x10" + publisher_hash:
+            raise ValueError("Wrong callback publisher")
+        if step == "answer" and data[:16] != reader_hash:
+            raise ValueError("Wrong requester HELLOANSWER")
+        if step in {"request", "payload"} and (record_file_hash(row) or data[:16].hex()) != target_hash:
+            raise ValueError("Callback transferred a different file")
+        proof[step] = row["seq"]
+        if step == "payload":
+            return {"orderedSequences": proof, "tcpObfuscated": True, "matchedReaderHello": True}
+    raise ValueError("No complete obfuscated callback transfer on the expected endpoint")
 
 
 @dataclass(frozen=True)
@@ -220,6 +282,7 @@ def start_reader(
 
 def independent_reader(
     *, dtt, paths, args, reserve: RotationPeer, entry: RelayPublication, target_hash: str, file_size: int,
+    pid: int, publisher_hash: bytes,
 ) -> dict[str, object]:
     """Use the official reader, a source-free link, and only private test services."""
     if entry.size not in {0, file_size} or not reserve.offers.buddy_id:
@@ -233,7 +296,7 @@ def independent_reader(
             owned.callback(index.close)
             indexes.append(index)
             index.start()
-        ports, reader_hash, _, status = start_reader(
+        ports, reader_hash, incoming, status = start_reader(
             owned, dtt=dtt, paths=paths, args=args, reader=reader, indexes=indexes,
             file_name="buddy-callback-payload.bin", file_size=file_size, target_hash=target_hash, report=report,
         )
@@ -242,7 +305,7 @@ def independent_reader(
             requester_tcp_port=ports["client2_tcp"],
         )
         try:
-            length = reserve.await_callback(
+            packet = reserve.await_callback(
                 callback, (reader, ports["client2_udp"]), reader_hash, timeout_seconds=args.swarm_ready_timeout_seconds,
             )
         except (ValueError, RuntimeError, TimeoutError) as exc:
@@ -251,8 +314,28 @@ def independent_reader(
         replies = sum(i.returned.is_set() for i in indexes)
         if not replies:
             raise RuntimeError("No reader request recovered the independently captured source record")
+        # Current official readers include options and the raw user hash.
+        # A legacy callback here cannot prove the first encrypted connection.
+        if len(packet) != 57 or not packet[40] & 1:
+            raise ValueError("Missing crypt support on current aMule callback request")
+        endpoint = (reader, ports["client2_tcp"])
+        forwarded = reserve.offers.relay(bytes.fromhex(target_hash), endpoint, credentials=packet[40:])
+        filename = "buddy-callback-payload.bin"
+        original = paths.source_artifacts_dir / "buddy-callback-payload" / filename
+        delivery = dtt.wait_for_completed_file(
+            incoming / filename, expected_size=file_size, expected_sha256=dtt.file_sha256(original),
+            timeout_seconds=args.swarm_ready_timeout_seconds,
+        )
+        events = native_kad_interop.load_events(paths.source_artifacts_dir / "diagnostics" / "rust", pid)
+        trace = callback_transfer(
+            events, relay=f"{reserve.bind_ip}:{reserve.tcp_port}", forwarded=forwarded,
+            reader=f"{reader}:{endpoint[1]}", reader_hash=reader_hash,
+            publisher_hash=publisher_hash, target_hash=target_hash,
+        )
         report.update(
-            matchedSourceIndexes=replies, callbackBytes=length,
+            matchedSourceIndexes=replies, callbackBytes=len(packet),
+            receivedBytes=delivery["size"], receivedSha256=delivery["sha256"], callbackTrace=trace,
+            requestOptions=packet[40], relayPayloadBytes=len(forwarded),
             matchedBuddyID=True, matchedFileHash=True, matchedReaderTcpPort=True,
             destinationUdpPort=entry.buddy_port, retiredPortUsed=False,
         )
@@ -262,6 +345,7 @@ def independent_reader(
 def observe_rotation(
     *, dtt, paths, args, reserve: RotationPeer, reporters: list[LocalKadPeer], target_hash: str,
     bind: str, tcp_port: int, previous: tuple[int, int],
+    pid: int, publisher_hash: bytes,
 ) -> dict[str, object]:
     """Keep the same file shared. No reload or second share event may make it due."""
     target = buddy_callback_probe._kad_uint128_wire_bytes(bytes.fromhex(target_hash), "source target")
@@ -300,6 +384,7 @@ def observe_rotation(
         result = independent_reader(
             dtt=dtt, paths=paths, args=args, reserve=reserve, entry=new,
             target_hash=target_hash, file_size=file_size,
+            pid=pid, publisher_hash=publisher_hash,
         )
         offers.close_reserve.set()
         return {

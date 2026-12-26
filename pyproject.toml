@@ -132,7 +132,11 @@ testpaths = [
     "test_nat_lease_campaign.py",
 ]
 "emule_test_harness/native_kad_buddy.py" = [
+    "test_native_kad_rotation.py",
     "test_native_kad_translation.py",
+]
+"emule_test_harness/native_kad_interop.py" = [
+    "test_native_kad_rotation.py",
 ]
 "emule_test_harness/native_kad_network.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
@@ -141,6 +145,7 @@ testpaths = [
     "test_native_kad_source_replay.py",
 ]
 "emule_test_harness/native_kad_rotation.py" = [
+    "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_source_replay.py",
 ]
 "emule_test_harness/native_kad_translation.py" = [
@@ -203,6 +208,9 @@ testpaths = [
 "emule_test_harness/soak_report_summary.py" = [
     "test_persisted_soak_controller.py",
     "test_soak_offline_diff.py",
+]
+"emule_test_harness/transfer_diagnostic_evidence.py" = [
+    "test_native_kad_rotation.py",
 ]
 "emule_test_harness/vm_guest_profiles.py" = [
     "test_nat_lease_campaign.py",

@@ -11,7 +11,7 @@ import pytest
 from emule_test_harness import amule_client, buddy_callback_probe, kad_nodes, lan_ip_pool
 from emule_test_harness.local_kad_peer import LocalKadPeer
 from emule_test_harness.native_kad_rotation import (
-    ReaderIndex, RotationOffers, RotationPeer, publication, validate_callback,
+    ReaderIndex, RotationOffers, RotationPeer, callback_transfer, publication, validate_callback,
 )
 
 pytestmark = pytest.mark.unit
@@ -190,6 +190,71 @@ def test_callback_requires_the_file_buddy_requested_port_and_native_hash() -> No
             validate_callback(bytes(changed), packet, client)
     with pytest.raises(ValueError):
         validate_callback(packet + bytes(1), packet, client)
+
+
+def test_rotation_requires_the_first_obfuscated_transfer_after_the_exact_held_callback():
+    from emule_test_harness.native_kad_buddy import OutboundBuddyOffers
+
+    offers = OutboundBuddyOffers()
+    offers.buddy_id = b"A" * 16
+    file, reader_hash, publisher = b"ABCDEFGHIJKLMNOP", b"0123456789ABCDEF", b"P" * 16
+    target = ("198.51.100.7", 45678)
+    outgoing, incoming = socket.socketpair()
+    with outgoing, incoming:
+        incoming.settimeout(2)
+        offers._reserved_socket = outgoing
+        relay = offers.relay(file, target, credentials=b"\x01" + reader_hash)
+        assert len(relay) == 55
+        data = b""
+        while len(data) < 61:
+            part = incoming.recv(61 - len(data))
+            assert part
+            data += part
+        assert data == b"\xc5\x38\0\0\0\x99" + relay
+        assert relay == (
+            offers.buddy_id + b"DCBAHGFELKJIPONM" + socket.inet_aton(target[0])[::-1]
+            + struct.pack("<HB", target[1], 1) + reader_hash
+        )
+        with pytest.raises(ValueError):
+            offers.relay(file, target, credentials=bytes(16))
+    endpoint = "198.51.100.7:45678"
+    buddy = "198.51.100.2:5000"
+
+    def packet(seq, name, direction, data):
+        return {
+            "seq": seq, "family": "ed2k_tcp", "event": "packet", "keys": {"peer": buddy if seq == 1 else endpoint},
+            "body": {
+                "flow": "kad_buddy" if seq == 1 else "listener", "direction": direction,
+                "opcodeName": "OP_" + name, "payloadHex": data.hex(),
+                "outcome": "accepted" if direction == "recv" else "send_succeeded",
+                "obfuscated": seq > 1, "transportMode": "plaintext" if seq == 1 else "obfuscated",
+            },
+        }
+
+    events = [
+        packet(1, "CALLBACK", "recv", relay), packet(2, "HELLO", "send", b"\x10" + publisher),
+        packet(3, "HELLOANSWER", "recv", reader_hash), packet(4, "REQUESTPARTS", "recv", file),
+        packet(5, "COMPRESSEDPART", "send", file),
+    ]
+
+    def proof(trace):
+        return callback_transfer(
+            trace, relay=buddy, forwarded=relay, reader=endpoint, reader_hash=reader_hash,
+            publisher_hash=publisher, target_hash=file.hex(),
+        )
+
+    assert proof(events)["orderedSequences"] == {"relay": 1, "hello": 2, "answer": 3, "request": 4, "payload": 5}
+    for step in range(5):
+        with pytest.raises(ValueError):
+            proof(events[:step] + events[step + 1:])
+    for index, key, value in (
+        (0, "payloadHex", relay[:38].hex()), (1, "obfuscated", False), (2, "payloadHex", publisher.hex()),
+        (3, "direction", "send"), (4, "payloadHex", reader_hash.hex()), (4, "transportMode", "plaintext"),
+    ):
+        changed = events.copy()
+        changed[index] = {**events[index], "body": {**events[index]["body"], key: value}}
+        with pytest.raises(ValueError):
+            proof(changed)
 
 
 def test_reader_has_one_local_bootstrap_and_no_source_link_hint(tmp_path) -> None:
