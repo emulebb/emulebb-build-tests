@@ -93,6 +93,54 @@ def test_source_replay_distinguishes_alias_and_counts_every_tag(route) -> None:
 
 
 @pytest.mark.parametrize("route", [1, 3])
+def test_conflicting_keyword_votes_survive_without_a_republish(route) -> None:
+    s = source(route)
+    kw = replay.Keyword(s)
+    first, second, reader = peers = (f"{s.host}:4000", f"{s.relay_ip}:4001", f"{s.decoy_ip}:4002")
+    assert kw.target not in (s.target, s.node_id)
+    assert kw.publication(kw.root).endswith(b"\x0a\x01\x00\x36\x14" + hashlib.sha1(s.payload).digest())
+    original, replaced = kw.reply(replaced=False), kw.reply(replaced=True)
+    assert original[:53] == b"\xe4\x3b" + s.node_id + kw.target + b"\x01\x00" + s.target + b"\x04"
+    assert original.endswith(
+        b"\x03\x01\x00\x33\xe8\x03\x02\x01\x0a\x01\x00\x37\x2b\x02"
+        + b"".join(b"\x01" + value for value in sorted([kw.root, kw.other_root]))
+    )
+    assert replaced.endswith(b"\x0a\x01\x00\x37\x16\x01\x02" + kw.root)
+    ack = b"\xe4\x4b" + kw.target + b"\x03"
+
+    def packets(*items):
+        return [
+            {"event": "packet", "family": "kad_udp", "keys": {"peer": peer}, "seq": i,
+             "body": {"direction": direction, "decodedHex": frame.hex(),
+                      "outcome": "accepted" if direction == "recv" else "send_succeeded"}}
+            for i, (peer, direction, frame) in enumerate(items, 1)
+        ]
+
+    primary = (first, "recv", kw.publication(kw.root)), (first, "send", ack)
+    conflicting = (second, "recv", kw.publication(kw.other_root)), (second, "send", ack)
+    corrected = (second, "recv", kw.publication(kw.root)), (second, "send", ack)
+    query = (reader, "recv", kw.query)
+    baseline = query, (reader, "send", original)
+    final = query, (reader, "send", replaced)
+    initial = packets(*primary, *conflicting, *baseline)
+    restored = packets(*baseline, *corrected, *final)
+    assert replay.keyword_history(initial, kw, peers, restarted=False) == list(range(1, 7))
+    assert replay.keyword_history(restored, kw, peers, restarted=True) == list(range(1, 7))
+    for wrong in (
+        initial, restored[1:], restored[::-1], packets(*corrected, *baseline, *final),
+        packets(*final, *corrected, *final), packets(*baseline, *corrected, *baseline),
+        packets(*baseline, *corrected, query, (reader, "send", replaced[:-1])),
+    ):
+        with pytest.raises(ValueError):
+            replay.keyword_history(wrong, kw, peers, restarted=True)
+    with pytest.raises(ValueError):
+        replay.keyword_history(restored, kw, (first, second, first), restarted=True)
+    restored[1]["body"]["outcome"] = "failed"
+    with pytest.raises(ValueError):
+        replay.keyword_history(restored, kw, peers, restarted=True)
+
+
+@pytest.mark.parametrize("route", [1, 3])
 def test_legacy_source_changes_only_the_stopped_fixture_tags(tmp_path, route) -> None:
     profile = tmp_path / "rust-source-index"
     profile.mkdir()

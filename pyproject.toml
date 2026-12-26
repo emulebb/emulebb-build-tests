@@ -88,11 +88,15 @@ testpaths = [
 "emule_test_harness/ed2k_wire.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_ed2k_file_observer.py",
+    "test_native_kad_source_replay.py",
     "test_native_kad_translation.py",
     "test_native_large_file_status.py",
     "test_native_partial_publisher.py",
     "test_native_peer_listener.py",
     "test_native_queued_grant.py",
+]
+"emule_test_harness/inbound_kad_publish.py" = [
+    "test_native_kad_source_replay.py",
 ]
 "emule_test_harness/live_e2e_suite.py" = [
     "test_campaign_scenarios.py",
@@ -106,6 +110,7 @@ testpaths = [
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_source_replay.py",
     "test_native_kad_translation.py",
 ]
 "emule_test_harness/mechanical_guest_volume.py" = [
@@ -121,6 +126,10 @@ testpaths = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_rotation.py",
+    "test_native_kad_source_replay.py",
+]
+"emule_test_harness/native_kad_rotation.py" = [
+    "test_native_kad_source_replay.py",
 ]
 "emule_test_harness/native_kad_translation.py" = [
     "test_local_kad_mixed_client_swarm.py",
@@ -130,6 +139,9 @@ testpaths = [
 ]
 "emule_test_harness/native_queued_grant.py" = [
     "test_deterministic_two_client_transfer.py",
+]
+"emule_test_harness/native_slot_recycle.py" = [
+    "test_native_kad_source_replay.py",
 ]
 "emule_test_harness/netbsd_guest_boot.py" = [
     "test_bsd_install_media.py",

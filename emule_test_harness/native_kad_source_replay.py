@@ -1,4 +1,4 @@
-"""Replay one observed Kad source through a clean shutdown and an independent native download."""
+"""Replay Kad source and keyword votes across clean shutdown, then verify a native download."""
 
 from __future__ import annotations
 
@@ -121,6 +121,118 @@ class Source:
             raise ValueError("Source reply has a different storer, file, count or publisher")
         self.validate(packet[len(header):], saved=False)
         return hashlib.sha256(packet).hexdigest()
+
+
+@dataclass(frozen=True)
+class Keyword:
+    """Two votes on the same keyword, eD2K hash, size and name."""
+
+    source: Source
+
+    @property
+    def target(self) -> bytes:
+        # Synthetic key in the local index's tolerance, distinct from the source lookup.
+        return self.source.node_id[:-1] + bytes([self.source.node_id[-1] ^ 1])
+
+    @property
+    def root(self) -> bytes:
+        # This fixture fits in one AICH leaf.
+        payload = self.source.payload
+        if not 255 < len(payload) <= 65535:
+            raise ValueError("Expected a single AICH leaf with a compact 16-bit file size")
+        return hashlib.sha1(payload).digest()
+
+    @property
+    def other_root(self) -> bytes:
+        return hashlib.sha1(b"conflicting publisher").digest()
+
+    @property
+    def identity_tags(self) -> bytes:
+        return (
+            _kad_text(wire.FT_FILENAME, FILE_NAME.encode("ascii"))
+            + _kad_tag(wire.TAGTYPE_UINT16, wire.FT_FILESIZE, struct.pack("<H", len(self.source.payload)))
+        )
+
+    def publication(self, root: bytes) -> bytes:
+        return (
+            b"\xe4\x43" + self.target + b"\x01\x00" + self.source.target + b"\x03"
+            + self.identity_tags + _kad_tag(0x0A, 0x36, b"\x14" + root)
+        )
+
+    @property
+    def query(self) -> bytes:
+        return b"\xe4\x33" + self.target + b"\x00\x00"
+
+    def reply(self, *, replaced: bool) -> bytes:
+        # Same /24 shares a trust budget of 10, distinct /24s each contribute 10.
+        subnets = {socket.inet_aton(ip)[:3] for ip in (self.source.host, self.source.relay_ip)}
+        info = struct.pack("<HBB", 1000 * len(subnets), 2, 1)
+        roots = b"\x01\x02" + self.root if replaced else (
+            b"\x02" + b"".join(b"\x01" + root for root in sorted([self.root, self.other_root]))
+        )
+        return (
+            b"\xe4\x3b" + self.source.node_id + self.target + b"\x01\x00" + self.source.target
+            + b"\x04" + self.identity_tags + _kad_tag(wire.TAGTYPE_UINT32, 0x33, info)
+            + _kad_tag(0x0A, 0x37, bytes([len(roots)]) + roots)
+        )
+
+    def publish(self, udp: socket.socket, endpoint: tuple[str, int], root: bytes) -> None:
+        udp.sendto(self.publication(root), endpoint)
+        if _await_ack(udp, endpoint, self.target, time.monotonic() + 10) is None:
+            raise TimeoutError("No acknowledgement for a keyword publisher")
+
+    def lookup(self, udp: socket.socket, endpoint: tuple[str, int], *, replaced: bool = False) -> str:
+        udp.sendto(self.query, endpoint)
+        expected = self.reply(replaced=replaced)
+        deadline = time.monotonic() + 10
+        while (remaining := deadline - time.monotonic()) > 0:
+            udp.settimeout(remaining)
+            packet, sender = udp.recvfrom(65536)
+            if sender == endpoint and packet[:2] == b"\xe4\x3b":
+                if packet != expected:
+                    raise ValueError(f"Expected keyword votes {expected.hex()}, received {packet.hex()}")
+                return hashlib.sha256(packet).hexdigest()
+        raise TimeoutError("No independent keyword reply from the Rust Kad index")
+
+
+def keyword_history(rows, keyword: Keyword, endpoints: tuple[str, str, str], *, restarted: bool) -> list[int]:
+    """Count every matching packet. The restored lookup must precede any new vote."""
+    first, second, reader = endpoints
+    if len({address.split(":")[0] for address in endpoints}) != 3:
+        raise ValueError("Expected two publishers and a separate keyword reader")
+    ack = b"\xe4\x4b" + keyword.target
+
+    def publish(peer, root):
+        return [(peer, "recv", keyword.publication(root)), (peer, "send", ack)]
+
+    def read(replaced=False):
+        return [(reader, "recv", keyword.query), (reader, "send", keyword.reply(replaced=replaced))]
+
+    expected = (
+        read() + publish(second, keyword.root) + read(True) if restarted else
+        publish(first, keyword.root) + publish(second, keyword.other_root) + read()
+    )
+    seen, sequences = [], []
+    for row in rows:
+        if row["family"] != "kad_udp" or row["event"] != "packet":
+            continue
+        body = row["body"]
+        frame = bytes.fromhex(body.get("decodedHex", ""))
+        if frame.startswith(ack) and len(frame) in (19, 20):
+            frame = ack
+        elif not frame.startswith((
+            b"\xe4\x43" + keyword.target, b"\xe4\x33" + keyword.target, ack,
+            b"\xe4\x3b" + keyword.source.node_id + keyword.target,
+        )):
+            continue
+        direction = body["direction"]
+        if body["outcome"] != ("accepted" if direction == "recv" else "send_succeeded"):
+            raise ValueError("Failed keyword evidence packet")
+        seen.append((row["keys"].get("peer"), direction, frame))
+        sequences.append(row["seq"])
+    if seen != expected or sequences != sorted(set(sequences)):
+        raise ValueError("Expected exact, ordered AICH votes, acknowledgements and independent reads")
+    return sequences
 
 
 def seed_id(db: Path, source: Source) -> None:
@@ -483,6 +595,11 @@ def observe(*, dtt, paths, args, rust_repo: Path, runner_revision: str, route: i
             udp_socket(owned, decoy_ip, source.decoy_port),
             udp_socket(owned, decoy_ip, source.relay_port),
         ]
+        keyword = Keyword(source)
+        other = udp_socket(owned, relay_ip)
+        observer = udp_socket(owned, decoy_ip)
+        peers = (publisher.getsockname(), other.getsockname(), observer.getsockname())
+        endpoints = tuple(f"{ip}:{port}" for ip, port in peers)
         seed = LocalKadPeer(lab.reporters[0], {lab.daemon})
         owned.callback(seed.close)
         seed.start()
@@ -516,21 +633,37 @@ def observe(*, dtt, paths, args, rust_repo: Path, runner_revision: str, route: i
         endpoint = (lab.daemon, index.udp_port)
         with running_index(**settings, phase="publication") as initial_pid:
             initial = probe(publisher, endpoint, source, publish=True)
+            keyword.publish(publisher, endpoint, keyword.root)
+            keyword.publish(other, endpoint, keyword.other_root)
+            votes = keyword.lookup(observer, endpoint)
         original_row = verify_checkpoint(db, source, before_restart=True)
         with running_index(**settings, phase="recovery") as next_pid:
             recovered = probe(publisher, endpoint, source, publish=False)
             if initial != recovered:
                 raise RuntimeError("A clean restart changed the served Kad result")
+            # No new vote until a different IP has read both restored roots.
+            restored_votes = keyword.lookup(observer, endpoint)
+            if votes != restored_votes:
+                raise RuntimeError("A clean restart changed the served keyword votes")
+            keyword.publish(other, endpoint, keyword.root)
+            agreed_votes = keyword.lookup(observer, endpoint, replaced=True)
             transfer = native_download(
                 dtt=dtt, paths=paths, args=args, source=source, index=index, reader=reader, stock_seed=stock_seed,
                 seed_ips=lab.helpers, listener=listener, relay=relay, decoys=decoys,
             )
         diagnostics = paths.source_artifacts_dir / "diagnostics"
-        history = source_history(
-            read_index_trace(diagnostics / "publication", initial_pid),
-            read_index_trace(diagnostics / "recovery", next_pid),
-            transfer["readerKadEndpoint"], source, recovered,
-        )
+        before = read_index_trace(diagnostics / "publication", initial_pid)
+        after = read_index_trace(diagnostics / "recovery", next_pid)
+        history = source_history(before, after, transfer["readerKadEndpoint"], source, recovered)
+        keywords = {
+            "targetWireHex": keyword.target.hex(), "fileHash": source.file_hash.hex(),
+            "publishers": endpoints[:2], "reader": endpoints[2],
+            "aichRoot": keyword.root.hex(), "alternateRoot": keyword.other_root.hex(),
+            "beforeRestartSha256": votes, "afterRestartSha256": restored_votes,
+            "afterReplacementSha256": agreed_votes,
+            "initialSeq": keyword_history(before, keyword, endpoints, restarted=False),
+            "recoverySeq": keyword_history(after, keyword, endpoints, restarted=True),
+        }
         reconciled_row = verify_checkpoint(db, source, before_restart=False)
         if original_row != reconciled_row:
             raise RuntimeError("Restored checkpoint does not contain the original canonical source fields")
@@ -538,6 +671,7 @@ def observe(*, dtt, paths, args, rust_repo: Path, runner_revision: str, route: i
             "sourceRevision": runtime["source"]["revision"], "rustExecutableSha256": dtt.file_sha256(executable),
             "runnerRevision": runner_revision, "cleanShutdownPids": [initial_pid, next_pid],
             "fixture": asdict(source), "history": history,
+            "keywordVotes": keywords,
             "sourceReplySha256": recovered, "beforeRestartSha256": initial,
             "canonicalSavedTagsSha256": reconciled_row, "publisherEndpoint": listener.getsockname(),
             "publishedOnce": True, "historicalTagsReplayed": True, "transfer": transfer,
