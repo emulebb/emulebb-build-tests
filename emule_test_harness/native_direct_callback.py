@@ -391,7 +391,6 @@ def queued_exchange(records, peer, crypt, file_hash, *, expected_source, buddy=N
 
 
 def start_waiter(*, dtt, waiter, peer, file_hash, bind, tcp, user_hash, enabled, size, key=None):
-    """Answer stock's own server lookup for the single controlled Rust share."""
     """Answer the native server lookup for the single controlled Rust share."""
     if waiter.process is None or waiter.stream is None or waiter.incoming is None:
         raise ValueError("Missing native waiter session")

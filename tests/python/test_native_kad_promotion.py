@@ -1,5 +1,6 @@
 """The callback file, queue entry, held socket and returning peer must all agree."""
 
+import json
 import socket
 import struct
 from copy import deepcopy
@@ -13,6 +14,30 @@ TARGET = NativeKadPeer("198.51.100.8", 5838, 6838, bytes(range(16)), b"T" * 16)
 RELAY = NativeKadPeer("198.51.100.9", 5839, 6839, b"", b"R" * 16)
 UPLOADER = NativeKadPeer("198.51.100.10", 5840, 6840, b"", b"U" * 16)
 SOURCE, UPLOAD = bytes(range(20, 36)), bytes(range(40, 56))
+
+
+def test_only_the_same_jobs_subsequent_admission_retires_the_lookup(tmp_path):
+    path = tmp_path / "emulebb-rust.probe.jsonl"
+
+    def emit(message, **values):
+        fields = {"message": message, "job_id": 7, "generation": 3, **values}
+        with path.open("a", encoding="utf-8") as destination:
+            destination.write(json.dumps({
+                "fields": fields, "target": proof.diagnostic_logs.DOWNLOAD_PREPARATION_TARGET,
+            }) + "\n")
+
+    admission = "download preparation admitted"
+    completion = "Kad source supplement finished"
+    emit(admission)
+    emit(completion, source_count=0)
+    emit(admission)
+    assert proof.retired_source_search(tmp_path, "7") is None
+    emit(completion, source_count=1)
+    emit(admission, job_id=9)
+    emit(admission, generation=2)
+    assert proof.retired_source_search(tmp_path, "7") is None
+    emit(admission)
+    assert proof.retired_source_search(tmp_path, "7") == {"generation": 3, "sourceCount": 1, "readmitted": True}
 
 
 def test_promoted_client_must_announce_the_enrolled_buddy_without_direct_udp():

@@ -7,7 +7,7 @@ import struct
 from contextlib import ExitStack
 
 from . import (
-    amule_client, converged_live_wire, ed2k_wire as wire, kad_nodes, native_direct_callback as queue,
+    amule_client, converged_live_wire, diagnostic_logs, ed2k_wire as wire, kad_nodes, native_direct_callback as queue,
     native_kad_network, native_kad_rendezvous as relay_case, native_kad_rotation,
     native_slot_recycle as slots, rust_local_ed2k as rest,
 )
@@ -74,6 +74,19 @@ def witnessed_promotion(
     }
 
 
+def retired_source_search(logs, job_id):
+    """A new admission for the same generation proves the acquisition guard retired."""
+    events = diagnostic_logs.summarize_download_preparation(logs, job_id)["probeEvents"]
+    result = None
+    for event in events:
+        if event["message"] == "Kad source supplement finished":
+            result = event if event.get("source_count") == 1 else None
+        elif (result and event["message"] == "download preparation admitted"
+              and event["generation"] == result["generation"]):
+            return {"generation": result["generation"], "sourceCount": result["source_count"], "readmitted": True}
+    return None
+
+
 def learn_source(*, dtt, args, client, indexes, digest):
     """Start a real download as LowID. Its source cannot initiate a callback at this point."""
     key = args.api_key
@@ -99,11 +112,12 @@ def learn_source(*, dtt, args, client, indexes, digest):
         job_info = rest.request_json(client.base, "GET", "/api/v1/downloads/" + job["jobId"], key)
         if job_info["hash"] != digest.hex() or job_info["progress"] != 0:
             raise ValueError("The source lookup started a separate transfer")
-        if job_info.get("waitingReason") == "sources" and (job_info.get("waitingDetail") or {}).get("nextEligibleAt"):
-            return True
+        # Awaiting sources has no deadline. Only a storage wait promises nextEligibleAt.
+        if job_info.get("waitingReason") == "sources":
+            return retired_source_search(client.incoming.parent / "logs", job["jobId"])
         return None
 
-    rest.wait_for(
+    acquisition = rest.wait_for(
         discovered, timeout_seconds=args.swarm_ready_timeout_seconds, interval_seconds=0.5,
         description="a type-three LowID result with the initial search retired", retry_exceptions=(),
     )
@@ -113,7 +127,7 @@ def learn_source(*, dtt, args, client, indexes, digest):
         lambda: queue.address_evidence(client.base, key, client.peer.bind_ip),
         timeout_seconds=15, interval_seconds=0.2, description="HighID before rank",
     )
-    return {"job": job["jobId"], "indexes": sum(index.returned.is_set() for index in indexes)}
+    return {**acquisition, "job": job["jobId"], "indexes": sum(index.returned.is_set() for index in indexes)}
 
 
 def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe):

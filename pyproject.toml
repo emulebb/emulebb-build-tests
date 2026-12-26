@@ -68,6 +68,9 @@ testpaths = [
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
 ]
+"emule_test_harness/diagnostic_logs.py" = [
+    "test_native_kad_promotion.py",
+]
 "emule_test_harness/direct_callback_probe.py" = [
     "test_native_kad_source_replay.py",
     "test_native_kad_translation.py",
