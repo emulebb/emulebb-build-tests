@@ -17,6 +17,17 @@ def peer(swarm, suffix, kind="rust"):
                              4300 + suffix, 4400 + suffix, "key")
 
 
+def test_each_run_provisions_a_fresh_daemon_key_before_startup(swarm):
+    base = ["--lan-bind-addr", "192.0.2.1", "--app-exe", "client.exe"]
+    first = swarm.parse_args(base).api_key
+    second = swarm.parse_args(base).api_key
+    assert len(bytes.fromhex(first)) == len(bytes.fromhex(second)) == 32
+    assert first != second
+    with pytest.raises(SystemExit):
+        swarm.parse_args(base + ["--api-key", "short"])
+    assert swarm.parse_args(base + ["--api-key", "q" * 32]).api_key == "q" * 32
+
+
 def test_runtime_is_owned_by_the_selected_rust_tree(swarm, tmp_path, monkeypatch):
     source = tmp_path / "next-development" / "emulebb-rust"
     binary = tmp_path / "diagnostics.exe"

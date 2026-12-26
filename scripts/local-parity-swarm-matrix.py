@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 import time
 import urllib.request
@@ -36,7 +37,6 @@ dtt = load_script_module("deterministic_two_client_transfer", "deterministic-two
 cross_client = load_script_module("emulebb_rust_emulebb_cross_client", "emulebb-rust-emulebb-cross-client.py")
 
 SUITE_NAME = "local-parity-swarm-matrix"
-API_KEY = "local-parity-swarm-key"
 
 
 def request_json(base_url: str, method: str, path: str, api_key: str, body: dict | None = None) -> dict:
@@ -141,7 +141,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--artifacts-dir")
     parser.add_argument("--keep-artifacts", action="store_true")
     parser.add_argument("--configuration", choices=["Debug", "Release"], default="Release")
-    parser.add_argument("--api-key", default=API_KEY)
+    parser.add_argument("--api-key", default=secrets.token_hex(32))
     parser.add_argument("--mfc-count", type=int, default=4)
     parser.add_argument("--rust-count", type=int, default=4)
     parser.add_argument("--ip-first-octet4", type=int, default=211)
@@ -157,6 +157,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
     args = parser.parse_args(argv)
+    if args.rust_count and len(args.api_key.strip().encode("utf-8")) < 32:
+        parser.error("The Rust daemon requires at least 32 bytes in the REST API key")
     total = args.mfc_count + args.rust_count
     if min(args.mfc_count, args.rust_count) < 0 or total < (2 if args.cell else 1):
         parser.error("Expected a nonempty roster and at least two clients for a matrix cell")
