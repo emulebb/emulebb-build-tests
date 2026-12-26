@@ -276,6 +276,16 @@ def serving(base: str, key: str, count: int) -> dict | None:
     return None
 
 
+def connected_buddy(waiter: BuddyWaiter, base: str, key: str) -> dict | None:
+    """The Rust HELLO can precede aMule recording its accepted Buddy."""
+    if not serving(base, key, 1):
+        return None
+    count = counter(waiter.command(key, "statistics"), "Buddies Connected")
+    if count > 1:
+        raise ValueError("The native target changed Buddy during attachment")
+    return serving(base, key, 1) if count == 1 else None
+
+
 def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report):
     """Wait through the native search timer, with no direct callback or same-server route."""
     # Leave a free spot for the daemon's /24 in aMule's routing bin.
@@ -302,20 +312,18 @@ def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report):
     # A production aMule waits five minutes after Kad startup before searching.
     try:
         report["first"] = rest.wait_for(
-            lambda: serving(base, args.api_key, 1), timeout_seconds=390,
+            lambda: connected_buddy(waiter, base, args.api_key), timeout_seconds=390,
             interval_seconds=3, description="aMule taking the first Buddy slot", retry_exceptions=(),
         )
     except rest.WaitDeadlineExceeded as exc:
         counters = waiter.command(args.api_key, "statistics")
         details = {key: counter(counters, key) for key in (
-            "Buddy Searches", "Buddy Requests Sent", "Buddy Offers Received", "Failed Buddy Connections",
+            "Buddy Searches", "Buddy Requests Sent", "Buddy Offers Received", "Failed Buddy Connections", "Buddies Connected",
         )}
         raise RuntimeError(f"Native Buddy unavailable: {details}, referred={waiter.referred.is_set()}") from exc
     if not waiter.referred.is_set():
         raise ValueError("No observed Kad Buddy lookup for the target")
     report["referredOnLookup"] = True
-    if counter(waiter.command(args.api_key, "statistics"), "Buddies Connected") != 1:
-        raise ValueError("The target has no single attached Buddy")
     return peer, waiter
 
 

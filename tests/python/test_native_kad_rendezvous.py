@@ -55,6 +55,21 @@ def test_legacy_source_has_no_direct_or_transport_hint_and_uses_two_address_orde
     assert entry.target[:4] == DIGEST[:4][::-1]
 
 
+def test_wait_for_both_ends_of_the_same_buddy_attachment(monkeypatch):
+    from types import SimpleNamespace
+
+    polls = iter([None, {"active": 1}, {"active": 1}, None, {"active": 1}, {"active": 1}, {"active": 1}])
+    counts = iter([0, 1, 1, 2])
+    waiter = SimpleNamespace(command=lambda *_: f"Buddies Connected: {next(counts)}")
+    monkeypatch.setattr(proof, "serving", lambda *_: next(polls))
+    assert proof.connected_buddy(waiter, "base", "key") is None
+    assert proof.connected_buddy(waiter, "base", "key") is None
+    assert proof.connected_buddy(waiter, "base", "key") is None
+    assert proof.connected_buddy(waiter, "base", "key") == {"active": 1}
+    with pytest.raises(ValueError, match="changed Buddy"):
+        proof.connected_buddy(waiter, "base", "key")
+
+
 def test_native_offer_proves_both_identities_and_only_external_transports():
     def frame(seq, opcode, host, options):
         data = b"\xe4" + bytes([opcode]) + bytes(x ^ 255 for x in TARGET.node_id)
