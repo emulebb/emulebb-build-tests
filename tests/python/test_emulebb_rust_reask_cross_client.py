@@ -365,6 +365,72 @@ def test_reask_launch_uses_the_shared_windows_high_id_allocator():
     assert "dtt.provision_windows_high_id_address()" in inspect.getsource(module.main)
 
 
+@pytest.mark.parametrize("limit", [None, 4])
+def test_reask_rust_profile_limits_only_the_responder(tmp_path, monkeypatch, limit):
+    module = _load_module()
+    profiles = []
+
+    class ProfileCaptured(Exception):
+        pass
+
+    def capture(_path, **values):
+        profiles.append(values)
+        raise ProfileCaptured
+
+    monkeypatch.setattr(module.cc, "choose_extra_port", lambda *a, **kw: 41023)
+    monkeypatch.setattr(module.rust_client, "write_rust_profile", capture)
+    options = {} if limit is None else {
+        "upload_limit_kibps": limit, "base_upload_slots": 1, "upload_slot_elastic_percent": 0,
+    }
+    with pytest.raises(ProfileCaptured):
+        module.start_rust(
+            repo=tmp_path, paths=SimpleNamespace(source_artifacts_dir=tmp_path),
+            lan_bind_addr="192.0.2.5", p2p_address="192.0.2.6", api_key="test",
+            server_endpoint="192.0.2.7:4661", used_ports=set(), label="reask",
+            client_udp_version=4, obfuscation_enabled=False, **options,
+        )
+    [profile] = profiles
+    assert profile["local_only_discovery"] is True
+    assert profile["settings"]["network.p2p.bindIp"] == "192.0.2.6"
+    assert {k: v for k, v in profile["settings"].items() if k.startswith("transfers.")} == (
+        {} if limit is None else {
+            "transfers.uploadLimitBytesPerSecond": 4096,
+            "transfers.upload.baseSlots": 1, "transfers.upload.elasticPercent": 0,
+        }
+    )
+
+
+def test_reask_stops_the_first_occupier_if_the_second_cannot_start(tmp_path, monkeypatch):
+    module = _load_module()
+    stopped = []
+    first = SimpleNamespace(process=object())
+    attempts = iter([first, None])
+
+    def start(**kwargs):
+        if (client := next(attempts)) is None:
+            raise RuntimeError("second occupier failed")
+        return client
+
+    monkeypatch.setattr(module, "start_mfc", lambda **kwargs: {"baseUrl": "local"})
+    monkeypatch.setattr(module, "stop_mfc", lambda _: None)
+    monkeypatch.setattr(module, "start_rust", start)
+    monkeypatch.setattr(module.rust_client, "stop_process_tree", stopped.append)
+    monkeypatch.setattr(module.dtt, "add_emule_shared_file", lambda *a: None)
+    monkeypatch.setattr(module.dtt, "reload_emule_shared_files", lambda *a: None)
+    monkeypatch.setattr(module.dtt, "wait_for_emule_shared_file_link", lambda *a, **kw: {"link": "local"})
+    monkeypatch.setattr(module.dtt, "parse_ed2k_file_link", lambda _: {"hash": FILE_HASH})
+    monkeypatch.setattr(module, "wait_for_server_client_publication", lambda *a: {})
+    args = SimpleNamespace(lan_bind_addr="192.0.2.5", api_key="test",
+                           link_export_timeout_seconds=1, server_publish_timeout_seconds=1)
+    with pytest.raises(RuntimeError, match="second occupier"):
+        module.run_rust_requester_phase(
+            args=args, scenario="v4", paths=None, profile_seed_dir=tmp_path, rust_repo=tmp_path,
+            mfc_responder_ip="192.0.2.6", server_address="192.0.2.7",
+            peer_ips=["192.0.2.8", "192.0.2.9"], ports={}, used_ports=set(),
+            server_endpoint="192.0.2.7:4661", admin_base_url="local", fixture_path=tmp_path / "sample",
+        )
+    assert stopped == [first.process]
+
 
 def test_every_campaign_rust_process_uses_the_authoritative_diagnostics_binary() -> (
     None

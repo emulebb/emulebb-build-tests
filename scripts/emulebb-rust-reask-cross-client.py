@@ -927,7 +927,6 @@ def start_rust(
     used_ports,
     label,
     client_udp_version,
-    enable_reask,
     obfuscation_enabled,
     upload_limit_kibps=None,
     base_upload_slots=None,
@@ -956,7 +955,8 @@ def start_rust(
             'network.nickname': nickname,
             'network.p2p.udpPort': kad_port,
             'security.obfuscationEnabled': obfuscation_enabled,
-            'transfers.uploadLimitBytesPerSecond': (upload_limit_kibps) * 1024,
+            **({'transfers.uploadLimitBytesPerSecond': upload_limit_kibps * 1024}
+               if upload_limit_kibps is not None else {}),
             **({'transfers.upload.baseSlots': base_upload_slots} if base_upload_slots is not None else {}),
             **({'transfers.upload.elasticPercent': upload_slot_elastic_percent}
                if upload_slot_elastic_percent is not None else {}),
@@ -1727,8 +1727,8 @@ def run_rust_requester_phase(
             args.server_publish_timeout_seconds,
         )
 
-        occupiers = [
-            start_rust(
+        for index in range(2):
+            occupier = start_rust(
                 repo=rust_repo,
                 paths=paths,
                 lan_bind_addr=args.lan_bind_addr,
@@ -1738,12 +1738,10 @@ def run_rust_requester_phase(
                 used_ports=used_ports,
                 label=f"{scenario}-occupier-{index + 1}",
                 client_udp_version=client_udp_version,
-                enable_reask=False,
                 obfuscation_enabled=obfuscation_enabled,
             )
-            for index in range(2)
-        ]
-        rust_clients.extend(occupiers)
+            rust_clients.append(occupier)
+        occupiers = tuple(rust_clients)
         requester = start_rust(
             repo=rust_repo,
             paths=paths,
@@ -1754,7 +1752,6 @@ def run_rust_requester_phase(
             used_ports=used_ports,
             label=f"{scenario}-rust-requester",
             client_udp_version=client_udp_version,
-            enable_reask=True,
             obfuscation_enabled=obfuscation_enabled,
         )
         rust_clients.append(requester)
@@ -1967,7 +1964,6 @@ def run_mfc_requester_phase(
             used_ports=used_ports,
             label=f"{scenario}-rust-responder",
             client_udp_version=client_udp_version,
-            enable_reask=True,
             obfuscation_enabled=obfuscation_enabled,
             upload_limit_kibps=4,
             base_upload_slots=1,
@@ -2005,7 +2001,6 @@ def run_mfc_requester_phase(
             used_ports=used_ports,
             label=f"{scenario}-responder-occupier",
             client_udp_version=client_udp_version,
-            enable_reask=False,
             obfuscation_enabled=obfuscation_enabled,
         )
         occupier_high_id_client = wait_for_server_high_id_client(
