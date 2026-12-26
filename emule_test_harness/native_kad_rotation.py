@@ -1,4 +1,4 @@
-"""Independent, isolated aMule reader for a native same-IP Buddy port change."""
+"""Isolated stock and aMule readers for a native same-IP Buddy port change."""
 
 from __future__ import annotations
 
@@ -87,7 +87,7 @@ class RotationPeer(BuddyCandidate):
                     raise RuntimeError("The native reader used the retired Buddy port")
                 validate_callback(packet, expected, reader_hash)
                 return packet
-        raise TimeoutError("No matching aMule callback arrived on either Buddy UDP port")
+        raise TimeoutError("No matching reader callback arrived on either Buddy UDP port")
 
 
 def validate_callback(packet: bytes, expected: bytes, reader_hash: bytes) -> None:
@@ -101,9 +101,9 @@ def validate_callback(packet: bytes, expected: bytes, reader_hash: bytes) -> Non
 
 def callback_transfer(
     events: list[dict], *, relay: str, forwarded: bytes, reader: str, reader_hash: bytes,
-    publisher_hash: bytes, target_hash: str,
+    publisher_hash: bytes, target_hash: str, obfuscated: bool,
 ) -> dict:
-    """Bind the exact forwarded request to the first encrypted upload on its TCP endpoint."""
+    """Bind the forwarded request to the first upload with the expected transport and identities."""
     received = []
     peer_frames = []
     for row in events:
@@ -122,7 +122,7 @@ def callback_transfer(
             peer_frames.append(row)
     if len(received) != 1:
         raise ValueError("Expected one exact OP_CALLBACK on the replacement Buddy connection")
-
+    mode = "obfuscated" if obfuscated else "plaintext"
     exchanges = (
         ("hello", {"OP_HELLO"}, "send"),
         ("answer", {"OP_HELLOANSWER"}, "recv"),
@@ -141,7 +141,7 @@ def callback_transfer(
         if (
             row["seq"] <= max(proof.values())
             or body.get("flow") != "listener" or body.get("direction") != direction
-            or body.get("obfuscated") is not True or body.get("transportMode") != "obfuscated"
+            or body.get("obfuscated") is not obfuscated or body.get("transportMode") != mode
             or body.get("outcome") != ("send_succeeded" if direction == "send" else "accepted")
         ):
             raise ValueError(f"Invalid {step} direction, order or TCP obfuscation")
@@ -154,8 +154,8 @@ def callback_transfer(
             raise ValueError("Callback transferred a different file")
         proof[step] = row["seq"]
         if step == "payload":
-            return {"orderedSequences": proof, "tcpObfuscated": True, "matchedReaderHello": True}
-    raise ValueError("No complete obfuscated callback transfer on the expected endpoint")
+            return {"orderedSequences": proof, "tcpObfuscated": obfuscated, "matchedReaderHello": True}
+    raise ValueError("No complete callback transfer on the expected endpoint")
 
 
 @dataclass(frozen=True)
@@ -317,11 +317,23 @@ def start_reader(
     return ports, reader_hash, Path(profile["incoming_dir"]), query
 
 
+def requester_options(packet: bytes, *, stock: bool) -> int | None:
+    """Require the selected peer's exact callback form after validate_callback."""
+    if stock:
+        if len(packet) != 36:
+            raise ValueError("A stock requester must use the classic 34-byte Kad callback body")
+        return None
+    if len(packet) != 57 or not packet[40] & 1:
+        raise ValueError("Missing crypt support on current aMule callback request")
+    return packet[40]
+
+
+
 def independent_reader(
     *, dtt, paths, args, reserve: RotationPeer, entry: RelayPublication, target_hash: str, file_size: int,
-    pid: int, publisher_hash: bytes,
+    pid: int, publisher_hash: bytes, stock_seed: Path | None,
 ) -> dict[str, object]:
-    """Use the official reader, a source-free link, and only private test services."""
+    """Use the selected native reader, a source-free link, and only private test services."""
     if entry.size not in {0, file_size} or not reserve.offers.buddy_id:
         raise RuntimeError("The daemon's publication has the wrong size or no Buddy identifier")
     report = {"sourceRecordSha256": entry.digest()}
@@ -336,6 +348,7 @@ def independent_reader(
         ports, reader_hash, incoming, status = start_reader(
             owned, dtt=dtt, paths=paths, args=args, reader=reader, indexes=indexes,
             file_name="buddy-callback-payload.bin", file_size=file_size, target_hash=target_hash, report=report,
+            stock_seed=stock_seed,
         )
         callback = buddy_callback_probe.encode_callback_request(
             buddy_id=reserve.offers.buddy_id, file_hash=bytes.fromhex(target_hash),
@@ -347,16 +360,16 @@ def independent_reader(
             )
         except (ValueError, RuntimeError, TimeoutError) as exc:
             observations = [i.evidence() for i in indexes]
-            raise RuntimeError(f"{exc}. aMule status {status()!r}. Local indexes {observations!r}") from exc
+            raise RuntimeError(f"{exc}. Reader status {status()!r}. Local indexes {observations!r}") from exc
         replies = sum(i.returned.is_set() for i in indexes)
         if not replies:
             raise RuntimeError("No reader request recovered the independently captured source record")
-        # Current official readers include options and the raw user hash.
-        # A legacy callback here cannot prove the first encrypted connection.
-        if len(packet) != 57 or not packet[40] & 1:
-            raise ValueError("Missing crypt support on current aMule callback request")
+        options = requester_options(packet, stock=stock_seed is not None)
         endpoint = (reader, ports["client2_tcp"])
-        forwarded = reserve.offers.relay(bytes.fromhex(target_hash), endpoint, credentials=packet[40:])
+        credentials = b"" if options is None else packet[40:]
+        forwarded = reserve.offers.relay(bytes.fromhex(target_hash), endpoint, credentials=credentials)
+        if len(forwarded) != 38 + len(credentials):
+            raise ValueError("The relay changed the callback layout")
         filename = "buddy-callback-payload.bin"
         original = paths.source_artifacts_dir / "buddy-callback-payload" / filename
         delivery = dtt.wait_for_completed_file(
@@ -367,12 +380,12 @@ def independent_reader(
         trace = callback_transfer(
             events, relay=f"{reserve.bind_ip}:{reserve.tcp_port}", forwarded=forwarded,
             reader=f"{reader}:{endpoint[1]}", reader_hash=reader_hash,
-            publisher_hash=publisher_hash, target_hash=target_hash,
+            publisher_hash=publisher_hash, target_hash=target_hash, obfuscated=options is not None,
         )
         report.update(
             matchedSourceIndexes=replies, callbackBytes=len(packet),
             receivedBytes=delivery["size"], receivedSha256=delivery["sha256"], callbackTrace=trace,
-            requestOptions=packet[40], relayPayloadBytes=len(forwarded),
+            requestOptions=options, relayPayloadBytes=len(forwarded),
             matchedBuddyID=True, matchedFileHash=True, matchedReaderTcpPort=True,
             destinationUdpPort=entry.buddy_port, retiredPortUsed=False,
         )
@@ -382,7 +395,7 @@ def independent_reader(
 def observe_rotation(
     *, dtt, paths, args, reserve: RotationPeer, reporters: list[LocalKadPeer], target_hash: str,
     bind: str, tcp_port: int, previous: tuple[int, int],
-    pid: int, publisher_hash: bytes,
+    pid: int, publisher_hash: bytes, stock_seed: Path | None,
 ) -> dict[str, object]:
     """Keep the same file shared. No reload or second share event may make it due."""
     target = buddy_callback_probe._kad_uint128_wire_bytes(bytes.fromhex(target_hash), "source target")
@@ -421,7 +434,7 @@ def observe_rotation(
         result = independent_reader(
             dtt=dtt, paths=paths, args=args, reserve=reserve, entry=new,
             target_hash=target_hash, file_size=file_size,
-            pid=pid, publisher_hash=publisher_hash,
+            pid=pid, publisher_hash=publisher_hash, stock_seed=stock_seed,
         )
         offers.close_reserve.set()
         return {

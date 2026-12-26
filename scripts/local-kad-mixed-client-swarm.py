@@ -96,6 +96,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     native.add_argument("--native-firewall-case", choices=(
         "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy",
         "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "correlation",
+        "stock-buddy-rotation",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
     native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
@@ -353,7 +354,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     promotion = args.native_firewall_case == "buddy-promotion"
     serving = args.native_firewall_case == "buddy-serving"
     intermediary = promotion or serving or args.native_firewall_case == "buddy-rendezvous"
-    if args.native_firewall_case == "buddy-rotation":
+    if args.native_firewall_case in {"buddy-rotation", "stock-buddy-rotation"}:
         offers = RotationOffers()
     elif args.native_firewall_case == "buddy" or recovery:
         offers = OutboundBuddyOffers()
@@ -845,6 +846,8 @@ def observe_outbound_buddy(
         rotation = observe_rotation(
             dtt=dtt, paths=paths, args=args, reserve=offers.reserve, reporters=reporters,
             target_hash=first_hash, bind=bind, tcp_port=tcp_port, previous=expected_tags, pid=pid, publisher_hash=bytes.fromhex(user_hash),
+            stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+            if args.native_firewall_case == "stock-buddy-rotation" else None,
         )
         return {
             "advertisedDuringInitialHandshake": False, "reserveHelloVerified": True,

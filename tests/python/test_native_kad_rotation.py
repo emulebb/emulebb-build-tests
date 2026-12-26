@@ -11,7 +11,7 @@ import pytest
 from emule_test_harness import amule_client, buddy_callback_probe, kad_nodes, lan_ip_pool
 from emule_test_harness.local_kad_peer import LocalKadPeer
 from emule_test_harness.native_kad_rotation import (
-    ReaderIndex, RotationOffers, RotationPeer, callback_transfer, publication, validate_callback,
+    ReaderIndex, RotationOffers, RotationPeer, callback_transfer, publication, requester_options, validate_callback,
 )
 
 pytestmark = pytest.mark.unit
@@ -183,6 +183,11 @@ def test_callback_requires_the_file_buddy_requested_port_and_native_hash() -> No
     validate_callback(packet, packet, client)
     extended = packet + bytes(4) + b"\x01" + client
     validate_callback(extended, packet, client)
+    assert requester_options(packet, stock=True) is None
+    assert requester_options(extended, stock=False) == extended[40]
+    for message, stock in ((packet, False), (extended, True), (extended[:40] + b"\x00" + client, False)):
+        with pytest.raises(ValueError):
+            requester_options(message, stock=stock)
     for index in (2, 18, 34, 36, 41):
         changed = bytearray(extended)
         changed[index] ^= 1
@@ -192,7 +197,8 @@ def test_callback_requires_the_file_buddy_requested_port_and_native_hash() -> No
         validate_callback(packet + bytes(1), packet, client)
 
 
-def test_rotation_requires_the_first_obfuscated_transfer_after_the_exact_held_callback():
+@pytest.mark.parametrize("obfuscated", [False, True])
+def test_rotation_requires_the_expected_transport_after_the_exact_held_callback(obfuscated):
     from emule_test_harness.native_kad_buddy import OutboundBuddyOffers
 
     offers = OutboundBuddyOffers()
@@ -203,17 +209,19 @@ def test_rotation_requires_the_first_obfuscated_transfer_after_the_exact_held_ca
     with outgoing, incoming:
         incoming.settimeout(2)
         offers._reserved_socket = outgoing
-        relay = offers.relay(file, target, credentials=b"\x01" + reader_hash)
-        assert len(relay) == 55
+        credentials = b"\x01" + reader_hash if obfuscated else b""
+        relay = offers.relay(file, target, credentials=credentials)
+        size = 55 if obfuscated else 38
+        assert len(relay) == size
         data = b""
-        while len(data) < 61:
-            part = incoming.recv(61 - len(data))
+        while len(data) < size + 6:
+            part = incoming.recv(size + 6 - len(data))
             assert part
             data += part
-        assert data == b"\xc5\x38\0\0\0\x99" + relay
+        assert data == b"\xc5" + struct.pack("<IB", size + 1, 0x99) + relay
         assert relay == (
             offers.buddy_id + b"DCBAHGFELKJIPONM" + socket.inet_aton(target[0])[::-1]
-            + struct.pack("<HB", target[1], 1) + reader_hash
+            + struct.pack("<H", target[1]) + credentials
         )
         with pytest.raises(ValueError):
             offers.relay(file, target, credentials=bytes(16))
@@ -227,7 +235,8 @@ def test_rotation_requires_the_first_obfuscated_transfer_after_the_exact_held_ca
                 "flow": "kad_buddy" if seq == 1 else "listener", "direction": direction,
                 "opcodeName": "OP_" + name, "payloadHex": data.hex(),
                 "outcome": "accepted" if direction == "recv" else "send_succeeded",
-                "obfuscated": seq > 1, "transportMode": "plaintext" if seq == 1 else "obfuscated",
+                "obfuscated": obfuscated and seq > 1,
+                "transportMode": "obfuscated" if obfuscated and seq > 1 else "plaintext",
             },
         }
 
@@ -240,16 +249,18 @@ def test_rotation_requires_the_first_obfuscated_transfer_after_the_exact_held_ca
     def proof(trace):
         return callback_transfer(
             trace, relay=buddy, forwarded=relay, reader=endpoint, reader_hash=reader_hash,
-            publisher_hash=publisher, target_hash=file.hex(),
+            publisher_hash=publisher, target_hash=file.hex(), obfuscated=obfuscated,
         )
 
     assert proof(events)["orderedSequences"] == {"relay": 1, "hello": 2, "answer": 3, "request": 4, "payload": 5}
+    assert proof(events)["tcpObfuscated"] is obfuscated
     for step in range(5):
         with pytest.raises(ValueError):
             proof(events[:step] + events[step + 1:])
     for index, key, value in (
-        (0, "payloadHex", relay[:38].hex()), (1, "obfuscated", False), (2, "payloadHex", publisher.hex()),
-        (3, "direction", "send"), (4, "payloadHex", reader_hash.hex()), (4, "transportMode", "plaintext"),
+        (0, "payloadHex", relay[:-1].hex()), (1, "obfuscated", not obfuscated), (2, "payloadHex", publisher.hex()),
+        (3, "direction", "send"), (4, "payloadHex", reader_hash.hex()),
+        (4, "transportMode", "plaintext" if obfuscated else "obfuscated"),
     ):
         changed = events.copy()
         changed[index] = {**events[index], "body": {**events[index]["body"], key: value}}
