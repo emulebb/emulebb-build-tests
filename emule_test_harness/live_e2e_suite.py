@@ -241,6 +241,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "local-kad-mixed-client-swarm",
         "native-kad-firewall-disconnect",
         "native-kad-firewall-keyed-probe",
+        "native-kad-firewall-translation",
         "native-kad-firewall-silence",
         "native-kad-firewall-recovery",
         "native-kad-buddy-readiness",
@@ -522,6 +523,13 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-firewall-keyed-probe",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-firewall-translation",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1605,6 +1613,7 @@ def build_suite_command(
     firewall_case = {
         "native-kad-firewall-disconnect": "disconnect",
         "native-kad-firewall-keyed-probe": "keyed-probe",
+        "native-kad-firewall-translation": "translation",
         "native-kad-firewall-silence": "silent",
         "native-kad-firewall-recovery": "recovery",
         "native-kad-buddy-readiness": "buddy",

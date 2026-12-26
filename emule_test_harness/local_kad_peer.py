@@ -370,6 +370,10 @@ class LocalKadPeer:
     def _keyed_probe_ports(self, internal: int, external: int) -> tuple[int, ...]:
         return tuple(dict.fromkeys(filter(None, (external, internal))))
 
+    def _send_keyed_probe(self, packet: bytes, host: str, internal: int, port: int) -> None:
+        """Deliver the encoded probe to the bound port unless using a forwarding fixture."""
+        self._udp.sendto(packet, (host, internal))
+
     def _handle_tcp(self, stream: socket.socket, peer_ip: str) -> None:
         marker, opcode, payload = receive_frame(stream)
         if marker != 0xE3 or opcode != 0x01 or len(payload) < 23 or payload[0] != 16:
@@ -421,14 +425,12 @@ class LocalKadPeer:
             if self._firewall_reply == "keyed-probe":
                 if not sender_key:
                     raise ValueError("keyed fixture requires the request's sender verify key")
-                # Model destination port translation without changing the
-                # witness source. The external proof retains the original port
-                # in its payload while both datagrams arrive at the bound socket.
                 for port in self._keyed_probe_ports(internal_port, external_port):
-                    self._udp.sendto(encode_receiver_key_packet(
+                    packet = encode_receiver_key_packet(
                         bytes([KAD_HEADER, FIREWALL_UDP, error]) + struct.pack("<H", port),
                         sender_key, secrets.randbits(16),
-                    ), (peer_ip, internal_port))
+                    )
+                    self._send_keyed_probe(packet, peer_ip, internal_port, port)
                     self._counts["keyedUdpProbeReplies"] += 1
                 return
             for port in {internal_port, external_port} - {0}:

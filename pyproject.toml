@@ -59,6 +59,12 @@ testpaths = [
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
 ]
+"emule_test_harness/buddy_callback_probe.py" = [
+    "test_native_kad_translation.py",
+]
+"emule_test_harness/direct_callback_probe.py" = [
+    "test_native_kad_translation.py",
+]
 "emule_test_harness/duplicate_block_evidence.py" = [
     "test_deterministic_two_client_transfer.py",
 ]
@@ -81,6 +87,7 @@ testpaths = [
 "emule_test_harness/ed2k_wire.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_ed2k_file_observer.py",
+    "test_native_kad_translation.py",
     "test_native_large_file_status.py",
     "test_native_partial_publisher.py",
     "test_native_peer_listener.py",
@@ -98,14 +105,24 @@ testpaths = [
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_translation.py",
 ]
 "emule_test_harness/mechanical_guest_volume.py" = [
     "test_windows_x86_replay_media.py",
+]
+"emule_test_harness/nat_lease_campaign.py" = [
+    "test_native_kad_translation.py",
+]
+"emule_test_harness/native_kad_buddy.py" = [
+    "test_native_kad_translation.py",
 ]
 "emule_test_harness/native_kad_network.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_rotation.py",
+]
+"emule_test_harness/native_kad_translation.py" = [
+    "test_local_kad_mixed_client_swarm.py",
 ]
 "emule_test_harness/native_peer_listener.py" = [
     "test_deterministic_two_client_transfer.py",
@@ -132,11 +149,15 @@ testpaths = [
 "emule_test_harness/rust_local_ed2k.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_emulebb_rust_reask_cross_client.py",
+    "test_native_kad_translation.py",
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_metadata.py" = [
     "test_rust_rest_openapi_ci.py",
+]
+"emule_test_harness/rust_upload_soak.py" = [
+    "test_native_kad_translation.py",
 ]
 "emule_test_harness/soak_report_summary.py" = [
     "test_persisted_soak_controller.py",

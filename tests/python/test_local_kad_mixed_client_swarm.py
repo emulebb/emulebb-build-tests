@@ -104,6 +104,14 @@ def test_native_ingress_admission_is_an_explicit_exclusive_case() -> None:
         module.parse_args([*base, "--native-ingress-admission", "--native-firewall-case", "buddy"])
 
 
+def test_translated_udp_case_uses_the_native_firewall_lane_exclusively() -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--native-firewall-case", "translation"]
+    assert module.parse_args(args).native_firewall_case == "translation"
+    with pytest.raises(SystemExit):
+        module.parse_args([*args, "--native-ingress-admission"])
+
+
 @pytest.mark.parametrize("client, operation", [("mfc", "eD2K connect"), ("rust", "Kad start")])
 def test_ingress_transport_preserves_client_and_failure_without_request_data(client, operation):
     module = load_suite_module()
