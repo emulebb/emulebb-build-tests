@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import (
-    buddy_callback_probe, diag_event_runs, ed2k_wire as wire, kad_nodes, native_kad_network,
+    buddy_callback_probe, diag_event_runs, direct_callback_probe, ed2k_wire as wire, kad_nodes, native_kad_network,
     native_kad_rotation, native_slot_recycle as slots,
     rust_client, rust_local_ed2k as rest,
 )
@@ -43,8 +43,8 @@ class Source:
     decoy_port: int
 
     def __post_init__(self) -> None:
-        if self.route not in (1, 3) or self.relay_port == self.decoy_port:
-            raise ValueError("Distinct direct or Buddy controls required")
+        if self.route not in (1, 3, 6) or self.relay_port == self.decoy_port:
+            raise ValueError("Distinct direct, Buddy or UDP callback controls required")
         if len({self.host, self.relay_ip, self.decoy_ip}) != 3:
             raise ValueError("Distinct publisher, Buddy and decoy hosts required")
 
@@ -66,7 +66,14 @@ class Source:
         return bytes([self.route]) + slots.PAYLOAD[1:]
 
     def tags(self) -> list[bytes]:
-        """The first usable relay value is bracketed by malformed and conflicting values."""
+        """Type six advertises a callback but no bound port. Other cases stress legacy relay tags."""
+        if self.route == 6:
+            return [
+                _kad_tag(wire.TAGTYPE_UINT8, 0xFF, b"\x06"),
+                _kad_tag(wire.TAGTYPE_UINT16, 0xFD, struct.pack("<H", self.tcp)),
+                _kad_tag(wire.TAGTYPE_UINT32, wire.FT_FILESIZE, struct.pack("<I", len(self.payload))),
+                _kad_tag(wire.TAGTYPE_UINT8, 0xF3, b"\x08"),
+            ]
         tags = [
             _kad_tag(wire.TAGTYPE_UINT8, 0xFF, bytes([self.route])),
             _kad_tag(wire.TAGTYPE_UINT32, 0xFE, socket.inet_aton(self.decoy_ip)[::-1]),
@@ -98,9 +105,10 @@ class Source:
         parsed = wire.decode_tag_sequence(raw[count_bytes:], int.from_bytes(raw[:count_bytes], "little"))
         expected = {
             0xFF: self.route, 0xFD: self.tcp, wire.FT_FILESIZE: len(self.payload),
-            0xFB: int.from_bytes(socket.inet_aton(self.relay_ip), "little"),
-            0xFA: self.relay_port, 0xF3: 0,
+            0xF3: 8 if self.route == 6 else 0,
         }
+        if self.route != 6:
+            expected.update({0xFB: int.from_bytes(socket.inet_aton(self.relay_ip), "little"), 0xFA: self.relay_port})
         if self.route == 3:
             expected[0xF8] = BUDDY_ID.hex().upper()
         if not saved:
@@ -357,6 +365,20 @@ def matched_reader_lookup(rows, reader: str, source: Source, digest: str) -> dic
 
 
 
+def direct_request(packet: bytes, source: Source, tcp: int, reader_hash: bytes) -> dict:
+    """Check the complete OP_DIRECTCALLBACKREQ without exporting the reader's identity."""
+    if len(packet) != direct_callback_probe.DIRECT_CALLBACK_REQUEST_BYTES or packet != (
+        direct_callback_probe.encode_direct_callback_request(
+            tcp_port=tcp, user_hash=reader_hash, connect_options=packet[-1],
+        )
+    ):
+        raise ValueError("Wrong direct UDP callback length, opcode, reader identity or TCP port")
+    return {
+        "udpCallbackEndpoint": [source.host, source.udp], "callbackTcpPort": tcp,
+        "callbackBytes": len(packet), "callbackSha256": hashlib.sha256(packet).hexdigest(),
+    }
+
+
 def verify_transfer(proof: dict, source: Source) -> None:
     """Check path-specific startup, queue grant, complete range and native file result."""
     if (
@@ -366,9 +388,20 @@ def verify_transfer(proof: dict, source: Source) -> None:
         or proof.get("receivedSha256") != hashlib.sha256(source.payload).hexdigest()
     ):
         raise ValueError("Missing independent transfer of the exact source payload")
+    if source.route != 6 and "udpCallbackEndpoint" in proof:
+        raise ValueError("Unexpected UDP callback")
     if source.route == 1:
         if proof.get("directEndpoint") != [source.host, source.tcp] or "relayEndpoint" in proof:
             raise ValueError("Unexpected direct source endpoint")
+    elif source.route == 6:
+        if (
+            proof.get("udpCallbackEndpoint") != [source.host, source.udp]
+            or "directEndpoint" in proof or "relayEndpoint" in proof
+            or proof.get("callbackBytes") != direct_callback_probe.DIRECT_CALLBACK_REQUEST_BYTES
+            or proof.get("callbackTcpPort") != proof["readerTcpPort"]
+            or len(proof.get("callbackSha256", "")) != 64
+        ):
+            raise ValueError("Wrong direct UDP callback endpoint or reader port")
     else:
         expected = buddy_callback_probe.encode_callback_request(
             buddy_id=BUDDY_ID, file_hash=source.file_hash, requester_tcp_port=proof["readerTcpPort"],
@@ -385,7 +418,7 @@ def verify_transfer(proof: dict, source: Source) -> None:
     if not isinstance(frames, list) or not all(isinstance(f, dict) for f in frames):
         raise ValueError("Missing startup trace")
     inbound = [(f.get("marker"), f.get("opcode")) for f in frames if f.get("direction") == "from-downloader"]
-    if source.route == 3 and inbound[:1] == [(wire.PROTO_EMULE, wire.OP_EMULEINFO)]:
+    if source.route != 1 and inbound[:1] == [(wire.PROTO_EMULE, wire.OP_EMULEINFO)]:
         inbound = inbound[1:]
     greeting = wire.OP_HELLO if source.route == 1 else wire.OP_HELLOANSWER
     grants = [i for i, f in enumerate(frames)
@@ -510,7 +543,7 @@ def deliver(stream: socket.socket, source: Source, reader_hash: bytes) -> list[d
 
 def native_download(
     *, dtt, paths, args, stock_seed: Path | None, source: Source, index: Index, reader: str, seed_ips: list[str],
-    listener: socket.socket, relay: socket.socket, decoys: list[socket.socket],
+    listener: socket.socket, relay: socket.socket, publisher: socket.socket, decoys: list[socket.socket],
 ) -> dict:
     """Only Rust can return the source. The supporting indexes supply empty routing replies."""
     report = {}
@@ -527,8 +560,11 @@ def native_download(
             file_name=FILE_NAME, file_size=len(source.payload), target_hash=source.file_hash.hex(), report=report,
             stock_seed=stock_seed,
         )
-        expected = listener if source.route == 1 else relay
-        ready = select.select([listener, relay, *decoys], [], [], args.swarm_ready_timeout_seconds)[0]
+        watched = [listener, relay, *decoys]
+        if source.route == 6:
+            watched.append(publisher)
+        expected = {1: listener, 3: relay, 6: publisher}[source.route]
+        ready = select.select(watched, [], [], args.swarm_ready_timeout_seconds)[0]
         if not ready:
             raise TimeoutError(f"The native reader did not select a source. Status {status()!r}. Seeds {[s.evidence() for s in seeds]!r}")
         if ready != [expected]:
@@ -540,14 +576,19 @@ def native_download(
                 raise ValueError("Direct transfer did not originate on the reader alias")
             report["directEndpoint"] = list(listener.getsockname())
         else:
-            packet, peer = relay.recvfrom(65536)
+            packet, peer = expected.recvfrom(65536)
             if peer != (reader, ports["client2_udp"]):
-                raise ValueError("Buddy callback did not originate on the reader UDP endpoint")
-            expected_request = buddy_callback_probe.encode_callback_request(
-                buddy_id=BUDDY_ID, file_hash=source.file_hash, requester_tcp_port=ports["client2_tcp"],
-            )
-            native_kad_rotation.validate_callback(packet, expected_request, reader_hash)
-            report.update(relayEndpoint=list(relay.getsockname()), callbackBytes=len(packet))
+                raise ValueError("Callback did not originate on the reader UDP endpoint")
+            if source.route == 6:
+                if publisher.getsockname() != (source.host, source.udp):
+                    raise ValueError("Expected the observed publication port")
+                report.update(direct_request(packet, source, ports["client2_tcp"], reader_hash))
+            else:
+                expected_request = buddy_callback_probe.encode_callback_request(
+                    buddy_id=BUDDY_ID, file_hash=source.file_hash, requester_tcp_port=ports["client2_tcp"],
+                )
+                native_kad_rotation.validate_callback(packet, expected_request, reader_hash)
+                report.update(relayEndpoint=list(relay.getsockname()), callbackBytes=len(packet))
             stream = owned.enter_context(socket.create_connection(
                 (reader, ports["client2_tcp"]), timeout=20, source_address=(source.host, 0),
             ))
@@ -560,7 +601,7 @@ def native_download(
             incoming / FILE_NAME, expected_size=len(source.payload), expected_sha256=digest,
             timeout_seconds=args.swarm_ready_timeout_seconds,
         )
-        if select.select([listener, relay, *decoys], [], [], 0)[0] or any(s.evidence().get("sourceResults") for s in seeds):
+        if select.select(watched, [], [], 0)[0] or any(s.evidence().get("sourceResults") for s in seeds):
             raise RuntimeError("An unrelated endpoint participated in the source transfer")
         report.update(
             readerKadEndpoint=f"{reader}:{ports['client2_udp']}", readerTcpPort=ports["client2_tcp"],
@@ -636,7 +677,9 @@ def observe(*, dtt, paths, args, rust_repo: Path, runner_revision: str, route: i
             keyword.publish(publisher, endpoint, keyword.root)
             keyword.publish(other, endpoint, keyword.other_root)
             votes = keyword.lookup(observer, endpoint)
-        original_row = verify_checkpoint(db, source, before_restart=True)
+        # Keep the modern translated record untouched on disk. The legacy tag
+        # substitution remains confined to the original direct and relay cases.
+        original_row = verify_checkpoint(db, source, before_restart=route != 6)
         with running_index(**settings, phase="recovery") as next_pid:
             recovered = probe(publisher, endpoint, source, publish=False)
             if initial != recovered:
@@ -649,7 +692,7 @@ def observe(*, dtt, paths, args, rust_repo: Path, runner_revision: str, route: i
             agreed_votes = keyword.lookup(observer, endpoint, replaced=True)
             transfer = native_download(
                 dtt=dtt, paths=paths, args=args, source=source, index=index, reader=reader, stock_seed=stock_seed,
-                seed_ips=lab.helpers, listener=listener, relay=relay, decoys=decoys,
+                seed_ips=lab.helpers, listener=listener, relay=relay, publisher=publisher, decoys=decoys,
             )
         diagnostics = paths.source_artifacts_dir / "diagnostics"
         before = read_index_trace(diagnostics / "publication", initial_pid)
@@ -674,5 +717,5 @@ def observe(*, dtt, paths, args, rust_repo: Path, runner_revision: str, route: i
             "keywordVotes": keywords,
             "sourceReplySha256": recovered, "beforeRestartSha256": initial,
             "canonicalSavedTagsSha256": reconciled_row, "publisherEndpoint": listener.getsockname(),
-            "publishedOnce": True, "historicalTagsReplayed": True, "transfer": transfer,
+            "publishedOnce": True, "historicalTagsReplayed": route != 6, "transfer": transfer,
         }

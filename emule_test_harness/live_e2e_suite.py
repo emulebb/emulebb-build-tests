@@ -257,6 +257,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-source-replay-buddy",
         "native-kad-stock-replay-direct",
         "native-kad-stock-replay-buddy",
+        "native-kad-source-replay-translated",
+        "native-kad-stock-replay-translated",
         *NATIVE_DIRECT_CALLBACK_SUITES,
         *NATIVE_QUEUED_CALLBACK_SUITES,
         "native-kad-ingress-admission",
@@ -634,6 +636,16 @@ SUITE_SPECS = (
         category="protocol",
         network_scope="lan",
         default_enabled=False,
+    ),
+    *(
+        SuiteSpec(
+            name=name,
+            script_name="local-kad-mixed-client-swarm.py",
+            category="protocol",
+            network_scope="lan",
+            default_enabled=False,
+        )
+        for name in ("native-kad-source-replay-translated", "native-kad-stock-replay-translated")
     ),
     *(
         SuiteSpec(

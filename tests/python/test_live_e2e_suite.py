@@ -1738,6 +1738,7 @@ def test_native_callback_queue_selects_the_requested_policy(tmp_path: Path, kind
 @pytest.mark.parametrize(("kind", "suite_name"), [
     ("direct", "source-replay-direct"), ("buddy", "source-replay-buddy"),
     ("stock-direct", "stock-replay-direct"), ("stock-buddy", "stock-replay-buddy"),
+    ("translated", "source-replay-translated"), ("stock-translated", "stock-replay-translated"),
 ])
 def test_native_replay_selects_the_requested_source_type(tmp_path: Path, kind: str, suite_name: str) -> None:
     spec = suite_spec("native-kad-" + suite_name)

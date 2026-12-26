@@ -98,7 +98,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ))
     native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
     native.add_argument("--native-queued-callback", choices=native_direct_callback.QUEUED_CASES)
-    native.add_argument("--native-source-replay", choices=("direct", "buddy", "stock-direct", "stock-buddy"))
+    native.add_argument("--native-source-replay", choices=(
+        "direct", "buddy", "translated", "stock-direct", "stock-buddy", "stock-translated",
+    ))
     native.add_argument("--native-ingress-admission", action="store_true")
     return parser.parse_args(argv)
 
@@ -964,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
             report["checks"]["sourceReplay"] = native_kad_source_replay.observe(
                 dtt=dtt, paths=paths, args=args, runner_revision=dtt.git_head_revision(REPO_ROOT),
                 rust_repo=dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust"),
-                route=1 if args.native_source_replay.endswith("direct") else 3,
+                route={"direct": 1, "buddy": 3, "translated": 6}[args.native_source_replay.removeprefix("stock-")],
                 stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
                 if args.native_source_replay.startswith("stock-") else None,
             )

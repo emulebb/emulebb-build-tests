@@ -29,6 +29,8 @@ def canonical(s: replay.Source) -> list[bytes]:
         _kad_tag(wire.TAGTYPE_UINT16, 0xFA, struct.pack("<H", s.relay_port)),
         _kad_tag(wire.TAGTYPE_UINT8, 0xF3, b"\x00"),
     ]
+    if s.route == 6:
+        return [*result[:3], _kad_tag(wire.TAGTYPE_UINT8, 0xF3, b"\x08")]
     return result + ([_kad_text(0xF8, replay.BUDDY_ID.hex().upper().encode())] if s.route == 3 else [])
 
 
@@ -140,6 +142,31 @@ def test_conflicting_keyword_votes_survive_without_a_republish(route) -> None:
         replay.keyword_history(restored, kw, peers, restarted=True)
 
 
+def test_translated_callback_uses_the_observed_udp_socket_and_the_reader_identity():
+    s = source(6)
+    announced = wire.decode_tag_sequence(s.publication()[35:], s.publication()[34])
+    assert {k: v for k, v, _ in announced} == {0xFF: 6, 0xFD: s.tcp, wire.FT_FILESIZE: len(s.payload), 0xF3: 8}
+    restored = canonical(s)
+    s.validate(struct.pack("<H", len(restored)) + b"".join(restored), saved=True)
+    observed = _kad_tag(wire.TAGTYPE_UINT32, 0xFE, socket.inet_aton(s.host)[::-1])
+    udp = _kad_tag(wire.TAGTYPE_UINT16, 0xFC, struct.pack("<H", s.udp))
+    wrong = _kad_tag(wire.TAGTYPE_UINT16, 0xFC, struct.pack("<H", s.decoy_port))
+    tags = [*restored, observed, udp]
+    s.validate(bytes([len(tags)]) + b"".join(tags), saved=False)
+    for ports in ([], [wrong], [udp, udp]):
+        tags = [*restored, observed, *ports]
+        with pytest.raises((ValueError, wire.Ed2kWireError)):
+            s.validate(bytes([len(tags)]) + b"".join(tags), saved=False)
+
+    reader_hash = bytes(range(16))
+    packet = b"\xc5\x95" + struct.pack("<H", 7001) + reader_hash + b"\x01"
+    assert replay.direct_request(packet, s, 7001, reader_hash)["callbackSha256"] == hashlib.sha256(packet).hexdigest()
+    for invalid in (b"", packet[:-1], b"\xe4" + packet[1:], packet + b"\0",
+                    packet[:2] + struct.pack("<H", 7002) + packet[4:], packet[:4] + bytes(17)):
+        with pytest.raises(ValueError):
+            replay.direct_request(invalid, s, 7001, reader_hash)
+
+
 @pytest.mark.parametrize("route", [1, 3])
 def test_legacy_source_changes_only_the_stopped_fixture_tags(tmp_path, route) -> None:
     profile = tmp_path / "rust-source-index"
@@ -166,7 +193,7 @@ def test_legacy_source_changes_only_the_stopped_fixture_tags(tmp_path, route) ->
     assert row == (struct.pack("<H", len(s.tags())) + b"".join(s.tags()), 456)
 
 
-@pytest.mark.parametrize("route", [1, 3])
+@pytest.mark.parametrize("route", [1, 3, 6])
 def test_native_delivery_requires_exact_path_grant_hash_and_quiet_decoys(route):
     s = source(route)
     first = wire.OP_HELLO if route == 1 else wire.OP_HELLOANSWER
@@ -185,6 +212,9 @@ def test_native_delivery_requires_exact_path_grant_hash_and_quiet_decoys(route):
     }
     if route == 1:
         proof["directEndpoint"] = [s.host, s.tcp]
+    elif route == 6:
+        packet = b"\xc5\x95" + struct.pack("<H", 7001) + bytes(range(16)) + b"\x00"
+        proof.update(replay.direct_request(packet, s, 7001, bytes(range(16))), readerTcpPort=7001)
     else:
         expected = replay.buddy_callback_probe.encode_callback_request(
             buddy_id=replay.BUDDY_ID, file_hash=s.file_hash, requester_tcp_port=7001,
@@ -194,7 +224,7 @@ def test_native_delivery_requires_exact_path_grant_hash_and_quiet_decoys(route):
                      readerTcpPort=7001, callbackPrefixSha256=digest, callbackSha256=digest)
     replay.verify_transfer(proof, s)
     info = {**received(wire.OP_EMULEINFO), "marker": wire.PROTO_EMULE}
-    if route == 3:
+    if route != 1:
         replay.verify_transfer({**proof, "trace": [info, *proof["trace"]]}, s)
     else:
         with pytest.raises(ValueError):
@@ -209,7 +239,9 @@ def test_native_delivery_requires_exact_path_grant_hash_and_quiet_decoys(route):
     ):
         with pytest.raises(ValueError):
             replay.verify_transfer({**proof, **wrong}, s)
-    if route == 3:
+    with pytest.raises(ValueError):
+        replay.verify_transfer({**proof, "udpCallbackEndpoint": [s.host, s.decoy_port]}, s)
+    if route != 1:
         with pytest.raises(ValueError):
             replay.verify_transfer({**proof, "readerTcpPort": 7002}, s)
 
