@@ -15,6 +15,24 @@ CONTROL = "192.0.2.5"
 DIGEST = bytes(range(128, 144))
 
 
+def test_reachability_reporter_refuses_another_route_or_stale_identity(monkeypatch):
+    helper = object.__new__(proof.ReachabilityReporter)
+    helper.relay = RELAY
+    calls = []
+    monkeypatch.setattr(helper, "check_tcp", calls.append)
+    source = RELAY.bind_ip, RELAY.udp_port
+    request = b"\xe4\x53" + struct.pack("<H", RELAY.tcp_port) + RELAY.user_hash + b"\x03"
+    assert helper._kad_reply(request, (READER.bind_ip, RELAY.udp_port)) is None
+    assert helper._kad_reply(request, (RELAY.bind_ip, TARGET.udp_port)) is None
+    for bad in (request[:-1], request + b"\0", request[:4] + READER.user_hash + request[-1:],
+                request[:2] + struct.pack("<H", READER.tcp_port) + request[4:]):
+        assert helper._kad_reply(bad, source) is None
+    assert not calls and not helper.confirmed
+    reply = b"\xe4\x58" + socket.inet_aton(RELAY.bind_ip)[::-1]
+    assert helper._kad_reply(request, source) == helper._kad_reply(request, source) == reply
+    assert calls == [RELAY] and helper.confirmed
+
+
 def test_only_the_native_buddy_lookup_refers_the_relay():
     link = proof.BuddyWaiter(RELAY)
     assert not link.referral(TARGET, TARGET.node_id)

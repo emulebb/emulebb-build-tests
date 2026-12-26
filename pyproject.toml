@@ -121,6 +121,7 @@ testpaths = [
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_rendezvous.py",
     "test_native_kad_source_replay.py",
     "test_native_kad_translation.py",
 ]

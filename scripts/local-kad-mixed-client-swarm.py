@@ -439,7 +439,9 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 participant = RotationPeer if isinstance(offers, RotationOffers) else BuddyCandidate
                 host = lab.reporters[suffix - 2] if lab else f"127.0.0.{suffix}"
                 reporter = participant(host, {bind}, offers=offers, **reporter_options)
-            elif verify or intermediary:
+            elif intermediary:
+                reporter = native_kad_rendezvous.ReachabilityReporter(lab.reporters[suffix - 2], {bind}, **reporter_options)
+            elif verify:
                 reporter = LocalKadPeer(lab.reporters[suffix - 2], {bind}, **reporter_options)
             elif translated:
                 reporter = native_kad_translation.TranslationReporter(f"127.0.0.{suffix}", {bind}, **reporter_options)
@@ -525,6 +527,12 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
             raise RuntimeError("Local witness did not receive a plaintext eD2K login")
         login = ed2k_wire.decode_login_request(payload)
+        if intermediary:
+            identity = native_kad_interop.NativeKadPeer(
+                bind, tcp_port, udp_port, relay.node_id, bytes.fromhex(login["user_hash"]),
+            )
+            for reporter in reporters:
+                reporter.relay = identity
         assigned_id = int.from_bytes(socket.inet_aton(bind), "little") if intermediary else 7
         assignment = struct.pack("<II", assigned_id, 0)
         if translated:
@@ -650,9 +658,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         if intermediary:
             if assigned_id < ed2k_wire.LOW_ID_CEILING:
                 raise RuntimeError("A reachable intermediary needs a local HighID")
-            identity = native_kad_interop.NativeKadPeer(
-                bind, tcp_port, udp_port, relay.node_id, bytes.fromhex(login["user_hash"]),
-            )
+            report["tcpChecks"] = native_kad_rendezvous.require_eligible(reporters, base, args.api_key)
             report["rendezvous"] = native_kad_rendezvous.observe(
                 dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
             )

@@ -14,6 +14,7 @@ from . import (
 )
 from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
 from .inbound_kad_publish import _kad_tag, _kad_text
+from .local_kad_peer import LocalKadPeer, receive_frame
 from .native_direct_callback import observe_lan_frames
 from .native_kad_interop import BuddyWaiter, NativeKadPeer
 from .scripted_actions import _md4_digest
@@ -22,6 +23,55 @@ from .transfer_diagnostic_evidence import COMPRESSED_PAYLOAD_OPCODES, UNCOMPRESS
 FILE_NAME = "buddy-rendezvous.bin"
 # Larger than all rendezvous signalling combined, with no compression shortcut.
 PAYLOAD = hashlib.shake_256(b"emulebb native rendezvous").digest(256 * 1024)
+
+
+class ReachabilityReporter(LocalKadPeer):
+    """Answer only the selected intermediary's Kad TCP recheck with an actual inbound session."""
+
+    relay: NativeKadPeer | None = None
+    confirmed = False
+
+    def _kad_reply(self, packet, peer):
+        if packet[:2] != b"\xe4\x53":
+            return super()._kad_reply(packet, peer)
+        relay = self.relay
+        if (not relay or peer != (relay.bind_ip, relay.udp_port) or len(packet) != 21
+                or packet[2:20] != struct.pack("<H", relay.tcp_port) + relay.user_hash):
+            return None
+        if not self.confirmed:
+            try:
+                self.check_tcp(relay)
+            except (OSError, EOFError, ValueError) as exc:
+                raise ValueError("Failed intermediary TCP check") from exc
+            self.confirmed = True
+        return b"\xe4\x58" + socket.inet_aton(peer[0])[::-1]
+
+    def check_tcp(self, relay: NativeKadPeer) -> None:
+        with socket.create_connection(
+            (relay.bind_ip, relay.tcp_port), timeout=4, source_address=(self.bind_ip, 0),
+        ) as stream:
+            hello = wire.peer_hello_payload(self.node_id, int.from_bytes(socket.inet_aton(self.bind_ip), "little"), self.tcp_port)
+            stream.sendall(wire.encode_frame(wire.OP_HELLO, hello))
+            for _ in range(3):
+                marker, op, payload = receive_frame(stream)
+                if marker == wire.PROTO_EMULE and op in (wire.OP_EMULEINFO, wire.OP_EMULEINFOANSWER):
+                    continue
+                if (marker == wire.PROTO_EDONKEY and op == wire.OP_HELLOANSWER
+                        and payload[:16] == relay.user_hash and payload[20:22] == struct.pack("<H", relay.tcp_port)):
+                    stream.sendall(b"\xc5\x01\x00\x00\x00\xa8")
+                    return
+                break
+            raise ValueError("No matching HELLOANSWER on the selected TCP listener")
+
+
+def require_eligible(reporters, base: str, key: str) -> list[str]:
+    """Wait out the independent Kad TCP verdict before starting the slow native lookup."""
+    def verified():
+        addresses = sorted({helper.bind_ip for helper in reporters if helper.confirmed})
+        return addresses if len(addresses) >= 2 and serving(base, key, 0) else None
+
+    return rest.wait_for(verified, timeout_seconds=55, interval_seconds=1,
+                         description="independent Kad TCP callbacks and free serving capacity", retry_exceptions=())
 
 
 def buddy_id(peer: NativeKadPeer) -> bytes:
