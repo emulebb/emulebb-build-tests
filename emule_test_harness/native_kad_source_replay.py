@@ -243,7 +243,7 @@ def keyword_history(rows, keyword: Keyword, endpoints: tuple[str, str, str], *, 
     return sequences
 
 
-def seed_id(db: Path, source: Source) -> None:
+def seed_id(db: Path, source: Source | Index) -> None:
     """Only seed an unstarted fixture, never overwrite an existing identity."""
     now = int(time.time())
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True)) as conn, conn:

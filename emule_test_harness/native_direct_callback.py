@@ -128,8 +128,9 @@ def capture_frames(lines: str, *, peer: str, control: str, source_port: int) -> 
     return frames
 
 
-def start_capture(owned: ExitStack, directory: Path, sender: str, peer: str, control: str, port: int):
-    """Observe only the owned callback endpoint and a private UDP capture control."""
+def observe_lan_frames(owned: ExitStack, directory: Path, sender: str, control: str, selection: str,
+                       fields: tuple[str, ...], maximum_size_kib: int = 1024):
+    """Capture an exact local exchange bracketed by two independently received controls."""
     adapter = native_windows_network.resolve_capture_interface(
         native_windows_network.discover_capture_interfaces(),
         native_windows_network.CaptureInterfaceHints(device=r"\Device\NPF_Loopback"),
@@ -140,10 +141,10 @@ def start_capture(owned: ExitStack, directory: Path, sender: str, peer: str, con
     test = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
     test.bind((sender, 0))
     cap = native_windows_network.ManagedDumpcapCapture(
-        output_path=directory / "callback.pcapng", maximum_size_kib=1024, interface=adapter,
+        output_path=directory / "callback.pcapng", maximum_size_kib=maximum_size_kib, interface=adapter,
         capture_filter=(
-            f"udp and src host {sender} and ((dst host {peer} and dst port {port}) or "
-            f"(dst host {control} and dst port {check.getsockname()[1]} and src port {test.getsockname()[1]}))"
+            f"({selection}) or (udp and src host {sender} and dst host {control} and "
+            f"dst port {check.getsockname()[1]} and src port {test.getsockname()[1]})"
         ),
     ).start()
     owned.callback(lambda: cap.stop() if cap.is_running else None)
@@ -155,7 +156,7 @@ def start_capture(owned: ExitStack, directory: Path, sender: str, peer: str, con
 
     beacon(b"callback-start")
 
-    def finish(source_port: int):
+    def finish():
         beacon(b"callback-end")
         # Npcap can still have the tail buffered after the control socket
         # received the end marker. Wait for the bounded capture to contain it.
@@ -167,9 +168,23 @@ def start_capture(owned: ExitStack, directory: Path, sender: str, peer: str, con
         native_windows_network.require_clean_capture_statistics(trace.output_path)
         result = native_windows_network.run_checked((
             "tshark", "-n", "-r", str(trace.output_path), "-T", "fields",
-            "-e", "ip.dst", "-e", "udp.srcport", "-e", "udp.payload",
+            *(part for field in fields for part in ("-e", field)),
         ))
-        return capture_frames(result.stdout, peer=peer, control=control, source_port=source_port)
+        return result.stdout
+
+    return finish
+
+
+def start_capture(owned: ExitStack, directory: Path, sender: str, peer: str, control: str, port: int):
+    """Observe only the owned callback endpoint and a private UDP capture control."""
+    observe = observe_lan_frames(
+        owned, directory, sender, control,
+        f"udp and src host {sender} and dst host {peer} and dst port {port}",
+        ("ip.dst", "udp.srcport", "udp.payload"),
+    )
+
+    def finish(source_port: int):
+        return capture_frames(observe(), peer=peer, control=control, source_port=source_port)
 
     return finish
 

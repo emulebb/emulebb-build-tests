@@ -1640,6 +1640,21 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
+@pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous"])
+def test_native_buddy_uses_fresh_amule_in_isolation(tmp_path: Path, case: str) -> None:
+    spec = suite_spec("native-kad-" + case)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.10", amule_revision="b" * 40,
+    )
+    assert not spec.default_enabled and spec.network_scope == "lan"
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert option_values(command, "--native-firewall-case") == [case]
+    assert option_values(command, "--amule-revision") == ["b" * 40]
+
+
+
 @pytest.mark.parametrize("case", ["recovery", "translation"])
 def test_native_kad_firewall_changes_are_explicit_local_cases(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-firewall-" + case)

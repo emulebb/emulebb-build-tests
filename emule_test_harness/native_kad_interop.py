@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import amule_client, diag_event_runs, kad_nodes, native_server_login
+from . import amule_client, diag_event_runs, kad_nodes, multi_client, native_server_login
 from .live_profiles import deterministic_user_hash
 from .local_kad_peer import LocalKadPeer
 from .rust_local_ed2k import wait_for
@@ -131,6 +131,29 @@ def hello_evidence(events: list[dict], peer: NativeKadPeer, after: int) -> dict 
     return None
 
 
+def helper_node_id(identity: str) -> bytes:
+    profile_id = multi_client.CLIENT_IDENTITIES[identity].profile_id + "-kad-helper"
+    return hashlib.sha256(profile_id.encode()).digest()[:16]
+
+
+@dataclass
+class BuddyWaiter:
+    """A real LowID aMule with a share, a separate login and one possible Kad Buddy."""
+
+    relay: NativeKadPeer
+    control: Path | None = None
+    ec_port: int | None = None
+    stream: socket.socket | None = None
+    incoming: Path | None = None
+    process: object | None = None
+
+    def command(self, password: str, cmd: str) -> str:
+        if self.control is None or self.ec_port is None:
+            raise ValueError("Missing native Buddy waiter control")
+        return amule_client.run_command(self.control, ec_port=self.ec_port, ec_password=password, command=cmd)
+
+
+
 @dataclass
 class NativeWaiter:
     """Optional stock process and its local login for a queued callback test."""
@@ -187,11 +210,14 @@ def require_stock_obfuscation(dtt, process) -> None:
 
 
 def start_native_helper(
-    owned: ExitStack, *, dtt, paths, args, identity: str, seed_dir: Path, hosts: list[str], report: dict,
+    owned: ExitStack, *, dtt, paths, args, identity: str, seed_dir: Path | None, hosts: list[str], report: dict,
     callback_share: Path | None = None, crypt_options: int = 0,
     waiter: NativeWaiter | None = None,
+    buddy: BuddyWaiter | None = None,
 ) -> NativeKadPeer:
-    """Use a HighID helper for firewall tests or a fresh LowID source for a direct callback."""
+    """Use one isolated login and independent Kad witnesses for each native role."""
+    if buddy is not None and (waiter is not None or identity != "amule" or callback_share is None):
+        raise ValueError("A Buddy waiter requires a dedicated aMule LowID and a share")
     native = dtt.resolve_client2_availability(
         paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
     )
@@ -208,12 +234,14 @@ def start_native_helper(
             profile["config_dir"] / "preferences.dat", user_hash=deterministic_user_hash(profile_id),
         )
     else:
+        if seed_dir is None:
+            raise ValueError("Missing stock profile seed")
         profile = dtt.live_common.prepare_scenario_profile(seed_dir, root, [], profile_id)
     config = Path(profile["config_dir"])
     peer_hash = dtt.native_network_user_hash(config, identity)
     ports = dtt.choose_distinct_ports(helper)
     peer = NativeKadPeer(
-        helper, ports["client2_tcp"], ports["client2_udp"], hashlib.sha256(profile_id.encode()).digest()[:16], peer_hash,
+        helper, ports["client2_tcp"], ports["client2_udp"], helper_node_id(identity), peer_hash,
     )
     # CPrefs::ReadFile consumes the last address, a reserved port and the
     # native UInt128. Both oracles use this same on-disk word order.
@@ -243,13 +271,19 @@ def start_native_helper(
 
     witnesses = []
     for ip in addresses:
-        witness = LocalKadPeer(ip, {helper}, route_referrals=refer_tester)
+        witness = LocalKadPeer(
+            ip, {helper}, route_referrals=refer_tester,
+            firewall_reply="disconnect" if buddy is not None else "probe",
+        )
         owned.callback(witness.close)
         witnesses.append(witness)
         witness.start()
-    contacts = [kad_nodes.BootstrapContact(w.bind_ip, w.udp_port, w.tcp_port) for w in witnesses]
+    # Already-known nodes cannot qualify as fresh UDP firewall testers.
+    # A non-LAN witness keeps Kad out of LAN-only mode.
+    seeds = [*witnesses, buddy.relay] if buddy is not None else witnesses
+    contacts = [kad_nodes.BootstrapContact(w.bind_ip, w.udp_port, w.tcp_port) for w in seeds]
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
-        contacts, node_ids=[w.node_id for w in witnesses],
+        contacts, node_ids=[w.node_id for w in seeds],
     ))
     server = owned.enter_context(socket.create_server((helper, ports["ed2k_tcp"])))
     server.settimeout(45)
@@ -286,6 +320,13 @@ def start_native_helper(
         amule_client.wait_for_control(
             native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key, timeout_seconds=30,
         )
+        if buddy is not None:
+            buddy.control = Path(native.control_executable)
+            buddy.ec_port = ports["client2_ec"]
+            buddy.stream = stream
+            buddy.incoming = Path(profile["incoming_dir"])
+            buddy.process = app
+            report.update(lowId=7, serverFlags=0, controlSha256=dtt.file_sha256(native.control_executable))
     wait_for(
         lambda: any(w.evidence().get("priorUdpPackets") for w in witnesses) or None,
         interval_seconds=0.25, timeout_seconds=60, description="native helper using its own isolated Kad network",

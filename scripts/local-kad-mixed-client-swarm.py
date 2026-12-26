@@ -26,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracle_client  # noqa: E402
 from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
-from emule_test_harness import native_kad_interop, native_kad_network  # noqa: E402
+from emule_test_harness import native_kad_interop, native_kad_network, native_kad_rendezvous  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
 from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noqa: E402
@@ -93,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-contacts-per-emule-client", type=int, default=DEFAULT_MIN_CONTACTS_PER_EMULE_CLIENT)
     native = parser.add_mutually_exclusive_group()
     native.add_argument("--native-firewall-case", choices=(
-        "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy", "buddy-rotation", "correlation",
+        "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy", "buddy-rotation", "buddy-rendezvous", "correlation",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
     native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
@@ -348,6 +348,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     offers = None
     recovery = args.native_firewall_case == "recovery"
     translated = args.native_firewall_case == "translation"
+    intermediary = args.native_firewall_case == "buddy-rendezvous"
     if args.native_firewall_case == "buddy-rotation":
         offers = RotationOffers()
     elif args.native_firewall_case == "buddy" or recovery:
@@ -356,14 +357,14 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     firewall_case = args.native_firewall_case
     if offers:
         firewall_case = "disconnect"
-    if correlation:
+    if correlation or intermediary:
         firewall_case = "keyed-probe"
 
     verify = firewall_case.startswith("verify-")
     with ExitStack() as owned:
         lab = None
-        if isinstance(offers, RotationOffers) or verify:
-            lab = native_kad_network.acquire(owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK)
+        if isinstance(offers, RotationOffers) or verify or intermediary:
+            lab = native_kad_network.acquire(owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK, rendezvous=intermediary)
             bind = lab.daemon
         if isinstance(offers, RotationOffers):
             offers.reader_hosts = lab.reader_hosts
@@ -371,7 +372,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         if translated:
             modes = ()
         candidates = []
-        native_proof = {"ed2kObfuscation": isinstance(offers, RotationOffers)}
+        native_proof = {"ed2kObfuscation": intermediary or isinstance(offers, RotationOffers)}
         if verify:
             _, oracle, setting = firewall_case.split("-")
             native_proof["ed2kObfuscation"] = setting == "enabled"
@@ -438,7 +439,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 participant = RotationPeer if isinstance(offers, RotationOffers) else BuddyCandidate
                 host = lab.reporters[suffix - 2] if lab else f"127.0.0.{suffix}"
                 reporter = participant(host, {bind}, offers=offers, **reporter_options)
-            elif verify:
+            elif verify or intermediary:
                 reporter = LocalKadPeer(lab.reporters[suffix - 2], {bind}, **reporter_options)
             elif translated:
                 reporter = native_kad_translation.TranslationReporter(f"127.0.0.{suffix}", {bind}, **reporter_options)
@@ -493,6 +494,11 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 "security.obfuscationEnabled": correlation is not None or native_proof.get("ed2kObfuscation", False),
             },
         )
+        if intermediary:
+            relay = native_kad_source_replay.Index(
+                bind, udp_port, tcp_port, native_kad_rendezvous.relay_node_id(),
+            )
+            native_kad_source_replay.seed_id(profile / rust_client.RUST_PROFILE_METADATA_FILE, relay)
         output = paths.source_artifacts_dir / "rust-native-firewall.out"
         child_env = dtt.rust_diagnostics_child_env(paths.source_artifacts_dir / "diagnostics" / "rust")
         child_env["RUST_LOG"] = "info,emulebb_core::kad_udp_firewall_check=debug"
@@ -519,8 +525,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
             raise RuntimeError("Local witness did not receive a plaintext eD2K login")
         login = ed2k_wire.decode_login_request(payload)
-        assigned_low_id = 7
-        assignment = struct.pack("<II", assigned_low_id, 0)
+        assigned_id = int.from_bytes(socket.inet_aton(bind), "little") if intermediary else 7
+        assignment = struct.pack("<II", assigned_id, 0)
         if translated:
             # Keep LowID but establish the public IPv4 used by both Kad checks.
             assignment += struct.pack("<I", 0) + socket.inet_aton(bind)
@@ -567,7 +573,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             return {
                 "sourceRevision": runtime["source"]["revision"], "executableSha256": dtt.file_sha256(executable),
                 "runnerRevision": dtt.git_head_revision(REPO_ROOT), "knownContacts": contacts["contactCount"],
-                "ed2kServerLowId": assigned_low_id, "translation": evidence,
+                "ed2kServerLowId": assigned_id, "translation": evidence,
             }
 
         def round_summary() -> str | None:
@@ -636,11 +642,20 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             "runnerRevision": dtt.git_head_revision(REPO_ROOT),
             "knownContacts": contacts["contactCount"],
             "distinctPongReporters": pong_reporters,
-            "ed2kServerLowId": assigned_low_id,
+            ("ed2kServerHighId" if intermediary else "ed2kServerLowId"): assigned_id,
             "refusedPreferredTransport": refused_probe,
             "verdict": verdict,
             "testerWitnesses": witnesses,
         }
+        if intermediary:
+            if assigned_id < ed2k_wire.LOW_ID_CEILING:
+                raise RuntimeError("A reachable intermediary needs a local HighID")
+            identity = native_kad_interop.NativeKadPeer(
+                bind, tcp_port, udp_port, relay.node_id, bytes.fromhex(login["user_hash"]),
+            )
+            report["rendezvous"] = native_kad_rendezvous.observe(
+                dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
+            )
         if offers:
             if isinstance(offers, RotationOffers) or recovery:
                 # Hold the ten routes live across both Buddy searches. The

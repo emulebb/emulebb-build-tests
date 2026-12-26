@@ -1,0 +1,368 @@
+"""Two independent LowID aMules, one Rust Kad Buddy and one direct IPv4 transfer."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import socket
+import struct
+from contextlib import ExitStack
+
+from . import (
+    amule_client, buddy_callback_probe, converged_live_wire, ed2k_wire as wire,
+    native_kad_interop, native_kad_rotation, rust_local_ed2k as rest,
+)
+from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
+from .inbound_kad_publish import _kad_tag, _kad_text
+from .native_direct_callback import observe_lan_frames
+from .native_kad_interop import BuddyWaiter, NativeKadPeer
+from .scripted_actions import _md4_digest
+from .transfer_diagnostic_evidence import COMPRESSED_PAYLOAD_OPCODES, UNCOMPRESSED_PAYLOAD_OPCODES
+
+FILE_NAME = "buddy-rendezvous.bin"
+# Larger than all rendezvous signalling combined, with no compression shortcut.
+PAYLOAD = hashlib.shake_256(b"emulebb native rendezvous").digest(256 * 1024)
+
+
+def buddy_id(peer: NativeKadPeer) -> bytes:
+    """Match TAG_BUDDYHASH, in canonical hash order."""
+    return wire_id(bytes(255 ^ b for b in peer.node_id), "own Buddy ID")
+
+
+def relay_node_id() -> bytes:
+    """Choose the initial isolated identity close to aMule's first FINDBUDDY target."""
+    target = native_kad_interop.helper_node_id("amule")  # on-disk Kad word order
+    return bytes(255 ^ b for b in target[:4]) + hashlib.sha256(b"local Buddy").digest()[:12]
+
+
+def source_entry(peer: NativeKadPeer, relay: NativeKadPeer, digest: bytes, size: int):
+    """Offer only the classic type 3 route, as in upstream KadBuddySource.source_record."""
+    identity = buddy_id(peer).hex()
+    tags = [
+        _kad_tag(wire.TAGTYPE_UINT8, 0xFF, b"\x03"),
+        _kad_tag(wire.TAGTYPE_UINT32, 0xFE, socket.inet_aton(peer.bind_ip)[::-1]),
+        _kad_tag(wire.TAGTYPE_UINT16, 0xFD, struct.pack("<H", peer.tcp_port)),
+        _kad_tag(wire.TAGTYPE_UINT16, 0xFC, struct.pack("<H", peer.udp_port)),
+        _kad_tag(wire.TAGTYPE_UINT32, wire.FT_FILESIZE, struct.pack("<I", size)),
+        _kad_tag(wire.TAGTYPE_UINT8, 0xF3, b"\x01"),
+        _kad_text(0xF8, identity.encode("ascii")),
+        _kad_tag(wire.TAGTYPE_UINT32, 0xFB, socket.inet_aton(relay.bind_ip)),
+        _kad_tag(wire.TAGTYPE_UINT16, 0xFA, struct.pack("<H", relay.udp_port)),
+    ]
+    record = wire_id(peer.user_hash, "publisher") + bytes([len(tags)]) + b"".join(tags)
+    return native_kad_rotation.RelayPublication(
+        wire_id(digest, "file"), size, record, int.from_bytes(socket.inet_aton(relay.bind_ip), "little"),
+        relay.udp_port, identity,
+    )
+
+
+def low_id_status(output: str) -> dict | None:
+    """A positive login alone is insufficient to establish the test posture."""
+    if "with HighID" in output or "Kad: Connected (ok)" in output:
+        raise ValueError("The native endpoint is not firewalled")
+    if "with LowID" in output and "Kad: Connected (firewalled)" in output:
+        return {"lowId": True, "kadFirewalled": True}
+    return None
+
+
+def counter(output: str, name: str) -> int:
+    """Use aMule's own statistics via its matching authenticated amulecmd."""
+    rows = re.findall(r"(?m)^[ \t>]*" + re.escape(name) + r":[ \t]*(\d+)[ \t]*$", output)
+    if len(rows) != 1:
+        raise ValueError(f"Expected one native statistic {name}, found {len(rows)}")
+    return int(rows[0])
+
+
+def endpoint_proof(served: str, requesting: str) -> dict:
+    received = counter(served, "Rendezvous Received")
+    accepted = counter(served, "Rendezvous Accepted")
+    connected = counter(served, "Rendezvous Connected")
+    sent = counter(requesting, "Requested Rendezvous Sent")
+    returned = counter(requesting, "Requested Rendezvous Connected")
+    if not (1 == returned == connected <= accepted <= received <= sent):
+        raise ValueError(f"Conflicting rendezvous outcomes: {sent}, {received}, {accepted}, {connected}, {returned}")
+    return {
+        "sent": sent, "received": received, "accepted": accepted, "targetConnected": connected,
+        "readerConnected": returned, "fallbackDials": counter(requesting, "Requested Rendezvous Fallback Dials"),
+    }
+
+
+def attachment_proof(rows, *, target: NativeKadPeer, relay: NativeKadPeer, before: int) -> dict:
+    """Require a real FINDBUDDY exchange for the selected native identities before their TCP link."""
+    identity = wire_id(buddy_id(target), "Buddy search ID")
+    expected = {
+        "KADEMLIA_FINDBUDDY_REQ": (b"\xe4\x51", target, "recv", "accepted"),
+        "KADEMLIA_FINDBUDDY_RES": (b"\xe4\x5a", relay, "send", "send_succeeded"),
+    }
+    offer = {}
+    for row in rows:
+        if (row["seq"] >= before or row["family"] != "kad_udp" or row["event"] != "packet"
+                or row["keys"].get("peer") != target.udp):
+            continue
+        data = row["body"]
+        op = data.get("opcodeName")
+        if op not in expected:
+            continue
+        prefix, client, direction, result = expected[op]
+        payload = bytes.fromhex(data["decodedHex"])
+        exact = prefix + identity + wire_id(client.user_hash, "Kad user") + struct.pack("<H", client.tcp_port)
+        if data["outcome"] != result or data["direction"] != direction or not payload.startswith(exact):
+            raise ValueError(f"Wrong endpoint or identity in {op}")
+        if client is target:
+            if len(payload) != 37 or not payload[-1] & 0xC0:
+                raise ValueError("Native client did not declare its transports")
+            offer = {"request": row["seq"], "servedOptions": payload[-1]}
+        else:
+            if len(payload) not in (36, 37) or (len(payload) == 37 and payload[-1] & 0xC0):
+                raise ValueError("Invalid Rust response or local transport declaration")
+            if not offer or offer["request"] >= row["seq"]:
+                raise ValueError("Unsolicited FINDBUDDY reply")
+            return {**offer, "reply": row["seq"]}
+    raise ValueError("Missing FINDBUDDY exchange on the native route")
+
+
+def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: bytes) -> dict:
+    """Match the accepted UDP identity and file to the actual TCP writer, without payload relay."""
+    requests = []
+    writes = []
+    hello = None
+    held = None
+    for row in rows:
+        if row.get("event") != "packet":
+            continue
+        body = row["body"]
+        op = body.get("opcodeName")
+        remote = row["keys"].get("peer", "")
+        if row["family"] == "ed2k_tcp":
+            if op in COMPRESSED_PAYLOAD_OPCODES | UNCOMPRESSED_PAYLOAD_OPCODES | {
+                "OP_REQUESTPARTS", "OP_REQUESTPARTS_I64", "OP_STARTUPLOADREQ", "OP_ACCEPTUPLOADREQ",
+            }:
+                raise ValueError(f"Unexpected Rust file session: {op}")
+            if (op == "OP_HELLO" and body["direction"] == "recv" and body["outcome"] == "accepted"
+                    and remote.startswith(target.bind_ip + ":")):
+                raw = bytes.fromhex(body["payloadHex"])
+                if raw[:17] == b"\x10" + target.user_hash and raw[21:23] == struct.pack("<H", target.tcp_port):
+                    if hello:
+                        raise ValueError("Additional HELLO from the target")
+                    hello, held = row["seq"], remote
+            if op != "OP_REASKCALLBACKTCP":
+                continue
+            raw = bytes.fromhex(body["payloadHex"])
+            if raw[6:23] != bytes(16) + b"\xa0":
+                continue
+            if (not hello or held != remote or body["direction"] != "send" or body["outcome"] != "send_succeeded"
+                    or raw[:6] != socket.inet_aton(reader.bind_ip) + struct.pack("<H", reader.udp_port)
+                    or len(raw) < 56 or raw[23:39] != reader.user_hash or raw[40:56] != digest):
+                raise ValueError("Rendezvous on an unverified link or with a mismatched endpoint, identity or file")
+            writes.append((row["seq"], raw[6:56]))
+        if (row["family"] == "ed2k_client_udp" and remote == reader.udp
+                and op == "OP_REASKCALLBACKUDP" and body["direction"] == "recv"):
+            raw = bytes.fromhex(body["payloadHex"])
+            if raw[16:33] != bytes(16) + b"\xa0":
+                continue
+            if (body["outcome"] != "accepted" or raw[:16] != buddy_id(target)
+                    or len(raw) < 66 or raw[33:49] != reader.user_hash or raw[50:66] != digest):
+                raise ValueError("Mismatched rendezvous request")
+            requests.append((row["seq"], raw[16:66]))
+    if not writes or len(requests) != len(writes) or any(
+        not hello < recv < send or before != after
+        for (recv, before), (send, after) in zip(requests, writes)
+    ):
+        raise ValueError(f"Missing or reordered rendezvous evidence: HELLO {hello}, {len(requests)} requests, {len(writes)} writes")
+    return {"targetHello": hello, "requests": [r[0] for r in requests], "writes": [r[0] for r in writes],
+            "requesterOptions": requests[0][1][33], "rustFilePackets": 0}
+
+
+def traffic_proof(lines: str, *, target: NativeKadPeer, reader: NativeKadPeer, relay: NativeKadPeer, control: str) -> dict:
+    """Count only the native UDP tuple. Refuse peer TCP or file-sized traffic through Rust."""
+    beacons = []
+    delivered = replies = signalling = 0
+    for line in lines.splitlines():
+        source, dest, sport, dport, length, tcp_len, value = line.split("\t")
+        if dest == control:
+            beacons.append(bytes.fromhex(value.replace(":", "")))
+            continue
+        if beacons != [b"callback-start"]:
+            raise ValueError("Traffic outside the captured interval")
+        if relay.bind_ip in (source, dest):
+            signalling += int(tcp_len) if tcp_len else int(length) - 8
+            continue
+        if tcp_len or {source, dest} != {target.bind_ip, reader.bind_ip}:
+            raise ValueError("Unexpected traffic between native endpoints")
+        if (source, int(sport), int(dport)) == (target.bind_ip, target.udp_port, reader.udp_port):
+            delivered += int(length) - 8
+        elif (source, int(sport), int(dport)) == (reader.bind_ip, reader.udp_port, target.udp_port):
+            replies += int(length) - 8
+    if (beacons != [b"callback-start", b"callback-end"] or delivered < len(PAYLOAD) or not replies
+            or not 0 < signalling < len(PAYLOAD) // 2):
+        raise ValueError(f"Expected bilateral direct UDP with bounded signalling: {delivered}, {replies}, {signalling}")
+    return {"nativeUploadUdpBytes": delivered, "reverseUdpBytes": replies, "rustTransportBytes": signalling, "nativeTcp": 0}
+
+
+def serving(base: str, key: str, count: int) -> dict | None:
+    status = rest.request_json(base, "GET", "/api/v1/network", key)["diagnostics"]["buddyServing"]
+    if (status["eligible"] and status["active"] == count and status["pending"] == 0
+            and status["available"] + count == status["capacity"]):
+        return status
+    return None
+
+
+def acquire_target(*, dtt, paths, args, owned, hosts, relay, base, report):
+    """Wait through the native search timer, with no direct callback or same-server route."""
+    share = paths.source_artifacts_dir / "buddy-target-share"
+    share.mkdir()
+    (share / FILE_NAME).write_bytes(PAYLOAD)
+    waiter = BuddyWaiter(relay)
+    peer = native_kad_interop.start_native_helper(
+        owned, dtt=dtt, paths=paths, args=args, identity="amule", seed_dir=None, hosts=hosts,
+        callback_share=share, buddy=waiter, report=report,
+    )
+    if waiter.control is None or waiter.ec_port is None:
+        raise ValueError("Missing target client")
+    meta = amule_client.wait_for_shared_file_hash(
+        waiter.control, ec_port=waiter.ec_port, ec_password=args.api_key, file_name=FILE_NAME, timeout_seconds=45,
+    )
+    if bytes.fromhex(meta["hash"]) != _md4_digest(PAYLOAD):
+        raise ValueError("Target did not share the rendezvous fixture")
+    report["status"] = rest.wait_for(
+        lambda: low_id_status(waiter.command(args.api_key, "status")), timeout_seconds=60,
+        interval_seconds=2, description="connected but firewalled native target", retry_exceptions=(),
+    )
+    # A production aMule waits five minutes after Kad startup before searching.
+    try:
+        report["first"] = rest.wait_for(
+            lambda: serving(base, args.api_key, 1), timeout_seconds=390,
+            interval_seconds=3, description="aMule taking the first Buddy slot", retry_exceptions=(),
+        )
+    except rest.WaitDeadlineExceeded as exc:
+        counters = waiter.command(args.api_key, "statistics")
+        details = {key: counter(counters, key) for key in (
+            "Buddy Searches", "Buddy Requests Sent", "Buddy Offers Received", "Failed Buddy Connections",
+        )}
+        raise RuntimeError(f"Native Buddy unavailable: {details}") from exc
+    if counter(waiter.command(args.api_key, "statistics"), "Buddies Connected") != 1:
+        raise ValueError("The target has no single attached Buddy")
+    return peer, waiter
+
+
+def concurrent_classic(dtt, host: str, relay: NativeKadPeer, base: str, key: str) -> dict:
+    """Exercise the classic wire peer while the independent native target stays attached."""
+    ports = dtt.choose_distinct_ports(host, include_buddy_callback_probe=True, include_callback_requester=True)
+    simultaneous = {}
+
+    def ready():
+        simultaneous.update(rest.wait_for(
+            lambda: serving(base, key, 2), timeout_seconds=10, interval_seconds=0.2,
+            description="two live served Buddies", retry_exceptions=(),
+        ))
+        return {"ok": True}
+
+    with buddy_callback_probe.BuddyCallbackProbe(
+        bind_host=host, buddy_tcp_port=ports["buddy_callback_buddy_tcp"],
+        buddy_udp_port=ports["buddy_callback_buddy_udp"],
+        buddy_user_hash=dtt.BUDDY_CALLBACK_BUDDY_USER_HASH,
+        buddy_id=dtt.BUDDY_CALLBACK_BUDDY_ID,
+        file_hash=dtt.BUDDY_CALLBACK_FILE_HASH,
+        requester_tcp_port=ports["callback_requester_tcp"],
+        requester_user_hash=dtt.BUDDY_CALLBACK_REQUESTER_USER_HASH,
+    ) as probe:
+        receipt = probe.request(
+            target_label="rust", target_host=relay.bind_ip, target_tcp_port=relay.tcp_port,
+            target_udp_port=relay.udp_port, target_user_hash=relay.user_hash,
+            target_server_client_id=int.from_bytes(socket.inet_aton(relay.bind_ip), "little"),
+            target_peer_hello_client_id=int.from_bytes(socket.inet_aton(relay.bind_ip), "little"),
+            wait_for_relay_ready=ready, timeout_seconds=15,
+        )
+    remaining = rest.wait_for(
+        lambda: serving(base, key, 1), timeout_seconds=15, interval_seconds=0.2,
+        description="isolated second-slot release", retry_exceptions=(),
+    )
+    if remaining["callbacks"] != 1 or remaining["written"] != 1 or remaining["admitted"] != 2:
+        raise ValueError("Classic callback failed or the other Buddy was replaced")
+    return {"simultaneous": simultaneous, "remaining": remaining, "classic": receipt}
+
+
+def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int) -> dict:
+    """Use separate local servers, an unmodified Buddy link and a source-free reader."""
+    target_hosts, reader_and_indexes = lab.reader_hosts[:4], lab.reader_hosts[4:]
+    if len(reader_and_indexes) != 4:
+        raise ValueError("Need separate local target and reader routes")
+    read_ip, *witnesses = reader_and_indexes
+    report = {"target": {}, "reader": {}}
+    key = args.api_key
+    digest = _md4_digest(PAYLOAD)
+    with ExitStack() as both:
+        target, waiter = acquire_target(
+            dtt=dtt, paths=paths, args=args, owned=both, hosts=target_hosts, relay=relay,
+            base=base, report=report["target"],
+        )
+        report["classic"] = concurrent_classic(dtt, lab.helpers[2], relay, base, key)
+        entry = source_entry(target, relay, digest, len(PAYLOAD))
+        indexes = [native_kad_rotation.ReaderIndex(host, read_ip, entry) for host in witnesses]
+        for index in indexes:
+            both.callback(index.close)
+            index.start()
+        directory = paths.source_artifacts_dir
+        control = lab.helpers[3]
+        endpoints = (relay.bind_ip, target.bind_ip, read_ip)
+        selection = " or ".join(
+            f"(src host {a} and dst host {b})" for a in endpoints for b in endpoints if a != b
+        )
+        finish = observe_lan_frames(
+            both, directory, read_ip, control, f"(tcp or udp) and ({selection})",
+            ("ip.src", "ip.dst", "udp.srcport", "udp.dstport", "udp.length", "tcp.len", "udp.payload"),
+            maximum_size_kib=4096,
+        )
+        ports, identity, incoming, query = native_kad_rotation.start_reader(
+            both, dtt=dtt, paths=paths, args=args, reader=read_ip, indexes=indexes,
+            file_name=FILE_NAME, file_size=len(PAYLOAD), target_hash=digest.hex(), report=report["reader"],
+            low_id=8, avoid_udp=(target.udp_port, relay.udp_port),
+        )
+        reader = NativeKadPeer(read_ip, ports["client2_tcp"], ports["client2_udp"], b"", identity)
+        if identity == target.user_hash:
+            raise ValueError("Both endpoints have the same identity")
+
+        def target_stats():
+            return waiter.command(key, "statistics")
+
+        try:
+            delivery = dtt.wait_for_completed_file(
+                incoming / FILE_NAME, expected_size=len(PAYLOAD), expected_sha256=hashlib.sha256(PAYLOAD).hexdigest(),
+                timeout_seconds=args.swarm_ready_timeout_seconds,
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"No direct download. Kad replies {sum(i.returned.is_set() for i in indexes)}, "
+                f"reader sent {counter(query('statistics'), 'Requested Rendezvous Sent')}, "
+                f"target received {counter(target_stats(), 'Rendezvous Received')}, "
+                f"intermediary {serving(base, key, 1)}"
+            ) from exc
+        report["traffic"] = traffic_proof(finish(), target=target, reader=reader, relay=relay, control=control)
+        report["reader"]["status"] = low_id_status(query())
+        if not report["reader"]["status"] or not low_id_status(waiter.command(key, "status")):
+            raise ValueError("Missing final LowID or Kad firewall verdict")
+        report["external"] = endpoint_proof(target_stats(), query("statistics"))
+        rows = converged_live_wire.load_current_diag_records(
+            directory / "diagnostics" / "rust", side="rust", process_id=pid, allow_incomplete_active_tail=True,
+        )
+        report["signal"] = signal_proof(rows, target=target, reader=reader, digest=digest)
+        report["offer"] = attachment_proof(
+            rows, target=target, relay=relay, before=report["signal"]["targetHello"],
+        )
+        if not report["signal"]["requesterOptions"] & report["offer"]["servedOptions"] & 0xC0:
+            raise ValueError("No common external transport declaration")
+        report["matchedIndexes"] = sum(i.returned.is_set() for i in indexes)
+        last = serving(base, key, 1)
+        if not last or not report["matchedIndexes"] or last["admitted"] != 2:
+            raise ValueError("Missing Kad read or the original attachment")
+        counts = last["rendezvous"]
+        # TEST-NET addresses are intentionally not eligible for public endpoint hints.
+        if (counts["written"] != len(report["signal"]["writes"]) or counts["hints"]
+                or counts["punches"] or counts["failures"]):
+            raise ValueError(f"Unexpected TEST-NET response or write count: {counts}")
+        report.update(bytes=delivery["size"], fileHash=digest.hex(), sha256=delivery["sha256"], final=last)
+    report["released"] = rest.wait_for(
+        lambda: serving(base, key, 0), timeout_seconds=20, interval_seconds=0.25,
+        description="native Buddy slot release", retry_exceptions=(),
+    )
+    return report

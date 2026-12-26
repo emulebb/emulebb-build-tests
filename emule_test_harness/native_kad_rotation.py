@@ -216,8 +216,9 @@ class ReaderIndex(LocalKadPeer):
 def start_reader(
     owned: ExitStack, *, dtt, paths, args, reader: str, indexes, file_name: str, file_size: int,
     target_hash: str, report: dict, stock_seed: Path | None = None,
+    low_id: int | None = None, avoid_udp: tuple[int, ...] = (),
 ):
-    """Start a fresh official reader with an isolated HighID login and no server sources."""
+    """Start an isolated source-free reader, HighID unless testing the LowID intermediary."""
     identity = "amule" if stock_seed is None else "stock_emule"
     native = dtt.resolve_client2_availability(
         paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
@@ -248,7 +249,14 @@ def start_reader(
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
         contacts, node_ids=[i.node_id for i in indexes],
     ))
-    ports = dtt.choose_distinct_ports(reader)
+    if low_id is not None and stock_seed is not None:
+        raise ValueError("The isolated rendezvous reader requires official aMule")
+    for _ in range(32):
+        ports = dtt.choose_distinct_ports(reader)
+        if all(abs(other - ports["client2_udp"]) > 32 for other in avoid_udp):
+            break
+    else:
+        raise RuntimeError("Cannot isolate aMule's two UDP punch windows")
     server = owned.enter_context(socket.create_server((reader, ports["ed2k_tcp"])))
     server.settimeout(30)
     dtt.write_server_met(config / "server.met", address=reader, port=ports["ed2k_tcp"], name="isolated-high-id")
@@ -263,7 +271,7 @@ def start_reader(
     if peer[0] != reader:
         raise RuntimeError("Native reader did not bind its owned test address")
     login, _ = native_server_login.send_assignment(
-        stream, time.monotonic() + 15, expected_user_hash=reader_hash, flags=0,
+        stream, time.monotonic() + 15, expected_user_hash=reader_hash, flags=0, assigned_id=low_id,
     )
     if login["tcp_port"] != ports["client2_tcp"]:
         raise RuntimeError("Unexpected native reader TCP identity")
@@ -274,10 +282,18 @@ def start_reader(
         return ports, reader_hash, Path(profile["incoming_dir"]), lambda: "stock link submitted"
     control = {"ec_port": ports["client2_ec"], "ec_password": args.api_key}
     amule_client.wait_for_control(native.control_executable, **control, timeout_seconds=30)
-    amule_client.run_command(native.control_executable, **control, command=f"add {link}")
-    return ports, reader_hash, profile["incoming_dir"], lambda: amule_client.run_command(
-        native.control_executable, **control, command="status",
-    )
+
+    def query(command="status"):
+        return amule_client.run_command(native.control_executable, **control, command=command)
+
+    if low_id is not None:
+        report.update(lowId=low_id, serverFlags=0)
+        wait_for(
+            lambda: True if "Kad: Connected (firewalled)" in query() else None,
+            timeout_seconds=60, interval_seconds=2, description="native reader Kad firewall state",
+        )
+    query(f"add {link}")
+    return ports, reader_hash, Path(profile["incoming_dir"]), query
 
 
 def independent_reader(
