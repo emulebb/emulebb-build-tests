@@ -89,6 +89,7 @@ testpaths = [
 "emule_test_harness/ed2k_wire.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_ed2k_file_observer.py",
+    "test_nat_lease_campaign.py",
     "test_native_kad_source_replay.py",
     "test_native_kad_translation.py",
     "test_native_large_file_status.py",
@@ -108,6 +109,9 @@ testpaths = [
     "test_windows_vm_host.py",
     "test_windows_vm_profile_smoke.py",
 ]
+"emule_test_harness/live_profiles.py" = [
+    "test_nat_lease_campaign.py",
+]
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
@@ -119,6 +123,9 @@ testpaths = [
 ]
 "emule_test_harness/nat_lease_campaign.py" = [
     "test_native_kad_translation.py",
+]
+"emule_test_harness/nat_pmp_gateway.py" = [
+    "test_nat_lease_campaign.py",
 ]
 "emule_test_harness/native_kad_buddy.py" = [
     "test_native_kad_translation.py",
@@ -141,6 +148,9 @@ testpaths = [
 "emule_test_harness/native_queued_grant.py" = [
     "test_deterministic_two_client_transfer.py",
 ]
+"emule_test_harness/native_server_login.py" = [
+    "test_nat_lease_campaign.py",
+]
 "emule_test_harness/native_slot_recycle.py" = [
     "test_native_kad_source_replay.py",
 ]
@@ -156,6 +166,7 @@ testpaths = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_emulebb_rust_reask_cross_client.py",
     "test_local_parity_swarm_matrix.py",
+    "test_nat_lease_campaign.py",
 ]
 "emule_test_harness/rust_ed2k.py" = [
     "test_ed2k_server.py",
@@ -170,15 +181,20 @@ testpaths = [
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_metadata.py" = [
+    "test_nat_lease_campaign.py",
     "test_rust_rest_openapi_ci.py",
 ]
 "emule_test_harness/rust_upload_soak.py" = [
     "test_local_parity_swarm_matrix.py",
+    "test_nat_lease_campaign.py",
     "test_native_kad_translation.py",
 ]
 "emule_test_harness/soak_report_summary.py" = [
     "test_persisted_soak_controller.py",
     "test_soak_offline_diff.py",
+]
+"emule_test_harness/vm_guest_profiles.py" = [
+    "test_nat_lease_campaign.py",
 ]
 "emule_test_harness/windows_x86_replay_receipt.py" = [
     "test_windows_x86_replay_media.py",

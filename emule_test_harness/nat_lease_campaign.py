@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import select
 import socket
 import time
 from contextlib import ExitStack
@@ -12,10 +13,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import ed2k_wire, rust_client
+from .live_profiles import deterministic_user_hash
 from .nat_live_matrix import PCP_BACKEND
 from .nat_pmp_gateway import SERVICE_PORT, TCP_MAPPING, UDP_MAPPING, NatPmpGateway
 from .paths import get_workspace_output_root
-from .rust_metadata import initialize_local_discovery
+from .native_server_login import send_assignment
+from .rust_metadata import initialize_local_discovery, seed_local_user_hash
 from .rust_upload_soak import free_lan_port, free_lan_port_with_udp_offset, free_lan_udp_port
 from .vm_guest_profiles import http_json, wait_until
 
@@ -44,6 +47,33 @@ def peer_advertisement(tcp_port: int, peer_hash: bytes) -> tuple[int, int]:
         raise RuntimeError("Peer did not send HELLOANSWER after the eMule capability frames")
 
 
+def accept_server_login(server: socket.socket, expected_port: int, user_hash: bytes) -> socket.socket:
+    """Match this exact client and its callback port on a bounded local server."""
+    if server.getsockname()[0] != LOOPBACK:
+        raise ValueError("The NAT witness requires an isolated loopback server")
+    server.settimeout(10)
+    stream, peer = server.accept()
+    try:
+        if peer[0] != LOOPBACK:
+            raise ValueError("Unexpected source address for the local eD2K login")
+        login, _ = send_assignment(
+            stream, time.monotonic() + 5, expected_user_hash=user_hash, flags=0,
+        )
+        if login["tcp_port"] != expected_port:
+            raise AssertionError(f"Server received callback port {login['tcp_port']}, expected {expected_port}")
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def require_quiet_server(server: socket.socket) -> None:
+    # Leave the listener up throughout each observed lease transition. Even a
+    # connection already dropped by its sender stays in the accept queue.
+    if select.select([server], [], [], 0)[0]:
+        raise AssertionError("Unsolicited eD2K server connection during lease observation")
+
+
 def qualify(rust_repo: Path) -> Path:
     """Check gateway state, REST diagnostics, and the peer advertisement across a lease lifecycle."""
     output = get_workspace_output_root()
@@ -56,6 +86,8 @@ def qualify(rust_repo: Path) -> Path:
     api_key = secrets.token_hex(32)
     peer_hash = secrets.token_bytes(16)
     used = set()
+    user_hash = deterministic_user_hash(f"nat-lease-{directory.name}")
+    server_port = free_lan_port_with_udp_offset(LOOPBACK, used)
     rest_port = free_lan_port(LOOPBACK, used)
     tcp_port = free_lan_port_with_udp_offset(LOOPBACK, used)
     udp_port = free_lan_udp_port(LOOPBACK, used)
@@ -99,9 +131,9 @@ def qualify(rust_repo: Path) -> Path:
         with ExitStack() as resources:
             daemon_log = resources.enter_context((directory / "daemon.log").open("w", encoding="utf-8"))
             resources.enter_context(gateway.serve((GATEWAY, SERVICE_PORT), client=LOOPBACK))
-            # Keep this port owned without accepting eD2K login or contacting a public server.
-            server = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
-            server.bind((LOOPBACK, 0))
+            server = resources.enter_context(socket.create_server((LOOPBACK, server_port)))
+            status = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            status.bind((LOOPBACK, server_port + 4))
             rust_client.write_rust_profile(
                 profile, rust_repo=rust_repo, rest_addr=LOOPBACK, rest_port=rest_port, api_key=api_key,
                 server_endpoint=f"{LOOPBACK}:{server.getsockname()[1]}", replace_servers=True,
@@ -122,11 +154,23 @@ def qualify(rust_repo: Path) -> Path:
                 },
             )
             initialize_local_discovery(rust_repo, profile / rust_client.RUST_PROFILE_METADATA_FILE)
+            seed_local_user_hash(profile / rust_client.RUST_PROFILE_METADATA_FILE, user_hash)
             process = rust_client.spawn_rust_daemon(Path(runtime["executable"]), profile, output_handle=daemon_log)
             resources.callback(rust_client.stop_process_tree, process)
             wait_until("registered daemon REST", 15, lambda: api("/network"))
             api("/servers/operations/connect", body={})
             wait_until("initial translated gateway and REST grants", 15, lambda: advertised(mapped))
+            def connected():
+                return api("/status")["stats"]["ed2kConnected"]
+
+            def accept(expected_port):
+                stream = resources.enter_context(accept_server_login(server, expected_port, user_hash))
+                wait_until("accepted eD2K server assignment", 10, lambda: connected() is True)
+                result["serverLoginPorts"].append(expected_port)
+                return stream
+
+            result["serverLoginPorts"] = []
+            initial_server = accept(mapped[0])
             initial, _ = gateway.snapshot()
             if any(initial.get(key) is None or initial[key].external_port != port for key, port in translations.items()):
                 raise AssertionError("Gateway did not record both translated initial grants")
@@ -142,6 +186,9 @@ def qualify(rust_repo: Path) -> Path:
             if not advertised(mapped):
                 raise AssertionError("Rust stopped advertising a gateway grant that had already renewed")
             expect_peer("renewedHelloPorts", mapped)
+            require_quiet_server(server)
+            initial_server.close()
+            wait_until("explicit retry required after server loss", 10, lambda: connected() is False)
             gateway.refuse_nonzero_requests(True)
 
             def expired():
@@ -156,6 +203,12 @@ def qualify(rust_repo: Path) -> Path:
             gateway.refuse_nonzero_requests(False)
             wait_until("recovered translated grants", 40, lambda: advertised(mapped))
             expect_peer("recoveredHelloPorts", mapped)
+            require_quiet_server(server)
+            if connected() is not False:
+                raise AssertionError("An idle server lane reconnected after a grant change")
+            result["idleUntilExplicitRetry"] = True
+            api("/servers/operations/connect", body={})
+            accept(mapped[0])
 
             tcp_key, udp_key = (TCP_MAPPING, tcp_port), (UDP_MAPPING, udp_port)
             before, prior_events = gateway.snapshot()
@@ -205,6 +258,22 @@ def qualify(rust_repo: Path) -> Path:
             result["udpRetrySeconds"] = retry
             if retry < 30:
                 raise AssertionError(f"Previously working UDP retried early after {retry:.3f} seconds")
+
+            # The second connection is active. Now let the TCP mapping expire
+            # and require exactly one replacement advertising the bound port.
+            require_quiet_server(server)
+            if not connected():
+                raise AssertionError("A UDP-only change disturbed the active server")
+            gateway.refuse_nonzero_requests(True)
+            wait_until("active login lost its gateway grants", 30, expired)
+            accept(tcp_port)
+            gateway.refuse_nonzero_requests(False)
+            wait_until("translated grants returned on the new login", 40, lambda: advertised(mapped))
+            expect_peer("finalHelloPorts", mapped)
+            require_quiet_server(server)
+            if not connected():
+                raise AssertionError("Recovery interrupted the refreshed login during cooldown")
+            result["activeRemapCoalesced"] = True
 
             api("/app/shutdown", body={"confirmShutdown": True})
             if process.wait(timeout=20) != 0:
