@@ -4,7 +4,24 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from emule_test_harness import ed2k_wire
-from emule_test_harness.nat_lease_campaign import accept_server_login, peer_advertisement, require_quiet_server
+from emule_test_harness.nat_lease_campaign import (
+    accept_server_login, lease_ports, peer_advertisement, require_quiet_server,
+)
+
+
+@pytest.mark.parametrize("layout,local_same,public_same", [
+    ("separate", False, False), ("shared", True, True), ("shared-translated", True, False),
+])
+def test_lease_ports_keep_protocol_namespaces_independent(layout, local_same, public_same):
+    used = set()
+    (tcp, udp), (external_tcp, external_udp) = lease_ports(layout, used)
+    assert (tcp == udp) is local_same
+    assert (external_tcp == external_udp) is public_same
+    assert {tcp, udp} <= used
+    assert 1 <= external_tcp <= 65535 and 1 <= external_udp <= 65535
+    with socket.create_server(("127.0.0.1", tcp)), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as shared:
+        shared.bind(("127.0.0.1", udp))
+        assert shared.getsockname()[1] == udp
 
 
 def test_probe_reads_actual_peer_tcp_port_and_kad_half_of_udp_tag():

@@ -74,7 +74,16 @@ def require_quiet_server(server: socket.socket) -> None:
         raise AssertionError("Unsolicited eD2K server connection during lease observation")
 
 
-def qualify(rust_repo: Path) -> Path:
+def lease_ports(layout: str, used: set[int]) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Use a real simultaneous bind, including the same-number case."""
+    if layout not in ("separate", "shared", "shared-translated"):
+        raise ValueError(f"Unsupported lease layout {layout!r}")
+    tcp = free_lan_port_with_udp_offset(LOOPBACK, used, udp_offset=4 if layout == "separate" else 0)
+    udp = free_lan_udp_port(LOOPBACK, used) if layout == "separate" else tcp
+    return (tcp, udp), (tcp + 20_000, udp + (21_000 if layout == "shared-translated" else 20_000))
+
+
+def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
     """Check gateway state, REST diagnostics, and the peer advertisement across a lease lifecycle."""
     output = get_workspace_output_root()
     runtime = rust_client.verified_runtime_stage(rust_repo, output)
@@ -89,10 +98,10 @@ def qualify(rust_repo: Path) -> Path:
     user_hash = deterministic_user_hash(f"nat-lease-{directory.name}")
     server_port = free_lan_port_with_udp_offset(LOOPBACK, used)
     rest_port = free_lan_port(LOOPBACK, used)
-    tcp_port = free_lan_port_with_udp_offset(LOOPBACK, used)
-    udp_port = free_lan_udp_port(LOOPBACK, used)
-    mapped = (tcp_port + 20_000, udp_port + 20_000)
-    local = (tcp_port, udp_port)
+    local, mapped = lease_ports(layout, used)
+    tcp_port, udp_port = local
+    result.update(layout=layout, boundPorts=local, gatewayPorts=mapped)
+    public_ip = EXTERNAL_ADDRESS
     translations = {(TCP_MAPPING, tcp_port): mapped[0], (UDP_MAPPING, udp_port): mapped[1]}
     unrelated = {(TCP_MAPPING, 41000), (UDP_MAPPING, 41001)}
     # Leave enough time after a half-life renewal to observe an unexpired
@@ -111,11 +120,13 @@ def qualify(rust_repo: Path) -> Path:
             return False
         for role, port, internal in zip(("ed2k_peer_tcp", "kad_udp"), expected, local, strict=True):
             endpoint = endpoints[role]
+            if endpoint["localAddress"] != f"{LOOPBACK}:{internal}":
+                return False
             grant = endpoint["gatewayGrant"]
             if endpoint["advertisedPort"] != port:
                 return False
             if port != internal:
-                if not grant or grant["externalAddress"] != f"{EXTERNAL_ADDRESS}:{port}" or grant["leaseKind"] != "finite":
+                if not grant or grant["externalAddress"] != f"{public_ip}:{port}" or grant["leaseKind"] != "finite":
                     return False
             elif grant is not None:
                 return False
@@ -264,8 +275,23 @@ def qualify(rust_repo: Path) -> Path:
             require_quiet_server(server)
             if not connected():
                 raise AssertionError("A UDP-only change disturbed the active server")
-            gateway.refuse_nonzero_requests(True)
-            wait_until("active login lost its gateway grants", 30, expired)
+            if layout == "shared":
+                before, prior_events = gateway.snapshot()
+                gateway.refuse_nonzero_requests(True, opcode=TCP_MAPPING)
+                udp_only = (tcp_port, mapped[1])
+
+                def tcp_expired():
+                    grants, events = gateway.snapshot()
+                    return (tcp_key not in grants and udp_key in grants
+                            and grants[udp_key].expires_at > before[udp_key].expires_at
+                            and not saw_udp(events, "expire")
+                            and len(api("/nat")["mappings"]) == 1 and advertised(udp_only))
+
+                wait_until("UDP kept renewing while TCP expired", 30, tcp_expired)
+                expect_peer("udpOnlyHelloPorts", udp_only)
+            else:
+                gateway.refuse_nonzero_requests(True)
+                wait_until("active login lost its gateway grants", 30, expired)
             accept(tcp_port)
             gateway.refuse_nonzero_requests(False)
             wait_until("translated grants returned on the new login", 40, lambda: advertised(mapped))
@@ -274,6 +300,22 @@ def qualify(rust_repo: Path) -> Path:
             if not connected():
                 raise AssertionError("Recovery interrupted the refreshed login during cooldown")
             result["activeRemapCoalesced"] = True
+
+            if layout != "separate":
+                # Keep the interface and local listeners unchanged. A gateway
+                # may rotate the public IP and port independently of the tunnel.
+                rotated = (mapped[0] - 1, mapped[1] - 1)
+                public_ip = "203.0.113.19"
+                gateway.replace_assignment(public_ip, {tcp_key: rotated[0], udp_key: rotated[1]})
+                wait_until("both rotated grants advertised", 30, lambda: advertised(rotated))
+                expect_peer("rotatedHelloPorts", rotated)
+                result.update(rotatedGatewayPorts=rotated, rotatedAddress=public_ip)
+                grants, _ = gateway.snapshot()
+                if (grants[tcp_key].external_port, grants[udp_key].external_port) != rotated:
+                    raise AssertionError("New peer advertisement disagrees with gateway leases")
+                require_quiet_server(server)
+                if not connected():
+                    raise AssertionError("Gateway rotation bypassed active server refresh cooldown")
 
             api("/app/shutdown", body={"confirmShutdown": True})
             if process.wait(timeout=20) != 0:

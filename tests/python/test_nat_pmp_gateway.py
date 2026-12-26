@@ -8,6 +8,25 @@ def mapping_request(opcode, internal, seconds):
     return struct.pack("!BBHHHI", 0, opcode, 0, internal, internal, seconds)
 
 
+def test_same_port_assignment_rotates_only_on_independent_requests():
+    tcp, udp = (TCP_MAPPING, 41000), (UDP_MAPPING, 41000)
+    gateway = NatPmpGateway("203.0.113.9", {tcp: 42000, udp: 42000})
+    for key in (tcp, udp):
+        gateway.reply(mapping_request(*key, 100))
+    before, _ = gateway.snapshot()
+    gateway.replace_assignment("203.0.113.19", {tcp: 42001, udp: 42002})
+    assert gateway.snapshot()[0] == before
+    assert gateway.reply(b"\0\0")[8:] == socket.inet_aton("203.0.113.19")
+    gateway.reply(mapping_request(*tcp, 100))
+    rotated, _ = gateway.snapshot()
+    assert rotated[tcp].external_port == 42001
+    assert rotated[udp] == before[udp]
+    gateway.reply(mapping_request(*tcp, 0))
+    gateway.reply(mapping_request(*udp, 100))
+    final, _ = gateway.snapshot()
+    assert set(final) == {udp} and final[udp].external_port == 42002
+
+
 def test_gateway_reports_real_short_expiry_and_preserves_unrelated_grants():
     now = 0.0
     client = {(TCP_MAPPING, 41000): 42000, (UDP_MAPPING, 41001): 42001}

@@ -189,6 +189,10 @@ testpaths = [
     "test_nat_lease_campaign.py",
     "test_native_kad_translation.py",
 ]
+"emule_test_harness/soak_launch.py" = [
+    "test_launch_soak.py",
+    "test_persisted_soak_controller.py",
+]
 "emule_test_harness/soak_report_summary.py" = [
     "test_persisted_soak_controller.py",
     "test_soak_offline_diff.py",
@@ -226,4 +230,7 @@ testpaths = [
 ]
 "scripts/smoke-android-signed-apk.py" = [
     "test_android_signed_smoke.py",
+]
+"scripts/smoke-rust-nat-lease.py" = [
+    "test_nat_lease_campaign.py",
 ]

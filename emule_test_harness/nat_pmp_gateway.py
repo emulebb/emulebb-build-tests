@@ -80,6 +80,17 @@ class NatPmpGateway:
             else:
                 self._refused.difference_update(protocols)
 
+    def replace_assignment(self, address: str, translations: dict[tuple[int, int], int]) -> None:
+        """Change the next grant on the same gateway without extending a lease."""
+        ip = ipaddress.IPv4Address(address)
+        with self._lock:
+            if translations.keys() != self.translations.keys() or not all(
+                1 <= port <= 65535 for port in translations.values()
+            ):
+                raise ValueError("Replacement must keep both transport identities and valid ports")
+            self.translations = dict(translations)
+            self.external_ipv4 = ip
+
     def snapshot(self) -> tuple[dict[tuple[int, int], Grant], tuple[MappingOperation, ...]]:
         with self._lock:
             self._expire(self.clock())
@@ -96,7 +107,8 @@ class NatPmpGateway:
         now = self.clock()
         epoch = int(now - self._started)
         if request == b"\x00\x00":
-            return _RESPONSE_HEADER.pack(0, 128, 0, epoch) + self.external_ipv4.packed
+            with self._lock:
+                return _RESPONSE_HEADER.pack(0, 128, 0, epoch) + self.external_ipv4.packed
         if not request or len(request) < 2 or request[1] & 128:
             return None
         if request[0] != 0:

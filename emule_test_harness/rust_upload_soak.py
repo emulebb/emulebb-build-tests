@@ -87,14 +87,16 @@ def free_lan_port(host: str, used: set[int] | None = None) -> int:
     raise RuntimeError("Could not allocate a free LAN TCP port.")
 
 
-def free_lan_port_with_udp_offset(host: str, used: set[int]) -> int:
-    """Allocates a TCP port whose stock obfuscation UDP offset is also free."""
+def free_lan_port_with_udp_offset(host: str, used: set[int], *, udp_offset: int = 4) -> int:
+    """Probe TCP and UDP together, retaining the stock server offset by default."""
+    if udp_offset not in (0, 4):
+        raise ValueError("Expected a shared peer port or the stock server UDP offset")
 
     last_error: OSError | None = None
     for _ in range(100):
         # Windows often reserves UDP ports adjacent to ephemeral TCP ports.
         port = random.SystemRandom().randrange(20_000, 40_000)
-        udp_port = port + 4
+        udp_port = port + udp_offset
         if port in used or udp_port in used:
             continue
         try:
@@ -109,7 +111,7 @@ def free_lan_port_with_udp_offset(host: str, used: set[int]) -> int:
         used.add(port)
         used.add(udp_port)
         return port
-    raise RuntimeError(f"Could not allocate a free LAN TCP port with UDP offset on {host}: {last_error}")
+    raise RuntimeError(f"Could not allocate a LAN TCP and UDP (+{udp_offset}) pair on {host}: {last_error}")
 
 
 def free_lan_udp_port(host: str, used: set[int]) -> int:
