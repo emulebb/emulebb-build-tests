@@ -26,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracle_client  # noqa: E402
 from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
-from emule_test_harness import native_kad_interop, native_kad_network, native_kad_rendezvous  # noqa: E402
+from emule_test_harness import native_kad_interop, native_kad_network, native_kad_promotion, native_kad_rendezvous  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
 from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noqa: E402
@@ -93,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-contacts-per-emule-client", type=int, default=DEFAULT_MIN_CONTACTS_PER_EMULE_CLIENT)
     native = parser.add_mutually_exclusive_group()
     native.add_argument("--native-firewall-case", choices=(
-        "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy", "buddy-rotation", "buddy-rendezvous", "correlation",
+        "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy", "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "correlation",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
     native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
@@ -348,7 +348,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     offers = None
     recovery = args.native_firewall_case == "recovery"
     translated = args.native_firewall_case == "translation"
-    intermediary = args.native_firewall_case == "buddy-rendezvous"
+    promotion = args.native_firewall_case == "buddy-promotion"
+    intermediary = promotion or args.native_firewall_case == "buddy-rendezvous"
     if args.native_firewall_case == "buddy-rotation":
         offers = RotationOffers()
     elif args.native_firewall_case == "buddy" or recovery:
@@ -659,9 +660,15 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             if assigned_id < ed2k_wire.LOW_ID_CEILING:
                 raise RuntimeError("A reachable intermediary needs a local HighID")
             report["tcpChecks"] = native_kad_rendezvous.require_eligible(reporters, base, args.api_key)
-            report["rendezvous"] = native_kad_rendezvous.observe(
-                dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
-            )
+            if promotion:
+                report["promotion"] = native_kad_promotion.observe(
+                    dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
+                    rust_repo=rust_repo, exe=executable,
+                )
+            else:
+                report["rendezvous"] = native_kad_rendezvous.observe(
+                    dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
+                )
         if offers:
             if isinstance(offers, RotationOffers) or recovery:
                 # Hold the ten routes live across both Buddy searches. The

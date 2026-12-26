@@ -194,8 +194,11 @@ def publication(
 class ReaderIndex(LocalKadPeer):
     """Read-only local index seeded with one unmodified, independently observed record."""
 
-    def __init__(self, bind: str, reader: str, entry: RelayPublication) -> None:
-        super().__init__(bind, {reader})
+    def __init__(
+        self, bind: str, reader: str, entry: RelayPublication, *, once=False, nodes_contacts=None, nodes_ids=None,
+    ) -> None:
+        super().__init__(bind, {reader}, nodes_contacts=nodes_contacts, nodes_ids=nodes_ids)
+        self._once = once
         # Native aMule's FILE search admits non-LAN contacts only within
         # SEARCHTOLERANCE (Search.cpp). Place a small index set near the file.
         self.node_id = entry.target[:4] + self.node_id[4:]
@@ -210,6 +213,8 @@ class ReaderIndex(LocalKadPeer):
         if (reply and packet[:2] == b"\xe4\x34" and packet[2:18] == self._entry.target
                 and reply[:2] == b"\xe4\x3b" and reply[36:] == self._entry.record):
             self.returned.set()
+            if self._once:
+                self._sources.pop(self._entry.target, None)
         return reply
 
 

@@ -1,0 +1,105 @@
+"""The callback file, queue entry, held socket and returning peer must all agree."""
+
+import socket
+import struct
+from copy import deepcopy
+
+import pytest
+
+from emule_test_harness import native_direct_callback as queue, native_kad_promotion as proof
+from emule_test_harness.native_kad_interop import NativeKadPeer
+
+TARGET = NativeKadPeer("198.51.100.8", 5838, 6838, bytes(range(16)), b"T" * 16)
+RELAY = NativeKadPeer("198.51.100.9", 5839, 6839, b"", b"R" * 16)
+UPLOADER = NativeKadPeer("198.51.100.10", 5840, 6840, b"", b"U" * 16)
+SOURCE, UPLOAD = bytes(range(20, 36)), bytes(range(40, 56))
+
+
+def test_promoted_client_must_announce_the_enrolled_buddy_without_direct_udp():
+    def hello(direct=False, buddy=RELAY):
+        tags = [
+            (queue.wire.CT_EMULE_MISCOPTIONS2, (int(direct) << 12) | (1 << 7) | 9),
+            (queue.wire.CT_EMULE_UDPPORTS, (TARGET.udp_port << 16) | TARGET.udp_port),
+        ]
+        if buddy:
+            tags += [(0xFC, int.from_bytes(socket.inet_aton(buddy.bind_ip), "little")), (0xFD, buddy.udp_port)]
+        return queue.wire.peer_hello_payload(TARGET.user_hash, 7, TARGET.tcp_port, tags)
+
+    result = queue.check_waiter_hello(hello(), TARGET, 1, buddy=RELAY)
+    assert result["buddy"] == RELAY.udp and not result["direct"]
+    for bad in (hello(True), hello(buddy=None), hello(buddy=UPLOADER)):
+        with pytest.raises(ValueError):
+            queue.check_waiter_hello(bad, TARGET, 1, buddy=RELAY)
+
+
+def frame(seq, op, direction, endpoint, raw, *, udp=False):
+    return {
+        "event": "packet", "family": "kad_udp" if udp else "ed2k_tcp", "seq": seq, "keys": {"peer": endpoint},
+        "body": {
+            "flow": "listener", "opcodeName": op, "direction": direction, "obfuscated": not udp,
+            "outcome": "accepted" if direction == "recv" else "send_succeeded",
+            "decodedHex" if udp else "payloadHex": raw.hex(),
+        },
+    }
+
+
+def traces():
+    buddy = bytes(x ^ 255 for x in TARGET.node_id)
+    enrolled = buddy + TARGET.user_hash + struct.pack("<HB", TARGET.tcp_port, 0xC1)
+    accepted = buddy + RELAY.user_hash + struct.pack("<H", RELAY.tcp_port)
+    hello = b"\x10" + TARGET.user_hash + struct.pack("<IH", 7, TARGET.tcp_port)
+    prefix = buddy + b"\x17\x16\x15\x14\x1b\x1a\x19\x18\x1f\x1e\x1d\x1c\x23\x22\x21\x20"
+    crypt = b"\x03" + UPLOADER.user_hash
+    port = struct.pack("<H", UPLOADER.tcp_port)
+    request = b"\xe4\x52" + prefix + port + bytes(4) + crypt
+    relay = prefix + b"\x0a\x64\x33\xc6" + port + crypt
+    held = f"{TARGET.bind_ip}:5050"
+    returned = f"{TARGET.bind_ip}:6060"
+    return [
+        frame(13, "KADEMLIA_CALLBACK_REQ", "send", RELAY.udp, request, udp=True),
+        frame(14, "OP_HELLO", "recv", returned, hello),
+        frame(15, "OP_HELLOANSWER", "send", returned, UPLOADER.user_hash),
+        frame(16, "OP_ACCEPTUPLOADREQ", "send", returned, b""),
+        frame(17, "OP_REQUESTPARTS", "recv", returned, UPLOAD),
+    ], [
+        frame(51, "KADEMLIA_FINDBUDDY_REQ", "recv", TARGET.udp, b"\xe4\x51" + enrolled, udp=True),
+        frame(52, "KADEMLIA_FINDBUDDY_RES", "send", TARGET.udp, b"\xe4\x5a" + accepted, udp=True),
+        frame(53, "OP_HELLO", "recv", held, hello),
+        frame(54, "KADEMLIA_CALLBACK_REQ", "recv", UPLOADER.udp, request, udp=True),
+        frame(55, "OP_CALLBACK", "send", held, relay),
+    ]
+
+
+def test_promotion_requires_a_single_bound_round_trip_and_a_grant_before_parts():
+    def check(client, relay, **changes):
+        evidence = {"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12, **changes}
+        return proof.witnessed_promotion(
+            client, relay, target=TARGET, relay=RELAY, uploader=UPLOADER, evidence=evidence,
+            upload_hash=UPLOAD, source_hash=SOURCE,
+        )
+
+    client, relay = traces()
+    assert check(client, relay)["uploader"]["promotedGrant"] == 16
+    for change in ({"rank": 2}, {"beforeRelease": 13}, {"detached": False}):
+        with pytest.raises(ValueError):
+            check(client, relay, **change)
+    for side in (client, relay):
+        for i in range(len(side)):
+            partial = [*side[:i], *side[i + 1:]]
+            with pytest.raises(ValueError):
+                check(partial, relay) if side is client else check(client, partial)
+    for op in ("OP_DIRECTCALLBACKREQ", "OP_CALLBACKREQUEST", "OP_GLOBCALLBACKREQ", "KADEMLIA_CALLBACK_REQ"):
+        with pytest.raises(ValueError):
+            check([*client, frame(20, op, "send", TARGET.udp, b"")], relay)
+    repeated = frame(16, "OP_STARTUPLOADREQ", "recv", client[1]["keys"]["peer"], UPLOAD)
+    with pytest.raises(ValueError):
+        check(client[:3] + [repeated] + client[3:], relay)
+    for index in (2, 3, 4):
+        changed = deepcopy(relay)
+        changed[index]["keys"]["peer"] = TARGET.tcp
+        with pytest.raises(ValueError):
+            check(client, changed)
+    changed = deepcopy(client)
+    changed[1]["body"]["obfuscated"] = False
+    with pytest.raises(ValueError):
+        check(changed, relay)

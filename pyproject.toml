@@ -60,10 +60,12 @@ testpaths = [
     "test_rust_soak_control.py",
 ]
 "emule_test_harness/buddy_callback_probe.py" = [
+    "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_translation.py",
 ]
 "emule_test_harness/converged_live_wire.py" = [
+    "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
 ]
 "emule_test_harness/direct_callback_probe.py" = [
@@ -121,6 +123,7 @@ testpaths = [
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_source_replay.py",
     "test_native_kad_translation.py",
@@ -139,6 +142,7 @@ testpaths = [
 ]
 "emule_test_harness/native_direct_callback.py" = [
     "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
 ]
 "emule_test_harness/native_kad_admission.py" = [
@@ -151,6 +155,7 @@ testpaths = [
 ]
 "emule_test_harness/native_kad_interop.py" = [
     "test_native_direct_callback.py",
+    "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
 ]
@@ -158,15 +163,21 @@ testpaths = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
     "test_native_direct_callback.py",
+    "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
     "test_native_kad_source_replay.py",
 ]
+"emule_test_harness/native_kad_promotion.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+]
 "emule_test_harness/native_kad_rendezvous.py" = [
     "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_promotion.py",
 ]
 "emule_test_harness/native_kad_rotation.py" = [
     "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_source_replay.py",
 ]
@@ -186,6 +197,7 @@ testpaths = [
     "test_nat_lease_campaign.py",
 ]
 "emule_test_harness/native_slot_recycle.py" = [
+    "test_native_kad_promotion.py",
     "test_native_kad_source_replay.py",
 ]
 "emule_test_harness/netbsd_guest_boot.py" = [
@@ -211,6 +223,7 @@ testpaths = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_emulebb_rust_reask_cross_client.py",
     "test_local_parity_swarm_matrix.py",
+    "test_native_kad_promotion.py",
     "test_native_kad_translation.py",
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",

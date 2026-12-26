@@ -1640,7 +1640,7 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
-@pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous"])
+@pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous", "buddy-promotion"])
 def test_native_buddy_uses_fresh_amule_in_isolation(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)
     command = live_e2e_suite.build_suite_command(

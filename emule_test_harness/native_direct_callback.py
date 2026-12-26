@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import socket
 import struct
+import subprocess
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import (
@@ -319,8 +321,11 @@ def discovery_offer(
     return sent_results, captured, transfer
 
 
-def check_waiter_hello(raw: bytes, peer: native_kad_interop.NativeKadPeer, crypt: int) -> dict:
-    """Decode stock's original HELLO. Its two advertised UDP ports need not match."""
+def check_waiter_hello(
+    raw: bytes, peer: native_kad_interop.NativeKadPeer, crypt: int,
+    *, buddy: native_kad_interop.NativeKadPeer | None = None,
+) -> dict:
+    """Match the native LowID and advertised callback route independently of its transfer."""
     if len(raw) < 33 or raw[:17] != b"\x10" + peer.user_hash:
         raise ValueError("Unexpected queued native identity")
     client_id, tcp, count = struct.unpack_from("<IHI", raw, 17)
@@ -329,15 +334,22 @@ def check_waiter_hello(raw: bytes, peer: native_kad_interop.NativeKadPeer, crypt
     ports = [v for k, v, _ in tags if k == wire.CT_EMULE_UDPPORTS]
     if (
         client_id != 7 or tcp != peer.tcp_port
-        or len(options) != 1 or type(options[0]) is not int or not options[0] & (1 << 12)
+        or len(options) != 1 or type(options[0]) is not int or bool(options[0] & (1 << 12)) != (buddy is None)
         or (options[0] >> 7) & 7 != crypt
         or len(ports) != 1 or type(ports[0]) is not int or (ports[0] & 0xffff) != peer.udp_port
     ):
-        raise ValueError(f"Stock did not advertise the queued LowID callback route: {client_id} {options} {ports}")
-    return {"lowId": client_id, "direct": True, "clientUdp": ports[0] & 0xffff, "crypt": crypt}
+        raise ValueError(f"Missing queued LowID callback route: {client_id} {options} {ports}")
+    result = {"lowId": client_id, "direct": buddy is None, "clientUdp": ports[0] & 0xffff, "crypt": crypt}
+    if buddy is not None:
+        hosts = [v for k, v, _ in tags if k == 0xFC]
+        relays = [v for k, v, _ in tags if k == 0xFD]
+        if hosts != [int.from_bytes(socket.inet_aton(buddy.bind_ip), "little")] or relays != [buddy.udp_port]:
+            raise ValueError("The native waiter advertised a different Buddy route")
+        result["buddy"] = buddy.udp
+    return result
 
 
-def queued_exchange(records, peer, crypt, file_hash, *, expected_source):
+def queued_exchange(records, peer, crypt, file_hash, *, expected_source, buddy=None):
     """One HELLO and queue rank before any promotion, tied to the requested file."""
     selected = [
         r for r in records
@@ -351,7 +363,7 @@ def queued_exchange(records, peer, crypt, file_hash, *, expected_source):
         if opcode == "OP_HELLO" and body.get("flow") == "listener" and body.get("direction") == "recv" and body["outcome"] == "accepted":
             if hello:
                 raise ValueError("Multiple connections before queue rank")
-            options = check_waiter_hello(bytes.fromhex(body["payloadHex"]), peer, crypt)
+            options = check_waiter_hello(bytes.fromhex(body["payloadHex"]), peer, crypt, buddy=buddy)
             hello = row
         elif hello and row["keys"]["peer"] == hello["keys"]["peer"]:
             if opcode == "OP_ACCEPTUPLOADREQ":
@@ -378,12 +390,18 @@ def queued_exchange(records, peer, crypt, file_hash, *, expected_source):
     return None
 
 
-def start_waiter(*, dtt, waiter, peer, file_hash, bind, tcp, user_hash, enabled, size):
+def start_waiter(*, dtt, waiter, peer, file_hash, bind, tcp, user_hash, enabled, size, key=None):
     """Answer stock's own server lookup for the single controlled Rust share."""
+    """Answer the native server lookup for the single controlled Rust share."""
     if waiter.process is None or waiter.stream is None or waiter.incoming is None:
-        raise ValueError("Missing stock waiter session")
+        raise ValueError("Missing native waiter session")
     link = dtt.amule_client.file_link(FILE_NAME, size, file_hash)
-    dtt.submit_stock_download_link(waiter.process, link)
+    if isinstance(waiter, native_kad_interop.BuddyWaiter):
+        if key is None:
+            raise ValueError("Missing authenticated native controller")
+        waiter.command(key, f"add {link}")
+    else:
+        dtt.submit_stock_download_link(waiter.process, link)
     waiter.stream.settimeout(60)
     digest = bytes.fromhex(file_hash)
     for _ in range(32):
@@ -391,7 +409,7 @@ def start_waiter(*, dtt, waiter, peer, file_hash, bind, tcp, user_hash, enabled,
         if marker != wire.PROTO_EDONKEY or opcode not in (wire.OP_GETSOURCES, wire.OP_GETSOURCES_OBFU):
             continue
         if body[:16] != digest or len(body) < 20 or int.from_bytes(body[16:20], "little") != size:
-            raise ValueError("Unexpected file in the stock source request")
+            raise ValueError("Unexpected file in the native source request")
         address = socket.inet_aton(bind) + struct.pack("<H", tcp)
         if opcode == wire.OP_GETSOURCES_OBFU:
             options = b"\x83" + user_hash if enabled else b"\0"
@@ -403,11 +421,11 @@ def start_waiter(*, dtt, waiter, peer, file_hash, bind, tcp, user_hash, enabled,
     raise RuntimeError("The native client did not request the queued file")
 
 
-def queued_native_offer(
-    *, dtt, base, args, waiter, peer, bind, tcp, user_hash, enabled, crypt, mode,
-    directory, process, diagnostic, file_hash, payload, finish, udp, output, retire_server,
+def queue_until_detached(
+    *, dtt, base, args, waiter, peer, bind, tcp, user_hash, enabled, crypt,
+    directory, process, diagnostic, file_hash, payload, retire_server=None, buddy=None,
 ):
-    """Occupy the one base slot until the native waiter has left its original socket."""
+    """Hold one real upload slot until a ranked native waiter leaves its original socket."""
     import psutil
 
     from . import converged_live_wire
@@ -433,14 +451,14 @@ def queued_native_offer(
             raise RuntimeError("The slot holder did not receive a grant")
         op = start_waiter(
             dtt=dtt, waiter=waiter, peer=peer, file_hash=file_hash, bind=bind, tcp=tcp,
-            user_hash=user_hash, enabled=enabled, size=len(payload),
+            user_hash=user_hash, enabled=enabled, size=len(payload), key=args.api_key,
         )
         position = 0
         evidence = {}
 
         def detached():
             nonlocal position
-            # Keep the initial slot active until the original stock TCP socket
+            # Keep the initial slot active until the original native TCP socket
             # has gone away. Progress is checked against the exact fixture.
             if position >= len(payload) or blocker.request_range(file_hash, position, position + 128) != payload[position:position + 128]:
                 raise ValueError("The occupied upload slot stopped delivering the fixture")
@@ -454,7 +472,7 @@ def queued_native_offer(
                 )
                 pending = queued_exchange(
                     records, peer, crypt, bytes.fromhex(file_hash),
-                    expected_source=user_hash + socket.inet_aton(bind) + struct.pack("<H", tcp),
+                    expected_source=user_hash + socket.inet_aton(bind) + struct.pack("<H", tcp), buddy=buddy,
                 )
                 if not pending:
                     return None
@@ -482,6 +500,26 @@ def queued_native_offer(
             if (find_waiter() or {}).get("id") != evidence["id"]:
                 raise ValueError("Address loss displaced the original waiter")
             evidence["addressLostWhileDetached"] = True
+        if buddy is not None:
+            rows = converged_live_wire.load_current_diag_records(
+                diagnostic, side="rust", process_id=process.pid, allow_incomplete_active_tail=True,
+            )
+            evidence["beforeRelease"] = max(r["seq"] for r in rows)
+            if any(r["body"].get("opcodeName") == "KADEMLIA_CALLBACK_REQ" and r["body"].get("direction") == "send"
+                   for r in rows if r["event"] == "packet"):
+                raise ValueError("Unexpected callback before slot release")
+    return evidence, row, find_waiter
+
+
+def queued_native_offer(
+    *, dtt, base, args, waiter, peer, bind, tcp, user_hash, enabled, crypt, mode,
+    directory, process, diagnostic, file_hash, payload, finish, udp, output, retire_server,
+):
+    evidence, row, find_waiter = queue_until_detached(
+        dtt=dtt, base=base, args=args, waiter=waiter, peer=peer, bind=bind, tcp=tcp, user_hash=user_hash,
+        enabled=enabled, crypt=crypt, directory=directory, process=process, diagnostic=diagnostic,
+        file_hash=file_hash, payload=payload, retire_server=retire_server,
+    )
 
     def decision():
         lines = output.read_text(encoding="utf-8").splitlines()
@@ -517,6 +555,90 @@ def queued_native_offer(
     return evidence, captured, transfer
 
 
+def callback_indexes_ready(base, args, reporters):
+    state = rest.request_json(base, "GET", "/api/v1/kad", args.api_key)
+    if state.get("connected") is True and state.get("contactCount", 0) >= len(reporters):
+        return state
+    return None
+
+
+@dataclass(frozen=True)
+class CallbackClient:
+    peer: native_kad_interop.NativeKadPeer
+    base: str
+    server: socket.socket
+    process: subprocess.Popen
+    output: Path
+    diagnostic: Path
+    incoming: Path
+
+
+def start_callback_client(
+    owned, *, dtt, args, rust_repo, exe, bind, reporters, directory, enabled, queued, low_id=None,
+) -> CallbackClient:
+    """Start the registered Rust peer on its own server and local Kad routes."""
+    if len(reporters) != 10:
+        raise ValueError("Need ten independent Kad reporters")
+    profile = directory / "rust-direct-callback"
+    incoming = profile / "incoming"
+    incoming.mkdir(parents=True)
+    diagnostic = directory / "diagnostics" / "rust"
+    output = directory / "rust-direct-callback.out"
+    server = _server(owned, bind)
+    server_port = server.getsockname()[1]
+    ports = dtt.choose_distinct_ports(bind)
+    tcp, udp = ports["client1_tcp"], ports["client1_udp"]
+    with socket.create_server(("127.0.0.1", 0)) as http:
+        rest_port = http.getsockname()[1]
+    rust_client.write_rust_profile(
+        profile, rust_repo=rust_repo, rest_addr="127.0.0.1", rest_port=rest_port, api_key=args.api_key,
+        server_endpoint=f"{bind}:{server_port}",
+        server_entry=dtt.ed2k_protocol_cases.rust_server_entry(
+            dtt.ed2k_protocol_cases.PROTOCOL_CASE_MAP["plain-server-plain-clients"], bind, server_port,
+        ),
+        replace_servers=True, local_only_discovery=True, local_kad_seed=kad_nodes.BootstrapContact(reporters[0].bind_ip, reporters[0].udp_port, reporters[0].tcp_port),
+        settings={
+            "network.ed2kEnabled": True, "network.kadEnabled": True, "network.p2p.bindIp": bind,
+            "network.p2p.tcpPort": tcp, "network.p2p.udpPort": udp,
+            "security.obfuscationEnabled": enabled, "storage.incomingDirectory": str(incoming),
+            "network.servers.acceptServerListUpdates": False,
+            **({"transfers.upload.baseSlots": 1, "transfers.upload.elasticPercent": 0} if queued else {}),
+        },
+    )
+    env = dtt.rust_diagnostics_child_env(diagnostic)
+    env["RUST_LOG"] = "info,emulebb_core=debug,emulebb_ed2k::ed2k_tcp::upload_promote=debug"
+    process = rust_client.start_rust_client_executable(exe, profile, output, env=env)
+    owned.callback(rust_client.stop_process_tree, process)
+    base = f"http://127.0.0.1:{rest_port}"
+    dtt.rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+    rest.request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
+    stream, _ = accept_plain_server_login(owned, server, expect_probe=enabled)
+    marker, opcode, data = receive_frame(stream)
+    if (marker, opcode) != (wire.PROTO_EDONKEY, wire.OP_LOGINREQUEST):
+        raise ValueError("Expected a local Rust login")
+    login = wire.decode_login_request(data)
+    if login["tcp_port"] != tcp:
+        raise ValueError("Rust advertised a different TCP port")
+    assignment = direct_callback_probe.high_id_for_ipv4(bind) if low_id is None else low_id
+    stream.sendall(wire.encode_frame(wire.OP_IDCHANGE, struct.pack("<II", assignment, 0)))
+    rest.wait_for_ed2k_connected(base, args.api_key, 15)
+    rest.request_json(base, "POST", "/api/v1/kad/operations/start", args.api_key, {})
+    rest.request_json(
+        base, "POST", "/api/v1/kad/operations/import-nodes-url", args.api_key, {"url": reporters[0].nodes_url},
+    )
+
+    rest.wait_for(lambda: callback_indexes_ready(base, args, reporters), timeout_seconds=args.kad_running_timeout_seconds, interval_seconds=1, description="local indexes")
+    rest.wait_for(
+        lambda: any(i.evidence().get("keyedRequests", 0) for i in reporters) or None,
+        timeout_seconds=args.kad_running_timeout_seconds, interval_seconds=0.25, description="addressable Kad indexes",
+    )
+    if "isolated diagnostics disabled optional public STUN probes" not in output.read_text(encoding="utf-8"):
+        raise RuntimeError("Missing isolated public address fixture")
+    local = native_kad_interop.NativeKadPeer(bind, tcp, udp, b"", bytes.fromhex(login["user_hash"]))
+    return CallbackClient(local, base, stream, process, output, diagnostic, incoming)
+
+
+
 def observe_callback(
     *, dtt, paths, args, seed_dir: Path, rust_repo: Path, runner_revision: str, case: str, role: str,
 ) -> dict:
@@ -527,17 +649,12 @@ def observe_callback(
     runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
     exe = Path(runtime["executable"])
     directory = paths.source_artifacts_dir
-    profile = directory / "rust-direct-callback"
-    incoming = profile / "incoming"
-    incoming.mkdir(parents=True)
     shared = directory / "native-callback-share"
     shared.mkdir()
     file_hash, digest = slots.fixture_identity(VARIANT)
     payload = bytes([VARIANT]) + slots.PAYLOAD[1:]
     if role == "discovery":
         (shared / FILE_NAME).write_bytes(payload)
-    diagnostic = directory / "diagnostics" / "rust"
-    output = directory / "rust-direct-callback.out"
     native = {}
     with ExitStack() as owned:
         # Rust requires ten live routing contacts before reporting Kad connected.
@@ -566,67 +683,17 @@ def observe_callback(
             reporters.append(index)
         for index in reporters:
             index.start()
-        server = _server(owned, bind)
-        server_port = server.getsockname()[1]
-        ports = dtt.choose_distinct_ports(bind)
-        tcp, udp = ports["client1_tcp"], ports["client1_udp"]
-        with socket.create_server(("127.0.0.1", 0)) as http:
-            rest_port = http.getsockname()[1]
-        rust_client.write_rust_profile(
-            profile, rust_repo=rust_repo, rest_addr="127.0.0.1", rest_port=rest_port, api_key=args.api_key,
-            server_endpoint=f"{bind}:{server_port}",
-            server_entry=dtt.ed2k_protocol_cases.rust_server_entry(
-                dtt.ed2k_protocol_cases.PROTOCOL_CASE_MAP["plain-server-plain-clients"], bind, server_port,
-            ),
-            replace_servers=True, local_only_discovery=True, local_kad_seed=contacts()[0],
-            settings={
-                "network.ed2kEnabled": True, "network.kadEnabled": True, "network.p2p.bindIp": bind,
-                "network.p2p.tcpPort": tcp, "network.p2p.udpPort": udp,
-                "security.obfuscationEnabled": enabled, "storage.incomingDirectory": str(incoming),
-                "network.servers.acceptServerListUpdates": False,
-                **({"transfers.upload.baseSlots": 1, "transfers.upload.elasticPercent": 0} if waiter else {}),
-            },
+        client = start_callback_client(
+            owned, dtt=dtt, args=args, rust_repo=rust_repo, exe=exe, bind=bind, reporters=reporters,
+            directory=directory, enabled=enabled, queued=waiter is not None,
         )
-        env = dtt.rust_diagnostics_child_env(diagnostic)
-        env["RUST_LOG"] = "info,emulebb_core=debug,emulebb_ed2k::ed2k_tcp::upload_promote=debug"
-        process = rust_client.start_rust_client_executable(exe, profile, output, env=env)
-        owned.callback(rust_client.stop_process_tree, process)
-        base = f"http://127.0.0.1:{rest_port}"
-        dtt.rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
-        rest.request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
-        stream, _ = accept_plain_server_login(owned, server, expect_probe=enabled)
-        marker, opcode, data = receive_frame(stream)
-        if (marker, opcode) != (wire.PROTO_EDONKEY, wire.OP_LOGINREQUEST):
-            raise ValueError("Expected a direct Rust login")
-        login = wire.decode_login_request(data)
-        if login["tcp_port"] != tcp:
-            raise ValueError("Rust advertised a different TCP port")
-        high_id = direct_callback_probe.high_id_for_ipv4(bind)
-        stream.sendall(wire.encode_frame(wire.OP_IDCHANGE, struct.pack("<II", high_id, 0)))
-        rest.wait_for_ed2k_connected(base, args.api_key, 15)
-        rest.request_json(base, "POST", "/api/v1/kad/operations/start", args.api_key, {})
-        rest.request_json(
-            base, "POST", "/api/v1/kad/operations/import-nodes-url", args.api_key, {"url": reporters[0].nodes_url},
-        )
-
-        def ready():
-            state = rest.request_json(base, "GET", "/api/v1/kad", args.api_key)
-            if state.get("connected") is True and state.get("contactCount", 0) >= len(reporters):
-                return state
-            return None
-
-        rest.wait_for(ready, timeout_seconds=args.kad_running_timeout_seconds, interval_seconds=1, description="local indexes")
-        rest.wait_for(
-            lambda: any(i.evidence().get("keyedRequests", 0) for i in reporters) or None,
-            timeout_seconds=args.kad_running_timeout_seconds, interval_seconds=0.25, description="addressable Kad indexes",
-        )
-        if "isolated diagnostics disabled optional public STUN probes" not in output.read_text(encoding="utf-8"):
-            raise RuntimeError("Missing isolated public address fixture")
+        base, process, output = client.base, client.process, client.output
+        tcp, udp = client.peer.tcp_port, client.peer.udp_port
 
         def retire_server():
             rest.request_json(base, "POST", "/api/v1/servers/operations/disconnect", args.api_key, {})
             status = rest.request_json(base, "GET", "/api/v1/status", args.api_key)
-            if status["stats"]["ed2kConnected"] is not False or not ready():
+            if status["stats"]["ed2kConnected"] is not False or not callback_indexes_ready(base, args, reporters):
                 raise RuntimeError("Server-only retirement did not retain active Kad")
             return address_evidence(base, args.api_key, None)
 
@@ -637,16 +704,16 @@ def observe_callback(
         finish = start_capture(owned, directory, bind, peer.bind_ip, lab.helpers[1], peer.udp_port)
         if waiter is None:
             sent_results, captured, transfer = discovery_offer(
-                dtt=dtt, args=args, base=base, stream=stream, peer=peer, has_address=has_address, mode=mode,
+                dtt=dtt, args=args, base=base, stream=client.server, peer=peer, has_address=has_address, mode=mode,
                 reporters=reporters, output=output, finish=finish, udp=udp, payload=payload, file_hash=file_hash,
-                incoming=incoming, digest=digest,
+                incoming=client.incoming, digest=digest,
             )
             route = {"typeSixResults": sent_results}
         else:
             evidence, captured, transfer = queued_native_offer(
                 dtt=dtt, base=base, args=args, waiter=waiter, peer=peer, bind=bind, tcp=tcp,
-                user_hash=bytes.fromhex(login["user_hash"]), enabled=enabled, crypt=crypt, mode=mode,
-                directory=directory, process=process, diagnostic=diagnostic, file_hash=file_hash, payload=payload,
+                user_hash=client.peer.user_hash, enabled=enabled, crypt=crypt, mode=mode,
+                directory=directory, process=process, diagnostic=client.diagnostic, file_hash=file_hash, payload=payload,
                 finish=finish, udp=udp, output=output, retire_server=None if has_address else retire_server,
             )
             route = {"queued": evidence}
@@ -654,11 +721,11 @@ def observe_callback(
         rest.request_json(base, "POST", "/api/v1/app/shutdown", args.api_key, {"confirmShutdown": True})
         if process.wait(timeout=60) != 0:
             raise RuntimeError("Unclean callback process shutdown")
-        records = _events(diagnostic, process.pid)
+        records = _events(client.diagnostic, process.pid)
         proof = originated_udp(
             records, captured=captured, endpoint=peer.udp, mode=mode,
             expected=direct_callback_probe.encode_direct_callback_request(
-                tcp_port=tcp, user_hash=bytes.fromhex(login["user_hash"]), connect_options=3 if enabled else 0,
+                tcp_port=tcp, user_hash=client.peer.user_hash, connect_options=3 if enabled else 0,
             ),
         )
         proof.update(
