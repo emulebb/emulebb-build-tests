@@ -88,6 +88,14 @@ def _measure_ping(peer: socket.socket) -> int:
     return time.monotonic_ns() - started
 
 
+def observe_loopback_ping(port: int) -> int:
+    """Require a PONG to the exact witness port from a local listener."""
+    with _socket("127.0.0.1") as peer:
+        peer.connect(("127.0.0.1", port))
+        _measure_ping(peer)
+        return peer.getsockname()[1]
+
+
 def observe_tracking(destination: tuple[str, int], tracked_source: str, control_source: str) -> dict:
     """Exercise admission from one alias and preserve a second alias as a control."""
     if tracked_source == control_source or any(

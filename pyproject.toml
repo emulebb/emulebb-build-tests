@@ -127,6 +127,10 @@ testpaths = [
 "emule_test_harness/nat_pmp_gateway.py" = [
     "test_nat_lease_campaign.py",
 ]
+"emule_test_harness/native_kad_admission.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_nat_lease_campaign.py",
+]
 "emule_test_harness/native_kad_buddy.py" = [
     "test_native_kad_translation.py",
 ]

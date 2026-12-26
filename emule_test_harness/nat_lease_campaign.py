@@ -1,4 +1,4 @@
-"""Qualify short NAT-PMP leases against an exact registered Rust daemon."""
+"""Qualify owned NAT-PMP leases and external port assignments on a registered Rust daemon."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from uuid import uuid4
 from . import ed2k_wire, rust_client
 from .live_profiles import deterministic_user_hash
 from .nat_live_matrix import PCP_BACKEND
+from .native_kad_admission import observe_loopback_ping
 from .nat_pmp_gateway import SERVICE_PORT, TCP_MAPPING, UDP_MAPPING, NatPmpGateway
 from .paths import get_workspace_output_root
 from .native_server_login import send_assignment
@@ -335,6 +336,184 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
             for (opcode, port), grant in sorted(active.items())
         ]
         result["gatewayOperations"] = [asdict(event) for event in events]
+        with report.open("x", encoding="utf-8") as stream:
+            json.dump(result, stream, indent=2)
+        print(report, flush=True)
+    return report
+
+
+def write_assignment(directory: Path, port: int, *, validity_ms: int = 120_000) -> dict:
+    """Simulate one atomic update by the external owner."""
+    now = time.time_ns() // 1_000_000
+    lease = {"port": port, "issuedAtUnixMs": now, "expiresAtUnixMs": now + validity_ms}
+    temporary = directory / "owner.tmp"
+    temporary.write_text(json.dumps(lease), encoding="ascii")
+    temporary.chmod(0o600)
+    temporary.replace(directory / "lease.json")
+    return lease
+
+
+def observed_external_port(network: dict, port: int, identity: str) -> bool:
+    """Match the guarded binding and both transports with no gateway claim."""
+    diagnostics = network["diagnostics"]
+    grant = diagnostics["forwardedPort"]
+    binding = network["binding"]
+    if grant["source"] != "leaseFile" or grant["status"] != "assigned" or grant["port"] != port:
+        return False
+    if (grant["bindConflict"] or binding["resolveResult"] != "resolved"
+            or binding["activeInterfaceId"] != identity or binding["activeConfiguredAddress"] != LOOPBACK):
+        return False
+    if len(diagnostics["endpoints"]) != 2:
+        return False
+    rows = {row["role"]: row for row in diagnostics["endpoints"]}
+    return set(rows) == {"ed2k_peer_tcp", "kad_udp"} and all(
+        row["localAddress"] == f"{LOOPBACK}:{port}" and row["advertisedPort"] == port
+        and row["gatewayGrant"] is None for row in rows.values()
+    )
+
+
+def qualify_external(rust_repo: Path) -> Path:
+    """Exercise provider-owned listener replacement on the same daemon and interface."""
+    output = get_workspace_output_root()
+    runtime = rust_client.verified_runtime_stage(rust_repo, output)
+    directory = output / "reports" / "rust-nat-lease" / uuid4().hex
+    directory.mkdir(parents=True)
+    profile = directory / "profile"
+    report = directory / "result.json"
+    result = {"passed": False, "runtime": runtime, "layout": "external", "witnesses": []}
+    api_key = secrets.token_hex(32)
+    user_hash = deterministic_user_hash(f"nat-external-{directory.name}")
+    used = set()
+    server_port = free_lan_port_with_udp_offset(LOOPBACK, used)
+    rest = free_lan_port(LOOPBACK, used)
+    configured = free_lan_port_with_udp_offset(LOOPBACK, used, udp_offset=0)
+    first, second = (free_lan_port_with_udp_offset(LOOPBACK, used, udp_offset=0) for _ in range(2))
+
+    def api(path, method="GET", body=None):
+        return http_json(f"http://{LOOPBACK}:{rest}", f"/api/v1{path}", api_key=api_key,
+                         method=method, body=body, timeout_seconds=10)
+
+    def network():
+        return api("/network")["data"]
+
+    def start(label):
+        log = resources.enter_context((directory / f"{label}.log").open("w", encoding="utf-8"))
+        child = rust_client.spawn_rust_daemon(Path(runtime["executable"]), profile, output_handle=log)
+        resources.callback(rust_client.stop_process_tree, child)
+        wait_until("registered REST listener", 20, network)
+        return child
+
+    def stop(child):
+        api("/app/shutdown", "POST", {"confirmShutdown": True})
+        if child.wait(timeout=20) != 0:
+            raise RuntimeError("Unsuccessful daemon exit in external assignment fixture")
+
+    def inactive(reason):
+        diagnostics = network()["diagnostics"]
+        grant = diagnostics["forwardedPort"]
+        return grant["status"] == reason and grant["port"] is None and not diagnostics["endpoints"]
+
+    try:
+        with ExitStack() as resources:
+            server = resources.enter_context(socket.create_server((LOOPBACK, server_port)))
+            server_udp = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            server_udp.bind((LOOPBACK, server_port + 4))
+            decoy = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            decoy.bind((GATEWAY, SERVICE_PORT))
+            rust_client.write_rust_profile(
+                profile, rust_repo=rust_repo, rest_addr=LOOPBACK, rest_port=rest, api_key=api_key,
+                server_endpoint=f"{LOOPBACK}:{server_port}", replace_servers=True,
+                settings={
+                    "network.ed2kEnabled": True, "network.kadEnabled": True,
+                    "network.p2p.bindIp": LOOPBACK, "network.p2p.tcpPort": configured,
+                    "network.p2p.udpPort": configured, "network.nat.enabled": False,
+                    "network.nat.requireInitialMapping": False,
+                    "network.nat.backendOrder": [PCP_BACKEND], "network.nat.pcpServerIp": GATEWAY,
+                    "security.obfuscationEnabled": False, "security.vpnGuard.mode": "off",
+                    "sharing.scanOnStartup": False,
+                },
+            )
+            database = profile / rust_client.RUST_PROFILE_METADATA_FILE
+            initialize_local_discovery(rust_repo, database)
+            seed_local_user_hash(database, user_hash)
+
+            # Let the actual runtime identify the loopback interface. This
+            # one restart applies the operator's settings, before any grants.
+            initial = start("settings")
+            identity = network()["binding"]["activeInterfaceId"]
+            if not identity:
+                raise RuntimeError("No selectable loopback interface")
+            revision = api("/settings")["meta"]["settingsRevision"]
+            api("/settings", "PATCH", {
+                "expectedRevision": revision,
+                "set": {"network": {"autoConnect": True, "p2p": {"bindInterface": identity,
+                                                                 "forwardedPortSource": "leaseFile"}},
+                        "security": {"vpnGuard": {"mode": "block"}}},
+            })
+            stop(initial)
+            owner = profile / "forwarding"
+            owner.mkdir()
+            write_assignment(owner, first)
+            child = start("daemon")
+            wait_until("pre-start lease rejected", 20, lambda: inactive("expired"))
+            require_quiet_server(server)
+            result["startupReplayRejected"] = True
+
+            def witness(port):
+                wait_until("coherent assigned endpoints", 45,
+                           lambda: observed_external_port(network(), port, identity))
+                resources.enter_context(accept_server_login(server, port, user_hash))
+                wait_until("reactivated HighID", 15, lambda: api("/status")["data"]["stats"]["ed2kHighId"])
+                ports = peer_advertisement(port, secrets.token_bytes(16))
+                if ports != (port, port):
+                    raise AssertionError("HELLOANSWER advertised obsolete listener ports")
+                source = observe_loopback_ping(port)
+                result["witnesses"].append({"advertised": ports, "loginPort": port, "pongTo": source})
+
+            write_assignment(owner, first)
+            witness(first)
+            original_change = network()["diagnostics"]["forwardedPort"]["lastChangedAtUnixSecs"]
+            newer = write_assignment(owner, first)
+            wait_until("renewal without another login", 25, lambda:
+                       network()["diagnostics"]["forwardedPort"]["lastConfirmedAtUnixSecs"] > original_change)
+            require_quiet_server(server)
+            if network()["diagnostics"]["forwardedPort"]["lastChangedAtUnixSecs"] != original_change:
+                raise AssertionError("A renewal should not rotate listeners")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conflict:
+                conflict.bind((LOOPBACK, second))
+                write_assignment(owner, second)
+
+                def blocked():
+                    diagnostics = network()["diagnostics"]
+                    return diagnostics["forwardedPort"]["bindConflict"] and not diagnostics["endpoints"]
+
+                wait_until("second socket unavailable", 30, blocked)
+                require_quiet_server(server)
+            witness(second)
+            # Replay a still-unexpired older grant after rotation.
+            stale = owner / "old.tmp"
+            stale.write_text(json.dumps(newer), encoding="ascii")
+            stale.chmod(0o600)
+            stale.replace(owner / "lease.json")
+            wait_until("obsolete port rejected", 30, lambda: inactive("expired"))
+            require_quiet_server(server)
+            write_assignment(owner, first)
+            witness(first)
+            settings = api("/settings")["data"]["effective"]["network"]["p2p"]
+            if (settings["tcpPort"], settings["udpPort"]) != (configured, configured):
+                raise AssertionError("A temporary grant replaced persisted configuration")
+            if child.poll() is not None:
+                raise RuntimeError("Daemon exited during externally owned replacement")
+            require_quiet_server(server)
+            stop(child)
+            if select.select([decoy], [], [], 0)[0]:
+                raise AssertionError("Competing gateway traffic while forwarding is externally owned")
+            result.update(savedPort=configured, gatewayDatagrams=0, sameProcess=True, staleReplayRejected=True)
+        result["passed"] = True
+    except Exception as error:
+        result["error"] = str(error)
+        raise
+    finally:
         with report.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, indent=2)
         print(report, flush=True)

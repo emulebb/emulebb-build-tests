@@ -1,3 +1,4 @@
+import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
 
@@ -5,8 +6,57 @@ import pytest
 
 from emule_test_harness import ed2k_wire
 from emule_test_harness.nat_lease_campaign import (
-    accept_server_login, lease_ports, peer_advertisement, require_quiet_server,
+    accept_server_login, lease_ports, observed_external_port, peer_advertisement, require_quiet_server,
+    write_assignment,
 )
+
+
+def test_external_owner_replaces_a_bounded_lease_in_the_mounted_directory(tmp_path):
+    previous = write_assignment(tmp_path, 40120)
+    new = write_assignment(tmp_path, 40121, validity_ms=15_000)
+    assert new["port"] != previous["port"]
+    assert new["expiresAtUnixMs"] == new["issuedAtUnixMs"] + 15_000
+    assert json.loads((tmp_path / "lease.json").read_text(encoding="ascii")) == new
+    assert not (tmp_path / "owner.tmp").exists()
+
+
+def test_external_grant_needs_both_bound_and_advertised_ports_on_the_selected_interface():
+    endpoints = [{"role": role, "localAddress": "127.0.0.1:45678", "advertisedPort": 45678,
+                  "gatewayGrant": None} for role in ("ed2k_peer_tcp", "kad_udp")]
+    status = {"source": "leaseFile", "status": "assigned", "port": 45678, "bindConflict": False}
+    binding = {"activeConfiguredAddress": "127.0.0.1", "activeInterfaceId": "fixture", "resolveResult": "resolved"}
+    network = {"diagnostics": {"forwardedPort": status, "endpoints": endpoints}, "binding": binding}
+    assert observed_external_port(network, 45678, "fixture")
+    assert not observed_external_port(network, 45678, "other")
+    assert not observed_external_port(network, 45679, "fixture")
+    for field, key, value in (
+        (status, "status", "waiting"), (status, "bindConflict", True),
+        (binding, "resolveResult", "waiting"), (binding, "activeConfiguredAddress", "127.0.0.2"),
+        (endpoints[0], "advertisedPort", 45679), (endpoints[1], "localAddress", "127.0.0.1:45679"),
+        (endpoints[0], "gatewayGrant", {"leaseKind": "finite"}), (endpoints[1], "role", "ed2k_peer_tcp"),
+    ):
+        original, field[key] = field[key], value
+        assert not observed_external_port(network, 45678, "fixture")
+        field[key] = original
+
+
+def test_external_witness_needs_the_correct_pong_port():
+    from emule_test_harness.native_kad_admission import PING, PONG, observe_loopback_ping
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as service:
+        service.bind(("127.0.0.1", 0))
+        service.settimeout(3)
+
+        def respond():
+            request, origin = service.recvfrom(64)
+            assert request == PING
+            service.sendto(PONG + b"\0\0", origin)
+            service.sendto(PONG + origin[1].to_bytes(2, "little"), origin)
+            return origin[1]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            witness = pool.submit(respond)
+            assert observe_loopback_ping(service.getsockname()[1]) == witness.result(timeout=4)
 
 
 @pytest.mark.parametrize("layout,local_same,public_same", [
