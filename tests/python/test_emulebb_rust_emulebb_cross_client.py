@@ -42,6 +42,27 @@ def load_suite_module():
     return module
 
 
+def test_shared_endpoint_requires_both_sockets_and_high_id() -> None:
+    module = load_suite_module()
+    ports = [{"role": role, "localAddress": "192.0.2.10:45678", "advertisedPort": 45678, "gatewayGrant": None}
+             for role in ("ed2k_peer_tcp", "kad_udp")]
+    network = {"ed2kServerVerdict": "high_id", "readiness": "ready", "endpoints": ports}
+    status = {"stats": {"ed2kHighId": True}, "network": {"diagnostics": network}}
+    assert module.rust_local_ed2k.shared_port_evidence(status, "192.0.2.10", 45678) == {
+        "tcp": "192.0.2.10:45678", "udp": "192.0.2.10:45678", "ed2kHighId": True,
+    }
+    for obj, key, wrong in (
+        (network, "ed2kServerVerdict", "low_id"), (status["stats"], "ed2kHighId", False),
+        (network, "endpoints", ports[:1]), (network, "endpoints", ports + ports),
+        (ports[0], "localAddress", "192.0.2.10:45679"), (ports[1], "advertisedPort", 45679),
+        (ports[0], "gatewayGrant", {"leaseKind": "finite"}),
+    ):
+        old, obj[key] = obj[key], wrong
+        with pytest.raises(RuntimeError):
+            module.rust_local_ed2k.shared_port_evidence(status, "192.0.2.10", 45678)
+        obj[key] = old
+
+
 def test_wait_for_rust_ed2k_connected_reads_canonical_status_stats(monkeypatch) -> None:
     module = load_suite_module()
 

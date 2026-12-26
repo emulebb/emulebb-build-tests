@@ -1645,21 +1645,15 @@ def main(argv: list[str] | None = None) -> int:
         ports = dtt.choose_distinct_ports(args.lan_bind_addr)
         used_ports = set(ports.values())
         rust_rest_port = choose_extra_port(args.lan_bind_addr, used_ports)
-        rust_ed2k_port = choose_extra_port(args.lan_bind_addr, used_ports)
-        rust_kad_port = choose_extra_port(args.lan_bind_addr, used_ports, udp=True)
         mfc_spec = local_kad.KadClientSpec(
             index=1, profile_id=CLIENT_EMULEBB.profile_id, nick=CLIENT_EMULEBB.nick,
             tcp_port=ports["client1_tcp"], udp_port=ports["client1_udp"], rest_port=ports["client1_rest"],
-        )
-        rust_spec = local_kad.KadClientSpec(
-            index=2, profile_id=CLIENT_RUST.profile_id, nick=CLIENT_RUST.nick,
-            tcp_port=rust_ed2k_port, udp_port=rust_kad_port, rest_port=rust_rest_port,
         )
         report["network"] = {
             "lan_bind_addr": args.lan_bind_addr,
             "p2p_bind_interface_name": args.p2p_bind_interface_name,
             "p2p_bind_interface_address": p2p_address,
-            "ports": {**ports, "rust_rest": rust_rest_port, "rust_ed2k": rust_ed2k_port, "rust_kad": rust_kad_port},
+            "ports": {**ports, "rust_rest": rust_rest_port},
         }
         report["limits"] = {
             "rust_upload_limit_kibps": args.rust_upload_limit_kibps,
@@ -1691,6 +1685,22 @@ def main(argv: list[str] | None = None) -> int:
             rust_address = p2p_address
         client_p2p_address = p2p_address
         report["network"]["rust_p2p_address"] = rust_address
+        # Probe the actual managed alias, after resolution. The ordinary
+        # local-cross case keeps its separate numbers and LAN allocator.
+        shared_peer = bool(args.rust_kad_enabled and high_id_pool is not None)
+        if shared_peer:
+            used_ports.update(ports["ed2k_tcp"] + offset for offset in (8, 12, 14))
+            rust_ed2k_port = rust_kad_port = rust_upload_soak.free_lan_port_with_udp_offset(
+                rust_address, used_ports, udp_offset=0,
+            )
+        else:
+            rust_ed2k_port = choose_extra_port(args.lan_bind_addr, used_ports)
+            rust_kad_port = choose_extra_port(args.lan_bind_addr, used_ports, udp=True)
+        report["network"]["ports"].update(rust_ed2k=rust_ed2k_port, rust_kad=rust_kad_port)
+        rust_spec = local_kad.KadClientSpec(
+            index=2, profile_id=CLIENT_RUST.profile_id, nick=CLIENT_RUST.nick,
+            tcp_port=rust_ed2k_port, udp_port=rust_kad_port, rest_port=rust_rest_port,
+        )
 
         server_dir = paths.source_artifacts_dir / "ed2k-server"
         current_phase = "start_ed2k_server"
@@ -1777,6 +1787,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         report["checks"]["rust_connect"] = request_json(rust_base_url, "POST", "/api/v1/servers/operations/connect", args.api_key)
         report["checks"]["rust_ed2k_connected"] = wait_for_rust_ed2k_connected(rust_base_url, args.api_key, args.server_connect_timeout_seconds)
+        if shared_peer:
+            report["checks"]["shared_peer"] = rust_local_ed2k.shared_port_evidence(
+                report["checks"]["rust_ed2k_connected"], rust_address, rust_ed2k_port,
+            )
         report["checks"]["rust_shared_tree_publish"] = publish_rust_shared_tree(
             rust_base_url,
             args.api_key,

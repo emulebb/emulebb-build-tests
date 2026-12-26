@@ -45,6 +45,7 @@ from emule_test_harness import relayed_reask_diagnostic_evidence  # noqa: E402
 from emule_test_harness import relayed_reask_probe  # noqa: E402
 from emule_test_harness import rust_client  # noqa: E402
 from emule_test_harness import rust_local_ed2k  # noqa: E402
+from emule_test_harness import rust_upload_soak  # noqa: E402
 from emule_test_harness import rust_metadata  # noqa: E402
 from emule_test_harness import server_login_diagnostic_evidence  # noqa: E402
 from emule_test_harness import server_callback_diagnostic_evidence  # noqa: E402
@@ -1804,6 +1805,15 @@ def choose_server_port_block(lan_bind_addr: str, used: set[int]) -> int:
         used.update(block)
         return tcp_port
     raise RuntimeError("Could not allocate a complete local ED2K server port block.")
+
+
+def select_shared_identity_port(ports: dict[str, int], peer_address: str) -> None:
+    """Exercise both native transfer directions with a single Rust peer port."""
+    used = set(ports.values())
+    # Offset listeners belong to the eD2K server, not to either client.
+    used.update(ports["ed2k_tcp"] + offset for offset in (8, 12, 14))
+    shared = rust_upload_soak.free_lan_port_with_udp_offset(peer_address, used, udp_offset=0)
+    ports["client1_tcp"] = ports["client1_udp"] = shared
 
 
 def choose_distinct_ports(
@@ -4823,6 +4833,8 @@ def main(argv: list[str] | None = None) -> int:
             include_metadata_target=args.transfer_scenario == SERVER_UDP_METADATA,
             include_udp_source_target=udp_source_request_version is not None,
         )
+        if args.verify_native_identity:
+            select_shared_identity_port(ports, p2p_address)
         report["network"] = {
             "p2p_bind_interface_name": args.p2p_bind_interface_name,
             "p2p_bind_interface_address": p2p_address,
@@ -6008,6 +6020,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.server_connect_timeout_seconds,
             )
         )
+        if args.verify_native_identity:
+            report["checks"]["shared_peer"] = rust_local_ed2k.shared_port_evidence(
+                report["checks"]["client1_ed2k_connected"], p2p_address, ports["client1_tcp"],
+            )
         if args.verify_search_phrases:
             current_phase = "observe_phrase_searches"
             report["checks"]["phrase_searches"] = []

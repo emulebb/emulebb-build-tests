@@ -177,6 +177,7 @@ testpaths = [
     "test_rust_ed2k_server.py",
 ]
 "emule_test_harness/rust_local_ed2k.py" = [
+    "test_deterministic_two_client_transfer.py",
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_emulebb_rust_reask_cross_client.py",
     "test_local_parity_swarm_matrix.py",
@@ -189,6 +190,8 @@ testpaths = [
     "test_rust_rest_openapi_ci.py",
 ]
 "emule_test_harness/rust_upload_soak.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_parity_swarm_matrix.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_translation.py",

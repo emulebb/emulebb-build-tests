@@ -1416,6 +1416,24 @@ def test_duplicate_blocks_need_the_mfc_oracle_and_the_same_completed_part():
             module.validate_args(module.parse_args([*base, *extra]))
 
 
+def test_shared_identity_port_only_changes_the_rust_pair(monkeypatch) -> None:
+    module = load_suite_module()
+    ports = {
+        "ed2k_tcp": 23000, "ed2k_udp": 23004, "client1_tcp": 24572, "client1_udp": 32261,
+        "client2_tcp": 29565, "client2_udp": 33349, "client1_rest": 29878,
+    }
+    original = ports.copy()
+
+    def choose(host, used, *, udp_offset):
+        assert host == "192.0.2.37" and udp_offset == 0
+        assert used == set(original.values()) | {23008, 23012, 23014}
+        return 23346
+
+    monkeypatch.setattr(module.rust_upload_soak, "free_lan_port_with_udp_offset", choose)
+    module.select_shared_identity_port(ports, "192.0.2.37")
+    assert ports == {**original, "client1_tcp": 23346, "client1_udp": 23346}
+
+
 @pytest.mark.parametrize("peer", ["stock_emule", "amule"])
 def test_native_identity_requires_an_independent_fresh_peer(peer) -> None:
     module = load_suite_module()

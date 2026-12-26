@@ -255,6 +255,21 @@ def wait_for_rest_ready(
     )
 
 
+def shared_port_evidence(status: dict, address: str, port: int) -> dict:
+    """Require two real sockets and an independent HighID verdict in the isolated lane."""
+    network = status["network"]["diagnostics"]
+    expected = f"{address}:{port}"
+    endpoints = {item["role"]: item for item in network["endpoints"]}
+    if (status["stats"].get("ed2kHighId") is not True or network["ed2kServerVerdict"] != "high_id"
+            or network["readiness"] != "ready" or set(endpoints) != {"ed2k_peer_tcp", "kad_udp"}
+            or len(network["endpoints"]) != 2):
+        raise RuntimeError("The isolated shared-port lane requires HighID and both listeners")
+    if any(item["localAddress"] != expected or item["advertisedPort"] != port
+           or item["gatewayGrant"] is not None for item in endpoints.values()):
+        raise RuntimeError("Expected both direct peer transports at the selected shared endpoint")
+    return {"tcp": expected, "udp": expected, "ed2kHighId": True}
+
+
 def wait_for_ed2k_connected(base_url: str, api_key: str, timeout_seconds: float) -> dict[str, object]:
     """Waits until the Rust client reports an ED2K server connection."""
 
