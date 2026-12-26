@@ -818,9 +818,10 @@ def shared_withdrawal(*, method: str) -> dict[str, object]:
     if method == "file-move":
         receipt["movedToPath"] = "C:/campaign/withdrawn/client-udp-v4.bin"
     elif method == "shared-roots-cleared":
-        receipt["sharedDirectories"] = {
-            "request": {"roots": [], "confirmReplaceRoots": True},
-            "response": {"status": 200, "json": {"roots": []}},
+        receipt["libraryRoots"] = {"removed": ["6"]}
+        receipt["reloadResponse"] = {
+            "status": 202,
+            "json": {"reloadProgress": {"phase": "queued", "errorCode": None}},
         }
     else:
         raise ValueError(f"unsupported test withdrawal method: {method}")
@@ -833,6 +834,7 @@ def source_absence(requester: str) -> dict[str, object]:
         "fileHash": FILE_HASH.hex(),
         "sourceTcpEndpoint": endpoints["sourceTcp"],
         "sourceUserHash": endpoints["sourceHash"].hex(),
+        **({"downloadId": "1"} if requester == "rust" else {}),
         "verifiedAbsent": True,
     }
 
@@ -1368,7 +1370,7 @@ def immutable_file_not_found_campaign_report(
         return {key: value for key, value in client[field].items() if key != "ok"}
 
     report = {
-        "schema": "emulebb-build-tests.client-udp-file-not-found-campaign.v1",
+        "schema": "emulebb-build-tests.client-udp-file-not-found-campaign.v2",
         "suite": "emulebb-rust-reask-cross-client",
         "scenario": "file-not-found",
         "clientUdpVersion": 4,
@@ -2072,6 +2074,44 @@ def test_file_not_found_requires_exact_shared_withdrawal() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("invalid", [None, True, 1, "", "0", "-1", "01", "９", "9223372036854775808"])
+def test_file_not_found_requires_exact_rust_resource_ids(invalid: object) -> None:
+    rust = file_not_found_transition("rust")
+    mfc = file_not_found_transition("mfc")
+    rust.source_absence_receipt["downloadId"] = invalid
+    mfc.shared_withdrawal_receipt["libraryRoots"]["removed"] = [invalid]
+    report = evidence.build_client_udp_file_not_found_diagnostic_evidence(
+        file_hash=FILE_HASH, part_count=PART_COUNT, stock_record=STOCK_RECORD,
+        transitions=[rust, mfc],
+    )
+    assert not report["clients"]["rust"]["sourceAbsence"]["ok"]
+    assert not report["clients"]["mfc"]["sharedWithdrawal"]["ok"]
+    assert report["coverageClaims"]["eligibleCoverageIds"] == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("change", [
+    {"reloadResponse": {"status": 200, "json": {"ok": True}}},
+    {"reloadResponse": {"status": 202, "json": {}}},
+    {"reloadResponse": {"status": 202, "json": {"reloadProgress": {"errorCode": "failed"}}}},
+    {"libraryRoots": {"removed": []}},
+    {"libraryRoots": {"removed": ["1", "2"]}},
+    {"sharedDirectories": {}},
+    {"absentAfter": 1},
+])
+def test_file_not_found_rejects_incomplete_scan_evidence(change: dict) -> None:
+    mfc = file_not_found_transition("mfc")
+    mfc.shared_withdrawal_receipt.update(change)
+    report = evidence.build_client_udp_file_not_found_diagnostic_evidence(
+        file_hash=FILE_HASH, part_count=PART_COUNT, stock_record=STOCK_RECORD,
+        transitions=[file_not_found_transition("rust"), mfc],
+    )
+    assert not report["clients"]["mfc"]["sharedWithdrawal"]["ok"]
+    assert report["coverageClaims"]["eligibleCoverageIds"] == []
+
+
+
+@pytest.mark.unit
 def test_file_not_found_rejects_alternate_reply_opcode() -> None:
     original = file_not_found_transition("rust")
     records = copy.deepcopy(list(original.responder_records))
@@ -2721,6 +2761,71 @@ def test_immutable_file_not_found_campaign_builds_exact_catalog_registration(
             "verdict": "parity",
         }
     ]
+
+
+@pytest.mark.unit
+def test_file_not_found_registration_preserves_archived_v1_receipts(tmp_path: Path) -> None:
+    root, path, report = immutable_file_not_found_campaign_report(tmp_path)
+    report["schema"] = "emulebb-build-tests.client-udp-file-not-found-campaign.v1"
+    report["evidence"]["schema"] = "emulebb-build-tests.client-udp-file-not-found-diagnostics.v1"
+    clients = report["evidence"]["clients"]
+    checks = report["checks"]
+    for mfc in (clients["mfc"], checks["mfcRequesterRustResponder"]):
+        withdrawal = mfc["sharedWithdrawal"]
+        del withdrawal["libraryRoots"]
+        withdrawal["sharedDirectories"] = {
+            "request": {"roots": [], "confirmReplaceRoots": True},
+            "response": {"status": 200, "json": {"roots": []}},
+        }
+        withdrawal["reloadResponse"] = {"status": 200, "json": {"ok": True}}
+    for rust in (clients["rust"], checks["rustRequesterMfcResponder"]):
+        del rust["sourceAbsence"]["downloadId"]
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = registration.build_client_udp_registration(
+        path, scenario="file-not-found", output_root=root,
+    )
+    assert result["coverageEvidence"][0]["verdict"] == "parity"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("damage", [
+    "campaign", "diagnostics", "download", "missing", "extra", "root", "mixed", "status", "error",
+])
+def test_file_not_found_registration_revalidates_resource_contract(tmp_path: Path, damage: str) -> None:
+    root, path, report = immutable_file_not_found_campaign_report(tmp_path)
+    clients = report["evidence"]["clients"]
+    withdrawal = clients["mfc"]["sharedWithdrawal"]
+    absence = clients["rust"]["sourceAbsence"]
+    if damage == "campaign":
+        report["schema"] = report["schema"].replace(".v2", ".v1")
+    elif damage == "diagnostics":
+        report["evidence"]["schema"] = report["evidence"]["schema"].replace(".v2", ".v1")
+    elif damage == "download":
+        absence["downloadId"] = "00"
+    elif damage == "missing":
+        del absence["downloadId"]
+    elif damage == "extra":
+        clients["mfc"]["sourceAbsence"]["downloadId"] = "1"
+    elif damage == "root":
+        withdrawal["libraryRoots"]["removed"] = [6]
+    elif damage == "mixed":
+        withdrawal["sharedDirectories"] = {}
+    elif damage == "status":
+        withdrawal["reloadResponse"]["status"] = 200
+    elif damage == "error":
+        withdrawal["reloadResponse"]["json"]["reloadProgress"]["errorCode"] = "failed"
+    # Even matching raw receipts cannot authorize an invalid transition.
+    for name, requester in (("rustRequesterMfcResponder", "rust"), ("mfcRequesterRustResponder", "mfc")):
+        for field in ("sourceAbsence", "sharedWithdrawal"):
+            report["checks"][name][field] = {
+                k: v for k, v in clients[requester][field].items() if k != "ok"
+            }
+    path.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="evidence|campaign"):
+        registration.build_client_udp_registration(
+            path, scenario="file-not-found", output_root=root,
+        )
+
 
 
 @pytest.mark.unit

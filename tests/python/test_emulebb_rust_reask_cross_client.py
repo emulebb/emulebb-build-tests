@@ -809,7 +809,7 @@ def test_mfc_queue_identity_requires_exact_onqueue_highid_source() -> None:
 def test_upload_waiter_absence_checks_later_pages(monkeypatch, mfc):
     module = _load_module()
     calls = []
-    exact = {"id": "waiter", "requestedFileHash": FILE_HASH, "address": "127.0.0.20", "port": 4662}
+    exact = {("clientId" if mfc else "id"): "waiter", "requestedFileHash": FILE_HASH, "address": "127.0.0.20", "port": 4662}
     unrelated = dict(exact, port=4663)
     if mfc:
         exact["waitingQueue"] = True
@@ -847,14 +847,14 @@ def test_upload_waiter_identity_requires_exact_requester_and_file() -> None:
     rows = {
         "data": [
                 {
-                    "id": "wrong-port",
+                    "clientId": "wrong-port",
                     "address": "127.0.0.20",
                     "port": 4663,
                     "requestedFileHash": FILE_HASH,
                     "waitingQueue": True,
                 },
                 {
-                    "id": "exact-waiter",
+                    "clientId": "exact-waiter",
                     "address": "127.0.0.20",
                     "port": 4662,
                     "requestedFileHash": FILE_HASH.upper(),
@@ -868,7 +868,7 @@ def test_upload_waiter_identity_requires_exact_requester_and_file() -> None:
         file_hash=FILE_HASH,
         requester_tcp_endpoint="127.0.0.20:4662",
     ) == {
-        "id": "exact-waiter",
+        "clientId": "exact-waiter",
         "address": "127.0.0.20",
         "requestedFileHash": FILE_HASH,
         "waitingQueue": True,
@@ -884,9 +884,28 @@ def test_upload_waiter_recognizes_the_current_rust_page_contract(state) -> None:
     }
     args = dict(file_hash=FILE_HASH, requester_tcp_endpoint="198.51.100.20:4662")
     page = {"data": [row], "meta": {"nextCursor": None, "hasMore": False}}
-    assert bool(module.find_upload_waiter(page, **args)) == (state == "queued")
+    result = module.find_upload_waiter(page, **args)
+    if state == "queued":
+        assert result is not None and result["clientId"] == row["id"]
+    else:
+        assert result is None
     row["waitingQueue"] = False
     assert not module.find_upload_waiter(page, **args)
+
+
+@pytest.mark.parametrize("mfc", [True, False])
+def test_upload_waiter_missing_contract_identity_is_not_absence(mfc) -> None:
+    module = _load_module()
+    row = {"address": "198.51.100.20", "port": 4662, "requestedFileHash": FILE_HASH}
+    if mfc:
+        row.update(waitingQueue=True, id="wrong-resource")
+    else:
+        row.update(uploadState="queued", clientId="wrong-resource")
+    with pytest.raises(RuntimeError, match="waiter identity"):
+        module.find_upload_waiter(
+            [row], file_hash=FILE_HASH, requester_tcp_endpoint="198.51.100.20:4662"
+        )
+
 
 
 def test_upload_waiter_removal_requires_confirmed_absence(monkeypatch) -> None:
@@ -907,7 +926,7 @@ def test_upload_waiter_removal_requires_confirmed_absence(monkeypatch) -> None:
         lambda *_args, **_kwargs: {"data": {"items": [], "total": 0, "offset": 0}},
     )
     waiter = {
-        "id": "12345678-1234-4234-8234-123456789abc",
+        "clientId": "12345678-1234-4234-8234-123456789abc",
         "address": "127.0.0.20",
         "requestedFileHash": FILE_HASH,
         "waitingQueue": True,

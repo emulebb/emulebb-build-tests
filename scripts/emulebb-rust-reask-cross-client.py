@@ -102,7 +102,7 @@ SCENARIO_CAMPAIGN_SCHEMAS = {
     "clear": "emulebb-build-tests.client-udp-clear-campaign.v1",
     "encrypted": "emulebb-build-tests.client-udp-encrypted-campaign.v1",
     "queue-full": "emulebb-build-tests.client-udp-queue-full-campaign.v1",
-    "file-not-found": ("emulebb-build-tests.client-udp-file-not-found-campaign.v1"),
+    "file-not-found": udp_evidence.FILE_NOT_FOUND_CAMPAIGN_SCHEMA,
 }
 SCENARIO_REPLY_OPCODES = {
     "v1": udp_evidence.OP_REASKACK,
@@ -425,17 +425,23 @@ def find_upload_waiter(
         and str(row.get("requestedFileHash") or "").casefold() == normalized_hash
         # MFC exposes a membership flag. The paginated Rust endpoint
         # uses the transfer state and never emits that MFC field.
-        and (row["waitingQueue"] is True if "waitingQueue" in row else row.get("uploadState") == "queued")
-        and isinstance(row.get("id"), str)
-        and bool(str(row["id"]).strip())
+        and (
+            row["waitingQueue"] is True
+            if "waitingQueue" in row else row.get("uploadState") == "queued"
+        )
     ]
     if len(matches) > 1:
         raise RuntimeError("multiple exact upload waiters matched the requester")
     if not matches:
         return None
     waiter = matches[0]
+    # Preserve the evidence contract while using the responder's own REST key.
+    # A malformed matching row must never be accepted as proof of absence.
+    client_id = waiter.get("clientId" if "waitingQueue" in waiter else "id")
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise RuntimeError("matching upload waiter identity is missing")
     return {
-        "id": waiter["id"],
+        "clientId": client_id,
         "address": requester_host,
         "requestedFileHash": normalized_hash,
         "waitingQueue": True,
@@ -547,7 +553,7 @@ def remove_upload_waiter(
     requester_tcp_endpoint: str,
     timeout: float,
 ) -> dict[str, object]:
-    client_id = str(waiter.get("id") or "")
+    client_id = str(waiter.get("clientId") or "")
     if not client_id:
         raise RuntimeError("upload waiter id is missing")
     response = dtt.retry_rest_request(

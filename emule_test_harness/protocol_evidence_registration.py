@@ -5196,6 +5196,7 @@ def _validate_client_udp_file_not_found_client(
     client_id: str,
     value: Any,
     *,
+    current: bool,
     file_hash: str,
     part_count: int,
 ) -> dict[str, Any]:
@@ -5285,6 +5286,16 @@ def _validate_client_udp_file_not_found_client(
                 f"evidence.clients.{client_id} shared withdrawal paths are invalid"
             )
         method_receipt = {"movedToPath": moved_to_path}
+    elif current:
+        roots = _object(withdrawal.get("libraryRoots"), "evidence.sharedWithdrawal.libraryRoots")
+        removed = roots.get("removed")
+        if (
+            not isinstance(removed, list)
+            or len(removed) != 1
+            or not client_udp_diagnostic_evidence.is_rust_resource_id(removed[0])
+        ):
+            raise ValueError("evidence.sharedWithdrawal must identify one removed library root")
+        method_receipt = {"libraryRoots": {"removed": removed}}
     else:
         shared_directories = _object(
             withdrawal.get("sharedDirectories"),
@@ -5323,13 +5334,21 @@ def _validate_client_udp_file_not_found_client(
         raise ValueError(
             f"evidence.clients.{client_id} reload response JSON is invalid"
         )
+    async_scan = current and responder == "rust"
+    if async_scan:
+        progress = _object(
+            _object(reload_json, "evidence.reloadResponse.json").get("reloadProgress"),
+            "evidence.reloadResponse.reloadProgress",
+        )
+        if "errorCode" not in progress or progress["errorCode"] is not None:
+            raise ValueError("evidence.sharedWithdrawal lacks a clean scan acknowledgement")
     withdrawal_receipt = {
         "fileHash": file_hash,
         "method": method,
         "fixturePath": fixture_path,
         **method_receipt,
         "presentBefore": True,
-        "reloadResponse": {"status": 200, "json": reload_json},
+        "reloadResponse": {"status": 202 if async_scan else 200, "json": reload_json},
         "absentAfter": True,
     }
     _require_exact_value(
@@ -5344,6 +5363,12 @@ def _validate_client_udp_file_not_found_client(
         "sourceUserHash": source_user_hash,
         "verifiedAbsent": True,
     }
+    if current and client_id == "rust":
+        absence = _object(client.get("sourceAbsence"), "evidence.clients.rust.sourceAbsence")
+        job_id = absence.get("downloadId")
+        if not client_udp_diagnostic_evidence.is_rust_resource_id(job_id):
+            raise ValueError("evidence.clients.rust.sourceAbsence has an invalid downloadId")
+        source_absence_receipt["downloadId"] = job_id
     _require_exact_value(
         client.get("sourceAbsence"),
         {"ok": True, **source_absence_receipt},
@@ -6484,9 +6509,15 @@ def _build_client_udp_file_not_found_registration(
 
     report = _json_object_file(resolved_report, "client-UDP campaign report")
     coverage_id = client_udp_diagnostic_evidence.FILE_NOT_FOUND_COVERAGE_ID
+    # Historical receipts used synchronous shared-directory replacement
+    # and hash-addressed downloads. Never mix evidence across API generations.
+    current = report.get("schema") == client_udp_diagnostic_evidence.FILE_NOT_FOUND_CAMPAIGN_SCHEMA
+    diagnostics_schema = (
+        client_udp_diagnostic_evidence.FILE_NOT_FOUND_SCHEMA
+        if current else "emulebb-build-tests.client-udp-file-not-found-diagnostics.v1"
+    )
     if (
-        report.get("schema")
-        != "emulebb-build-tests.client-udp-file-not-found-campaign.v1"
+        (not current and report.get("schema") != "emulebb-build-tests.client-udp-file-not-found-campaign.v1")
         or report.get("suite") != CLIENT_UDP_SUITE
         or report.get("scenario") != "file-not-found"
         or report.get("clientUdpVersion") != 4
@@ -6516,7 +6547,7 @@ def _build_client_udp_file_not_found_registration(
 
     evidence = _object(report.get("evidence"), "evidence")
     if (
-        evidence.get("schema") != client_udp_diagnostic_evidence.FILE_NOT_FOUND_SCHEMA
+        evidence.get("schema") != diagnostics_schema
         or evidence.get("ok") is not True
         or evidence.get("failures") != []
         or evidence.get("partCount") != part_count
@@ -6558,6 +6589,7 @@ def _build_client_udp_file_not_found_registration(
         client_id: _validate_client_udp_file_not_found_client(
             client_id,
             clients[client_id],
+            current=current,
             file_hash=file_hash,
             part_count=part_count,
         )

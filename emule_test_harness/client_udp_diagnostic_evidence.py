@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
@@ -22,7 +23,8 @@ ENCRYPTED_RAW_EVIDENCE_SCHEMA = (
     "emulebb-build-tests.client-udp-encrypted-raw-evidence.v1"
 )
 QUEUE_FULL_SCHEMA = "emulebb-build-tests.client-udp-queue-full-diagnostics.v1"
-FILE_NOT_FOUND_SCHEMA = "emulebb-build-tests.client-udp-file-not-found-diagnostics.v1"
+FILE_NOT_FOUND_SCHEMA = "emulebb-build-tests.client-udp-file-not-found-diagnostics.v2"
+FILE_NOT_FOUND_CAMPAIGN_SCHEMA = "emulebb-build-tests.client-udp-file-not-found-campaign.v2"
 DIAGNOSTIC_SCHEMA = "diag_event_v2"
 COVERAGE_ID = "client-udp.v4"
 V1_COVERAGE_ID = "client-udp.v1"
@@ -570,9 +572,20 @@ def _queue_pressure_evidence(
     }
 
 
+def is_rust_resource_id(value: object) -> bool:
+    """Recognize a canonical positive decimal i64 in an immutable receipt."""
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
+        and int(value) <= 9223372036854775807
+    )
+
+
+
 def _shared_withdrawal_evidence(
     value: object,
     *,
+    requester: str,
     file_hash: str,
 ) -> dict[str, Any]:
     receipt = value if isinstance(value, dict) else {}
@@ -584,7 +597,7 @@ def _shared_withdrawal_evidence(
         else {}
     )
     method_evidence: dict[str, Any]
-    if method == "file-move":
+    if requester == "rust" and method == "file-move":
         moved_to_path = receipt.get("movedToPath")
         method_ok = bool(
             isinstance(fixture_path, str)
@@ -592,41 +605,29 @@ def _shared_withdrawal_evidence(
             and isinstance(moved_to_path, str)
             and moved_to_path.strip()
             and fixture_path.casefold() != moved_to_path.casefold()
+            and reload_response.get("status") == 200
         )
         method_evidence = {"movedToPath": moved_to_path}
-    elif method == "shared-roots-cleared":
-        shared_directories = (
-            receipt.get("sharedDirectories")
-            if isinstance(receipt.get("sharedDirectories"), dict)
-            else {}
-        )
-        request = (
-            shared_directories.get("request")
-            if isinstance(shared_directories.get("request"), dict)
-            else {}
-        )
-        response = (
-            shared_directories.get("response")
-            if isinstance(shared_directories.get("response"), dict)
-            else {}
-        )
-        response_json = response.get("json")
+    elif requester == "mfc" and method == "shared-roots-cleared":
+        # The fixture owns one explicit root. The scan is asynchronous, so
+        # acceptance alone never substitutes for the subsequent absence check.
+        roots = receipt.get("libraryRoots")
+        removed = roots.get("removed") if isinstance(roots, dict) else None
+        body = reload_response.get("json")
+        progress = body.get("reloadProgress") if isinstance(body, dict) else None
         method_ok = bool(
             isinstance(fixture_path, str)
             and fixture_path.strip()
-            and request == {"roots": [], "confirmReplaceRoots": True}
-            and response.get("status") == 200
-            and (response_json is None or isinstance(response_json, dict))
+            and isinstance(removed, list)
+            and len(removed) == 1
+            and is_rust_resource_id(removed[0])
+            and roots == {"removed": removed}
+            and reload_response.get("status") == 202
+            and isinstance(progress, dict)
+            and "errorCode" in progress
+            and progress["errorCode"] is None
         )
-        method_evidence = {
-            "sharedDirectories": {
-                "request": request or None,
-                "response": {
-                    "status": response.get("status"),
-                    "json": response_json,
-                },
-            }
-        }
+        method_evidence = {"libraryRoots": roots}
     else:
         method_ok = False
         method_evidence = {}
@@ -635,7 +636,12 @@ def _shared_withdrawal_evidence(
             receipt.get("fileHash") == file_hash
             and method_ok
             and receipt.get("presentBefore") is True
-            and reload_response.get("status") == 200
+            and set(receipt) == {
+                "fileHash", "method", "fixturePath", *method_evidence,
+                "presentBefore", "reloadResponse", "absentAfter",
+            }
+            and set(reload_response) == {"status", "json"}
+            and type(reload_response["status"]) is int
             and receipt.get("absentAfter") is True
         ),
         "fileHash": receipt.get("fileHash"),
@@ -652,21 +658,26 @@ def _shared_withdrawal_evidence(
 def _source_absence_evidence(
     value: object,
     *,
+    requester: str,
     file_hash: str,
     source_tcp_endpoint: str,
     source_user_hash: str,
 ) -> dict[str, Any]:
     receipt = value if isinstance(value, dict) else {}
+    identity = {"downloadId": receipt.get("downloadId")} if requester == "rust" else {}
     return {
         "ok": bool(
-            receipt
-            == {
+            (requester == "mfc" or is_rust_resource_id(identity.get("downloadId")))
+            and receipt.get("verifiedAbsent") is True
+            and receipt == {
+                **identity,
                 "fileHash": file_hash,
                 "sourceTcpEndpoint": source_tcp_endpoint,
                 "sourceUserHash": source_user_hash,
                 "verifiedAbsent": True,
             }
         ),
+        **identity,
         "fileHash": receipt.get("fileHash"),
         "sourceTcpEndpoint": receipt.get("sourceTcpEndpoint"),
         "sourceUserHash": receipt.get("sourceUserHash"),
@@ -1571,10 +1582,12 @@ def _file_not_found_transition_evidence(
     )
     withdrawal = _shared_withdrawal_evidence(
         transition.shared_withdrawal_receipt,
+        requester=transition.requester,
         file_hash=file_hash,
     )
     source_absence = _source_absence_evidence(
         transition.source_absence_receipt,
+        requester=transition.requester,
         file_hash=file_hash,
         source_tcp_endpoint=transition.source_tcp_endpoint,
         source_user_hash=source_hash,
