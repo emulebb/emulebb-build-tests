@@ -234,7 +234,7 @@ def _snapshot_profile_database(adb, source, target):
 
 
 def smoke_schema_149_upgrade(adb, identity, output):
-    """Recreate the preceding schema in the stopped, disposable debug app."""
+    """Recreate schema 149 in the stopped, disposable debug app."""
     bootstrap = _profile_bytes(adb, PROFILE_SETTINGS)
     if bootstrap.count(b"0.0.0.0:20017") != 1:
         raise RuntimeError("The debug app did not save the expected listener")
@@ -245,7 +245,7 @@ def smoke_schema_149_upgrade(adb, identity, output):
         candidate = Path(directory) / RUST_PROFILE_METADATA_FILE
         _snapshot_profile_database(adb, PROFILE_DATABASE, candidate)
         with closing(sqlite3.connect(candidate)) as database:
-            if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (150,):
+            if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (152,):
                 raise RuntimeError("Refresh the Android schema fixture for the selected build")
             database.execute("PRAGMA journal_mode=DELETE")
             database.executescript(
@@ -270,13 +270,13 @@ def smoke_schema_149_upgrade(adb, identity, output):
         raise RuntimeError("Android Start did not apply the requested listener after upgrading")
     with tempfile.TemporaryDirectory(prefix="android-upgrade-proof-", dir=output) as directory:
         for filename, expected in ((f"{backups[0]}/{RUST_PROFILE_METADATA_FILE}", 149),
-                                   (PROFILE_DATABASE, 150)):
+                                   (PROFILE_DATABASE, 152)):
             snapshot = Path(directory) / f"schema-{expected}.sqlite"
             _snapshot_profile_database(adb, filename, snapshot)
             with closing(sqlite3.connect(snapshot)) as database:
                 if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (expected,):
                     raise RuntimeError("Android source backup or destination had the wrong schema")
-    return {"sourceSchema": 149, "targetSchema": 150,
+    return {"sourceSchema": 149, "targetSchema": 152,
             "sourceBootstrapPreserved": True, "newBootstrapApplied": True}
 
 
