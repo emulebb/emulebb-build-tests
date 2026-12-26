@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracle_client  # noqa: E402
 from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
 from emule_test_harness import native_kad_interop, native_kad_network, native_kad_promotion, native_kad_rendezvous  # noqa: E402
+from emule_test_harness import native_kad_serving  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
 from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noqa: E402
@@ -93,7 +94,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-contacts-per-emule-client", type=int, default=DEFAULT_MIN_CONTACTS_PER_EMULE_CLIENT)
     native = parser.add_mutually_exclusive_group()
     native.add_argument("--native-firewall-case", choices=(
-        "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy", "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "correlation",
+        "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy",
+        "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "correlation",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
     native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
@@ -349,7 +351,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     recovery = args.native_firewall_case == "recovery"
     translated = args.native_firewall_case == "translation"
     promotion = args.native_firewall_case == "buddy-promotion"
-    intermediary = promotion or args.native_firewall_case == "buddy-rendezvous"
+    serving = args.native_firewall_case == "buddy-serving"
+    intermediary = promotion or serving or args.native_firewall_case == "buddy-rendezvous"
     if args.native_firewall_case == "buddy-rotation":
         offers = RotationOffers()
     elif args.native_firewall_case == "buddy" or recovery:
@@ -423,7 +426,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         for suffix in range(2, 32):
             reporter_options = {
                 "route_referrals": referrals, "node_only_referrals": True,
-                "nodes_contacts": known_contacts, "reported_udp_port": None if verify else external_port,
+                "nodes_contacts": known_contacts, "reported_udp_port": None if verify or serving else external_port,
             }
             if correlation:
                 reporter = CorrelationPeer(
@@ -461,12 +464,16 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         server = owned.enter_context(socket.create_server((bind, 0)))
         server.settimeout(15)
         server_port = server.getsockname()[1]
+        # Probe both transport namespaces before reserving a shared static listener.
+        proposed = dtt.rust_upload_soak.free_lan_port_with_udp_offset(
+            bind, {external_port, server_port}, udp_offset=0,
+        ) if serving else 0
         with (
             socket.create_server((rest_host, 0)) as rest_listener,
-            socket.create_server((bind, 0)) as tcp_listener,
+            socket.create_server((bind, proposed)) as tcp_listener,
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_listener,
         ):
-            udp_listener.bind((bind, 0))
+            udp_listener.bind((bind, proposed))
             rest_port = rest_listener.getsockname()[1]
             tcp_port = tcp_listener.getsockname()[1]
             udp_port = udp_listener.getsockname()[1]
@@ -494,6 +501,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 "network.p2p.bindIp": bind,
                 "network.p2p.tcpPort": tcp_port,
                 "network.p2p.udpPort": udp_port,
+                **({"network.connections.maxConnections": native_kad_serving.CONNECTIONS} if serving else {}),
                 "security.obfuscationEnabled": correlation is not None or native_proof.get("ed2kObfuscation", False),
             },
         )
@@ -528,6 +536,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
             raise RuntimeError("Local witness did not receive a plaintext eD2K login")
         login = ed2k_wire.decode_login_request(payload)
+        if serving and (login["tcp_port"] != tcp_port or tcp_port != udp_port):
+            raise RuntimeError("Shared Buddy listener and eD2K login ports differ")
         if intermediary:
             identity = native_kad_interop.NativeKadPeer(
                 bind, tcp_port, udp_port, relay.node_id, bytes.fromhex(login["user_hash"]),
@@ -598,6 +608,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 and f"sent OP_FWCHECKUDPREQ to firewall-check helper {native_helper.tcp}" in log
             ):
                 return "independent-keyed"
+            if serving and "Kad UDP firewall check completed from" in log and "external_udp_port=0" in log:
+                return "open-shared"
             if firewall_case == "disconnect" and "Kad UDP firewall check: firewalled" in log:
                 return "firewalled"
             if firewall_case == "keyed-probe" and log.count("Kad UDP firewall check completed from") >= 2:
@@ -636,15 +648,16 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         for row in accepted:
             if row.get("priorUdpPackets", 0) or row["firewallRequestDetails"] != [{
                 "internalPort": udp_port,
-                "externalPort": external_port,
+                "externalPort": 0 if serving else external_port,
                 "senderKeyPresent": True,
                 "priorUdp": False,
             }]:
                 raise RuntimeError("Native tester saw a biased request or unexpected UDP port or key")
             if firewall_case == "disconnect" and row.get("closedAfterRequest") != 1:
                 raise RuntimeError("Closed verdict lacked a post-request helper disconnect")
-            if firewall_case == "keyed-probe" and row.get("keyedUdpProbeReplies") != 2:
-                raise RuntimeError("Open verdict lacked keyed external and internal probes")
+            expected_probes = 1 if serving else 2
+            if firewall_case == "keyed-probe" and row.get("keyedUdpProbeReplies") != expected_probes:
+                raise RuntimeError("Open verdict lacked a keyed probe for each distinct port")
         report = {
             "sourceRevision": runtime["source"]["revision"],
             "executableSha256": dtt.file_sha256(executable),
@@ -660,7 +673,11 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             if assigned_id < ed2k_wire.LOW_ID_CEILING:
                 raise RuntimeError("A reachable intermediary needs a local HighID")
             report["tcpChecks"] = native_kad_rendezvous.require_eligible(reporters, base, args.api_key)
-            if promotion:
+            if serving:
+                report["serving"] = native_kad_serving.run(
+                    dtt=dtt, lab=lab, relay=identity, base=base, key=args.api_key, process=process,
+                )
+            elif promotion:
                 report["promotion"] = native_kad_promotion.observe(
                     dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
                     rust_repo=rust_repo, exe=executable,
