@@ -1,28 +1,19 @@
-"""Local MFC-vs-rust parity swarm on distinct LAN IPs (throw-away, no live wire).
+"""Local MFC/Rust parity on separate host-only peer addresses.
 
-Brings up a local ed2k_server server plus N eMuleBB-MFC (emulebb-main diagnostics
-build) and N eMuleBB-Rust (diagnostics build) clients, each on its OWN secondary
-LAN IP with distinct P2P + REST ports, all bound to the physical LAN interface
-that holds X_LOCAL_IP (never loopback). Every client is a distinct source IP so
-the server/uploader apply real per-IP slot caps, source dedup, and anti-abuse --
-the prerequisite for exercising genuine queuing / multi-source / anti-flood
-combinations. This module owns bring-up + a connected-roster report; the matrix
-cells (queuing, AICH, obfuscation x compression, failures) build on the roster.
-
-Run under an ELEVATED shell (secondary-IP aliasing needs admin). Reuses the
-proven single-client primitives from deterministic-two-client-transfer,
-emule-live-profile-common, ed2k_server, and rust_client.
+Use the managed upstream eD2K server and the diagnostics stage associated with
+this checkout. Each client has its own profile, address and ports. Transfers
+require delivered bytes, while the queue cell checks the uploader's current
+process diagnostics. Run elevated for temporary Windows test addresses.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
-import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,7 +25,9 @@ from emule_test_harness import converged_live_wire  # noqa: E402
 from emule_test_harness import ed2k_server as ed2k_harness  # noqa: E402
 from emule_test_harness import rust_client  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
-from emule_test_harness.multi_client import resolve_manifest_repo  # noqa: E402
+from emule_test_harness import rust_local_ed2k, rust_upload_soak  # noqa: E402
+from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
+from emule_test_harness.workspace_layout import resolve_selected_workspace_repo  # noqa: E402
 from emule_test_harness.script_modules import load_script_module  # noqa: E402
 
 harness_cli_common = load_script_module("harness_cli_common", "harness-cli-common.py")
@@ -140,9 +133,10 @@ class SwarmClient:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lan-bind-addr", required=True, help="X_LOCAL_IP: server + IP-pool interface.")
+    parser.add_argument("--app-root")
+    parser.add_argument("--lan-bind-addr", required=True, help="X_LOCAL_IP for the managed server control endpoint.")
     parser.add_argument("--app-exe", required=True, help="Path to emulebb-diagnostics.exe (MFC diagnostics build).")
-    parser.add_argument("--rust-exe", help="Path to emulebb-rust-diagnostics.exe (defaults under the output root).")
+    parser.add_argument("--rust-exe", help="Assert the path of the selected Rust diagnostics stage.")
     parser.add_argument("--profile-seed-dir")
     parser.add_argument("--artifacts-dir")
     parser.add_argument("--keep-artifacts", action="store_true")
@@ -159,32 +153,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--crypt", choices=["on", "off"], default="on", help="Protocol obfuscation for all clients at launch (on=RC4 obfuscated, off=clear).")
     parser.add_argument("--queue-slot-cap", type=int, default=2, help="Uploader upload-slot cap for the queuing cell.")
     parser.add_argument("--transfer-timeout-seconds", type=float, default=600.0)
-    parser.add_argument("--keep-up", action="store_true", help="Leave the swarm running (skip teardown) for manual driving.")
+    parser.add_argument("--keep-up", action="store_true", help="Keep the swarm running for manual checks until Ctrl-C.")
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    total = args.mfc_count + args.rust_count
+    if min(args.mfc_count, args.rust_count) < 0 or total < (2 if args.cell else 1):
+        parser.error("Expected a nonempty roster and at least two clients for a matrix cell")
+    if args.cell and "queuing" in args.cell and not 1 <= args.queue_slot_cap < total - 1:
+        parser.error("Queuing requires a positive slot cap below the number of downloaders")
+    if args.fixture_size_bytes <= 0 or args.transfer_timeout_seconds <= 0:
+        parser.error("Expected a positive fixture size and transfer timeout")
+    if not 1 <= args.ip_first_octet4 <= dtt.RELAYED_REASK_HIGH_ID_LAST_OCTET4 - total + 1:
+        parser.error("Insufficient isolated test addresses for this roster")
+    return args
 
 
-def default_rust_exe() -> Path:
-    root = Path(os.environ["EMULEBB_WORKSPACE_OUTPUT_ROOT"])
-    return root / "tools" / "emulebb-rust" / "bin" / "emulebb-rust-diagnostics.exe"
+def selected_rust_runtime(override: str | None) -> tuple[Path, Path, dict]:
+    """Require the diagnostic binary belonging to this selected checkout."""
+    source = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
+    executable, identity = rust_client.resolve_diagnostics_executable(source, get_workspace_output_root())
+    if override and executable.resolve() != Path(override).resolve():
+        raise RuntimeError("--rust-exe differs from the selected diagnostics stage")
+    provenance = {
+        "source": str(source), "path": str(executable), "sha256": dtt.file_sha256(executable),
+    }
+    if identity is not None:
+        provenance.update(sourceRevision=identity["source"]["revision"], receipt=identity["receipt"])
+    return source, executable, provenance
 
 
-def stop_client(client: "SwarmClient") -> None:
-    """Kills a launched client. rust is a Popen; the MFC GUI is a pywinauto
-    Application whose whole process tree must be taskkill'd by PID (stop_process_tree
-    only understands Popen, so the GUI would otherwise leak and hold its ports)."""
-
-    proc = client.process
-    if proc is None:
+def stop_client(client: SwarmClient, shutdowns: dict[str, object]) -> None:
+    if client.process is None:
         return
-    if client.kind == "rust":
-        rust_client.stop_process_tree(proc)
-        return
-    pid = getattr(proc, "process", None)  # pywinauto Application.process == PID
-    if isinstance(pid, int):
-        import subprocess as _sp
-        _sp.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
+    if client.kind == "mfc":
+        live_common.close_app_cleanly(client.process)
+        shutdowns[client.name] = {"method": "close"}
+    elif client.connected:
+        try:
+            _, code = rust_client.shutdown_via_rest(
+                client.process, client.base_url, client.api_key, request_json=rust_local_ed2k.request_json,
+            )
+            shutdowns[client.name] = {"method": "rest", "returnCode": code}
+        except BaseException:
+            rust_client.stop_process_tree(client.process)
+            raise
+    else:
+        rust_client.stop_process_tree(client.process)
 
 
 def launch_mfc(client: SwarmClient, *, app_exe: Path, seed_dir: Path, artifacts: Path, server_ip: str, ed2k_port: int, timeout: float, crypt: bool = True) -> None:
@@ -220,7 +235,7 @@ def launch_mfc(client: SwarmClient, *, app_exe: Path, seed_dir: Path, artifacts:
     client.connected = True  # add_and_connect_server blocks until connected
 
 
-def launch_rust(client: SwarmClient, *, rust_exe: Path, rust_repo: Path, artifacts: Path, server_ip: str, ed2k_port: int, kad_port: int, timeout: float, base_upload_slots: int | None = None, crypt: bool = True) -> None:
+def launch_rust(client: SwarmClient, *, rust_exe: Path, rust_repo: Path, artifacts: Path, server_ip: str, ed2k_port: int, timeout: float, base_upload_slots: int | None = None, crypt: bool = True) -> None:
     profile_dir = artifacts / f"{client.name}-profile"
     log_dir = artifacts / f"{client.name}-packet-dump"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -233,10 +248,13 @@ def launch_rust(client: SwarmClient, *, rust_exe: Path, rust_repo: Path, artifac
         rest_port=client.rest_port,
         api_key=client.api_key,
         server_endpoint=f'{server_ip}:{ed2k_port}',
+        local_only_discovery=True,
         settings={
             'network.p2p.bindIp': client.ip,
+            'network.kadEnabled': False,
+            'network.nickname': f'swarm-{client.name}',
             'network.p2p.tcpPort': client.tcp_port,
-            'network.p2p.udpPort': kad_port,
+            'network.p2p.udpPort': client.udp_port,
             'security.obfuscationEnabled': crypt,
             **({'transfers.upload.baseSlots': base_upload_slots, 'transfers.upload.elasticPercent': 0}
                if base_upload_slots is not None else {}),
@@ -244,48 +262,20 @@ def launch_rust(client: SwarmClient, *, rust_exe: Path, rust_repo: Path, artifac
             'network.servers.reconnectIntervalSeconds': 60,
         },
     )
-    os.environ["EMULEBB_RUST_LOG_DIR"] = str(log_dir)
-    client.process = rust_client.start_rust_client_executable(rust_exe, profile_dir, artifacts / f"{client.name}.out")
-    dtt.rest_smoke.wait_for_rest_ready(client.base_url, client.api_key, timeout)
-    request_json(client.base_url, "POST", "/api/v1/servers/operations/connect", client.api_key)
-    deadline = time.monotonic() + timeout
-    last_servers: dict = {}
-    while time.monotonic() < deadline:
-        last_servers = request_json(client.base_url, "GET", "/api/v1/servers", client.api_key)
-        data = last_servers.get("data") if isinstance(last_servers.get("data"), dict) else last_servers
-        items = data.get("items") if isinstance(data, dict) else None
-        item = next((s for s in items if isinstance(s, dict) and s.get("connected")), None) if isinstance(items, list) else None
-        if item is not None:
-            client.connected = True
-            # ed2k_server grants a HighID unless the UDP callback fails; the rust log
-            # reports it, but the servers row does not -- read HighID from stats.
-            try:
-                st = request_json(client.base_url, "GET", "/api/v1/status", client.api_key)
-                stats = (st.get("data") or {}).get("stats") if isinstance(st.get("data"), dict) else None
-                client.high_id = bool(stats.get("ed2kHighId")) if isinstance(stats, dict) and "ed2kHighId" in stats else None
-            except Exception:  # noqa: BLE001
-                client.high_id = None
-            return
-        time.sleep(2.0)
-    raise RuntimeError(
-        f"rust client {client.name} did not connect to the local server in {timeout}s; "
-        f"servers = {json.dumps(last_servers)[:600]}"
+    out = artifacts / f"{client.name}.out"
+    client.process = rust_client.start_rust_client_executable(
+        rust_exe, profile_dir, out, env=rust_client.local_packet_diagnostics_env(log_dir)
     )
+    rust_local_ed2k.wait_for_rest_ready(client.base_url, client.process, out, client.api_key, timeout)
+    cross_client.request_json(client.base_url, "POST", "/api/v1/servers/operations/connect", client.api_key)
+    status = rust_local_ed2k.wait_for_ed2k_connected(client.base_url, client.api_key, timeout)
+    client.connected = True
+    client.high_id = status["stats"].get("ed2kHighId")
 
 
 def set_max_upload_slots(client: SwarmClient, slots: int) -> None:
-    """Caps a client's concurrent upload slots over REST (the queuing lever).
-
-    rust: PATCH /api/v1/preferences maxUploadSlots. MFC: same REST contract
-    (preference_schema maps maxUploadSlots -> MaxUploadClientsAllowed). A low cap
-    with more concurrent downloaders than slots forces a real upload queue ->
-    OP_QUEUERANKING + OP_OUTOFPARTREQS + slot recycle.
-    """
-
-    try:
-        request_json(client.base_url, "PATCH", "/api/v1/preferences", client.api_key, {"maxUploadSlots": slots})
-    except (urllib.error.URLError, TimeoutError) as exc:  # noqa: PERF203
-        print(f"[swarm] WARN could not set maxUploadSlots on {client.name}: {exc}", flush=True)
+    """Require the MFC preferences update before measuring contention."""
+    request_json(client.base_url, "PATCH", "/api/v1/preferences", client.api_key, {"maxUploadSlots": slots})
 
 
 def write_compressible(path: Path, size: int) -> str:
@@ -314,72 +304,76 @@ def write_compressible(path: Path, size: int) -> str:
     return digest.hexdigest()
 
 
-def share_fixture(uploader: SwarmClient, *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, timeout: float, compressible: bool = False) -> dict:
+def share_fixture(uploader: SwarmClient, *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, timeout: float, cell_id: str, compressible: bool = False) -> dict:
     """Publishes one fixture on the uploader and returns its ed2k link + hash + sha256."""
 
-    share_root = artifacts / f"{uploader.name}-share"
-    share_root.mkdir(parents=True, exist_ok=True)
+    # Distinct bytes prevent a previous cell's completed job satisfying the next one.
+    name = f"swarm-{uploader.name}-{cell_id}.bin"
+    share_root = artifacts / f"{uploader.name}-{cell_id}-share"
+    fixture = share_root / name
+    sha256 = (write_compressible(fixture, size) if compressible else
+              dtt.write_fixture_file(fixture, size, seed=int.from_bytes(name.encode(), "little")))
     if uploader.kind == "rust":
-        info = cross_client.write_rust_shared_tree_fixture(share_root, size)
-        # Overwrite with compressible content BEFORE publish (rust hashes on
-        # publish/reload, so the served bytes + hash stay consistent).
-        sha256 = write_compressible(Path(str(info["path"])), size) if compressible else str(info["sha256"])
-        cross_client.publish_rust_shared_tree(
-            uploader.base_url, api_key, root=Path(str(info["root"])), file_name=str(info["name"]), timeout_seconds=timeout
+        published = cross_client.publish_rust_shared_tree(
+            uploader.base_url, api_key, root=share_root, file_name=name, timeout_seconds=timeout
         )
-        row = cross_client.wait_for_rust_shared_file(uploader.base_url, api_key, file_name=str(info["name"]), timeout_seconds=timeout)
-        link = str(row["matched"]["ed2kLink"])
+        link = str(published["sharedFiles"]["matched"]["ed2kLink"])
     else:
-        name = f"swarm-fixture-{uploader.name}.bin"
-        fixture = share_root / name
-        sha256 = write_compressible(fixture, size) if compressible else dtt.write_fixture_file(fixture, size)
         dtt.add_emule_shared_file(uploader.base_url, api_key, fixture)
         dtt.reload_emule_shared_files(uploader.base_url, api_key)
         link = str(dtt.wait_for_emule_shared_file_link(uploader.base_url, api_key, file_name=name, timeout_seconds=timeout)["link"])
     link_info = dtt.parse_ed2k_file_link(link)
     file_hash = str(link_info["hash"])
+    if int(link_info["size"]) != size:
+        raise RuntimeError("Shared link size differs from the selected fixture")
     ed2k_harness.wait_for_server_file(server, file_hash, file_size=int(link_info["size"]), timeout_seconds=timeout)
     return {"link": link, "hash": file_hash, "size": int(link_info["size"]), "name": str(link_info["name"]), "sha256": sha256}
 
 
-def download_and_verify(downloader: SwarmClient, share: dict, *, api_key: str, timeout: float) -> dict:
-    """Starts + verifies one download of ``share`` on ``downloader`` (SHA256-checked)."""
+def admit_download(client: SwarmClient, share: dict, api_key: str) -> str | None:
+    args = client.base_url, api_key, share["link"], share["hash"]
+    if client.kind == "rust":
+        return dtt.add_download(*args)["jobId"]
+    dtt.add_transfer(*args)
+    return None
 
-    dtt.add_transfer(downloader.base_url, api_key, share["link"], share["hash"])
+
+def download_and_verify(downloader: SwarmClient, share: dict, *, api_key: str, timeout: float) -> dict:
+    """Require the exact Rust job and delivered file, or the MFC incoming file."""
+    job_id = admit_download(downloader, share, api_key)
     if downloader.kind == "rust":
-        cross_client.wait_for_rust_transfer_completed(
-            downloader.base_url, api_key, share["hash"], downloader.runtime_dir,
+        result = cross_client.wait_for_rust_download_completed(
+            downloader.base_url, api_key, job_id, share["hash"],
             expected_size=share["size"], expected_sha256=share["sha256"], timeout_seconds=timeout,
         )
-        completed = downloader.runtime_dir / "transfers" / share["hash"].lower() / "pieces.bin"
+        completed = result["delivery"]["path"]
     else:
         completed = (downloader.incoming_dir or downloader.config_dir) / share["name"]
         dtt.wait_for_completed_file(completed, expected_size=share["size"], expected_sha256=share["sha256"], timeout_seconds=timeout)
-    return {"downloader": downloader.name, "ok": True, "path": str(completed)}
+    return {"downloader": downloader.name, "ok": True, "path": str(completed), "downloadId": job_id,
+            "sha256": share["sha256"]}
+
+
+def current_diagnostics(client: SwarmClient) -> list[dict]:
+    if client.kind == "rust":
+        directory, side, pid = client.log_dir, "rust", client.process.pid
+    else:
+        files = client.diag_files()
+        directory = files[0].parent if files else None
+        side, pid = "emule", live_common.resolve_app_process_id(client.process)
+    if directory is None or not pid:
+        raise RuntimeError(f"{client.name} lacks a process-bound diagnostics run")
+    return converged_live_wire.load_current_diag_records(
+        directory, side=side, process_id=int(pid), allow_incomplete_active_tail=True
+    )
 
 
 def serving_summary(client: SwarmClient) -> dict:
-    """Serving-side (flow=listener) ed2k_tcp opcode + transportMode histogram from a
-    client's converged diag_event_v2, so a rust uploader and an MFC uploader that
-    served the same fixture can be compared feature-by-feature."""
-
+    """Count serving packets only in the selected uploader's current capture."""
     import collections
     opcodes: collections.Counter = collections.Counter()
     tmodes: collections.Counter = collections.Counter()
-    if client.kind == "rust":
-        if client.log_dir is None:
-            raise RuntimeError(f"{client.name} has no diagnostic log directory")
-        diag_dir = client.log_dir
-        side = "rust"
-    else:
-        diag_files = client.diag_files()
-        if not diag_files:
-            raise RuntimeError(f"{client.name} produced no current diagnostic run")
-        diag_dir = diag_files[0].parent
-        side = "emule"
-    for rec in converged_live_wire.load_current_diag_records(
-        diag_dir, side=side, allow_incomplete_active_tail=True
-    ):
+    for rec in current_diagnostics(client):
         if rec.get("family") != "ed2k_tcp":
             continue
         body = rec.get("body") or {}
@@ -409,11 +403,11 @@ def print_serving_diff(rust_up: SwarmClient | None, mfc_up: SwarmClient | None) 
             "rustServing": rs, "mfcServing": ms}
 
 
-def cell_transfer(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, timeout: float, compressible: bool = False) -> dict:
+def cell_transfer(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, timeout: float, cell_id: str, compressible: bool = False) -> dict:
     """One transfer cell: uploader shares a fixture, each downloader fetches + verifies."""
 
     print(f"[cell:transfer] uploader={uploader.name} downloaders={[d.name for d in downloaders]} size={size} compressible={compressible}", flush=True)
-    share = share_fixture(uploader, api_key=api_key, server=server, artifacts=artifacts, size=size, timeout=timeout, compressible=compressible)
+    share = share_fixture(uploader, api_key=api_key, server=server, artifacts=artifacts, size=size, timeout=timeout, cell_id=cell_id, compressible=compressible)
     results = []
     for d in downloaders:
         r = download_and_verify(d, share, api_key=api_key, timeout=timeout)
@@ -422,69 +416,87 @@ def cell_transfer(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_
     return {"cell": "transfer", "uploader": uploader.name, "hash": share["hash"], "results": results}
 
 
-def scan_rust_upload_queue_evidence(uploader: SwarmClient) -> dict:
-    """Reads a rust uploader's diag dump for upload-queue evidence: the max
-    waitingSessions seen (a real queue formed), queue_rank sched events, and
-    OP_QUEUERANKING / OP_OUTOFPARTREQS packets it sent (the F2 parity signals)."""
+def queue_evidence(records: list[dict], *, after: int, peers: set[str], file_hash: str, slot_cap: int) -> dict:
+    """Correlate a full queue with this cell's requests and a sent, positive rank."""
+    requests: dict[str, int] = {}
+    observed: set[str] = set()
+    ranked: dict[str, dict] = {}
+    max_waiting = 0
+    capacity_seq = None
+    for rec in records:
+        seq = rec["seq"]
+        if seq <= after:
+            continue
+        body = rec.get("body") or {}
+        kind = rec.get("family"), rec.get("event")
+        if kind == ("sched", "capacity_snapshot"):
+            waiting = body.get("waitingSessions")
+            if (requests and body.get("effectiveSlotCap") == slot_cap
+                    and body.get("activeSlots") == slot_cap and type(waiting) is int and waiting > max_waiting):
+                max_waiting, capacity_seq = waiting, seq
+            continue
+        if kind != ("ed2k_tcp", "packet") or body.get("flow") != "listener":
+            continue
+        endpoint = (rec.get("keys") or {}).get("peer") or ""
+        address, _, port = endpoint.rpartition(":")
+        if address not in peers or not port.isdecimal():
+            continue
+        op = body.get("opcodeName")
+        if body.get("direction") == "recv" and body.get("outcome") == "accepted":
+            if op in {"OP_HELLO", "OP_CANCELTRANSFER", "OP_STARTUPLOADREQ"}:
+                requests.pop(endpoint, None)
+            if op == "OP_STARTUPLOADREQ" and (body.get("payloadHex") or "")[:32].lower() == file_hash.lower():
+                requests[endpoint] = seq
+                observed.add(address)
+        elif (endpoint in requests and body.get("direction") == "send"
+              and body.get("outcome") == "send_succeeded"):
+            if op == "OP_ACCEPTUPLOADREQ":
+                requests.pop(endpoint)
+            elif op in {"OP_QUEUERANKING", "OP_QUEUERANK"}:
+                payload = bytes.fromhex(body.get("payloadHex") or "")
+                size, width = (12, 2) if op == "OP_QUEUERANKING" else (4, 4)
+                rank = int.from_bytes(payload[:width], "little")
+                if rank and len(payload) == size and requests[endpoint] < seq:
+                    ranked[endpoint] = {"requestSeq": requests[endpoint], "rankSeq": seq, "rank": rank}
+    return {
+        "ok": len(peers) > slot_cap and observed == peers and max_waiting > 0 and bool(ranked),
+        "requesters": sorted(observed), "rankedPeers": ranked,
+        "maxWaitingSessions": max_waiting, "capacitySeq": capacity_seq,
+    }
 
-    ev = {"maxWaitingSessions": 0, "queueRankEvents": 0, "opQueueRanking": 0, "opOutOfPartReqs": 0}
-    if uploader.log_dir is None:
-        return ev
-    for jsonl in Path(uploader.log_dir).glob("*.jsonl"):
-        for line in jsonl.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            fam, ev_name, body = rec.get("family"), rec.get("event"), rec.get("body") or {}
-            if fam == "sched" and ev_name == "capacity_snapshot":
-                ev["maxWaitingSessions"] = max(ev["maxWaitingSessions"], int(body.get("waitingSessions") or 0))
-            elif fam == "sched" and ev_name == "queue_rank":
-                ev["queueRankEvents"] += 1
-            elif fam == "ed2k_tcp":
-                op = body.get("opcodeName")
-                if op == "OP_QUEUERANKING":
-                    ev["opQueueRanking"] += 1
-                elif op == "OP_OUTOFPARTREQS":
-                    ev["opOutOfPartReqs"] += 1
-    return ev
 
-
-def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, slot_cap: int, timeout: float) -> dict:
-    """Queuing cell: cap the uploader's slots below the downloader count so a real
-    upload queue forms, then OBSERVE the queue (waitingSessions + OP_QUEUERANKING)
-    over a bounded window rather than block on slow serialized completion. This is
-    the F2 validation: with a matched low slot cap, does rust actually queue and
-    send queue rankings under contention?"""
-
-    print(f"[cell:queuing] uploader={uploader.name} slot_cap={slot_cap} downloaders={len(downloaders)} size={size}", flush=True)
-    if uploader.kind != "rust":
+def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_key: str,
+                 server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int,
+                 slot_cap: int, timeout: float, cell_id: str) -> dict:
+    """Verify contention and rank delivery independently from transfer completion."""
+    peers = {d.ip for d in downloaders}
+    if len(peers) != len(downloaders) or len(peers) <= slot_cap or slot_cap < 1:
+        raise ValueError("Queuing needs more distinct downloaders than upload slots")
+    if uploader.kind == "rust":
+        # Keep the first downloads active long enough for the remaining requests.
+        rust_upload_soak.patch_upload_limit(uploader.base_url, api_key, 256)
+    else:
         set_max_upload_slots(uploader, slot_cap)
-    share = share_fixture(uploader, api_key=api_key, server=server, artifacts=artifacts, size=size, timeout=timeout)
-    # Kick all downloads together so more peers than slots contend -> queue forms.
-    for d in downloaders:
-        dtt.add_transfer(d.base_url, api_key, share["link"], share["hash"])
-    # Observe the queue on the uploader (bounded); do not block on full completion.
-    observe = min(180.0, timeout)
-    print(f"[cell:queuing]   observing upload queue for ~{observe:.0f}s...", flush=True)
-    time.sleep(observe)
-    completed = 0
-    for d in downloaders:
-        try:
-            if d.kind == "rust":
-                data = request_json(d.base_url, "GET", f"/api/v1/transfers/{share['hash']}", api_key)
-                if isinstance(data, dict) and (data.get("data") or data).get("state") == "completed":
-                    completed += 1
-        except Exception:  # noqa: BLE001
-            pass
-    ev = scan_rust_upload_queue_evidence(uploader) if uploader.kind == "rust" else {}
-    print(f"[cell:queuing]   evidence: {ev}; completed>={completed}/{len(downloaders)}", flush=True)
+    share = share_fixture(uploader, api_key=api_key, server=server, artifacts=artifacts,
+                          size=size, timeout=timeout, cell_id=cell_id)
+    after = max(row["seq"] for row in current_diagnostics(uploader))
+    jobs = {d.name: admit_download(d, share, api_key) for d in downloaders}
+    evidence = {}
+
+    def observe():
+        evidence.update(queue_evidence(current_diagnostics(uploader), after=after, peers=peers,
+                                       file_hash=share["hash"], slot_cap=slot_cap))
+        return evidence if evidence["ok"] else None
+
+    try:
+        rust_local_ed2k.wait_for(observe, timeout_seconds=timeout, interval_seconds=1.0,
+                                 description="matched upload queue and rank", retry_exceptions=())
+    except rust_local_ed2k.WaitDeadlineExceeded:
+        evidence.update(ok=False, reason="No complete queue and rank evidence before the deadline")
+    print(f"[cell:queuing] {uploader.name} {evidence}", flush=True)
     return {"cell": "queuing", "uploader": uploader.name, "slotCap": slot_cap, "hash": share["hash"],
-            "downloaders": len(downloaders), "queueEvidence": ev, "completedObserved": completed,
-            "results": [{"downloader": d.name, "ok": True} for d in downloaders]}
+            "downloaders": len(downloaders), "admissions": jobs, "queueEvidence": evidence,
+            "results": [{"uploader": uploader.name, "ok": evidence["ok"]}]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -494,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         suite_name=SUITE_NAME,
         configuration=args.configuration,
         workspace_root=None,
-        app_root=args.app_root if hasattr(args, "app_root") else None,
+        app_root=args.app_root,
         app_exe=args.app_exe,
         artifacts_dir=args.artifacts_dir,
         keep_artifacts=args.keep_artifacts,
@@ -502,10 +514,17 @@ def main(argv: list[str] | None = None) -> int:
     seed_dir = Path(args.profile_seed_dir).resolve() if args.profile_seed_dir else paths.seed_config_dir
     artifacts = paths.source_artifacts_dir
     server_ip = args.lan_bind_addr
-    rust_exe = Path(args.rust_exe).resolve() if args.rust_exe else default_rust_exe()
-    rust_repo = resolve_manifest_repo(paths.workspace_root, "emulebb_rust")
-
-    report: dict[str, object] = {"suite": SUITE_NAME, "status": "running", "clients": []}
+    shutdowns: dict[str, object] = {}
+    report: dict[str, object] = {"suite": SUITE_NAME, "status": "running", "clients": [], "shutdowns": shutdowns}
+    report["runner_revision"] = dtt.git_head_revision(REPO_ROOT)
+    if args.mfc_count:
+        report["mfcRuntime"] = {
+            "sourceRevision": dtt.git_head_revision(paths.workspace_root / "app" / "emulebb-main"),
+            "path": str(Path(args.app_exe).resolve()),
+            "sha256": dtt.file_sha256(Path(args.app_exe)),
+        }
+    if args.rust_count:
+        rust_repo, rust_exe, report["rustRuntime"] = selected_rust_runtime(args.rust_exe)
     used_ports: set[int] = set()
     # ed2k_server derives its UDP callback port from ed2k_tcp + 4; reserve that too so
     # HighID assignment works (no UDP -> LowID -> rust session churn).
@@ -513,11 +532,16 @@ def main(argv: list[str] | None = None) -> int:
     used_ports.add(server_ed2k + 4)
     server_admin = next_free_port(server_ip, used_ports)
 
-    pool = LanIpPool(server_ip, first_octet4=args.ip_first_octet4)
+    # Upstream cannot call back into a private LAN address. Use the same
+    # Windows host route and isolated HighID range as the two-client proof.
+    _, interface = ed2k_harness.resolve_managed_server_windows_route()
+    pool = LanIpPool(interface, prefix_length=32, candidate_network=dtt.RELAYED_REASK_HIGH_ID_NETWORK,
+                     first_octet4=args.ip_first_octet4, last_octet4=dtt.RELAYED_REASK_HIGH_ID_LAST_OCTET4)
     clients: list[SwarmClient] = []
-    server_process = None
+    owned = ExitStack()
     try:
-        client_ips = pool.acquire(args.mfc_count + args.rust_count)
+        owned.callback(pool.release)
+        client_ips = pool.acquire(args.mfc_count + args.rust_count, probe_lan=False)
         print(f"[swarm] provisioned client IPs: {', '.join(client_ips)}", flush=True)
 
         server_dir = artifacts / "ed2k-server"
@@ -528,11 +552,14 @@ def main(argv: list[str] | None = None) -> int:
             admin_port=server_admin,
             token=args.api_key,
             admin_address=server_ip,
-            ed2k_address=server_ip,
+            ed2k_address=client_ips[0],
+            advertised_address_override=client_ips[0],
+            hairpin_lan_clients=True,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
         )
-        server_process = ed2k_server.process
+        owned.callback(ed2k_harness.stop_process, ed2k_server.process)
+        report["serverBuild"] = ed2k_server.build
         print(f"[swarm] ed2k_server server on {ed2k_server.ed2k_host}:{ed2k_server.ed2k_port} (admin {ed2k_server.admin_base_url})", flush=True)
 
         ip_iter = iter(client_ips)
@@ -540,24 +567,24 @@ def main(argv: list[str] | None = None) -> int:
             ip = next(ip_iter)
             tcp, udp, rest = (pick_ports(ip, used_ports, 1)[0] for _ in range(3))
             c = SwarmClient("mfc", i, ip, tcp, udp, rest, args.api_key)
+            owned.callback(stop_client, c, shutdowns)
             print(f"[swarm] launching {c.name} on {ip} (tcp {tcp}/udp {udp}/rest {rest})", flush=True)
             launch_mfc(c, app_exe=Path(args.app_exe), seed_dir=seed_dir, artifacts=artifacts,
                        server_ip=ed2k_server.ed2k_host, ed2k_port=ed2k_server.ed2k_port, timeout=args.rest_ready_timeout_seconds,
                        crypt=args.crypt == "on")
             clients.append(c)
-        # The queuing cell uses the first rust as the slot-capped uploader; the slot
-        # cap must be set at LAUNCH (there is no runtime REST for it), so a queue
-        # forms when more downloaders than slots contend.
+        # Select a fixed slot cap before the first Rust uploader starts.
         queuing = bool(args.cell) and "queuing" in args.cell
         for j in range(args.rust_count):
             ip = next(ip_iter)
-            tcp, udp, rest, kad = (pick_ports(ip, used_ports, 1)[0] for _ in range(4))
+            tcp, udp, rest = (pick_ports(ip, used_ports, 1)[0] for _ in range(3))
             c = SwarmClient("rust", j, ip, tcp, udp, rest, args.api_key)
+            owned.callback(stop_client, c, shutdowns)
             slots = args.queue_slot_cap if (queuing and j == 0) else None
-            print(f"[swarm] launching {c.name} on {ip} (ed2k {tcp}/kad {kad}/rest {rest})"
+            print(f"[swarm] launching {c.name} on {ip} (ed2k {tcp}/kad {udp}/rest {rest})"
                   + (f" uploadSlots={slots}" if slots is not None else ""), flush=True)
             launch_rust(c, rust_exe=rust_exe, rust_repo=rust_repo, artifacts=artifacts,
-                        server_ip=ed2k_server.ed2k_host, ed2k_port=ed2k_server.ed2k_port, kad_port=kad,
+                        server_ip=ed2k_server.ed2k_host, ed2k_port=ed2k_server.ed2k_port,
                         timeout=args.server_connect_timeout_seconds, base_upload_slots=slots,
                         crypt=args.crypt == "on")
             clients.append(c)
@@ -579,7 +606,9 @@ def main(argv: list[str] | None = None) -> int:
             common = dict(api_key=args.api_key, server=ed2k_server, artifacts=artifacts,
                           size=args.fixture_size_bytes, timeout=args.transfer_timeout_seconds)
             cells_out: list[dict] = []
-            for cellname in args.cell:
+            report["cells"] = cells_out
+            for number, cellname in enumerate(args.cell, start=1):
+                common["cell_id"] = f"{number}-{cellname}"
                 if cellname == "transfer":
                     # Exercise BOTH upload paths so rust-serving and MFC-serving diff:
                     # a rust uploader to mixed downloaders, then an MFC uploader.
@@ -607,31 +636,30 @@ def main(argv: list[str] | None = None) -> int:
                                if by_name.get(c["uploader"]) and by_name[c["uploader"]].kind == "mfc"), None)
                 if rust_up or mfc_up:
                     report["servingDiff"] = print_serving_diff(rust_up, mfc_up)
-            report["cells"] = cells_out
             failures = [r for cell in cells_out for r in cell.get("results", []) if not r.get("ok")]
-            report["status"] = "cells_ok" if not failures else "cells_failed"
-            print(f"[swarm] cells: {len(cells_out)} run, {len(failures)} download failure(s)", flush=True)
+            report["status"] = "cells_ok" if cells_out and not failures else "cells_failed"
+            print(f"[swarm] cells: {len(cells_out)} run, {len(failures)} failed check(s)", flush=True)
 
-        if args.keep_up:
-            print("[swarm] --keep-up set: leaving the swarm running. Ctrl-C to stop (IPs stay until you re-run teardown).", flush=True)
-            while True:
-                time.sleep(5.0)
-        return 0 if report["status"] in ("connected", "cells_ok") else 1
-    finally:
-        if not args.keep_up:
-            for c in clients:
-                try:
-                    stop_client(c)
-                except Exception:
-                    pass
+        if args.keep_up and report["status"] in ("connected", "cells_ok"):
+            print("[swarm] Ctrl-C to stop and release the temporary addresses", flush=True)
             try:
-                rust_client.stop_process_tree(server_process)
-            except Exception:
+                while True:
+                    time.sleep(5.0)
+            except KeyboardInterrupt:
                 pass
-            pool.release()
-            print("[swarm] torn down (clients, server, IP aliases)", flush=True)
-        report_path = artifacts / "swarm-report.json"
-        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        return 0 if report["status"] in ("connected", "cells_ok") else 1
+    except BaseException:
+        report["status"] = "failed"
+        raise
+    finally:
+        try:
+            owned.close()
+        except BaseException:
+            report["status"] = "teardown_failed"
+            raise
+        finally:
+            report_path = artifacts / "swarm-report.json"
+            report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -155,6 +155,7 @@ ED2K_SERVER_EXE_SUITE_NAMES = {
     NATIVE_ED2K_PHRASE_SEARCH_SUITE,
     NATIVE_ED2K_BUDDY_CALLBACK_SUITE,
     "godzilla-local-swarm",
+    "local-parity-swarm-matrix",
     "local-ed2k-search-soak",
     "local-ed2k-chaos-mode",
     "radarr-emulebb-local",
@@ -235,6 +236,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "disk-space-guard-live",
         "godzilla-local-swarm",
         "local-dumps-crash-smoke",
+        "local-parity-swarm-matrix",
         "local-ed2k-chaos-mode",
         "local-ed2k-search-soak",
         "shared-directory-browse-stress",
@@ -427,6 +429,13 @@ SUITE_SPECS = (
         network_scope="lan",
         default_enabled=False,
         requires_admin_volume_fixtures=True,
+    ),
+    SuiteSpec(
+        name="local-parity-swarm-matrix",
+        script_name="local-parity-swarm-matrix.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
     ),
     SuiteSpec(
         name="shared-directory-browse-stress",
@@ -1430,6 +1439,9 @@ def build_suite_command(
     )
     if app_root is not None:
         command.extend(["--app-root", str(app_root.resolve())])
+    if spec.name == "local-parity-swarm-matrix" and client2_app_exe is not None:
+        # A mixed selection may have a standard app or installer as the primary.
+        app_exe = client2_app_exe
     if app_exe is not None:
         command.extend(["--app-exe", str(app_exe.resolve())])
     if seed_config_dir is not None:
@@ -1671,6 +1683,11 @@ def build_suite_command(
         and not (spec.name == "multi-client-p2p-matrix" and multi_client_native_sx2)
     ):
         command.extend(["--p2p-bind-interface-address", p2p_bind_interface_address])
+    if spec.name == "local-parity-swarm-matrix":
+        command.extend([
+            "--mfc-count", "1", "--rust-count", "2", "--queue-slot-cap", "1",
+            "--cell", "transfer", "--cell", "queuing",
+        ])
     if spec.name == "godzilla-local-swarm":
         if godzilla_visible_ui:
             command.append("--visible-ui")

@@ -1433,6 +1433,26 @@ def test_installer_controller_surface_allows_public_search_availability_gap(tmp_
     assert option_values(sonarr_commands[0], "--download-proof-mode") == ["handoff"]
 
 
+def test_parity_swarm_is_opt_in_and_requires_mixed_transfers_and_contention(tmp_path):
+    selected = suite_spec("local-parity-swarm-matrix")
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", ed2k_server_exe=tmp_path / "server", app_exe=tmp_path / "standard",
+        client2_app_exe=tmp_path / "diagnostics",
+    )
+    assert option_values(command, "--app-exe") == [str((tmp_path / "diagnostics").resolve())]
+    assert "--client2-app-exe" not in command
+    assert not selected.default_enabled and selected.network_scope == "lan"
+    assert script_name(command) == "local-parity-swarm-matrix.py"
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--ed2k-server-exe") == [str((tmp_path / "server").resolve())]
+    assert option_values(command, "--cell") == ["transfer", "queuing"]
+    assert option_values(command, "--mfc-count") == ["1"]
+    assert option_values(command, "--rust-count") == ["2"]
+    assert option_values(command, "--queue-slot-cap") == ["1"]
+
+
 def test_godzilla_local_swarm_is_explicit_local_protocol_suite(tmp_path: Path, monkeypatch) -> None:
     commands: list[list[str]] = []
     monkeypatch.setattr(

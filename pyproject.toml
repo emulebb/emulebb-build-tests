@@ -81,6 +81,7 @@ testpaths = [
     "test_emulebb_rust_reask_cross_client.py",
     "test_local_ed2k_chaos_mode.py",
     "test_local_ed2k_search_soak.py",
+    "test_local_parity_swarm_matrix.py",
     "test_radarr_sonarr_emulebb_live.py",
     "test_rust_ed2k_server.py",
 ]
@@ -141,6 +142,7 @@ testpaths = [
     "test_deterministic_two_client_transfer.py",
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_emulebb_rust_reask_cross_client.py",
+    "test_local_parity_swarm_matrix.py",
 ]
 "emule_test_harness/rust_ed2k.py" = [
     "test_ed2k_server.py",
@@ -149,6 +151,7 @@ testpaths = [
 "emule_test_harness/rust_local_ed2k.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_emulebb_rust_reask_cross_client.py",
+    "test_local_parity_swarm_matrix.py",
     "test_native_kad_translation.py",
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",
@@ -157,6 +160,7 @@ testpaths = [
     "test_rust_rest_openapi_ci.py",
 ]
 "emule_test_harness/rust_upload_soak.py" = [
+    "test_local_parity_swarm_matrix.py",
     "test_native_kad_translation.py",
 ]
 "emule_test_harness/soak_report_summary.py" = [
@@ -165,6 +169,12 @@ testpaths = [
 ]
 "emule_test_harness/windows_x86_replay_receipt.py" = [
     "test_windows_x86_replay_media.py",
+]
+"scripts/deterministic-two-client-transfer.py" = [
+    "test_local_parity_swarm_matrix.py",
+]
+"scripts/emulebb-rust-emulebb-cross-client.py" = [
+    "test_local_parity_swarm_matrix.py",
 ]
 "scripts/godzilla-local-swarm.py" = [
     "test_deterministic_two_client_transfer.py",
