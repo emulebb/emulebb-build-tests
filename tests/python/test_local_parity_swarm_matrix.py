@@ -77,6 +77,30 @@ def test_rust_launch_passes_local_discovery_and_packet_environment_only_to_child
     assert client.connected and client.high_id
 
 
+def test_hash_only_admission_requires_index_and_matching_source_on_wire(swarm, monkeypatch):
+    uploader = peer(swarm, 3, "mfc")
+    endpoint = {"host": uploader.ip, "port": uploader.tcp_port}
+    server = SimpleNamespace(ed2k_host="192.0.2.100", ed2k_port=4601)
+    observe = Mock(side_effect=[
+        {"indexed": False, "endpoints": [endpoint]},
+        {"indexed": True, "endpoints": [], "search_source": endpoint},
+        {"indexed": True, "endpoints": [{**endpoint, "port": 4204}, {**endpoint, "host": "192.0.2.4"}]},
+        {"indexed": True, "endpoints": [endpoint]},
+    ])
+    monkeypatch.setattr(swarm.ed2k_harness, "wait_for_server_file", observe)
+
+    def wait(probe, **kwargs):
+        assert kwargs["timeout_seconds"] == 90
+        assert [probe() for _ in range(4)] == [None, None, None, True]
+
+    monkeypatch.setattr(swarm.rust_local_ed2k, "wait_for", wait)
+    swarm.wait_for_published_uploader(server, uploader, "e" * 32, 42, 90)
+    assert observe.call_args.args == (server, "e" * 32)
+    assert observe.call_args.kwargs["file_size"] == 42
+    assert 0 < observe.call_args.kwargs["timeout_seconds"] <= 90
+
+
+
 def test_rust_download_uses_the_created_job_and_verified_delivery(swarm, tmp_path, monkeypatch):
     client = peer(swarm, 6)
     share = {"name": "sample.bin", "size": 42, "hash": "e" * 32, "sha256": "f" * 64, "link": "link"}

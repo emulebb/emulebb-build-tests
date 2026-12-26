@@ -306,6 +306,28 @@ def write_compressible(path: Path, size: int) -> str:
     return digest.hexdigest()
 
 
+def wait_for_published_uploader(server, uploader, file_hash: str, size: int, timeout: float) -> None:
+    """Require both the search result and a usable GETSOURCES reply."""
+    deadline = time.monotonic() + timeout
+
+    def observe():
+        row = ed2k_harness.wait_for_server_file(
+            server, file_hash, file_size=size, timeout_seconds=max(0, deadline - time.monotonic()),
+        )
+        # SmartSources can still serve a cached empty list after publication.
+        # A search reference alone cannot seed a hash-only download.
+        if row["indexed"] and any(endpoint.get("host") == uploader.ip
+                                  and endpoint.get("port") == uploader.tcp_port
+                                  for endpoint in row["endpoints"]):
+            return True
+        return None
+
+    rust_local_ed2k.wait_for(observe, timeout_seconds=timeout, interval_seconds=2.0,
+                             description=f"server publication of {file_hash} by {uploader.name}",
+                             retry_exceptions=())
+
+
+
 def share_fixture(uploader: SwarmClient, *, api_key: str, server: ed2k_harness.Ed2kServerLaunch, artifacts: Path, size: int, timeout: float, cell_id: str, compressible: bool = False) -> dict:
     """Publishes one fixture on the uploader and returns its ed2k link + hash + sha256."""
 
@@ -328,7 +350,7 @@ def share_fixture(uploader: SwarmClient, *, api_key: str, server: ed2k_harness.E
     file_hash = str(link_info["hash"])
     if int(link_info["size"]) != size:
         raise RuntimeError("Shared link size differs from the selected fixture")
-    ed2k_harness.wait_for_server_file(server, file_hash, file_size=int(link_info["size"]), timeout_seconds=timeout)
+    wait_for_published_uploader(server, uploader, file_hash, size, timeout)
     return {"link": link, "hash": file_hash, "size": int(link_info["size"]), "name": str(link_info["name"]), "sha256": sha256}
 
 
