@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import amule_client, buddy_callback_probe, ed2k_wire, kad_nodes, native_kad_interop, native_server_login
+from .native_kad_network import READER_DISTRO, ReaderBridge
 from .live_profiles import deterministic_user_hash
 from .local_kad_peer import LocalKadPeer
 from .native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags
@@ -222,12 +223,20 @@ def start_reader(
     owned: ExitStack, *, dtt, paths, args, reader: str, indexes, file_name: str, file_size: int,
     target_hash: str, report: dict, stock_seed: Path | None = None,
     low_id: int | None = None, avoid_udp: tuple[int, ...] = (),
+    bridge: ReaderBridge | None = None,
 ):
     """Start an isolated source-free reader, HighID unless testing the LowID intermediary."""
     identity = "amule" if stock_seed is None else "stock_emule"
-    native = dtt.resolve_client2_availability(
-        paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
-    )
+    if bridge:
+        if reader != bridge.reader or low_id is None or stock_seed is not None:
+            raise ValueError("The isolated Linux reader requires a LowID aMule profile")
+        native = dtt.resolve_amule_client(
+            paths.workspace_root, expected_revision=args.amule_revision, linux_reader=True,
+        )
+    else:
+        native = dtt.resolve_client2_availability(
+            paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
+        )
     if not native.available or not native.executable:
         raise RuntimeError(f"Missing {identity} Kad reader: {native.reason}")
     root = paths.source_artifacts_dir / "native-kad-reader"
@@ -254,22 +263,29 @@ def start_reader(
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
         contacts, node_ids=[i.node_id for i in indexes],
     ))
-    if low_id is not None and stock_seed is not None:
-        raise ValueError("The isolated rendezvous reader requires official aMule")
-    for _ in range(32):
-        ports = dtt.choose_distinct_ports(reader)
-        if all(abs(other - ports["client2_udp"]) > 32 for other in avoid_udp):
-            break
+    if low_id is not None and not bridge:
+        raise ValueError("The isolated rendezvous reader requires the independent Linux endpoint")
+    control_exe = native.control_executable
+    server_ip = reader
+    if bridge:
+        server_ip = bridge.server
+        ports = dtt.choose_distinct_ports(server_ip)
+        ports.update(bridge.probe(*avoid_udp))
+        control_exe = amule_client.WslControl(native.control_executable, config, READER_DISTRO)
+        report["adapter"] = {"reader": reader, "bridge": bridge.adapter, "server": server_ip}
     else:
-        raise RuntimeError("Cannot isolate aMule's two UDP punch windows")
-    server = owned.enter_context(socket.create_server((reader, ports["ed2k_tcp"])))
+        ports = dtt.choose_distinct_ports(reader)
+    server = owned.enter_context(socket.create_server((server_ip, ports["ed2k_tcp"])))
     server.settimeout(30)
-    dtt.write_server_met(config / "server.met", address=reader, port=ports["ed2k_tcp"], name="isolated-high-id")
+    dtt.write_server_met(
+        config / "server.met", address=server_ip, port=ports["ed2k_tcp"], name="isolated-reader",
+    )
     holder = ExitStack()
     owned.callback(holder.close)
     app = dtt.launch_native_server_fixture(
         owned, native, profile, args, ports, reader, root / "empty-share", cleanup=cleanup,
         local_kad_seed=(indexes[0].bind_ip, urlsplit(indexes[0].nodes_url).port),
+        wsl_control=control_exe if bridge else None,
     )
     stream, peer = server.accept()
     holder.enter_context(stream)
@@ -286,10 +302,10 @@ def start_reader(
         dtt.submit_stock_download_link(app, link)
         return ports, reader_hash, Path(profile["incoming_dir"]), lambda: "stock link submitted"
     control = {"ec_port": ports["client2_ec"], "ec_password": args.api_key}
-    amule_client.wait_for_control(native.control_executable, **control, timeout_seconds=30)
+    amule_client.wait_for_control(control_exe, **control, timeout_seconds=30)
 
     def query(command="status"):
-        return amule_client.run_command(native.control_executable, **control, command=command)
+        return amule_client.run_command(control_exe, **control, command=command)
 
     if low_id is not None:
         report.update(lowId=low_id, serverFlags=0)

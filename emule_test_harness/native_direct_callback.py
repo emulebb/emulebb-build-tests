@@ -131,29 +131,42 @@ def capture_frames(lines: str, *, peer: str, control: str, source_port: int) -> 
 
 
 def observe_lan_frames(owned: ExitStack, directory: Path, sender: str, control: str, selection: str,
-                       fields: tuple[str, ...], maximum_size_kib: int = 1024):
+                       fields: tuple[str, ...], maximum_size_kib: int = 1024, *,
+                       bridge: native_kad_network.ReaderBridge | None = None):
     """Capture an exact local exchange bracketed by two independently received controls."""
     adapter = native_windows_network.resolve_capture_interface(
         native_windows_network.discover_capture_interfaces(),
+        native_windows_network.resolve_windows_adapter_hints(bridge.adapter) if bridge else
         native_windows_network.CaptureInterfaceHints(device=r"\Device\NPF_Loopback"),
     )
     check = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
     check.bind((control, 0))
     check.settimeout(5)
-    test = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-    test.bind((sender, 0))
+    if bridge is None:
+        test = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        test.bind((sender, 0))
+        source = f" and src port {test.getsockname()[1]}"
+    else:
+        if bridge.reader != sender:
+            raise ValueError("Capture sender differs from the Linux reader")
+        source = ""
+    output = directory / ("reader-bridge.pcapng" if bridge else "callback.pcapng")
     cap = native_windows_network.ManagedDumpcapCapture(
-        output_path=directory / "callback.pcapng", maximum_size_kib=maximum_size_kib, interface=adapter,
+        output_path=output, maximum_size_kib=maximum_size_kib, interface=adapter,
         capture_filter=(
             f"({selection}) or (udp and src host {sender} and dst host {control} and "
-            f"dst port {check.getsockname()[1]} and src port {test.getsockname()[1]})"
+            f"dst port {check.getsockname()[1]}{source})"
         ),
     ).start()
     owned.callback(lambda: cap.stop() if cap.is_running else None)
 
     def beacon(msg: bytes):
-        test.sendto(msg, check.getsockname())
-        if check.recvfrom(256) != (msg, test.getsockname()):
+        if bridge is None:
+            test.sendto(msg, check.getsockname())
+            origin = test.getsockname()
+        else:
+            origin = bridge.send_beacon(check.getsockname(), msg)
+        if check.recvfrom(256) != (msg, origin):
             raise ValueError("LAN capture control mismatch")
 
     beacon(b"callback-start")

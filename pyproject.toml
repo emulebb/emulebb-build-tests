@@ -44,6 +44,7 @@ testpaths = [
 [tool.emulebb.local-check.python-owners]
 "emule_test_harness/amule_client.py" = [
     "test_deterministic_two_client_transfer.py",
+    "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
     "test_native_peer_listener.py",
 ]
@@ -136,6 +137,7 @@ testpaths = [
 ]
 "emule_test_harness/multi_client.py" = [
     "test_native_kad_interop.py",
+    "test_native_kad_rendezvous.py",
 ]
 "emule_test_harness/nat_lease_campaign.py" = [
     "test_native_kad_translation.py",
@@ -262,6 +264,8 @@ testpaths = [
 ]
 "scripts/deterministic-two-client-transfer.py" = [
     "test_local_parity_swarm_matrix.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
 ]
 "scripts/emulebb-rust-emulebb-cross-client.py" = [
     "test_local_parity_swarm_matrix.py",

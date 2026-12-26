@@ -142,6 +142,39 @@ def test_run_command_sends_ec_password_through_stdin(monkeypatch, tmp_path: Path
     assert options["input"] == "fixture\n"
 
 
+def test_linux_command_and_profile_stay_in_the_same_guest(monkeypatch, tmp_path):
+    config = tmp_path / "cfg"
+
+    def translate(path, distro):
+        assert distro == "Ubuntu"
+        return "/guest/" + path.relative_to(tmp_path).as_posix()
+
+    monkeypatch.setattr(amule_client.rust_ed2k, "wsl_path", translate)
+    amule_client.configure_profile(
+        config_dir=config, incoming_dir=tmp_path / "incoming", temp_dir=tmp_path / "temp",
+        shared_dir=tmp_path / "shared", nick="reader", bind_address="172.16.0.2",
+        tcp_port=44001, udp_port=44002, ec_port=44003, ec_password="secret", wsl_distribution="Ubuntu",
+    )
+    settings = (config / "amule.conf").read_text()
+    for row in ("IncomingDir=/guest/incoming", "TempDir=/guest/temp", "ECAddress=127.0.0.1", "UPnPEnabled=0"):
+        assert row in settings
+    assert (config / "shareddir.dat").read_text().strip() == "/guest/shared"
+    launch = Mock()
+    monkeypatch.setattr(amule_client.rust_ed2k, "start_wsl_managed_executable", launch)
+    amule_client.launch_daemon(tmp_path / "amuled", config, wsl_distribution="Ubuntu")
+    assert launch.call_args.args[1] == ["--config-dir=/guest/cfg"]
+    assert launch.call_args.kwargs["distribution"] == "Ubuntu"
+    control = amule_client.WslControl(tmp_path / "amulecmd", config, "Ubuntu")
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="ready", stderr=""))
+    monkeypatch.setattr(amule_client.subprocess, "run", run)
+    assert amule_client.run_command(control, ec_port=44003, ec_password="secret", command="status") == "ready"
+    assert run.call_args.args[0] == [
+        "wsl.exe", "--distribution", "Ubuntu", "--", "/guest/amulecmd", "--config-file=/guest/cfg/remote.conf",
+        "--host=127.0.0.1", "--port=44003", "--password-stdin", "--command=status",
+    ]
+    assert run.call_args.kwargs["input"] == "secret\n"
+
+
 def test_shared_file_count_accepts_prefixed_amulecmd_statistics_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     responses = iter([subprocess.TimeoutExpired("amulecmd", 0.1), " >   Number of Shared Files: 100000\n"])
 

@@ -26,6 +26,7 @@ STOCK_EMULE_LOG_FILENAME = "eMule.log"
 AMULE_SOURCE_URL = "https://github.com/amule-org/amule.git"
 AMULE_BUILD_SCHEMA = "emulebb.amule-build/1"
 AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
+AMULE_LINUX_TARGET = "x86_64-unknown-linux-musl"
 
 NICK_CLIENT01_EMULEBB = "cl-emulebb-001"
 NICK_CLIENT02_MFC_ORACLE = "cl-mfc-oracle-002"
@@ -385,22 +386,27 @@ def resolve_amule_client(
     *,
     expected_revision: str | None = None,
     require_gui: bool = False,
+    linux_reader: bool = False,
 ) -> ClientAvailability:
     """Admits current aMule executables only when their build receipt verifies."""
 
     identity = CLIENT_IDENTITIES["amule"]
     root = workspace_parent_root(workspace_root) / "repos" / "amule"
     stage_root = output_root.resolve() if output_root is not None else get_workspace_output_root()
-    staged_bin = stage_root / "tools" / "amule" / "bin"
+    if linux_reader and (require_gui or executable_override or control_override or not expected_revision):
+        raise ValueError("The Linux reader requires an explicit official pin and both staged executables")
+    target = AMULE_LINUX_TARGET if linux_reader else AMULE_BUILD_TARGET
+    staged_bin = stage_root / "tools" / ("amule-linux" if linux_reader else "amule") / "bin"
+    daemon_name, control_name = ("amuled", "amulecmd") if linux_reader else ("amuled.exe", "amulecmd.exe")
     receipt_path = staged_bin / "amule-build.json"
-    executable = Path(executable_override).resolve() if executable_override else staged_bin / "amuled.exe"
-    control = Path(control_override).resolve() if control_override else staged_bin / "amulecmd.exe"
+    executable = Path(executable_override).resolve() if executable_override else staged_bin / daemon_name
+    control = Path(control_override).resolve() if control_override else staged_bin / control_name
     gui = staged_bin / "amule.exe" if require_gui else None
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         if not isinstance(receipt, dict):
             raise ValueError("aMule build receipt must be a JSON object")
-        if receipt.get("schema") != AMULE_BUILD_SCHEMA or receipt.get("target") != AMULE_BUILD_TARGET:
+        if receipt.get("schema") != AMULE_BUILD_SCHEMA or receipt.get("target") != target:
             raise ValueError("aMule build receipt has an unsupported schema or target")
         if receipt.get("source_url") != AMULE_SOURCE_URL:
             raise ValueError("aMule build receipt must identify official amule-org/amule")
@@ -415,7 +421,7 @@ def resolve_amule_client(
         binaries = receipt.get("binaries")
         if not isinstance(binaries, dict):
             raise ValueError("aMule build receipt must record executable SHA-256 digests")
-        required = {"amuled.exe": executable, "amulecmd.exe": control}
+        required = {daemon_name: executable, control_name: control}
         if gui is not None:
             required["amule.exe"] = gui
         for name, path in required.items():

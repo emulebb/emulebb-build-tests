@@ -10,7 +10,7 @@ from contextlib import ExitStack
 
 from . import (
     amule_client, buddy_callback_probe, converged_live_wire, ed2k_wire as wire,
-    native_kad_interop, native_kad_rotation, rust_local_ed2k as rest,
+    native_kad_interop, native_kad_network, native_kad_rotation, rust_local_ed2k as rest,
 )
 from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
 from .inbound_kad_publish import _kad_tag, _kad_text
@@ -223,30 +223,40 @@ def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: 
             "requesterOptions": requests[0][1][33], "rustFilePackets": 0}
 
 
-def traffic_proof(lines: str, *, target: NativeKadPeer, reader: NativeKadPeer, relay: NativeKadPeer, control: str) -> dict:
-    """Count only the native UDP tuple. Refuse peer TCP or file-sized traffic through Rust."""
-    beacons = []
-    delivered = replies = signalling = 0
-    for line in lines.splitlines():
-        source, dest, sport, dport, length, tcp_len, value = line.split("\t")
-        if dest == control:
-            beacons.append(bytes.fromhex(value.replace(":", "")))
-            continue
-        if beacons != [b"callback-start"]:
-            raise ValueError("Traffic outside the captured interval")
-        if relay.bind_ip in (source, dest):
-            signalling += int(tcp_len) if tcp_len else int(length) - 8
-            continue
-        if tcp_len or {source, dest} != {target.bind_ip, reader.bind_ip}:
-            raise ValueError("Unexpected traffic between native endpoints")
-        if (source, int(sport), int(dport)) == (target.bind_ip, target.udp_port, reader.udp_port):
-            delivered += int(length) - 8
-        elif (source, int(sport), int(dport)) == (reader.bind_ip, reader.udp_port, target.udp_port):
-            replies += int(length) - 8
-    if (beacons != [b"callback-start", b"callback-end"] or delivered < len(PAYLOAD) or not replies
-            or not 0 < signalling < len(PAYLOAD) // 2):
-        raise ValueError(f"Expected bilateral direct UDP with bounded signalling: {delivered}, {replies}, {signalling}")
-    return {"nativeUploadUdpBytes": delivered, "reverseUdpBytes": replies, "rustTransportBytes": signalling, "nativeTcp": 0}
+def traffic_proof(bridge_lines: str, host_lines: str, *, target: NativeKadPeer, reader: NativeKadPeer,
+                  relay: NativeKadPeer, control: str) -> dict:
+    """Account for disjoint interfaces. Each capture needs both of its own controls."""
+    delivered = replies = signalling = local = 0
+    for lines, is_host in ((bridge_lines, False), (host_lines, True)):
+        beacons = []
+        for line in lines.splitlines():
+            source, dest, sport, dport, length, tcp_len, value = line.split("\t")
+            if dest == control:
+                if source != (target.bind_ip if is_host else reader.bind_ip):
+                    raise ValueError("Unexpected capture control origin")
+                beacons.append(bytes.fromhex(value.replace(":", "")))
+                continue
+            if beacons != [b"callback-start"]:
+                raise ValueError("Traffic outside the captured interval")
+            pair = {source, dest}
+            if is_host:
+                if pair != {relay.bind_ip, target.bind_ip}:
+                    raise ValueError("Unexpected pair on the local capture")
+                local += int(tcp_len) if tcp_len else int(length) - 8
+            elif pair == {reader.bind_ip, relay.bind_ip}:
+                signalling += int(tcp_len) if tcp_len else int(length) - 8
+            elif tcp_len or pair != {target.bind_ip, reader.bind_ip}:
+                raise ValueError("Unexpected traffic between native endpoints")
+            elif (source, int(sport), int(dport)) == (target.bind_ip, target.udp_port, reader.udp_port):
+                delivered += int(length) - 8
+            elif (source, int(sport), int(dport)) == (reader.bind_ip, reader.udp_port, target.udp_port):
+                replies += int(length) - 8
+        if beacons != [b"callback-start", b"callback-end"]:
+            raise ValueError("Incomplete capture on the host or the reader bridge")
+    if delivered < len(PAYLOAD) or not replies or min(local, signalling) <= 0 or local + signalling >= len(PAYLOAD) // 2:
+        raise ValueError(f"Expected bilateral direct UDP and bounded signalling: {delivered}, {replies}, {local}, {signalling}")
+    return {"nativeUploadUdpBytes": delivered, "reverseUdpBytes": replies, "rustTransportBytes": local + signalling,
+            "rustReaderBytes": signalling, "rustServedBytes": local, "nativeTcp": 0}
 
 
 def serving(base: str, key: str, count: int) -> dict | None:
@@ -342,7 +352,9 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int)
     reader_and_indexes = lab.reader_hosts[2:]
     if len(reader_and_indexes) != 4:
         raise ValueError("Need separate local target and reader routes")
-    read_ip, *witnesses = reader_and_indexes
+    server, *witnesses = reader_and_indexes
+    bridge = native_kad_network.reader_bridge(server)
+    read_ip = bridge.reader
     report = {"target": {}, "reader": {}}
     key = args.api_key
     digest = _md4_digest(PAYLOAD)
@@ -359,19 +371,20 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int)
             index.start()
         directory = paths.source_artifacts_dir
         control = lab.helpers[3]
-        endpoints = (relay.bind_ip, target.bind_ip, read_ip)
-        selection = " or ".join(
-            f"(src host {a} and dst host {b})" for a in endpoints for b in endpoints if a != b
+        fields = ("ip.src", "ip.dst", "udp.srcport", "udp.dstport", "udp.length", "tcp.len", "udp.payload")
+        host_capture = observe_lan_frames(
+            both, directory, target.bind_ip, control,
+            f"(tcp or udp) and host {relay.bind_ip} and host {target.bind_ip}", fields,
         )
-        finish = observe_lan_frames(
-            both, directory, read_ip, control, f"(tcp or udp) and ({selection})",
-            ("ip.src", "ip.dst", "udp.srcport", "udp.dstport", "udp.length", "tcp.len", "udp.payload"),
-            maximum_size_kib=4096,
+        bridge_capture = observe_lan_frames(
+            both, directory, read_ip, control,
+            f"(tcp or udp) and host {read_ip} and (host {relay.bind_ip} or host {target.bind_ip})",
+            fields, maximum_size_kib=4096, bridge=bridge,
         )
         ports, identity, incoming, query = native_kad_rotation.start_reader(
             both, dtt=dtt, paths=paths, args=args, reader=read_ip, indexes=indexes,
             file_name=FILE_NAME, file_size=len(PAYLOAD), target_hash=digest.hex(), report=report["reader"],
-            low_id=8, avoid_udp=(target.udp_port, relay.udp_port),
+            low_id=8, avoid_udp=(target.udp_port, relay.udp_port), bridge=bridge,
         )
         reader = NativeKadPeer(read_ip, ports["client2_tcp"], ports["client2_udp"], b"", identity)
         if identity == target.user_hash:
@@ -392,7 +405,9 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int)
                 f"target received {counter(target_stats(), 'Rendezvous Received')}, "
                 f"intermediary {serving(base, key, 1)}"
             ) from exc
-        report["traffic"] = traffic_proof(finish(), target=target, reader=reader, relay=relay, control=control)
+        report["traffic"] = traffic_proof(
+            bridge_capture(), host_capture(), target=target, reader=reader, relay=relay, control=control,
+        )
         report["reader"]["status"] = low_id_status(query())
         if not report["reader"]["status"] or not low_id_status(waiter.command(key, "status")):
             raise ValueError("Missing final LowID or Kad firewall verdict")

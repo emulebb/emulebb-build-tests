@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from emule_test_harness import ed2k_wire, native_kad_rendezvous as proof
+from emule_test_harness import ed2k_wire, native_kad_network as network, native_kad_rendezvous as proof
 from emule_test_harness.native_kad_interop import NativeKadPeer
 
 TARGET = NativeKadPeer("198.51.100.2", 5002, 6002, bytes(range(16)), bytes(range(32, 48)))
@@ -135,18 +135,67 @@ def test_relay_matches_the_live_owner_and_excludes_file_traffic():
 
 
 def test_only_independent_bidirectional_peer_udp_has_the_payload_budget():
-    def check(lines):
-        return proof.traffic_proof("\n".join(lines), target=TARGET, reader=READER, relay=RELAY, control=CONTROL)
+    def beacons(peer):
+        return [f"{peer.bind_ip}\t{CONTROL}\t1000\t1001\t22\t\t{x.hex()}" for x in (b"callback-start", b"callback-end")]
 
-    start, end = [f"{READER.bind_ip}\t{CONTROL}\t1000\t1001\t22\t\t{x.hex()}" for x in (b"callback-start", b"callback-end")]
-    link = f"{RELAY.bind_ip}\t{TARGET.bind_ip}\t\t\t\t90\t"
+    start, end = beacons(READER)
+    start_host, end_host = beacons(TARGET)
+    host = [start_host, f"{RELAY.bind_ip}\t{TARGET.bind_ip}\t\t\t\t90\t", end_host]
+    request = f"{READER.bind_ip}\t{RELAY.bind_ip}\t6203\t6404\t82\t\t00"
     upload = f"{TARGET.bind_ip}\t{READER.bind_ip}\t6002\t6203\t1032\t\t00"
     reply = f"{READER.bind_ip}\t{TARGET.bind_ip}\t6203\t6002\t12\t\t00"
-    rows = [start, link, reply, *([upload] * 256), end]
+    rows = [start, request, reply, *([upload] * 256), end]
+
+    def check(lines, local=host):
+        return proof.traffic_proof("\n".join(lines), "\n".join(local), target=TARGET, reader=READER,
+                                   relay=RELAY, control=CONTROL)
+
     assert check(rows)["nativeUploadUdpBytes"] == len(proof.PAYLOAD)
-    for i in (0, 1, 2, 3, -1):
+    assert check(rows)["rustTransportBytes"] == 164
+    for i in (0, 1, 2, 3, len(rows) - 1):
         with pytest.raises(ValueError):
-            check(rows[:i] + rows[i + 1:] if i != -1 else rows[:-1])
-    for bad in [link.replace("90", "140000"), link.replace(RELAY.bind_ip, READER.bind_ip)]:
+            check(rows[:i] + rows[i + 1:])
+    for bad in (host[1:], host[:-1], [start, *host[1:]], [start_host, end_host],
+                [start_host, request, end_host], [start_host, host[1].replace("90", "140000"), end_host]):
+        with pytest.raises(ValueError):
+            check(rows, bad)
+    for bad in [host[1], host[1].replace(RELAY.bind_ip, READER.bind_ip)]:
         with pytest.raises(ValueError):
             check([*rows[:-1], bad, end])
+
+
+def test_reader_bridge_is_limited_to_its_exact_linux_host_and_test_aliases(monkeypatch):
+    from emule_test_harness import rust_ed2k
+
+    monkeypatch.setattr(rust_ed2k, "wsl_ipv4_address", lambda distro: "172.16.0.2")
+    monkeypatch.setattr(network, "_private_bridge", lambda: "172.16.0.1")
+    monkeypatch.setattr(network.ed2k_server, "resolve_route_bind_ip", lambda *_: "172.16.0.1")
+    checks = []
+    monkeypatch.setattr(network.ReaderBridge, "probe", lambda self: checks.append(self.reader))
+    bridge = network.reader_bridge("198.51.100.16")
+    assert checks == ["172.16.0.2"]
+    for address, port in (("127.0.0.1", 1234), ("8.8.8.8", 2000), ("192.0.2.3", 999), ("198.51.100.3", 65536)):
+        with pytest.raises(ValueError):
+            bridge.command((address, port), "probe")
+    with pytest.raises(ValueError):
+        network._guest_check(bridge.reader, CONTROL, 5000, "unknown", [])
+    assert "emule_test_harness.native_kad_network" in bridge.command((CONTROL, 2000), "callback-end")
+    monkeypatch.setattr(network.ed2k_server, "resolve_route_bind_ip", lambda *_: "172.16.0.3")
+    with pytest.raises(ValueError):
+        network.reader_bridge("198.51.100.16")
+
+
+def test_linux_reader_ports_reserve_server_udp_and_avoid_overlap():
+    ports = network._linux_ports("127.0.0.1", (5001, 5050))
+    assert len({*ports.values(), ports["client2_tcp"] + 3}) == 4
+    assert 20_000 <= ports["client2_tcp"] < 40_000
+    assert all(abs(ports["client2_udp"] - value) > 32 for value in (5001, 5050, ports["client2_tcp"] + 3))
+
+
+def test_auxiliary_port_conflict_never_accepts_the_tcp_candidate(monkeypatch):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as held:
+        held.bind(("127.0.0.1", 0))
+        candidate = held.getsockname()[1] - 3
+        monkeypatch.setattr(network.random, "sample", lambda ports, count: [candidate])
+        with pytest.raises(RuntimeError, match="Cannot isolate"):
+            network._linux_ports("127.0.0.1", ())

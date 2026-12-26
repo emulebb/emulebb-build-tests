@@ -208,6 +208,34 @@ def staged_amule(tmp_path: Path, monkeypatch):
     return workspace, output_root, stage, receipt
 
 
+def test_linux_reader_requires_a_separate_matching_official_pair(staged_amule) -> None:
+    workspace, output_root, stage, receipt = staged_amule
+    linux = stage.parents[1] / "amule-linux" / "bin"
+    linux.mkdir(parents=True)
+
+    def resolve(**kw):
+        return multi_client.resolve_amule_client(
+            workspace, output_root=output_root, expected_revision="b" * 40, linux_reader=True, **kw,
+        )
+
+    with pytest.raises(ValueError, match="official pin"):
+        resolve(require_gui=True)
+    with pytest.raises(ValueError, match="official pin"):
+        resolve(control_override=str(stage / "amulecmd.exe"))
+    assert not resolve().available
+    binaries = {}
+    for name in ("amuled", "amulecmd"):
+        (linux / name).write_bytes(name.encode())
+        binaries[name] = hashlib.sha256(name.encode()).hexdigest()
+    for target, ok in ((multi_client.AMULE_BUILD_TARGET, False), (multi_client.AMULE_LINUX_TARGET, True)):
+        (linux / "amule-build.json").write_text(json.dumps(dict(receipt, target=target, binaries=binaries)))
+        assert resolve().available is ok
+    assert resolve().control_executable == linux / "amulecmd"
+    (linux / "amulecmd").write_bytes(b"stale")
+    assert not resolve().available
+    assert multi_client.resolve_amule_client(workspace, output_root=output_root).available
+
+
 def test_resolve_amule_client_verifies_runtime_and_control(staged_amule) -> None:
     workspace, output_root, stage, receipt = staged_amule
     available = multi_client.resolve_amule_client(workspace, output_root=output_root)

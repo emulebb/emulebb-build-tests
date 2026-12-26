@@ -4237,14 +4237,19 @@ def launch_native_server_fixture(
     cleanup: dict | None = None,
     local_kad_seed: tuple[str, int] | None = None,
     crypt_options: int = 0,
+    wsl_control: amule_client.WslControl | None = None,
 ):
     """Start and tear down a native client through the existing profile adapters."""
     if native.executable is None:
         raise RuntimeError(f"Missing native executable: {native.reason}")
     config_dir = Path(profile["config_dir"])
+    if wsl_control and (native.identity.key != "amule" or native.control_executable != wsl_control.executable
+                        or config_dir != wsl_control.config_dir):
+        raise ValueError("Reader control is not from this profile and build")
     if native.identity.key == "amule":
         if native.control_executable is None:
             raise RuntimeError("Native aMule fixture requires its matching control executable")
+        guest = {"wsl_distribution": wsl_control.distribution} if wsl_control else {}
         amule_client.configure_profile(
             config_dir=config_dir, incoming_dir=Path(profile["incoming_dir"]), temp_dir=Path(profile["temp_dir"]),
             shared_dir=shared_dir, nick=native.identity.nick,
@@ -4252,8 +4257,9 @@ def launch_native_server_fixture(
             ec_port=ports["client2_ec"], ec_password=args.api_key, bind_address=bind_address,
             create_sparse_files=False, automatic_smart_id=automatic_smart_id,
             local_kad_seed=local_kad_seed,
+            **guest,
         )
-        app = amule_client.launch_daemon(native.executable, config_dir)
+        app = amule_client.launch_daemon(native.executable, config_dir, **guest)
     else:
         configure_client_profile(
             config_dir=config_dir, app_exe=native.executable, nick=native.identity.nick,
@@ -4292,7 +4298,7 @@ def launch_native_server_fixture(
         try:
             if native.identity.key == "amule":
                 result = amule_client.shutdown_daemon(
-                    app, native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key,
+                    app, wsl_control or native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key,
                 )
                 if cleanup is not None:
                     cleanup.update(result)
