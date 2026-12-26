@@ -175,6 +175,10 @@ def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: 
     """Match the accepted UDP identity and file to the actual TCP writer, without payload relay."""
     requests = []
     writes = []
+    # aMule converts the text source tag back to the FINDBUDDY wire ID
+    # for rendezvous, unlike the source-tag alias in a classic Kad callback.
+    identity = wire_id(buddy_id(target), "Buddy search ID")
+    udp_modes = []
     hello = None
     held = None
     for row in rows:
@@ -194,6 +198,8 @@ def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: 
                 if raw[:17] == b"\x10" + target.user_hash and raw[21:23] == struct.pack("<H", target.tcp_port):
                     if hello:
                         raise ValueError("Additional HELLO from the target")
+                    if body.get("obfuscated") is not True:
+                        raise ValueError("Expected obfuscated HELLO on the held Buddy link")
                     hello, held = row["seq"], remote
             if op != "OP_REASKCALLBACKTCP":
                 continue
@@ -201,6 +207,7 @@ def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: 
             if raw[6:23] != bytes(16) + b"\xa0":
                 continue
             if (not hello or held != remote or body["direction"] != "send" or body["outcome"] != "send_succeeded"
+                    or body.get("obfuscated") is not True
                     or raw[:6] != socket.inet_aton(reader.bind_ip) + struct.pack("<H", reader.udp_port)
                     or len(raw) < 56 or raw[23:39] != reader.user_hash or raw[40:56] != digest):
                 raise ValueError("Rendezvous on an unverified link or with a mismatched endpoint, identity or file")
@@ -210,9 +217,10 @@ def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: 
             raw = bytes.fromhex(body["payloadHex"])
             if raw[16:33] != bytes(16) + b"\xa0":
                 continue
-            if (body["outcome"] != "accepted" or raw[:16] != buddy_id(target)
+            if (body["outcome"] != "accepted" or raw[:16] != identity
                     or len(raw) < 66 or raw[33:49] != reader.user_hash or raw[50:66] != digest):
                 raise ValueError("Mismatched rendezvous request")
+            udp_modes.append(body["obfuscated"])
             requests.append((row["seq"], raw[16:66]))
     if not writes or len(requests) != len(writes) or any(
         not hello < recv < send or before != after
@@ -220,7 +228,8 @@ def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: 
     ):
         raise ValueError(f"Missing or reordered rendezvous evidence: HELLO {hello}, {len(requests)} requests, {len(writes)} writes")
     return {"targetHello": hello, "requests": [r[0] for r in requests], "writes": [r[0] for r in writes],
-            "requesterOptions": requests[0][1][33], "rustFilePackets": 0}
+            "requesterOptions": requests[0][1][33], "rustFilePackets": 0,
+            "obfuscatedLink": True, "obfuscatedRequests": udp_modes}
 
 
 def traffic_proof(bridge_lines: str, host_lines: str, *, target: NativeKadPeer, reader: NativeKadPeer,

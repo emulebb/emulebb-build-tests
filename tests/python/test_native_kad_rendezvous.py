@@ -101,11 +101,12 @@ def signal():
         return {
             "family": kind, "event": "packet", "keys": {"peer": ip}, "seq": seq,
             "body": {"opcodeName": opcode, "direction": "send" if seq == 3 else "recv",
-                     "outcome": "send_succeeded" if seq == 3 else "accepted", "payloadHex": payload.hex()},
+                     "outcome": "send_succeeded" if seq == 3 else "accepted", "obfuscated": kind == "ed2k_tcp",
+                     "payloadHex": payload.hex()},
         }
     hello = b"\x10" + TARGET.user_hash + struct.pack("<IH", 7, TARGET.tcp_port)
     shared = bytes(16) + b"\xa0" + READER.user_hash + b"\xc1" + DIGEST
-    request = proof.buddy_id(TARGET) + shared + bytes(6) + b"\x02"
+    request = bytes(x ^ 255 for x in TARGET.node_id) + shared + bytes(6) + b"\x02"
     forwarded = socket.inet_aton(READER.bind_ip) + struct.pack("<H", READER.udp_port) + shared + bytes(6) + b"\x02"
     socket_id = f"{TARGET.bind_ip}:47056"
     return [
@@ -120,6 +121,18 @@ def test_relay_matches_the_live_owner_and_excludes_file_traffic():
         return proof.signal_proof(rows, target=TARGET, reader=READER, digest=DIGEST)
 
     assert check(signal())["writes"] == [3]
+    assert check(signal())["obfuscatedLink"] is True
+    assert check(signal())["obfuscatedRequests"] == [False]
+    rows = signal()
+    request = rows[1]["body"]
+    request["payloadHex"] = proof.buddy_id(TARGET).hex() + request["payloadHex"][32:]
+    with pytest.raises(ValueError, match="Mismatched rendezvous request"):
+        check(rows)
+    for i in (0, 2):
+        rows = signal()
+        rows[i]["body"]["obfuscated"] = False
+        with pytest.raises(ValueError):
+            check(rows)
     for i in range(3):
         rows = signal()
         rows[i]["keys"]["peer"] = "198.51.100.7:64333"
