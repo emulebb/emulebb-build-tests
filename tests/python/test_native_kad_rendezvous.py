@@ -15,6 +15,15 @@ CONTROL = "192.0.2.5"
 DIGEST = bytes(range(128, 144))
 
 
+def test_only_the_native_buddy_lookup_refers_the_relay():
+    link = proof.BuddyWaiter(RELAY)
+    assert not link.referral(TARGET, TARGET.node_id)
+    assert not link.referral(TARGET, DIGEST)
+    assert not link.referred.is_set()
+    assert link.referral(TARGET, bytes(255 ^ byte for byte in TARGET.node_id)) == (RELAY,)
+    assert link.referred.is_set()
+
+
 def test_legacy_source_has_no_direct_or_transport_hint_and_uses_two_address_orders():
     entry = proof.source_entry(TARGET, RELAY, DIGEST, len(proof.PAYLOAD))
     tags = {name: value for name, value, _ in ed2k_wire.decode_tag_sequence(entry.record[17:], entry.record[16])}

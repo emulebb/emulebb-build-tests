@@ -8,7 +8,7 @@ import struct
 import threading
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -146,12 +146,19 @@ class BuddyWaiter:
     stream: socket.socket | None = None
     incoming: Path | None = None
     process: object | None = None
+    referred: threading.Event = field(default_factory=threading.Event)
+
+    def referral(self, peer: NativeKadPeer, target: bytes) -> tuple[NativeKadPeer, ...]:
+        """Only the first native FINDBUDDY target gets a route to the Rust intermediary."""
+        if target != bytes(255 ^ byte for byte in peer.node_id):
+            return ()
+        self.referred.set()
+        return (self.relay,)
 
     def command(self, password: str, cmd: str) -> str:
         if self.control is None or self.ec_port is None:
             raise ValueError("Missing native Buddy waiter control")
         return amule_client.run_command(self.control, ec_port=self.ec_port, ec_password=password, command=cmd)
-
 
 
 @dataclass
@@ -259,6 +266,8 @@ def start_native_helper(
             testers.append(tester)
 
     def refer_tester(target):
+        if buddy is not None:
+            return buddy.referral(peer, target)
         # Stock starts random maintenance lookups around the same time
         # as the firewall query. Only the latter never enters the normal
         # routing table. Allocate by target so no other lookup warms its IP.
@@ -278,12 +287,12 @@ def start_native_helper(
         owned.callback(witness.close)
         witnesses.append(witness)
         witness.start()
-    # Already-known nodes cannot qualify as fresh UDP firewall testers.
-    # A non-LAN witness keeps Kad out of LAN-only mode.
-    seeds = [*witnesses, buddy.relay] if buddy is not None else witnesses
-    contacts = [kad_nodes.BootstrapContact(w.bind_ip, w.udp_port, w.tcp_port) for w in seeds]
+    # Keep the relay out of the bootstrap set. Official aMule keeps only
+    # two non-LAN contacts per /24 in a bin. Refer it on the real search so
+    # initial maintenance cannot probe it as a TCP firewall tester.
+    contacts = [kad_nodes.BootstrapContact(w.bind_ip, w.udp_port, w.tcp_port) for w in witnesses]
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
-        contacts, node_ids=[w.node_id for w in seeds],
+        contacts, node_ids=[w.node_id for w in witnesses],
     ))
     server = owned.enter_context(socket.create_server((helper, ports["ed2k_tcp"])))
     server.settimeout(45)

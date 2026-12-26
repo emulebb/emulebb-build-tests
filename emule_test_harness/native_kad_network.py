@@ -50,7 +50,7 @@ def acquire(
     # aMule rejects loopback Kad routes. Keep the observed source and
     # Buddy addresses intact all the way through the independent read.
     aliases = owned.enter_context(LanIpPool(bridge, prefix_length=32, candidate_network=network))
-    hosts = aliases.acquire(9 if rendezvous else 7 if reader_seeds else 5, probe_lan=False)
+    hosts = aliases.acquire(7 if rendezvous or reader_seeds else 5, probe_lan=False)
     private = _private_pool(owned, bridge)
     if reader_seeds:
         # The reader's nodes URL and both supporting indexes must be TEST-NET-2.
@@ -61,6 +61,6 @@ def acquire(
     other = owned.enter_context(LanIpPool(bridge, prefix_length=32, candidate_network="192.0.2.0/24"))
     # The first TEST-NET-1 host is the capture control. Give concurrent
     # native bootstrap and firewall lookups disjoint referral addresses.
-    controls = 5 if callback_waiter else 3 if rendezvous else 1
+    controls = 5 if callback_waiter else 4 if rendezvous else 1
     helpers = [local[0], *other.acquire(controls, probe_lan=False)]
     return NativeKadNetwork(hosts[0], local[1:], hosts[1:], helpers)

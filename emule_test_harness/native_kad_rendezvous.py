@@ -207,8 +207,10 @@ def serving(base: str, key: str, count: int) -> dict | None:
     return None
 
 
-def acquire_target(*, dtt, paths, args, owned, hosts, relay, base, report):
+def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report):
     """Wait through the native search timer, with no direct callback or same-server route."""
+    # Leave a free spot for the daemon's /24 in aMule's routing bin.
+    hosts = [lab.reader_hosts[0], lab.reader_hosts[1], lab.helpers[4]]
     share = paths.source_artifacts_dir / "buddy-target-share"
     share.mkdir()
     (share / FILE_NAME).write_bytes(PAYLOAD)
@@ -239,7 +241,10 @@ def acquire_target(*, dtt, paths, args, owned, hosts, relay, base, report):
         details = {key: counter(counters, key) for key in (
             "Buddy Searches", "Buddy Requests Sent", "Buddy Offers Received", "Failed Buddy Connections",
         )}
-        raise RuntimeError(f"Native Buddy unavailable: {details}") from exc
+        raise RuntimeError(f"Native Buddy unavailable: {details}, referred={waiter.referred.is_set()}") from exc
+    if not waiter.referred.is_set():
+        raise ValueError("No observed Kad Buddy lookup for the target")
+    report["referredOnLookup"] = True
     if counter(waiter.command(args.api_key, "statistics"), "Buddies Connected") != 1:
         raise ValueError("The target has no single attached Buddy")
     return peer, waiter
@@ -284,7 +289,7 @@ def concurrent_classic(dtt, host: str, relay: NativeKadPeer, base: str, key: str
 
 def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int) -> dict:
     """Use separate local servers, an unmodified Buddy link and a source-free reader."""
-    target_hosts, reader_and_indexes = lab.reader_hosts[:4], lab.reader_hosts[4:]
+    reader_and_indexes = lab.reader_hosts[2:]
     if len(reader_and_indexes) != 4:
         raise ValueError("Need separate local target and reader routes")
     read_ip, *witnesses = reader_and_indexes
@@ -293,7 +298,7 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int)
     digest = _md4_digest(PAYLOAD)
     with ExitStack() as both:
         target, waiter = acquire_target(
-            dtt=dtt, paths=paths, args=args, owned=both, hosts=target_hosts, relay=relay,
+            dtt=dtt, paths=paths, args=args, owned=both, lab=lab, relay=relay,
             base=base, report=report["target"],
         )
         report["classic"] = concurrent_classic(dtt, lab.helpers[2], relay, base, key)
