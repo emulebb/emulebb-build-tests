@@ -149,7 +149,7 @@ def test_queue_cell_needs_correlated_requests_contention_and_rank(swarm, variant
 
 @pytest.mark.parametrize("ranked", [False, True])
 def test_observation_deadline_cannot_turn_admissions_into_a_pass(swarm, tmp_path, monkeypatch, ranked):
-    share = {"hash": "af" * 16, "link": "link"}
+    share = {"hash": "af" * 16, "link": f"ed2k://|file|test.bin|1024|{'af' * 16}|/"}
     records = iter([[{"seq": 4}], queue_rows() if ranked else [{"seq": 5}]])
     monkeypatch.setattr(swarm, "current_diagnostics", lambda _: next(records))
     monkeypatch.setattr(swarm, "share_fixture", Mock(return_value=share))
@@ -165,6 +165,10 @@ def test_observation_deadline_cannot_turn_admissions_into_a_pass(swarm, tmp_path
     result = swarm.cell_queuing(peer(swarm, 3), [peer(swarm, 1), peer(swarm, 2, "mfc")],
                                  api_key="key", server=object(), artifacts=tmp_path, size=1024,
                                  slot_cap=1, timeout=10, cell_id="queue")
+    assert result["sourceHint"] == "192.0.2.3:4203"
+    swarm.rust_upload_soak.patch_upload_limit.assert_called_once_with("http://192.0.2.3:4403", "key", 64)
+    for submit in (swarm.dtt.add_download, swarm.dtt.add_transfer):
+        assert submit.call_args.args[2] == share["link"][:-2] + "|sources,192.0.2.3:4203|/"
     assert result["admissions"] == {"rust-1": "7", "mfc-2": None}
     assert result["results"] == [{"uploader": "rust-3", "ok": ranked}]
 

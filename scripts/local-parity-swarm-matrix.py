@@ -14,6 +14,7 @@ import secrets
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -476,13 +477,21 @@ def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_k
         raise ValueError("Queuing needs more distinct downloaders than upload slots")
     if uploader.kind == "rust":
         # Keep the first downloads active long enough for the remaining requests.
-        rust_upload_soak.patch_upload_limit(uploader.base_url, api_key, 256)
+        rust_upload_soak.patch_upload_limit(uploader.base_url, api_key, 64)
     else:
         set_max_upload_slots(uploader, slot_cap)
     share = share_fixture(uploader, api_key=api_key, server=server, artifacts=artifacts,
                           size=size, timeout=timeout, cell_id=cell_id)
     after = max(row["seq"] for row in current_diagnostics(uploader))
-    jobs = {d.name: admit_download(d, share, api_key) for d in downloaders}
+    # Source discovery is exercised by the separate transfer cells. Give
+    # each contender the same real endpoint so discovery latency cannot
+    # serialize both downloads behind the time to send a single small file.
+    hinted = {**share, "link": rust_local_ed2k.ed2k_link_with_source(
+        share["link"], uploader.ip, uploader.tcp_port,
+    )}
+    with ThreadPoolExecutor(max_workers=min(8, len(downloaders))) as pool:
+        submissions = {d.name: pool.submit(admit_download, d, hinted, api_key) for d in downloaders}
+        jobs = {name: job.result() for name, job in submissions.items()}
     evidence = {}
 
     def observe():
@@ -497,6 +506,7 @@ def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_k
         evidence.update(ok=False, reason="No complete queue and rank evidence before the deadline")
     print(f"[cell:queuing] {uploader.name} {evidence}", flush=True)
     return {"cell": "queuing", "uploader": uploader.name, "slotCap": slot_cap, "hash": share["hash"],
+            "sourceHint": f"{uploader.ip}:{uploader.tcp_port}",
             "downloaders": len(downloaders), "admissions": jobs, "queueEvidence": evidence,
             "results": [{"uploader": uploader.name, "ok": evidence["ok"]}]}
 
