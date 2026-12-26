@@ -73,11 +73,12 @@ def traces():
     enrolled = buddy + TARGET.user_hash + struct.pack("<HB", TARGET.tcp_port, 0xC1)
     accepted = buddy + RELAY.user_hash + struct.pack("<H", RELAY.tcp_port)
     hello = b"\x10" + TARGET.user_hash + struct.pack("<IH", 7, TARGET.tcp_port)
-    prefix = buddy + b"\x17\x16\x15\x14\x1b\x1a\x19\x18\x1f\x1e\x1d\x1c\x23\x22\x21\x20"
+    published = bytes.fromhex("fcfdfeff f8f9fafb f4f5f6f7 f0f1f2f3")
+    source = b"\x17\x16\x15\x14\x1b\x1a\x19\x18\x1f\x1e\x1d\x1c\x23\x22\x21\x20"
     crypt = b"\x03" + UPLOADER.user_hash
     port = struct.pack("<H", UPLOADER.tcp_port)
-    request = b"\xe4\x52" + prefix + port + bytes(4) + crypt
-    relay = prefix + b"\x0a\x64\x33\xc6" + port + crypt
+    request = b"\xe4\x52" + published + source + port + bytes(4) + crypt
+    relay = buddy + source + b"\x0a\x64\x33\xc6" + port + crypt
     held = f"{TARGET.bind_ip}:5050"
     returned = f"{TARGET.bind_ip}:6060"
     return [
@@ -105,6 +106,21 @@ def test_promotion_requires_a_single_bound_round_trip_and_a_grant_before_parts()
 
     client, relay = traces()
     assert check(client, relay)["uploader"]["promotedGrant"] == 16
+    # Do not accept two agreeing observations in the wrong byte order.
+    wrong_client, wrong_relay = deepcopy(client), deepcopy(relay)
+    enrolled = relay[4]["body"]["payloadHex"][:32]
+    published = client[0]["body"]["decodedHex"][4:36]
+    assert published != enrolled
+    for row in (wrong_client[0], wrong_relay[3]):
+        data = row["body"]["decodedHex"]
+        row["body"]["decodedHex"] = data[:4] + enrolled + data[36:]
+    with pytest.raises(ValueError, match="extended 0x52"):
+        check(wrong_client, wrong_relay)
+    wrong_relay = deepcopy(relay)
+    forwarded = wrong_relay[4]["body"]
+    forwarded["payloadHex"] = published + forwarded["payloadHex"][32:]
+    with pytest.raises(ValueError, match="0x99"):
+        check(client, wrong_relay)
     for change in ({"rank": 2}, {"beforeRelease": 13}, {"detached": False}):
         with pytest.raises(ValueError):
             check(client, relay, **change)

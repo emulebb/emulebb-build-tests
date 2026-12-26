@@ -43,15 +43,19 @@ def witnessed_promotion(
     request = single(uploader_rows, "KADEMLIA_CALLBACK_REQ", "send", relay.udp)
     received = single(relay_rows, "KADEMLIA_CALLBACK_REQ", "recv", uploader.udp)
     written = single(relay_rows, "OP_CALLBACK", "send")
-    prefix = wire_id(relay_case.buddy_id(target), "Buddy ID") + wire_id(source_hash, "source")
+    # The source tag carries aMule's printable ID. The held TCP check
+    # instead uses the original FINDBUDDY bytes, as in attachment_proof.
+    published = relay_case.buddy_id(target)
+    enrolled = wire_id(published, "Buddy ID")
+    source = wire_id(source_hash, "source")
     port = struct.pack("<H", uploader.tcp_port)
     crypt = b"\x03" + uploader.user_hash
-    expected = b"\xe4\x52" + prefix + port + bytes(4) + crypt
+    expected = b"\xe4\x52" + published + source + port + bytes(4) + crypt
     if any(bytes.fromhex(row["body"]["decodedHex"]) != expected for row in (request, received)):
         raise ValueError("The two observations did not match the expected extended 0x52")
     endpoint = written["keys"]["peer"]
     if not endpoint.startswith(target.bind_ip + ":") or bytes.fromhex(written["body"]["payloadHex"]) != (
-        prefix + socket.inet_aton(uploader.bind_ip)[::-1] + port + crypt
+        enrolled + source + socket.inet_aton(uploader.bind_ip)[::-1] + port + crypt
     ):
         raise ValueError("The 0x99 did not match the served Buddy and uploader")
 
