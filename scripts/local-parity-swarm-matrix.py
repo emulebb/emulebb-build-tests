@@ -14,7 +14,6 @@ import secrets
 import sys
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -423,6 +422,7 @@ def queue_evidence(records: list[dict], *, after: int, peers: set[str], file_has
     """Correlate a full queue with this cell's requests and a sent, positive rank."""
     requests: dict[str, int] = {}
     observed: set[str] = set()
+    grants: dict[str, int] = {}
     ranked: dict[str, dict] = {}
     max_waiting = 0
     capacity_seq = None
@@ -434,7 +434,7 @@ def queue_evidence(records: list[dict], *, after: int, peers: set[str], file_has
         kind = rec.get("family"), rec.get("event")
         if kind == ("sched", "capacity_snapshot"):
             waiting = body.get("waitingSessions")
-            if (requests and body.get("effectiveSlotCap") == slot_cap
+            if (requests and len(grants) >= slot_cap and body.get("effectiveSlotCap") == slot_cap
                     and body.get("activeSlots") == slot_cap and type(waiting) is int and waiting > max_waiting):
                 max_waiting, capacity_seq = waiting, seq
             continue
@@ -454,6 +454,7 @@ def queue_evidence(records: list[dict], *, after: int, peers: set[str], file_has
         elif (endpoint in requests and body.get("direction") == "send"
               and body.get("outcome") == "send_succeeded"):
             if op == "OP_ACCEPTUPLOADREQ":
+                grants[address] = seq
                 requests.pop(endpoint)
             elif op in {"OP_QUEUERANKING", "OP_QUEUERANK"}:
                 payload = bytes.fromhex(body.get("payloadHex") or "")
@@ -463,7 +464,7 @@ def queue_evidence(records: list[dict], *, after: int, peers: set[str], file_has
                     ranked[endpoint] = {"requestSeq": requests[endpoint], "rankSeq": seq, "rank": rank}
     return {
         "ok": len(peers) > slot_cap and observed == peers and max_waiting > 0 and bool(ranked),
-        "requesters": sorted(observed), "rankedPeers": ranked,
+        "requesters": sorted(observed), "grants": grants, "rankedPeers": ranked,
         "maxWaitingSessions": max_waiting, "capacitySeq": capacity_seq,
     }
 
@@ -489,14 +490,23 @@ def cell_queuing(uploader: SwarmClient, downloaders: list[SwarmClient], *, api_k
     hinted = {**share, "link": rust_local_ed2k.ed2k_link_with_source(
         share["link"], uploader.ip, uploader.tcp_port,
     )}
-    with ThreadPoolExecutor(max_workers=min(8, len(downloaders))) as pool:
-        submissions = {d.name: pool.submit(admit_download, d, hinted, api_key) for d in downloaders}
-        jobs = {name: job.result() for name, job in submissions.items()}
+    # A previously contacted MFC peer may wait several minutes before reasking.
+    # Admit it first. Gate the challengers on a real grant for this fixture.
+    order = sorted(downloaders, key=lambda peer: peer.kind != "mfc")
+    holders = order[:slot_cap]
+    jobs = {peer.name: admit_download(peer, hinted, api_key) for peer in holders}
     evidence = {}
 
     def observe():
+        if uploader.kind == "rust":
+            # Rust emits capacity_snapshot on inspection, without a periodic tick.
+            cross_client.request_json(uploader.base_url, "GET", "/api/v1/stats", uploader.api_key)
         evidence.update(queue_evidence(current_diagnostics(uploader), after=after, peers=peers,
                                        file_hash=share["hash"], slot_cap=slot_cap))
+        if len(jobs) == slot_cap and all(peer.ip in evidence["grants"] for peer in holders):
+            for peer in order[slot_cap:]:
+                jobs[peer.name] = admit_download(peer, hinted, api_key)
+            return None
         return evidence if evidence["ok"] else None
 
     try:
@@ -585,14 +595,14 @@ def main(argv: list[str] | None = None) -> int:
                        server_ip=ed2k_server.ed2k_host, ed2k_port=ed2k_server.ed2k_port, timeout=args.rest_ready_timeout_seconds,
                        crypt=args.crypt == "on")
             clients.append(c)
-        # Select a fixed slot cap before the first Rust uploader starts.
+        # Prefer an uploader that has not already served the same MFC peer.
         queuing = bool(args.cell) and "queuing" in args.cell
         for j in range(args.rust_count):
             ip = next(ip_iter)
             tcp, udp, rest = (pick_ports(ip, used_ports, 1)[0] for _ in range(3))
             c = SwarmClient("rust", j, ip, tcp, udp, rest, args.api_key)
             owned.callback(stop_client, c, shutdowns)
-            slots = args.queue_slot_cap if (queuing and j == 0) else None
+            slots = args.queue_slot_cap if (queuing and j == args.rust_count - 1) else None
             print(f"[swarm] launching {c.name} on {ip} (ed2k {tcp}/kad {udp}/rest {rest})"
                   + (f" uploadSlots={slots}" if slots is not None else ""), flush=True)
             launch_rust(c, rust_exe=rust_exe, rust_repo=rust_repo, artifacts=artifacts,
@@ -635,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
                         if downs:
                             cells_out.append(cell_transfer(up, downs, compressible=args.compressible, **common))
                 elif cellname == "queuing":
-                    up = (rusts or mfcs)[0]
+                    up = rusts[-1] if rusts else mfcs[0]
                     downs = [c for c in clients if c is not up]
                     cells_out.append(cell_queuing(up, downs, slot_cap=args.queue_slot_cap, **common))
             # Per-combination diff: rust-serving vs MFC-serving the same fixture.

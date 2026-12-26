@@ -107,27 +107,30 @@ def packet(seq, peer, op, payload, incoming=False):
 def queue_rows():
     return [
         packet(5, "192.0.2.1:1001", "OP_STARTUPLOADREQ", "af" * 16, True),
-        packet(6, "192.0.2.2:1002", "OP_STARTUPLOADREQ", "af" * 16, True),
-        {"family": "sched", "event": "capacity_snapshot", "seq": 7,
+        packet(6, "192.0.2.1:1001", "OP_ACCEPTUPLOADREQ", ""),
+        packet(7, "192.0.2.2:1002", "OP_STARTUPLOADREQ", "af" * 16, True),
+        {"family": "sched", "event": "capacity_snapshot", "seq": 8,
          "body": {"effectiveSlotCap": 1, "activeSlots": 1, "waitingSessions": 1}},
-        packet(8, "192.0.2.2:1002", "OP_QUEUERANKING", "0100" + "00" * 10),
+        packet(9, "192.0.2.2:1002", "OP_QUEUERANKING", "0100" + "00" * 10),
     ]
 
 
-@pytest.mark.parametrize("variant", ["ok", "earlier", "wrong-file", "missing-request", "other-session",
+@pytest.mark.parametrize("variant", ["ok", "earlier", "no-grant", "wrong-file", "missing-request", "other-session",
                                      "failed", "no-wait", "wrong-cap", "no-rank", "granted", "short", "zero"])
 def test_queue_cell_needs_correlated_requests_contention_and_rank(swarm, variant):
     rows = queue_rows()
+    if variant == "no-grant":
+        rows.pop(1)
     if variant == "wrong-file":
-        rows[1]["body"]["payloadHex"] = "ff" * 16
+        rows[2]["body"]["payloadHex"] = "ff" * 16
     if variant == "other-session":
         rows[-1]["keys"]["peer"] = "192.0.2.2:1010"
     if variant == "failed":
         rows[-1]["body"]["outcome"] = "send_failed"
     if variant == "no-wait":
-        rows[2]["body"]["waitingSessions"] = 0
+        rows[3]["body"]["waitingSessions"] = 0
     if variant == "wrong-cap":
-        rows[2]["body"]["effectiveSlotCap"] = 3
+        rows[3]["body"]["effectiveSlotCap"] = 3
     if variant == "short":
         rows[-1]["body"]["payloadHex"] = "0100"
     if variant == "zero":
@@ -137,20 +140,23 @@ def test_queue_cell_needs_correlated_requests_contention_and_rank(swarm, variant
     if variant == "no-rank":
         rows.pop()
     if variant == "granted":
-        rows[-1]["seq"] = 9
-        rows.insert(-1, packet(8, "192.0.2.2:1002", "OP_ACCEPTUPLOADREQ", ""))
+        rows[-1]["seq"] = 10
+        rows.insert(-1, packet(9, "192.0.2.2:1002", "OP_ACCEPTUPLOADREQ", ""))
     result = swarm.queue_evidence(rows, after=5 if variant == "earlier" else 4,
                                   peers={"192.0.2.1", "192.0.2.2"}, file_hash="AF" * 16, slot_cap=1)
     assert result["ok"] is (variant == "ok")
     if variant == "ok":
-        assert result["rankedPeers"] == {"192.0.2.2:1002": {"requestSeq": 6, "rankSeq": 8, "rank": 1}}
-        assert result["capacitySeq"] == 7
+        assert result["grants"] == {"192.0.2.1": 6}
+        assert result["rankedPeers"] == {"192.0.2.2:1002": {"requestSeq": 7, "rankSeq": 9, "rank": 1}}
+        assert result["capacitySeq"] == 8
 
 
 @pytest.mark.parametrize("ranked", [False, True])
 def test_observation_deadline_cannot_turn_admissions_into_a_pass(swarm, tmp_path, monkeypatch, ranked):
     share = {"hash": "af" * 16, "link": f"ed2k://|file|test.bin|1024|{'af' * 16}|/"}
-    records = iter([[{"seq": 4}], queue_rows() if ranked else [{"seq": 5}]])
+    rows = queue_rows()
+    records = iter([[{"seq": 4}], rows[:2], rows if ranked else rows[:2]])
+    monkeypatch.setattr(swarm.cross_client, "request_json", Mock())
     monkeypatch.setattr(swarm, "current_diagnostics", lambda _: next(records))
     monkeypatch.setattr(swarm, "share_fixture", Mock(return_value=share))
     monkeypatch.setattr(swarm.rust_upload_soak, "patch_upload_limit", Mock())
@@ -158,18 +164,24 @@ def test_observation_deadline_cannot_turn_admissions_into_a_pass(swarm, tmp_path
     monkeypatch.setattr(swarm.dtt, "add_transfer", Mock(return_value={}))
 
     def one_observation(probe, **_):
+        assert not swarm.dtt.add_download.called
+        assert swarm.dtt.add_transfer.called
+        assert probe() is None
+        assert swarm.dtt.add_download.called
         if probe() is None:
             raise swarm.rust_local_ed2k.WaitDeadlineExceeded("no proof")
 
     monkeypatch.setattr(swarm.rust_local_ed2k, "wait_for", one_observation)
-    result = swarm.cell_queuing(peer(swarm, 3), [peer(swarm, 1), peer(swarm, 2, "mfc")],
+    result = swarm.cell_queuing(peer(swarm, 3), [peer(swarm, 2), peer(swarm, 1, "mfc")],
                                  api_key="key", server=object(), artifacts=tmp_path, size=1024,
                                  slot_cap=1, timeout=10, cell_id="queue")
     assert result["sourceHint"] == "192.0.2.3:4203"
     swarm.rust_upload_soak.patch_upload_limit.assert_called_once_with("http://192.0.2.3:4403", "key", 64)
     for submit in (swarm.dtt.add_download, swarm.dtt.add_transfer):
         assert submit.call_args.args[2] == share["link"][:-2] + "|sources,192.0.2.3:4203|/"
-    assert result["admissions"] == {"rust-1": "7", "mfc-2": None}
+    assert result["admissions"] == {"rust-2": "7", "mfc-1": None}
+    assert swarm.cross_client.request_json.call_count == 2
+    swarm.cross_client.request_json.assert_called_with("http://192.0.2.3:4403", "GET", "/api/v1/stats", "key")
     assert result["results"] == [{"uploader": "rust-3", "ok": ranked}]
 
 
