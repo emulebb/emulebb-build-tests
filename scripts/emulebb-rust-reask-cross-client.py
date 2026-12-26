@@ -1242,11 +1242,9 @@ def find_transfer_source(
 
 def create_rust_download(base_url: str, api_key: str, link: str, file_hash: str) -> str:
     """Capture the exact Rust job while retaining protocol hash evidence separately."""
-    payload = cc.request_json(
-        base_url, "POST", "/api/v1/downloads", api_key,
-        {"source": {"type": "ed2k-link", "link": link}, "intent": "started"}, expected_status=201,
-    )
-    return require_download_id(_api_data(payload), expected_hash=file_hash)
+    result, _ = dtt.post_rust_download(base_url, api_key, link, intent="started")
+    payload = dtt.rest_smoke.require_json_object(result, 201)
+    return require_download_id(payload, expected_hash=file_hash)
 
 
 def wait_for_rust_source_absent(base_url: str, api_key: str, *, download_id: str,

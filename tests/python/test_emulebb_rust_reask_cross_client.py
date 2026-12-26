@@ -1313,17 +1313,74 @@ def test_runner_loads_the_accepted_stock_client_udp_record() -> None:
     )
 
 
-def test_rust_download_creation_captures_native_job_id(monkeypatch):
+def test_rust_download_creation_retries_refused_admission_and_captures_native_id(monkeypatch):
+    module = _load_module()
+    calls, delays = [], []
+    smoke = module.dtt.rest_smoke
+
+    def request(_base, path, **kwargs):
+        calls.append((path, kwargs["method"], kwargs["json_body"]))
+        if len(calls) == 1:
+            return {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {}}}}
+        item = {"id": "7", "hash": FILE_HASH}
+        return {
+            "status": 201, "json": item,
+            "headers": {smoke.REST_CONTRACT_VERSION_HEADER: smoke.REST_CONTRACT_VERSION},
+            "raw_json": {"data": item, "meta": {"apiVersion": "v1"}},
+        }
+
+    monkeypatch.setattr(smoke, "http_request", request)
+    monkeypatch.setattr(module.dtt.time, "sleep", delays.append)
+    assert module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH) == "7"
+    assert delays == [0.25]
+    assert calls == [("/api/v1/downloads", "POST", {
+        "source": {"type": "ed2k-link", "link": "fixture-link"}, "intent": "started",
+    })] * 2
+
+
+@pytest.mark.parametrize("case", ["duplicate", "lost", "ambiguous", "wrong-hash", "missing-meta"])
+def test_rust_download_creation_never_replays_ambiguous_post(monkeypatch, case):
     module = _load_module()
     calls = []
-    def request(*args, expected_status):
-        assert expected_status == 201
-        calls.append(args)
-        return {"data": {"id": "7", "hash": FILE_HASH}}
-    monkeypatch.setattr(module.cc, "request_json", request)
-    assert module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH) == "7"
-    assert calls[0][2] == "/api/v1/downloads"
-    assert calls[0][4] == {"source": {"type": "ed2k-link", "link": "fixture-link"}, "intent": "started"}
+
+    def request(_base, path, **kwargs):
+        calls.append(path)
+        if case == "lost":
+            if len(calls) == 1:
+                raise TimeoutError("response lost")
+            pytest.fail("a lost response is not a refusal")
+        if case == "ambiguous":
+            error = {"code": "PERSISTENCE_BUSY", "details": {"committed": True}}
+            return {"status": 503, "raw_json": {"error": error}}
+        item = {"id": "7", "hash": "0" * 32 if case == "wrong-hash" else FILE_HASH}
+        raw = {"data": item}
+        if case != "missing-meta":
+            raw["meta"] = {"apiVersion": "v1"}
+        return {"status": 200 if case == "duplicate" else 201, "json": item, "raw_json": raw}
+
+    monkeypatch.setattr(module.dtt.rest_smoke, "http_request", request)
+    with pytest.raises((AssertionError, RuntimeError, TimeoutError)):
+        module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH)
+    assert calls == ["/api/v1/downloads"]
+
+
+def test_download_creation_does_not_retry_reset_in_http_transport(monkeypatch):
+    module = _load_module()
+    attempts, sleeps = [], []
+
+    def reset(request, **_kwargs):
+        attempts.append((request.get_method(), request.selector))
+        error = ConnectionResetError("response lost")
+        error.winerror = 10054  # The transport retries this error on safe reads.
+        raise error
+
+    monkeypatch.setattr(module.dtt.rest_smoke.urllib.request, "urlopen", reset)
+    monkeypatch.setattr(module.dtt.time, "sleep", sleeps.append)
+    with pytest.raises(ConnectionResetError):
+        module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH)
+    assert attempts == [("POST", "/api/v1/downloads")]
+    assert sleeps == []
+
 
 
 def test_rust_source_absence_requires_all_pages(monkeypatch):

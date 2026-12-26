@@ -3008,9 +3008,9 @@ def add_transfer(
     return {"response": summary, "item": item}
 
 
-def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
-                 intent: str = "started") -> dict[str, object]:
-    """Admit one Rust job and retain the allocated ID returned by the daemon."""
+def post_rust_download(base_url: str, api_key: str, link: str, *,
+                       intent: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Submit one link and leave success-envelope checks to the calling campaign."""
     # Same bounded backoff as release smoke. Retry only an unambiguous
     # refusal before creation. A lost reply can mean the job already exists.
     retry_delays = (0.25, 0.5, 1.0, 2.0)
@@ -3019,7 +3019,7 @@ def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
         result = rest_smoke.http_request(
             base_url, "/api/v1/downloads", method="POST", api_key=api_key,
             json_body={"source": {"type": "ed2k-link", "link": link}, "intent": intent},
-            request_timeout_seconds=30.0,
+            request_timeout_seconds=30.0, retry_transient=False,
         )
         status = result.get("status")
         if status in (200, 201):
@@ -3035,7 +3035,14 @@ def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
         delay = retry_delays[attempt]
         refusals.append({"status": status, "code": error["code"], "retryAfterSeconds": delay})
         time.sleep(delay)
-    item = response_payload(result, status)
+    return result, refusals
+
+
+def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
+                 intent: str = "started") -> dict[str, object]:
+    """Admit one Rust job and retain the allocated ID returned by the daemon."""
+    result, refusals = post_rust_download(base_url, api_key, link, intent=intent)
+    item = response_payload(result, result["status"])
     job_id = item.get("id") if isinstance(item, dict) else None
     if (not isinstance(job_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", job_id)
             or int(job_id) > 9223372036854775807

@@ -279,6 +279,7 @@ testpaths = [
     "test_windows_x86_replay_media.py",
 ]
 "scripts/deterministic-two-client-transfer.py" = [
+    "test_emulebb_rust_reask_cross_client.py",
     "test_local_parity_swarm_matrix.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
