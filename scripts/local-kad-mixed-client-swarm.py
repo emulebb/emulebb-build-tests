@@ -41,7 +41,7 @@ from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME
 from emule_test_harness.native_kad_recovery import RecoveryRound  # noqa: E402
 from emule_test_harness.native_kad_rotation import RotationOffers, RotationPeer, observe_rotation  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
-    RustRestFailure, publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected,
+    RustRestFailure, publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected, wait_for_rest_ready,
 )
 
 
@@ -541,7 +541,10 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
             )
         owned.callback(rust_client.stop_process_tree, process)
         base = f"http://{rest_host}:{rest_port}"
-        rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+        if pair:
+            wait_for_rest_ready(base, process, output, args.api_key, args.rest_ready_timeout_seconds)
+        else:
+            rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
         request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
         stream, refused_probe = accept_plain_server_login(
             owned, server, expect_probe=correlation is not None or native_proof.get("ed2kObfuscation", False),

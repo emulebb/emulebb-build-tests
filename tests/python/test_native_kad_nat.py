@@ -15,6 +15,30 @@ from emule_test_harness import amule_client, native_kad_nat as nat, native_kad_n
 ROLES = ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_out", "observed")
 
 
+def test_linux_pair_defers_desktop_imports_for_each_swarm(tmp_path, monkeypatch):
+    from emule_test_harness import script_modules
+
+    monkeypatch.setattr(script_modules.sys, "platform", "linux")
+    for owner in ("first", "second"):
+        monkeypatch.setitem(script_modules.sys.modules, f"{owner}_desktop", None)
+    calls = []
+    (tmp_path / "desktop-helper.py").write_text(
+        "calls.append(__name__)\nvalue = 17\n", encoding="utf-8",
+    )
+
+    def load(owner):
+        return script_modules.load_script_module(
+            "desktop", "desktop-helper.py", scripts_dir=tmp_path,
+            initial_globals={"calls": calls}, desktop_owner=owner,
+        )
+
+    first, second = load("first"), load("second")
+    assert calls == []
+    assert second.value == first.value == 17
+    assert calls == ["second_desktop", "first_desktop"]
+
+
+
 def counters(**values):
     return {
         name: {"bytes": values.get(name, 0), "packets": (values.get(name, 0) + 499) // 500}

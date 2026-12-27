@@ -23,7 +23,9 @@ from .script_modules import load_script_module
 from .workspace_layout import resolve_selected_workspace_repo
 
 
-live_common = load_script_module("emule_live_profile_common_rust_ed2k", "emule-live-profile-common.py")
+live_common = load_script_module(
+    "emule_live_profile_common_rust_ed2k", "emule-live-profile-common.py", desktop_owner=__name__,
+)
 RUST_ED2K_SERVER_EXE_ENV = "EMULEBB_TEST_RUST_ED2K_SERVER_EXE"
 RUST_ED2K_WSL_DISTRIBUTION_ENV = "EMULEBB_TEST_WSL_DISTRIBUTION"
 MANAGED_SERVER_BUILD_SCHEMA = "emulebb.ed2k-server-managed-build/1"

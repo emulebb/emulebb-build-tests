@@ -79,9 +79,9 @@ from emule_test_harness.script_modules import load_script_module  # noqa: E402
 
 harness_cli_common = load_script_module("harness_cli_common", "harness-cli-common.py")
 live_common = load_script_module(
-    "emule_live_profile_common", "emule-live-profile-common.py"
+    "emule_live_profile_common", "emule-live-profile-common.py", desktop_owner=__name__,
 )
-rest_smoke = load_script_module("rest_api_smoke", "rest-api-smoke.py")
+rest_smoke = load_script_module("rest_api_smoke", "rest-api-smoke.py", desktop_owner=__name__)
 
 SUITE_NAME = "deterministic-two-client-transfer"
 API_KEY = "deterministic-two-client-transfer-key"
