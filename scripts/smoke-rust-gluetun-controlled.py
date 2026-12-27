@@ -325,6 +325,9 @@ class LeaseTrial:
         return (grant["source"] == "leaseFile" and grant["status"] == expected and grant["port"] is None
                 and not state["endpoints"] and network["binding"]["resolveResult"] == "waiting")
 
+    def withdrawn(self) -> bool:
+        return self.inactive("route_unavailable")
+
     def assign(self, address: str, port: int, *, prior: str | None = None):
         from emule_test_harness.external_port_lease import admitted_assignment, write_assignment
 
@@ -611,7 +614,10 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
 
                         wait_until(outage, 30, "loss of the controlled tun0 address")
                         if trial:
-                            wait_until(lambda: trial.inactive("routeUnavailable"), 20, "assignment withdrawal with the tunnel")
+                            wait_until(trial.withdrawn, 20, "assignment withdrawal with the tunnel")
+                            report.setdefault("withdrawals", []).append({
+                                "index": prior[0], "port": trial.port, "status": report["lastGrant"]["status"],
+                            })
                         if "-P OUTPUT DROP" not in docker("exec", client, "iptables", "-S", "OUTPUT").stdout:
                             raise RuntimeError("The namespace lost its deny-by-default egress firewall")
                         if suffix == 243:

@@ -71,6 +71,26 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
         trial.verified(address, status)
 
 
+def test_tunnel_withdrawal_requires_route_loss_and_no_retained_listener(tmp_path):
+    module = load_module("smoke-rust-gluetun-controlled")
+    grant = {"source": "leaseFile", "port": None, "status": "route_unavailable"}
+    state = {"forwardedPort": grant, "endpoints": []}
+    network = {"diagnostics": state, "binding": {"resolveResult": "waiting"}}
+    trial = module.LeaseTrial(tmp_path, lambda: network, lambda: [], {})
+    assert trial.withdrawn()
+    grant["status"] = "expired"
+    assert not trial.withdrawn()
+    grant["status"] = "route_unavailable"
+    grant["port"] = module.LEASE_PORTS[0]
+    assert not trial.withdrawn()
+    grant["port"] = None
+    state["endpoints"] = [{"role": "kad_udp"}]
+    assert not trial.withdrawn()
+    state["endpoints"] = []
+    network["binding"]["resolveResult"] = "resolved"
+    assert not trial.withdrawn()
+
+
 @pytest.mark.parametrize("fault", ["hosted", "mode", "helper", "peer", "identity", "config", "absent", None])
 def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatch, fault):
     module = load_module("smoke-rust-gluetun-controlled")
