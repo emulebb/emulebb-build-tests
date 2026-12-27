@@ -359,11 +359,15 @@ class LeaseTrial:
         current = [row for row in rows[self.cursor:] if row.get("source") == address]
         by_kind = {row["kind"]: row for row in current if row.get("port") == self.port}
         listeners = observed_external_port(status["network"], self.port, "tun0", address)
+        exchanges = [row for row in current if row["kind"] == "kadExchange" and row.get("port") == self.port]
         self.report["latestPeerServices"] = {
             "matchingListeners": listeners, "readiness": status["network"]["diagnostics"]["readiness"],
             "address": address, "port": self.port, "witnesses": sorted({row["kind"] for row in current}),
             "matchedPort": sorted(by_kind), "ed2kHighId": status["stats"]["ed2kHighId"],
-            "kadConnected": status["kad"]["connected"],
+            "kadConnected": status["kad"]["connected"], "kadRunning": status["kad"]["running"],
+            "kadContacts": status["kad"]["contactCount"],
+            "bootstrapResponders": len({e["responder"] for e in exchanges if e["reply"] == 0x09}),
+            "lookupResponders": len({e["responder"] for e in exchanges if e["reply"] == 0x29}),
         }
         if not (listeners and {"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= by_kind.keys()
                 and by_kind["helloAnswer"]["udp"] == self.port and by_kind["inboundPong"]["witness"] > 0
@@ -654,8 +658,13 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                         trial.assign(expected_ip, LEASE_PORTS[2], prior="expired")
                     wait_until(recovered, 90, "recreated controlled tun0 with a new address and index")
                     if suffix != 243:
-                        wait_until(lambda: peer_services(expected_ip), 120,
-                                   "same-daemon eD2K, Kad and TCP/UDP recovery")
+                        def recovered_services():
+                            ready = peer_services(expected_ip)
+                            if trial and suffix == 241:
+                                download.progress()
+                            return ready
+
+                        wait_until(recovered_services, 120, "same-daemon eD2K, Kad and TCP/UDP recovery")
                         if trial and suffix == 241:
                             wait_until(download.finished, 155, "automatic download of the missing tail")
                     else:

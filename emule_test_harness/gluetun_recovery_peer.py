@@ -117,10 +117,15 @@ class TransferTrial:
             raise RuntimeError("The controlled source failed during tunnel recovery")
         return events
 
-    def held(self, *, offline=False):
+    def progress(self):
+        """Record the same job independently of the Kad bootstrap verdict."""
         events = self._legs()
         job = self.request(self.path)
         self._validate(job)
+        return job, events
+
+    def held(self, *, offline=False):
+        job, events = self.progress()
         if not events:
             return False
         if (len(events) != 1 or events[0]["kind"] != "heldTail" or events[0]["sentBytes"] != self.head
@@ -135,9 +140,7 @@ class TransferTrial:
         return True
 
     def finished(self, *, cold=False):
-        events = self._legs()
-        job = self.request(self.path)
-        self._validate(job)
+        job, events = self.progress()
         if [e["kind"] for e in events] != ["heldTail", "transferTail"] or job["state"] != "completed":
             return False
         delivery = job.get("delivery") or {}
@@ -266,7 +269,8 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
         def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
             reply = super()._kad_reply(packet, peer)
             if reply is not None and reply[1] in (0x09, 0x29):
-                record({"source": peer[0], "kind": "kadExchange", "port": peer[1]})
+                record({"source": peer[0], "kind": "kadExchange", "port": peer[1],
+                        "responder": self.bind_ip, "reply": reply[1]})
             return reply
 
     class Nodes(BaseHTTPRequestHandler):

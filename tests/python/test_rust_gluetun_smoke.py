@@ -118,6 +118,7 @@ def test_tunnel_download_requires_identical_job_verified_prefix_and_cold_digest(
     with pytest.raises(RuntimeError, match="source failed"):
         trial.finished(cold=True)
 
+
 def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     # Linux guests cannot import the Windows host process monitor.
     monkeypatch.setitem(sys.modules, "emule_test_harness.nat_lease_campaign", None)
@@ -125,6 +126,7 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     address = "10.77.0.241"
     port = module.LEASE_PORTS[1]
     current = [{"source": address, "kind": kind, "port": port} for kind in ("ed2kLogin", "kadExchange")]
+    current[1].update(responder="10.77.0.4", reply=0x09)
     current.extend([{"source": address, "kind": "inboundPong", "port": port, "witness": 32001},
                     {"source": address, "kind": "helloAnswer", "port": port, "udp": port}])
     rows = current.copy()
@@ -137,7 +139,8 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     report = {"assignments": []}
     trial = module.LeaseTrial(tmp_path, lambda: network, lambda: rows, report)
     monkeypatch.setattr(module, "wait_until", lambda test, *_: test() or pytest.fail("unexpected incomplete binding"))
-    status = {"network": network, "stats": {"ed2kHighId": True}, "kad": {"connected": True}}
+    status = {"network": network, "stats": {"ed2kHighId": True},
+              "kad": {"connected": True, "running": True, "contactCount": 10}}
     trial.assign(address, port)
     assert json.loads((tmp_path / "lease.json").read_text())["port"] == port
     assert report["lastBinding"]["readiness"] == "stopped"
@@ -156,6 +159,13 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     assert not trial.verified(address, status)
     assert not report["latestPeerServices"]["matchingListeners"]
     network["diagnostics"]["endpoints"] = endpoints
+    status["kad"].update(connected=False, contactCount=9)
+    rows.extend([current[1], dict(current[1], reply=0x29), dict(current[1], port=port + 1, responder="10.77.0.5")])
+    assert not trial.verified(address, status)
+    pending = report["latestPeerServices"]
+    assert pending["kadRunning"] and pending["kadContacts"] == 9
+    assert pending["bootstrapResponders"] == 1 and pending["lookupResponders"] == 1
+    status["kad"].update(connected=True, contactCount=10)
     assert trial.verified(address, status)
     assert len(report["assignments"]) == 1
     rows.append({"kind": "competingMapping", "source": "10.77.0.240"})
