@@ -1041,6 +1041,9 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         assert result["daemonFailure"] == {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
                                            "payloadVerified": True, "jobId": "1002", "hash": file_hash,
                                            "generation": "9007199254740993"}
+        assert result["deliveryRetryRequest"] == {
+            "retryDelivery": {"id": "1002", "generation": "9007199254740993"},
+        }
         assert result["deliveryRetry"] == {"id": "1002", "status": "accepted", "httpStatus": 202}
         assert result["delivery"] == {"jobId": "1002", "hash": file_hash, "sha256": sha256, "reusedJob": True}
         assert result["recovered"] is True and states == {"removed": True, "reserve": 0}

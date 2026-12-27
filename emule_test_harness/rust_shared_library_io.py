@@ -5486,6 +5486,7 @@ def low_resource_disk_recovery(
     route = "/api/v1/downloads/start"
     retry_body = {"retryDelivery": {"id": job_id, "generation": evidence["daemonFailure"]["generation"]}}
     _validate_low_disk_post(openapi, route, retry_body)
+    evidence["deliveryRetryRequest"] = retry_body
     retried = native.request_document(
         receiver_url, "POST", route, API_KEY, retry_body, expected_statuses=(207,),
     )

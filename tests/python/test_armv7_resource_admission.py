@@ -140,6 +140,7 @@ def test_worker_joins_leaf_before_private_namespace_and_drops_privileges(monkeyp
 
 @pytest.mark.parametrize("fault", [
     None, "short", "scope", "oom", "watcher", "archive", "same-job", "retirement-busy", "catalog-busy",
+    "generation", "stale", "numeric", "zero", "overflow", "no-retry", "wrong-job", "rejected", "generic-start",
 ])
 def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_report, fault):
     media = {"sourceSha": "a" * 40, "harnessSha": "b" * 40, "packageSha256": "c" * 64,
@@ -172,12 +173,16 @@ def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_
                                   "receiverCatalog": {"sharedFilesTotal": 1000, "completionSource": "structuredLog",
                                                       "running": False, "pending": False},
                                   "daemonFailure": {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
-                                                    "payloadVerified": True, "jobId": "1", "hash": "2" * 32},
+                                                    "payloadVerified": True, "jobId": "1", "hash": "2" * 32,
+                                                    "generation": "9007199254740993"},
+                                  "deliveryRetryRequest": {"retryDelivery": {"id": "1", "generation": "9007199254740993"}},
+                                  "deliveryRetry": {"id": "1", "status": "accepted", "httpStatus": 202},
                                   "delivery": {"reusedJob": True, "sha256": "1" * 64, "jobId": "1", "hash": "2" * 32},
                                   "expectedSha256": "1" * 64},
         },
     }
     campaign = report["campaign"]
+    disk = campaign["boundedFilesystem"]
     if fault == "short":
         campaign["observationSeconds"] = 1799.9
     elif fault == "scope":
@@ -194,6 +199,21 @@ def test_armv7_regression_requires_exact_archive_duration_and_mixed_work(worker_
         transfer["retirement"]["libraryPresent"] = None
     elif fault == "catalog-busy":
         campaign["boundedFilesystem"]["receiverCatalog"]["pending"] = True
+    elif fault == "generation":
+        del disk["daemonFailure"]["generation"]
+    elif fault == "stale":
+        disk["deliveryRetryRequest"]["retryDelivery"]["generation"] = "9007199254740992"
+    elif fault in ("numeric", "zero", "overflow"):
+        generation = {"numeric": 3, "zero": "0", "overflow": "9223372036854775808"}[fault]
+        disk["daemonFailure"]["generation"] = disk["deliveryRetryRequest"]["retryDelivery"]["generation"] = generation
+    elif fault == "no-retry":
+        del disk["deliveryRetry"]
+    elif fault == "wrong-job":
+        disk["deliveryRetry"]["id"] = "2"
+    elif fault == "rejected":
+        disk["deliveryRetry"]["status"] = "rejected"
+    elif fault == "generic-start":
+        disk["deliveryRetryRequest"] = {"ids": ["1"]}
     if fault:
         with pytest.raises(ValueError, match="ARMv7"):
             admission.require_regression(report, media)
