@@ -279,11 +279,9 @@ def address_evidence(base: str, api_key: str, expected: str | None) -> str | Non
     return expected
 
 
-def discovery_offer(
-    *, dtt, args, base, stream, peer, has_address, mode, reporters, output, finish, udp,
-    payload, file_hash, incoming, digest,
-):
-    link = dtt.amule_client.file_link(FILE_NAME, len(payload), file_hash)
+def start_kad_download(*, dtt, args, base, stream, has_address, file_name, size, file_hash):
+    """Start one real download with an empty server source set."""
+    link = dtt.amule_client.file_link(file_name, size, file_hash)
     job = dtt.add_download(base, args.api_key, link, file_hash)
     if has_address:
         # The independent Kad result must be the only source.
@@ -298,6 +296,17 @@ def discovery_offer(
                 break
         else:
             raise ValueError("Missing server source request")
+    return job
+
+
+def discovery_offer(
+    *, dtt, args, base, stream, peer, has_address, mode, reporters, output, finish, udp,
+    payload, file_hash, incoming, digest,
+):
+    job = start_kad_download(
+        dtt=dtt, args=args, base=base, stream=stream, has_address=has_address,
+        file_name=FILE_NAME, size=len(payload), file_hash=file_hash,
+    )
 
     def decision():
         lines = [

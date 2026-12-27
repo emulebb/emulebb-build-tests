@@ -155,6 +155,75 @@ def test_promotion_distinguishes_classic_and_extended_findbuddy():
     assert proof.relay_case.relay_node_id(stock=True) != proof.relay_case.relay_node_id()
 
 
+def test_route_pair_requires_one_acquisition_and_independent_indexes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    rows = []
+    monkeypatch.setattr(proof.diagnostic_logs, "summarize_download_preparation",
+                        lambda *_: {"probeEvents": rows})
+    direct = SimpleNamespace(bind_ip="198.51.100.1", evidence=lambda: {"sourceResults": 1})
+    buddy = SimpleNamespace(bind_ip="198.51.100.2", returned=SimpleNamespace(is_set=lambda: True))
+
+    def check():
+        return proof.qualified_pair(tmp_path, "7", [direct], [buddy])
+
+    assert check() is None
+    rows.append({"message": "Kad source supplement finished", "source_count": 1, "generation": 3})
+    rows.append(dict(rows[0], source_count=2))
+    with pytest.raises(ValueError, match="retained 1 routes"):
+        check()
+    rows.pop(0)
+    assert check() == {"directIndexes": 1, "buddyIndexes": 1, "generation": 3, "sourceCount": 2}
+    buddy.bind_ip = direct.bind_ip
+    with pytest.raises(ValueError, match="independent"):
+        check()
+
+
+def test_fallback_requires_serial_routes_exact_hash_and_one_obfuscated_return(monkeypatch):
+    client, relay = traces()
+    request = client[0]
+    request["ts"] = "2026-11-08T08:00:45.000Z"
+    old = proof.replace(TARGET, udp_port=5991)
+    direct = frame(8, "OP_DIRECTCALLBACKREQ", "send", old.udp, b"", udp=True)
+    direct["ts"] = "2026-11-08T08:00:00.000Z"
+    # The datagram decoder has independent raw and transport controls.
+    # Here the boundary receives its pair of ordered, confirmed send rows.
+    def attempted(rows, **kwargs):
+        assert kwargs["endpoint"] == old.udp and kwargs["mode"] == "plaintext"
+        return {"packet": 8, "sent": 9}
+
+    monkeypatch.setattr(queue, "originated_udp", attempted)
+    received = frame(17, "OP_REQUESTPARTS", "send", client[1]["keys"]["peer"], SOURCE)
+    valid = [direct, *client[:3], received]
+
+    def check(rows, *, silent=old):
+        return proof.witnessed_fallback(
+            rows, relay, target=TARGET, relay=RELAY, reader=UPLOADER, silent=silent,
+            captured=[b""], source_hash=SOURCE,
+        )
+
+    result = check(valid)
+    assert result["waitSeconds"] == 45
+    assert result["requestedParts"] == 17 and result["tcpObfuscated"] is True
+    for extra in (
+        direct, client[1], frame(11, "OP_REASKCALLBACKUDP", "send", RELAY.udp, b""),
+        frame(12, "OP_CALLBACKREQUEST", "send", TARGET.udp, b""),
+    ):
+        with pytest.raises(ValueError):
+            check([*valid, extra])
+    for silent in (TARGET, proof.replace(old, user_hash=b"X" * 16)):
+        with pytest.raises(ValueError):
+            check(valid, silent=silent)
+    for changes in ({"obfuscated": False}, {"payloadHex": UPLOAD.hex()}):
+        wrong = deepcopy(valid)
+        wrong[-1]["body"].update(changes)
+        with pytest.raises(ValueError):
+            check(wrong)
+    request["ts"] = "2026-11-08T08:00:03.500Z"
+    with pytest.raises(ValueError, match="expire"):
+        check(valid)
+
+
 def test_promotion_requires_a_single_bound_round_trip_and_a_grant_before_parts():
     def check(client, relay, **changes):
         evidence = {"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12, **changes}

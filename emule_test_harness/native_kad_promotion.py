@@ -1,10 +1,13 @@
-"""Prove a detached stock or aMule waiter's promotion through a second Rust daemon."""
+"""Verify a served LowID peer on queued upload promotion or download route fallback."""
 
 from __future__ import annotations
 
+import hashlib
 import socket
 import struct
 from contextlib import ExitStack
+from dataclasses import replace
+from datetime import datetime
 
 from . import (
     amule_client, converged_live_wire, diagnostic_logs, ed2k_wire as wire, kad_nodes, native_direct_callback as queue,
@@ -16,13 +19,10 @@ from .local_kad_peer import receive_frame
 from .scripted_actions import _md4_digest
 
 
-def witnessed_promotion(
-    uploader_rows, relay_rows, *, target, relay, uploader, evidence, upload_hash: bytes, source_hash: bytes,
-    stock: bool = False,
-) -> dict:
-    """Compare exact packets across daemons. Sequence numbers are local to each process."""
-    if source_hash == upload_hash or not evidence["detached"] or evidence["rank"] != 1:
-        raise ValueError("The queued share and independent callback source must be distinct")
+def witnessed_relay(
+    requester_rows, relay_rows, *, target, relay, requester, source_hash: bytes, stock: bool,
+) -> tuple[int, dict]:
+    """Bind a single extended 0x52 to a previously admitted 0x99 socket."""
 
     def packets(rows, op, direction):
         return [row for row in rows if row["event"] == "packet" and row["body"].get("opcodeName") == op
@@ -38,44 +38,63 @@ def witnessed_promotion(
             raise ValueError(f"Unexpected route or outcome for {op}")
         return frame
 
-    for other in ("OP_DIRECTCALLBACKREQ", "OP_CALLBACKREQUEST", "OP_GLOBCALLBACKREQ"):
-        if packets(uploader_rows, other, "send"):
+    for other in ("OP_CALLBACKREQUEST", "OP_GLOBCALLBACKREQ"):
+        if packets(requester_rows, other, "send"):
             raise ValueError(f"Unexpected alternative callback {other}")
-    request = single(uploader_rows, "KADEMLIA_CALLBACK_REQ", "send", relay.udp)
-    received = single(relay_rows, "KADEMLIA_CALLBACK_REQ", "recv", uploader.udp)
+    request = single(requester_rows, "KADEMLIA_CALLBACK_REQ", "send", relay.udp)
+    received = single(relay_rows, "KADEMLIA_CALLBACK_REQ", "recv", requester.udp)
     written = single(relay_rows, "OP_CALLBACK", "send")
     # The source tag carries a printable ID. The held TCP check
     # instead uses the original FINDBUDDY bytes, as in attachment_proof.
     published = relay_case.buddy_id(target)
     enrolled = wire_id(published, "Buddy ID")
     source = wire_id(source_hash, "source")
-    port = struct.pack("<H", uploader.tcp_port)
-    crypt = b"\x03" + uploader.user_hash
+    port = struct.pack("<H", requester.tcp_port)
+    crypt = b"\x03" + requester.user_hash
     expected = b"\xe4\x52" + published + source + port + bytes(4) + crypt
     if any(bytes.fromhex(row["body"]["decodedHex"]) != expected for row in (request, received)):
         raise ValueError("The two observations did not match the expected extended 0x52")
     endpoint = written["keys"]["peer"]
     if not endpoint.startswith(target.bind_ip + ":") or bytes.fromhex(written["body"]["payloadHex"]) != (
-        enrolled + source + socket.inet_aton(uploader.bind_ip)[::-1] + port + crypt
+        enrolled + source + socket.inet_aton(requester.bind_ip)[::-1] + port + crypt
     ):
-        raise ValueError("The 0x99 did not match the served Buddy and uploader")
+        raise ValueError("The 0x99 did not match the served Buddy and requester")
 
     greetings = [r for r in packets(relay_rows, "OP_HELLO", "recv") if r["keys"]["peer"] == endpoint]
     if len(greetings) != 1 or not bytes.fromhex(greetings[0]["body"]["payloadHex"]).startswith(b"\x10" + target.user_hash):
         raise ValueError("The callback did not use the registered Buddy socket")
     held = greetings[0]["seq"]
     offer = relay_case.attachment_proof(relay_rows, target=target, relay=relay, before=held, stock=stock)
-    if not (held < received["seq"] < written["seq"]
-            and evidence["rankSequence"] <= evidence["beforeRelease"] < request["seq"]):
+    if not held < received["seq"] < written["seq"]:
+        raise ValueError("The relay did not forward on the original held connection")
+    return request["seq"], {
+        "offer": offer, "hello": held, "received": received["seq"], "written": written["seq"],
+    }
+
+
+def witnessed_promotion(
+    uploader_rows, relay_rows, *, target, relay, uploader, evidence, upload_hash: bytes, source_hash: bytes,
+    stock: bool = False,
+) -> dict:
+    """Compare exact packets across daemons. Sequence numbers are local to each process."""
+    if source_hash == upload_hash or not evidence["detached"] or evidence["rank"] != 1:
+        raise ValueError("The queued share and independent callback source must be distinct")
+    if any(row["event"] == "packet" and row["body"].get("direction") == "send"
+           and row["body"].get("opcodeName") == "OP_DIRECTCALLBACKREQ" for row in uploader_rows):
+        raise ValueError("Unexpected direct callback in a Buddy-only promotion")
+    request, held = witnessed_relay(
+        uploader_rows, relay_rows, target=target, relay=relay, requester=uploader,
+        source_hash=source_hash, stock=stock,
+    )
+    if not evidence["rankSequence"] <= evidence["beforeRelease"] < request:
         raise ValueError("The callback did not follow the rank and original socket retirement")
     returned = queue.connected_back(
-        uploader_rows, peer=target, after=request["seq"], file_hash=upload_hash,
+        uploader_rows, peer=target, after=request, file_hash=upload_hash,
         upload=True, expected_obfuscation=True,
     )
     return {
         "callbackFile": source_hash.hex(), "uploadFile": upload_hash.hex(),
-        "relay": {"offer": offer, "hello": held, "received": received["seq"], "written": written["seq"]},
-        "uploader": {"request": request["seq"], **returned},
+        "relay": held, "uploader": {"request": request, **returned},
     }
 
 
@@ -206,5 +225,180 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_se
     report["released"] = rest.wait_for(
         lambda: relay_case.serving(base, key, 0), timeout_seconds=20,
         interval_seconds=0.25, description="release of the promotion target", retry_exceptions=(),
+    )
+    return report
+
+
+def qualified_pair(logs, job_id, direct_indexes, buddy_indexes):
+    """Require two routes in one production lookup and two distinct local index sets."""
+    observations = diagnostic_logs.summarize_download_preparation(logs, job_id)["probeEvents"]
+    lookup = next((row for row in observations if row["message"] == "Kad source supplement finished"), None)
+    if lookup is None:
+        return None
+    direct = {p.bind_ip for p in direct_indexes if p.evidence().get("sourceResults", 0) > 0}
+    buddy = {p.bind_ip for p in buddy_indexes if p.returned.is_set()}
+    if not direct or not buddy or direct & buddy:
+        raise ValueError("Missing independent direct and Buddy source observations")
+    if lookup.get("source_count") != 2:
+        raise ValueError(
+            f"Both indexes answered but the first acquisition retained {lookup.get('source_count')} routes"
+        )
+    return {
+        "directIndexes": len(direct), "buddyIndexes": len(buddy),
+        "generation": lookup["generation"], "sourceCount": lookup["source_count"],
+    }
+
+
+def witnessed_fallback(
+    rows, relay_rows, *, target, relay, reader, silent, captured, source_hash, stock=False,
+) -> dict:
+    """Bind each independent offer to its own transport, deadline and return identity."""
+    if silent.user_hash != target.user_hash or silent.udp == target.udp:
+        raise ValueError("Expected an independent UDP route to the same peer")
+    direct = queue.originated_udp(
+        rows, captured=captured, endpoint=silent.udp, mode="plaintext",
+        expected=queue.direct_callback_probe.encode_direct_callback_request(
+            tcp_port=reader.tcp_port, user_hash=reader.user_hash, connect_options=3,
+        ),
+    )
+    request, held = witnessed_relay(
+        rows, relay_rows, target=target, relay=relay, requester=reader,
+        source_hash=source_hash, stock=stock,
+    )
+    sent = [
+        row for row in rows if row["event"] == "packet" and row["body"].get("direction") == "send"
+        and row["body"].get("opcodeName") in {"OP_DIRECTCALLBACKREQ", "OP_REASKCALLBACKUDP"}
+    ]
+    if [row["seq"] for row in sent] != [direct["packet"]] or direct["sent"] >= request:
+        raise ValueError("A second contact overlapped the live direct callback")
+    timestamps = {
+        row["seq"]: datetime.fromisoformat(row["ts"]) for row in rows
+        if row["seq"] in (direct["packet"], request)
+    }
+    wait = (timestamps[request] - timestamps[direct["packet"]]).total_seconds()
+    # Use the normal 45 s callback setting. Preparation starts just before
+    # the datagram. A capture or admission pause cannot justify an early relay.
+    if wait < 44:
+        raise ValueError("Buddy dispatch did not wait for the direct route to expire")
+    returned = queue.connected_back(
+        rows, peer=target, after=request, file_hash=source_hash, expected_obfuscation=True,
+    )
+    arrivals = [
+        row["seq"] for row in rows if row["event"] == "packet"
+        and row["body"].get("opcodeName") == "OP_HELLO" and row["body"].get("direction") == "recv"
+        and row["keys"].get("peer", "").startswith(target.bind_ip + ":")
+    ]
+    if arrivals != [returned["incomingHello"]]:
+        raise ValueError("Unexpected additional return from the target")
+    return {
+        "direct": direct, "waitSeconds": wait, "request": request, "relay": held,
+        "callbackFile": source_hash.hex(), **returned,
+    }
+
+
+def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_seed=None):
+    """Give one real LowID source a stale direct address and a live independent Buddy."""
+    report = {"target": {}}
+    key = args.api_key
+    payload = relay_case.PAYLOAD
+    digest = _md4_digest(payload)
+    directory = paths.source_artifacts_dir / "reader"
+    directory.mkdir()
+    with ExitStack() as owned:
+        target, waiter = relay_case.acquire_target(
+            dtt=dtt, paths=paths, args=args, owned=owned, lab=lab, relay=relay,
+            base=base, report=report["target"], stock_seed=stock_seed,
+        )
+        sink = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        sink.bind((target.bind_ip, 0))
+        silent = replace(target, udp_port=sink.getsockname()[1])
+        address = lab.reader_hosts[2]
+        entry = relay_case.source_entry(target, relay, digest, len(payload))
+        direct_indexes, buddy_indexes = [], []
+        indexes = []
+
+        def contacts():
+            return [kad_nodes.BootstrapContact(p.bind_ip, p.udp_port, p.tcp_port) for p in indexes]
+
+        def read_silent_port(source_port):
+            sink.settimeout(10)
+            frame, origin = sink.recvfrom(512)
+            if origin != (address, source_port):
+                raise ValueError("The direct callback did not use the bound reader socket")
+            return [frame]
+
+        for ordinal, host in enumerate(native_kad_network.acquire_private_peers(owned, 10)):
+            routing = {"nodes_contacts": contacts, "nodes_ids": lambda: [p.node_id for p in indexes]}
+            if ordinal % 2:
+                index = queue.SourceIndex(host, {address}, **routing)
+                owned.callback(index.close)
+                # This older observation carries no crypt bit. It must not
+                # overwrite the Buddy's separately learned return policy.
+                index.prepare(silent, digest, len(payload), 0)
+                direct_indexes.append(index)
+            else:
+                index = native_kad_rotation.ReaderIndex(host, address, entry, **routing)
+                owned.callback(index.close)
+                buddy_indexes.append(index)
+            indexes.append(index)
+        for index in indexes:
+            index.start()
+        client = queue.start_callback_client(
+            owned, dtt=dtt, args=args, rust_repo=rust_repo, exe=exe, bind=address,
+            reporters=indexes, directory=directory, enabled=True, queued=False,
+        )
+        if len({client.peer.user_hash, target.user_hash, relay.user_hash}) != 3:
+            raise ValueError("A reader, relay and target require independent identities")
+        queue.address_evidence(client.base, key, address)
+        name = relay_case.FILE_NAME
+        job = queue.start_kad_download(
+            dtt=dtt, args=args, base=client.base, stream=client.server, has_address=True,
+            file_name=name, size=len(payload), file_hash=digest.hex(),
+        )
+        report["discovery"] = rest.wait_for(
+            lambda: qualified_pair(
+                client.incoming.parent / "logs", job["jobId"], direct_indexes, buddy_indexes,
+            ),
+            timeout_seconds=args.swarm_ready_timeout_seconds, interval_seconds=0.5,
+            description="first independent Kad route pair", retry_exceptions=(),
+        )
+        frames = read_silent_port(client.peer.udp_port)
+        sha256 = hashlib.sha256(payload).hexdigest()
+        rest.wait_for_download_completed(
+            client.base, key, job["jobId"], expected_hash=digest.hex(), expected_size=len(payload),
+            expected_sha256=sha256, expected_delivery_path=client.incoming / name,
+            timeout_seconds=args.swarm_ready_timeout_seconds,
+        )
+        report["transfer"] = {"downloadBytes": len(payload), "sha256": sha256}
+        if stock_seed is not None:
+            if not report["target"].get("offeredFile") or not waiter.process.is_process_running():
+                raise ValueError("The stock target left before the file was delivered")
+        elif not relay_case.low_id_status(waiter.command(key, "status")):
+            raise ValueError("The aMule target lost its LowID assignment")
+        report["active"] = relay_case.serving(base, key, 1)
+        if not report["active"] or report["active"]["written"] != 1 or report["active"]["admitted"] != 1:
+            raise ValueError("Expected exactly one relay write to the served target")
+        rest.request_json(client.base, "POST", "/api/v1/app/shutdown", key, {"confirmShutdown": True})
+        if client.process.wait(timeout=60) != 0:
+            raise RuntimeError("Unclean fallback reader shutdown")
+        sink.setblocking(False)
+        try:
+            sink.recvfrom(512)
+        except BlockingIOError:
+            pass
+        else:
+            raise ValueError("The stale address received another datagram")
+        local = queue._events(client.diagnostic, client.process.pid)
+        relay_rows = converged_live_wire.load_current_diag_records(
+            paths.source_artifacts_dir / "diagnostics" / "rust", side="rust",
+            process_id=pid, allow_incomplete_active_tail=True,
+        )
+        report["proof"] = witnessed_fallback(
+            local, relay_rows, target=target, relay=relay, reader=client.peer, silent=silent,
+            captured=frames, source_hash=digest, stock=stock_seed is not None,
+        )
+    report["released"] = rest.wait_for(
+        lambda: relay_case.serving(base, key, 0), timeout_seconds=20,
+        interval_seconds=0.25, description="release of the served source", retry_exceptions=(),
     )
     return report

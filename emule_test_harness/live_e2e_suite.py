@@ -256,6 +256,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-buddy-nat-utp",
         "native-kad-buddy-promotion",
         "native-kad-stock-buddy-promotion",
+        "native-kad-buddy-fallback",
+        "native-kad-stock-buddy-fallback",
         "native-kad-buddy-serving",
         "native-kad-target-correlation",
         "native-kad-verify-stock-disabled",
@@ -650,6 +652,20 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-stock-buddy-promotion",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-fallback",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-buddy-fallback",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1664,7 +1680,7 @@ def build_suite_command(
         command.append("--require-optional-clients")
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation",
-                       "native-kad-buddy-rendezvous", "native-kad-buddy-promotion",
+                       "native-kad-buddy-rendezvous", "native-kad-buddy-promotion", "native-kad-buddy-fallback",
                        "native-kad-buddy-nat", "native-kad-buddy-nat-restricted",
                        "native-kad-buddy-nat-quic", "native-kad-buddy-nat-utp"}
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
@@ -1745,6 +1761,8 @@ def build_suite_command(
         "native-kad-buddy-nat-utp": "buddy-nat-utp",
         "native-kad-buddy-promotion": "buddy-promotion",
         "native-kad-stock-buddy-promotion": "stock-buddy-promotion",
+        "native-kad-buddy-fallback": "buddy-fallback",
+        "native-kad-stock-buddy-fallback": "stock-buddy-fallback",
         "native-kad-buddy-serving": "buddy-serving",
         "native-kad-target-correlation": "correlation",
         "native-kad-verify-stock-disabled": "verify-stock-disabled",
