@@ -153,6 +153,9 @@ def test_promotion_distinguishes_classic_and_extended_findbuddy():
     assert result["relay"]["offer"] == {"request": 51, "reply": 52, "servedOptions": None}
     assert result["uploader"]["promotedGrant"] == 16
     assert proof.relay_case.relay_node_id(stock=True) != proof.relay_case.relay_node_id()
+    client[1]["body"]["obfuscated"] = False
+    with pytest.raises(ValueError, match="transport violates"):
+        check(client, relay, True)
 
 
 def test_pair_only_releases_nonempty_replies_after_the_other_query(monkeypatch):
@@ -202,7 +205,7 @@ def test_route_pair_requires_one_acquisition_and_independent_indexes(tmp_path, m
         check()
 
 
-def test_fallback_requires_serial_routes_exact_hash_and_one_obfuscated_return(monkeypatch):
+def test_fallback_requires_serial_routes_exact_hash_and_native_first_return(monkeypatch):
     client, relay = traces()
     request = client[0]
     request["ts"] = "2026-11-08T08:00:45.000Z"
@@ -219,15 +222,29 @@ def test_fallback_requires_serial_routes_exact_hash_and_one_obfuscated_return(mo
     received = frame(17, "OP_REQUESTPARTS", "send", client[1]["keys"]["peer"], SOURCE)
     valid = [direct, *client[:3], received]
 
-    def check(rows, *, silent=old):
+    def check(rows, *, silent=old, stock=False, held=relay):
         return proof.witnessed_fallback(
-            rows, relay, target=TARGET, relay=RELAY, reader=UPLOADER, silent=silent,
-            captured=[b""], source_hash=SOURCE,
+            rows, held, target=TARGET, relay=RELAY, reader=UPLOADER, silent=silent,
+            captured=[b""], source_hash=SOURCE, stock=stock,
         )
 
     result = check(valid)
     assert result["waitSeconds"] == 45
     assert result["requestedParts"] == 17 and result["tcpObfuscated"] is True
+    stock_link = deepcopy(relay)
+    offer = stock_link[0]["body"]
+    offer["decodedHex"] = offer["decodedHex"][:-2]
+    with pytest.raises(ValueError, match="transport violates"):
+        check(valid, stock=True, held=stock_link)
+    first = deepcopy(valid)
+    for packet in first[2:]:
+        packet["body"]["obfuscated"] = False
+    assert check(first, stock=True, held=stock_link)["tcpObfuscated"] is False
+    with pytest.raises(ValueError, match="transport violates"):
+        check(first)
+    stock_link[-1]["body"]["payloadHex"] = stock_link[-1]["body"]["payloadHex"][:-34]
+    with pytest.raises(ValueError, match="0x99"):
+        check(first, stock=True, held=stock_link)
     for extra in (
         direct, client[1], frame(11, "OP_REASKCALLBACKUDP", "send", RELAY.udp, b""),
         frame(12, "OP_CALLBACKREQUEST", "send", TARGET.udp, b""),

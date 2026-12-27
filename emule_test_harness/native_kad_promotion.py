@@ -313,8 +313,11 @@ def witnessed_fallback(
     # the datagram. A capture or admission pause cannot justify an early relay.
     if wait < 44:
         raise ValueError("Buddy dispatch did not wait for the direct route to expire")
+    # Stock ListenSocket.cpp OP_CALLBACK stops after the TCP port. Unlike
+    # queued promotion, this first contact has no previously learned hash.
+    # aMule's AnswerKadCallback uses the validated suffix for the return.
     returned = queue.connected_back(
-        rows, peer=target, after=request, file_hash=source_hash, expected_obfuscation=True,
+        rows, peer=target, after=request, file_hash=source_hash, expected_obfuscation=not stock,
     )
     arrivals = [
         row["seq"] for row in rows if row["event"] == "packet"
