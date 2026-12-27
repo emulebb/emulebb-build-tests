@@ -170,6 +170,47 @@ def test_established_zero_requires_a_clean_disconnect_from_amule():
         fixture.observe_established_zero(ScriptedStream(OFFER[:-1]), **args)
 
 
+class ResetStream(ScriptedStream):
+    def recv(self, size):
+        if self.data:
+            return super().recv(size)
+        raise ConnectionResetError
+
+
+def test_smart_id_requires_correlated_evidence_for_each_amule_reset(tmp_path):
+    listeners = [ScriptedListener(i, LOGIN) for i in range(5)]
+    for index, listener in enumerate(listeners):
+        listener.stream = ResetStream(LOGIN + (OFFER if index in (0, 4) else b""))
+    resets = []
+    report = fixture.observe_smart_id_assignments(
+        listeners, identity="amule", expected_user_hash=USER_HASH, expected_shared_hash=SHARED_HASH,
+        timeout_seconds=1, amule_resets=resets, check_established=True,
+    )
+    assert report[-1]["established"]["closedByClient"]
+    assert resets == [(f"127.0.0.1:4200{i}", assigned) for i, assigned in enumerate((0, 1, 2, 0), start=1)]
+    log = tmp_path / "logfile"
+    rejected = "rejected our login (no client ID assigned). Disconnecting."
+    lines = [f"Server ({endpoint}) {rejected if assigned == 0 else 'timed out.'}" for endpoint, assigned in resets]
+    log.write_text("\n".join(lines), encoding="utf-8")
+    fixture.confirm_amule_resets(log, resets)
+    for invalid in (lines[:-1], lines + [lines[0]], [line.replace(rejected, "timed out.") for line in lines]):
+        log.write_text("\n".join(invalid), encoding="utf-8")
+        with pytest.raises(wire.Ed2kWireError, match="Unconfirmed"):
+            fixture.confirm_amule_resets(log, resets)
+
+
+@pytest.mark.parametrize("prefix", [b"", OFFER[:2], OFFER[:-1]])
+def test_reset_cannot_hide_truncation_or_replace_clean_eof_by_default(prefix):
+    resets = []
+    with pytest.raises(ConnectionResetError):
+        fixture.receive_frame(
+            ResetStream(prefix), fixture.time.monotonic() + 1, allow_eof=True,
+            on_reset=(lambda: resets.append(True)) if prefix else None,
+        )
+    assert not resets
+
+
+
 def test_smart_id_follows_serial_logins_after_native_shuffle(monkeypatch):
     order = [2, 0, 3, 1]
     listeners = [ScriptedListener(i, LOGIN + (OFFER if i in (2, 1) else b"")) for i in range(4)]

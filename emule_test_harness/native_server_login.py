@@ -4,8 +4,10 @@ import math
 import socket
 import struct
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from ipaddress import IPv4Address
+from pathlib import Path
 from select import select
 
 from emule_test_harness import ed2k_wire as wire
@@ -13,6 +15,7 @@ from emule_test_harness import ed2k_wire as wire
 
 def receive_frame(
     stream: socket.socket, deadline: float, *, allow_eof: bool = False,
+    on_reset: Callable[[], None] | None = None,
 ) -> tuple[bytes, wire.Ed2kFrame] | None:
     """Read a bounded frame under one deadline, distinguishing clean EOF from truncation."""
     data = bytearray()
@@ -23,7 +26,13 @@ def receive_frame(
             if remaining <= 0:
                 raise TimeoutError("Native TCP witness exceeded its frame deadline")
             stream.settimeout(remaining)
-            chunk = stream.recv(size - len(data))
+            try:
+                chunk = stream.recv(size - len(data))
+            except ConnectionResetError:
+                if data or not allow_eof or on_reset is None:
+                    raise
+                on_reset()
+                return False
             if not chunk:
                 if allow_eof and not data:
                     return False
@@ -76,9 +85,27 @@ def smart_id_assignments(identity: str) -> tuple[int | None, ...]:
     return (None, 0, 1, 2) if identity == "stock_emule" else (None, 0, 1, 2, 3)
 
 
+def confirm_amule_resets(log: Path, resets: list[tuple[str, int]]) -> None:
+    """After clean shutdown, corroborate a frame-boundary RST on each distinct server."""
+    if not resets:
+        return
+    with log.open("rb") as stream:
+        content = stream.read(1024 * 1024 + 1)
+    if len(content) > 1024 * 1024:
+        raise wire.Ed2kWireError("The disposable aMule log exceeded its witness budget")
+    lines = content.decode("utf-8", errors="replace").splitlines()
+    for endpoint, assigned_id in resets:
+        reason = "rejected our login (no client ID assigned). Disconnecting." if assigned_id == 0 else "timed out."
+        suffix = f"({endpoint}) {reason}"
+        if sum(line.endswith(suffix) for line in lines) != 1:
+            raise wire.Ed2kWireError(f"Unconfirmed aMule disconnect from {endpoint} after ID {assigned_id}")
+
+
+
 def observe_established_zero(
     stream: socket.socket, *, identity: str, login_ip: str, endpoint: tuple[str, int],
     expected_user_hash: bytes, accepted_id: int, tcp_port: int, deadline: float,
+    amule_resets: list[tuple[str, int]] | None = None,
 ) -> dict:
     """Issue an ordered follow-up after the final LowID published its expected share."""
     remaining = deadline - time.monotonic()
@@ -87,10 +114,13 @@ def observe_established_zero(
     stream.settimeout(remaining)
     zero = wire.encode_frame(wire.OP_IDCHANGE, bytes(8))
     if identity == "amule":
-        # Official aMule deliberately closes on zero. Require clean EOF
-        # from this precise session, never a truncated frame or a timeout.
+        # On Windows the ASIO close can reset even a fully consumed stream.
+        # Only the native driver can confirm that close after clean shutdown.
         stream.sendall(zero)
-        while receive_frame(stream, deadline, allow_eof=True) is not None:
+        on_reset = None
+        if amule_resets is not None:
+            on_reset = partial(amule_resets.append, (f"{endpoint[0]}:{endpoint[1]}", 0))
+        while receive_frame(stream, deadline, allow_eof=True, on_reset=on_reset) is not None:
             pass
         return {"zeroFrameHex": zero.hex(), "closedByClient": True}
     if identity != "stock_emule":
@@ -133,6 +163,7 @@ def observe_smart_id_assignments(
     expected_shared_hash: bytes, timeout_seconds: float, expected_shared_size: int | None = None,
     transcript: list[dict[str, object]] | None = None,
     check_established: bool = False, follow_native_order: bool = False,
+    amule_resets: list[tuple[str, int]] | None = None,
 ) -> list[dict[str, object]]:
     """Drive an expected Smart ID sequence over prebound fixture listeners.
 
@@ -141,7 +172,8 @@ def observe_smart_id_assignments(
     require server-list order. Native clients may shuffle their list, so
     optionally assign by observed serial login instead. Each listener can
     only be used once. Require matching offers or clean EOF within one
-    deadline. A timeout never counts as a refused login.
+    deadline. The native aMule runner also checks any frame-boundary
+    resets against its private log. A fixture timeout always fails.
     """
     assignments = smart_id_assignments(identity)
     if len(expected_user_hash) != 16 or len(expected_shared_hash) != 16:
@@ -194,7 +226,10 @@ def observe_smart_id_assignments(
             }
             transcript.append(receipt)
             offer_frame = None
-            while (received := receive_frame(stream, deadline, allow_eof=True)) is not None:
+            on_reset = None
+            if identity == "amule" and not should_accept and amule_resets is not None:
+                on_reset = partial(amule_resets.append, (receipt["serverEndpoint"], receipt["assignedId"]))
+            while (received := receive_frame(stream, deadline, allow_eof=True, on_reset=on_reset)) is not None:
                 raw, frame = received
                 if frame.opcode == wire.OP_OFFERFILES and any(
                     offer["fileHash"] == share_hex
@@ -217,5 +252,6 @@ def observe_smart_id_assignments(
                     stream, identity=identity, login_ip=peer[0], endpoint=endpoint,
                     expected_user_hash=expected_user_hash, accepted_id=assigned_id,
                     tcp_port=login["tcp_port"], deadline=deadline,
+                    amule_resets=amule_resets,
                 )
     return transcript

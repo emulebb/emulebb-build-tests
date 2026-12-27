@@ -4459,6 +4459,7 @@ def observe_native_smart_id(
         "cleanup": cleanup,
     }
     results["nativeSmartId"] = evidence
+    amule_resets: list[tuple[str, int]] | None = [] if identity == "amule" else None
     with ExitStack() as owned:
         listeners, entries = [], []
         for index in range(len(assignments)):
@@ -4480,7 +4481,13 @@ def observe_native_smart_id(
             expected_shared_hash=bytes.fromhex(ed2k_hash), expected_shared_size=size,
             check_established=True, follow_native_order=True,
             timeout_seconds=args.server_connect_timeout_seconds, transcript=transcript,
+            amule_resets=amule_resets,
         )
+    if amule_resets is not None:
+        native_server_login.confirm_amule_resets(config_dir / "logfile", amule_resets)
+        evidence["confirmedResets"] = [
+            {"serverEndpoint": endpoint, "assignedId": assigned_id} for endpoint, assigned_id in amule_resets
+        ]
 
 
 def observe_amule_publisher(
