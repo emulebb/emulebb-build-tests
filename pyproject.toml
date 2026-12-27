@@ -177,6 +177,7 @@ testpaths = [
 ]
 "emule_test_harness/nat_pmp_gateway.py" = [
     "test_nat_lease_campaign.py",
+    "test_rust_gluetun_smoke.py",
 ]
 "emule_test_harness/native_direct_callback.py" = [
     "test_local_kad_mixed_client_swarm.py",

@@ -26,6 +26,87 @@ def load_module(name: str = "smoke-rust-gluetun"):
     return module
 
 
+@pytest.mark.parametrize("wrong_owner", [False, True])
+def test_translation_is_scoped_to_exclusive_compose_fixture(monkeypatch, wrong_owner):
+    fixture = load_module("smoke-rust-gluetun-controlled")
+    calls = []
+    project = "emulebb-gluetun-controlled-owned"
+    labels = {"com.docker.compose.service": fixture.SERVER, "com.docker.compose.project": project}
+    record = {"Config": {"Labels": labels},
+              "HostConfig": {"NetworkMode": "host" if wrong_owner else project + "_default"}}
+
+    def docker(*command):
+        if command == ("inspect", "private"):
+            return SimpleNamespace(stdout=json.dumps([record]))
+        calls.append(command)
+
+    monkeypatch.setattr(fixture, "docker", docker)
+    if wrong_owner:
+        with pytest.raises(RuntimeError, match="gateway ownership"):
+            fixture.configure_translations("private", project)
+        assert not calls
+        return
+    fixture.configure_translations("private", project)
+    assert len(calls) == 12 and all(c[:2] == ("exec", "private") for c in calls)
+    for client, (public, port) in fixture.GATEWAY_TARGETS.items():
+        assert ("exec", "private", "ip", "-4", "route", "add", public + "/32",
+                "dev", "tun0", "src", fixture.VPN_IP) in calls
+        for transport in ("tcp", "udp"):
+            assert ("exec", "private", "iptables", "-t", "nat", "-A", "OUTPUT", "-o", "tun0",
+                    "-s", fixture.VPN_IP, "-d", public, "-p", transport, "--dport", str(port),
+                    "-j", "DNAT", "--to-destination", f"{client}:45678") in calls
+
+
+def test_gateway_requires_both_mappings_renewals_and_translated_witnesses():
+    import struct
+    from emule_test_harness import gluetun_recovery_peer as peer
+
+    fixture = load_module("smoke-rust-gluetun-controlled")
+    address, public, port = "10.77.0.241", "198.51.100.8", 45680
+    gateway = peer._translated_gateway(address)
+    rows = [
+        dict(kind="ed2kLogin", port=port), dict(kind="helloAnswer", port=port, udp=port),
+        dict(kind="inboundPong", port=port, witness=40000),
+        dict(kind="kadExchange", port=45678, reply=0x09), dict(kind="kadExchange", port=45678, reply=0x29),
+    ]
+    rows = [dict(row, source=address) for row in rows]
+    endpoints = [dict(role=role, localAddress=f"{address}:45678", advertisedPort=port,
+                      gatewayGrant=dict(externalAddress=f"{public}:{port}", leaseKind="finite"))
+                 for role in ("kad_udp", "ed2k_peer_tcp")]
+    status = {"network": {"binding": {"activeInterfaceId": "tun0", "activeConfiguredAddress": address},
+                          "diagnostics": {"endpoints": endpoints}},
+              "stats": {"ed2kHighId": True}, "kad": {"connected": True, "contactCount": 10}}
+    report = {"assignments": []}
+
+    def ready():
+        return fixture.gateway_ready(address, status, rows, report)
+
+    for i in range(2):
+        for protocol, kind in [(peer.TCP_MAPPING, "tcpGrant"), (peer.UDP_MAPPING, "udpGrant")]:
+            assert not ready()
+            answer = gateway.reply(struct.pack("!BBHHHI", 0, protocol, 0, 45678, 45678, 120))
+            assert struct.unpack_from("!HHI", answer, 8) == (45678, port, 30)
+            action = gateway.snapshot()[1][-1].action
+            assert action == ("grant" if i == 0 else "renew")
+            rows.append(dict(source=address, kind=kind, action=action, internal=45678, port=port, lifetime=30))
+    rows[-1]["source"] = "10.77.0.240"
+    assert not ready()
+    rows[-1]["source"] = address
+    rows[1]["udp"] = 45678
+    assert not ready()
+    rows[1]["udp"] = port
+    for endpoint in endpoints:
+        endpoint["gatewayGrant"]["externalAddress"] = "198.51.100.7:45679"
+        assert not ready()
+        endpoint["gatewayGrant"]["externalAddress"] = f"{public}:{port}"
+    assert not report["assignments"]
+    assert ready()
+    assert report["assignments"][0]["udpRenewals"] == report["assignments"][0]["tcpRenewals"] == 1
+    rows.append(dict(kind="unexpectedPort", source=address))
+    with pytest.raises(RuntimeError, match="internal port"):
+        ready()
+
+
 def test_tunnel_bootstrap_refers_only_other_live_witnesses():
     import struct
     from emule_test_harness import gluetun_recovery_peer as peer
@@ -267,6 +348,9 @@ def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatc
         assert receipt["schema"] == "emulebb.rust.local-gluetun-lease/2"
         assert receipt["publicationEligible"] is False and receipt["imageConfigDigest"] == identity["configDigest"]
         assert commands[-1] == ("pull", "--platform", platform, peer)
+        args.local_nat_pmp = args.local_lease
+        args.local_lease = None
+        assert module.local_lease_identity(args)["schema"] == "emulebb.rust.local-gluetun-nat-pmp/1"
 
 
 def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:

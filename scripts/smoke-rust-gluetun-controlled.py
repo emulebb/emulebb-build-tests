@@ -28,7 +28,9 @@ if str(ROOT) not in sys.path:
 
 from emule_test_harness.rust_local_ed2k import wait_for
 from emule_test_harness.rust_client import container_profile_setup_script
-from emule_test_harness.gluetun_recovery_peer import KAD_ADDRESSES, LEASE_PORTS, NODES_PORT, SERVER_NAME
+from emule_test_harness.gluetun_recovery_peer import (
+    GATEWAY_LOCAL_PORT, GATEWAY_TARGETS, KAD_ADDRESSES, LEASE_PORTS, NODES_PORT, SERVER_NAME,
+)
 from emule_test_harness.preloaded_compose_helpers import GLUETUN, read_preloaded_helpers, verify_preloaded_helpers
 from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
 from emule_test_harness.script_modules import load_script_module
@@ -184,7 +186,7 @@ def daemon_pid(container: str) -> int:
 
 
 @contextmanager
-def peer_observer(server: str, root: Path, *, image: str | None = None):
+def peer_observer(server: str, root: Path, *, image: str | None = None, translated: bool = False):
     """Run the same peer fixture in the server namespace, isolated from all client secrets."""
     evidence = root / "peer-events.jsonl"
     evidence.touch(mode=0o600)
@@ -208,7 +210,7 @@ def peer_observer(server: str, root: Path, *, image: str | None = None):
     command.extend(["-B", "-m", "emule_test_harness.gluetun_recovery_peer", "--address", VPN_IP,
                     "--evidence", str(work / evidence.name), "--stop", str(work / stopped.name)])
     if image:
-        command.append("--external")
+        command.append("--translated" if translated else "--external")
     with (root / "peer-fixture.log").open("wb") as log:
         process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
 
@@ -307,6 +309,61 @@ def fixture_config(config: dict, image: str, test_image: str, private: Path) -> 
                                     "-key", "/fixture/server.key", "-cert", "/fixture/server.pem"],
                      "healthcheck": {"disable": True}}
     return config
+
+
+def configure_translations(server: str, project: str) -> None:
+    """Translate only packets from our witness to fixed TEST-NET targets in the disposable server."""
+    instance, = json.loads(docker("inspect", server).stdout)
+    if (instance["Config"]["Labels"].get("com.docker.compose.service") != SERVER
+            or instance["Config"]["Labels"].get("com.docker.compose.project") != project
+            or instance["HostConfig"]["NetworkMode"] != project + "_default"):
+        raise RuntimeError("Cannot establish private gateway ownership")
+    for client, (public, port) in GATEWAY_TARGETS.items():
+        docker("exec", server, "ip", "-4", "route", "add", public + "/32", "dev", "tun0", "src", VPN_IP)
+        for protocol in ("tcp", "udp"):
+            docker("exec", server, "iptables", "-t", "nat", "-A", "OUTPUT", "-o", "tun0",
+                   "-s", VPN_IP, "-d", public, "-p", protocol, "--dport", str(port),
+                   "-j", "DNAT", "--to-destination", f"{client}:{GATEWAY_LOCAL_PORT}")
+
+
+def gateway_ready(address: str, status: dict, events: list[dict], report: dict) -> bool:
+    """Require independent finite grants and renewals plus TCP and UDP through actual port translation."""
+    public, port = GATEWAY_TARGETS[address]
+    if any(row["kind"] == "unexpectedPort" for row in events):
+        raise RuntimeError("The server saw an obsolete or internal port")
+    current = [row for row in events if row.get("source") == address]
+    network = status["network"]
+    endpoints = {row["role"]: row for row in network["diagnostics"]["endpoints"]}
+    grants = []
+    for kind in ("tcpGrant", "udpGrant"):
+        grants.append([row["action"] for row in current if row["kind"] == kind and row["port"] == port
+                       and row["internal"] == GATEWAY_LOCAL_PORT and 0 < row["lifetime"] <= 30])
+    bound = (network["binding"]["activeConfiguredAddress"] == address
+             and network["binding"]["activeInterfaceId"] == "tun0"
+             and set(endpoints) == {"ed2k_peer_tcp", "kad_udp"} and all(
+                 row["localAddress"] == f"{address}:{GATEWAY_LOCAL_PORT}" and row["advertisedPort"] == port
+                 and (row.get("gatewayGrant") or {}).get("externalAddress") == f"{public}:{port}"
+                 and row["gatewayGrant"]["leaseKind"] == "finite"
+                 for row in endpoints.values()))
+    matched = {row["kind"] for row in current if row.get("port") == port
+               and (row["kind"] != "helloAnswer" or row.get("udp") == port)
+               and (row["kind"] != "inboundPong" or row.get("witness", 0) > 0)}
+    if {row["reply"] for row in current if row["kind"] == "kadExchange"
+            and row["port"] == GATEWAY_LOCAL_PORT} == {0x09, 0x29}:
+        matched.add("kadExchange")
+    observation = report["latestPeerServices"] = {
+        "address": address, "public": public, "port": port, "listener": GATEWAY_LOCAL_PORT, "matchingListeners": bound,
+        "matchedPort": sorted(matched), "ed2kHighId": status["stats"]["ed2kHighId"],
+        "kadConnected": status["kad"]["connected"], "kadContacts": status["kad"]["contactCount"],
+        "tcpRenewals": grants[0].count("renew"), "udpRenewals": grants[1].count("renew"),
+    }
+    if not (bound and {"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= matched
+            and all(actions[:1] == ["grant"] and "renew" in actions for actions in grants)
+            and observation["ed2kHighId"] is True and observation["kadConnected"] is True
+            and observation["kadContacts"] >= len(KAD_ADDRESSES)):
+        return False
+    report["assignments"].append(observation)
+    return True
 
 
 class LeaseTrial:
@@ -411,7 +468,7 @@ class LeaseTrial:
 
 def local_lease_identity(args) -> dict:
     """Resolve only the tested local archive. This path never produces distribution evidence."""
-    archive, witness = args.local_lease
+    archive, witness = args.local_lease or args.local_nat_pmp
     if (args.vpn_guard_mode != "block" or args.expected_channel != "development" or args.preloaded_helpers
             or args.compat_prior_nightly or args.image != args.test_image
             or args.image != f"local/emulebb-rust:{args.release_version}-debian"
@@ -427,7 +484,8 @@ def local_lease_identity(args) -> dict:
     if not isinstance(descriptor, dict) or descriptor.get("digest") != identity["manifestDigest"]:
         raise RuntimeError("The loaded local image differs from the verified archive")
     docker("pull", "--platform", args.platform, witness)
-    return {"schema": "emulebb.rust.local-gluetun-lease/2", "publicationEligible": False,
+    schema = "emulebb.rust.local-gluetun-lease/2" if args.local_lease else "emulebb.rust.local-gluetun-nat-pmp/1"
+    return {"schema": schema, "publicationEligible": False,
             "imageManifestDigest": identity["manifestDigest"], "imageConfigDigest": identity["configDigest"],
             "archiveSha256": digest, "peerImage": witness, "assignments": []}
 
@@ -456,7 +514,7 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
         raise RuntimeError("Controlled Gluetun requires native Linux Docker")
     if not Path("/dev/net/tun").is_char_device():
         raise RuntimeError("Controlled Gluetun requires an existing /dev/net/tun character device")
-    if args.local_lease:
+    if args.local_lease or args.local_nat_pmp:
         report.update(local_lease_identity(args))
     else:
         report.update(image_smoke._nas_image_identity(args.image, args.platform, mirror=args.test_image))
@@ -481,6 +539,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
         fixture["services"][RUST]["environment"]["EMULEBB_GLUETUN_VPN_GUARD"] = args.vpn_guard_mode
         if args.local_lease:
             fixture["services"]["gluetun"]["environment"]["FIREWALL_VPN_INPUT_PORTS"] = ",".join(map(str, LEASE_PORTS))
+        if args.local_nat_pmp:
+            fixture["services"]["gluetun"]["environment"]["FIREWALL_VPN_INPUT_PORTS"] = str(GATEWAY_LOCAL_PORT)
         path.write_text(json.dumps(fixture), encoding="utf-8")
 
         def compose(*command: str, timeout: int = 60) -> str:
@@ -510,7 +570,10 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 docker("exec", server, "ip", "-4", "address", "add", f"{address}/32", "dev", "tun0")
             peer_root = root / "witness"
             peer_root.mkdir()
-            events = witnesses.enter_context(peer_observer(server, peer_root, image=report.get("peerImage")))
+            if args.local_nat_pmp:
+                configure_translations(server, project)
+            events = witnesses.enter_context(peer_observer(server, peer_root, image=report.get("peerImage"),
+                                                          translated=bool(args.local_nat_pmp)))
             configure_client(private, endpoint)
             # Gluetun requires a default gateway to initialize its firewall.
             # This gateway stays inside the isolated bridge with no upstream route.
@@ -526,6 +589,9 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             else:
                 settings.update({"network.nat.enabled": "true", "network.nat.requireInitialMapping": "true",
                                  "network.nat.backendOrder": '["pcp-natpmp"]', "network.nat.pcpServerIp": VPN_IP})
+                if args.local_nat_pmp:
+                    settings.update({"network.p2p.tcpPort": str(GATEWAY_LOCAL_PORT),
+                                     "network.p2p.udpPort": str(GATEWAY_LOCAL_PORT)})
             compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", RUST, "-ec",
                     container_profile_setup_script(settings))
             if args.local_lease:
@@ -612,6 +678,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 status = request_app(app, secret, "/status")
                 if trial:
                     return trial.verified(address, status)
+                if args.local_nat_pmp:
+                    return gateway_ready(address, status, events(), report)
                 kinds = {event["kind"] for event in events() if event.get("source") == address}
                 endpoints = {row["role"]: row for row in status["network"]["diagnostics"]["endpoints"]}
                 grants = all((endpoints.get(role, {}).get("gatewayGrant") or {}).get("leaseKind") == "finite"
@@ -656,6 +724,11 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                                     and tunnel_identity(client) is None and not probe())
 
                         wait_until(outage, 30, "loss of the controlled tun0 address")
+                        if args.local_nat_pmp:
+                            network = request_app(app, secret, "/network")
+                            if network["diagnostics"]["endpoints"]:
+                                raise RuntimeError("Retired listener or gateway grant on a lost tunnel")
+                            report.setdefault("withdrawals", []).append({"index": prior[0], "address": prior[1]})
                         if trial:
                             wait_until(trial.withdrawn, 20, "assignment withdrawal with the tunnel")
                             report.setdefault("withdrawals", []).append({
@@ -812,8 +885,11 @@ def main() -> int:
     parser.add_argument("--vpn-guard-mode", choices=("off", "block"), default="off")
     parser.add_argument("--preloaded-helpers", nargs=2, metavar=("PATH", "SHA256"),
                         help="Use separately pinned local ARM64 helper images for a guest replay.")
-    parser.add_argument("--local-lease", nargs=2, metavar=("ARCHIVE", "PEER_IMAGE"),
-                        help="Use the local development smoke's exact image to test external port changes only.")
+    local = parser.add_mutually_exclusive_group()
+    local.add_argument("--local-lease", nargs=2, metavar=("ARCHIVE", "PEER_IMAGE"),
+                       help="Use the local development smoke's exact image to test external port changes only.")
+    local.add_argument("--local-nat-pmp", nargs=2, metavar=("ARCHIVE", "PEER_IMAGE"),
+                       help="Use a private NAT-PMP gateway with shared listeners and translated ports.")
     args = parser.parse_args()
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha requires a full source revision")

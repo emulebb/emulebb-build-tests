@@ -24,6 +24,15 @@ SERVER_NAME = "server.gluetun.test"
 NODES_PORT = 8089
 SERVER_QUESTION = b"\x06server\x07gluetun\x04test\x00\x00\x01\x00\x01"
 LEASE_PORTS = (45678, 45679, 45680)
+# Fixed, private listener. Only the isolated gateway knows these three
+# TEST-NET translations. The last two tunnels reuse the public port.
+GATEWAY_TARGETS = {
+    "10.77.0.240": ("198.51.100.7", 45679),
+    "10.77.0.241": ("198.51.100.8", 45680),
+    "10.77.0.242": ("198.51.100.9", 45680),
+    "10.77.0.243": ("198.51.100.10", 45680),
+}
+GATEWAY_LOCAL_PORT = 45678
 KAD_ADDRESSES = tuple(f"10.77.0.{suffix}" for suffix in range(2, 12))
 TRANSFER_NAME = "vpn-recovery.bin"
 TRANSFER_PORT = 4680
@@ -167,11 +176,20 @@ class TransferTrial:
 
 
 
-def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -> None:
+def _translated_gateway(address: str) -> NatPmpGateway:
+    public_ip, public_port = GATEWAY_TARGETS[address]
+    ports = {(opcode, GATEWAY_LOCAL_PORT): public_port for opcode in (TCP_MAPPING, UDP_MAPPING)}
+    return NatPmpGateway(public_ip, ports, lease_seconds=30)
+
+
+def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, translated: bool = False) -> None:
     """Record authenticated fixture logins and finite grants for each tunnel IP."""
     clients = {f"10.77.0.{suffix}" for suffix in range(240, 244)}
     ports = {(TCP_MAPPING, 20019): 20019, (UDP_MAPPING, 20020): 20020}
-    gateways = {client: NatPmpGateway("198.51.100.7", ports, lease_seconds=30) for client in clients}
+    gateways = {
+        client: (_translated_gateway(client) if translated else NatPmpGateway("198.51.100.7", ports, lease_seconds=30))
+        for client in clients
+    }
     lock = Lock()
 
     def record(event: dict) -> None:
@@ -194,18 +212,19 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
             if len(payload) != length or payload[0] != ed2k_wire.OP_LOGINREQUEST:
                 return
             port = ed2k_wire.decode_login_request(payload[1:])["tcp_port"]
-            if external:
+            target = GATEWAY_TARGETS[source] if translated else (source, port)
+            if external or translated:
                 # Only probe explicitly assigned fixture endpoints, never a caller-selected destination.
-                if port not in LEASE_PORTS:
+                if port not in LEASE_PORTS or port != target[1]:
                     record({"source": source, "kind": "unexpectedPort", "port": port})
                     return
-                tcp, udp = ed2k_wire.peer_advertisement((source, port), secrets.token_bytes(16))
+                tcp, udp = ed2k_wire.peer_advertisement(target, secrets.token_bytes(16))
                 record({"source": source, "kind": "helloAnswer", "port": tcp, "udp": udp})
                 if tcp != port or udp != port:
                     return
-                witness = observe_endpoint_ping(address, source, port)
+                witness = observe_endpoint_ping(address, *target)
                 record({"source": source, "kind": "inboundPong", "port": port, "witness": witness})
-            high_id = int.from_bytes(IPv4Address(source).packed, "little")
+            high_id = int.from_bytes(IPv4Address(target[0]).packed, "little")
             self.wfile.write(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, struct.pack("<II", high_id, 0)))
             record({"source": source, "kind": "ed2kLogin", "port": port})
             while not stop.exists():
@@ -230,7 +249,12 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
                 return
             listener.sendto(reply, self.client_address)
             if len(reply) == 16 and any(reply[12:]) and reply[1] in (128 + TCP_MAPPING, 128 + UDP_MAPPING):
-                record({"source": source, "kind": "tcpGrant" if reply[1] == 128 + TCP_MAPPING else "udpGrant"})
+                event = {"source": source, "kind": "tcpGrant" if reply[1] == 128 + TCP_MAPPING else "udpGrant"}
+                if translated:
+                    internal, assigned, lifetime = struct.unpack_from("!HHI", reply, 8)
+                    _, operations = gateway.snapshot()
+                    event.update(internal=internal, port=assigned, lifetime=lifetime, action=operations[-1].action)
+                record(event)
 
     class Dns(socketserver.BaseRequestHandler):
         def handle(self) -> None:
@@ -281,7 +305,7 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
 
     class KadWitness(LocalKadPeer):
         def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
-            if external and packet == b"\xe4\x01":
+            if (external or translated) and packet == b"\xe4\x01":
                 reply = _bootstrap_reply(self, witnesses)
             else:
                 reply = super()._kad_reply(packet, peer)
@@ -348,9 +372,11 @@ def main() -> None:
     parser.add_argument("--address", choices=("10.77.0.1",), required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--stop", type=Path, required=True)
-    parser.add_argument("--external", action="store_true")
+    owner = parser.add_mutually_exclusive_group()
+    owner.add_argument("--external", action="store_true")
+    owner.add_argument("--translated", action="store_true")
     args = parser.parse_args()
-    serve(args.address, args.evidence, args.stop, external=args.external)
+    serve(args.address, args.evidence, args.stop, external=args.external, translated=args.translated)
 
 
 if __name__ == "__main__":
