@@ -310,6 +310,25 @@ def _guest_addresses(shell):
     return {ip for ip, kind in networks.items() if kind == "wifi"}, networks
 
 
+def _join_guest_wifi(shell, api, elapsed, facts):
+    """Model a user choosing the AVD's open virtual AP when Auto-Join did not start."""
+    if api != 37 or elapsed < 15 or "wifiJoin" in facts:
+        return
+    _offline(shell, api)
+    status = shell("cmd", "wifi", "status")
+    active = "Wifi is enabled" in status
+    connected = "Wifi is connected to " in status
+    saved = shell("cmd", "wifi", "list-networks")
+    known = bool(re.search(r'(?im)^\s*\d+\s+"?AndroidWifi"?\s+OPEN(?:/\S+)?\s*$', saved))
+    join = facts["wifiJoin"] = {"enabled": active, "connected": connected, "saved": known}
+    if active and not connected:
+        # This private serial belongs to the verified, read-only virtual
+        # device. Never select a name from the guest or a host network.
+        response = shell("cmd", "wifi", "connect-network", "AndroidWifi", "open")
+        join["requested"] = "Connection initiated" in response
+    _offline(shell, api)
+
+
 def _prepare_wifi(shell, api, evidence):
     """Establish the isolated AVD route before starting either version of the app."""
     _offline(shell, api)
@@ -334,7 +353,10 @@ def _prepare_wifi(shell, api, evidence):
             evidence["wifiSetup"] = {"action": action, "wifiAddress": bool(wifi),
                                      "elapsedMs": round((now - started) * 1000)}
             if now - started > 75:
+                evidence["startupRoutes"] = _startup_routes(shell)
                 raise RuntimeError("Isolated guest Wi-Fi did not settle before installation")
+            if action == "enable" and not wifi:
+                _join_guest_wifi(shell, api, now - started, evidence)
             if bool(wifi) == (action == "enable"):
                 if previous != wifi:
                     stable_since = now
@@ -379,6 +401,8 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
                 "selectedNetwork": networks.get(selected, "absent" if selected else "none"),
                 "previousAddress": bool(selected) and selected == previous_address,
             }
+            if phase == "restored" and not wifi:
+                _join_guest_wifi(shell, api, now - started, observation)
             ready = (state == "default" and selected in wifi if connected
                      else state == "waiting" and not wifi and selected == "")
             if ready:

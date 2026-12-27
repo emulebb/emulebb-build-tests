@@ -331,6 +331,39 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
     assert "10.0." not in json.dumps(evidence)
 
 
+@pytest.mark.parametrize("active, connected", [(False, False), (True, True), (True, False)])
+def test_only_the_api37_avd_can_request_its_own_access_point(monkeypatch, active, connected):
+    calls, facts = [], {}
+
+    def shell(*args):
+        calls.append(args)
+        assert args[:2] == ("cmd", "wifi")
+        if args[2] == "status":
+            return ("Wifi is enabled" if active else "Wifi is disabled") + (
+                '\nWifi is connected to "private"' if connected else "\nWifi is not connected")
+        if args[2] == "list-networks":
+            return "0 AndroidWifi OPEN\n1 private WPA2"
+        assert args[2:] == ("connect-network", "AndroidWifi", "open")
+        return "Connection initiated"
+
+    def check(target, api):
+        assert target is shell and api == 37
+        calls.append(("isolated",))
+
+    monkeypatch.setattr(smoke, "_offline", check)
+    smoke._join_guest_wifi(shell, 34, 50, facts)
+    smoke._join_guest_wifi(shell, 37, 14, facts)
+    assert not calls and not facts
+    smoke._join_guest_wifi(shell, 37, 15, facts)
+    before = list(calls)
+    smoke._join_guest_wifi(shell, 37, 65, facts)
+    assert calls == before and calls[0] == calls[-1] == ("isolated",)
+    assert facts["wifiJoin"]["saved"]
+    assert bool(facts["wifiJoin"].get("requested")) == (active and not connected)
+    assert sum("connect-network" in call for call in calls) == int(active and not connected)
+    assert "private" not in json.dumps(facts)
+
+
 def test_guest_uses_a_unique_wifi_address_for_route_proof():
     rows = ("1: lo    inet 127.0.0.1/8 scope host lo\n"
             "3: rmnet_data0@rmnet_ipa0    inet 10.0.0.1/24 scope global\n"
