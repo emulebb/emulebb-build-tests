@@ -123,6 +123,27 @@ def verify_search(bind: str, reporter: LocalKadPeer, target: bytes, size: int, r
         raise ValueError("Independent reader did not recover the current translated source")
 
 
+def verified_stores(bind, stores, target, size, tcp, *, earlier=None, earliest=0.0):
+    """Read each actual STORE back before comparing the two independent lookups."""
+    if not stores:
+        raise ValueError("No source STORE observed")
+    publisher = next(iter(earlier.values()))[:16] if earlier else stores[0][4][:16]
+    records = {}
+    for at, reporter, stored, stored_size, record in stores:
+        if at < earliest or stored != target or stored_size != size or record[:16] != publisher:
+            raise ValueError("Source time, target, size or publisher changed across the remap")
+        check_source(record, tcp)
+        if records.setdefault(reporter, record) != record:
+            raise ValueError("Conflicting source records at one index")
+    for reporter, record in records.items():
+        verify_search(bind, reporter, target, size, record)
+    # Contact order and membership can change between the two traversals.
+    # Byte-identical cached entries without a new STORE do not qualify.
+    if earlier is not None and records.keys().isdisjoint(earlier):
+        raise ValueError("No original index received a replacement STORE")
+    return records
+
+
 def callback_through(listener: socket.socket, internal: int, expected_hash: str, tcp: int, client: str) -> dict:
     """Forward an actual callback datagram and verify the resulting TCP HELLO."""
     bind, external = listener.getsockname()
@@ -258,12 +279,8 @@ class Translation:
             before = tuple(self.stores)
             if not before or not initial["source"]["sourceAckedContactsTotal"]:
                 raise ValueError("Initial translation did not produce an acknowledged source")
-            for _, _, stored, size, record in before:
-                if stored != target or size != path.stat().st_size:
-                    raise ValueError("Wrong target or size in source publication")
-                check_source(record, tcp)
-            _, index, _, size, record = before[0]
-            verify_search(self.bind, index, target, size, record)
+            size = path.stat().st_size
+            original = verified_stores(self.bind, before, target, size, tcp)
             until("maintenance confirmation without a full round", lambda: len(self.pings) > start or None, 140, 1)
             stable = self._wire_snapshot(tcp, self.initial, endpoint())
             if stable["endpoint"]["inbound"] != initial["endpoint"]["inbound"] or len(self.stores) != len(before):
@@ -299,6 +316,7 @@ class Translation:
                 changed = self.pings[pivot:]
             if len({ping["reporter"] for ping in changed if ping["reportedPort"] == self.alternate}) < 2:
                 raise ValueError("A single observation displaced the old route")
+            released_at = self.elapsed()
             self.new.release.set()
             b = until("second tester confirms new mapping", lambda: seen(self.alternate), 12, 0.1)
             replacement = self._wire_snapshot(tcp, self.alternate, b)
@@ -316,14 +334,12 @@ class Translation:
             if replacement["source"]["sourceAckedContactsTotal"] <= initial["source"]["sourceAckedContactsTotal"]:
                 raise ValueError("Replacement did not receive a new acknowledgement")
             after = tuple(self.stores[len(before):])
-            for at, _, stored, stored_size, current in after:
-                check_source(current, tcp)
-                if (at < held["elapsed"] or stored != target or stored_size != size or current[:16] != record[:16]):
-                    raise ValueError("Publisher identity or target changed across the remap")
-            match = next((entry for entry in after if entry[1] is index), None)
-            if match is None:
-                raise ValueError("The original index did not receive a replacement STORE")
-            verify_search(self.bind, index, target, size, match[4])
+            current = verified_stores(
+                self.bind, after, target, size, tcp, earlier=original, earliest=released_at,
+            )
+            common = [reporter for reporter in original if reporter in current]
+            index = common[0]
+            record = original[index]
 
             def withdrawn():
                 if self.elapsed() - replacement["elapsed"] < 285:
@@ -354,7 +370,8 @@ class Translation:
             "pings": self.pings, "source": {
                 "target": target.hex(), "oldStores": len(before), "newStores": len(after),
                 "index": [index.bind_ip, index.udp_port], "publisher": record[:16].hex(),
-                "oldSha256": hashlib.sha256(record).hexdigest(), "newSha256": hashlib.sha256(match[4]).hexdigest(),
+                "oldSha256": hashlib.sha256(record).hexdigest(), "newSha256": hashlib.sha256(current[index]).hexdigest(),
+                "initialReaders": len(original), "replacementReaders": len(current), "commonReaders": len(common),
                 "rediscovered": True,
             },
             "resourceSamples": metrics,

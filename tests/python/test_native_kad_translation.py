@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from emule_test_harness.native_kad_translation import (
-    ExternalTester, TranslationReporter, check_endpoint, check_source, verify_search,
+    ExternalTester, TranslationReporter, check_endpoint, check_source, verified_stores, verify_search,
 )
 
 pytestmark = pytest.mark.unit
@@ -73,6 +73,51 @@ def test_silent_reporters_keep_the_index_and_count_identical_translated_stores()
         verify_search(HOST, reporter, target, 4096, record)
         with pytest.raises(ValueError, match="Independent reader"):
             verify_search(HOST, reporter, target, 4096, record[:-1])
+
+
+def test_remap_requires_a_new_store_and_two_reads_on_a_common_index():
+    tags = {0xFF: 6, 0xFD: 4662, 0x02: 4096, 0xF3: 8}
+    record = b"P" * 16 + bytes([len(tags)]) + b"".join(
+        struct.pack("<BHBI", 3, 1, key, value) for key, value in tags.items()
+    )
+    target = b"T" * 16
+    with ExitStack() as owned:
+        first, stable, last = [TranslationReporter(HOST, {HOST}) for _ in range(3)]
+        events = []
+        for reporter in (first, stable, last):
+            owned.callback(reporter.close)
+            reporter.witness = SimpleNamespace(observe_store=lambda *args: events.append((len(events), *args)))
+            reporter.start()
+
+        def store(reporter):
+            assert reporter._kad_reply(b"\xe4\x44" + target + record, (HOST, 4672))
+
+        def verify(rows, earlier=None):
+            return verified_stores(HOST, rows, target, 4096, 4662, earlier=earlier, earliest=2 if earlier else 0)
+
+        store(first)
+        store(stable)
+        initial = verify(events[:])
+        assert list(initial) == [first, stable]
+        store(last)
+        with pytest.raises(ValueError, match="No original"):
+            verify(events[2:], initial)
+        with pytest.raises(ValueError, match="time"):
+            verify(events[1:], initial)
+        store(stable)
+        later = verify(events[2:], initial)
+        assert list(later) == [last, stable]
+        assert later.keys() & initial.keys() == {stable}
+        changed = (*events[-1][:4], b"Q" + record[1:])
+        with pytest.raises(ValueError, match="publisher"):
+            verify([changed], initial)
+        with pytest.raises(ValueError, match="No source"):
+            verify([], initial)
+        # The reader must check even the original contact that will not
+        # participate in the second STORE round.
+        first._sources.clear()
+        with pytest.raises(ValueError, match="Independent reader"):
+            verify(events[:2])
 
 
 def test_endpoint_cannot_substitute_a_gateway_or_an_outbound_observation():
