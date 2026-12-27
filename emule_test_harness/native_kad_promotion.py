@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import socket
 import struct
+import threading
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime
@@ -229,12 +230,44 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_se
     return report
 
 
+class _PairedReply:
+    """Release solicited file results only once both kinds have been queried."""
+
+    def __init__(self, *args, requested, counterpart, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.requested = requested
+        self.counterpart = counterpart
+        self.pair_timeout = False
+
+    def _search_sources(self, body):
+        reply = super()._search_sources(body)
+        # Production walks one contact per second and can stop after 750 ms
+        # of silence following a useful hit. Hold the first nonempty answer
+        # for the other index. Do not synthesize or replay unsolicited rows.
+        if len(reply) > 36:
+            self.requested.set()
+            if not self.counterpart.wait(8):
+                self.pair_timeout = True
+                raise ValueError("No simultaneous query for the other Kad route")
+        return reply
+
+
+class _DirectReply(_PairedReply, queue.SourceIndex):
+    pass
+
+
+class _BuddyReply(_PairedReply, native_kad_rotation.ReaderIndex):
+    pass
+
+
 def qualified_pair(logs, job_id, direct_indexes, buddy_indexes):
     """Require two routes in one production lookup and two distinct local index sets."""
     observations = diagnostic_logs.summarize_download_preparation(logs, job_id)["probeEvents"]
     lookup = next((row for row in observations if row["message"] == "Kad source supplement finished"), None)
     if lookup is None:
         return None
+    if any(index.pair_timeout for index in (*direct_indexes, *buddy_indexes)):
+        raise ValueError("The two Kad queries did not overlap")
     direct = {p.bind_ip for p in direct_indexes if p.evidence().get("sourceResults", 0) > 0}
     buddy = {p.bind_ip for p in buddy_indexes if p.returned.is_set()}
     if not direct or not buddy or direct & buddy:
@@ -316,6 +349,7 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         entry = relay_case.source_entry(target, relay, digest, len(payload))
         direct_indexes, buddy_indexes = [], []
         indexes = []
+        direct_query, buddy_query = threading.Event(), threading.Event()
 
         def contacts():
             return [kad_nodes.BootstrapContact(p.bind_ip, p.udp_port, p.tcp_port) for p in indexes]
@@ -330,16 +364,23 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         for ordinal, host in enumerate(native_kad_network.acquire_private_peers(owned, 10)):
             routing = {"nodes_contacts": contacts, "nodes_ids": lambda: [p.node_id for p in indexes]}
             if ordinal % 2:
-                index = queue.SourceIndex(host, {address}, **routing)
+                index = _DirectReply(
+                    host, {address}, requested=direct_query, counterpart=buddy_query, **routing,
+                )
                 owned.callback(index.close)
                 # This older observation carries no crypt bit. It must not
                 # overwrite the Buddy's separately learned return policy.
                 index.prepare(silent, digest, len(payload), 0)
                 direct_indexes.append(index)
             else:
-                index = native_kad_rotation.ReaderIndex(host, address, entry, **routing)
+                index = _BuddyReply(
+                    host, address, entry, requested=buddy_query, counterpart=direct_query, **routing,
+                )
                 owned.callback(index.close)
                 buddy_indexes.append(index)
+            if ordinal < 2:
+                # Make one direct and one Buddy contact the nearest responders.
+                index.node_id = entry.target[:8] + index.node_id[8:]
             indexes.append(index)
         for index in indexes:
             index.start()

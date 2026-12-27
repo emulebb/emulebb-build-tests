@@ -155,14 +155,33 @@ def test_promotion_distinguishes_classic_and_extended_findbuddy():
     assert proof.relay_case.relay_node_id(stock=True) != proof.relay_case.relay_node_id()
 
 
+def test_pair_only_releases_nonempty_replies_after_the_other_query(monkeypatch):
+    from threading import Event
+
+    direct, buddy = Event(), Event()
+    responder = proof._DirectReply.__new__(proof._DirectReply)
+    responder.requested, responder.counterpart = direct, buddy
+    responder.pair_timeout = False
+    monkeypatch.setattr(queue.SourceIndex, "_search_sources", lambda _, body: bytes(36) + body)
+    assert responder._search_sources(b"") == bytes(36)
+    assert not direct.is_set()
+    monkeypatch.setattr(buddy, "wait", lambda seconds: seconds == 8 and buddy.is_set())
+    with pytest.raises(ValueError, match="No simultaneous query"):
+        responder._search_sources(b"record")
+    assert direct.is_set() and responder.pair_timeout
+    buddy.set()
+    assert responder._search_sources(b"record") == bytes(36) + b"record"
+    assert responder.pair_timeout  # A later retry cannot rescue the initial acquisition.
+
+
 def test_route_pair_requires_one_acquisition_and_independent_indexes(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     rows = []
     monkeypatch.setattr(proof.diagnostic_logs, "summarize_download_preparation",
                         lambda *_: {"probeEvents": rows})
-    direct = SimpleNamespace(bind_ip="198.51.100.1", evidence=lambda: {"sourceResults": 1})
-    buddy = SimpleNamespace(bind_ip="198.51.100.2", returned=SimpleNamespace(is_set=lambda: True))
+    direct = SimpleNamespace(pair_timeout=False, bind_ip="198.51.100.1", evidence=lambda: {"sourceResults": 1})
+    buddy = SimpleNamespace(pair_timeout=False, bind_ip="198.51.100.2", returned=SimpleNamespace(is_set=lambda: True))
 
     def check():
         return proof.qualified_pair(tmp_path, "7", [direct], [buddy])
@@ -174,6 +193,10 @@ def test_route_pair_requires_one_acquisition_and_independent_indexes(tmp_path, m
         check()
     rows.pop(0)
     assert check() == {"directIndexes": 1, "buddyIndexes": 1, "generation": 3, "sourceCount": 2}
+    buddy.pair_timeout = True
+    with pytest.raises(ValueError, match="did not overlap"):
+        check()
+    buddy.pair_timeout = False
     buddy.bind_ip = direct.bind_ip
     with pytest.raises(ValueError, match="independent"):
         check()
