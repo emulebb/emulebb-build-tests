@@ -248,6 +248,7 @@ testpaths = [
 "emule_test_harness/native_slot_recycle.py" = [
     "test_native_kad_promotion.py",
     "test_native_kad_source_replay.py",
+    "test_rust_gluetun_smoke.py",
 ]
 "emule_test_harness/netbsd_guest_boot.py" = [
     "test_bsd_install_media.py",

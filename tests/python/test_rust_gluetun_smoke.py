@@ -26,6 +26,98 @@ def load_module(name: str = "smoke-rust-gluetun"):
     return module
 
 
+def test_tunnel_source_reserves_complete_metadata_and_splits_delivery(monkeypatch):
+    import struct
+    from emule_test_harness import gluetun_recovery_peer as peer
+    from emule_test_harness import native_slot_recycle as slots
+
+    wire = peer.ed2k_wire
+    file_hash, parts = b"x" * 16, b"s" * 32
+    monkeypatch.setattr(slots, "_fixture_hashes", lambda: (file_hash, parts))
+    events = []
+    source_a, source_b = peer.TRANSFER_HOSTS
+
+    def replay(address, ranges, *, same=True):
+        payload = b"\x10" + b"u" * 16 + struct.pack("<IH", 8, peer.TRANSFER_HOSTS[address])
+        frames = [wire.Ed2kFrame(wire.PROTO_EDONKEY, slots.OP_HELLO, payload)]
+        for code in (slots.OP_REQUESTFILENAME, slots.OP_SETREQFILEID, slots.OP_HASHSETREQUEST, slots.OP_STARTUPLOADREQ):
+            frames.append(wire.Ed2kFrame(wire.PROTO_EDONKEY, code, file_hash))
+        for start, end in ranges:
+            data = file_hash + struct.pack("<6I", start, 0, 0, end, 0, 0)
+            frames.append(wire.Ed2kFrame(wire.PROTO_EDONKEY, wire.OP_REQUESTPARTS, data))
+        monkeypatch.setattr(slots, "_receive", lambda *_: frames.pop(0))
+
+        def send(data):
+            frame = wire.decode_frame_bytes(data)
+            if frame.opcode == slots.OP_HASHSETANSWER:
+                assert frame.payload == file_hash + b"\x02\x00" + parts
+            if frame.opcode == wire.OP_SENDINGPART:
+                start, end = struct.unpack_from("<II", frame.payload, 16)
+                assert frame.payload[24:] == (b"A" if address == source_a else b"B") * (end - start)
+
+        sock = SimpleNamespace(sendall=send, recv=lambda _: b"")
+        peer._serve_download(sock, "10.77.0.1", address, lambda value: same and value == b"u" * 16, events.append)
+        assert not frames
+
+    head = [(i, min(i + slots.TAIL_SIZE, slots.PART_SIZE)) for i in range(0, slots.PART_SIZE, slots.TAIL_SIZE)]
+    tail = [(slots.PART_SIZE, slots.OVERLAP_PAYLOAD_BYTES)]
+    replay(source_a, head + tail)
+    replay(source_b, tail)
+    assert [row["sentBytes"] for row in events] == [slots.PART_SIZE, slots.TAIL_SIZE]
+    assert [row["kind"] for row in events] == ["heldTail", "transferTail"]
+    with pytest.raises(wire.Ed2kWireError, match="range"):
+        replay(source_b, head)
+    with pytest.raises(wire.Ed2kWireError, match="identity"):
+        replay(source_b, tail, same=False)
+
+
+def test_tunnel_download_requires_identical_job_verified_prefix_and_cold_digest(monkeypatch):
+    from emule_test_harness import gluetun_recovery_peer as peer
+    from emule_test_harness import native_slot_recycle as slots
+
+    monkeypatch.setattr(slots, "_fixture_hashes", lambda: (b"x" * 16, b"s" * 32))
+    first = {"index": 0, "presentBytes": slots.PART_SIZE, "complete": False}
+    parts = [first, {"index": 1, "presentBytes": 0, "complete": False}]
+    row = {"id": "7", "hash": (b"x" * 16).hex(), "sizeBytes": slots.OVERLAP_PAYLOAD_BYTES,
+           "state": "downloading", "payloadVerified": False}
+    events, posts, report = [], [], {}
+
+    def request(path, body=None):
+        if body:
+            assert path == "/downloads" and body["intent"] == "started"
+            posts.append(body["source"]["link"])
+        elif "parts?" in path:
+            return parts
+        else:
+            assert path == "/downloads/7"
+        return row
+
+    digest = "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e"
+    trial = peer.TransferTrial(request, lambda: list(events), lambda _: digest, report)
+    assert not trial.held()
+    events.append({"kind": "heldTail", "sentBytes": slots.PART_SIZE})
+    assert not trial.held()
+    first["complete"] = True
+    assert trial.held()
+    row["id"] = "8"
+    with pytest.raises(RuntimeError, match="identity"):
+        trial.held(offline=True)
+    row["id"] = "7"
+    assert trial.held(offline=True)
+    row.update(state="completed", payloadVerified=True,
+               delivery={"state": "delivered", "path": "/data/incoming/" + peer.TRANSFER_NAME})
+    assert not trial.finished()
+    events.append({"kind": "transferTail", "sentBytes": slots.TAIL_SIZE})
+    assert trial.finished() and trial.finished(cold=True)
+    assert len(posts) == 1 and posts[0].endswith(f"|/|sources,10.77.0.1:{peer.TRANSFER_PORT}|/")
+    assert report["transfer"]["coldSha256"] == digest
+    digest = "0" * 64
+    with pytest.raises(RuntimeError, match="bytes differ"):
+        trial.finished(cold=True)
+    events.append({"kind": "transferError"})
+    with pytest.raises(RuntimeError, match="source failed"):
+        trial.finished(cold=True)
+
 def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     # Linux guests cannot import the Windows host process monitor.
     monkeypatch.setitem(sys.modules, "emule_test_harness.nat_lease_campaign", None)
@@ -122,7 +214,7 @@ def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatc
         assert not any(call[0] == "pull" for call in commands)
     else:
         receipt = module.local_lease_identity(args)
-        assert receipt["schema"] == "emulebb.rust.local-gluetun-lease/1"
+        assert receipt["schema"] == "emulebb.rust.local-gluetun-lease/2"
         assert receipt["publicationEligible"] is False and receipt["imageConfigDigest"] == identity["configDigest"]
         assert commands[-1] == ("pull", "--platform", platform, peer)
 

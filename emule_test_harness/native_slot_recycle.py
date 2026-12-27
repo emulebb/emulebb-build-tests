@@ -212,8 +212,11 @@ def fixture_identity(variant: int) -> tuple[str, str]:
     return _md4_digest(payload).hex(), hashlib.sha256(payload).hexdigest()
 
 
-def first_grant(*, stream: socket.socket, receive, send, trace: list, file_hash: bytes, file_size: int, file_name: str):
-    """Complete the classic one-part startup and require one exact grant."""
+def first_payload_request(*, stream: socket.socket, receive, send, trace: list, file_hash: bytes,
+                          file_name: str, part_hashes: bytes = b"") -> wire.Ed2kFrame:
+    """Serve a complete scripted file's metadata and wait for the first request after the grant."""
+    if len(part_hashes) % 16:
+        raise ValueError("Expected whole part hashes")
     granted = False
     name = file_name.encode("ascii")
     while True:
@@ -221,22 +224,27 @@ def first_grant(*, stream: socket.socket, receive, send, trace: list, file_hash:
         if _answer_public_ip(stream, frame):
             continue
         if frame.marker != wire.PROTO_EDONKEY or frame.payload[:16] != file_hash:
-            raise wire.Ed2kWireError(f"Unexpected one-part startup frame 0x{frame.opcode:02x}")
+            raise wire.Ed2kWireError(f"Unexpected startup frame 0x{frame.opcode:02x}")
         if frame.opcode == OP_REQUESTFILENAME:
             send(OP_REQFILENAMEANSWER, file_hash + struct.pack("<H", len(name)) + name)
         elif frame.opcode == OP_SETREQFILEID:
             send(OP_FILESTATUS, file_hash + struct.pack("<H", 0))
         elif frame.opcode == OP_HASHSETREQUEST:
-            send(OP_HASHSETANSWER, file_hash + struct.pack("<H", 0))
+            send(OP_HASHSETANSWER, file_hash + struct.pack("<H", len(part_hashes) // 16) + part_hashes)
         elif frame.opcode == OP_STARTUPLOADREQ and not granted:
             send(OP_ACCEPTUPLOADREQ)
             trace.append({"direction": "to-downloader", "opcode": OP_ACCEPTUPLOADREQ})
             granted = True
         elif frame.opcode == wire.OP_REQUESTPARTS and granted:
-            break
+            return frame
         else:
-            raise wire.Ed2kWireError(f"Unexpected one-part startup opcode 0x{frame.opcode:02x}")
+            raise wire.Ed2kWireError(f"Unexpected startup opcode 0x{frame.opcode:02x}")
 
+
+def first_grant(*, stream: socket.socket, receive, send, trace: list, file_hash: bytes, file_size: int, file_name: str):
+    """Complete the classic one-part startup and require one exact grant."""
+    frame = first_payload_request(stream=stream, receive=receive, send=send, trace=trace,
+                                  file_hash=file_hash, file_name=file_name)
     first = wire.decode_requested_parts(frame, file_hash=file_hash, file_size=file_size)
     if len(first) != 1 or (first[0].start, first[0].end) != (0, file_size):
         raise wire.Ed2kWireError("Initial grant did not reserve the complete fixture range")

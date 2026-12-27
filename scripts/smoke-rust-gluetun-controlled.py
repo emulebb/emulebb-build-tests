@@ -391,7 +391,7 @@ def local_lease_identity(args) -> dict:
     if not isinstance(descriptor, dict) or descriptor.get("digest") != identity["manifestDigest"]:
         raise RuntimeError("The loaded local image differs from the verified archive")
     docker("pull", "--platform", args.platform, witness)
-    return {"schema": "emulebb.rust.local-gluetun-lease/1", "publicationEligible": False,
+    return {"schema": "emulebb.rust.local-gluetun-lease/2", "publicationEligible": False,
             "imageManifestDigest": identity["manifestDigest"], "imageConfigDigest": identity["configDigest"],
             "archiveSha256": digest, "peerImage": witness, "assignments": []}
 
@@ -593,6 +593,13 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             if trial:
                 trial.assign("10.77.0.240", LEASE_PORTS[1])
                 wait_until(lambda: peer_services("10.77.0.240"), 120, "new TCP and UDP on the same tunnel")
+                from emule_test_harness.gluetun_recovery_peer import TransferTrial
+
+                download = TransferTrial(
+                    lambda path, body=None: request_app(app, secret, path, body), events,
+                    lambda path: docker("exec", app, "sha256sum", path).stdout.split()[0], report,
+                )
+                wait_until(download.held, 105, "one verified part with an outstanding tail request")
             nodes_path = peer_root / "nodes.dat"
             initial_tunnel = tunnel_identity(client)
             if initial_tunnel is None or initial_tunnel[1] != "10.77.0.240":
@@ -618,6 +625,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                             report.setdefault("withdrawals", []).append({
                                 "index": prior[0], "port": trial.port, "status": report["lastGrant"]["status"],
                             })
+                            if suffix == 241 and not download.held(offline=True):
+                                raise RuntimeError("The outage lost the verified part")
                         if "-P OUTPUT DROP" not in docker("exec", client, "iptables", "-S", "OUTPUT").stdout:
                             raise RuntimeError("The namespace lost its deny-by-default egress firewall")
                         if suffix == 243:
@@ -647,6 +656,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                     if suffix != 243:
                         wait_until(lambda: peer_services(expected_ip), 120,
                                    "same-daemon eD2K, Kad and TCP/UDP recovery")
+                        if trial and suffix == 241:
+                            wait_until(download.finished, 155, "automatic download of the missing tail")
                     else:
                         deadline = time.monotonic() + 25
                         while time.monotonic() < deadline:
@@ -695,6 +706,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                                for event in events()), 120,
                        "Kad cold restore from SQLite with nodes.dat unavailable")
             report["kadColdRestoreFromSqlite"] = True
+            if trial and not download.finished(cold=True):
+                raise RuntimeError("The completed transfer did not survive the cold restart")
 
             compose("stop", "--timeout", "25", RUST)
             (peer_root / "stop-kad").touch()
@@ -718,7 +731,7 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                     raise RuntimeError("The cleared Kad profile reloaded an old routing contact")
                 time.sleep(0.5)
             report["kadClearedContactsPreserved"] = True
-            if trial and any(row["kind"] in ("competingMapping", "unexpectedPort") for row in events()):
+            if trial and any(row["kind"] in ("competingMapping", "unexpectedPort", "transferError") for row in events()):
                 raise RuntimeError("Unexpected wire activity for the external assignment")
         finally:
             original_error = sys.exception()

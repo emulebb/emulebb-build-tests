@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from ipaddress import IPv4Address
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -25,6 +25,131 @@ NODES_PORT = 8089
 SERVER_QUESTION = b"\x06server\x07gluetun\x04test\x00\x00\x01\x00\x01"
 LEASE_PORTS = (45678, 45679, 45680)
 KAD_ADDRESSES = tuple(f"10.77.0.{suffix}" for suffix in range(2, 12))
+TRANSFER_NAME = "vpn-recovery.bin"
+TRANSFER_PORT = 4680
+TRANSFER_HOSTS = {"10.77.0.240": LEASE_PORTS[1], "10.77.0.241": LEASE_PORTS[2]}
+
+
+def _serve_download(stream, address: str, source: str, accept_identity, record) -> None:
+    """Serve one head, hold a live tail request, then serve only the tail over the replacement tunnel."""
+    from . import native_slot_recycle as slots
+
+    deadline = time.monotonic() + 120
+    fixture, parts = slots._fixture_hashes()
+
+    def receive():
+        return slots._receive(stream, deadline)
+
+    def send(opcode, data=b""):
+        stream.sendall(ed2k_wire.encode_frame(opcode, data))
+
+    hello = receive()
+    port = TRANSFER_HOSTS[source]
+    if (len(hello.payload) < 23 or int.from_bytes(hello.payload[21:23], "little") != port
+            or not accept_identity(hello.payload[1:17])):
+        raise ed2k_wire.Ed2kWireError("Downloader identity or advertised port changed unexpectedly")
+    slots._greet(stream, hello, address, TRANSFER_PORT)
+    frame = slots.first_payload_request(stream=stream, receive=receive, send=send, trace=[],
+                                        file_hash=fixture, file_name=TRANSFER_NAME, part_hashes=parts)
+    resumed = source == "10.77.0.241"
+    cursor = slots.PART_SIZE if resumed else 0
+    end = slots.OVERLAP_PAYLOAD_BYTES if resumed else slots.PART_SIZE
+    pending = False
+    for _ in range(128):
+        reservations = ed2k_wire.decode_requested_parts(frame, file_hash=fixture, file_size=slots.OVERLAP_PAYLOAD_BYTES)
+        if not reservations:
+            raise ed2k_wire.Ed2kWireError("No usable range on the controlled transfer")
+        for part in reservations:
+            if not resumed and part.start >= slots.PART_SIZE:
+                pending = True
+                continue
+            if part.start != cursor or part.end > end:
+                raise ed2k_wire.Ed2kWireError("Unexpected range across tunnel reassignment")
+            stream.sendall(part.sending_part(cursor, (b"B" if resumed else b"A") * (part.end - cursor)))
+            cursor = part.end
+        if cursor == end and (resumed or pending):
+            record({"kind": "transferTail" if resumed else "heldTail", "source": source, "port": port,
+                    "sentBytes": slots.TAIL_SIZE if resumed else slots.PART_SIZE})
+            if not resumed:
+                # The tunnel may disappear without a FIN. Never deliver any tail bytes on the old route.
+                try:
+                    stream.recv(1)
+                except OSError:
+                    pass
+            return
+        frame = receive()
+    raise ed2k_wire.Ed2kWireError("Too many request frames for the controlled transfer")
+
+
+class TransferTrial:
+    """One source-bearing enqueue. No re-add, manual start or reannouncement after reconnection."""
+
+    def __init__(self, request, events, digest, report):
+        from . import native_slot_recycle as slots
+
+        self.request, self.events, self.digest = request, events, digest
+        self.size = slots.OVERLAP_PAYLOAD_BYTES
+        self.head = slots.PART_SIZE
+        self.file_hash = slots._fixture_hashes()[0].hex()
+        self.proof = report["transfer"] = {"fileHash": self.file_hash, "fileBytes": self.size}
+        link = (f"ed2k://|file|{TRANSFER_NAME}|{self.size}|{self.file_hash}|/"
+                f"|sources,10.77.0.1:{TRANSFER_PORT}|/")
+        created = request("/downloads", {"source": {"type": "ed2k-link", "link": link}, "intent": "started"})
+        self.job = created.get("id")
+        if (not isinstance(self.job, str) or not self.job.isascii() or not self.job.isdigit()
+                or not 1 <= len(self.job) <= 19 or not 0 < int(self.job) < 2**63):
+            raise RuntimeError("The controlled transfer needs a durable download ID")
+        self.proof["jobId"] = self.job
+        self.path = "/downloads/" + self.job
+        self._validate(created)
+
+    def _validate(self, job):
+        if (job.get("hash", "").lower() != self.file_hash or job.get("id") != self.job
+                or job.get("sizeBytes") != self.size):
+            raise RuntimeError("The controlled transfer lost its original job identity")
+        self.proof["lastState"] = job["state"]
+        self.proof["lastReason"] = job.get("waitingReason")
+
+    def _legs(self):
+        events = [e for e in self.events() if e.get("kind") in {"transferError", "heldTail", "transferTail"}]
+        self.proof["legs"] = events
+        if any(e["kind"] == "transferError" for e in events):
+            raise RuntimeError("The controlled source failed during tunnel recovery")
+        return events
+
+    def held(self, *, offline=False):
+        events = self._legs()
+        job = self.request(self.path)
+        self._validate(job)
+        if not events:
+            return False
+        if (len(events) != 1 or events[0]["kind"] != "heldTail" or events[0]["sentBytes"] != self.head
+                or job["state"] == "completed" or job.get("payloadVerified") is not False):
+            raise RuntimeError("Expected a live tail reservation with no completed delivery")
+        parts = self.request(self.path + "/parts?limit=2")
+        if (len(parts) != 2 or [p["index"] for p in parts] != [0, 1]
+                or parts[0]["presentBytes"] != self.head or parts[0]["complete"] is not True
+                or parts[1]["presentBytes"] != 0 or parts[1]["complete"] is not False):
+            return False
+        self.proof["offlineVerifiedBytes" if offline else "initialVerifiedBytes"] = self.head
+        return True
+
+    def finished(self, *, cold=False):
+        events = self._legs()
+        job = self.request(self.path)
+        self._validate(job)
+        if [e["kind"] for e in events] != ["heldTail", "transferTail"] or job["state"] != "completed":
+            return False
+        delivery = job.get("delivery") or {}
+        if (job.get("payloadVerified") is not True or delivery.get("state") != "delivered"
+                or delivery.get("path") != "/data/incoming/" + TRANSFER_NAME):
+            return False
+        checksum = self.digest(delivery["path"])
+        if checksum != "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e":
+            raise RuntimeError("Controlled download bytes differ after tunnel recovery")
+        self.proof["coldSha256" if cold else "deliveredSha256"] = checksum
+        return True
+
 
 
 def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -> None:
@@ -109,6 +234,34 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
     class Ed2kFixture(socketserver.ThreadingTCPServer):
         daemon_threads = True
 
+    # Two sockets, one controlled file and one downloader. Keep the user hash in memory only.
+    remaining = dict(TRANSFER_HOSTS)
+    downloader = None
+
+    class Source(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            source = self.client_address[0]
+
+            def accept_identity(identity):
+                nonlocal downloader
+                with lock:
+                    if source == "10.77.0.240" and identity != bytes(16):
+                        downloader = identity
+                    return identity == downloader
+
+            try:
+                _serve_download(self.request, address, source, accept_identity, record)
+            except (OSError, ed2k_wire.Ed2kWireError) as error:
+                record({"kind": "transferError", "source": source, "reason": str(error)[:120]})
+
+    class PrivateFile(Ed2kFixture):
+        def verify_request(self, request, client_address):
+            source = client_address[0]
+            if remaining.pop(source, None) is None:
+                record({"kind": "transferError", "source": source, "reason": "unexpected connection"})
+                return False
+            return True
+
     class KadWitness(LocalKadPeer):
         def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
             reply = super()._kad_reply(packet, peer)
@@ -136,7 +289,8 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
           Ed2kFixture((address, 4661), Login) as ed2k,
           socketserver.UDPServer((address, SERVICE_PORT), Gateway) as nat,
           socketserver.UDPServer((address, 53), Dns) as dns,
-          ThreadingHTTPServer((address, NODES_PORT), Nodes) as nodes):
+          ThreadingHTTPServer((address, NODES_PORT), Nodes) as nodes,
+          (PrivateFile((address, TRANSFER_PORT), Source) if external else nullcontext()) as payload):
         peers = []
         for bind_ip in KAD_ADDRESSES:
             peer = KadWitness(bind_ip, clients)
@@ -145,6 +299,8 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
             peers.append(BootstrapContact(bind_ip, peer.udp_port, peer.tcp_port))
         write_nodes_dat(evidence.with_name("nodes.dat"), peers)
         servers = (ed2k, nat, dns, nodes)
+        if external:
+            servers += (payload,)
         threads = [Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}) for server in servers]
         for thread in threads:
             thread.start()
