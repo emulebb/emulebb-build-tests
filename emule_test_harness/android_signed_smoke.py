@@ -293,9 +293,21 @@ def _health_instance(port):
         connection.close()
 
 
-def _wifi_addresses(shell):
+def _guest_addresses(shell):
+    """Match the active address without recording an interface name or IP."""
     addresses = shell("ip", "-o", "-4", "address", "show")
-    return set(re.findall(r"(?m)^\d+:\s+wlan\d+(?:@\S+)?\s+inet\s+([0-9.]+)/", addresses))
+    rows = re.findall(r"(?m)^\d+:\s+([^\s@]+)(?:@\S+)?\s+inet\s+([0-9.]+)/", addresses)
+    networks = {}
+    for name, address in rows:
+        kind = "other"
+        if re.fullmatch(r"wlan\d+", name):
+            kind = "wifi"
+        elif name.startswith(("rmnet", "ccmni")):
+            kind = "cellular"
+        elif re.fullmatch(r"eth\d+", name):
+            kind = "ethernet"
+        networks[address] = kind if address not in networks else "ambiguous"
+    return {ip for ip, kind in networks.items() if kind == "wifi"}, networks
 
 
 def _prepare_wifi(shell, api, evidence):
@@ -303,6 +315,12 @@ def _prepare_wifi(shell, api, evidence):
     _offline(shell, api)
     _disable_portal_checks(shell)
     shell("svc", "data", "disable")
+    # Data preferences alone can leave another mobile route available.
+    # Keep the AVD radio off and enable only the simulated Wi-Fi below.
+    shell("cmd", "connectivity", "airplane-mode", "enable")
+    if shell("settings", "get", "global", "airplane_mode_on") != "1":
+        raise RuntimeError("Could not disable the disposable guest radio")
+    evidence["guestAirplaneMode"] = True
     # An existing network may already have failed Android's Internet check.
     # Recreate it with probes off. Never lift either guest egress rule.
     for action in ("disable", "enable"):
@@ -311,7 +329,7 @@ def _prepare_wifi(shell, api, evidence):
         _offline(shell, api)
         stable_since = previous = None
         while True:
-            wifi = _wifi_addresses(shell)
+            wifi = _guest_addresses(shell)[0]
             now = time.monotonic()
             evidence["wifiSetup"] = {"action": action, "wifiAddress": bool(wifi),
                                      "elapsedMs": round((now - started) * 1000)}
@@ -352,12 +370,14 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
             state = binding["resolveResult"]
             # Cross-check the app's actual admitted address against the kernel
             # rather than treating acceptance of the svc request as a transition.
-            wifi = _wifi_addresses(shell)
+            wifi, networks = _guest_addresses(shell)
             now = time.monotonic()
             observation["samples"][phase] = {
                 "elapsedMs": round((now - started) * 1000),
                 "state": state if state in {"waiting", "default", "resolved"} else "other",
                 "wifiAddress": bool(wifi), "bound": bool(selected), "boundToWifi": selected in wifi,
+                "selectedNetwork": networks.get(selected, "absent" if selected else "none"),
+                "previousAddress": bool(selected) and selected == previous_address,
             }
             ready = (state == "default" and selected in wifi if connected
                      else state == "waiting" and not wifi and selected == "")
@@ -370,6 +390,7 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
             else:
                 stable_since = None
             if now - started > 75:
+                observation["startupRoutes"] = _startup_routes(shell)
                 raise RuntimeError("Android binding did not follow the Wi-Fi transition")
             time.sleep(0.5)
         _offline(shell, api)

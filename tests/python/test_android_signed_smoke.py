@@ -275,7 +275,7 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
     assert key not in json.dumps(evidence)
 
 
-@pytest.mark.parametrize("broken", [None, "portal", "stale", "no-address", "filter"])
+@pytest.mark.parametrize("broken", [None, "portal", "radio", "stale", "no-address", "filter"])
 def test_guest_route_settles_before_either_package_is_installed(monkeypatch, broken):
     trace, evidence = [], {}
     address = "10.0.2.17"
@@ -291,6 +291,8 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
         nonlocal action, enabled_at
         trace.append(args)
         if args[:2] == ("settings", "get"):
+            if args[-1] == "airplane_mode_on":
+                return "0" if broken == "radio" else "1"
             return "1" if broken == "portal" else "0"
         if args[:2] == ("svc", "wifi"):
             action = args[-1]
@@ -314,17 +316,30 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
     monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
     monkeypatch.setattr(smoke, "_offline", check)
     if broken:
-        with pytest.raises(RuntimeError, match="portal|settle|egress"):
+        with pytest.raises(RuntimeError, match="portal|radio|settle|egress"):
             smoke._prepare_wifi(shell, 34, evidence)
         assert enabled_at is None or broken == "no-address"
     else:
         smoke._prepare_wifi(shell, 34, evidence)
         assert trace[0] == trace[-1] == ("isolated",)
+        assert evidence["guestAirplaneMode"]
+        assert trace.index(("cmd", "connectivity", "airplane-mode", "enable")) < trace.index(("svc", "wifi", "enable"))
         assert [op[1:] for op in trace if op[0] == "svc"] == [
             ("data", "disable"), ("wifi", "disable"), ("wifi", "enable")]
         assert evidence["wifiSetup"] == {"action": "enable", "wifiAddress": True, "elapsedMs": 3500}
         assert enabled_at == 2
     assert "10.0." not in json.dumps(evidence)
+
+
+def test_guest_uses_a_unique_wifi_address_for_route_proof():
+    rows = ("1: lo    inet 127.0.0.1/8 scope host lo\n"
+            "3: rmnet_data0@rmnet_ipa0    inet 10.0.0.1/24 scope global\n"
+            "4: eth0    inet 10.0.0.2/24 scope global\n"
+            "10: wlan0    inet 10.0.0.2/24 scope global\n"
+            "12: wlan1@if5    inet 10.0.0.3/24 scope global")
+    wifi, networks = smoke._guest_addresses(lambda *args: rows)
+    assert wifi == {"10.0.0.3"}
+    assert networks == {"127.0.0.1": "other", "10.0.0.1": "cellular", "10.0.0.2": "ambiguous", "10.0.0.3": "wifi"}
 
 
 @pytest.mark.parametrize("broken", [None, "stale", "no-change", "restart", "new-process", "lost-job", "filter"])
