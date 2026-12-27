@@ -600,6 +600,7 @@ class CallbackClient:
 
 def start_callback_client(
     owned, *, dtt, args, rust_repo, exe, bind, reporters, directory, enabled, queued, low_id=None,
+    download_limit=None,
 ) -> CallbackClient:
     """Start the registered Rust peer on its own server and local Kad routes."""
     if len(reporters) != 10:
@@ -627,6 +628,7 @@ def start_callback_client(
             "network.p2p.tcpPort": tcp, "network.p2p.udpPort": udp,
             "security.obfuscationEnabled": enabled, "storage.incomingDirectory": str(incoming),
             "network.servers.acceptServerListUpdates": False,
+            **({"transfers.downloadLimitBytesPerSecond": download_limit} if download_limit else {}),
             **({"transfers.upload.baseSlots": 1, "transfers.upload.elasticPercent": 0} if queued else {}),
         },
     )

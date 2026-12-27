@@ -332,6 +332,44 @@ def witnessed_fallback(
     }
 
 
+class _SourceMismatch(ValueError):
+    """Preserve the first projection failure through independent wire verification."""
+
+    def __init__(self, reason, row=None):
+        super().__init__(reason)
+        self.endpoint = None if not row else f"{row.get('address')}:{row.get('port')}"
+
+
+def _fallback_source(client, key, job_id, target, *, existing=None):
+    """Read the admitted connection through the same page and detail used by Downloads."""
+    prefix = f"/api/v1/downloads/{job_id}/sources"
+    page = rest.request_json(client.base, "GET", prefix + "?limit=2", key)
+    rows = page["data"]
+    if not rows and existing is None:
+        return None
+    if len(rows) != 1 or page["meta"]["hasMore"] is not False:
+        raise _SourceMismatch("One source must own both independent Kad callback opportunities")
+    row = rows[0]
+    source_id = rest.canonical_download_id(row["id"])
+    if existing is not None and source_id != existing:
+        raise _SourceMismatch("The returning peer changed source identity")
+    expected = {
+        "id": source_id, "userHash": target.user_hash.hex(), "discoverySource": "kad",
+        "lowId": True, "address": "", "port": 0, "serverIp": "", "serverPort": 0,
+        "viewSharedFiles": False,
+    }
+    for value in (row, rest.request_json(client.base, "GET", prefix + "/" + source_id, key)):
+        mismatched = [field for field, wanted in expected.items() if value.get(field) != wanted]
+        if mismatched:
+            raise _SourceMismatch(f"Unexpected LowID source fields {mismatched}", value)
+        if value.get("connectionRoute") not in {"idle", "kadBuddyCallback"}:
+            raise _SourceMismatch("A failed direct request must never appear as the admitted connection")
+        if value["connectionRoute"] != row["connectionRoute"]:
+            # The two projections may straddle admission or teardown.
+            return None
+    return {"id": source_id, "discoverySource": "kad", "connectionRoute": row["connectionRoute"]}
+
+
 def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_seed=None):
     """Give one real LowID source a stale direct address and a live independent Buddy."""
     report = {"target": {}}
@@ -390,6 +428,8 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         client = queue.start_callback_client(
             owned, dtt=dtt, args=args, rust_repo=rust_repo, exe=exe, bind=address,
             reporters=indexes, directory=directory, enabled=True, queued=False,
+            # Keep the short, single-part job active for multiple REST reads.
+            download_limit=32768,
         )
         if len({client.peer.user_hash, target.user_hash, relay.user_hash}) != 3:
             raise ValueError("A reader, relay and target require independent identities")
@@ -408,12 +448,50 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         )
         frames = read_silent_port(client.peer.udp_port)
         sha256 = hashlib.sha256(payload).hexdigest()
+        source = {"reads": 0, "withRow": 0}
+        report["downloads"] = source
+
+        mismatch = None
+
+        def observe_download():
+            nonlocal mismatch
+            row = rest.download_detail(client.base, key, job["jobId"], expected_hash=digest.hex())
+            source["reads"] += 1
+            if mismatch is not None:
+                return row
+            try:
+                current = _fallback_source(client, key, job["jobId"], target, existing=source.get("sourceId"))
+            except _SourceMismatch as error:
+                mismatch = error
+                return row
+            if current is not None:
+                source["sourceId"] = current["id"]
+                source["withRow"] += 1
+                if current["connectionRoute"] == "kadBuddyCallback" and row["state"] != "completed":
+                    source["active"] = current
+            return row
+
         rest.wait_for_download_completed(
             client.base, key, job["jobId"], expected_hash=digest.hex(), expected_size=len(payload),
             expected_sha256=sha256, expected_delivery_path=client.incoming / name,
             timeout_seconds=args.swarm_ready_timeout_seconds,
+            request_detail=observe_download,
         )
         report["transfer"] = {"downloadBytes": len(payload), "sha256": sha256}
+        if mismatch is None and "active" not in source:
+            mismatch = _SourceMismatch(
+                f"No active Downloads route ({source['withRow']} source observations in {source['reads']} reads)"
+            )
+
+        def retired():
+            current = _fallback_source(client, key, job["jobId"], target, existing=source["sourceId"])
+            return current if current is not None and current["connectionRoute"] == "idle" else None
+
+        if mismatch is None:
+            source["released"] = rest.wait_for(
+                retired, timeout_seconds=15, interval_seconds=0.25, retry_exceptions=(),
+                description="same discovered Kad source without a current connection",
+            )
         if stock_seed is not None:
             if not report["target"].get("offeredFile") or not waiter.process.is_process_running():
                 raise ValueError("The stock target left before the file was delivered")
@@ -445,4 +523,12 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         lambda: relay_case.serving(base, key, 0), timeout_seconds=20,
         interval_seconds=0.25, description="release of the served source", retry_exceptions=(),
     )
+    if mismatch is not None:
+        returned = next(
+            row["keys"]["peer"] for row in local if row["seq"] == report["proof"]["incomingHello"]
+        )
+        raise ValueError(
+            f"Verified Buddy delivery of {len(payload)} bytes, but {mismatch}. "
+            f"Returned TCP socket listed as direct source: {returned == mismatch.endpoint}"
+        ) from mismatch
     return report

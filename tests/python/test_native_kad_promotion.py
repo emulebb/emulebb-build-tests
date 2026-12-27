@@ -205,6 +205,57 @@ def test_route_pair_requires_one_acquisition_and_independent_indexes(tmp_path, m
         check()
 
 
+def test_source_projection_proves_discovery_route_and_retirement(monkeypatch):
+    from types import SimpleNamespace
+
+    row = {
+        "id": "9", "userHash": TARGET.user_hash.hex(), "discoverySource": "kad",
+        "lowId": True, "address": "", "port": 0, "serverIp": "", "serverPort": 0,
+        "viewSharedFiles": False, "connectionRoute": "kadBuddyCallback",
+    }
+    page = {"meta": {"hasMore": False}, "data": []}
+    detail = dict(row)
+
+    def request(base, method, path, key):
+        assert (base, method, key) == ("base", "GET", "key")
+        if path == "/api/v1/downloads/4/sources?limit=2":
+            return page
+        assert path == "/api/v1/downloads/4/sources/9"
+        return detail
+
+    monkeypatch.setattr(proof.rest, "request_json", request)
+
+    def check(existing=None):
+        return proof._fallback_source(
+            SimpleNamespace(base="base"), "key", "4", TARGET, existing=existing,
+        )
+
+    assert check() is None
+    page["data"].append(row)
+    assert check() == {"id": "9", "discoverySource": "kad", "connectionRoute": "kadBuddyCallback"}
+    with pytest.raises(ValueError, match="identity"):
+        check("10")
+    for change in (
+        {"userHash": RELAY.user_hash.hex()}, {"discoverySource": None}, {"lowId": False},
+        {"address": TARGET.bind_ip}, {"serverPort": 4661}, {"port": TARGET.tcp_port},
+        {"viewSharedFiles": True}, {"connectionRoute": "directUdpCallback"},
+        {"connectionRoute": "unknown"}, {"id": "11"},
+    ):
+        detail = {**row, **change}
+        with pytest.raises(ValueError):
+            check()
+    detail = {**row, "connectionRoute": "idle"}
+    assert check() is None
+    row["connectionRoute"] = "idle"
+    assert check("9")["connectionRoute"] == "idle"
+    page["data"].append(row)
+    with pytest.raises(ValueError, match="One source"):
+        check()
+    page["data"].clear()
+    with pytest.raises(ValueError, match="One source"):
+        check("9")
+
+
 def test_fallback_requires_serial_routes_exact_hash_and_native_first_return(monkeypatch):
     client, relay = traces()
     request = client[0]
