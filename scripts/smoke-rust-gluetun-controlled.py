@@ -326,7 +326,7 @@ class LeaseTrial:
                 and not state["endpoints"] and network["binding"]["resolveResult"] == "waiting")
 
     def assign(self, address: str, port: int, *, prior: str | None = None):
-        from emule_test_harness.nat_lease_campaign import observed_external_port, write_assignment
+        from emule_test_harness.external_port_lease import observed_external_port, write_assignment
 
         if prior:
             wait_until(lambda: self.inactive(prior), 30, "withheld P2P before a fresh assignment")

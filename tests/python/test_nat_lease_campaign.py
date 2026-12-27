@@ -5,9 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from emule_test_harness import ed2k_wire
+from emule_test_harness.external_port_lease import observed_external_port, write_assignment
 from emule_test_harness.nat_lease_campaign import (
-    accept_server_login, lease_ports, observed_external_port, peer_advertisement, require_quiet_server,
-    write_assignment,
+    accept_server_login, lease_ports, peer_advertisement, require_quiet_server,
 )
 
 

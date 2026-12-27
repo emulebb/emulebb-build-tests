@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import ed2k_wire, rust_client
+from .external_port_lease import observed_external_port, write_assignment
 from .live_profiles import deterministic_user_hash
 from .nat_live_matrix import PCP_BACKEND
 from .native_kad_admission import observe_loopback_ping
@@ -326,36 +327,6 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
             json.dump(result, stream, indent=2)
         print(report, flush=True)
     return report
-
-
-def write_assignment(directory: Path, port: int, *, validity_ms: int = 120_000, readable_in_container: bool = False) -> dict:
-    """Simulate one atomic update by the external owner."""
-    now = time.time_ns() // 1_000_000
-    lease = {"port": port, "issuedAtUnixMs": now, "expiresAtUnixMs": now + validity_ms}
-    temporary = directory / "owner.tmp"
-    temporary.write_text(json.dumps(lease), encoding="ascii")
-    temporary.chmod(0o644 if readable_in_container else 0o600)
-    temporary.replace(directory / "lease.json")
-    return lease
-
-
-def observed_external_port(network: dict, port: int, identity: str, address: str = LOOPBACK) -> bool:
-    """Match the guarded binding and both transports with no gateway claim."""
-    diagnostics = network["diagnostics"]
-    grant = diagnostics["forwardedPort"]
-    binding = network["binding"]
-    if grant["source"] != "leaseFile" or grant["status"] != "assigned" or grant["port"] != port:
-        return False
-    if (grant["bindConflict"] or binding["resolveResult"] != "resolved"
-            or binding["activeInterfaceId"] != identity or binding["activeConfiguredAddress"] != address):
-        return False
-    if len(diagnostics["endpoints"]) != 2:
-        return False
-    rows = {row["role"]: row for row in diagnostics["endpoints"]}
-    return set(rows) == {"ed2k_peer_tcp", "kad_udp"} and all(
-        row["localAddress"] == f"{address}:{port}" and row["advertisedPort"] == port
-        and row["gatewayGrant"] is None for row in rows.values()
-    )
 
 
 def qualify_external(rust_repo: Path) -> Path:

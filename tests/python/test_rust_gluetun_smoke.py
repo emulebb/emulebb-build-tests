@@ -27,6 +27,8 @@ def load_module(name: str = "smoke-rust-gluetun"):
 
 
 def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
+    # Linux guests cannot import the Windows host process monitor.
+    monkeypatch.setitem(sys.modules, "emule_test_harness.nat_lease_campaign", None)
     module = load_module("smoke-rust-gluetun-controlled")
     address = "10.77.0.241"
     port = module.LEASE_PORTS[1]

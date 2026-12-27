@@ -127,6 +127,10 @@ testpaths = [
     "test_native_queued_grant.py",
     "test_rust_gluetun_smoke.py",
 ]
+"emule_test_harness/external_port_lease.py" = [
+    "test_nat_lease_campaign.py",
+    "test_rust_gluetun_smoke.py",
+]
 "emule_test_harness/gluetun_recovery_peer.py" = [
     "test_rust_gluetun_smoke.py",
 ]
@@ -163,7 +167,6 @@ testpaths = [
 ]
 "emule_test_harness/nat_lease_campaign.py" = [
     "test_native_kad_translation.py",
-    "test_rust_gluetun_smoke.py",
 ]
 "emule_test_harness/nat_pmp_gateway.py" = [
     "test_nat_lease_campaign.py",
