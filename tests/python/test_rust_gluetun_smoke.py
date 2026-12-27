@@ -26,6 +26,22 @@ def load_module(name: str = "smoke-rust-gluetun"):
     return module
 
 
+def test_tunnel_bootstrap_refers_only_other_live_witnesses():
+    import struct
+    from emule_test_harness import gluetun_recovery_peer as peer
+
+    nodes = [SimpleNamespace(node_id=bytes([i]) * 16, bind_ip=ip, udp_port=31000 + i, tcp_port=32000 + i)
+             for i, ip in enumerate(peer.KAD_ADDRESSES, 1)]
+    for sender in nodes:
+        reply = peer._bootstrap_reply(sender, nodes)
+        assert reply[:18] == b"\xe4\x09" + sender.node_id
+        assert struct.unpack_from("<HBH", reply, 18) == (sender.tcp_port, 9, len(nodes) - 1)
+        assert list(struct.iter_unpack("<16sIHHB", reply[23:])) == [
+            (node.node_id, int(peer.IPv4Address(node.bind_ip)), node.udp_port, node.tcp_port, 9)
+            for node in nodes if node is not sender
+        ]
+
+
 def test_tunnel_source_reserves_complete_metadata_and_splits_delivery(monkeypatch):
     import struct
     from emule_test_harness import gluetun_recovery_peer as peer
@@ -133,7 +149,8 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     endpoints = [{"localAddress": f"{address}:{port}", "advertisedPort": port, "gatewayGrant": None, "role": role}
                  for role in ("ed2k_peer_tcp", "kad_udp")]
     network = {"diagnostics": {"forwardedPort": {"source": "leaseFile", "status": "assigned", "port": port,
-                                                  "bindConflict": False}, "endpoints": [], "readiness": "stopped"},
+                                                  "lastChangedAtUnixSecs": 7, "bindConflict": False},
+                               "endpoints": [], "readiness": "stopped"},
                "binding": {"resolveResult": "resolved", "activeConfiguredAddress": address,
                            "activeInterfaceId": "tun0", "activeInterfaceIndex": 12}}
     report = {"assignments": []}
@@ -159,15 +176,38 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     assert not trial.verified(address, status)
     assert not report["latestPeerServices"]["matchingListeners"]
     network["diagnostics"]["endpoints"] = endpoints
+    assert not trial.verified(address, status)  # No independent lookup yet.
     status["kad"].update(connected=False, contactCount=9)
     rows.extend([current[1], dict(current[1], reply=0x29), dict(current[1], port=port + 1, responder="10.77.0.5")])
     assert not trial.verified(address, status)
     pending = report["latestPeerServices"]
     assert pending["kadRunning"] and pending["kadContacts"] == 9
     assert pending["bootstrapResponders"] == 1 and pending["lookupResponders"] == 1
-    status["kad"].update(connected=True, contactCount=10)
+    status["kad"].update(connected=True)
+    assert not trial.verified(address, status)  # The full set must be recovered.
+    status["kad"].update(contactCount=10)
     assert trial.verified(address, status)
     assert len(report["assignments"]) == 1
+    clock = [0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    trial.renew()
+
+    def wait_for_tail(probe, **options):
+        assert options["timeout_seconds"] > 20 * 60
+        for moment in range(0, 1200, 150):
+            clock[0] = moment
+            assert not probe()
+        clock[0] = 1200
+        assert probe()
+
+    monkeypatch.setattr(module, "wait_for", wait_for_tail)
+    transfer = SimpleNamespace(finished=lambda: clock[0] >= 1200)
+    trial.await_delivery(address, transfer)
+    assert report["samePortRenewals"] == 8
+    assert len(report["assignments"]) == 1 and trial.port == port
+    network["diagnostics"]["forwardedPort"] = dict(network["diagnostics"]["forwardedPort"], lastChangedAtUnixSecs=9)
+    with pytest.raises(RuntimeError, match="assignment changed"):
+        trial.await_delivery(address, transfer)
     rows.append({"kind": "competingMapping", "source": "10.77.0.240"})
     with pytest.raises(RuntimeError, match="ownership"):
         trial.verified(address, status)

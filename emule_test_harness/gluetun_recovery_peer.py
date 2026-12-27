@@ -15,7 +15,7 @@ from threading import Lock, Thread
 import time
 
 from . import ed2k_wire
-from .kad_nodes import BootstrapContact, write_nodes_dat
+from .kad_nodes import BootstrapContact, encode_nodes_dat, write_nodes_dat
 from .local_kad_peer import LocalKadPeer
 from .native_kad_admission import observe_endpoint_ping
 from .nat_pmp_gateway import NatPmpGateway, SERVICE_PORT, TCP_MAPPING, UDP_MAPPING
@@ -28,6 +28,15 @@ KAD_ADDRESSES = tuple(f"10.77.0.{suffix}" for suffix in range(2, 12))
 TRANSFER_NAME = "vpn-recovery.bin"
 TRANSFER_PORT = 4680
 TRANSFER_HOSTS = {"10.77.0.240": LEASE_PORTS[1], "10.77.0.241": LEASE_PORTS[2]}
+
+
+def _bootstrap_reply(sender: LocalKadPeer, witnesses: list[LocalKadPeer]) -> bytes:
+    """Answer from this witness's live neighbors, never a second seed import."""
+    neighbors = [target for target in witnesses if target is not sender]
+    # Stock BOOTSTRAP_RES uses the same 25-byte contacts as nodes.dat v1.
+    contacts = [BootstrapContact(peer.bind_ip, peer.udp_port, peer.tcp_port) for peer in neighbors]
+    records = encode_nodes_dat(contacts, node_ids=[peer.node_id for peer in neighbors])[12:]
+    return b"\xe4\x09" + sender.node_id + struct.pack("<HBH", sender.tcp_port, 9, len(contacts)) + records
 
 
 def _serve_download(stream, address: str, source: str, accept_identity, record) -> None:
@@ -94,6 +103,7 @@ class TransferTrial:
         self.proof = report["transfer"] = {"fileHash": self.file_hash, "fileBytes": self.size}
         link = (f"ed2k://|file|{TRANSFER_NAME}|{self.size}|{self.file_hash}|/"
                 f"|sources,10.77.0.1:{TRANSFER_PORT}|/")
+        self.started = time.monotonic()
         created = request("/downloads", {"source": {"type": "ed2k-link", "link": link}, "intent": "started"})
         self.job = created.get("id")
         if (not isinstance(self.job, str) or not self.job.isascii() or not self.job.isdigit()
@@ -136,6 +146,7 @@ class TransferTrial:
                 or parts[0]["presentBytes"] != self.head or parts[0]["complete"] is not True
                 or parts[1]["presentBytes"] != 0 or parts[1]["complete"] is not False):
             return False
+        self.proof.setdefault("firstPartSeconds", round(time.monotonic() - self.started, 2))
         self.proof["offlineVerifiedBytes" if offline else "initialVerifiedBytes"] = self.head
         return True
 
@@ -147,6 +158,7 @@ class TransferTrial:
         if (job.get("payloadVerified") is not True or delivery.get("state") != "delivered"
                 or delivery.get("path") != "/data/incoming/" + TRANSFER_NAME):
             return False
+        self.proof.setdefault("deliverySeconds", round(time.monotonic() - self.started, 2))
         checksum = self.digest(delivery["path"])
         if checksum != "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e":
             raise RuntimeError("Controlled download bytes differ after tunnel recovery")
@@ -265,9 +277,14 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
                 return False
             return True
 
+    witnesses = []
+
     class KadWitness(LocalKadPeer):
         def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
-            reply = super()._kad_reply(packet, peer)
+            if external and packet == b"\xe4\x01":
+                reply = _bootstrap_reply(self, witnesses)
+            else:
+                reply = super()._kad_reply(packet, peer)
             if reply is not None and reply[1] in (0x09, 0x29):
                 record({"source": peer[0], "kind": "kadExchange", "port": peer[1],
                         "responder": self.bind_ip, "reply": reply[1]})
@@ -299,8 +316,10 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -
         for bind_ip in KAD_ADDRESSES:
             peer = KadWitness(bind_ip, clients)
             kad.callback(peer.close)
-            peer.start()
+            witnesses.append(peer)
             peers.append(BootstrapContact(bind_ip, peer.udp_port, peer.tcp_port))
+        for peer in witnesses:
+            peer.start()
         write_nodes_dat(evidence.with_name("nodes.dat"), peers)
         servers = (ed2k, nat, dns, nodes)
         if external:

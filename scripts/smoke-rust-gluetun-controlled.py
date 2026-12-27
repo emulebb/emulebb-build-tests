@@ -329,12 +329,12 @@ class LeaseTrial:
         return self.inactive("route_unavailable")
 
     def assign(self, address: str, port: int, *, prior: str | None = None):
-        from emule_test_harness.external_port_lease import admitted_assignment, write_assignment
+        from emule_test_harness.external_port_lease import admitted_assignment
 
         if prior:
             wait_until(lambda: self.inactive(prior), 30, "withheld P2P before a fresh assignment")
         self.cursor, self.port = len(self.events()), port
-        write_assignment(self.root, port, validity_ms=300_000, readable_in_container=True)
+        self.renew()
 
         def active():
             network = self.request()
@@ -349,6 +349,35 @@ class LeaseTrial:
         # The empty fresh profile needs a server before listeners start. A
         # manual disconnect must likewise allow admission without reconnecting.
         wait_until(active, 45, f"admission of port {port} on the current tunnel")
+
+    def renew(self):
+        from emule_test_harness.external_port_lease import write_assignment
+
+        write_assignment(self.root, self.port, validity_ms=300_000, readable_in_container=True)
+        self.renew_at = time.monotonic() + 150
+
+    def await_delivery(self, address, download):
+        from emule_test_harness.external_port_lease import observed_external_port
+
+        # A direct source we have really asked keeps its 20-minute per-file
+        # cooldown across disconnect. Observe real elapsed time and maintain
+        # the external lease without touching the job or the daemon clock.
+        changed = self.report["lastGrant"]["lastChangedAtUnixSecs"]
+        self.report["samePortRenewals"] = 0
+
+        def delivered():
+            network = self.request()
+            grant = network["diagnostics"]["forwardedPort"]
+            if (not observed_external_port(network, self.port, "tun0", address)
+                    or grant["lastChangedAtUnixSecs"] != changed):
+                raise RuntimeError("The replacement assignment changed during an identical renewal")
+            if time.monotonic() >= self.renew_at:
+                self.renew()
+                self.report["samePortRenewals"] += 1
+            return download.finished() or None
+
+        wait_for(delivered, timeout_seconds=20 * 60 + 155, interval_seconds=8,
+                 description="automatic tail after the direct peer cooldown", retry_exceptions=())
 
     def verified(self, address, status):
         from emule_test_harness.external_port_lease import observed_external_port
@@ -371,7 +400,10 @@ class LeaseTrial:
         }
         if not (listeners and {"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= by_kind.keys()
                 and by_kind["helloAnswer"]["udp"] == self.port and by_kind["inboundPong"]["witness"] > 0
-                and status["stats"]["ed2kHighId"] is True and status["kad"]["connected"] is True):
+                and status["stats"]["ed2kHighId"] is True and status["kad"]["connected"] is True
+                and self.report["latestPeerServices"]["kadContacts"] >= len(KAD_ADDRESSES)
+                and self.report["latestPeerServices"]["bootstrapResponders"]
+                and self.report["latestPeerServices"]["lookupResponders"]):
             return False
         self.report["assignments"].append(self.report["latestPeerServices"])
         return True
@@ -666,7 +698,7 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
 
                         wait_until(recovered_services, 120, "same-daemon eD2K, Kad and TCP/UDP recovery")
                         if trial and suffix == 241:
-                            wait_until(download.finished, 155, "automatic download of the missing tail")
+                            trial.await_delivery(expected_ip, download)
                     else:
                         deadline = time.monotonic() + 25
                         while time.monotonic() < deadline:
