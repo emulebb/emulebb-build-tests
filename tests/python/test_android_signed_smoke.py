@@ -292,7 +292,7 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
         trace.append(args)
         if args[:2] == ("settings", "get"):
             if args[-1] == "airplane_mode_on":
-                return "0" if broken == "radio" else "1"
+                return "1" if trace[-2][-1] == "enable" and broken != "radio" else "0"
             return "1" if broken == "portal" else "0"
         if args[:2] == ("svc", "wifi"):
             action = args[-1]
@@ -322,8 +322,8 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
     else:
         smoke._prepare_wifi(shell, 34, evidence)
         assert trace[0] == trace[-1] == ("isolated",)
-        assert evidence["guestRadioPolicy"] == "airplane"
-        assert trace.index(("cmd", "connectivity", "airplane-mode", "enable")) < trace.index(("svc", "wifi", "enable"))
+        assert evidence["guestRadioPolicy"] == "outage"
+        assert [op[-1] for op in trace if op[0] == "cmd"] == ["enable", "disable"]
         assert [op[1:] for op in trace if op[0] == "svc"] == [
             ("data", "disable"), ("wifi", "disable"), ("wifi", "enable")]
         assert evidence["wifiSetup"] == {"action": "enable", "wifiAddress": True, "elapsedMs": 3500}
@@ -332,7 +332,8 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
 
 
 @pytest.mark.parametrize("broken", [None, "enable", "disable"])
-def test_api37_airplane_mode_covers_only_the_outage(broken):
+@pytest.mark.parametrize("api", [28, 30, 34, 37])
+def test_airplane_mode_covers_only_the_outage(broken, api):
     calls = []
     airplane = None
 
@@ -345,11 +346,13 @@ def test_api37_airplane_mode_covers_only_the_outage(broken):
             return "1" if (airplane == "enable") != (airplane == broken) else "0"
         if args[:3] == ("cmd", "wifi", "set-wifi-enabled"):
             assert args[3] == ("disabled" if airplane == "enable" else "enabled")
+        if args[:2] == ("svc", "wifi"):
+            assert args[2] == ("disable" if airplane == "enable" else "enable")
         return ""
 
     def cycle():
-        smoke._switch_wifi(shell, 37, False)
-        smoke._switch_wifi(shell, 37, True)
+        smoke._switch_wifi(shell, api, False)
+        smoke._switch_wifi(shell, api, True)
 
     if broken:
         with pytest.raises(RuntimeError, match="guest radio"):
@@ -357,8 +360,9 @@ def test_api37_airplane_mode_covers_only_the_outage(broken):
         assert calls[-1][-1] == "airplane_mode_on"
     else:
         cycle()
-        assert [call[-1] for call in calls if call[0] == "cmd"] == [
-            "enable", "disabled", "disable", "enabled"]
+        assert [call[-1] for call in calls if call[:2] == ("cmd", "connectivity")] == ["enable", "disable"]
+        assert [call[-1] for call in calls if call[1] == "wifi"] == (
+            ["disabled", "enabled"] if api == 37 else ["disable", "enable"])
 
 
 def test_wifi_failure_limits_framework_and_radio_diagnostics(monkeypatch):
@@ -504,6 +508,8 @@ def test_only_continuous_service_and_matching_routes_prove_recovery(monkeypatch,
     def shell(*args):
         nonlocal online
         trace.append(args)
+        if args == ("settings", "get", "global", "airplane_mode_on"):
+            return "1" if trace[-2][-1] == "enable" else "0"
         if args[:2] == ("svc", "wifi"):
             online = args[-1] == "enable"
         if args[0] == "ip":
@@ -545,6 +551,5 @@ def test_only_continuous_service_and_matching_routes_prove_recovery(monkeypatch,
         assert observation["samples"]["offline"]["elapsedMs"] >= 5000
         assert observation["samples"]["restored"]["boundToWifi"] and observation["reusedAddress"]
         assert trace[0] == ("isolated",) and trace[-1] == ("isolated",)
-        assert [op[1:] for op in trace if op[0] == "svc"] == [
-            ("wifi", "enable"), ("wifi", "disable"), ("wifi", "enable")]
+        assert [op[1:] for op in trace if op[0] == "svc"] == [("wifi", "disable"), ("wifi", "enable")]
     assert all(secret not in json.dumps(observation) for secret in [key, address])

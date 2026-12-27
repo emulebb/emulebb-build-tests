@@ -317,10 +317,10 @@ def _airplane_mode(shell, enabled):
 
 
 def _switch_wifi(shell, api, connected):
-    # The 16 KiB image keeps Wi-Fi disabled in airplane mode. Cycle
-    # the radio with Wi-Fi, leaving mobile data and egress blocked.
+    # Wi-Fi may stay suppressed if enabled during airplane mode. Cycle
+    # both together while mobile data and off-guest traffic remain blocked.
+    _airplane_mode(shell, not connected)
     if api == 37:
-        _airplane_mode(shell, not connected)
         shell("cmd", "wifi", "set-wifi-enabled", "enabled" if connected else "disabled")
     else:
         shell("svc", "wifi", "enable" if connected else "disable")
@@ -341,10 +341,7 @@ def _prepare_wifi(shell, api, evidence):
     _offline(shell, api)
     _disable_portal_checks(shell)
     shell("svc", "data", "disable")
-    # Data preferences alone can leave another mobile route available.
-    if api != 37:
-        _airplane_mode(shell, True)
-    evidence["guestRadioPolicy"] = "outage" if api == 37 else "airplane"
+    evidence["guestRadioPolicy"] = "outage"
     # An existing network may already have failed Android's Internet check.
     # Recreate it with probes off. Never lift either guest egress rule.
     for action in ("disable", "enable"):
@@ -384,7 +381,8 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
         observation["phase"] = phase
         _offline(shell, api)
         started = time.monotonic()
-        _switch_wifi(shell, api, connected)
+        if phase != "before":
+            _switch_wifi(shell, api, connected)
         _offline(shell, api)
         stable_since = None
         while True:
