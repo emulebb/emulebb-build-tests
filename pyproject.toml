@@ -334,6 +334,7 @@ testpaths = [
 ]
 "scripts/emulebb-rust-reask-cross-client.py" = [
     "test_live_bind_policy_static.py",
+    "test_native_direct_callback.py",
 ]
 "scripts/godzilla-local-swarm.py" = [
     "test_deterministic_two_client_transfer.py",

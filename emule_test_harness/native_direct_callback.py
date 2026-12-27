@@ -488,8 +488,9 @@ def queue_until_detached(
                 )
                 if not pending:
                     return None
-                evidence.update(pending, id=row["id"], serverRequest=op)
-            if evidence["id"] != row["id"]:
+                # find_upload_waiter normalizes both REST formats to clientId.
+                evidence.update(pending, id=row["clientId"], serverRequest=op)
+            if evidence["id"] != row["clientId"]:
                 raise ValueError("The original queue entry changed")
             # Query only this owned process and require the original socket to be gone.
             if any(
@@ -509,7 +510,7 @@ def queue_until_detached(
             # Invalidate the server address after detachment, before releasing
             # the slot. Promotion must use current evidence, not the greeting.
             retire_server()
-            if (find_waiter() or {}).get("id") != evidence["id"]:
+            if (find_waiter() or {}).get("clientId") != evidence["id"]:
                 raise ValueError("Address loss displaced the original waiter")
             evidence["addressLostWhileDetached"] = True
         if buddy is not None:

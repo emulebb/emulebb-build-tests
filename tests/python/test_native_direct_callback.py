@@ -16,6 +16,57 @@ EXPECTED = callback.direct_callback_probe.encode_direct_callback_request(
     tcp_port=4662, user_hash=b"A" * 16, connect_options=3,
 )
 
+
+@pytest.mark.parametrize("after", ["same", "different", "absent"])
+def test_detached_queue_uses_normalized_reask_identity(tmp_path, monkeypatch, after):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import psutil
+    from emule_test_harness import converged_live_wire, ed2k_file_observer, script_modules
+
+    # Keep the real reask adapter between the Rust page and the promotion proof.
+    file_hash = "34" * 16
+    payload = bytes(range(256))
+    page = {"data": [{
+        "id": "original", "uploadState": "queued", "connected": False,
+        "requestedFileHash": file_hash, "address": PEER.bind_ip, "port": PEER.tcp_port,
+    }], "meta": {"nextCursor": None, "hasMore": False}}
+
+    def withdraw():
+        if after == "different":
+            page["data"][0]["id"] = "new"
+        elif after == "absent":
+            page["data"].clear()
+
+    monkeypatch.setattr(callback.rest, "request_json", lambda *_: page)
+    monkeypatch.setattr(callback.rest, "publish_shared_tree", lambda *a, **k: {
+        "sharedFiles": {"matched": {"ed2kLink": file_hash}},
+    })
+    monkeypatch.setattr(callback, "start_waiter", lambda **kwargs: 0x19)
+    monkeypatch.setattr(callback, "queued_exchange", lambda *a, **k: {"transportPeer": PEER.tcp, "rank": 1})
+    monkeypatch.setattr(converged_live_wire, "load_current_diag_records", lambda *a, **k: [])
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(net_connections=lambda **_: []))
+    observer = MagicMock()
+    holder = observer.return_value.__enter__.return_value
+    holder.request_range.side_effect = lambda digest, start, end: payload[start:end]
+    monkeypatch.setattr(ed2k_file_observer, "Ed2kFilePeerObserver", observer)
+    inputs = dict(
+        dtt=script_modules, base="fixture", args=SimpleNamespace(api_key="test", swarm_ready_timeout_seconds=5),
+        waiter=None, peer=PEER, bind="192.0.2.20", tcp=3870, user_hash=b"B" * 16, enabled=True, crypt=1,
+        directory=tmp_path, process=SimpleNamespace(pid=123), diagnostic=tmp_path, file_hash=file_hash,
+        payload=payload, retire_server=withdraw,
+    )
+    if after != "same":
+        with pytest.raises(ValueError, match="displaced"):
+            callback.queue_until_detached(**inputs)
+        return
+    evidence, row, read = callback.queue_until_detached(**inputs)
+    assert row == read() and row["clientId"] == evidence["id"] == "original"
+    assert evidence["detached"] and evidence["addressLostWhileDetached"] and evidence["rank"] == 1
+
+
+
 def test_independent_capture_requires_both_controls_and_one_source_port():
     controls = "192.0.2.1"
     start = f"{controls}\t12\t{b'callback-start'.hex()}\n"
