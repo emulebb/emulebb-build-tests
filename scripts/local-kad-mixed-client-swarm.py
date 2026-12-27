@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracle_client  # noqa: E402
 from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
+from emule_test_harness import native_kad_nat_guest  # noqa: E402
 from emule_test_harness import native_kad_interop, native_kad_network, native_kad_promotion, native_kad_rendezvous  # noqa: E402
 from emule_test_harness import native_kad_serving  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
@@ -96,6 +97,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     native.add_argument("--native-firewall-case", choices=(
         "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy",
         "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "correlation",
+        *native_kad_nat_guest.CASES,
         "stock-buddy-rotation",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
@@ -337,11 +339,18 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
     }
 
 
-def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object]:
+def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> dict[str, object]:
     """Drive one fresh native Kad round through reachable, closed, or silent helpers."""
     profile = paths.source_artifacts_dir / "rust-native-firewall"
-    rust_repo = dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
-    runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
+    if pair:
+        rust_repo = Path(pair.config["rust"])
+        runtime = {"source": {"revision": pair.config["revision"]},
+                   "executable": pair.config["executables"]["emulebb-rust-diagnostics"]}
+    else:
+        rust_repo = dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
+        if args.native_firewall_case in native_kad_nat_guest.CASES:
+            return native_kad_nat_guest.observe(dtt=dtt, paths=paths, args=args, rust_repo=rust_repo)
+        runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
     executable = Path(runtime["executable"])
     bind = "127.0.0.1"
     rest_host = bind
@@ -369,7 +378,9 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
     with ExitStack() as owned:
         lab = None
         if isinstance(offers, RotationOffers) or verify or intermediary:
-            lab = native_kad_network.acquire(owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK, rendezvous=intermediary)
+            lab = pair.lab if pair else native_kad_network.acquire(
+                owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK, rendezvous=intermediary,
+            )
             bind = lab.daemon
         if isinstance(offers, RotationOffers):
             offers.reader_hosts = lab.reader_hosts
@@ -496,6 +507,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             replace_servers=True,
             local_only_discovery=True,
             local_kad_seed=known_contacts()[0],
+            openapi_contract=Path(pair.config["openapi"]) if pair else None,
             settings={
                 "network.ed2kEnabled": True,
                 "network.kadEnabled": True,
@@ -518,12 +530,15 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             child_env["RUST_LOG"] = "info,emulebb_core=debug"
         if correlation:
             child_env["RUST_LOG"] += ",emulebb_kad_dht::publish=debug"
-        process = rust_client.start_rust_client_executable(
-            executable,
-            profile,
-            output,
-            env=child_env,
-        )
+        if pair:
+            process = pair.start(rust_client, output, profile, child_env)
+        else:
+            process = rust_client.start_rust_client_executable(
+                executable,
+                profile,
+                output,
+                env=child_env,
+            )
         owned.callback(rust_client.stop_process_tree, process)
         base = f"http://{rest_host}:{rest_port}"
         rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
@@ -662,7 +677,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         report = {
             "sourceRevision": runtime["source"]["revision"],
             "executableSha256": dtt.file_sha256(executable),
-            "runnerRevision": dtt.git_head_revision(REPO_ROOT),
+            "runnerRevision": pair.config["runner"] if pair else dtt.git_head_revision(REPO_ROOT),
             "knownContacts": contacts["contactCount"],
             "distinctPongReporters": pong_reporters,
             ("ed2kServerHighId" if intermediary else "ed2kServerLowId"): assigned_id,
@@ -685,6 +700,7 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                 )
             else:
                 report["rendezvous"] = native_kad_rendezvous.observe(
+                    pair=pair,
                     dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
                 )
         if offers:

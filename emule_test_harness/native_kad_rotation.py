@@ -224,10 +224,15 @@ def start_reader(
     target_hash: str, report: dict, stock_seed: Path | None = None,
     low_id: int | None = None, avoid_udp: tuple[int, ...] = (),
     bridge: ReaderBridge | None = None,
+    pair=None,
 ):
     """Start an isolated source-free reader, HighID unless testing the LowID intermediary."""
     identity = "amule" if stock_seed is None else "stock_emule"
-    if bridge:
+    if pair:
+        if reader != pair.reader.peer.outside or bridge or low_id is None or stock_seed is not None:
+            raise ValueError("The translated reader requires the isolated LowID aMule")
+        native = pair.native
+    elif bridge:
         if reader != bridge.reader or low_id is None or stock_seed is not None:
             raise ValueError("The isolated Linux reader requires a LowID aMule profile")
         native = dtt.resolve_amule_client(
@@ -263,11 +268,15 @@ def start_reader(
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
         contacts, node_ids=[i.node_id for i in indexes],
     ))
-    if low_id is not None and not bridge:
+    if low_id is not None and not (bridge or pair):
         raise ValueError("The isolated rendezvous reader requires the independent Linux endpoint")
     control_exe = native.control_executable
     server_ip = reader
-    if bridge:
+    if pair:
+        server_ip = pair.lab.reader_hosts[2]
+        ports = dtt.choose_distinct_ports(server_ip)
+        control_exe = pair.reader.configure(native, config, ports, report)
+    elif bridge:
         server_ip = bridge.server
         ports = dtt.choose_distinct_ports(server_ip)
         ports.update(bridge.probe(*avoid_udp))
@@ -283,9 +292,10 @@ def start_reader(
     holder = ExitStack()
     owned.callback(holder.close)
     app = dtt.launch_native_server_fixture(
-        owned, native, profile, args, ports, reader, root / "empty-share", cleanup=cleanup,
+        owned, native, profile, args, ports, pair.reader.peer.private if pair else reader,
+        root / "empty-share", cleanup=cleanup,
         local_kad_seed=(indexes[0].bind_ip, urlsplit(indexes[0].nodes_url).port),
-        wsl_control=control_exe if bridge else None,
+        scoped_control=control_exe if (pair or bridge) else None,
     )
     stream, peer = server.accept()
     holder.enter_context(stream)

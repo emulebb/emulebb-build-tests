@@ -1654,7 +1654,7 @@ def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) ->
     assert "--amule-revision" not in command
 
 
-@pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous", "buddy-promotion"])
+@pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous", "buddy-nat", "buddy-nat-restricted", "buddy-promotion"])
 def test_native_buddy_uses_fresh_amule_in_isolation(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)
     command = live_e2e_suite.build_suite_command(

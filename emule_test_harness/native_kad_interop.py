@@ -141,7 +141,7 @@ class BuddyWaiter:
     """A real LowID aMule with a share, a separate login and one possible Kad Buddy."""
 
     relay: NativeKadPeer
-    control: Path | None = None
+    control: Path | amule_client.NamespaceControl | None = None
     ec_port: int | None = None
     stream: socket.socket | None = None
     incoming: Path | None = None
@@ -221,18 +221,22 @@ def start_native_helper(
     callback_share: Path | None = None, crypt_options: int = 0,
     waiter: NativeWaiter | None = None,
     buddy: BuddyWaiter | None = None,
+    pair=None,
 ) -> NativeKadPeer:
     """Use one isolated login and independent Kad witnesses for each native role."""
     if buddy is not None and (waiter is not None or identity != "amule" or callback_share is None):
         raise ValueError("A Buddy waiter requires a dedicated aMule LowID and a share")
-    native = dtt.resolve_client2_availability(
+    if pair and buddy is None:
+        raise ValueError("A translated target requires the isolated Buddy case")
+    native = pair.native if pair else dtt.resolve_client2_availability(
         paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
     )
     if not native.available or not native.executable:
         raise RuntimeError(f"Missing {identity} interoperability input: {native.reason}")
     if identity == "amule" and (not native.build_receipt or not native.control_executable):
         raise RuntimeError("Current aMule requires a recorded build and its matching control client")
-    helper, *addresses = hosts
+    server_ip, *addresses = hosts
+    helper = pair.target.peer.outside if pair else server_ip
     profile_id = f"{native.identity.profile_id}-kad-helper"
     root = paths.source_artifacts_dir / profile_id
     if identity == "amule":
@@ -246,7 +250,8 @@ def start_native_helper(
         profile = dtt.live_common.prepare_scenario_profile(seed_dir, root, [], profile_id)
     config = Path(profile["config_dir"])
     peer_hash = dtt.native_network_user_hash(config, identity)
-    ports = dtt.choose_distinct_ports(helper)
+    ports = dtt.choose_distinct_ports(server_ip)
+    control = pair.target.configure(native, config, ports, report) if pair else None
     peer = NativeKadPeer(
         helper, ports["client2_tcp"], ports["client2_udp"], helper_node_id(identity), peer_hash,
     )
@@ -294,10 +299,10 @@ def start_native_helper(
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
         contacts, node_ids=[w.node_id for w in witnesses],
     ))
-    server = owned.enter_context(socket.create_server((helper, ports["ed2k_tcp"])))
+    server = owned.enter_context(socket.create_server((server_ip, ports["ed2k_tcp"])))
     server.settimeout(45)
     dtt.write_server_met(
-        config / "server.met", address=helper, port=ports["ed2k_tcp"], name="isolated-kad-helper",
+        config / "server.met", address=server_ip, port=ports["ed2k_tcp"], name="isolated-kad-helper",
     )
     cleanup = {}
     report.update(
@@ -311,9 +316,11 @@ def start_native_helper(
             config / "shareddir.dat", [dtt.live_common.win_path(shared_dir, trailing_slash=True)],
         )
     app = dtt.launch_native_server_fixture(
-        owned, native, profile, args, ports, helper, shared_dir, cleanup=cleanup,
+        owned, native, profile, args, ports, pair.target.peer.private if pair else helper,
+        shared_dir, cleanup=cleanup,
         crypt_options=1 if identity == "stock_emule" and crypt_options == 7 else crypt_options,
         local_kad_seed=(witnesses[0].bind_ip, urlsplit(witnesses[0].nodes_url).port),
+        scoped_control=control,
     )
     stream, remote = server.accept()
     session.enter_context(stream)
@@ -327,10 +334,10 @@ def start_native_helper(
         raise RuntimeError("Native login named a different TCP port")
     if identity == "amule":
         amule_client.wait_for_control(
-            native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key, timeout_seconds=30,
+            control or native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key, timeout_seconds=30,
         )
         if buddy is not None:
-            buddy.control = Path(native.control_executable)
+            buddy.control = control or Path(native.control_executable)
             buddy.ec_port = ports["client2_ec"]
             buddy.stream = stream
             buddy.incoming = Path(profile["incoming_dir"])

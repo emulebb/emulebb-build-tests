@@ -250,6 +250,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-buddy-rotation",
         "native-kad-stock-buddy-rotation",
         "native-kad-buddy-rendezvous",
+        "native-kad-buddy-nat",
+        "native-kad-buddy-nat-restricted",
         "native-kad-buddy-promotion",
         "native-kad-buddy-serving",
         "native-kad-target-correlation",
@@ -587,6 +589,20 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-buddy-rendezvous",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-nat",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-nat-restricted",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1608,7 +1624,8 @@ def build_suite_command(
         command.append("--require-optional-clients")
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation",
-                       "native-kad-buddy-rendezvous", "native-kad-buddy-promotion"}
+                       "native-kad-buddy-rendezvous", "native-kad-buddy-promotion",
+                       "native-kad-buddy-nat", "native-kad-buddy-nat-restricted"}
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
         or spec.name in {
             "native-ed2k-secure-ident-amule", "native-ed2k-listener-amule", "native-ed2k-queued-grant-amule",
@@ -1677,6 +1694,8 @@ def build_suite_command(
         "native-kad-buddy-rotation": "buddy-rotation",
         "native-kad-stock-buddy-rotation": "stock-buddy-rotation",
         "native-kad-buddy-rendezvous": "buddy-rendezvous",
+        "native-kad-buddy-nat": "buddy-nat",
+        "native-kad-buddy-nat-restricted": "buddy-nat-restricted",
         "native-kad-buddy-promotion": "buddy-promotion",
         "native-kad-buddy-serving": "buddy-serving",
         "native-kad-target-correlation": "correlation",

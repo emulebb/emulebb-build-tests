@@ -330,6 +330,7 @@ def start_wsl_managed_executable(
     distribution: str | None = None,
     rust_log: str | None = None,
     stdin: int | None = None,
+    python_script: bool = False,
 ) -> RustWslProcess:
     """Start a PID-backed WSL executable with optional caller-owned stdin.
 
@@ -340,6 +341,11 @@ def start_wsl_managed_executable(
     linux_exe = wsl_path(executable, distribution)
     linux_pid = wsl_path(pid_path, distribution)
     linux_helper = wsl_path(Path(__file__).with_name("wsl_managed_process.sh"), distribution)
+    if python_script:
+        if executable.suffix != ".py" or executable.resolve().parent != Path(__file__).resolve().parent:
+            raise ValueError("Only installed Harness modules can start via the guest Python")
+        linux_args = ["-B", linux_exe, *linux_args]
+        linux_exe = "/usr/bin/python3"
     child_command = wsl_managed_child_command(linux_exe, linux_args, rust_log)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("wb", buffering=0) as log_handle:

@@ -44,6 +44,7 @@ testpaths = [
 [tool.emulebb.local-check.python-owners]
 "emule_test_harness/amule_client.py" = [
     "test_deterministic_two_client_transfer.py",
+    "test_native_kad_nat.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
     "test_native_peer_listener.py",
@@ -194,6 +195,10 @@ testpaths = [
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
 ]
+"emule_test_harness/native_kad_nat_guest.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_nat.py",
+]
 "emule_test_harness/native_kad_network.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
     "test_local_kad_mixed_client_swarm.py",
@@ -258,9 +263,11 @@ testpaths = [
     "test_emulebb_rust_reask_cross_client.py",
     "test_local_parity_swarm_matrix.py",
     "test_nat_lease_campaign.py",
+    "test_native_kad_nat.py",
 ]
 "emule_test_harness/rust_ed2k.py" = [
     "test_ed2k_server.py",
+    "test_native_kad_nat.py",
     "test_rust_ed2k_server.py",
 ]
 "emule_test_harness/rust_local_ed2k.py" = [
@@ -286,6 +293,7 @@ testpaths = [
 "emule_test_harness/rust_upload_soak.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_emulebb_rust_emulebb_cross_client.py",
+    "test_local_kad_mixed_client_swarm.py",
     "test_local_parity_swarm_matrix.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_translation.py",

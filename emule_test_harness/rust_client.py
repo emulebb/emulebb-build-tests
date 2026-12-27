@@ -53,7 +53,9 @@ def staged_executable(output_root: Path) -> Path:
     return output_root / "tools" / "emulebb-rust" / "bin" / f"emulebb-rust{suffix}"
 
 
-def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: bool = False) -> dict:
+def verified_runtime_stage(
+    rust_repo: Path, output_root: Path, *, diagnostics: bool = False, target: str | None = None,
+) -> dict:
     """Admit the registered executable flavor through its persisted owner."""
     workspace = get_required_emule_workspace_root()
     source = rust_repo.resolve()
@@ -64,12 +66,16 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
     if len(parts) != 2 or parts[1] != "emulebb-rust":
         raise RuntimeError("Registered runtime source must identify the Rust checkout root")
     command = [sys.executable, "-B"]
+    if target is not None and (not diagnostics or target != "x86_64-unknown-linux-gnu"):
+        raise ValueError("Only the isolated GNU diagnostics fixture selects a guest target")
     if diagnostics:
         owner = resolve_selected_workspace_repo(Path(__file__).resolve().parents[1], "emulebb-build")
         command.extend([
             "-m", "emule_workspace", "rust-runtime-stage", "verify",
             "--rust-repo", str(source), "--workstream", parts[0], "--flavor", "diagnostics",
         ])
+        if target:
+            command.extend(["--target", target])
     else:
         owner = source
         command.extend([str(source / "tools/fresh_rust_build.py"), "--verify-stage"])
@@ -79,12 +85,15 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
     data = json.loads(completed.stdout)
     if not isinstance(data, dict):
         raise RuntimeError("Registered runtime owner returned an invalid description")
+    selected_target = target
+    if target and data.get("target") != target:
+        raise RuntimeError("Registered runtime does not belong to the selected guest target")
     target = data.get("target", "")
     if not isinstance(target, str) or re.fullmatch(r"[A-Za-z0-9_-]+", target) is None:
         raise RuntimeError("Registered runtime owner returned an invalid target identity")
     root = output_root / "tools" / "workstreams" / parts[0] / "emulebb-rust" / target
     name = "emulebb-rust-diagnostics" if diagnostics else "emulebb-rust"
-    if os.name == "nt":
+    if os.name == "nt" and not selected_target:
         name += ".exe"
     expected = root / "bin" / name
     if (data.get("schema") != "emulebb.rust-runtime-stage/1" or data.get("workstream") != parts[0]

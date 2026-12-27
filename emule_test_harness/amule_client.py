@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +31,20 @@ class WslControl:
             self.distribution, rust_ed2k.wsl_path(self.executable, self.distribution),
             "--config-file=" + rust_ed2k.wsl_path(self.config_dir / "remote.conf", self.distribution),
         )
+
+
+@dataclass(frozen=True)
+class NamespaceControl:
+    """Each EC command uses the daemon's own private loopback."""
+    executable: Path
+    config_dir: Path
+    prefix: Callable[[], list[str]]
+
+    def command(self) -> list[str]:
+        return [*self.prefix(), str(self.executable), "--config-file=" + str(self.config_dir / "remote.conf")]
+
+
+ScopedControl = WslControl | NamespaceControl
 
 
 def _config_path(path: Path) -> str:
@@ -182,10 +197,13 @@ def profile_snapshot(config_dir: Path) -> dict[str, object]:
 
 def launch_daemon(
     daemon_exe: Path, config_dir: Path, *, wsl_distribution: str | None = None,
+    command_prefix: tuple[str, ...] = (),
 ) -> subprocess.Popen | rust_ed2k.RustWslProcess:
     """Launches `amuled` in the foreground with an isolated config directory."""
 
     if wsl_distribution:
+        if command_prefix:
+            raise ValueError("Select either WSL or an isolated guest namespace")
         return rust_ed2k.start_wsl_managed_executable(
             daemon_exe, ["--config-dir=" + rust_ed2k.wsl_path(config_dir, wsl_distribution)],
             config_dir / "amuled.log", config_dir / "amuled.pid", distribution=wsl_distribution,
@@ -193,7 +211,7 @@ def launch_daemon(
         )
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     return subprocess.Popen(
-        [str(daemon_exe), f"--config-dir={config_dir.resolve()}"],
+        [*command_prefix, str(daemon_exe), f"--config-dir={config_dir.resolve()}"],
         cwd=daemon_exe.parent,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -202,7 +220,7 @@ def launch_daemon(
 
 
 def run_command(
-    control_exe: Path | WslControl,
+    control_exe: Path | ScopedControl,
     *,
     ec_port: int,
     ec_password: str,
@@ -211,7 +229,7 @@ def run_command(
 ) -> str:
     """Runs one non-interactive `amulecmd` command and returns its output."""
 
-    guest = isinstance(control_exe, WslControl)
+    guest = isinstance(control_exe, ScopedControl)
     completed = subprocess.run(
         [
             *(control_exe.command() if guest else [str(control_exe)]),
@@ -235,7 +253,7 @@ def run_command(
 
 
 def wait_for_control(
-    control_exe: Path | WslControl,
+    control_exe: Path | ScopedControl,
     *,
     ec_port: int,
     ec_password: str,
@@ -270,7 +288,7 @@ def shared_file_hash(output: str, file_name: str) -> str | None:
 
 
 def wait_for_shared_file_hash(
-    control_exe: Path,
+    control_exe: Path | ScopedControl,
     *,
     ec_port: int,
     ec_password: str,
@@ -326,7 +344,7 @@ def wait_for_shared_file_count(
 
 def shutdown_daemon(
     process: subprocess.Popen | rust_ed2k.RustWslProcess,
-    control_exe: Path | WslControl,
+    control_exe: Path | ScopedControl,
     *,
     ec_port: int,
     ec_password: str,

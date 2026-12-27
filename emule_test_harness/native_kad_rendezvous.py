@@ -286,7 +286,7 @@ def connected_buddy(waiter: BuddyWaiter, base: str, key: str) -> dict | None:
     return serving(base, key, 1) if count == 1 else None
 
 
-def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report):
+def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=None):
     """Wait through the native search timer, with no direct callback or same-server route."""
     # Leave a free spot for the daemon's /24 in aMule's routing bin.
     hosts = [lab.reader_hosts[0], lab.reader_hosts[1], lab.helpers[4]]
@@ -296,7 +296,7 @@ def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report):
     waiter = BuddyWaiter(relay)
     peer = native_kad_interop.start_native_helper(
         owned, dtt=dtt, paths=paths, args=args, identity="amule", seed_dir=None, hosts=hosts,
-        callback_share=share, buddy=waiter, report=report,
+        callback_share=share, buddy=waiter, report=report, pair=pair,
     )
     if waiter.control is None or waiter.ec_port is None:
         raise ValueError("Missing target client")
@@ -364,21 +364,21 @@ def concurrent_classic(dtt, host: str, relay: NativeKadPeer, base: str, key: str
     return {"simultaneous": simultaneous, "remaining": remaining, "classic": receipt}
 
 
-def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int) -> dict:
+def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int, pair=None) -> dict:
     """Use separate local servers, an unmodified Buddy link and a source-free reader."""
     reader_and_indexes = lab.reader_hosts[2:]
     if len(reader_and_indexes) != 4:
         raise ValueError("Need separate local target and reader routes")
     server, *witnesses = reader_and_indexes
-    bridge = native_kad_network.reader_bridge(server)
-    read_ip = bridge.reader
+    bridge = None if pair else native_kad_network.reader_bridge(server)
+    read_ip = pair.reader.peer.outside if pair else bridge.reader
     report = {"target": {}, "reader": {}}
     key = args.api_key
     digest = _md4_digest(PAYLOAD)
     with ExitStack() as both:
         target, waiter = acquire_target(
             dtt=dtt, paths=paths, args=args, owned=both, lab=lab, relay=relay,
-            base=base, report=report["target"],
+            base=base, report=report["target"], pair=pair,
         )
         report["classic"] = concurrent_classic(dtt, lab.helpers[2], relay, base, key)
         entry = source_entry(target, relay, digest, len(PAYLOAD))
@@ -387,21 +387,24 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int)
             both.callback(index.close)
             index.start()
         directory = paths.source_artifacts_dir
-        control = lab.helpers[3]
-        fields = ("ip.src", "ip.dst", "udp.srcport", "udp.dstport", "udp.length", "tcp.len", "udp.payload")
-        host_capture = observe_lan_frames(
-            both, directory, target.bind_ip, control,
-            f"(tcp or udp) and host {relay.bind_ip} and host {target.bind_ip}", fields,
-        )
-        bridge_capture = observe_lan_frames(
-            both, directory, read_ip, control,
-            f"(tcp or udp) and host {read_ip} and (host {relay.bind_ip} or host {target.bind_ip})",
-            fields, maximum_size_kib=4096, bridge=bridge,
-        )
+        if pair:
+            before = pair.counters()
+        else:
+            control = lab.helpers[3]
+            fields = ("ip.src", "ip.dst", "udp.srcport", "udp.dstport", "udp.length", "tcp.len", "udp.payload")
+            host_capture = observe_lan_frames(
+                both, directory, target.bind_ip, control,
+                f"(tcp or udp) and host {relay.bind_ip} and host {target.bind_ip}", fields,
+            )
+            bridge_capture = observe_lan_frames(
+                both, directory, read_ip, control,
+                f"(tcp or udp) and host {read_ip} and (host {relay.bind_ip} or host {target.bind_ip})",
+                fields, maximum_size_kib=4096, bridge=bridge,
+            )
         ports, identity, incoming, query = native_kad_rotation.start_reader(
             both, dtt=dtt, paths=paths, args=args, reader=read_ip, indexes=indexes,
             file_name=FILE_NAME, file_size=len(PAYLOAD), target_hash=digest.hex(), report=report["reader"],
-            low_id=8, avoid_udp=(target.udp_port, relay.udp_port), bridge=bridge,
+            low_id=8, avoid_udp=(target.udp_port, relay.udp_port), bridge=bridge, pair=pair,
         )
         reader = NativeKadPeer(read_ip, ports["client2_tcp"], ports["client2_udp"], b"", identity)
         if identity == target.user_hash:
@@ -410,25 +413,35 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int)
         def target_stats():
             return waiter.command(key, "statistics")
 
-        try:
-            delivery = dtt.wait_for_completed_file(
-                incoming / FILE_NAME, expected_size=len(PAYLOAD), expected_sha256=hashlib.sha256(PAYLOAD).hexdigest(),
-                timeout_seconds=args.swarm_ready_timeout_seconds,
+        if pair and pair.restricted:
+            report["external"] = pair.check_failure(
+                target_stats, query, incoming / FILE_NAME, args.swarm_ready_timeout_seconds,
             )
-        except RuntimeError as exc:
-            raise RuntimeError(
-                f"No direct download. Kad replies {sum(i.returned.is_set() for i in indexes)}, "
-                f"reader sent {counter(query('statistics'), 'Requested Rendezvous Sent')}, "
-                f"target received {counter(target_stats(), 'Rendezvous Received')}, "
-                f"intermediary {serving(base, key, 1)}"
-            ) from exc
-        report["traffic"] = traffic_proof(
-            bridge_capture(), host_capture(), target=target, reader=reader, relay=relay, control=control,
-        )
+            delivery = None
+        else:
+            try:
+                delivery = dtt.wait_for_completed_file(
+                    incoming / FILE_NAME, expected_size=len(PAYLOAD), expected_sha256=hashlib.sha256(PAYLOAD).hexdigest(),
+                    timeout_seconds=args.swarm_ready_timeout_seconds,
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"No direct download. Kad replies {sum(i.returned.is_set() for i in indexes)}, "
+                    f"reader sent {counter(query('statistics'), 'Requested Rendezvous Sent')}, "
+                    f"target received {counter(target_stats(), 'Rendezvous Received')}, "
+                    f"intermediary {serving(base, key, 1)}"
+                ) from exc
+        if pair:
+            report["traffic"] = pair.report(before, len(PAYLOAD), delivered=delivery is not None)
+        else:
+            report["traffic"] = traffic_proof(
+                bridge_capture(), host_capture(), target=target, reader=reader, relay=relay, control=control,
+            )
         report["reader"]["status"] = low_id_status(query())
         if not report["reader"]["status"] or not low_id_status(waiter.command(key, "status")):
             raise ValueError("Missing final LowID or Kad firewall verdict")
-        report["external"] = endpoint_proof(target_stats(), query("statistics"))
+        if delivery is not None:
+            report["external"] = endpoint_proof(target_stats(), query("statistics"))
         rows = converged_live_wire.load_current_diag_records(
             directory / "diagnostics" / "rust", side="rust", process_id=pid, allow_incomplete_active_tail=True,
         )
@@ -447,7 +460,10 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int)
         if (counts["written"] != len(report["signal"]["writes"]) or counts["hints"]
                 or counts["punches"] or counts["failures"]):
             raise ValueError(f"Unexpected TEST-NET response or write count: {counts}")
-        report.update(bytes=delivery["size"], fileHash=digest.hex(), sha256=delivery["sha256"], final=last)
+        if delivery is None and (incoming / FILE_NAME).exists():
+            raise ValueError("A late file appeared under the incompatible policy")
+        report.update(bytes=delivery["size"] if delivery else 0, fileHash=digest.hex(),
+                      sha256=delivery["sha256"] if delivery else None, final=last)
     report["released"] = rest.wait_for(
         lambda: serving(base, key, 0), timeout_seconds=20, interval_seconds=0.25,
         description="native Buddy slot release", retry_exceptions=(),
