@@ -275,6 +275,58 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
     assert key not in json.dumps(evidence)
 
 
+@pytest.mark.parametrize("broken", [None, "portal", "stale", "no-address", "filter"])
+def test_guest_route_settles_before_either_package_is_installed(monkeypatch, broken):
+    trace, evidence = [], {}
+    address = "10.0.2.17"
+    clock = 0
+    action = None
+    enabled_at = None
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def shell(*args):
+        nonlocal action, enabled_at
+        trace.append(args)
+        if args[:2] == ("settings", "get"):
+            return "1" if broken == "portal" else "0"
+        if args[:2] == ("svc", "wifi"):
+            action = args[-1]
+            if action == "enable":
+                enabled_at = clock
+        if args[0] == "ip":
+            other = "3: rmnet0    inet 10.0.0.1/24 scope global rmnet0"
+            if action == "disable" and broken != "stale" or broken == "no-address":
+                return other
+            # A short-lived offer must not admit the baseline.
+            value = "10.0.2.19" if enabled_at is not None and clock - enabled_at < 1.5 else address
+            return other + f"\n12: wlan0    inet {value}/24 scope global wlan0"
+        return ""
+
+    def check(target, api):
+        assert target is shell and api == 34
+        if broken == "filter" and action == "disable":
+            raise RuntimeError("egress rule lost")
+        trace.append(("isolated",))
+
+    monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
+    monkeypatch.setattr(smoke, "_offline", check)
+    if broken:
+        with pytest.raises(RuntimeError, match="portal|settle|egress"):
+            smoke._prepare_wifi(shell, 34, evidence)
+        assert enabled_at is None or broken == "no-address"
+    else:
+        smoke._prepare_wifi(shell, 34, evidence)
+        assert trace[0] == trace[-1] == ("isolated",)
+        assert [op[1:] for op in trace if op[0] == "svc"] == [
+            ("data", "disable"), ("wifi", "disable"), ("wifi", "enable")]
+        assert evidence["wifiSetup"] == {"action": "enable", "wifiAddress": True, "elapsedMs": 3500}
+        assert enabled_at == 2
+    assert "10.0." not in json.dumps(evidence)
+
+
 @pytest.mark.parametrize("broken", [None, "stale", "no-change", "restart", "new-process", "lost-job", "filter"])
 def test_only_continuous_service_and_matching_routes_prove_recovery(monkeypatch, broken):
     trace, observation = [], {}
@@ -332,5 +384,5 @@ def test_only_continuous_service_and_matching_routes_prove_recovery(monkeypatch,
         assert observation["samples"]["restored"]["boundToWifi"] and observation["reusedAddress"]
         assert trace[0] == ("isolated",) and trace[-1] == ("isolated",)
         assert [op[1:] for op in trace if op[0] == "svc"] == [
-            ("data", "disable"), ("wifi", "enable"), ("wifi", "disable"), ("wifi", "enable")]
+            ("wifi", "enable"), ("wifi", "disable"), ("wifi", "enable")]
     assert all(secret not in json.dumps(observation) for secret in [key, address])

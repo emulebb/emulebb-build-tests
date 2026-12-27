@@ -100,6 +100,12 @@ def _offline(shell, api, *, install=False):
             raise RuntimeError("Guest egress denial is not the first output rule")
 
 
+def _disable_portal_checks(shell):
+    shell("settings", "put", "global", "captive_portal_mode", "0")
+    if shell("settings", "get", "global", "captive_portal_mode") != "0":
+        raise RuntimeError("Could not disable captive portal checks in the disposable guest")
+
+
 def _prepare(command, shell, api, abi, evidence):
     if (shell("getprop", "ro.kernel.qemu") != "1" or shell("getprop", "ro.debuggable") != "1"
             or shell("getprop", "sys.boot_completed") != "1" or shell("getprop", "ro.build.version.sdk") != str(api)
@@ -119,9 +125,7 @@ def _prepare(command, shell, api, abi, evidence):
     if api == 30:
         # Android 11 can discard the guest's only Wi-Fi route after a failed
         # connectivity check. Never let the app use a public network to pass it.
-        shell("settings", "put", "global", "captive_portal_mode", "0")
-        if shell("settings", "get", "global", "captive_portal_mode") != "0":
-            raise RuntimeError("Could not disable captive portal checks in the disposable guest")
+        _disable_portal_checks(shell)
     command(*PREFIX, "root")
     command(*PREFIX, "wait-for-device", timeout=45)
     if shell("id", "-u") != "0":
@@ -289,6 +293,40 @@ def _health_instance(port):
         connection.close()
 
 
+def _wifi_addresses(shell):
+    addresses = shell("ip", "-o", "-4", "address", "show")
+    return set(re.findall(r"(?m)^\d+:\s+wlan\d+(?:@\S+)?\s+inet\s+([0-9.]+)/", addresses))
+
+
+def _prepare_wifi(shell, api, evidence):
+    """Establish the isolated AVD route before starting either version of the app."""
+    _offline(shell, api)
+    _disable_portal_checks(shell)
+    shell("svc", "data", "disable")
+    # An existing network may already have failed Android's Internet check.
+    # Recreate it with probes off. Never lift either guest egress rule.
+    for action in ("disable", "enable"):
+        started = time.monotonic()
+        shell("svc", "wifi", action)
+        _offline(shell, api)
+        stable_since = previous = None
+        while True:
+            wifi = _wifi_addresses(shell)
+            now = time.monotonic()
+            evidence["wifiSetup"] = {"action": action, "wifiAddress": bool(wifi),
+                                     "elapsedMs": round((now - started) * 1000)}
+            if now - started > 75:
+                raise RuntimeError("Isolated guest Wi-Fi did not settle before installation")
+            if bool(wifi) == (action == "enable"):
+                if previous != wifi:
+                    stable_since = now
+                if now - stable_since >= 2:
+                    break
+            previous = wifi
+            time.sleep(0.5)
+        _offline(shell, api)
+
+
 def _route_recovery(shell, api, uid, port, key, job_id, observation):
     """Drop and restore only the disposable AVD's simulated Wi-Fi under the egress deny rules."""
     _offline(shell, api)
@@ -296,10 +334,6 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
     pid = _foreground(shell, uid)
     base = f"http://127.0.0.1:{port}"
     job_id = _queue_witness(base, key, job_id)
-    # Do not use the emulator's cellular fallback or let Android reject the
-    # isolated guest network because an Internet probe failed.
-    shell("settings", "put", "global", "captive_portal_mode", "0")
-    shell("svc", "data", "disable")
     observation["samples"] = {}
     previous_address = None
     for phase in ("before", "offline", "restored"):
@@ -318,8 +352,7 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
             state = binding["resolveResult"]
             # Cross-check the app's actual admitted address against the kernel
             # rather than treating acceptance of the svc request as a transition.
-            addresses = shell("ip", "-o", "-4", "address", "show")
-            wifi = set(re.findall(r"(?m)^\d+:\s+wlan\d+\s+inet\s+([0-9.]+)/", addresses))
+            wifi = _wifi_addresses(shell)
             now = time.monotonic()
             observation["samples"][phase] = {
                 "elapsedMs": round((now - started) * 1000),
@@ -354,6 +387,9 @@ def _exercise(command, args, candidate, baseline, evidence):
     shell = ui.shell
     evidence["phase"] = "guest-isolation"
     _prepare(command, shell, args.expected_api, args.abi, evidence)
+    if args.route_recovery:
+        evidence["phase"] = "guest-wifi"
+        _prepare_wifi(shell, args.expected_api, evidence)
     port = command(*PREFIX, "forward", "--no-rebind", "tcp:0", "tcp:20017")
     if not re.fullmatch("[1-9][0-9]*", port) or int(port) > 65535:
         raise RuntimeError("Expected a private guest REST forward")
