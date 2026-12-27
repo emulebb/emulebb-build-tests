@@ -82,12 +82,78 @@ def test_ack_before_hello_answer_is_not_a_matched_connection():
         checks.request_evidence(rows, LOCAL, HELPER)
 
 
-def test_only_one_scripted_contact_can_consume_a_keyed_probe_slot():
+def response_transcript():
+    rows = transcript()
+    for i, event in enumerate(rows):
+        body = event["body"]
+        send = i in (1, 2, 4)
+        body.update(direction="send" if send else "recv", outcome="send_succeeded" if send else "accepted")
+        if i < 2:
+            event["keys"]["peer"] = LOCAL.udp
+            body.update(receiverVerifyKeyValid=not send)
+        else:
+            event["keys"]["peer"] = LOCAL.tcp
+            body.update(flow="kad_firewall_tcp_ack" if send else "kad_tcp_firewall_ack")
+    rows[0]["body"]["decodedHex"] = (REQUEST[:-1] + b"\x01").hex()
+    return rows
+
+
+def test_rust_replies_to_a_verified_request_on_the_advertised_native_port():
+    rows = response_transcript()
+    assert checks.request_evidence(rows, LOCAL, HELPER, rust_helper=True)["ack"] == 5
+    rows[3]["keys"]["peer"] = LOCAL.bind_ip + ":1234"
+    assert checks.request_evidence(rows, LOCAL, HELPER, rust_helper=True) is None
+
+
+@pytest.mark.parametrize("index, key, value", [
+    (0, "receiverVerifyKeyValid", False),
+    (0, "decodedHex", REQUEST.hex()),
+    (1, "decodedHex", "e4580100007f"),
+    (2, "obfuscated", False),
+    (3, "flow", "listener"),
+    (3, "payloadHex", HELPER.user_hash.hex()),
+    (4, "flow", "download"),
+])
+def test_rust_helper_requires_the_right_direction_and_key(index, key, value):
+    rows = response_transcript()
+    rows[index]["body"][key] = value
+    with pytest.raises(ValueError):
+        checks.request_evidence(rows, LOCAL, HELPER, rust_helper=True)
+
+
+def test_native_tcp_verdict_is_independent_of_udp_and_the_ack_request():
+    hello = b"\xe4\x19" + LOCAL.node_id + bytes.fromhex("3612 0a")
+    options = hello + bytes.fromhex("02 080100fc 3210 090100f2")
+    assert checks._tcp_firewalled(options + b"\x06", LOCAL)
+    assert not checks._tcp_firewalled(options + b"\x05", LOCAL)
+    assert not checks._tcp_firewalled(hello + b"\x00", LOCAL)
+    for wrong in (options, options + b"\x00\x00", options + b"\x10", hello + b"\x01" + bytes.fromhex("090100f9 00")):
+        with pytest.raises(ValueError):
+            checks._tcp_firewalled(wrong, LOCAL)
+    with pytest.raises(ValueError):
+        checks._tcp_firewalled(options + b"\x00", HELPER)
+
+
+def test_reverse_accepts_one_scripted_confirmation_only(monkeypatch):
+    witness = object.__new__(checks._SingleWitness)
+    witness.relay = LOCAL
+    calls = []
+    monkeypatch.setattr(witness, "check_tcp", calls.append)
+    peer = (LOCAL.bind_ip, LOCAL.udp_port)
+    assert witness._kad_reply(REQUEST, peer) is None
+    witness.armed = True
+    assert witness._kad_reply(REQUEST, peer)
+    assert witness._kad_reply(REQUEST, peer) is None
+    assert calls == [LOCAL]
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+def test_only_one_scripted_contact_can_consume_a_keyed_probe_slot(keyed):
     loopback = "127.0.0.1"
     client_key = 0x10203040
     with ExitStack() as owned, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.settimeout(2)
-        witness, peers = checks._start_reporters(owned, loopback, [loopback] * 3)
+        witness, peers = checks._start_reporters(owned, loopback, [loopback] * 3, keyed=keyed)
         assert witness is peers[0]
         for peer in peers:
             destination = (loopback, peer.udp_port)
@@ -97,4 +163,4 @@ def test_only_one_scripted_contact_can_consume_a_keyed_probe_slot():
             assert response[:1] != b"\xe4"
             payload, key = decode_fixture_packet(response, LOCAL.node_id, client_key)
             assert payload[:18] == b"\xe4\x09" + peer.node_id
-            assert bool(key) == (peer is witness)
+            assert bool(key) == (keyed and peer is witness)
