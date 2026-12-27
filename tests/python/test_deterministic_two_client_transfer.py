@@ -1731,13 +1731,25 @@ def test_is_port_available_rejects_non_ipv4_address(host: str) -> None:
         module.is_port_available(0, host=host)
 
 
-def test_require_local_control_bind_addr_accepts_explicit_loopback() -> None:
+@pytest.mark.parametrize("host", ["127.0.0.1", "198.51.100.41", "10.66.0.1"])
+def test_explicit_control_ports_do_not_require_the_desktop_rest_helper(host, monkeypatch) -> None:
     module = load_suite_module()
+    monkeypatch.setattr(module, "rest_smoke", None)
+    probes = {}
 
-    assert module.require_local_control_bind_addr("127.0.0.1") == "127.0.0.1"
+    def available(port, *, host, udp=False):
+        probes[port] = host
+        return True
+
+    monkeypatch.setattr(module, "is_port_available", available)
+    assert module.require_local_control_bind_addr(host) == host
+    ports = module.choose_distinct_ports(host, include_buddy_callback_probe=True, include_callback_requester=True)
+    assert len(ports) == len(set(ports.values()))
+    assert probes[ports["client2_ec"]] == "127.0.0.1"
+    assert all(probes[port] == host for name, port in ports.items() if name != "client2_ec")
 
 
-@pytest.mark.parametrize("host", ["", "0.0.0.0", "localhost", "::1"])
+@pytest.mark.parametrize("host", ["", "0.0.0.0", "localhost", "::1", "2001:db8::1", "239.0.0.1", "bad.host"])
 def test_require_local_control_bind_addr_rejects_non_ipv4_unicast(
     host: str, monkeypatch
 ) -> None:

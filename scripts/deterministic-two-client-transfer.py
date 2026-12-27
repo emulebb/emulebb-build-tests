@@ -1735,7 +1735,8 @@ def require_local_control_bind_addr(lan_bind_addr: str | None = None) -> str:
     """Returns the explicit IPv4 bind used by this deterministic local suite."""
 
     candidate = lan_bind_addr or rest_smoke.lan_bind_addr_from_env()
-    return rest_smoke.require_webserver_bind_addr(candidate, allow_loopback=True)
+    # An explicit control IP needs no Windows desktop or MFC API contract.
+    return require_unicast_ipv4(candidate or "", option_name="The explicit LAN address")
 
 
 def choose_tcp_port_with_udp_offset(
