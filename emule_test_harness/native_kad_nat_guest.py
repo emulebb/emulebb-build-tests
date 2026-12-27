@@ -89,6 +89,11 @@ class Pair:
     reader: object
 
     @property
+    def profiles(self) -> Path:
+        return Path(self.config["directory"]) / "private-profiles"
+
+
+    @property
     def restricted(self) -> bool:
         return self.config["case"] == CASES[1]
 
@@ -106,6 +111,7 @@ class Pair:
         from emule_test_harness.native_kad_nat import CLIENT_COMMAND
 
         with output.open("w", encoding="utf-8") as log:
+            child_env.update(HOME=str(profile), TMPDIR=str(profile))
             return rust_client.spawn_rust_daemon(
                 Path(self.config["executables"]["emulebb-rust-diagnostics"]), profile,
                 output_handle=log, env=child_env, command_prefix=CLIENT_COMMAND,
@@ -165,13 +171,13 @@ def _clients(owned: ExitStack, config: dict, parent: tuple[str, ...]) -> Pair:
     )
     endpoints = native_kad_nat.open_lab(
         owned, parent, (lab.daemon, *lab.reporters, *lab.reader_hosts, *lab.helpers),
-        restricted=config["case"] == CASES[1],
+        profiles=Path(config["directory"]) / "private-profiles", restricted=config["case"] == CASES[1],
     )
     return Pair(config, native, lab, *endpoints)
 
 
 def _run() -> None:
-    """Re-enter only the current module under an unprivileged user, UTS and network namespace."""
+    """Re-enter with private mounts and a new unprivileged user, UTS and network namespace."""
     if sys.platform != "linux":
         raise RuntimeError("The fixture needs the registered Linux guest")
     sys.path.insert(0, str(ROOT))
@@ -181,10 +187,11 @@ def _run() -> None:
         if os.getuid() == 0:
             raise RuntimeError("Refusing to create this fixture as host root")
         os.execvp("unshare", [
-            "unshare", "--user", "--map-root-user", "--net", "--uts", "--", sys.executable,
+            "unshare", "--user", "--map-root-user", "--net", "--uts", "--mount",
+            "--propagation", "private", "--", sys.executable,
             "-B", str(Path(__file__).resolve()), *native_kad_nat.isolation_parent(),
         ])
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 5:
         raise ValueError("Missing parent isolation evidence")
     config = json.load(sys.stdin)
     directory = Path(config["directory"])

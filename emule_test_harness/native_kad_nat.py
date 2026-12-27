@@ -105,7 +105,7 @@ def _command(*args: str, source: str | None = None) -> str:
 
 
 def isolation_parent() -> tuple[str, ...]:
-    return tuple(os.readlink(f"/proc/self/ns/{family}") for family in ("uts", "net", "user"))
+    return tuple(os.readlink(f"/proc/self/ns/{family}") for family in ("uts", "net", "user", "mnt"))
 
 
 def _check_isolation(parent: tuple[str, ...]) -> None:
@@ -122,6 +122,18 @@ def _check_isolation(parent: tuple[str, ...]) -> None:
     for before, after in zip(parent, isolation_parent(), strict=True):
         if before == after:
             raise RuntimeError("Child namespace isolation missing")
+
+
+def _private_profiles(directory: Path) -> None:
+    """Keep guest credentials off DrvFS, which can report 0777 even after chmod."""
+    directory.mkdir(mode=0o700)
+    _command("mount", "--no-mtab", "-t", "tmpfs", "-o",
+             "mode=0700,size=96m,nr_inodes=8192,nodev,nosuid,noexec", "tmpfs", str(directory))
+    info = directory.stat()
+    if (info.st_uid != 0 or info.st_mode & 0o777 != 0o700
+            or info.st_dev == directory.parent.stat().st_dev):
+        raise RuntimeError("A separate owner-only guest filesystem is required")
+
 
 
 @dataclass
@@ -180,7 +192,10 @@ class Connection:
 
         ports.update(client2_tcp=self.peer.tcp, client2_udp=self.peer.udp, client2_ec=self.peer.control)
         report["nat"] = {"inside": self.peer.private, "outside": self.peer.outside, "tcp": self.peer.tcp, "udp": self.peer.udp}
-        return NamespaceControl(native.control_executable, config, self.client.client_prefix)
+        def client_prefix():
+            return [*self.client.client_prefix(), "env", f"HOME={config}", f"TMPDIR={config}"]
+
+        return NamespaceControl(native.control_executable, config, client_prefix)
 
     def counters(self) -> dict[str, dict[str, int]]:
         table = json.loads(self.router.run("nft", "-j", "list", "table", "ip", "buddy"))
@@ -218,9 +233,10 @@ def _connect(owned: ExitStack, endpoint: Endpoint, restricted: bool) -> Connecti
 
 
 def open_lab(
-    owned: ExitStack, parent: tuple[str, ...], aliases: tuple[str, ...], *, restricted: bool,
+    owned: ExitStack, parent: tuple[str, ...], aliases: tuple[str, ...], *, profiles: Path, restricted: bool,
 ) -> tuple[Connection, Connection]:
     _check_isolation(parent)
+    _private_profiles(profiles)
     _command("hostname", "localhost")
     _command("ip", "link", "set", "lo", "up")
     _command("ip", "link", "add", "lab", "type", "bridge")

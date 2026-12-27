@@ -433,6 +433,13 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int,
                 ) from exc
         if pair:
             report["traffic"] = pair.report(before, len(PAYLOAD), delivered=delivery is not None)
+            if delivery is not None:
+                with (incoming / FILE_NAME).open("rb") as source:
+                    payload = source.read(len(PAYLOAD) + 1)
+                if payload != PAYLOAD:
+                    raise ValueError("The delivered file changed before retention")
+                with (directory / "received-rendezvous.bin").open("xb") as retained:
+                    retained.write(payload)
         else:
             report["traffic"] = traffic_proof(
                 bridge_capture(), host_capture(), target=target, reader=reader, relay=relay, control=control,

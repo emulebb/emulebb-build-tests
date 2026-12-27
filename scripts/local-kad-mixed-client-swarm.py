@@ -341,7 +341,7 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
 
 def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> dict[str, object]:
     """Drive one fresh native Kad round through reachable, closed, or silent helpers."""
-    profile = paths.source_artifacts_dir / "rust-native-firewall"
+    profile = (pair.profiles if pair else paths.source_artifacts_dir) / "rust-native-firewall"
     if pair:
         rust_repo = Path(pair.config["rust"])
         runtime = {"source": {"revision": pair.config["revision"]},

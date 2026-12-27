@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import amule_client, diag_event_runs, kad_nodes, multi_client, native_server_login
-from .live_profiles import deterministic_user_hash
+from .live_profiles import deterministic_user_hash, write_preferences_dat
 from .local_kad_peer import LocalKadPeer
 from .rust_local_ed2k import wait_for
 
@@ -238,10 +238,10 @@ def start_native_helper(
     server_ip, *addresses = hosts
     helper = pair.target.peer.outside if pair else server_ip
     profile_id = f"{native.identity.profile_id}-kad-helper"
-    root = paths.source_artifacts_dir / profile_id
+    root = (pair.profiles if pair else paths.source_artifacts_dir) / profile_id
     if identity == "amule":
         profile = dtt.prepare_amule_profile(root, profile_id)
-        dtt.live_common.write_preferences_dat(
+        write_preferences_dat(
             profile["config_dir"] / "preferences.dat", user_hash=deterministic_user_hash(profile_id),
         )
     else:

@@ -123,10 +123,10 @@ def test_no_external_route_or_unbound_ingress_and_no_host_firewall():
         nat._rules(nat.READER, 1)
 
 
-@pytest.mark.parametrize("condition", ["host", "unexpected-link", "route", "uid0", "user-range"])
-def test_no_setup_outside_a_fresh_unprivileged_namespace(monkeypatch, condition):
-    before = ("uts0", "net0", "user0")
-    after = ("uts1", "net0" if condition == "host" else "net1", "user1")
+@pytest.mark.parametrize("condition", ["host", "mount", "unexpected-link", "route", "uid0", "user-range"])
+def test_no_setup_outside_a_fresh_unprivileged_namespace(monkeypatch, condition, tmp_path):
+    before = ("uts0", "net0", "user0", "mnt0")
+    after = ("uts1", "net0" if condition == "host" else "net1", "user1", "mnt0" if condition == "mount" else "mnt1")
     monkeypatch.setattr(nat, "isolation_parent", lambda: after)
     mapping = {"uid0": "0 0 1", "user-range": "0 1000 10"}.get(condition, "0 1000 1")
     monkeypatch.setattr(Path, "read_text", lambda *a, **kw: mapping)
@@ -135,10 +135,25 @@ def test_no_setup_outside_a_fresh_unprivileged_namespace(monkeypatch, condition)
     command = Mock(side_effect=[links, routes])
     monkeypatch.setattr(nat, "_command", command)
     with ExitStack() as owned, pytest.raises(RuntimeError):
-        nat.open_lab(owned, before, (nat.RELAY,), restricted=False)
+        nat.open_lab(owned, before, (nat.RELAY,), profiles=tmp_path / "private-profiles", restricted=False)
     assert [c.args[:4] for c in command.call_args_list] == [
         ("ip", "-j", "link", "show"), ("ip", "-j", "route", "show"),
     ]
+
+
+def test_guest_will_not_accept_an_ordinary_profile_directory(tmp_path, monkeypatch):
+    command = Mock()
+    monkeypatch.setattr(nat, "_command", command)
+    profiles = tmp_path / "private-profiles"
+    with pytest.raises(RuntimeError, match="owner-only"):
+        nat._private_profiles(profiles)
+    assert command.call_args.args[:4] == ("mount", "--no-mtab", "-t", "tmpfs")
+    assert "nodev,nosuid,noexec" in command.call_args.args[-3]
+    assert command.call_args.args[-1] == str(profiles)
+    with pytest.raises(FileExistsError):
+        nat._private_profiles(profiles)
+    assert command.call_count == 1
+
 
 
 def test_scoped_control_never_dials_the_host_or_exposes_the_password(monkeypatch, tmp_path):

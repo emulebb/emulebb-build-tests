@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from . import amule_client, buddy_callback_probe, ed2k_wire, kad_nodes, native_kad_interop, native_server_login
 from .native_kad_network import READER_DISTRO, ReaderBridge
-from .live_profiles import deterministic_user_hash
+from .live_profiles import deterministic_user_hash, write_preferences_dat
 from .local_kad_peer import LocalKadPeer
 from .native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags
 from .rust_local_ed2k import wait_for
@@ -244,13 +244,13 @@ def start_reader(
         )
     if not native.available or not native.executable:
         raise RuntimeError(f"Missing {identity} Kad reader: {native.reason}")
-    root = paths.source_artifacts_dir / "native-kad-reader"
+    root = (pair.profiles if pair else paths.source_artifacts_dir) / "native-kad-reader"
     if stock_seed is None:
         if not native.build_receipt or not native.control_executable:
             raise RuntimeError("Need the official aMule build and its matched control executable")
         profile_id = "native-amule-reader"
         profile = dtt.prepare_amule_profile(root, profile_id)
-        dtt.live_common.write_preferences_dat(
+        write_preferences_dat(
             profile["config_dir"] / "preferences.dat", user_hash=deterministic_user_hash(profile_id),
         )
         report["controlSha256"] = dtt.file_sha256(native.control_executable)
