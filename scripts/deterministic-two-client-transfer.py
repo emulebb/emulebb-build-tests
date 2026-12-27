@@ -4479,6 +4479,7 @@ def observe_native_smart_id(
         native_server_login.observe_smart_id_assignments(
             listeners, identity=identity, expected_user_hash=expected_user_hash,
             expected_shared_hash=bytes.fromhex(ed2k_hash), expected_shared_size=size,
+            check_established=True,
             timeout_seconds=args.server_connect_timeout_seconds, transcript=transcript,
         )
 

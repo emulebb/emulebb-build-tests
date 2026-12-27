@@ -45,6 +45,12 @@ class ScriptedListener:
         self.stream = ScriptedStream(data)
         self.closed = False
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
     def getsockname(self):
         return self.endpoint
 
@@ -120,6 +126,48 @@ def test_smart_id_never_assigns_to_another_client_or_uses_wildcard_endpoints():
     with pytest.raises(ValueError, match="private IPv4 address"):
         observe("stock_emule", listeners)
     assert all(not listener.closed and not listener.stream.sent for listener in listeners)
+
+
+@pytest.mark.parametrize("change", ["none", "ip", "port", "login", "hash", "id", "opcode", "tags"])
+def test_established_zero_requires_a_matching_callback_on_the_original_identity(monkeypatch, change):
+    host = "127.0.0.1"
+    server = ("127.0.0.1", 42101)
+    expected_hash = USER_HASH if change != "hash" else SHARED_HASH
+    hello = wire.peer_hello_payload(expected_hash, 0 if change == "id" else 2, 4663 if change == "port" else 4662)
+    tail = b"\x7f\x00\x00\x01" + struct.pack("<H", 42102 if change == "login" else server[1])
+    if change == "tags":
+        hello = hello[:23] + struct.pack("<I", 256) + hello[27:]
+    frame = wire.encode_frame(wire.OP_HELLOANSWER if change == "opcode" else wire.OP_HELLO, hello[:-6] + tail)
+    listener = ScriptedListener(9, frame)
+    monkeypatch.setattr(fixture.socket, "create_server", lambda _: listener)
+    stream = ScriptedStream(b"")
+    args = dict(
+        identity="stock_emule", login_ip=host if change != "ip" else "127.0.0.2", endpoint=server,
+        expected_user_hash=USER_HASH, accepted_id=2, tcp_port=4662, deadline=fixture.time.monotonic() + 2,
+    )
+    if change != "none":
+        with pytest.raises(wire.Ed2kWireError, match="Tag vector" if change == "tags" else "post-zero HELLO"):
+            fixture.observe_established_zero(stream, **args)
+        return
+    response = fixture.observe_established_zero(stream, **args)
+    assert listener.closed and response["acceptedId"] == 2 and not response["closedByClient"]
+    zero = wire.encode_frame(wire.OP_IDCHANGE, bytes(8))
+    callback = wire.encode_frame(wire.OP_CALLBACKREQUESTED, b"\x7f\x00\x00\x01" + struct.pack("<H", 42009))
+    assert stream.sent == [zero + callback]
+    assert response["helloFrameHex"] == frame.hex()
+
+
+def test_established_zero_requires_a_clean_disconnect_from_amule():
+    args = dict(
+        identity="amule", login_ip="127.0.0.1", endpoint=("127.0.0.1", 42101),
+        expected_user_hash=USER_HASH, accepted_id=3, tcp_port=4662, deadline=fixture.time.monotonic() + 2,
+    )
+    stream = ScriptedStream(OFFER)
+    response = fixture.observe_established_zero(stream, **args)
+    assert response["closedByClient"] is True
+    assert stream.sent == [wire.encode_frame(wire.OP_IDCHANGE, bytes(8))]
+    with pytest.raises(wire.Ed2kWireError):
+        fixture.observe_established_zero(ScriptedStream(OFFER[:-1]), **args)
 
 
 def test_smart_id_rejects_out_of_order_ready_listener(monkeypatch):

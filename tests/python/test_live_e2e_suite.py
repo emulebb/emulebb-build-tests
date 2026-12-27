@@ -1709,8 +1709,9 @@ def test_native_kad_pairs_cover_both_ed2k_preferences(tmp_path: Path, peer: str,
 
 
 @pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
-def test_native_peer_listener_uses_only_the_owned_server_and_selected_client(tmp_path: Path, peer, identity):
-    spec = suite_spec("native-ed2k-listener-" + peer)
+@pytest.mark.parametrize(("case", "scenario"), [("listener", "native-peer-listener"), ("smart-id", "native-smart-id")])
+def test_native_owned_listener_uses_only_the_selected_client(tmp_path: Path, peer, identity, case, scenario):
+    spec = suite_spec(f"native-ed2k-{case}-{peer}")
     command = live_e2e_suite.build_suite_command(
         spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
         workspace_root=tmp_path / "workspace", configuration="Release",
@@ -1719,7 +1720,7 @@ def test_native_peer_listener_uses_only_the_owned_server_and_selected_client(tmp
     assert not spec.default_enabled
     assert script_name(command) == "deterministic-two-client-transfer.py"
     assert option_values(command, "--client2-identity") == [identity]
-    assert option_values(command, "--transfer-scenario") == ["native-peer-listener"]
+    assert option_values(command, "--transfer-scenario") == [scenario]
     assert option_values(command, "--amule-revision") == (["c" * 40] if peer == "amule" else [])
     assert "--ed2k-server-exe" not in command
 

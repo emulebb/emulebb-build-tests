@@ -273,6 +273,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-ingress-admission",
         "native-ed2k-listener-stock",
         "native-ed2k-listener-amule",
+        "native-ed2k-smart-id-stock",
+        "native-ed2k-smart-id-amule",
         "native-ed2k-secure-ident-stock",
         "native-ed2k-secure-ident-amule",
         "native-ed2k-queued-grant-stock",
@@ -494,6 +496,20 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-ed2k-listener-amule",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-smart-id-stock",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-smart-id-amule",
         script_name="deterministic-two-client-transfer.py",
         category="protocol",
         network_scope="lan",
@@ -1654,6 +1670,7 @@ def build_suite_command(
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
         or spec.name in {
             "native-ed2k-secure-ident-amule", "native-ed2k-listener-amule", "native-ed2k-queued-grant-amule",
+            "native-ed2k-smart-id-amule",
         }
     ):
         command.extend(["--amule-revision", amule_revision])
@@ -1690,6 +1707,9 @@ def build_suite_command(
             "--protocol-case", "plain-server-plain-clients",
             "--transfer-scenario", "buddy-callback",
         ])
+    if spec.name in {"native-ed2k-smart-id-stock", "native-ed2k-smart-id-amule"}:
+        identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
+        command.extend(["--client2-identity", identity, "--transfer-scenario", "native-smart-id"])
     if spec.name in {"native-ed2k-listener-stock", "native-ed2k-listener-amule"}:
         identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
         command.extend(["--client2-identity", identity, "--transfer-scenario", "native-peer-listener"])

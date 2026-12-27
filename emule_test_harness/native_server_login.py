@@ -76,10 +76,63 @@ def smart_id_assignments(identity: str) -> tuple[int | None, ...]:
     return (None, 0, 1, 2) if identity == "stock_emule" else (None, 0, 1, 2, 3)
 
 
+def observe_established_zero(
+    stream: socket.socket, *, identity: str, login_ip: str, endpoint: tuple[str, int],
+    expected_user_hash: bytes, accepted_id: int, tcp_port: int, deadline: float,
+) -> dict:
+    """Issue an ordered follow-up after the final LowID published its expected share."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Smart ID witness exceeded its established session deadline")
+    stream.settimeout(remaining)
+    zero = wire.encode_frame(wire.OP_IDCHANGE, bytes(8))
+    if identity == "amule":
+        # Official aMule deliberately closes on zero. Require clean EOF
+        # from this precise session, never a truncated frame or a timeout.
+        stream.sendall(zero)
+        while receive_frame(stream, deadline, allow_eof=True) is not None:
+            pass
+        return {"zeroFrameHex": zero.hex(), "closedByClient": True}
+    if identity != "stock_emule":
+        raise ValueError("Unknown established session fixture")
+
+    # TCP ordering proves that stock processed the zero before the callback.
+    # A new listener proves that a previous connection cannot satisfy it.
+    host, port = endpoint
+    bound = IPv4Address(host)
+    if not bound.is_private or bound.is_unspecified:
+        raise ValueError("The callback listener must use the isolated server address")
+    with socket.create_server((host, 0)) as listener:
+        target = socket.inet_aton(host) + struct.pack("<H", listener.getsockname()[1])
+        callback = wire.encode_frame(wire.OP_CALLBACKREQUESTED, target)
+        stream.sendall(zero + callback)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("No remaining time for a post-zero callback")
+        listener.settimeout(remaining)
+        peer, address = listener.accept()
+        with peer:
+            raw, frame = receive_frame(peer, deadline)
+    wanted = b"\x10" + expected_user_hash + struct.pack("<IH", accepted_id, tcp_port)
+    server = socket.inet_aton(host) + struct.pack("<H", port)
+    if (address[0] != login_ip or (frame.marker, frame.opcode) != (wire.PROTO_EDONKEY, wire.OP_HELLO)
+            or not frame.payload.startswith(wanted) or not frame.payload.endswith(server)
+            or len(frame.payload) < 33):
+        raise wire.Ed2kWireError("The post-zero HELLO lost the accepted LowID, peer or server")
+    # Make sure the server endpoint really follows the full HELLO tag vector.
+    count = struct.unpack_from("<I", frame.payload, 23)[0]
+    wire.decode_tag_sequence(frame.payload[27:-6], count)
+    return {
+        "zeroFrameHex": zero.hex(), "closedByClient": False, "acceptedId": accepted_id,
+        "callbackFrameHex": callback.hex(), "helloFrameHex": raw.hex(),
+    }
+
+
 def observe_smart_id_assignments(
     listeners: Sequence[socket.socket], *, identity: str, expected_user_hash: bytes,
     expected_shared_hash: bytes, timeout_seconds: float, expected_shared_size: int | None = None,
     transcript: list[dict[str, object]] | None = None,
+    check_established: bool = False,
 ) -> list[dict[str, object]]:
     """Drive an expected Smart ID sequence over prebound fixture listeners.
 
@@ -154,4 +207,10 @@ def observe_smart_id_assignments(
             })
             if should_accept != (offer_frame is not None):
                 raise wire.Ed2kWireError(f"Unexpected acceptance at Smart ID server attempt {index + 1}")
+            if check_established and index == len(assignments) - 1:
+                receipt["established"] = observe_established_zero(
+                    stream, identity=identity, login_ip=peer[0], endpoint=endpoint,
+                    expected_user_hash=expected_user_hash, accepted_id=assigned_id,
+                    tcp_port=login["tcp_port"], deadline=deadline,
+                )
     return transcript

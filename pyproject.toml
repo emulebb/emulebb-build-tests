@@ -130,6 +130,7 @@ testpaths = [
     "test_native_partial_publisher.py",
     "test_native_peer_listener.py",
     "test_native_queued_grant.py",
+    "test_native_server_login.py",
     "test_rust_gluetun_smoke.py",
 ]
 "emule_test_harness/external_port_lease.py" = [
@@ -240,6 +241,7 @@ testpaths = [
     "test_deterministic_two_client_transfer.py",
 ]
 "emule_test_harness/native_server_login.py" = [
+    "test_deterministic_two_client_transfer.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_promotion.py",
 ]
