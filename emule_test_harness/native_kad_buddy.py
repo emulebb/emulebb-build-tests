@@ -72,13 +72,6 @@ class BuddyCandidate(LocalKadPeer):
     def _advertised_port(self) -> int:
         return self.udp_port
 
-    def send_hello(self, remote: tuple[str, int]) -> None:
-        """Refresh only this native test contact's original Kad endpoint."""
-        if remote[0] not in self.allowed_peers:
-            raise ValueError("Kad refresh requires the selected daemon")
-        message = b"\xe4\x11" + self.node_id + self.tcp_port.to_bytes(2, "little") + b"\x09\x00"
-        self._udp.sendto(message, remote)
-
     def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
         if packet[:2] != b"\xe4\x51":
             return super()._kad_reply(packet, peer)

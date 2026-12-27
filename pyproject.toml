@@ -81,6 +81,7 @@ testpaths = [
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_serving.py",
+    "test_native_kad_tcp_check.py",
     "test_native_kad_translation.py",
 ]
 "emule_test_harness/client_udp_diagnostic_evidence.py" = [
@@ -144,6 +145,9 @@ testpaths = [
     "test_native_kad_rendezvous.py",
     "test_native_kad_source_replay.py",
 ]
+"emule_test_harness/kad_nodes.py" = [
+    "test_native_kad_tcp_check.py",
+]
 "emule_test_harness/live_e2e_suite.py" = [
     "test_campaign_scenarios.py",
     "test_live_bind_policy_static.py",
@@ -162,6 +166,7 @@ testpaths = [
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_source_replay.py",
+    "test_native_kad_tcp_check.py",
     "test_native_kad_translation.py",
 ]
 "emule_test_harness/mechanical_guest_volume.py" = [
@@ -183,6 +188,7 @@ testpaths = [
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
+    "test_native_kad_tcp_check.py",
 ]
 "emule_test_harness/native_kad_admission.py" = [
     "test_local_kad_mixed_client_swarm.py",
@@ -198,6 +204,7 @@ testpaths = [
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
+    "test_native_kad_tcp_check.py",
 ]
 "emule_test_harness/native_kad_nat_guest.py" = [
     "test_local_kad_mixed_client_swarm.py",
@@ -211,6 +218,7 @@ testpaths = [
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
     "test_native_kad_source_replay.py",
+    "test_native_kad_tcp_check.py",
 ]
 "emule_test_harness/native_kad_promotion.py" = [
     "test_local_kad_mixed_client_swarm.py",
@@ -219,6 +227,7 @@ testpaths = [
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_promotion.py",
     "test_native_kad_serving.py",
+    "test_native_kad_tcp_check.py",
 ]
 "emule_test_harness/native_kad_rotation.py" = [
     "test_local_kad_mixed_client_swarm.py",
@@ -230,6 +239,9 @@ testpaths = [
     "test_local_kad_mixed_client_swarm.py",
 ]
 "emule_test_harness/native_kad_source_replay.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+]
+"emule_test_harness/native_kad_tcp_check.py" = [
     "test_local_kad_mixed_client_swarm.py",
 ]
 "emule_test_harness/native_kad_translation.py" = [
@@ -284,6 +296,7 @@ testpaths = [
     "test_local_parity_swarm_matrix.py",
     "test_native_kad_promotion.py",
     "test_native_kad_serving.py",
+    "test_native_kad_tcp_check.py",
     "test_native_kad_translation.py",
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",

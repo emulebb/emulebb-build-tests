@@ -153,6 +153,13 @@ class LocalKadPeer:
 
         self._thread.start()
 
+    def send_hello(self, remote: tuple[str, int]) -> None:
+        """Refresh only this native test contact's original Kad endpoint."""
+        if remote[0] not in self.allowed_peers:
+            raise ValueError("Kad refresh requires the selected daemon")
+        message = b"\xe4\x11" + self.node_id + self.tcp_port.to_bytes(2, "little") + b"\x09\x00"
+        self._udp.sendto(message, remote)
+
     def evidence(self) -> dict[str, object]:
         """Return counters without peer addresses or UDP verification keys."""
 

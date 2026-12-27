@@ -28,6 +28,7 @@ from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracl
 from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
 from emule_test_harness import native_kad_nat_guest  # noqa: E402
 from emule_test_harness import native_kad_interop, native_kad_network, native_kad_promotion, native_kad_rendezvous  # noqa: E402
+from emule_test_harness import native_kad_tcp_check  # noqa: E402
 from emule_test_harness import native_kad_serving  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
@@ -99,6 +100,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "correlation",
         *native_kad_nat_guest.CASES,
         "stock-buddy-rotation", "stock-buddy-promotion",
+        "tcp-check-stock", "tcp-check-amule",
         "buddy-fallback", "stock-buddy-fallback",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
@@ -352,6 +354,13 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
         if args.native_firewall_case in native_kad_nat_guest.CASES:
             return native_kad_nat_guest.observe(dtt=dtt, paths=paths, args=args, rust_repo=rust_repo)
         runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
+        if args.native_firewall_case in {"tcp-check-stock", "tcp-check-amule"}:
+            return native_kad_tcp_check.observe(
+                dtt=dtt, paths=paths, args=args, runtime=runtime,
+                runner=dtt.git_head_revision(REPO_ROOT), rust_repo=rust_repo,
+                stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                if args.native_firewall_case == "tcp-check-stock" else None,
+            )
     executable = Path(runtime["executable"])
     bind = "127.0.0.1"
     rest_host = bind

@@ -222,12 +222,15 @@ def start_native_helper(
     waiter: NativeWaiter | None = None,
     buddy: BuddyWaiter | None = None,
     pair=None,
+    reachable=None,
 ) -> NativeKadPeer:
     """Use one isolated login and independent Kad witnesses for each native role."""
     if buddy is not None and (waiter is not None or identity not in {"amule", "stock_emule"} or callback_share is None):
         raise ValueError("A Buddy waiter requires a dedicated LowID and a share")
     if pair and buddy is None:
         raise ValueError("A translated target requires the isolated Buddy case")
+    if reachable is not None and (len(hosts) != 1 or waiter or buddy or pair or callback_share):
+        raise ValueError("A reachable native client needs a separate login and dedicated private witnesses")
     native = pair.native if pair else dtt.resolve_client2_availability(
         paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
     )
@@ -238,6 +241,8 @@ def start_native_helper(
     server_ip, *addresses = hosts
     helper = pair.target.peer.outside if pair else server_ip
     profile_id = f"{native.identity.profile_id}-kad-helper"
+    if reachable is not None:
+        profile_id = f"{native.identity.profile_id}-kad-reachable"
     root = (pair.profiles if pair else paths.source_artifacts_dir) / profile_id
     if identity == "amule":
         profile = dtt.prepare_amule_profile(root, profile_id)
@@ -253,7 +258,8 @@ def start_native_helper(
     ports = dtt.choose_distinct_ports(server_ip)
     control = pair.target.configure(native, config, ports, report) if pair else None
     peer = NativeKadPeer(
-        helper, ports["client2_tcp"], ports["client2_udp"], helper_node_id(identity), peer_hash,
+        helper, ports["client2_tcp"], ports["client2_udp"],
+        reachable.node_id if reachable is not None else helper_node_id(identity), peer_hash,
     )
     # CPrefs::ReadFile consumes the last address, a reserved port and the
     # native UInt128. Both oracles use this same on-disk word order.
@@ -292,6 +298,11 @@ def start_native_helper(
         owned.callback(witness.close)
         witnesses.append(witness)
         witness.start()
+    if reachable is not None:
+        for witness in reachable.witnesses:
+            witness.relay = peer
+            witnesses.append(witness)
+    seed = reachable.seed if reachable is not None else witnesses[0]
     # Keep the relay out of the bootstrap set. Official aMule keeps only
     # two non-LAN contacts per /24 in a bin. Refer it on the real search so
     # initial maintenance cannot probe it as a TCP firewall tester.
@@ -319,7 +330,7 @@ def start_native_helper(
         owned, native, profile, args, ports, pair.target.peer.private if pair else helper,
         shared_dir, cleanup=cleanup,
         crypt_options=1 if identity == "stock_emule" and crypt_options == 7 else crypt_options,
-        local_kad_seed=(witnesses[0].bind_ip, urlsplit(witnesses[0].nodes_url).port),
+        local_kad_seed=(seed.bind_ip, urlsplit(seed.nodes_url).port),
         scoped_control=control,
     )
     stream, remote = server.accept()

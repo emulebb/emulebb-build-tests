@@ -1640,7 +1640,8 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
-@pytest.mark.parametrize("case", ["buddy-serving", "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback"])
+@pytest.mark.parametrize("case", ["buddy-serving", "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback",
+                                  "tcp-check-stock"])
 def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)
     command = live_e2e_suite.build_suite_command(
@@ -1655,7 +1656,8 @@ def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) ->
 
 
 @pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous", "buddy-nat", "buddy-nat-restricted",
-                                  "buddy-nat-quic", "buddy-nat-utp", "buddy-promotion", "buddy-fallback"])
+                                  "buddy-nat-quic", "buddy-nat-utp", "buddy-promotion", "buddy-fallback",
+                                  "tcp-check-amule"])
 def test_native_buddy_uses_fresh_amule_in_isolation(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)
     command = live_e2e_suite.build_suite_command(
