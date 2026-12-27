@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import ed2k_wire, rust_client
-from .external_port_lease import observed_external_port, write_assignment
+from .external_port_lease import GluetunControl, observed_external_port, write_assignment
 from .live_profiles import deterministic_user_hash
 from .nat_live_matrix import PCP_BACKEND
 from .native_kad_admission import observe_loopback_ping
@@ -329,7 +329,65 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
     return report
 
 
-def qualify_external(rust_repo: Path) -> Path:
+def _exercise_control(control, network, server, witness, inactive, result, first, second):
+    """Rotate a live assignment, retain one delayed refresh and then require expiry."""
+    def status():
+        return network()["diagnostics"]["forwardedPort"]
+
+    def withdrawn(reason):
+        wait_until(f"control assignment withdrawn: {reason}", 75, lambda: inactive(reason))
+        require_quiet_server(server)
+        result["withdrawals"].append(reason)
+
+    result["withdrawals"] = []
+    withdrawn("missing")
+    control.assign(first)
+    witness(first)
+    initial = status()
+    wait_until("second control poll", 30, lambda:
+               status()["lastConfirmedAtUnixSecs"] > initial["lastConfirmedAtUnixSecs"])
+    if initial["lastChangedAtUnixSecs"] != status()["lastChangedAtUnixSecs"]:
+        raise AssertionError("A same-port control response rotated listeners")
+    require_quiet_server(server)
+
+    control.assign(second)
+    witness(second)
+    last_good = control.reply(503, {})
+
+    def retained():
+        diagnostics = network()["diagnostics"]
+        grant = diagnostics["forwardedPort"]
+        return (grant["status"] == "refresh_delayed" and grant["port"] == second
+                and len(diagnostics["endpoints"]) == 2)
+
+    wait_until("temporary control failure with current endpoints", 25, retained)
+    require_quiet_server(server)
+    wait_until("control freshness exhausted", 35, lambda: inactive("expired") or inactive("refresh_delayed"))
+    elapsed = time.monotonic() - last_good
+    if not 29 <= elapsed <= 37:
+        raise AssertionError(f"Unexpected expiry time since acceptance: {elapsed:.2f}s")
+    result["controlExpirySeconds"] = round(elapsed, 3)
+    require_quiet_server(server)
+
+    control.assign(first)
+    witness(first)
+    control.reply(200, {"port": first, "ports": [first, second]})
+    withdrawn("invalid")
+    control.assign(second)
+    witness(second)
+    control.reply(403, {})
+    withdrawn("unauthorized")
+    control.assign(first)
+    witness(first)
+    control.reply(200, {"port": 0, "ports": []})
+    withdrawn("missing")
+    control.assign(control.port)
+    withdrawn("management_conflict")
+    control.assign(second)
+    witness(second)
+
+
+def qualify_external(rust_repo: Path, *, gluetun: bool = False) -> Path:
     """Exercise provider-owned listener replacement on the same daemon and interface."""
     output = get_workspace_output_root()
     runtime = rust_client.verified_runtime_stage(rust_repo, output)
@@ -337,10 +395,11 @@ def qualify_external(rust_repo: Path) -> Path:
     directory.mkdir(parents=True)
     profile = directory / "profile"
     report = directory / "result.json"
-    result = {"passed": False, "runtime": runtime, "layout": "external", "witnesses": []}
+    assignment_source = "gluetun" if gluetun else "leaseFile"
+    result = {"passed": False, "runtime": runtime, "layout": "gluetun" if gluetun else "external", "witnesses": []}
     api_key = secrets.token_hex(32)
     user_hash = deterministic_user_hash(f"nat-external-{directory.name}")
-    used = set()
+    used = {GluetunControl.PORT} if gluetun else set()
     server_port = free_lan_port_with_udp_offset(LOOPBACK, used)
     rest = free_lan_port(LOOPBACK, used)
     configured = free_lan_port_with_udp_offset(LOOPBACK, used, udp_offset=0)
@@ -368,7 +427,8 @@ def qualify_external(rust_repo: Path) -> Path:
     def inactive(reason):
         diagnostics = network()["diagnostics"]
         grant = diagnostics["forwardedPort"]
-        return grant["status"] == reason and grant["port"] is None and not diagnostics["endpoints"]
+        return (grant["source"] == assignment_source and grant["status"] == reason
+                and grant["port"] is None and not diagnostics["endpoints"])
 
     try:
         with ExitStack() as resources:
@@ -404,21 +464,21 @@ def qualify_external(rust_repo: Path) -> Path:
             api("/settings", "PATCH", {
                 "expectedRevision": revision,
                 "set": {"network": {"autoConnect": True, "p2p": {"bindInterface": identity,
-                                                                 "forwardedPortSource": "leaseFile"}},
+                                                                 "forwardedPortSource": assignment_source}},
                         "security": {"vpnGuard": {"mode": "block"}}},
             })
             stop(initial)
             owner = profile / "forwarding"
             owner.mkdir()
-            write_assignment(owner, first)
+            if gluetun:
+                control = GluetunControl(resources, owner)
+            else:
+                write_assignment(owner, first)
             child = start("daemon")
-            wait_until("pre-start lease rejected", 20, lambda: inactive("expired"))
-            require_quiet_server(server)
-            result["startupReplayRejected"] = True
 
             def witness(port):
-                wait_until("coherent assigned endpoints", 45,
-                           lambda: observed_external_port(network(), port, identity))
+                wait_until("coherent assigned endpoints", 75 if gluetun else 45,
+                           lambda: observed_external_port(network(), port, identity, source=assignment_source))
                 resources.enter_context(accept_server_login(server, port, user_hash))
                 wait_until("reactivated HighID", 15, lambda: api("/status")["data"]["stats"]["ed2kHighId"])
                 ports = peer_advertisement(port, secrets.token_bytes(16))
@@ -427,35 +487,42 @@ def qualify_external(rust_repo: Path) -> Path:
                 source = observe_loopback_ping(port)
                 result["witnesses"].append({"advertised": ports, "loginPort": port, "pongTo": source})
 
-            write_assignment(owner, first)
-            witness(first)
-            original_change = network()["diagnostics"]["forwardedPort"]["lastChangedAtUnixSecs"]
-            newer = write_assignment(owner, first)
-            wait_until("renewal without another login", 25, lambda:
-                       network()["diagnostics"]["forwardedPort"]["lastConfirmedAtUnixSecs"] > original_change)
-            require_quiet_server(server)
-            if network()["diagnostics"]["forwardedPort"]["lastChangedAtUnixSecs"] != original_change:
-                raise AssertionError("A renewal should not rotate listeners")
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conflict:
-                conflict.bind((LOOPBACK, second))
-                write_assignment(owner, second)
-
-                def blocked():
-                    diagnostics = network()["diagnostics"]
-                    return diagnostics["forwardedPort"]["bindConflict"] and not diagnostics["endpoints"]
-
-                wait_until("second socket unavailable", 30, blocked)
+            if gluetun:
+                _exercise_control(control, network, server, witness, inactive, result, first, second)
+            else:
+                wait_until("pre-start lease rejected", 20, lambda: inactive("expired"))
                 require_quiet_server(server)
-            witness(second)
-            # Replay a still-unexpired older grant after rotation.
-            stale = owner / "old.tmp"
-            stale.write_text(json.dumps(newer), encoding="ascii")
-            stale.chmod(0o600)
-            stale.replace(owner / "lease.json")
-            wait_until("obsolete port rejected", 30, lambda: inactive("expired"))
-            require_quiet_server(server)
-            write_assignment(owner, first)
-            witness(first)
+                result["startupReplayRejected"] = True
+                write_assignment(owner, first)
+                witness(first)
+                original_change = network()["diagnostics"]["forwardedPort"]["lastChangedAtUnixSecs"]
+                newer = write_assignment(owner, first)
+                wait_until("renewal without another login", 25, lambda:
+                           network()["diagnostics"]["forwardedPort"]["lastConfirmedAtUnixSecs"] > original_change)
+                require_quiet_server(server)
+                if network()["diagnostics"]["forwardedPort"]["lastChangedAtUnixSecs"] != original_change:
+                    raise AssertionError("A renewal should not rotate listeners")
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conflict:
+                    conflict.bind((LOOPBACK, second))
+                    write_assignment(owner, second)
+
+                    def blocked():
+                        diagnostics = network()["diagnostics"]
+                        return diagnostics["forwardedPort"]["bindConflict"] and not diagnostics["endpoints"]
+
+                    wait_until("second socket unavailable", 30, blocked)
+                    require_quiet_server(server)
+                witness(second)
+                # Replay a still-unexpired older grant after rotation.
+                stale = owner / "old.tmp"
+                stale.write_text(json.dumps(newer), encoding="ascii")
+                stale.chmod(0o600)
+                stale.replace(owner / "lease.json")
+                wait_until("obsolete port rejected", 30, lambda: inactive("expired"))
+                require_quiet_server(server)
+                write_assignment(owner, first)
+                witness(first)
+                result["staleReplayRejected"] = True
             settings = api("/settings")["data"]["effective"]["network"]["p2p"]
             if (settings["tcpPort"], settings["udpPort"]) != (configured, configured):
                 raise AssertionError("A temporary grant replaced persisted configuration")
@@ -465,7 +532,9 @@ def qualify_external(rust_repo: Path) -> Path:
             stop(child)
             if select.select([decoy], [], [], 0)[0]:
                 raise AssertionError("Competing gateway traffic while forwarding is externally owned")
-            result.update(savedPort=configured, gatewayDatagrams=0, sameProcess=True, staleReplayRejected=True)
+            result.update(savedPort=configured, gatewayDatagrams=0, sameProcess=True)
+            if gluetun:
+                result["authenticatedPolls"] = control.verified_polls(directory)
         result["passed"] = True
     except Exception as error:
         result["error"] = str(error)

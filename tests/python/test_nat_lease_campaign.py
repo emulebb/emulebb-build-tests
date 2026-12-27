@@ -1,14 +1,55 @@
 import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from http.client import HTTPConnection
 
 import pytest
 
 from emule_test_harness import ed2k_wire
-from emule_test_harness.external_port_lease import observed_external_port, write_assignment
+from emule_test_harness.external_port_lease import GluetunControl, observed_external_port, write_assignment
 from emule_test_harness.nat_lease_campaign import (
     accept_server_login, lease_ports, peer_advertisement, require_quiet_server,
 )
+
+
+def test_control_assignment_fixture_only_accepts_its_dedicated_route(tmp_path):
+    with ExitStack() as owned:
+        control = GluetunControl(owned, tmp_path, port=0)
+        key = (tmp_path / "gluetun-api-key").read_text(encoding="ascii").strip()
+
+        def read():
+            connection = HTTPConnection("127.0.0.1", control.port, timeout=2)
+            try:
+                connection.request("GET", "/v1/portforward", headers={"X-API-Key": key})
+                reply = connection.getresponse()
+                return reply.status, json.loads(reply.read())
+            finally:
+                connection.close()
+
+        assert read() == (200, {"port": 0, "ports": None})
+        control.assign(45678)
+        assert read() == (200, {"port": 45678, "ports": [45678]})
+        assert control.reply(503, {}) is not None
+        assert read() == (503, {})
+        assert control.verified_polls(tmp_path) == 3
+        with pytest.raises(OSError):
+            GluetunControl(owned, tmp_path, port=control.port)
+        assert control._read("/other", [key]) == (403, {})
+        assert control._read("/v1/portforward", None) == (403, {})
+        with pytest.raises(AssertionError, match="Unexpected Gluetun request"):
+            control.verified_polls(tmp_path)
+
+
+def test_control_assignment_rejects_a_leaked_fixture_key(tmp_path):
+    with ExitStack() as owned:
+        control = GluetunControl(owned, tmp_path, port=0)
+        key = (tmp_path / "gluetun-api-key").read_text(encoding="ascii").strip()
+        control._read("/v1/portforward", [key])
+        (tmp_path / "daemon.log").write_text(key, encoding="ascii")
+        with pytest.raises(AssertionError, match="credential reached") as caught:
+            control.verified_polls(tmp_path)
+        assert key not in str(caught.value)
 
 
 def test_external_owner_replaces_a_bounded_lease_in_the_mounted_directory(tmp_path):
@@ -28,6 +69,10 @@ def test_external_grant_needs_both_bound_and_advertised_ports_on_the_selected_in
     network = {"diagnostics": {"forwardedPort": status, "endpoints": endpoints}, "binding": binding}
     assert observed_external_port(network, 45678, "fixture")
     assert not observed_external_port(network, 45678, "other")
+    assert not observed_external_port(network, 45678, "fixture", source="gluetun")
+    status["source"] = "gluetun"
+    assert observed_external_port(network, 45678, "fixture", source="gluetun")
+    status["source"] = "leaseFile"
     assert not observed_external_port(network, 45679, "fixture")
     for field, key, value in (
         (status, "status", "waiting"), (status, "bindConflict", True),
