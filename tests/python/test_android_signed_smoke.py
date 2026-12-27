@@ -322,7 +322,7 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
     else:
         smoke._prepare_wifi(shell, 34, evidence)
         assert trace[0] == trace[-1] == ("isolated",)
-        assert evidence["guestAirplaneMode"]
+        assert evidence["guestRadioPolicy"] == "airplane"
         assert trace.index(("cmd", "connectivity", "airplane-mode", "enable")) < trace.index(("svc", "wifi", "enable"))
         assert [op[1:] for op in trace if op[0] == "svc"] == [
             ("data", "disable"), ("wifi", "disable"), ("wifi", "enable")]
@@ -331,37 +331,41 @@ def test_guest_route_settles_before_either_package_is_installed(monkeypatch, bro
     assert "10.0." not in json.dumps(evidence)
 
 
-@pytest.mark.parametrize("active, connected", [(False, False), (True, True), (True, False)])
-def test_only_the_api37_avd_can_request_its_own_access_point(monkeypatch, active, connected):
-    calls, facts = [], {}
+@pytest.mark.parametrize("broken", [None, "enable", "disable"])
+def test_api37_airplane_mode_covers_only_the_outage(broken):
+    calls = []
+    airplane = None
 
     def shell(*args):
+        nonlocal airplane
         calls.append(args)
-        assert args[:2] == ("cmd", "wifi")
-        if args[2] == "status":
-            return ("Wifi is enabled" if active else "Wifi is disabled") + (
-                '\nWifi is connected to "private"' if connected else "\nWifi is not connected")
-        if args[2] == "list-networks":
-            return "0 AndroidWifi OPEN\n1 private WPA2"
-        assert args[2:] == ("connect-network", "AndroidWifi", "open")
-        return "Connection initiated"
+        if args[:3] == ("cmd", "connectivity", "airplane-mode"):
+            airplane = args[3]
+        if args == ("settings", "get", "global", "airplane_mode_on"):
+            return "1" if (airplane == "enable") != (airplane == broken) else "0"
+        if args[:3] == ("cmd", "wifi", "set-wifi-enabled"):
+            assert args[3] == ("disabled" if airplane == "enable" else "enabled")
+        return ""
 
-    def check(target, api):
-        assert target is shell and api == 37
-        calls.append(("isolated",))
+    def cycle():
+        smoke._switch_wifi(shell, 37, False)
+        smoke._switch_wifi(shell, 37, True)
 
-    monkeypatch.setattr(smoke, "_offline", check)
-    smoke._join_guest_wifi(shell, 34, 50, facts)
-    smoke._join_guest_wifi(shell, 37, 14, facts)
-    assert not calls and not facts
-    smoke._join_guest_wifi(shell, 37, 15, facts)
-    before = list(calls)
-    smoke._join_guest_wifi(shell, 37, 65, facts)
-    assert calls == before and calls[0] == calls[-1] == ("isolated",)
-    assert facts["wifiJoin"]["saved"]
-    assert bool(facts["wifiJoin"].get("requested")) == (active and not connected)
-    assert sum("connect-network" in call for call in calls) == int(active and not connected)
-    assert "private" not in json.dumps(facts)
+    if broken:
+        with pytest.raises(RuntimeError, match="guest radio"):
+            cycle()
+        assert calls[-1][-1] == "airplane_mode_on"
+    else:
+        cycle()
+        assert [call[-1] for call in calls if call[0] == "cmd"] == [
+            "enable", "disabled", "disable", "enabled"]
+
+
+def test_wifi_failure_limits_framework_and_radio_diagnostics(monkeypatch):
+    monkeypatch.setattr(smoke, "_startup_routes", lambda _: {})
+    result = smoke._failed_wifi(
+        lambda *args: "Wifi is enabled\nWifi is connected to private" if args[0] == "cmd" else "private")
+    assert result == {"wifiSetting": "unknown", "wifiEnabled": True, "wifiConnected": True}
 
 
 def test_guest_uses_a_unique_wifi_address_for_route_proof():

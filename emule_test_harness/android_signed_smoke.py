@@ -310,23 +310,30 @@ def _guest_addresses(shell):
     return {ip for ip, kind in networks.items() if kind == "wifi"}, networks
 
 
-def _join_guest_wifi(shell, api, elapsed, facts):
-    """Model a user choosing the AVD's open virtual AP when Auto-Join did not start."""
-    if api != 37 or elapsed < 15 or "wifiJoin" in facts:
-        return
-    _offline(shell, api)
-    status = shell("cmd", "wifi", "status")
-    active = "Wifi is enabled" in status
-    connected = "Wifi is connected to " in status
-    saved = shell("cmd", "wifi", "list-networks")
-    known = bool(re.search(r'(?im)^\s*\d+\s+"?AndroidWifi"?\s+OPEN(?:/\S+)?\s*$', saved))
-    join = facts["wifiJoin"] = {"enabled": active, "connected": connected, "saved": known}
-    if active and not connected:
-        # This private serial belongs to the verified, read-only virtual
-        # device. Never select a name from the guest or a host network.
-        response = shell("cmd", "wifi", "connect-network", "AndroidWifi", "open")
-        join["requested"] = "Connection initiated" in response
-    _offline(shell, api)
+def _airplane_mode(shell, enabled):
+    shell("cmd", "connectivity", "airplane-mode", "enable" if enabled else "disable")
+    if shell("settings", "get", "global", "airplane_mode_on") != ("1" if enabled else "0"):
+        raise RuntimeError("Could not switch the disposable guest radio")
+
+
+def _switch_wifi(shell, api, connected):
+    # The 16 KiB image keeps Wi-Fi disabled in airplane mode. Cycle
+    # the radio with Wi-Fi, leaving mobile data and egress blocked.
+    if api == 37:
+        _airplane_mode(shell, not connected)
+        shell("cmd", "wifi", "set-wifi-enabled", "enabled" if connected else "disabled")
+    else:
+        shell("svc", "wifi", "enable" if connected else "disable")
+
+
+def _failed_wifi(shell):
+    routes = _startup_routes(shell)
+    setting = _diagnostic_read(shell, "settings", "get", "global", "wifi_on")
+    routes["wifiSetting"] = setting if setting in {"0", "1", "2", "3"} else "unknown"
+    status = _diagnostic_read(shell, "cmd", "wifi", "status") or ""
+    routes["wifiEnabled"] = "Wifi is enabled" in status
+    routes["wifiConnected"] = "Wifi is connected to " in status
+    return routes
 
 
 def _prepare_wifi(shell, api, evidence):
@@ -335,16 +342,14 @@ def _prepare_wifi(shell, api, evidence):
     _disable_portal_checks(shell)
     shell("svc", "data", "disable")
     # Data preferences alone can leave another mobile route available.
-    # Keep the AVD radio off and enable only the simulated Wi-Fi below.
-    shell("cmd", "connectivity", "airplane-mode", "enable")
-    if shell("settings", "get", "global", "airplane_mode_on") != "1":
-        raise RuntimeError("Could not disable the disposable guest radio")
-    evidence["guestAirplaneMode"] = True
+    if api != 37:
+        _airplane_mode(shell, True)
+    evidence["guestRadioPolicy"] = "outage" if api == 37 else "airplane"
     # An existing network may already have failed Android's Internet check.
     # Recreate it with probes off. Never lift either guest egress rule.
     for action in ("disable", "enable"):
         started = time.monotonic()
-        shell("svc", "wifi", action)
+        _switch_wifi(shell, api, action == "enable")
         _offline(shell, api)
         stable_since = previous = None
         while True:
@@ -353,10 +358,8 @@ def _prepare_wifi(shell, api, evidence):
             evidence["wifiSetup"] = {"action": action, "wifiAddress": bool(wifi),
                                      "elapsedMs": round((now - started) * 1000)}
             if now - started > 75:
-                evidence["startupRoutes"] = _startup_routes(shell)
+                evidence["startupRoutes"] = _failed_wifi(shell)
                 raise RuntimeError("Isolated guest Wi-Fi did not settle before installation")
-            if action == "enable" and not wifi:
-                _join_guest_wifi(shell, api, now - started, evidence)
             if bool(wifi) == (action == "enable"):
                 if previous != wifi:
                     stable_since = now
@@ -381,7 +384,7 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
         observation["phase"] = phase
         _offline(shell, api)
         started = time.monotonic()
-        shell("svc", "wifi", "enable" if connected else "disable")
+        _switch_wifi(shell, api, connected)
         _offline(shell, api)
         stable_since = None
         while True:
@@ -401,8 +404,6 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
                 "selectedNetwork": networks.get(selected, "absent" if selected else "none"),
                 "previousAddress": bool(selected) and selected == previous_address,
             }
-            if phase == "restored" and not wifi:
-                _join_guest_wifi(shell, api, now - started, observation)
             ready = (state == "default" and selected in wifi if connected
                      else state == "waiting" and not wifi and selected == "")
             if ready:
@@ -414,7 +415,7 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
             else:
                 stable_since = None
             if now - started > 75:
-                observation["startupRoutes"] = _startup_routes(shell)
+                observation["startupRoutes"] = _failed_wifi(shell)
                 raise RuntimeError("Android binding did not follow the Wi-Fi transition")
             time.sleep(0.5)
         _offline(shell, api)
