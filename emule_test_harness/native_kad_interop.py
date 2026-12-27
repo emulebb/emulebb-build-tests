@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import amule_client, diag_event_runs, kad_nodes, multi_client, native_server_login
+from . import amule_client, diag_event_runs, kad_nodes, multi_client, native_kad_network, native_server_login
 from .live_profiles import deterministic_user_hash, write_preferences_dat
 from .local_kad_peer import LocalKadPeer
 from .rust_local_ed2k import wait_for
@@ -138,10 +138,10 @@ def helper_node_id(identity: str) -> bytes:
 
 @dataclass
 class BuddyWaiter:
-    """A real LowID client with a share, a separate login and one possible Kad Buddy."""
+    """A firewalled client with one share and one possible Kad Buddy."""
 
     relay: NativeKadPeer
-    control: Path | amule_client.NamespaceControl | None = None
+    control: Path | amule_client.ScopedControl | None = None
     ec_port: int | None = None
     stream: socket.socket | None = None
     incoming: Path | None = None
@@ -223,17 +223,30 @@ def start_native_helper(
     buddy: BuddyWaiter | None = None,
     pair=None,
     reachable=None,
+    required_bridge: native_kad_network.ReaderBridge | None = None,
 ) -> NativeKadPeer:
-    """Use one isolated login and independent Kad witnesses for each native role."""
+    """Use independent Kad witnesses and a dedicated native profile for each role."""
     if buddy is not None and (waiter is not None or identity not in {"amule", "stock_emule"} or callback_share is None):
         raise ValueError("A Buddy waiter requires a dedicated LowID and a share")
     if pair and buddy is None:
         raise ValueError("A translated target requires the isolated Buddy case")
     if reachable is not None and (len(hosts) != 1 or waiter or buddy or pair or callback_share):
         raise ValueError("A reachable native client needs a separate login and dedicated private witnesses")
-    native = pair.native if pair else dtt.resolve_client2_availability(
-        paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
-    )
+    if required_bridge is not None:
+        # The Windows client owns the global muleLock mutex. Keep this second
+        # official client on the existing private Linux bridge, on the same SHA.
+        if (identity != "amule" or not buddy or pair or crypt_options != 7
+                or hosts[0] != required_bridge.server or not args.amule_revision):
+            raise ValueError("Expected one required-mode Linux callback target")
+        native = dtt.resolve_amule_client(
+            paths.workspace_root, expected_revision=args.amule_revision, linux_reader=True,
+        )
+    elif pair:
+        native = pair.native
+    else:
+        native = dtt.resolve_client2_availability(
+            paths.workspace_root, args.configuration, None, identity, amule_revision=args.amule_revision,
+        )
     if not native.available or not native.executable:
         raise RuntimeError(f"Missing {identity} interoperability input: {native.reason}")
     if identity == "amule" and (not native.build_receipt or not native.control_executable):
@@ -257,6 +270,10 @@ def start_native_helper(
     peer_hash = dtt.native_network_user_hash(config, identity)
     ports = dtt.choose_distinct_ports(server_ip)
     control = pair.target.configure(native, config, ports, report) if pair else None
+    if required_bridge is not None:
+        helper = required_bridge.reader
+        ports.update(required_bridge.probe(buddy.relay.udp_port))
+        control = amule_client.WslControl(native.control_executable, config, native_kad_network.READER_DISTRO)
     peer = NativeKadPeer(
         helper, ports["client2_tcp"], ports["client2_udp"],
         reachable.node_id if reachable is not None else helper_node_id(identity), peer_hash,
@@ -310,8 +327,9 @@ def start_native_helper(
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
         contacts, node_ids=[w.node_id for w in witnesses],
     ))
-    server = owned.enter_context(socket.create_server((server_ip, ports["ed2k_tcp"])))
-    server.settimeout(45)
+    if required_bridge is None:
+        server = owned.enter_context(socket.create_server((server_ip, ports["ed2k_tcp"])))
+        server.settimeout(45)
     dtt.write_server_met(
         config / "server.met", address=server_ip, port=ports["ed2k_tcp"], name="isolated-kad-helper",
     )
@@ -331,18 +349,20 @@ def start_native_helper(
         shared_dir, cleanup=cleanup,
         crypt_options=1 if identity == "stock_emule" and crypt_options == 7 else crypt_options,
         local_kad_seed=(seed.bind_ip, urlsplit(seed.nodes_url).port),
-        scoped_control=control,
+        scoped_control=control, required_kad_only=required_bridge is not None,
     )
-    stream, remote = server.accept()
-    session.enter_context(stream)
-    if remote[0] != helper:
-        raise RuntimeError("Native login came from an unrelated host")
-    login, _ = native_server_login.send_assignment(
-        stream, time.monotonic() + 15, expected_user_hash=peer_hash, flags=0x400 if waiter is not None else 0,
-        assigned_id=7 if callback_share is not None else None,
-    )
-    if login["tcp_port"] != peer.tcp_port:
-        raise RuntimeError("Native login named a different TCP port")
+    stream = None
+    if required_bridge is None:
+        stream, remote = server.accept()
+        session.enter_context(stream)
+        if remote[0] != helper:
+            raise RuntimeError("Native login came from an unrelated host")
+        login, _ = native_server_login.send_assignment(
+            stream, time.monotonic() + 15, expected_user_hash=peer_hash, flags=0x400 if waiter is not None else 0,
+            assigned_id=7 if callback_share is not None else None,
+        )
+        if login["tcp_port"] != peer.tcp_port:
+            raise RuntimeError("Native login named a different TCP port")
     if identity == "amule":
         amule_client.wait_for_control(
             control or native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key, timeout_seconds=30,
@@ -355,7 +375,10 @@ def start_native_helper(
         buddy.stream = stream
         buddy.incoming = Path(profile["incoming_dir"])
         buddy.process = app
-        report.update(lowId=7, serverFlags=0)
+        if required_bridge is None:
+            report.update(lowId=7, serverFlags=0)
+        else:
+            report.update(kadOnly=True, required=True)
     wait_for(
         lambda: any(w.evidence().get("priorUdpPackets") for w in witnesses) or None,
         interval_seconds=0.25, timeout_seconds=60, description="native helper using its own isolated Kad network",

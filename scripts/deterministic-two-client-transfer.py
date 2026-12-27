@@ -4246,6 +4246,7 @@ def launch_native_server_fixture(
     local_kad_seed: tuple[str, int] | None = None,
     crypt_options: int = 0,
     scoped_control: amule_client.ScopedControl | None = None,
+    required_kad_only: bool = False,
 ):
     """Start and tear down a native client through the existing profile adapters."""
     if native.executable is None:
@@ -4266,6 +4267,7 @@ def launch_native_server_fixture(
             ec_port=ports["client2_ec"], ec_password=args.api_key, bind_address=bind_address,
             create_sparse_files=False, automatic_smart_id=automatic_smart_id,
             local_kad_seed=local_kad_seed,
+            required_kad_only=required_kad_only,
             **guest,
         )
         if isinstance(scoped_control, amule_client.NamespaceControl):

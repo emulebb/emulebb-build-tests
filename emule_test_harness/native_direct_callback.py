@@ -77,12 +77,15 @@ def _events(directory: Path, pid: int):
 
 def originated_udp(
     records: list[dict], *, captured: list[bytes], endpoint: str, expected: bytes, mode: str,
+    buddy: bool = False,
 ) -> dict:
     """Join one emitted callback to its send outcome and an exact address-filtered LAN trace."""
+    name = "OP_REASKCALLBACKUDP" if buddy else "OP_DIRECTCALLBACKREQ"
+    role = "buddy_relay_request" if buddy else "direct_callback_request"
     sends = [
         row for row in records if row.get("family") == "ed2k_client_udp"
         and row["keys"].get("peer") == endpoint and row["body"].get("direction") == "send"
-        and row["body"].get("opcodeName") == "OP_DIRECTCALLBACKREQ"
+        and row["body"].get("opcodeName") == name
     ]
     if mode == "refused":
         if sends or captured:
@@ -98,7 +101,7 @@ def originated_udp(
         or packet["body"].get("outcome") != "attempted" or packet["body"].get("payloadHexTruncated") is not False
         or type(attempt) is not int or attempt < 1
         or any(
-            r["body"].get("phase") != "direct_callback_request" or r["body"].get("role") != "direct_callback_request"
+            r["body"].get("phase") != role or r["body"].get("role") != role
             or r["keys"].get("sendAttemptId") != attempt or r["body"].get("sendAttemptId") != attempt
             for r in sends
         )
@@ -345,7 +348,7 @@ def discovery_offer(
 
 def check_waiter_hello(
     raw: bytes, peer: native_kad_interop.NativeKadPeer, crypt: int,
-    *, buddy: native_kad_interop.NativeKadPeer | None = None,
+    *, buddy: native_kad_interop.NativeKadPeer | None = None, expected_id: int = 7,
 ) -> dict:
     """Match the native LowID and advertised callback route independently of its transfer."""
     if len(raw) < 33 or raw[:17] != b"\x10" + peer.user_hash:
@@ -355,7 +358,7 @@ def check_waiter_hello(
     options = [v for k, v, _ in tags if k == wire.CT_EMULE_MISCOPTIONS2]
     ports = [v for k, v, _ in tags if k == wire.CT_EMULE_UDPPORTS]
     if (
-        client_id != 7 or tcp != peer.tcp_port
+        client_id != expected_id or tcp != peer.tcp_port
         or len(options) != 1 or type(options[0]) is not int or bool(options[0] & (1 << 12)) != (buddy is None)
         or (options[0] >> 7) & 7 != crypt
         or len(ports) != 1 or type(ports[0]) is not int or (ports[0] & 0xffff) != peer.udp_port

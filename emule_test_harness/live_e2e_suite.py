@@ -260,6 +260,8 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-stock-buddy-fallback",
         "native-kad-tcp-check-stock",
         "native-kad-tcp-check-amule",
+        "native-kad-buddy-crypt-stock",
+        "native-kad-buddy-crypt-amule",
         "native-kad-buddy-serving",
         "native-kad-target-correlation",
         "native-kad-verify-stock-disabled",
@@ -682,6 +684,20 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-tcp-check-amule",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-crypt-stock",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-crypt-amule",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1698,6 +1714,7 @@ def build_suite_command(
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation",
                        "native-kad-buddy-rendezvous", "native-kad-buddy-promotion", "native-kad-buddy-fallback",
                        "native-kad-tcp-check-amule",
+                       "native-kad-buddy-crypt-stock", "native-kad-buddy-crypt-amule",
                        "native-kad-buddy-nat", "native-kad-buddy-nat-restricted",
                        "native-kad-buddy-nat-quic", "native-kad-buddy-nat-utp"}
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
@@ -1782,6 +1799,8 @@ def build_suite_command(
         "native-kad-stock-buddy-fallback": "stock-buddy-fallback",
         "native-kad-tcp-check-stock": "tcp-check-stock",
         "native-kad-tcp-check-amule": "tcp-check-amule",
+        "native-kad-buddy-crypt-stock": "buddy-crypt-stock",
+        "native-kad-buddy-crypt-amule": "buddy-crypt-amule",
         "native-kad-buddy-serving": "buddy-serving",
         "native-kad-target-correlation": "correlation",
         "native-kad-verify-stock-disabled": "verify-stock-disabled",

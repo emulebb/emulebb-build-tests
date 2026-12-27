@@ -77,7 +77,7 @@ def require_eligible(reporters, base: str, key: str) -> list[str]:
 
 
 def buddy_id(peer: NativeKadPeer) -> bytes:
-    """Match TAG_BUDDYHASH, in canonical hash order."""
+    """The earlier aMule source tag used the canonical Buddy ID."""
     return wire_id(bytes(255 ^ b for b in peer.node_id), "own Buddy ID")
 
 
@@ -87,16 +87,22 @@ def relay_node_id(*, stock: bool = False) -> bytes:
     return bytes(255 ^ b for b in target[:4]) + hashlib.sha256(b"local Buddy").digest()[:12]
 
 
-def source_entry(peer: NativeKadPeer, relay: NativeKadPeer, digest: bytes, size: int):
-    """Offer only the classic type 3 route, as in upstream KadBuddySource.source_record."""
-    identity = buddy_id(peer).hex()
+def source_entry(peer: NativeKadPeer, relay: NativeKadPeer, digest: bytes, size: int, *,
+                 stock_layout: bool = False, crypt: int = 1):
+    """Offer type 3 only. Preserve the legacy aMule layout for existing compatibility controls."""
+    identity = buddy_id(peer)
+    if stock_layout:
+        # Current AddKadBuddyRouteTags follows stock. The source tag
+        # and FINDBUDDY use the same words after this conversion.
+        identity = wire_id(identity, "stock source Buddy ID")
+    identity = identity.hex()
     tags = [
         _kad_tag(wire.TAGTYPE_UINT8, 0xFF, b"\x03"),
         _kad_tag(wire.TAGTYPE_UINT32, 0xFE, socket.inet_aton(peer.bind_ip)[::-1]),
         _kad_tag(wire.TAGTYPE_UINT16, 0xFD, struct.pack("<H", peer.tcp_port)),
         _kad_tag(wire.TAGTYPE_UINT16, 0xFC, struct.pack("<H", peer.udp_port)),
         _kad_tag(wire.TAGTYPE_UINT32, wire.FT_FILESIZE, struct.pack("<I", size)),
-        _kad_tag(wire.TAGTYPE_UINT8, 0xF3, b"\x01"),
+        _kad_tag(wire.TAGTYPE_UINT8, 0xF3, bytes([crypt])),
         _kad_text(0xF8, identity.encode("ascii")),
         _kad_tag(wire.TAGTYPE_UINT32, 0xFB, socket.inet_aton(relay.bind_ip)),
         _kad_tag(wire.TAGTYPE_UINT16, 0xFA, struct.pack("<H", relay.udp_port)),
@@ -115,6 +121,16 @@ def low_id_status(output: str) -> dict | None:
     if "with LowID" in output and "Kad: Connected (firewalled)" in output:
         return {"lowId": True, "kadFirewalled": True}
     return None
+
+
+def kad_only_status(output: str) -> dict | None:
+    """The required aMule target must stay independent of a server route."""
+    if "with HighID" in output or "with LowID" in output or "Kad: Connected (ok)" in output:
+        raise ValueError("Expected a firewalled Kad-only target")
+    if "eD2k: Not connected" in output and "Kad: Connected (firewalled)" in output:
+        return {"serverConnected": False, "kadFirewalled": True}
+    return None
+
 
 
 def counter(output: str, name: str) -> int:
@@ -328,7 +344,8 @@ def wait_for_stock_target(waiter, base, api_key: str, report):
     )
 
 
-def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=None, stock_seed=None):
+def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=None, stock_seed=None,
+                   required_bridge=None):
     """Wait through the native search timer, with no direct callback or same-server route."""
     # Leave a free spot for the daemon's /24 in aMule's routing bin.
     hosts = [lab.reader_hosts[0], lab.reader_hosts[1], lab.helpers[4]]
@@ -337,11 +354,14 @@ def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=No
     (share / FILE_NAME).write_bytes(PAYLOAD)
     if pair and stock_seed is not None:
         raise ValueError("The translated target must use the paired aMule build")
+    if required_bridge is not None and (pair or stock_seed is not None or base is not None):
+        raise ValueError("A required Kad-only target uses an independent native Buddy")
     stock = stock_seed is not None
     waiter = BuddyWaiter(relay)
     peer = native_kad_interop.start_native_helper(
         owned, dtt=dtt, paths=paths, args=args, identity="stock_emule" if stock else "amule",
-        seed_dir=stock_seed, hosts=hosts, crypt_options=1 if stock else 0,
+        seed_dir=stock_seed, hosts=hosts, crypt_options=7 if required_bridge else 1 if stock else 0,
+        required_bridge=required_bridge,
         callback_share=share, buddy=waiter, report=report, pair=pair,
     )
     if stock:
@@ -353,14 +373,26 @@ def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=No
     )
     if bytes.fromhex(meta["hash"]) != _md4_digest(PAYLOAD):
         raise ValueError("Target did not share the rendezvous fixture")
+    posture = kad_only_status if required_bridge else low_id_status
     report["status"] = rest.wait_for(
-        lambda: low_id_status(waiter.command(args.api_key, "status")), timeout_seconds=60,
+        lambda: posture(waiter.command(args.api_key, "status")), timeout_seconds=60,
         interval_seconds=2, description="connected but firewalled native target", retry_exceptions=(),
     )
+
+    def attached():
+        if required_bridge is None:
+            return connected_buddy(waiter, base, args.api_key)
+        if not waiter.referred.is_set():
+            return None
+        count = counter(waiter.command(args.api_key, "statistics"), "Buddies Connected")
+        if count > 1:
+            raise ValueError("Target changed its native Buddy")
+        return {"connected": count} if count else None
+
     # A production aMule waits five minutes after Kad startup before searching.
     try:
         report["first"] = rest.wait_for(
-            lambda: connected_buddy(waiter, base, args.api_key), timeout_seconds=390,
+            attached, timeout_seconds=390,
             interval_seconds=3, description="aMule taking the first Buddy slot", retry_exceptions=(),
         )
     except rest.WaitDeadlineExceeded as exc:

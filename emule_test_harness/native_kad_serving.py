@@ -75,8 +75,9 @@ class Peer:
         request = wire.encode_find_buddy_request(buddy_id=self.buddy, client_hash=self.owner, tcp_port=self.tcp)
         send(datagram, relay, request if self.options is None else request + bytes([self.options]))
 
-    def attach(self, owned, relay):
-        datagram = udp(owned, self.address)
+    def attach(self, owned, relay, *, datagram=None):
+        if datagram is None:
+            datagram = udp(owned, self.address)
         self.offer(datagram, relay)
         payload, origin = datagram.recvfrom(512)
         reply = wire.decode_find_buddy_response(payload)

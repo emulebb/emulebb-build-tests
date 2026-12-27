@@ -84,6 +84,27 @@ def test_configure_profile_writes_isolated_daemon_settings(tmp_path: Path, allow
     assert (config_dir / "shareddir-recursive.dat").read_text(encoding="utf-8") == ""
 
 
+def test_required_kad_target_has_no_plain_server_or_public_seed(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    options = dict(
+        config_dir=config, incoming_dir=tmp_path / "incoming", temp_dir=tmp_path / "temp",
+        shared_dir=tmp_path / "shared", nick="private", tcp_port=4662, udp_port=4672,
+        ec_port=4712, ec_password="test", required_kad_only=True,
+    )
+    with pytest.raises(ValueError, match="separate isolated profile"):
+        amule_client.configure_profile(**options)
+    config.mkdir()
+    (config / "nodes.dat").write_bytes(bytes(12))
+    amule_client.configure_profile(**options, local_kad_seed=("198.51.100.10", 8080))
+    settings = (config / "amule.conf").read_text(encoding="utf-8").splitlines()
+    for line in (
+        "ConnectToED2K=0", "ConnectToKad=1", "KadNodesUrl=http://198.51.100.10:8080/nodes.dat",
+        "IsClientCryptLayerSupported=1", "IsCryptLayerRequested=1", "IsClientCryptLayerRequired=1",
+    ):
+        assert settings.count(line) == 1
+
+
+
 def test_profile_snapshot_omits_ec_password(tmp_path: Path) -> None:
     amule_client.configure_profile(
         config_dir=tmp_path / "config",

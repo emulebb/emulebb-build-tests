@@ -80,11 +80,15 @@ def configure_profile(
     bind_address: str = "",
     automatic_smart_id: bool = False,
     local_kad_seed: tuple[str, int] | None = None,
+    required_kad_only: bool = False,
     queued_upload: bool = False,
     wsl_distribution: str | None = None,
 ) -> None:
     """Writes the minimal deterministic profile consumed by official `amuled`."""
 
+    if required_kad_only and (not local_kad_seed or automatic_smart_id or queued_upload):
+        raise ValueError("Required Kad callbacks need a separate isolated profile without eD2K login")
+    requested = required_kad_only or (not queued_upload and not automatic_smart_id and local_kad_seed is None)
     for directory in (config_dir, incoming_dir, temp_dir, shared_dir):
         directory.mkdir(parents=True, exist_ok=True)
     def profile_path(path: Path, *, escape: bool = True) -> str:
@@ -122,7 +126,7 @@ SafeServerConnect={int(automatic_smart_id)}
 {smart_id_settings}AutoConnectStaticOnly=0
 UPnPEnabled=0
 {kad_settings}
-ConnectToED2K=1
+ConnectToED2K={int(not required_kad_only)}
 TempDir={profile_path(temp_dir)}
 IncomingDir={profile_path(incoming_dir)}
 CheckDiskspace=0
@@ -151,8 +155,8 @@ AuthFailureThreshold=10
 AuthLockoutSeconds=30
 [Obfuscation]
 IsClientCryptLayerSupported={int(not queued_upload)}
-IsCryptLayerRequested={int(not queued_upload and not automatic_smart_id and local_kad_seed is None)}
-IsClientCryptLayerRequired=0
+IsCryptLayerRequested={int(requested)}
+IsClientCryptLayerRequired={int(required_kad_only)}
 CryptoPaddingLenght=254
 """
     write_private_text(config_dir / "amule.conf", config)
