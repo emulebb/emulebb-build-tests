@@ -370,8 +370,11 @@ def local_lease_identity(args) -> dict:
     with Path(archive).open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     identity = image_smoke.oci_platform_identities(Path(archive))[args.platform]
-    if docker("image", "inspect", "--platform", args.platform, "--format", "{{.Id}}",
-              args.test_image).stdout.strip() != identity["configDigest"]:
+    # containerd identifies the selected platform by its manifest, not its config.
+    # Use the same verified OCI descriptor as the in-namespace runtime check.
+    descriptor = json.loads(docker("image", "inspect", "--platform", args.platform, "--format",
+                                   "{{json .Descriptor}}", args.test_image).stdout)
+    if not isinstance(descriptor, dict) or descriptor.get("digest") != identity["manifestDigest"]:
         raise RuntimeError("The loaded local image differs from the verified archive")
     docker("pull", "--platform", args.platform, witness)
     return {"schema": "emulebb.rust.local-gluetun-lease/1", "publicationEligible": False,

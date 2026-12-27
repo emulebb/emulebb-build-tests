@@ -63,7 +63,7 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
         trial.verified(address, status)
 
 
-@pytest.mark.parametrize("fault", ["hosted", "mode", "helper", "peer", "identity", None])
+@pytest.mark.parametrize("fault", ["hosted", "mode", "helper", "peer", "identity", "config", "absent", None])
 def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatch, fault):
     module = load_module("smoke-rust-gluetun-controlled")
     archive = tmp_path / "image.oci.tar"
@@ -81,7 +81,11 @@ def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatc
 
     def docker(*args):
         commands.append(args)
-        return SimpleNamespace(stdout=identity["configDigest"] if fault != "identity" else "other")
+        if args[:2] == ("image", "inspect"):
+            assert args[2:] == ("--platform", platform, "--format", "{{json .Descriptor}}", image)
+            digest = {"identity": "other", "config": identity["configDigest"]}.get(fault, identity["manifestDigest"])
+            return SimpleNamespace(stdout=json.dumps(None if fault == "absent" else {"digest": digest}))
+        return SimpleNamespace(stdout="")
 
     monkeypatch.setattr(module, "docker", docker)
     if fault:
