@@ -71,7 +71,7 @@ def _adb(adb: Path, port: int):
     if not match:
         raise RuntimeError("Unknown local ADB tool")
 
-    def command(*args, timeout=20, check=True):
+    def command(*args, timeout=20, check=True, binary=False):
         if args[:2] != PREFIX or existing_adb_server_version(port) != int(match[1]):
             raise RuntimeError("Owned emulator transport changed")
         result = subprocess.run([adb, "-P", str(port), *args], stdin=subprocess.DEVNULL,
@@ -80,6 +80,8 @@ def _adb(adb: Path, port: int):
         if excessive or check and result.returncode:
             raise AdbOperationFailure(args[2:], exit_code=result.returncode, stderr=result.stderr + result.stdout,
                                       output_bound=excessive, message="Owned emulator operation failed")
+        if binary:
+            return b"" if result.returncode else result.stdout
         return "" if result.returncode else result.stdout.decode("utf-8").strip()
 
     return command
@@ -240,6 +242,10 @@ def _bootstrap_progress(shell):
 def _failure(ui, phase, error, uid=None):
     """Reuse the production harness's closed classifications. Keep arbitrary UI and error text in memory."""
     failure = _lifecycle_failure(error, phase, {})
+    if phase.startswith("transfer-") and failure.get("code") == "other":
+        # Distinguish transport, fixture and admission failures without
+        # recording arbitrary exception messages or private process data.
+        failure["errorType"] = type(error).__name__
     if failure["code"] in {"device-locked", "app-not-visible"}:
         failure["visibility"] = _initial_visibility_facts(ui.shell)
     if phase.endswith("-credential") and uid is not None:

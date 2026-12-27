@@ -11,6 +11,48 @@ import pytest
 from emule_test_harness import android_signed_smoke as smoke
 
 
+def test_private_adb_preserves_the_native_peer_invocation(tmp_path, monkeypatch):
+    from emule_test_harness.android_emulator import _daemon_identity
+
+    adb = tmp_path / "adb"
+    adb.touch()
+    home = "/data/local/tmp/emulebb-apk-peer-" + "a" * 32
+    executable = home + "/emulebb-rust"
+    digest = "c" * 64
+    cmdline = executable.encode() + b"\0"
+    responses = {
+        ("shell", "readlink", "/proc/12/exe"): executable.encode() + b"\n",
+        ("shell", "readlink", "/proc/12/cwd"): home.encode() + b"\n",
+        ("shell", "sha256sum", "/proc/12/exe"): digest.encode() + b"  /proc/12/exe\n",
+        ("shell", "cat", "/proc/12/stat"): b"12 (emulebb-rust) S " + b"1 " * 18 + b"42\n",
+    }
+
+    def run(argv, **options):
+        if argv == [adb, "version"]:
+            return SimpleNamespace(stdout="Android Debug Bridge version 1.0.41\n")
+        assert argv[:5] == [adb, "-P", "54321", *smoke.PREFIX]
+        arguments = tuple(argv[5:])
+        raw = cmdline if arguments == ("exec-out", "cat", "/proc/12/cmdline") else responses[arguments]
+        return SimpleNamespace(stdout=raw, stderr=b"", returncode=0)
+
+    monkeypatch.setenv("ANDROID_ADB_SERVER_PORT", "54321")
+    monkeypatch.setenv("ADB_USB", "0")
+    monkeypatch.setattr(smoke, "existing_adb_server_version", lambda port: 41)
+    monkeypatch.setattr(smoke, "subprocess", SimpleNamespace(run=run, DEVNULL=-3))
+    command = smoke._adb(adb, 54321)
+
+    def verify():
+        return _daemon_identity(command, "12", executable, digest, home, prefix=smoke.PREFIX)
+
+    assert verify() == ("12", "42")
+    cmdline = cmdline + b"unexpected\0"
+    with pytest.raises(RuntimeError, match="invocation differs"):
+        verify()
+    cmdline = b"x" * (1024 * 1024 + 1)
+    with pytest.raises(smoke.AdbOperationFailure):
+        verify()
+
+
 def test_local_fdroid_copy_is_bound_to_its_own_signer_and_native_abi(tmp_path):
     apk = tmp_path / "arm64-test.apk"
     with zipfile.ZipFile(apk, "w") as archive:
