@@ -31,21 +31,7 @@ EXTERNAL_ADDRESS = "203.0.113.9"
 
 
 def peer_advertisement(tcp_port: int, peer_hash: bytes) -> tuple[int, int]:
-    """Open a fresh local peer session and read its actual HELLOANSWER ports."""
-    with socket.create_connection((LOOPBACK, tcp_port), timeout=2) as stream, stream.makefile("rb") as incoming:
-        hello = ed2k_wire.peer_hello_payload(peer_hash, 0, 4670)
-        stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_HELLO, hello))
-        for _ in range(3):
-            header = incoming.read(5)
-            length = int.from_bytes(header[1:5], "little")
-            if len(header) != 5 or not 1 <= length <= 4096:
-                raise RuntimeError("Peer did not send a bounded HELLOANSWER")
-            frame = ed2k_wire.decode_frame_bytes(header + incoming.read(length), peer_protocol=True)
-            if (frame.marker == ed2k_wire.PROTO_EMULE
-                    and frame.opcode in (ed2k_wire.OP_EMULEINFO, ed2k_wire.OP_EMULEINFOANSWER)):
-                continue
-            return ed2k_wire.decode_hello_answer_ports(frame)
-        raise RuntimeError("Peer did not send HELLOANSWER after the eMule capability frames")
+    return ed2k_wire.peer_advertisement((LOOPBACK, tcp_port), peer_hash)
 
 
 def accept_server_login(server: socket.socket, expected_port: int, user_hash: bytes) -> socket.socket:
@@ -342,18 +328,18 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
     return report
 
 
-def write_assignment(directory: Path, port: int, *, validity_ms: int = 120_000) -> dict:
+def write_assignment(directory: Path, port: int, *, validity_ms: int = 120_000, readable_in_container: bool = False) -> dict:
     """Simulate one atomic update by the external owner."""
     now = time.time_ns() // 1_000_000
     lease = {"port": port, "issuedAtUnixMs": now, "expiresAtUnixMs": now + validity_ms}
     temporary = directory / "owner.tmp"
     temporary.write_text(json.dumps(lease), encoding="ascii")
-    temporary.chmod(0o600)
+    temporary.chmod(0o644 if readable_in_container else 0o600)
     temporary.replace(directory / "lease.json")
     return lease
 
 
-def observed_external_port(network: dict, port: int, identity: str) -> bool:
+def observed_external_port(network: dict, port: int, identity: str, address: str = LOOPBACK) -> bool:
     """Match the guarded binding and both transports with no gateway claim."""
     diagnostics = network["diagnostics"]
     grant = diagnostics["forwardedPort"]
@@ -361,13 +347,13 @@ def observed_external_port(network: dict, port: int, identity: str) -> bool:
     if grant["source"] != "leaseFile" or grant["status"] != "assigned" or grant["port"] != port:
         return False
     if (grant["bindConflict"] or binding["resolveResult"] != "resolved"
-            or binding["activeInterfaceId"] != identity or binding["activeConfiguredAddress"] != LOOPBACK):
+            or binding["activeInterfaceId"] != identity or binding["activeConfiguredAddress"] != address):
         return False
     if len(diagnostics["endpoints"]) != 2:
         return False
     rows = {row["role"]: row for row in diagnostics["endpoints"]}
     return set(rows) == {"ed2k_peer_tcp", "kad_udp"} and all(
-        row["localAddress"] == f"{LOOPBACK}:{port}" and row["advertisedPort"] == port
+        row["localAddress"] == f"{address}:{port}" and row["advertisedPort"] == port
         and row["gatewayGrant"] is None for row in rows.values()
     )
 

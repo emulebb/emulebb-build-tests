@@ -26,6 +26,75 @@ def load_module(name: str = "smoke-rust-gluetun"):
     return module
 
 
+def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
+    module = load_module("smoke-rust-gluetun-controlled")
+    address = "10.77.0.241"
+    port = module.LEASE_PORTS[1]
+    current = [{"source": address, "kind": kind, "port": port} for kind in ("ed2kLogin", "kadExchange")]
+    current.extend([{"source": address, "kind": "inboundPong", "port": port, "witness": 32001},
+                    {"source": address, "kind": "helloAnswer", "port": port, "udp": port}])
+    rows = current.copy()
+    endpoints = [{"localAddress": f"{address}:{port}", "advertisedPort": port, "gatewayGrant": None, "role": role}
+                 for role in ("ed2k_peer_tcp", "kad_udp")]
+    network = {"diagnostics": {"forwardedPort": {"source": "leaseFile", "status": "assigned", "port": port,
+                                                  "bindConflict": False}, "endpoints": endpoints},
+               "binding": {"resolveResult": "resolved", "activeConfiguredAddress": address,
+                           "activeInterfaceId": "tun0"}}
+    report = {"assignments": []}
+    trial = module.LeaseTrial(tmp_path, lambda: network, lambda: rows, report)
+    monkeypatch.setattr(module, "wait_until", lambda test, *_: test() or pytest.fail("unexpected incomplete binding"))
+    status = {"stats": {"ed2kHighId": True}, "kad": {"connected": True}}
+    trial.assign(address, port)
+    assert json.loads((tmp_path / "lease.json").read_text())["port"] == port
+    assert not trial.verified(address, status)
+    rows.extend(dict(row, source="10.77.0.240") for row in current)
+    rows.extend(dict(row, port=port - 1) for row in current)
+    assert not trial.verified(address, status)
+    rows.extend(current[:2])
+    assert not trial.verified(address, status)
+    rows.append(current[2])
+    rows.append(dict(current[3], udp=port - 1))
+    assert not trial.verified(address, status)
+    rows.append(current[3])
+    assert trial.verified(address, status)
+    assert len(report["assignments"]) == 1
+    rows.append({"kind": "competingMapping", "source": "10.77.0.240"})
+    with pytest.raises(RuntimeError, match="ownership"):
+        trial.verified(address, status)
+
+
+@pytest.mark.parametrize("fault", ["hosted", "mode", "helper", "peer", "identity", None])
+def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatch, fault):
+    module = load_module("smoke-rust-gluetun-controlled")
+    archive = tmp_path / "image.oci.tar"
+    archive.write_bytes(b"local")
+    peer = "docker.io/library/python:3.15.3-slim-bookworm@sha256:" + "a" * 64
+    platform = "linux/amd64"
+    identity = {"configDigest": "sha256:" + "b" * 64, "manifestDigest": "sha256:" + "c" * 64}
+    image = "local/emulebb-rust:0.1.2-debian"
+    args = SimpleNamespace(local_lease=(archive, peer if fault != "peer" else "latest"), compat_prior_nightly=False,
+                           preloaded_helpers=fault == "helper", expected_channel="stable" if fault == "hosted" else "development",
+                           vpn_guard_mode="off" if fault == "mode" else "block", platform=platform, image=image,
+                           test_image=image, release_version="0.1.2")
+    monkeypatch.setattr(module.image_smoke, "oci_platform_identities", lambda path: {platform: identity})
+    commands = []
+
+    def docker(*args):
+        commands.append(args)
+        return SimpleNamespace(stdout=identity["configDigest"] if fault != "identity" else "other")
+
+    monkeypatch.setattr(module, "docker", docker)
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            module.local_lease_identity(args)
+        assert not any(call[0] == "pull" for call in commands)
+    else:
+        receipt = module.local_lease_identity(args)
+        assert receipt["schema"] == "emulebb.rust.local-gluetun-lease/1"
+        assert receipt["publicationEligible"] is False and receipt["imageConfigDigest"] == identity["configDigest"]
+        assert commands[-1] == ("pull", "--platform", platform, peer)
+
+
 def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:
     module = load_module("smoke-rust-gluetun-controlled")
     row = "41: tun0 inet 10.77.0.241/24 scope global tun0\n"

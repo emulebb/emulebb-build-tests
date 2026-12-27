@@ -88,12 +88,16 @@ def _measure_ping(peer: socket.socket) -> int:
     return time.monotonic_ns() - started
 
 
-def observe_loopback_ping(port: int) -> int:
-    """Require a PONG to the exact witness port from a local listener."""
-    with _socket("127.0.0.1") as peer:
-        peer.connect(("127.0.0.1", port))
+def observe_endpoint_ping(source: str, address: str, port: int) -> int:
+    """Require a PONG to the exact witness port from the selected listener."""
+    with _socket(source) as peer:
+        peer.connect((address, port))
         _measure_ping(peer)
         return peer.getsockname()[1]
+
+
+def observe_loopback_ping(port: int) -> int:
+    return observe_endpoint_ping("127.0.0.1", "127.0.0.1", port)
 
 
 def observe_tracking(destination: tuple[str, int], tracked_source: str, control_source: str) -> dict:

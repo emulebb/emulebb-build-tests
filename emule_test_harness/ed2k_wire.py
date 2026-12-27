@@ -304,6 +304,24 @@ def peer_hello_payload(
     return b"\x10" + user_hash + struct.pack("<IHI", client_id, tcp_port, len(numeric_tags)) + tags + bytes(6)
 
 
+def peer_advertisement(endpoint: tuple[str, int], peer_hash: bytes) -> tuple[int, int]:
+    """Open a fresh fixture peer session and read its actual HELLOANSWER ports."""
+    with socket.create_connection(endpoint, timeout=2) as stream, stream.makefile("rb") as incoming:
+        hello = peer_hello_payload(peer_hash, 0, 4670)
+        stream.sendall(encode_frame(OP_HELLO, hello))
+        for _ in range(3):
+            header = incoming.read(5)
+            length = int.from_bytes(header[1:5], "little")
+            if len(header) != 5 or not 1 <= length <= 4096:
+                raise RuntimeError("Peer did not send a bounded HELLOANSWER")
+            frame = decode_frame_bytes(header + incoming.read(length), peer_protocol=True)
+            if (frame.marker == PROTO_EMULE
+                    and frame.opcode in (OP_EMULEINFO, OP_EMULEINFOANSWER)):
+                continue
+            return decode_hello_answer_ports(frame)
+        raise RuntimeError("Peer did not send HELLOANSWER after the eMule capability frames")
+
+
 def decode_hello_answer_ports(frame: Ed2kFrame) -> tuple[int, int]:
     """Read the TCP header port and upper Kad UDP tag half from a peer HELLOANSWER."""
     if (frame.marker, frame.opcode) != (PROTO_EDONKEY, OP_HELLOANSWER) or len(frame.payload) < 32:

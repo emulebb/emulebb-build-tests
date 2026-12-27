@@ -8,6 +8,7 @@ from ipaddress import IPv4Address
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import secrets
 import socketserver
 import struct
 from threading import Lock, Thread
@@ -16,15 +17,17 @@ import time
 from . import ed2k_wire
 from .kad_nodes import BootstrapContact, write_nodes_dat
 from .local_kad_peer import LocalKadPeer
+from .native_kad_admission import observe_endpoint_ping
 from .nat_pmp_gateway import NatPmpGateway, SERVICE_PORT, TCP_MAPPING, UDP_MAPPING
 
 SERVER_NAME = "server.gluetun.test"
 NODES_PORT = 8089
 SERVER_QUESTION = b"\x06server\x07gluetun\x04test\x00\x00\x01\x00\x01"
+LEASE_PORTS = (45678, 45679, 45680)
 KAD_ADDRESSES = tuple(f"10.77.0.{suffix}" for suffix in range(2, 12))
 
 
-def serve(address: str, evidence: Path, stop: Path) -> None:
+def serve(address: str, evidence: Path, stop: Path, *, external: bool = False) -> None:
     """Record authenticated fixture logins and finite grants for each tunnel IP."""
     clients = {f"10.77.0.{suffix}" for suffix in range(240, 244)}
     ports = {(TCP_MAPPING, 20019): 20019, (UDP_MAPPING, 20020): 20020}
@@ -50,10 +53,21 @@ def serve(address: str, evidence: Path, stop: Path) -> None:
             payload = self.rfile.read(length)
             if len(payload) != length or payload[0] != ed2k_wire.OP_LOGINREQUEST:
                 return
-            ed2k_wire.decode_login_request(payload[1:])
+            port = ed2k_wire.decode_login_request(payload[1:])["tcp_port"]
+            if external:
+                # Only probe explicitly assigned fixture endpoints, never a caller-selected destination.
+                if port not in LEASE_PORTS:
+                    record({"source": source, "kind": "unexpectedPort", "port": port})
+                    return
+                tcp, udp = ed2k_wire.peer_advertisement((source, port), secrets.token_bytes(16))
+                record({"source": source, "kind": "helloAnswer", "port": tcp, "udp": udp})
+                if tcp != port or udp != port:
+                    return
+                witness = observe_endpoint_ping(address, source, port)
+                record({"source": source, "kind": "inboundPong", "port": port, "witness": witness})
             high_id = int.from_bytes(IPv4Address(source).packed, "little")
             self.wfile.write(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, struct.pack("<II", high_id, 0)))
-            record({"source": source, "kind": "ed2kLogin"})
+            record({"source": source, "kind": "ed2kLogin", "port": port})
             while not stop.exists():
                 try:
                     if not self.request.recv(4096):
@@ -68,6 +82,9 @@ def serve(address: str, evidence: Path, stop: Path) -> None:
             if gateway is None:
                 return
             datagram, listener = self.request
+            if external:
+                record({"kind": "competingMapping", "source": source})
+                return
             reply = gateway.reply(datagram)
             if reply is None:
                 return
@@ -96,7 +113,7 @@ def serve(address: str, evidence: Path, stop: Path) -> None:
         def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
             reply = super()._kad_reply(packet, peer)
             if reply is not None and reply[1] in (0x09, 0x29):
-                record({"source": peer[0], "kind": "kadExchange"})
+                record({"source": peer[0], "kind": "kadExchange", "port": peer[1]})
             return reply
 
     class Nodes(BaseHTTPRequestHandler):
@@ -152,8 +169,9 @@ def main() -> None:
     parser.add_argument("--address", choices=("10.77.0.1",), required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--stop", type=Path, required=True)
+    parser.add_argument("--external", action="store_true")
     args = parser.parse_args()
-    serve(args.address, args.evidence, args.stop)
+    serve(args.address, args.evidence, args.stop, external=args.external)
 
 
 if __name__ == "__main__":
