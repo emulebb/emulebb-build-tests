@@ -21,10 +21,12 @@ def test_reachability_reporter_refuses_another_route_or_stale_identity(monkeypat
     calls = []
     monkeypatch.setattr(helper, "check_tcp", calls.append)
     source = RELAY.bind_ip, RELAY.udp_port
-    request = b"\xe4\x53" + struct.pack("<H", RELAY.tcp_port) + RELAY.user_hash + b"\x03"
+    # The profile stores 60..6f. Native Kad writes each UInt32 little-endian.
+    request = bytes.fromhex("e453 1c15 63626160 67666564 6b6a6968 6f6e6d6c 03")
     assert helper._kad_reply(request, (READER.bind_ip, RELAY.udp_port)) is None
     assert helper._kad_reply(request, (RELAY.bind_ip, TARGET.udp_port)) is None
     for bad in (request[:-1], request + b"\0", request[:4] + READER.user_hash + request[-1:],
+                request[:4] + RELAY.user_hash + request[-1:],
                 request[:2] + struct.pack("<H", READER.tcp_port) + request[4:]):
         assert helper._kad_reply(bad, source) is None
     assert not calls and not helper.confirmed

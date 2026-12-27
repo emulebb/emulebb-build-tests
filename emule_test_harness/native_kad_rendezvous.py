@@ -37,7 +37,8 @@ class ReachabilityReporter(LocalKadPeer):
             return super()._kad_reply(packet, peer)
         relay = self.relay
         if (not relay or peer != (relay.bind_ip, relay.udp_port) or len(packet) != 21
-                or packet[2:20] != struct.pack("<H", relay.tcp_port) + relay.user_hash):
+                or packet[2:4] != struct.pack("<H", relay.tcp_port)
+                or packet[4:20] != wire_id(relay.user_hash, "firewall requester")):
             return None
         if not self.confirmed:
             try:
