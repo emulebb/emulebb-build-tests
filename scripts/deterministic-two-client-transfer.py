@@ -4461,12 +4461,11 @@ def observe_native_smart_id(
     results["nativeSmartId"] = evidence
     with ExitStack() as owned:
         listeners, entries = [], []
-        for index, assigned_id in enumerate(assignments):
+        for index in range(len(assignments)):
             port = choose_server_port_block(bind_address, used)
             listeners.append(owned.enter_context(socket.create_server((bind_address, port))))
-            name = "high" if assigned_id is None else "zero" if assigned_id == 0 else f"low-{assigned_id}"
             entries.append({
-                "address": bind_address, "port": port, "name": f"smart-id-{index + 1}-{name}",
+                "address": bind_address, "port": port, "name": f"smart-id-{index + 1}",
                 "priority": SERVER_PRIORITY_NORMAL,
             })
         server_met = config_dir / "server.met"
@@ -4479,7 +4478,7 @@ def observe_native_smart_id(
         native_server_login.observe_smart_id_assignments(
             listeners, identity=identity, expected_user_hash=expected_user_hash,
             expected_shared_hash=bytes.fromhex(ed2k_hash), expected_shared_size=size,
-            check_established=True,
+            check_established=True, follow_native_order=True,
             timeout_seconds=args.server_connect_timeout_seconds, transcript=transcript,
         )
 

@@ -132,15 +132,16 @@ def observe_smart_id_assignments(
     listeners: Sequence[socket.socket], *, identity: str, expected_user_hash: bytes,
     expected_shared_hash: bytes, timeout_seconds: float, expected_shared_size: int | None = None,
     transcript: list[dict[str, object]] | None = None,
-    check_established: bool = False,
+    check_established: bool = False, follow_native_order: bool = False,
 ) -> list[dict[str, object]]:
     """Drive an expected Smart ID sequence over prebound fixture listeners.
 
     The caller owns one disposable process, its Smart ID, Safe Connect and
-    reconnect settings, and cleanup of all supplied listeners. The supplied
-    order is a fixture expectation. The transcript records matching offers or
-    clean EOF on each socket. A deadline expiry fails the fixture and cannot
-    count as a refused login. Native qualification requires a separate run.
+    reconnect settings, and cleanup of all supplied listeners. By default
+    require server-list order. Native clients may shuffle their list, so
+    optionally assign by observed serial login instead. Each listener can
+    only be used once. Require matching offers or clean EOF within one
+    deadline. A timeout never counts as a refused login.
     """
     assignments = smart_id_assignments(identity)
     if len(expected_user_hash) != 16 or len(expected_shared_hash) != 16:
@@ -154,22 +155,26 @@ def observe_smart_id_assignments(
         or len(addresses) != 1
         or any(not address.is_private or address.is_unspecified for address in addresses)
     ):
-        raise ValueError("Smart ID witness needs distinct listeners on one private IPv4 address in server-list order")
+        raise ValueError("Smart ID witness needs distinct listeners on one private IPv4 address")
     deadline = time.monotonic() + timeout_seconds
     transcript = [] if transcript is None else transcript
     share_hex = expected_shared_hash.hex()
-    for index, (listener, endpoint, assigned_id) in enumerate(zip(listeners, endpoints, assignments, strict=True)):
+    pending = list(listeners)
+    for index, assigned_id in enumerate(assignments):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Smart ID witness exceeded its login deadline")
-        ready, _, _ = select(listeners[index:], [], [], remaining)
+        ready, _, _ = select(pending, [], [], remaining)
         if not ready:
             raise TimeoutError(f"Smart ID witness did not reach server attempt {index + 1}")
-        if ready != [listener]:
+        if len(ready) != 1 or ready[0] not in pending or (not follow_native_order and ready[0] != pending[0]):
             raise wire.Ed2kWireError(
                 f"Unexpected server connection order at Smart ID attempt {index + 1}: "
                 f"{[candidate.getsockname() for candidate in ready]!r}"
             )
+        listener = ready[0]
+        pending.remove(listener)
+        endpoint = listener.getsockname()[:2]
         stream, peer = listener.accept()
         # No new login can linger queued on an endpoint this scenario has used.
         listener.close()

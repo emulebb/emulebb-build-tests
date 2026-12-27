@@ -70,10 +70,10 @@ def ready_listener(monkeypatch):
     monkeypatch.setattr(fixture, "select", lambda listeners, *_args: ([listeners[0]], [], []))
 
 
-def observe(identity, listeners, *, user_hash=USER_HASH):
+def observe(identity, listeners, *, user_hash=USER_HASH, follow_native_order=False):
     return fixture.observe_smart_id_assignments(
         listeners, identity=identity, expected_user_hash=user_hash,
-        expected_shared_hash=SHARED_HASH, timeout_seconds=1,
+        expected_shared_hash=SHARED_HASH, timeout_seconds=1, follow_native_order=follow_native_order,
     )
 
 
@@ -168,6 +168,31 @@ def test_established_zero_requires_a_clean_disconnect_from_amule():
     assert stream.sent == [wire.encode_frame(wire.OP_IDCHANGE, bytes(8))]
     with pytest.raises(wire.Ed2kWireError):
         fixture.observe_established_zero(ScriptedStream(OFFER[:-1]), **args)
+
+
+def test_smart_id_follows_serial_logins_after_native_shuffle(monkeypatch):
+    order = [2, 0, 3, 1]
+    listeners = [ScriptedListener(i, LOGIN + (OFFER if i in (2, 1) else b"")) for i in range(4)]
+    selected = iter(order)
+
+    def ready(pending, *_args):
+        assert all(not listener.closed for listener in pending)
+        return [listeners[next(selected)]], [], []
+
+    monkeypatch.setattr(fixture, "select", ready)
+    report = observe("stock_emule", listeners, follow_native_order=True)
+    assert [row["assignedId"] for row in report] == [0x0100007F, 0, 1, 2]
+    assert [row["serverEndpoint"] for row in report] == [f"127.0.0.1:{42000 + i}" for i in order]
+    assert all(listener.closed for listener in listeners)
+
+
+def test_smart_id_rejects_simultaneous_native_logins(monkeypatch):
+    listeners = [ScriptedListener(i, LOGIN) for i in range(4)]
+    monkeypatch.setattr(fixture, "select", lambda *_args: (listeners[:2], [], []))
+    with pytest.raises(wire.Ed2kWireError, match="Unexpected server connection order at Smart ID attempt 1"):
+        observe("stock_emule", listeners, follow_native_order=True)
+    assert all(not listener.closed and not listener.stream.sent for listener in listeners)
+
 
 
 def test_smart_id_rejects_out_of_order_ready_listener(monkeypatch):

@@ -230,6 +230,7 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
         assert inputs["identity"] == identity
         assert inputs["expected_user_hash"] == module.native_network_user_hash(config["config_dir"], identity)
         assert inputs["check_established"] is True
+        assert inputs["follow_native_order"] is True
         assert inputs["expected_shared_size"] == 4097
         _, digest, _ = file_digests(tmp_path / module.NATIVE_SMART_ID / "share" / "smart-id-offer.bin")
         assert inputs["expected_shared_hash"].hex() == digest
