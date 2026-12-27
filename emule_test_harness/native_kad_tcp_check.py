@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import socket
 import struct
-import threading
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,17 +70,20 @@ def start_reachable(owned, *, dtt, paths, args, lab, stock_seed, report):
     return helper
 
 
-class _SingleCheck(buddy.ReachabilityReporter):
-    """Supply at most one of the two required callback IPs across all scripted contacts."""
-
-    def __init__(self, *args, quota, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._quota = quota
-
-    def _kad_reply(self, packet, peer):
-        if packet[:2] == b"\xe4\x53" and not self._quota.acquire(blocking=False):
-            return None
-        return super()._kad_reply(packet, peer)
+def _start_reporters(owned, bind, addresses):
+    """Keep the first round pending until the native helper has answered HELLO."""
+    # The requester selects up to four keyed helpers before attempting any callback.
+    # Limiting ACKs after selection cannot reserve a slot. Keep the
+    # other routing contacts usable, but do not offer a verify key for probes.
+    first, *routing = addresses
+    peers = []
+    witness = _start(owned, buddy.ReachabilityReporter(
+        first, {bind}, nodes_contacts=lambda: _contacts(peers), nodes_ids=lambda: [p.node_id for p in peers],
+    ))
+    peers.append(witness)
+    for ip in routing:
+        peers.append(_start(owned, LocalKadPeer(ip, {bind}, advertise_verify_key=False)))
+    return witness, peers
 
 
 def request_evidence(rows, requester, helper):
@@ -144,20 +146,13 @@ def observe(*, dtt, paths, args, runtime, runner, rust_repo, stock_seed):
             owned, dtt=dtt, paths=paths, args=args, lab=lab, stock_seed=stock_seed, report=report["helper"],
         )
         bind = lab.reader_hosts[2]
-        reporters = []
-        quota = threading.BoundedSemaphore(1)
-        for ip in network.acquire_private_peers(owned, 10):
-            reporters.append(_start(owned, _SingleCheck(
-                ip, {bind}, quota=quota, nodes_contacts=lambda: _contacts(reporters),
-                nodes_ids=lambda: [p.node_id for p in reporters],
-            )))
+        witness, reporters = _start_reporters(owned, bind, network.acquire_private_peers(owned, 10))
         client = client_fixture.start_callback_client(
             owned, dtt=dtt, args=args, rust_repo=rust_repo, exe=exe, bind=bind,
             reporters=reporters, directory=paths.source_artifacts_dir, enabled=True, queued=False,
         )
         client_fixture.address_evidence(client.base, args.api_key, bind)
-        for contact in reporters:
-            contact.relay = client.peer
+        witness.relay = client.peer
         legacy = _start(owned, native.LegacyContact(lab.helpers[0], {bind}))
         legacy.referral = helper
         rest.request_json(client.base, "POST", "/api/v1/kad/operations/bootstrap", args.api_key,
@@ -166,7 +161,7 @@ def observe(*, dtt, paths, args, runtime, runner, rust_repo, stock_seed):
         def completed():
             rows = native.load_events(client.diagnostic, client.process.pid)
             proof = request_evidence(rows, client.peer, helper)
-            if not proof or sum(p.confirmed for p in reporters) != 1:
+            if not proof or not witness.confirmed:
                 return None
             if "Kad TCP firewall recheck: open" not in client.output.read_text(encoding="utf-8"):
                 return None
@@ -181,7 +176,7 @@ def observe(*, dtt, paths, args, runtime, runner, rust_repo, stock_seed):
             rows = native.load_events(client.diagnostic, client.process.pid)
             facts = [(r["seq"], r["body"].get("opcodeName"), r["body"].get("outcome"))
                      for r in rows if r["keys"].get("peer", "").startswith(helper.bind_ip + ":")]
-            raise RuntimeError(f"Missing native check, scripted={sum(p.confirmed for p in reporters)}, "
+            raise RuntimeError(f"Missing native check, scripted={witness.confirmed}, "
                                f"native={facts[-24:]}") from exc
         rest.request_json(client.base, "POST", "/api/v1/app/shutdown", args.api_key, {"confirmShutdown": True})
         if client.process.wait(timeout=60) != 0:

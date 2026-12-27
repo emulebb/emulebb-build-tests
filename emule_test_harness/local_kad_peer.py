@@ -74,6 +74,7 @@ class LocalKadPeer:
         node_only_referrals: bool = False,
         firewall_reply: Literal["probe", "keyed-probe", "disconnect", "silent", "reject-hello"] = "probe",
         reported_udp_port: int | None = None,
+        advertise_verify_key: bool = True,
         nodes_contacts: Callable[[], list[BootstrapContact]] | None = None,
         nodes_ids: Callable[[], list[bytes]] | None = None,
     ) -> None:
@@ -100,6 +101,7 @@ class LocalKadPeer:
             f"{self.bind_ip}:{self.udp_port}".encode("ascii")
         ).digest()[:16]
         self._receiver_key = secrets.randbelow(0xFFFFFFFF) + 1
+        self._advertise_verify_key = advertise_verify_key
         self._sources: dict[bytes, dict[bytes, tuple[int, bytes]]] = {}
         self._last_source_reply: bytes | None = None
         self._known_udp_ips: set[str] = set()
@@ -250,7 +252,8 @@ class LocalKadPeer:
             if reply is not None:
                 if sender_key:
                     reply = encode_receiver_key_packet(
-                        reply, sender_key, secrets.randbits(16), sender_key=self._receiver_key,
+                        reply, sender_key, secrets.randbits(16),
+                        sender_key=self._receiver_key if self._advertise_verify_key else 0,
                     )
                 self._reply_socket(plaintext).sendto(reply, peer)
         except (ValueError, ed2k_wire.Ed2kWireError, struct.error):

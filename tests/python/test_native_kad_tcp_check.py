@@ -1,11 +1,12 @@
 """A keyed Kad response alone cannot establish TCP reachability."""
 
 import socket
-import threading
+from contextlib import ExitStack
 
 import pytest
 
 from emule_test_harness import native_kad_tcp_check as checks
+from emule_test_harness.kad_fixture_envelope import decode_fixture_packet, encode_node_id_packet
 from emule_test_harness.native_kad_interop import NativeKadPeer
 
 HELPER = NativeKadPeer("198.51.100.2", 5002, 6002, bytes(range(16)), bytes(range(32, 48)))
@@ -81,15 +82,19 @@ def test_ack_before_hello_answer_is_not_a_matched_connection():
         checks.request_evidence(rows, LOCAL, HELPER)
 
 
-def test_scripted_peers_cannot_supply_both_confirmations(monkeypatch):
-    quota = threading.BoundedSemaphore(1)
-    calls = []
-    for index in range(3):
-        witness = object.__new__(checks._SingleCheck)
-        witness.relay = LOCAL
-        witness._quota = quota
-        monkeypatch.setattr(witness, "check_tcp", calls.append)
-        result = witness._kad_reply(REQUEST, (LOCAL.bind_ip, LOCAL.udp_port))
-        assert bool(result) == (index == 0)
-        assert witness.confirmed == (index == 0)
-    assert calls == [LOCAL]
+def test_only_one_scripted_contact_can_consume_a_keyed_probe_slot():
+    loopback = "127.0.0.1"
+    client_key = 0x10203040
+    with ExitStack() as owned, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.settimeout(2)
+        witness, peers = checks._start_reporters(owned, loopback, [loopback] * 3)
+        assert witness is peers[0]
+        for peer in peers:
+            destination = (loopback, peer.udp_port)
+            udp.sendto(encode_node_id_packet(b"\xe4\x01", peer.node_id, 0x1234, sender_key=client_key), destination)
+            response, source = udp.recvfrom(128)
+            assert source == destination
+            assert response[:1] != b"\xe4"
+            payload, key = decode_fixture_packet(response, LOCAL.node_id, client_key)
+            assert payload[:18] == b"\xe4\x09" + peer.node_id
+            assert bool(key) == (peer is witness)
