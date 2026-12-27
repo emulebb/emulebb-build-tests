@@ -18,16 +18,20 @@ def write_assignment(directory: Path, port: int, *, validity_ms: int = 120_000, 
     return lease
 
 
+def admitted_assignment(network: dict, port: int, identity: str, address: str) -> bool:
+    """Validate the grant and route before demanding any P2P service."""
+    grant = network["diagnostics"]["forwardedPort"]
+    binding = network["binding"]
+    return (grant["source"] == "leaseFile" and grant["status"] == "assigned" and grant["port"] == port
+            and not grant["bindConflict"] and binding["resolveResult"] == "resolved"
+            and binding["activeInterfaceId"] == identity and binding["activeConfiguredAddress"] == address)
+
+
 def observed_external_port(network: dict, port: int, identity: str, address: str = "127.0.0.1") -> bool:
     """Match the guarded binding and both transports with no gateway claim."""
+    if not admitted_assignment(network, port, identity, address):
+        return False
     diagnostics = network["diagnostics"]
-    grant = diagnostics["forwardedPort"]
-    binding = network["binding"]
-    if grant["source"] != "leaseFile" or grant["status"] != "assigned" or grant["port"] != port:
-        return False
-    if (grant["bindConflict"] or binding["resolveResult"] != "resolved"
-            or binding["activeInterfaceId"] != identity or binding["activeConfiguredAddress"] != address):
-        return False
     if len(diagnostics["endpoints"]) != 2:
         return False
     rows = {row["role"]: row for row in diagnostics["endpoints"]}

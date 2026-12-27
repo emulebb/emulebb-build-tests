@@ -39,15 +39,17 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     endpoints = [{"localAddress": f"{address}:{port}", "advertisedPort": port, "gatewayGrant": None, "role": role}
                  for role in ("ed2k_peer_tcp", "kad_udp")]
     network = {"diagnostics": {"forwardedPort": {"source": "leaseFile", "status": "assigned", "port": port,
-                                                  "bindConflict": False}, "endpoints": endpoints},
+                                                  "bindConflict": False}, "endpoints": [], "readiness": "stopped"},
                "binding": {"resolveResult": "resolved", "activeConfiguredAddress": address,
-                           "activeInterfaceId": "tun0"}}
+                           "activeInterfaceId": "tun0", "activeInterfaceIndex": 12}}
     report = {"assignments": []}
     trial = module.LeaseTrial(tmp_path, lambda: network, lambda: rows, report)
     monkeypatch.setattr(module, "wait_until", lambda test, *_: test() or pytest.fail("unexpected incomplete binding"))
-    status = {"stats": {"ed2kHighId": True}, "kad": {"connected": True}}
+    status = {"network": network, "stats": {"ed2kHighId": True}, "kad": {"connected": True}}
     trial.assign(address, port)
     assert json.loads((tmp_path / "lease.json").read_text())["port"] == port
+    assert report["lastBinding"]["readiness"] == "stopped"
+    network["diagnostics"].update(endpoints=endpoints, readiness="ready")
     assert not trial.verified(address, status)
     rows.extend(dict(row, source="10.77.0.240") for row in current)
     rows.extend(dict(row, port=port - 1) for row in current)
@@ -58,6 +60,10 @@ def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
     rows.append(dict(current[3], udp=port - 1))
     assert not trial.verified(address, status)
     rows.append(current[3])
+    network["diagnostics"]["endpoints"] = endpoints[:1]
+    assert not trial.verified(address, status)
+    assert not report["latestPeerServices"]["matchingListeners"]
+    network["diagnostics"]["endpoints"] = endpoints
     assert trial.verified(address, status)
     assert len(report["assignments"]) == 1
     rows.append({"kind": "competingMapping", "source": "10.77.0.240"})

@@ -326,7 +326,7 @@ class LeaseTrial:
                 and not state["endpoints"] and network["binding"]["resolveResult"] == "waiting")
 
     def assign(self, address: str, port: int, *, prior: str | None = None):
-        from emule_test_harness.external_port_lease import observed_external_port, write_assignment
+        from emule_test_harness.external_port_lease import admitted_assignment, write_assignment
 
         if prior:
             wait_until(lambda: self.inactive(prior), 30, "withheld P2P before a fresh assignment")
@@ -336,22 +336,33 @@ class LeaseTrial:
         def active():
             network = self.request()
             self.report["lastGrant"] = network["diagnostics"]["forwardedPort"]
-            return observed_external_port(network, port, "tun0", address)
+            binding = network["binding"]
+            self.report["lastBinding"] = {
+                "result": binding["resolveResult"], "index": binding["activeInterfaceIndex"],
+                "readiness": network["diagnostics"]["readiness"],
+            }
+            return admitted_assignment(network, port, "tun0", address)
 
-        wait_until(active, 45, f"TCP and UDP {port} on the current tunnel without a gateway grant")
+        # The empty fresh profile needs a server before listeners start. A
+        # manual disconnect must likewise allow admission without reconnecting.
+        wait_until(active, 45, f"admission of port {port} on the current tunnel")
 
     def verified(self, address, status):
+        from emule_test_harness.external_port_lease import observed_external_port
+
         rows = self.events()
         if any(event["kind"] in ("competingMapping", "unexpectedPort") for event in rows):
             raise RuntimeError("External port ownership violated")
         current = [row for row in rows[self.cursor:] if row.get("source") == address]
         by_kind = {row["kind"]: row for row in current if row.get("port") == self.port}
+        listeners = observed_external_port(status["network"], self.port, "tun0", address)
         self.report["latestPeerServices"] = {
+            "matchingListeners": listeners, "readiness": status["network"]["diagnostics"]["readiness"],
             "address": address, "port": self.port, "witnesses": sorted({row["kind"] for row in current}),
             "matchedPort": sorted(by_kind), "ed2kHighId": status["stats"]["ed2kHighId"],
             "kadConnected": status["kad"]["connected"],
         }
-        if not ({"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= by_kind.keys()
+        if not (listeners and {"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= by_kind.keys()
                 and by_kind["helloAnswer"]["udp"] == self.port and by_kind["inboundPong"]["witness"] > 0
                 and status["stats"]["ed2kHighId"] is True and status["kad"]["connected"] is True):
             return False
