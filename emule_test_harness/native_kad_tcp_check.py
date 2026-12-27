@@ -162,10 +162,22 @@ def request_evidence(rows, requester, helper, *, rust_helper=False):
                    for r, flow in ((hello, write_flow), (answer, read_flow), (ack, write_flow)))
             or bytes.fromhex(hello["body"]["payloadHex"])[:17] != b"\x10" + helper.user_hash
             or bytes.fromhex(answer["body"]["payloadHex"])[:16] != requester.user_hash
-            or ack["body"]["payloadHex"]):
+            or not _empty_ack(ack["body"], rust_helper)):
         raise ValueError("Wrong order, identity or transport on the TCP callback")
     return {"request": sent["seq"], "reply": reply["seq"], "hello": hello["seq"],
             "answer": answer["seq"], "ack": ack["seq"], "obfuscated": True, "verifiedKey": True}
+
+
+def _empty_ack(body, sent):
+    # Zero-body sends omit the optional payload fields. Require the actual
+    # six-byte clear frame in both directions and a complete send or receive.
+    if (body.get("clearFrameHex", "").lower() != "c501000000a8"
+            or body.get("clearFrameLen") != 6 or body.get("rawLen") != 6
+            or body.get("payloadHex", "") != "" or body.get("payloadLen", 0) != 0):
+        return False
+    if sent:
+        return body.get("writtenLen") == body.get("attemptedLen") == 6
+    return body.get("payloadHex") == "" and body.get("payloadLen") == 0
 
 
 def _tcp_firewalled(packet, peer):

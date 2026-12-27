@@ -25,6 +25,8 @@ def transcript():
                         receiverVerifyKeyValid=not send)
         else:
             body.update(payloadHex=data.hex(), obfuscated=True)
+            if name == "OP_KAD_FWTCPCHECK_ACK":
+                body.update(payloadLen=0, clearFrameHex="c501000000a8", clearFrameLen=6, rawLen=6)
         return {"seq": seq, "event": "packet", "family": "kad_udp" if udp else "ed2k_tcp",
                 "keys": {"peer": HELPER.udp if udp else HELPER.bind_ip + ":35120"}, "body": body}
 
@@ -95,6 +97,9 @@ def response_transcript():
             event["keys"]["peer"] = LOCAL.tcp
             body.update(flow="kad_firewall_tcp_ack" if send else "kad_tcp_firewall_ack")
     rows[0]["body"]["decodedHex"] = (REQUEST[:-1] + b"\x01").hex()
+    ack = rows[4]["body"]
+    del ack["payloadHex"], ack["payloadLen"]
+    ack.update(attemptedLen=6, writtenLen=6)
     return rows
 
 
@@ -113,6 +118,11 @@ def test_rust_replies_to_a_verified_request_on_the_advertised_native_port():
     (3, "flow", "listener"),
     (3, "payloadHex", HELPER.user_hash.hex()),
     (4, "flow", "download"),
+    (4, "clearFrameHex", "c501000000a7"),
+    (4, "clearFrameLen", 7),
+    (4, "writtenLen", 5),
+    (4, "rawLen", 0),
+    (4, "payloadLen", 1),
 ])
 def test_rust_helper_requires_the_right_direction_and_key(index, key, value):
     rows = response_transcript()
