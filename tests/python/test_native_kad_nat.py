@@ -39,6 +39,41 @@ def test_linux_pair_defers_desktop_imports_for_each_swarm(tmp_path, monkeypatch)
 
 
 
+@pytest.mark.parametrize(("suffix", "flag"), [("quic", 0x40), ("utp", 0x80)])
+def test_single_transport_must_be_declared_by_both_external_endpoints(suffix, flag):
+    fixture = guest.Pair({"case": f"buddy-nat-{suffix}"}, None, None, None, None)
+    assert not fixture.restricted
+    assert fixture.transport(flag | 0x21, flag | 0x01) == suffix
+    for invalid in (0, 0xC0, 0xC0 ^ flag):
+        with pytest.raises(ValueError, match="transport"):
+            fixture.transport(invalid | 0x21, flag | 0x01)
+        with pytest.raises(ValueError, match="transport"):
+            fixture.transport(flag | 0x21, invalid | 0x01)
+    stock = guest.Pair({"case": "buddy-nat"}, None, None, None, None)
+    assert stock.transport(0xE1, 0xC1) is None
+    with pytest.raises(ValueError, match="transport"):
+        stock.transport(flag, flag)
+
+
+@pytest.mark.parametrize(("suffix", "expected"), [
+    ("", None), ("-restricted", None), ("-quic", "quic"), ("-utp", "utp"),
+])
+def test_native_case_selects_exactly_its_verified_pair(monkeypatch, tmp_path, suffix, expected):
+    from emule_test_harness import rust_client
+
+    monkeypatch.setattr(guest, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(rust_client, "verified_runtime_stage", lambda *args, **kwargs: {})
+    dtt = SimpleNamespace(resolve_amule_client=Mock(return_value=SimpleNamespace(available=False, reason="test")),
+                          get_workspace_output_root=lambda: tmp_path)
+    args = SimpleNamespace(native_firewall_case="buddy-nat" + suffix, amule_revision="b" * 40)
+    paths = SimpleNamespace(workspace_root=tmp_path)
+    with pytest.raises(RuntimeError, match="current Linux aMule"):
+        guest.observe(dtt=dtt, paths=paths, args=args, rust_repo=tmp_path)
+    dtt.resolve_amule_client.assert_called_once_with(
+        tmp_path, expected_revision=args.amule_revision, linux_reader=True, linux_only_transport=expected,
+    )
+
+
 def counters(**values):
     return {
         name: {"bytes": values.get(name, 0), "packets": (values.get(name, 0) + 499) // 500}

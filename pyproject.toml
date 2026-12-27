@@ -167,6 +167,7 @@ testpaths = [
 ]
 "emule_test_harness/multi_client.py" = [
     "test_native_kad_interop.py",
+    "test_native_kad_nat.py",
     "test_native_kad_rendezvous.py",
 ]
 "emule_test_harness/nat_lease_campaign.py" = [

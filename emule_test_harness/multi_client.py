@@ -387,6 +387,7 @@ def resolve_amule_client(
     expected_revision: str | None = None,
     require_gui: bool = False,
     linux_reader: bool = False,
+    linux_only_transport: str | None = None,
 ) -> ClientAvailability:
     """Admits current aMule executables only when their build receipt verifies."""
 
@@ -396,7 +397,12 @@ def resolve_amule_client(
     if linux_reader and (require_gui or executable_override or control_override or not expected_revision):
         raise ValueError("The Linux reader requires an explicit official pin and both staged executables")
     target = AMULE_LINUX_TARGET if linux_reader else AMULE_BUILD_TARGET
-    staged_bin = stage_root / "tools" / ("amule-linux" if linux_reader else "amule") / "bin"
+    stage_dir = stage_root / "tools" / ("amule-linux" if linux_reader else "amule")
+    if linux_only_transport is not None:
+        if not linux_reader or linux_only_transport not in ("quic", "utp"):
+            raise ValueError("Transport selection requires a supported Linux aMule build")
+        stage_dir /= f"{linux_only_transport}-only"
+    staged_bin = stage_dir / "bin"
     daemon_name, control_name = ("amuled", "amulecmd") if linux_reader else ("amuled.exe", "amulecmd.exe")
     receipt_path = staged_bin / "amule-build.json"
     executable = Path(executable_override).resolve() if executable_override else staged_bin / daemon_name
@@ -408,6 +414,8 @@ def resolve_amule_client(
             raise ValueError("aMule build receipt must be a JSON object")
         if receipt.get("schema") != AMULE_BUILD_SCHEMA or receipt.get("target") != target:
             raise ValueError("aMule build receipt has an unsupported schema or target")
+        if receipt.get("singleTransport") != linux_only_transport:
+            raise ValueError("aMule transport selection disagrees with the staged build")
         if receipt.get("source_url") != AMULE_SOURCE_URL:
             raise ValueError("aMule build receipt must identify official amule-org/amule")
         if _git_repo_value(root, "config", "--local", "--get", "remote.origin.url") != AMULE_SOURCE_URL:

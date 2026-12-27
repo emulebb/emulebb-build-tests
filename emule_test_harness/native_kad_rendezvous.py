@@ -222,6 +222,8 @@ def signal_proof(rows, *, target: NativeKadPeer, reader: NativeKadPeer, digest: 
                 raise ValueError("Mismatched rendezvous request")
             udp_modes.append(body["obfuscated"])
             requests.append((row["seq"], raw[16:66]))
+    if len({raw[33] & 0xC0 for _, raw in requests}) > 1:
+        raise ValueError("Native transport declaration changed across requests")
     if not writes or len(requests) != len(writes) or any(
         not hello < recv < send or before != after
         for (recv, before), (send, after) in zip(requests, writes)
@@ -458,6 +460,10 @@ def observe(*, dtt, paths, args, lab, relay: NativeKadPeer, base: str, pid: int,
         )
         if not report["signal"]["requesterOptions"] & report["offer"]["servedOptions"] & 0xC0:
             raise ValueError("No common external transport declaration")
+        if pair:
+            report["singleTransport"] = pair.transport(
+                report["signal"]["requesterOptions"], report["offer"]["servedOptions"],
+            )
         report["matchedIndexes"] = sum(i.returned.is_set() for i in indexes)
         last = serving(base, key, 1)
         if not last or not report["matchedIndexes"] or last["admitted"] != 2:

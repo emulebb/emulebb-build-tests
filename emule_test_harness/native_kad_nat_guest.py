@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET_TRIPLE = "x86_64-unknown-linux-gnu"
-CASES = ("buddy-nat", "buddy-nat-restricted")
+CASES = ("buddy-nat", "buddy-nat-restricted", "buddy-nat-quic", "buddy-nat-utp")
+ONLY = {"buddy-nat-quic": "quic", "buddy-nat-utp": "utp"}
 RECEIPT = "nat-observations.json"
 
 
@@ -37,6 +38,7 @@ def observe(*, dtt, paths, args, rust_repo: Path) -> dict:
     )
     oracle = dtt.resolve_amule_client(
         paths.workspace_root, expected_revision=args.amule_revision, linux_reader=True,
+        linux_only_transport=ONLY.get(args.native_firewall_case),
     )
     if not oracle.available or not oracle.build_receipt or not oracle.control_executable or not oracle.executable:
         raise RuntimeError(f"Missing current Linux aMule and control: {oracle.reason}")
@@ -96,6 +98,14 @@ class Pair:
     @property
     def restricted(self) -> bool:
         return self.config["case"] == CASES[1]
+
+    def transport(self, requester: int, served: int) -> str | None:
+        """Require the two wire declarations independently of the build receipt."""
+        selected = ONLY.get(self.config["case"])
+        mask = {"quic": 0x40, "utp": 0x80, None: 0xC0}[selected]
+        if requester & 0xC0 != mask or served & 0xC0 != mask:
+            raise ValueError("Unexpected native aMule transport declarations")
+        return selected
 
     def counters(self) -> list[dict]:
         return [self.target.counters(), self.reader.counters()]
@@ -157,6 +167,7 @@ def _clients(owned: ExitStack, config: dict, parent: tuple[str, ...]) -> Pair:
     amule = binaries["amuled"].parent
     receipt = json.loads((amule / "amule-build.json").read_text(encoding="utf-8"))
     if (receipt["revision"] != config["amule"] or receipt["target"] != multi_client.AMULE_LINUX_TARGET
+            or receipt.get("singleTransport") != ONLY.get(config["case"])
             or receipt["source_url"] != multi_client.AMULE_SOURCE_URL or binaries["amulecmd"].parent != amule
             or any(receipt["binaries"][name] != config["sha256"][name] for name in ("amuled", "amulecmd"))):
         raise ValueError("Linux profile and official build receipt disagree")
