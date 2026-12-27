@@ -245,10 +245,15 @@ def smoke_schema_149_upgrade(adb, identity, output):
         candidate = Path(directory) / RUST_PROFILE_METADATA_FILE
         _snapshot_profile_database(adb, PROFILE_DATABASE, candidate)
         with closing(sqlite3.connect(candidate)) as database:
-            if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (152,):
+            if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (153,):
                 raise RuntimeError("Refresh the Android schema fixture for the selected build")
             database.execute("PRAGMA journal_mode=DELETE")
             database.executescript(
+                "DROP INDEX download_job_sources_kad_idx;"
+                "DROP INDEX download_job_sources_identity_idx;"
+                "ALTER TABLE download_job_sources DROP COLUMN kad_low_id;"
+                "CREATE UNIQUE INDEX download_job_sources_identity_idx "
+                "ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL;"
                 "DROP TABLE profile_compatibility;"
                 "UPDATE metadata_schema SET schema_version=149;"
             )
@@ -270,13 +275,13 @@ def smoke_schema_149_upgrade(adb, identity, output):
         raise RuntimeError("Android Start did not apply the requested listener after upgrading")
     with tempfile.TemporaryDirectory(prefix="android-upgrade-proof-", dir=output) as directory:
         for filename, expected in ((f"{backups[0]}/{RUST_PROFILE_METADATA_FILE}", 149),
-                                   (PROFILE_DATABASE, 152)):
+                                   (PROFILE_DATABASE, 153)):
             snapshot = Path(directory) / f"schema-{expected}.sqlite"
             _snapshot_profile_database(adb, filename, snapshot)
             with closing(sqlite3.connect(snapshot)) as database:
                 if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (expected,):
                     raise RuntimeError("Android source backup or destination had the wrong schema")
-    return {"sourceSchema": 149, "targetSchema": 152,
+    return {"sourceSchema": 149, "targetSchema": 153,
             "sourceBootstrapPreserved": True, "newBootstrapApplied": True}
 
 
