@@ -1074,21 +1074,36 @@ def test_workstream_contract_requires_both_pins_and_the_overlap_guest(tmp_path, 
     provider = "0" * 64 if fault == "provider" else subject.hashlib.sha256(current.read_bytes()).hexdigest()
     monkeypatch.setattr(subject.rust_openapi_responses, "OPENAPI_CONTRACT_PATH", original)
 
-    def ready(*args, **kwargs):
-        raise StopIteration("fixture reached")
+    def request(method, path, *args, **kwargs):
+        if path == "/settings":
+            timeout = subject.armv7_resource_admission.OVERLAP_PEER_ALLOWANCE_SECONDS
+            return {"effective": {"network": {"connections": {"connectTimeoutSeconds": timeout}}}}
+        if path == "/snapshot":
+            return {"downloads": {"completed": 980, "unfinished": 20}}
+        if path == "/stats":
+            return {"downloadCount": 1000}
+        assert path == "/library/roots" and method == "POST"
+        raise StopIteration("library reached")
 
-    monkeypatch.setattr(subject, "prepare_fixture", ready)
+    client = SimpleNamespace(request=request, samples=[], errors=[], startup_seconds=1)
+    monkeypatch.setattr(subject, "prepare_fixture", lambda *args, **kwargs: {})
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 12345)
+    monkeypatch.setattr(subject, "start_daemon", lambda *args, **kwargs: (None, client, None))
+    monkeypatch.setattr(subject, "stop_daemon", lambda *_: {})
     result = {"gate": True}
     with pytest.raises(RuntimeError if fault else StopIteration,
-                       match="OpenAPI pin" if fault else "fixture reached"):
+                       match="OpenAPI pin" if fault else "library reached"):
         subject.run_low_resource_campaign(
-            SimpleNamespace(rust_repo=tmp_path), None, "regression-256",
-            {"libraryFiles": 1, "retainedJobs": 1, "incompleteJobs": 1}, result,
+            SimpleNamespace(rust_repo=tmp_path, runs_root=tmp_path, fixture_root=tmp_path), None, "regression-256",
+            {"libraryFiles": 1000, "retainedJobs": 1000, "incompleteJobs": 20, "observationSeconds": 1800}, result,
             guest_fixture_target=None if fault == "scope" else {}, catalog_overlap=fault != "mode",
             workstream_contract=(current, provider),
         )
     if not fault:
         assert result["workstreamOpenApiSha256"] == provider
+        assert result["retainedDownloadFixture"] == {
+            "ok": True, "total": 1000, "completed": 980, "unfinished": 20, "started": 0,
+        }
 
 
 def test_low_disk_gate_refuses_unpinned_openapi_before_fixture(tmp_path, monkeypatch):

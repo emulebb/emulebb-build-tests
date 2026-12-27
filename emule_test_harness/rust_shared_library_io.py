@@ -5567,11 +5567,11 @@ def run_low_resource_campaign(
         # A pre-merge ARMv7 run also pins the clean Tooling companion.
         # Exercise its active wire contract without altering the source pin.
         if workstream_contract is not None:
-            contract, expected = workstream_contract
+            contract, provider_sha256 = workstream_contract
             if (guest_fixture_target is None or not catalog_overlap
-                    or hashlib.sha256(contract.read_bytes()).hexdigest() != expected):
+                    or hashlib.sha256(contract.read_bytes()).hexdigest() != provider_sha256):
                 raise RuntimeError("The local ARMv7 overlap requires its exact workstream OpenAPI pin")
-            result["workstreamOpenApiSha256"] = expected
+            result["workstreamOpenApiSha256"] = provider_sha256
         openapi = rust_openapi_responses.load_openapi_document(contract)
         disk_contract = (openapi, _low_disk_rest_requests(openapi, low_disk_root / "incoming"))
 
