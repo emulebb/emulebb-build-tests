@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -17,12 +18,28 @@ from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _archive
 from .portable_guest_replay import Input, _pinned_document, _readonly_image
+from .portable_initramfs_media import GIT_SHA, SHA256
 from .rust_local_ed2k import file_sha256
 from .vm_lab_inventory import load_inventory, run_directory, workload_volume
 
 SCHEMA = "emulebb.armv7-local-inputs/1"
 MEDIA = ("staged-packages", "signed-boot", "kernel", "storage-kernel", "smoke-dependencies", "local-profile-base")
 TOOLS = ("qemu", "qemu-img")
+
+
+def source_contract(rust: Path, tooling: Path, report: Path) -> tuple[str, Input]:
+    """The guest verifies the Rust tree's OpenAPI digest, even on an advancing Tooling branch."""
+    pins = json.loads((rust / "tools/ci-toolchain.json").read_bytes())
+    revision = pins["inputs"]["emulebb-tooling"]
+    digest = pins["openapi_sha256"]
+    if not re.fullmatch(GIT_SHA, revision) or not re.fullmatch(SHA256, digest):
+        raise ValueError("Expected an immutable Tooling revision and OpenAPI digest")
+    contract = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+    dest = report / Path(contract).name
+    with dest.open("xb") as output:
+        subprocess.run(["git", "cat-file", "blob", f"{revision}:{contract}"],
+                       cwd=tooling, stdout=output, check=True)
+    return revision, Input.read([str(dest), digest])
 
 
 def select(document: dict, *, output: Path, volume: Path) -> dict[str, Input]:
@@ -89,8 +106,8 @@ def main() -> None:
     print(f"ARMv7 local evidence: {report}", flush=True)
     locks = args.builder / "emule_workspace/release_assets/linux-ports"
     sources = {"lock": locks / "armv7-rootfs-package-lock.json",
-               "smoke-dependency-lock": locks / "armv7-smoke-dependency-lock.json",
-               "contract": args.tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"}
+               "smoke-dependency-lock": locks / "armv7-smoke-dependency-lock.json"}
+    contract_revision, pins["contract"] = source_contract(args.rust, args.tooling, report)
     for name, path in sources.items():
         dest = report / path.name
         shutil.copyfile(path, dest)
@@ -124,6 +141,7 @@ def main() -> None:
     invoke("portable_guest_replay", [*arguments, "--preflight"])
     (report / "preflight.json").write_text(json.dumps({
         "inputsSha256": inputs.digest, "mediaSha256": media.digest, "status": "verified",
+        "openApiSha256": pins["contract"].digest, "openApiToolingRevision": contract_revision,
         "mode": OVERLAP_REGRESSION_MODE, "publicationEligible": False,
     }, indent=2) + "\n", encoding="utf-8")
     if args.preflight:

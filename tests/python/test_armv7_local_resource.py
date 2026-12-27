@@ -48,6 +48,27 @@ def test_verify_every_local_pin_and_require_a_pristine_base(tmp_path, fault):
         select()
 
 
+def contract_input(monkeypatch, root, revision="a" * 40, content=b"contract bytes"):
+    (root / "tools").mkdir()
+    (root / "tools/ci-toolchain.json").write_text(json.dumps({
+        "inputs": {"emulebb-tooling": revision}, "openapi_sha256": sha256(b"contract bytes").hexdigest(),
+    }))
+
+    def cat_file(command, *, cwd, stdout, check):
+        expected = "a" * 40 + ":docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+        assert command == ["git", "cat-file", "blob", expected] and cwd == root and check
+        stdout.write(content)
+
+    monkeypatch.setattr(campaign.subprocess, "run", cat_file)
+
+
+@pytest.mark.parametrize("fault", ["moved", "hash"])
+def test_refuse_a_floating_ref_or_mismatched_contract(monkeypatch, tmp_path, fault):
+    contract_input(monkeypatch, tmp_path, "main" if fault == "moved" else "a" * 40, b"wrong revision")
+    with pytest.raises(ValueError, match="immutable|SHA-256"):
+        campaign.source_contract(tmp_path, tmp_path, tmp_path)
+
+
 @pytest.mark.parametrize("preflight", [True, False])
 def test_prepare_replay_reuses_the_guest_proof_and_lease(monkeypatch, tmp_path, preflight):
     from contextlib import nullcontext
@@ -60,6 +81,7 @@ def test_prepare_replay_reuses_the_guest_proof_and_lease(monkeypatch, tmp_path, 
                  "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"):
         (base / path).parent.mkdir(parents=True, exist_ok=True)
         (base / path).write_bytes(b"pinned")
+    contract_input(monkeypatch, base)
     inputs, package = output / "pins.json", output / "package"
     inputs.write_text(json.dumps(document))
     package.write_bytes(b"abc")
@@ -78,6 +100,7 @@ def test_prepare_replay_reuses_the_guest_proof_and_lease(monkeypatch, tmp_path, 
         if module == "armv7_package_media":
             assert field("mode") == "regression-256-overlap"
             assert field("local-profile-base") == str(volume / "local-profile-base")
+            assert Path(field("contract")).read_bytes() == b"contract bytes"
             assert Path(field("output")).parent == volume / "emulebb-lab/runs/armv7-trial"
             Path(field("receipt")).write_text(json.dumps({"initramfsSha256": "e" * 64}))
         else:
@@ -108,6 +131,9 @@ def test_prepare_replay_reuses_the_guest_proof_and_lease(monkeypatch, tmp_path, 
         *(["--preflight"] if preflight else [])])
     campaign.main()
     assert leases == [True, False]
+    precheck = json.loads((report / "preflight.json").read_bytes())
+    assert precheck["openApiToolingRevision"] == "a" * 40
+    assert precheck["openApiSha256"] == sha256(b"contract bytes").hexdigest()
     expected = [("armv7_package_media", False), ("portable_guest_replay", True)]
     if not preflight:
         expected.append(("portable_guest_replay", False))
