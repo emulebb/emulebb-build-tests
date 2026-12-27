@@ -189,7 +189,8 @@ def observe_smart_id_assignments(
         or any(not address.is_private or address.is_unspecified for address in addresses)
     ):
         raise ValueError("Smart ID witness needs distinct listeners on one private IPv4 address")
-    deadline = time.monotonic() + timeout_seconds
+    started = time.monotonic()
+    deadline = started + timeout_seconds
     transcript = [] if transcript is None else transcript
     share_hex = expected_shared_hash.hex()
     pending = list(listeners)
@@ -223,6 +224,9 @@ def observe_smart_id_assignments(
                 "loginUserHash": login["user_hash"],
                 "assignedId": struct.unpack_from("<I", assignment, 6)[0],
                 "assignmentFrameHex": assignment.hex(),
+                # Time to the next assignment includes the next validated
+                # LOGINREQUEST, unlike the time to EOF on this socket.
+                "assignmentOffsetSeconds": sent_at - started,
                 "expectedAcceptance": should_accept,
             }
             transcript.append(receipt)

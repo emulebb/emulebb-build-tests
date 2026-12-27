@@ -90,6 +90,10 @@ def test_smart_id_requires_seed_offer_zero_retries_and_final_offer(identity, low
     assert [row["assignedId"] for row in report] == expected
     assert [row["socketClosedWithoutOffer"] for row in report] == [False, *([True] * len(low_ids)), False]
     assert [row["offerFrameHex"] for row in report] == [OFFER.hex(), *([None] * len(low_ids)), OFFER.hex()]
+    assert report[0]["assignmentOffsetSeconds"] >= 0
+    for previous, following in zip(report[:-1], report[1:], strict=True):
+        end = previous["assignmentOffsetSeconds"] + previous["observationSeconds"]
+        assert following["assignmentOffsetSeconds"] >= end
     for listener, assigned_id, row in zip(listeners, expected, report, strict=True):
         assert listener.closed
         assert row["serverEndpoint"] == f"{listener.endpoint[0]}:{listener.endpoint[1]}"
