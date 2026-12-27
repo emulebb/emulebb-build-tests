@@ -4423,7 +4423,10 @@ def observe_native_smart_id(
     if not native.available or native.executable is None:
         raise RuntimeError(f"Could not resolve the native Smart ID oracle: {native.reason}")
     identity = native.identity.key
-    assignments = native_server_login.smart_id_assignments(identity)
+    # Keep the ordinary aMule retry comparison independent of the
+    # unresolved native zero-ID disconnect under #454.
+    check_zero = identity == "stock_emule"
+    assignments = native_server_login.smart_id_assignments(identity, pending_zero=check_zero)
     root = paths.source_artifacts_dir / NATIVE_SMART_ID
     share = root / "share" / "smart-id-offer.bin"
     sha256 = write_fixture_file(share, 4097)
@@ -4450,6 +4453,8 @@ def observe_native_smart_id(
     evidence = {
         "schema": "emulebb.native-smart-id/1",
         "nativeOracle": native.as_report(),
+        "pendingZero": check_zero,
+        "establishedZero": check_zero,
         "executableSha256": file_sha256(native.executable),
         "sourceBuildReceiptVerified": identity == "amule" and native.build_receipt is not None,
         "bindAddress": bind_address,
@@ -4479,7 +4484,7 @@ def observe_native_smart_id(
         native_server_login.observe_smart_id_assignments(
             listeners, identity=identity, expected_user_hash=expected_user_hash,
             expected_shared_hash=bytes.fromhex(ed2k_hash), expected_shared_size=size,
-            check_established=True, follow_native_order=True,
+            pending_zero=check_zero, check_established=check_zero, follow_native_order=True,
             timeout_seconds=args.server_connect_timeout_seconds, transcript=transcript,
             amule_resets=amule_resets,
         )

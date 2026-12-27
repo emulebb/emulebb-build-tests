@@ -77,12 +77,14 @@ def send_assignment(
     return identity, frame
 
 
-def smart_id_assignments(identity: str) -> tuple[int | None, ...]:
-    """Return the seeded HighID, zero, and expected LowID attempts for an oracle."""
+def smart_id_assignments(identity: str, *, pending_zero: bool = True) -> tuple[int | None, ...]:
+    """Start with a HighID, then consume the client's full armed budget before its final LowID."""
     if identity not in ("stock_emule", "amule"):
         raise ValueError("Smart ID witness requires stock eMule or official aMule")
     # Stock and aMule exhaust different armed budgets. Zero consumes one slot.
-    return (None, 0, 1, 2) if identity == "stock_emule" else (None, 0, 1, 2, 3)
+    count = 3 if identity == "stock_emule" else 4
+    first = 0 if pending_zero else 1
+    return (None, *range(first, first + count))
 
 
 def confirm_amule_resets(log: Path, resets: list[tuple[str, int]]) -> None:
@@ -99,7 +101,6 @@ def confirm_amule_resets(log: Path, resets: list[tuple[str, int]]) -> None:
         suffix = f"({endpoint}) {reason}"
         if sum(line.endswith(suffix) for line in lines) != 1:
             raise wire.Ed2kWireError(f"Unconfirmed aMule disconnect from {endpoint} after ID {assigned_id}")
-
 
 
 def observe_established_zero(
@@ -162,7 +163,7 @@ def observe_smart_id_assignments(
     listeners: Sequence[socket.socket], *, identity: str, expected_user_hash: bytes,
     expected_shared_hash: bytes, timeout_seconds: float, expected_shared_size: int | None = None,
     transcript: list[dict[str, object]] | None = None,
-    check_established: bool = False, follow_native_order: bool = False,
+    pending_zero: bool = True, check_established: bool = False, follow_native_order: bool = False,
     amule_resets: list[tuple[str, int]] | None = None,
 ) -> list[dict[str, object]]:
     """Drive an expected Smart ID sequence over prebound fixture listeners.
@@ -175,7 +176,7 @@ def observe_smart_id_assignments(
     deadline. The native aMule runner also checks any frame-boundary
     resets against its private log. A fixture timeout always fails.
     """
-    assignments = smart_id_assignments(identity)
+    assignments = smart_id_assignments(identity, pending_zero=pending_zero)
     if len(expected_user_hash) != 16 or len(expected_shared_hash) != 16:
         raise ValueError("Smart ID witness requires 16-byte login and shared file hashes")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:

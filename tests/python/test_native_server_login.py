@@ -170,6 +170,17 @@ def test_established_zero_requires_a_clean_disconnect_from_amule():
         fixture.observe_established_zero(ScriptedStream(OFFER[:-1]), **args)
 
 
+def test_smart_id_can_isolate_the_ordinary_amule_retry_budget():
+    listeners = [ScriptedListener(i, LOGIN + (OFFER if i in (0, 4) else b"")) for i in range(5)]
+    report = fixture.observe_smart_id_assignments(
+        listeners, identity="amule", expected_user_hash=USER_HASH, expected_shared_hash=SHARED_HASH,
+        timeout_seconds=1, pending_zero=False,
+    )
+    assert [row["assignedId"] for row in report] == [0x0100007F, 1, 2, 3, 4]
+    assert [row["socketClosedWithoutOffer"] for row in report] == [False, True, True, True, False]
+    assert all("established" not in row for row in report)
+
+
 class ResetStream(ScriptedStream):
     def recv(self, size):
         if self.data:
@@ -208,7 +219,6 @@ def test_reset_cannot_hide_truncation_or_replace_clean_eof_by_default(prefix):
             on_reset=(lambda: resets.append(True)) if prefix else None,
         )
     assert not resets
-
 
 
 def test_smart_id_follows_serial_logins_after_native_shuffle(monkeypatch):

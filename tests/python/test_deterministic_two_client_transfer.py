@@ -220,7 +220,7 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
     def stop_amule(app, command, **kwargs):
         assert command == control
         (config["config_dir"] / "logfile").write_text(
-            f"Server ({bind}:42001) rejected our login (no client ID assigned). Disconnecting.\n",
+            f"Connection attempt to smart-id-2 ({bind}:42001) timed out.\n",
             encoding="utf-8",
         )
         calls.append("stop amule")
@@ -233,16 +233,17 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
         assert [listener.endpoint for listener in owned] == [(bind, 42000 + i) for i in range(attempt_count)]
         assert inputs["identity"] == identity
         assert inputs["expected_user_hash"] == module.native_network_user_hash(config["config_dir"], identity)
-        assert inputs["check_established"] is True
+        assert inputs["pending_zero"] is (identity == "stock_emule")
+        assert inputs["check_established"] is (identity == "stock_emule")
         assert inputs["follow_native_order"] is True
         assert inputs["expected_shared_size"] == 4097
         _, digest, _ = file_digests(tmp_path / module.NATIVE_SMART_ID / "share" / "smart-id-offer.bin")
         assert inputs["expected_shared_hash"].hex() == digest
         if identity == "amule":
-            inputs["amule_resets"].append((f"{bind}:42001", 0))
+            inputs["amule_resets"].append((f"{bind}:42001", 1))
         else:
             assert inputs["amule_resets"] is None
-        inputs["transcript"].append({"assignedId": 0})
+        inputs["transcript"].append({"assignedId": 1})
 
     monkeypatch.setattr(native_server_login, "observe_smart_id_assignments", observe)
     results = {}
@@ -256,9 +257,11 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
     assert evidence["sourceBuildReceiptVerified"] == (identity == "amule")
     assert evidence["executableSha256"] == module.file_sha256(executable)
     assert evidence["cleanup"]["ok"] is True
-    assert evidence["attempts"] == [{"assignedId": 0}]
+    assert evidence["attempts"] == [{"assignedId": 1}]
+    assert evidence["pendingZero"] is (identity == "stock_emule")
+    assert evidence["establishedZero"] is (identity == "stock_emule")
     if identity == "amule":
-        assert evidence["confirmedResets"] == [{"serverEndpoint": f"{bind}:42001", "assignedId": 0}]
+        assert evidence["confirmedResets"] == [{"serverEndpoint": f"{bind}:42001", "assignedId": 1}]
     server_met = config["config_dir"] / "server.met"
     assert evidence["serverMetSha256"] == module.file_sha256(server_met)
     actual_entries = module.mfc_profile_import.parse_server_met(server_met)
