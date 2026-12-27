@@ -636,6 +636,62 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
     assert evidence["receiverProcess"]["sampleCount"] == 2
 
 
+@pytest.mark.parametrize("fault", [None, "drain-only", "write", "malformed", "missing", "forced"])
+def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, monkeypatch, fault):
+    results = []
+    stopped = False
+    paths = SimpleNamespace(runs_root=tmp_path, reports_root=tmp_path)
+    delta = (
+        b"Kad publish cache database work operation=delta changes=3 charged_bytes=900 "
+        b"database_elapsed_us=125 succeeded=true\n"
+    )
+
+    def start(paths, profile, log, port, **kwargs):
+        assert kwargs["coupled_kad"] and kwargs["p2p_bind_ip"] == "127.0.0.1"
+        assert kwargs["retained_downloads"] == 100_000
+        log.write_bytes(b"")
+        return log, object(), SimpleNamespace(summary=lambda: {"sampleCount": 2})
+
+    def run(**kwargs):
+        assert kwargs["poll_upload_lists"] and not kwargs["require_hashing_overlap"]
+        assert isinstance(kwargs["kad_publications"], subject.CoupledKadPublications)
+        kwargs["receiver_log_path"].write_bytes(b"" if fault == "drain-only" else delta)
+
+    def stop(log, client):
+        nonlocal stopped
+        with log.open("ab") as stream:
+            if fault == "write":
+                stream.write(delta.replace(b"true", b"false"))
+            elif fault == "malformed":
+                stream.write(delta.split(b"changes")[0] + b"\n")
+            else:
+                stream.write(delta)
+        stopped = True
+        return {"exitCode": 0, "method": "forcedFallback" if fault == "forced" else "rest"}
+
+    def persisted(self, database):
+        assert stopped and database.name == subject.rust_metadata.RUST_PROFILE_METADATA_FILE
+        if fault == "missing":
+            raise RuntimeError("missing ACKed target")
+        return {"ok": True}
+
+    monkeypatch.setattr(subject, "start_daemon", start)
+    monkeypatch.setattr(subject, "run_coupled_reload", run)
+    monkeypatch.setattr(subject, "stop_daemon", stop)
+    monkeypatch.setattr(subject.CoupledKadPublications, "verify_persisted", persisted)
+    monkeypatch.setattr(subject.diagnostic_logs, "summarize_download_preparation", lambda *_: {})
+    monkeypatch.setattr(subject, "write_json", lambda _, report: results.append(report))
+    if fault:
+        with pytest.raises(RuntimeError, match="database work|ACKed target|stop gracefully"):
+            subject.run_mixed_transfer(paths)
+        assert results[0]["status"] == "failed"
+    else:
+        subject.run_mixed_transfer(paths)
+        assert results[0]["status"] == "passed" and results[0]["kadPersisted"]["ok"]
+        for phase in ("steadyState", "shutdownDrain"):
+            assert results[0]["kadDatabaseWork"][phase]["operations"]["delta"]["changes"] == 3
+
+
 @pytest.mark.parametrize("admission_fails", [False, True])
 def test_coupled_watcher_requires_durable_admission_and_cleans_up(
     tmp_path, monkeypatch, admission_fails,

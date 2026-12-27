@@ -275,6 +275,11 @@ testpaths = [
     "test_nat_lease_campaign.py",
     "test_rust_rest_openapi_ci.py",
 ]
+"emule_test_harness/rust_shared_library_io.py" = [
+    "test_profile_import_job.py",
+    "test_rust_library_heap_profile.py",
+    "test_smoke_rust_release_package.py",
+]
 "emule_test_harness/rust_upload_soak.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_emulebb_rust_emulebb_cross_client.py",

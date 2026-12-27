@@ -1969,15 +1969,27 @@ def run_coupled_reload(
     return changed
 
 
+def kad_database_work_observed(work: dict) -> bool:
+    """Require successful work before shutdown and unambiguous evidence on both sides."""
+    return (
+        any(row["succeeded"] > 0 for row in work["steadyState"]["operations"].values())
+        and all(
+            phase["parseFailures"] == 0
+            and all(row["failed"] == 0 for row in phase["operations"].values())
+            for phase in work.values()
+        )
+    )
+
+
 def run_coupled_preflight(
     paths: HarnessPaths, run_root: Path, evidence: dict[str, object], *,
     poll_upload_lists: bool = False, prove_kad: bool = False,
 ) -> None:
     """Prove native wiring and strict overlap rejection before preparing the library.
 
-    The receiver has the full retained-job cohort but no populated library. A
-    verified transfer, removal and restored baseline must reach the explicit
-    missing-overlap failure; any earlier failure remains fatal.
+    The receiver has the full retained-job cohort but no populated library.
+    Only the negative control must reach the missing-overlap failure. The
+    host transfer instead checks upload polling and durable Kad writes.
     """
     run_root.mkdir(parents=True)
     profile = run_root / "receiver-profile"
@@ -1986,9 +1998,11 @@ def run_coupled_preflight(
     evidence.update(status="running", **{transfer_key: {}})
     kad_publications = CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT)) if prove_kad else None
     kad_options = {"coupled_kad": True, "trace_source_preparation": True} if prove_kad else {}
+    receiver_log = run_root / "receiver.log"
+    shutdown_offset = None
     try:
         process, client, sampler = start_daemon(
-            paths, profile, run_root / "receiver.log", choose_loopback_port(),
+            paths, profile, receiver_log, choose_loopback_port(),
             retained_downloads=RETAINED_DOWNLOAD_EXPECTED["downloadJobs"], p2p_bind_ip=COUPLED_P2P_IP,
             **kad_options,
         )
@@ -1998,7 +2012,7 @@ def run_coupled_preflight(
                 client=client, process=process, sampler=sampler, evidence=evidence[transfer_key],
                 poll_upload_lists=poll_upload_lists, require_hashing_overlap=not poll_upload_lists,
                 kad_publications=kad_publications,
-                receiver_log_path=run_root / "receiver.log",
+                receiver_log_path=receiver_log,
                 reload_args={"label": "emptyLibraryPreflight", "disk_counter_key": None,
                              "expected_scanned": 0, "timeout_seconds": 600, "poll_seconds": 0.5},
             )
@@ -2009,7 +2023,9 @@ def run_coupled_preflight(
         else:
             if not poll_upload_lists:
                 raise RuntimeError("empty-library preflight unexpectedly qualified hashing overlap")
-        evidence["status"] = "passed"
+        if poll_upload_lists and prove_kad:
+            # Split measured writes from the final drain without a second reader on the live DB.
+            shutdown_offset = receiver_log.stat().st_size
     except BaseException:
         evidence["status"] = "failed"
         raise
@@ -2024,27 +2040,33 @@ def run_coupled_preflight(
                 )
             except (OSError, ValueError) as error:
                 evidence["sourcePreparation"] = {"errorType": type(error).__name__}
-    if evidence["receiverShutdown"].get("exitCode") != 0:
+    shutdown = evidence["receiverShutdown"]
+    if shutdown.get("exitCode") != 0 or (poll_upload_lists and shutdown.get("method") != "rest"):
         evidence["status"] = "failed"
         raise RuntimeError("coupled preflight receiver did not stop gracefully")
     if kad_publications is not None:
         try:
+            if shutdown_offset is not None:
+                work = evidence["kadDatabaseWork"] = summarize_database_work(receiver_log, shutdown_offset)
+                if not kad_database_work_observed(work):
+                    raise RuntimeError("Missing or unsuccessful steady-state Kad database work")
             evidence["kadPersisted"] = kad_publications.verify_persisted(
                 profile / rust_metadata.RUST_PROFILE_METADATA_FILE
             )
         except Exception:
             evidence["status"] = "failed"
             raise
+    evidence["status"] = "passed"
 
 
 def run_mixed_transfer(paths: HarnessPaths) -> Path:
-    """Retain host transfer and upload-polling evidence without a library scale claim."""
+    """Exercise transfer, queue polling and loopback Kad without a library scale claim."""
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     report_path = paths.reports_root / f"rust-mixed-transfer-{run_id}.json"
     evidence: dict[str, object] = {"schema": "emulebb.rust-mixed-transfer.v1", "runId": run_id}
     try:
         run_coupled_preflight(paths, paths.runs_root / f"mixed-transfer-{run_id}", evidence,
-                              poll_upload_lists=True)
+                              poll_upload_lists=True, prove_kad=True)
     finally:
         write_json(report_path, evidence)
     return report_path
@@ -4744,7 +4766,6 @@ def run_campaign(
         if kad_publications is not None:
             coupled = report["coupledTransfer"]
             database_work = coupled["kadDatabaseWork"]
-            steady_operations = database_work["steadyState"]["operations"]
             global_checks.update(
                 kadPublicationWhileHashing=coupled["kadSamplesDuringHashing"] > 0,
                 libraryPagingWhileHashing=coupled["libraryPaging"]["duringHashing"] > 0,
@@ -4752,14 +4773,7 @@ def run_campaign(
                 kadPersistenceSurvivedRestart=(
                     coupled["kadPersisted"] == coupled["kadPersistedAfterRestart"]
                 ),
-                kadDatabaseWorkObserved=(
-                    any(row["succeeded"] > 0 for row in steady_operations.values())
-                    and all(
-                        phase["parseFailures"] == 0
-                        and all(row["failed"] == 0 for row in phase["operations"].values())
-                        for phase in database_work.values()
-                    )
-                ),
+                kadDatabaseWorkObserved=kad_database_work_observed(database_work),
             )
         report["acceptance"] = {
             "ok": all(phase_results)
@@ -6195,7 +6209,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-run-id",
         help="resume a retained run after its accepted cold-scan checkpoint",
     )
-    subparsers.add_parser("mixed-transfer", help="verify transfer progress and upload polling on the selected host")
+    subparsers.add_parser("mixed-transfer", help="verify transfer, upload polling and Kad persistence on the host")
     media_describe = subparsers.add_parser(
         "media-describe",
         help="resolve private existing media roots without scanning their contents",
