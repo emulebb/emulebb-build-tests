@@ -101,8 +101,12 @@ def test_prepare_replay_reuses_the_guest_proof_and_lease(monkeypatch, tmp_path, 
             assert field("mode") == "regression-256-overlap"
             assert field("local-profile-base") == str(volume / "local-profile-base")
             assert Path(field("contract")).read_bytes() == b"contract bytes"
+            assert Path(field("workstream-contract")).read_bytes() == b"pinned"
             assert Path(field("output")).parent == volume / "emulebb-lab/runs/armv7-trial"
-            Path(field("receipt")).write_text(json.dumps({"initramfsSha256": "e" * 64}))
+            Path(field("receipt")).write_text(json.dumps({
+                "initramfsSha256": "e" * 64, "openApiSha256": sha256(b"contract bytes").hexdigest(),
+                "members": {"workstream-openapi.yaml": sha256(b"pinned").hexdigest()},
+            }))
         else:
             assert field("local-armv7-overlap-regression-receipt") == str(report / "media.json")
             if "--preflight" not in command:
@@ -110,6 +114,7 @@ def test_prepare_replay_reuses_the_guest_proof_and_lease(monkeypatch, tmp_path, 
                 path.mkdir()
                 (path / "resource-regression.json").write_text(json.dumps({
                     "hostLifecycleVerified": True, "mediaReceiptSha256": campaign.file_sha256(report / "media.json"),
+                    "campaign": {"workstreamOpenApiSha256": sha256(b"pinned").hexdigest()},
                 }))
 
     checked = []
@@ -134,6 +139,7 @@ def test_prepare_replay_reuses_the_guest_proof_and_lease(monkeypatch, tmp_path, 
     precheck = json.loads((report / "preflight.json").read_bytes())
     assert precheck["openApiToolingRevision"] == "a" * 40
     assert precheck["openApiSha256"] == sha256(b"contract bytes").hexdigest()
+    assert precheck["workstreamOpenApiSha256"] == sha256(b"pinned").hexdigest()
     expected = [("armv7_package_media", False), ("portable_guest_replay", True)]
     if not preflight:
         expected.append(("portable_guest_replay", False))

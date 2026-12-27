@@ -93,6 +93,21 @@ def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(mo
         assert "budget/emule_test_harness/rust_cgroup_budget.py" in receipt["members"]
 
 
+@pytest.mark.parametrize("fault", ["smoke", "hosted", "artifact"])
+def test_separate_workstream_contract_cannot_substitute_in_distribution_media(tmp_path, selections, fault):
+    package, manifest, _, authority = selections
+    pin = _pin(tmp_path / "authority.json", json.dumps(authority).encode())
+    with pytest.raises(ValueError, match="local development overlap regression"):
+        media.seal_capsule(
+            mode="full-smoke" if fault != "artifact" else "regression-256-overlap",
+            output=tmp_path / "sealed.cpio", staged_packages=pin, lock=pin, signed_boot=pin, kernel=pin,
+            storage_kernel=pin, smoke_dependencies=pin, smoke_dependency_lock=pin, package=package,
+            manifest_sha=manifest.digest, source=SOURCE, harness=HARNESS, rust_git=pin, harness_git=pin,
+            contract=pin, authority=pin if fault != "smoke" else None, hosted=fault == "hosted",
+            local_profile_base=pin, workstream_contract=pin,
+        )
+
+
 @pytest.mark.parametrize(("change", "error"), [
     ({"runAttempt": "3"}, "exact hosted workflow attempt"),
     ({"repository": "emulebb/emulebb-rust"}, "exact Builder diagnostic artifact"),

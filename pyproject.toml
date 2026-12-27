@@ -67,6 +67,9 @@ testpaths = [
 "emule_test_harness/android_apk_upgrade.py" = [
     "test_android_signed_smoke.py",
 ]
+"emule_test_harness/armv7_package_media.py" = [
+    "test_armv7_local_resource.py",
+]
 "emule_test_harness/bounded_process_output.py" = [
     "test_android_emulator.py",
     "test_launch_soak.py",
@@ -304,6 +307,10 @@ testpaths = [
 ]
 "emule_test_harness/windows_x86_replay_receipt.py" = [
     "test_windows_x86_replay_media.py",
+]
+"scripts/armv7-package-guest.py" = [
+    "test_armv7_package_media.py",
+    "test_rust_shared_library_io.py",
 ]
 "scripts/deterministic-two-client-transfer.py" = [
     "test_emulebb_rust_reask_cross_client.py",

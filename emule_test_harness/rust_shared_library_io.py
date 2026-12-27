@@ -5546,6 +5546,7 @@ def low_resource_disk_recovery(
 def run_low_resource_campaign(
     paths: HarnessPaths, spec: FixtureSpec, profile: str, capacity: dict[str, int], result: dict,
     *, guest_fixture_target: dict[str, object] | None = None, catalog_overlap: bool = False,
+    workstream_contract: tuple[Path, str] | None = None,
 ) -> None:
     """Exercise the small fixture and a same-profile transfer restart inside one cap."""
     files, jobs, unfinished = (capacity[key] for key in ("libraryFiles", "retainedJobs", "incompleteJobs"))
@@ -5563,6 +5564,14 @@ def run_low_resource_campaign(
         toolchain = json.loads((paths.rust_repo / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
         if hashlib.sha256(contract.read_bytes()).hexdigest() != toolchain["openapi_sha256"]:
             raise RuntimeError("Low-disk proof requires the exact Rust source OpenAPI pin")
+        # A pre-merge ARMv7 run also pins the clean Tooling companion.
+        # Exercise its active wire contract without altering the source pin.
+        if workstream_contract is not None:
+            contract, expected = workstream_contract
+            if (guest_fixture_target is None or not catalog_overlap
+                    or hashlib.sha256(contract.read_bytes()).hexdigest() != expected):
+                raise RuntimeError("The local ARMv7 overlap requires its exact workstream OpenAPI pin")
+            result["workstreamOpenApiSha256"] = expected
         openapi = rust_openapi_responses.load_openapi_document(contract)
         disk_contract = (openapi, _low_disk_rest_requests(openapi, low_disk_root / "incoming"))
 
@@ -5921,7 +5930,8 @@ def run_low_resource_campaign(
 
 
 def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = False,
-                           catalog_overlap: bool = False) -> dict[str, object]:
+                           catalog_overlap: bool = False,
+                           workstream_contract: tuple[Path, str] | None = None) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
@@ -5935,6 +5945,8 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
         raise ValueError("The native ARMv7 guest only supports the local 256 MiB regression")
     if catalog_overlap and not armv7_guest:
         raise ValueError("Catalog overlap requires the sealed ARMv7 regression")
+    if workstream_contract is not None and not catalog_overlap:
+        raise ValueError("A workstream API contract requires the sealed ARMv7 overlap guest")
     arm64 = target == LIBRARY_CONTAINER_ARM64_TARGET
     if arm64 and profile != "regression-256":
         raise ValueError("ARM64 library campaigns require --resource-profile regression-256")
@@ -6020,6 +6032,10 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
         unpacked = native / "runtime"
         executable = extract_container_archive(archive, unpacked)
         if armv7_guest:
+            if workstream_contract is not None and (
+                manifest.get("channel") != "development" or manifest.get("origin") != "local-development"
+            ):
+                raise RuntimeError("A workstream contract cannot qualify a hosted package")
             package._verify_portable_port(executable.parent, manifest, package.PORTABLE_PORTS["linux", "armv7"])
         scenario = native / "scenario"
         paths = HarnessPaths(
@@ -6045,7 +6061,8 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
                 result["firstBlocker"] = "guest-profile-mount"
                 guest_fixture_target = _armv7_guest_fixture_target(native)
                 run_low_resource_campaign(paths, spec, profile, capacity, result,
-                                          guest_fixture_target=guest_fixture_target, catalog_overlap=catalog_overlap)
+                                          guest_fixture_target=guest_fixture_target, catalog_overlap=catalog_overlap,
+                                          workstream_contract=workstream_contract)
             else:
                 run_low_resource_campaign(paths, spec, profile, capacity, result)
             return result

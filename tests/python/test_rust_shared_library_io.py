@@ -1062,6 +1062,35 @@ def test_low_disk_preflight_rejects_requests_outside_the_existing_openapi(route,
         subject._validate_low_disk_post(openapi, route, invalid)
 
 
+@pytest.mark.parametrize("fault", ["source", "provider", "mode", "scope", None])
+def test_workstream_contract_requires_both_pins_and_the_overlap_guest(tmp_path, monkeypatch, fault):
+    original = tmp_path / "pinned.yaml"
+    original.write_bytes(b"release baseline")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    baseline = "0" * 64 if fault == "source" else subject.hashlib.sha256(original.read_bytes()).hexdigest()
+    (tools / "ci-toolchain.json").write_text(json.dumps({"openapi_sha256": baseline}))
+    current = subject.rust_openapi_responses.OPENAPI_CONTRACT_PATH
+    provider = "0" * 64 if fault == "provider" else subject.hashlib.sha256(current.read_bytes()).hexdigest()
+    monkeypatch.setattr(subject.rust_openapi_responses, "OPENAPI_CONTRACT_PATH", original)
+
+    def ready(*args, **kwargs):
+        raise StopIteration("fixture reached")
+
+    monkeypatch.setattr(subject, "prepare_fixture", ready)
+    result = {"gate": True}
+    with pytest.raises(RuntimeError if fault else StopIteration,
+                       match="OpenAPI pin" if fault else "fixture reached"):
+        subject.run_low_resource_campaign(
+            SimpleNamespace(rust_repo=tmp_path), None, "regression-256",
+            {"libraryFiles": 1, "retainedJobs": 1, "incompleteJobs": 1}, result,
+            guest_fixture_target=None if fault == "scope" else {}, catalog_overlap=fault != "mode",
+            workstream_contract=(current, provider),
+        )
+    if not fault:
+        assert result["workstreamOpenApiSha256"] == provider
+
+
 def test_low_disk_gate_refuses_unpinned_openapi_before_fixture(tmp_path, monkeypatch):
     tools = tmp_path / "tools"
     tools.mkdir()

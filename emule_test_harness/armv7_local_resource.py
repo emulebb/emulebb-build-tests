@@ -22,6 +22,7 @@ from .portable_initramfs_media import GIT_SHA, SHA256
 from .rust_local_ed2k import file_sha256
 from .vm_lab_inventory import load_inventory, run_directory, workload_volume
 
+CONTRACT = Path("docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml")
 SCHEMA = "emulebb.armv7-local-inputs/1"
 MEDIA = ("staged-packages", "signed-boot", "kernel", "storage-kernel", "smoke-dependencies", "local-profile-base")
 TOOLS = ("qemu", "qemu-img")
@@ -34,10 +35,9 @@ def source_contract(rust: Path, tooling: Path, report: Path) -> tuple[str, Input
     digest = pins["openapi_sha256"]
     if not re.fullmatch(GIT_SHA, revision) or not re.fullmatch(SHA256, digest):
         raise ValueError("Expected an immutable Tooling revision and OpenAPI digest")
-    contract = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
-    dest = report / Path(contract).name
+    dest = report / "rust-pin-openapi.yaml"
     with dest.open("xb") as output:
-        subprocess.run(["git", "cat-file", "blob", f"{revision}:{contract}"],
+        subprocess.run(["git", "cat-file", "blob", f"{revision}:{CONTRACT.as_posix()}"],
                        cwd=tooling, stdout=output, check=True)
     return revision, Input.read([str(dest), digest])
 
@@ -106,7 +106,8 @@ def main() -> None:
     print(f"ARMv7 local evidence: {report}", flush=True)
     locks = args.builder / "emule_workspace/release_assets/linux-ports"
     sources = {"lock": locks / "armv7-rootfs-package-lock.json",
-               "smoke-dependency-lock": locks / "armv7-smoke-dependency-lock.json"}
+               "smoke-dependency-lock": locks / "armv7-smoke-dependency-lock.json",
+               "workstream-contract": args.tooling / CONTRACT}
     contract_revision, pins["contract"] = source_contract(args.rust, args.tooling, report)
     for name, path in sources.items():
         dest = report / path.name
@@ -129,6 +130,10 @@ def main() -> None:
     ])
     media = Input(receipt, file_sha256(receipt))
     proof = _pinned_document(media)
+    provider = pins["workstream-contract"].digest
+    if (proof["openApiSha256"] != pins["contract"].digest
+            or proof["members"]["workstream-openapi.yaml"] != provider):
+        raise ValueError("ARMv7 media lost the source or workstream contract")
     arguments = [
         "armv7", "--source", args.source_sha, "--harness", args.harness_sha,
         "--package", package.digest, "--manifest", args.manifest_sha256,
@@ -142,6 +147,7 @@ def main() -> None:
     (report / "preflight.json").write_text(json.dumps({
         "inputsSha256": inputs.digest, "mediaSha256": media.digest, "status": "verified",
         "openApiSha256": pins["contract"].digest, "openApiToolingRevision": contract_revision,
+        "workstreamOpenApiSha256": provider,
         "mode": OVERLAP_REGRESSION_MODE, "publicationEligible": False,
     }, indent=2) + "\n", encoding="utf-8")
     if args.preflight:
@@ -149,6 +155,8 @@ def main() -> None:
     invoke("portable_guest_replay", arguments)
     result = json.loads((report / "runtime/resource-regression.json").read_bytes())
     require_regression(result, proof)
+    if result["campaign"].get("workstreamOpenApiSha256") != provider:
+        raise ValueError("The ARMv7 workload did not use the selected workstream contract")
     if result["hostLifecycleVerified"] is not True or result["mediaReceiptSha256"] != media.digest:
         raise ValueError("Missing the stopped guest or exact sealed media")
 

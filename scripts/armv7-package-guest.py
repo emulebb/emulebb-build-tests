@@ -173,12 +173,16 @@ def _run_regression(pins, rust, harness):
     archive, = (MEDIA / "release").glob("*.tar.zst")
     native = _OUTPUT / "regression-native"
     native.mkdir()
+    provider = pins["files"].get("workstream-openapi.yaml")
+    if provider is not None and (pins["mode"] != _OVERLAP_REGRESSION or pins["channel"] != "development"):
+        raise ValueError("A workstream API contract requires a local development overlap run")
     result = run_container_campaign(argparse.Namespace(
         resource_profile=_REGRESSION, target="armv7-unknown-linux-gnueabihf",
         larger_host=False, hosted_disk_preflight=False, persistence_policy=None,
         native_root=native, report_root=_REGRESSION_REPORTS, archive=archive, rust_repo=rust,
         source_sha=pins["sourceSha"], version=pins["version"],
-    ), armv7_guest=True, catalog_overlap=pins["mode"] == _OVERLAP_REGRESSION)
+    ), armv7_guest=True, catalog_overlap=pins["mode"] == _OVERLAP_REGRESSION,
+        workstream_contract=(MEDIA / "workstream-openapi.yaml", provider) if provider else None)
     if result["status"] != "passed":
         raise RuntimeError(f"ARMv7 regression failed at {result['firstBlocker']}")
 
