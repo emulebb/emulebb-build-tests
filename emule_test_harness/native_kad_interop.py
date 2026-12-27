@@ -367,6 +367,12 @@ def start_native_helper(
         amule_client.wait_for_control(
             control or native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key, timeout_seconds=30,
         )
+        if reachable is not None:
+            def read_statistics():
+                return amule_client.run_command(
+                    control or Path(native.control_executable), ec_port=ports["client2_ec"], ec_password=args.api_key, command="statistics",
+                )
+            reachable.read_statistics = read_statistics
         if buddy is not None:
             buddy.control = control or Path(native.control_executable)
             buddy.ec_port = ports["client2_ec"]

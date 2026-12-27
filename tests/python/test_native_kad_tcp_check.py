@@ -174,3 +174,52 @@ def test_only_one_scripted_contact_can_consume_a_keyed_probe_slot(keyed):
             payload, key = decode_fixture_packet(response, LOCAL.node_id, client_key)
             assert payload[:18] == b"\xe4\x09" + peer.node_id
             assert bool(key) == (keyed and peer is witness)
+
+
+def test_consume_only_the_modern_firewall_statistics():
+    sample = ("> Firewall check\n> Keys valid: 7\n> Keys missing: 2\n"
+              "> Firewall check 2\n> Keys valid: 3\n> Keys missing: 0\n"
+              "> Callback\n> Keys valid: 90\n> Keys missing: 1\n")
+    assert checks._receiver_keys(sample) == (3, 0)
+    for invalid in (sample * 2, sample.replace("Firewall check 2", "Firewall check"),
+                    sample.replace("Keys missing: 0", ""), sample.replace("Keys valid: 3", "Keys valid: -1")):
+        with pytest.raises(ValueError):
+            checks._receiver_keys(invalid)
+
+
+def test_control_needs_a_live_silent_witness_and_both_receiver_counts():
+    loopback = "127.0.0.1"
+    replies = iter([(4, 0), (4, 1), (5, 1), (6, 1)])
+
+    def stats():
+        valid, missing = next(replies)
+        return f"Firewall check 2\nKeys valid: {valid}\nKeys missing: {missing}\n"
+
+    with ExitStack() as owned, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.bind((loopback, 0))
+        udp.settimeout(2)
+        helper = NativeKadPeer(loopback, 1, udp.getsockname()[1], HELPER.node_id, HELPER.user_hash)
+        verify = checks._declined(owned, loopback, helper, stats=stats)
+        data, sender = udp.recvfrom(128)
+        assert sender[0] == loopback and len(data) == 21
+        assert data[:2] == b"\xe4\x53" and data[-1] == 3 and int.from_bytes(data[2:4], "little")
+        assert verify() == {"requests": 1, "udpReplies": 0, "tcpConnections": 0, "receiver": "nativeCounters",
+                            "validDelta": 1, "missingDelta": 1}
+        with pytest.raises(ValueError):
+            verify()
+    with pytest.raises(ValueError):
+        verify()
+
+
+@pytest.mark.parametrize("counter", ["priorUdpPackets", "tcpConnections", "udpResets"])
+def test_unverified_observer_rejects_any_return(counter):
+    with ExitStack() as owned:
+        control = checks._start(owned, checks._Unkeyed("127.0.0.1", NativeKadPeer("127.0.0.1", 1, 2, LOCAL.node_id)))
+        with pytest.raises(ValueError):
+            control.observed()
+        control.sent = True
+        control._counts[counter] = 1
+        with pytest.raises(ValueError):
+            control.observed()
+        with pytest.raises(ValueError):
+            control.request()

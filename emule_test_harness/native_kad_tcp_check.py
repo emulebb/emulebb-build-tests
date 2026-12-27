@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import socket
 import struct
+from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import (
@@ -16,13 +17,14 @@ from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
 from .local_kad_peer import LocalKadPeer
 
 
-@dataclass(frozen=True)
+@dataclass
 class Reachable:
     """Native startup contacts. Only private peers go into the LAN-mode routing table."""
 
     node_id: bytes
     witnesses: list[buddy.ReachabilityReporter]
     seed: LocalKadPeer
+    read_statistics: Callable[[], str] | None = field(default=None, repr=False)
 
 
 def _start(owned, peer):
@@ -48,8 +50,9 @@ class _SingleWitness(buddy.ReachabilityReporter):
 
 def start_reachable(owned, *, dtt, paths, args, lab, stock_seed, report):
     """Bring up the unmodified native client on a HighID login and two real TCP checks."""
-    return _start_native(owned, dtt=dtt, paths=paths, args=args, lab=lab, stock_seed=stock_seed,
-                         report=report, reserve=False)
+    peer, _ = _start_native(owned, dtt=dtt, paths=paths, args=args, lab=lab, stock_seed=stock_seed,
+                            report=report, reserve=False)
+    return peer
 
 
 def _start_native(owned, *, dtt, paths, args, lab, stock_seed, report, reserve):
@@ -66,10 +69,11 @@ def _start_native(owned, *, dtt, paths, args, lab, stock_seed, report, reserve):
         lab.reader_hosts[5], {lab.daemon}, nodes_contacts=lambda: _contacts(witnesses),
         nodes_ids=lambda: [w.node_id for w in witnesses],
     ))
+    contacts = Reachable(buddy.relay_node_id(), witnesses, seed)
     helper = native.start_native_helper(
         owned, dtt=dtt, paths=paths, args=args, identity="stock_emule" if stock_seed is not None else "amule",
         seed_dir=stock_seed, hosts=[lab.daemon], report=report, crypt_options=1,
-        reachable=Reachable(buddy.relay_node_id(), witnesses, seed),
+        reachable=contacts,
     )
     for witness in witnesses[:required]:
         if not witness.confirmed:
@@ -89,7 +93,7 @@ def _start_native(owned, *, dtt, paths, args, lab, stock_seed, report, reserve):
                      p.evidence().get("malformedKadPackets", 0)) for p in witnesses]
         raise RuntimeError(f"Native TCP reachability did not settle: {counters}") from exc
     report["highId"] = int.from_bytes(socket.inet_aton(helper.bind_ip), "little")
-    return helper
+    return helper, contacts
 
 
 def _start_reporters(owned, bind, addresses, *, keyed=True):
@@ -203,6 +207,81 @@ def _tcp_firewalled(packet, peer):
     return bool(seen.get(0xF2, 0) & 2)
 
 
+class _Unkeyed(LocalKadPeer):
+    """One ordinary 0x53 without receiver proof, addressed to the owned helper."""
+
+    def __init__(self, host, helper):
+        super().__init__(host, {helper.bind_ip}, firewall_reply="silent")
+        self.destination = helper.bind_ip, helper.udp_port
+        self.sent = False
+
+    def request(self):
+        if self.sent:
+            raise ValueError("Only one unverified control per helper")
+        self.sent = True
+        body = (b"\xe4\x53" + struct.pack("<H", self.tcp_port)
+                + wire_id(self.node_id, "control") + b"\x03")
+        if self._udp.sendto(body, self.destination) != len(body):
+            raise RuntimeError("Incomplete local control")
+
+    def _kad_reply(self, packet, peer):
+        return None
+
+    def observed(self):
+        # The UDP/TCP witness spans the entire accepted exchange. Socket
+        # silence alone never proves that either helper handled the request.
+        if not self.sent or not self._thread.is_alive():
+            raise ValueError("Inactive control observer")
+        totals = self.evidence()
+        if totals.get("priorUdpPackets") or totals.get("tcpConnections") or totals.get("udpResets"):
+            raise ValueError("Unexpected reply or callback on the unverified route")
+        return {"requests": 1, "udpReplies": 0, "tcpConnections": 0}
+
+
+def _receiver_keys(output):
+    """Select the modern firewall handler, never an adjacent handler's counters."""
+    lines = [line.strip(" \t>") for line in output.splitlines() if line.strip(" \t>")]
+    indices = [i for i, line in enumerate(lines) if line.rstrip(":") == "Firewall check 2"]
+    if len(indices) != 1:
+        raise ValueError("Expected the modern firewall handler counters")
+    pos = indices[0]
+    counters = "\n".join(lines[pos + 1:pos + 3])
+    return buddy.counter(counters, "Keys valid"), buddy.counter(counters, "Keys missing")
+
+
+def _declined(owned, host, helper, *, rust=None, stats=None):
+    if (rust is None) == (stats is None):
+        raise ValueError("Need exactly one receiver for the unverified control")
+    observer = _start(owned, _Unkeyed(host, helper))
+    before = _receiver_keys(stats()) if stats else None
+    observer.request()
+
+    def ignored():
+        observer.observed()
+        if rust is not None:
+            log = rust.output.read_text(encoding="utf-8")
+            marker = f"ignoring Kad FIREWALLED2_REQ from {host}:{observer.udp_port}: receiver key is invalid"
+            return log.count(marker) == 1
+        return _receiver_keys(stats()) == (before[0], before[1] + 1)
+
+    rest.wait_for(
+        ignored, timeout_seconds=15, interval_seconds=0.5, retry_exceptions=(),
+        description="helper recording the single missing receiver proof",
+    )
+
+    def verified():
+        result = observer.observed()
+        if stats:
+            if _receiver_keys(stats()) != (before[0] + 1, before[1] + 1):
+                raise ValueError("Both native receiver counters must advance exactly once")
+            return {**result, "receiver": "nativeCounters", "validDelta": 1, "missingDelta": 1}
+        if not ignored():
+            raise ValueError("Missing Rust refusal on the selected UDP route")
+        return {**result, "receiver": "rustRejection"}
+
+    return verified
+
+
 class _Observer(LocalKadPeer):
     """Ask once on a fresh address. Never answer a firewall probe."""
 
@@ -233,7 +312,7 @@ def _check_transition(owned, lab, peer, rows, introduction, proof):
 
 
 def _run_role(owned, *, dtt, paths, args, lab, addresses, exe, rust_repo, stock_seed, report, rust_helper):
-    peer = _start_native(
+    peer, contacts = _start_native(
         owned, dtt=dtt, paths=paths, args=args, lab=lab, stock_seed=stock_seed,
         report=report, reserve=rust_helper,
     )
@@ -246,6 +325,13 @@ def _run_role(owned, *, dtt, paths, args, lab, addresses, exe, rust_repo, stock_
     client_fixture.address_evidence(client.base, args.api_key, bind)
     if not rust_helper:
         witness.relay = client.peer
+    verify_refusal = None
+    if stock_seed is None:
+        # Use a fresh address. No control can occupy one of the requester slots.
+        if rust_helper:
+            verify_refusal = _declined(owned, lab.helpers[2], client.peer, rust=client)
+        else:
+            verify_refusal = _declined(owned, lab.helpers[2], peer, stats=contacts.read_statistics)
     legacy = _start(owned, native.LegacyContact(lab.helpers[0], {bind}))
     legacy.referral = peer
     rest.request_json(client.base, "POST", "/api/v1/kad/operations/bootstrap", args.api_key,
@@ -284,6 +370,8 @@ def _run_role(owned, *, dtt, paths, args, lab, addresses, exe, rust_repo, stock_
                  for r in events() if r["keys"].get("peer", "").startswith(peer.bind_ip + ":")]
         raise RuntimeError(f"Missing native check, rust_helper={rust_helper}, scripted={witness.confirmed}, "
                            f"native={facts[-24:]}") from exc
+    if verify_refusal is not None:
+        report["unverified"] = verify_refusal()
     rest.request_json(client.base, "POST", "/api/v1/app/shutdown", args.api_key, {"confirmShutdown": True})
     if client.process.wait(timeout=60) != 0:
         raise RuntimeError("Unclean TCP firewall client shutdown")
