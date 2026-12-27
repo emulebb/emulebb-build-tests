@@ -96,6 +96,65 @@ def traces():
     ]
 
 
+def test_stock_buddy_requires_the_file_on_a_live_server_connection(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    case = proof.relay_case
+    waiter = case.BuddyWaiter(RELAY)
+    waiter.incoming = tmp_path
+    serving = []
+    monkeypatch.setattr(case, "serving", lambda base, key, count: serving.append(count) or {"active": count})
+    digest = case._md4_digest(case.PAYLOAD)
+    for valid, running in ((False, True), (True, False), (True, True)):
+        waiter.process = SimpleNamespace(is_process_running=lambda running=running: running)
+        stream, peer = socket.socketpair()
+        with stream, peer:
+            waiter.stream = stream
+            waiter.referred.set()
+            payload = case.wire.encode_offer_file(
+                file_hash=digest, name=case.FILE_NAME, size=len(case.PAYLOAD) + int(not valid),
+            )
+            peer.sendall(case.wire.encode_frame(case.wire.OP_OFFERFILES, payload))
+            peer.shutdown(socket.SHUT_WR)
+            report = {}
+            if not valid:
+                with pytest.raises(case.wire.Ed2kWireError):
+                    case.wait_for_stock_target(waiter, "base", "key", report)
+                assert not serving
+                continue
+            if not running:
+                with pytest.raises(ValueError, match="Stock client stopped"):
+                    case.wait_for_stock_target(waiter, "base", "key", report)
+                assert not serving
+                continue
+            target = case.wait_for_stock_target(waiter, "base", "key", report)
+            assert isinstance(target, case.native_kad_interop.NativeWaiter)
+            assert target.process is waiter.process and target.stream is stream and target.incoming == tmp_path
+            assert report == {"offeredFile": digest.hex(), "first": {"active": 1}, "referredOnLookup": True}
+            assert serving == [1]
+
+
+def test_promotion_distinguishes_classic_and_extended_findbuddy():
+    def check(client, relay, stock):
+        return proof.witnessed_promotion(
+            client, relay, target=TARGET, relay=RELAY, uploader=UPLOADER,
+            evidence={"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12},
+            upload_hash=UPLOAD, source_hash=SOURCE, stock=stock,
+        )
+
+    client, relay = traces()
+    with pytest.raises(ValueError, match="classic FINDBUDDY"):
+        check(client, relay, True)
+    request = relay[0]["body"]
+    request["decodedHex"] = request["decodedHex"][:-2]
+    with pytest.raises(ValueError, match="declare its transports"):
+        check(client, relay, False)
+    result = check(client, relay, True)
+    assert result["relay"]["offer"] == {"request": 51, "reply": 52, "servedOptions": None}
+    assert result["uploader"]["promotedGrant"] == 16
+    assert proof.relay_case.relay_node_id(stock=True) != proof.relay_case.relay_node_id()
+
+
 def test_promotion_requires_a_single_bound_round_trip_and_a_grant_before_parts():
     def check(client, relay, **changes):
         evidence = {"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12, **changes}

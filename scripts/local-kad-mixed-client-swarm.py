@@ -98,7 +98,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy",
         "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "correlation",
         *native_kad_nat_guest.CASES,
-        "stock-buddy-rotation",
+        "stock-buddy-rotation", "stock-buddy-promotion",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
     native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
@@ -360,7 +360,8 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
     offers = None
     recovery = args.native_firewall_case == "recovery"
     translated = args.native_firewall_case == "translation"
-    promotion = args.native_firewall_case == "buddy-promotion"
+    stock_promotion = args.native_firewall_case == "stock-buddy-promotion"
+    promotion = stock_promotion or args.native_firewall_case == "buddy-promotion"
     serving = args.native_firewall_case == "buddy-serving"
     intermediary = promotion or serving or args.native_firewall_case == "buddy-rendezvous"
     if args.native_firewall_case in {"buddy-rotation", "stock-buddy-rotation"}:
@@ -520,7 +521,7 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
         )
         if intermediary:
             relay = native_kad_source_replay.Index(
-                bind, udp_port, tcp_port, native_kad_rendezvous.relay_node_id(),
+                bind, udp_port, tcp_port, native_kad_rendezvous.relay_node_id(stock=stock_promotion),
             )
             native_kad_source_replay.seed_id(profile / rust_client.RUST_PROFILE_METADATA_FILE, relay)
         output = paths.source_artifacts_dir / "rust-native-firewall.out"
@@ -700,6 +701,8 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
                 report["promotion"] = native_kad_promotion.observe(
                     dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
                     rust_repo=rust_repo, exe=executable,
+                    stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                    if stock_promotion else None,
                 )
             else:
                 report["rendezvous"] = native_kad_rendezvous.observe(

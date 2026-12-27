@@ -1,4 +1,4 @@
-"""Prove a detached aMule waiter's promotion through a second Rust daemon."""
+"""Prove a detached stock or aMule waiter's promotion through a second Rust daemon."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from .scripted_actions import _md4_digest
 
 def witnessed_promotion(
     uploader_rows, relay_rows, *, target, relay, uploader, evidence, upload_hash: bytes, source_hash: bytes,
+    stock: bool = False,
 ) -> dict:
     """Compare exact packets across daemons. Sequence numbers are local to each process."""
     if source_hash == upload_hash or not evidence["detached"] or evidence["rank"] != 1:
@@ -43,7 +44,7 @@ def witnessed_promotion(
     request = single(uploader_rows, "KADEMLIA_CALLBACK_REQ", "send", relay.udp)
     received = single(relay_rows, "KADEMLIA_CALLBACK_REQ", "recv", uploader.udp)
     written = single(relay_rows, "OP_CALLBACK", "send")
-    # The source tag carries aMule's printable ID. The held TCP check
+    # The source tag carries a printable ID. The held TCP check
     # instead uses the original FINDBUDDY bytes, as in attachment_proof.
     published = relay_case.buddy_id(target)
     enrolled = wire_id(published, "Buddy ID")
@@ -63,7 +64,7 @@ def witnessed_promotion(
     if len(greetings) != 1 or not bytes.fromhex(greetings[0]["body"]["payloadHex"]).startswith(b"\x10" + target.user_hash):
         raise ValueError("The callback did not use the registered Buddy socket")
     held = greetings[0]["seq"]
-    offer = relay_case.attachment_proof(relay_rows, target=target, relay=relay, before=held)
+    offer = relay_case.attachment_proof(relay_rows, target=target, relay=relay, before=held, stock=stock)
     if not (held < received["seq"] < written["seq"]
             and evidence["rankSequence"] <= evidence["beforeRelease"] < request["seq"]):
         raise ValueError("The callback did not follow the rank and original socket retirement")
@@ -134,7 +135,7 @@ def learn_source(*, dtt, args, client, indexes, digest):
     return {**acquisition, "job": job["jobId"], "indexes": sum(index.returned.is_set() for index in indexes)}
 
 
-def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe):
+def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_seed=None):
     """Keep the uploader, relay, waiter and their local server addresses separate."""
     report = {"target": {}}
     key = args.api_key
@@ -144,7 +145,7 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe):
     with ExitStack() as both:
         target, waiter = relay_case.acquire_target(
             dtt=dtt, paths=paths, args=args, owned=both, lab=lab,
-            relay=relay, base=base, report=report["target"],
+            relay=relay, base=base, report=report["target"], stock_seed=stock_seed,
         )
         address = lab.reader_hosts[2]
         entry = relay_case.source_entry(target, relay, digest, len(relay_case.PAYLOAD))
@@ -181,7 +182,10 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe):
             waiter.incoming / queue.FILE_NAME, expected_size=len(payload), expected_sha256=sha256,
             timeout_seconds=args.swarm_ready_timeout_seconds,
         )
-        if not relay_case.low_id_status(waiter.command(key, "status")):
+        if stock_seed is not None:
+            if not report['target'].get('offeredFile') or not waiter.process.is_process_running():
+                raise ValueError("The stock waiter left before delivery")
+        elif not relay_case.low_id_status(waiter.command(key, "status")):
             raise ValueError("The native waiter lost its LowID posture")
         report["active"] = relay_case.serving(base, key, 1)
         if not report["active"] or report["active"]["written"] != 1 or report["active"]["admitted"] != 1:
@@ -196,7 +200,7 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe):
         )
         report["proof"] = witnessed_promotion(
             local, relay_rows, target=target, relay=relay, uploader=uploader,
-            evidence=evidence, upload_hash=bytes.fromhex(upload_hash), source_hash=digest,
+            evidence=evidence, upload_hash=bytes.fromhex(upload_hash), source_hash=digest, stock=stock_seed is not None,
         )
         report.update(bytes=delivery["size"], sha256=delivery["sha256"])
     report["released"] = rest.wait_for(

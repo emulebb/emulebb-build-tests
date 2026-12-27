@@ -138,7 +138,7 @@ def helper_node_id(identity: str) -> bytes:
 
 @dataclass
 class BuddyWaiter:
-    """A real LowID aMule with a share, a separate login and one possible Kad Buddy."""
+    """A real LowID client with a share, a separate login and one possible Kad Buddy."""
 
     relay: NativeKadPeer
     control: Path | amule_client.NamespaceControl | None = None
@@ -224,8 +224,8 @@ def start_native_helper(
     pair=None,
 ) -> NativeKadPeer:
     """Use one isolated login and independent Kad witnesses for each native role."""
-    if buddy is not None and (waiter is not None or identity != "amule" or callback_share is None):
-        raise ValueError("A Buddy waiter requires a dedicated aMule LowID and a share")
+    if buddy is not None and (waiter is not None or identity not in {"amule", "stock_emule"} or callback_share is None):
+        raise ValueError("A Buddy waiter requires a dedicated LowID and a share")
     if pair and buddy is None:
         raise ValueError("A translated target requires the isolated Buddy case")
     native = pair.native if pair else dtt.resolve_client2_availability(
@@ -339,10 +339,12 @@ def start_native_helper(
         if buddy is not None:
             buddy.control = control or Path(native.control_executable)
             buddy.ec_port = ports["client2_ec"]
-            buddy.stream = stream
-            buddy.incoming = Path(profile["incoming_dir"])
-            buddy.process = app
-            report.update(lowId=7, serverFlags=0, controlSha256=dtt.file_sha256(native.control_executable))
+            report["controlSha256"] = dtt.file_sha256(native.control_executable)
+    if buddy is not None:
+        buddy.stream = stream
+        buddy.incoming = Path(profile["incoming_dir"])
+        buddy.process = app
+        report.update(lowId=7, serverFlags=0)
     wait_for(
         lambda: any(w.evidence().get("priorUdpPackets") for w in witnesses) or None,
         interval_seconds=0.25, timeout_seconds=60, description="native helper using its own isolated Kad network",

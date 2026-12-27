@@ -6,11 +6,12 @@ import hashlib
 import re
 import socket
 import struct
+import time
 from contextlib import ExitStack
 
 from . import (
     amule_client, buddy_callback_probe, converged_live_wire, ed2k_wire as wire,
-    native_kad_interop, native_kad_network, native_kad_rotation, rust_local_ed2k as rest,
+    native_kad_interop, native_kad_network, native_kad_rotation, native_server_login, rust_local_ed2k as rest,
 )
 from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
 from .inbound_kad_publish import _kad_tag, _kad_text
@@ -79,9 +80,9 @@ def buddy_id(peer: NativeKadPeer) -> bytes:
     return wire_id(bytes(255 ^ b for b in peer.node_id), "own Buddy ID")
 
 
-def relay_node_id() -> bytes:
-    """Choose the initial isolated identity close to aMule's first FINDBUDDY target."""
-    target = native_kad_interop.helper_node_id("amule")  # on-disk Kad word order
+def relay_node_id(*, stock: bool = False) -> bytes:
+    """Choose the initial isolated identity close to the native FINDBUDDY target."""
+    target = native_kad_interop.helper_node_id("stock_emule" if stock else "amule")  # on-disk Kad word order
     return bytes(255 ^ b for b in target[:4]) + hashlib.sha256(b"local Buddy").digest()[:12]
 
 
@@ -137,7 +138,7 @@ def endpoint_proof(served: str, requesting: str) -> dict:
     }
 
 
-def attachment_proof(rows, *, target: NativeKadPeer, relay: NativeKadPeer, before: int) -> dict:
+def attachment_proof(rows, *, target: NativeKadPeer, relay: NativeKadPeer, before: int, stock: bool = False) -> dict:
     """Require a real FINDBUDDY exchange for the selected native identities before their TCP link."""
     identity = wire_id(buddy_id(target), "Buddy search ID")
     expected = {
@@ -159,9 +160,12 @@ def attachment_proof(rows, *, target: NativeKadPeer, relay: NativeKadPeer, befor
         if data["outcome"] != result or data["direction"] != direction or not payload.startswith(exact):
             raise ValueError(f"Wrong endpoint or identity in {op}")
         if client is target:
-            if len(payload) != 37 or not payload[-1] & 0xC0:
+            if stock:
+                if payload != exact:
+                    raise ValueError("Expected classic FINDBUDDY without transport declarations")
+            elif len(payload) != 37 or not payload[-1] & 0xC0:
                 raise ValueError("Native client did not declare its transports")
-            offer = {"request": row["seq"], "servedOptions": payload[-1]}
+            offer = {"request": row["seq"], "servedOptions": None if stock else payload[-1]}
         else:
             if len(payload) not in (36, 37) or (len(payload) == 37 and payload[-1] & 0xC0):
                 raise ValueError("Invalid Rust response or local transport declaration")
@@ -288,18 +292,59 @@ def connected_buddy(waiter: BuddyWaiter, base: str, key: str) -> dict | None:
     return serving(base, key, 1) if count == 1 else None
 
 
-def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=None):
+def wait_for_stock_target(waiter, base, api_key: str, report):
+    """Prove the callback file on this LowID login before accepting a Buddy link."""
+    if waiter.process is None or waiter.stream is None or waiter.incoming is None:
+        raise ValueError("Missing stock Buddy session")
+    digest = _md4_digest(PAYLOAD).hex()
+    deadline = time.monotonic() + 75
+    while True:
+        _, frame = native_server_login.receive_frame(waiter.stream, deadline)
+        if frame.opcode == wire.OP_OFFERFILES and any(
+            offer["fileHash"] == digest and offer["sizeLow"] == len(PAYLOAD) and offer["sizeHigh"] is None
+            for offer in wire.decode_offer_files(frame.payload)
+        ):
+            report["offeredFile"] = digest
+            break
+
+    def attached():
+        if not waiter.process.is_process_running():
+            raise ValueError("Stock client stopped before acquiring a Buddy")
+        return serving(base, api_key, 1) if waiter.referred.is_set() else None
+
+    # ClientList.cpp polls FindBuddy after five minutes and the UDP tester
+    # allows its inconclusive fallback after six minutes on a connected Kad.
+    try:
+        report["first"] = rest.wait_for(
+            attached, timeout_seconds=480, interval_seconds=3,
+            description="stock taking the first Buddy slot", retry_exceptions=(),
+        )
+    except rest.WaitDeadlineExceeded as exc:
+        raise RuntimeError(f"Stock Buddy unavailable, referred={waiter.referred.is_set()}") from exc
+    report["referredOnLookup"] = True
+    return native_kad_interop.NativeWaiter(
+        [], process=waiter.process, stream=waiter.stream, incoming=waiter.incoming,
+    )
+
+
+def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=None, stock_seed=None):
     """Wait through the native search timer, with no direct callback or same-server route."""
     # Leave a free spot for the daemon's /24 in aMule's routing bin.
     hosts = [lab.reader_hosts[0], lab.reader_hosts[1], lab.helpers[4]]
     share = paths.source_artifacts_dir / "buddy-target-share"
     share.mkdir()
     (share / FILE_NAME).write_bytes(PAYLOAD)
+    if pair and stock_seed is not None:
+        raise ValueError("The translated target must use the paired aMule build")
+    stock = stock_seed is not None
     waiter = BuddyWaiter(relay)
     peer = native_kad_interop.start_native_helper(
-        owned, dtt=dtt, paths=paths, args=args, identity="amule", seed_dir=None, hosts=hosts,
+        owned, dtt=dtt, paths=paths, args=args, identity="stock_emule" if stock else "amule",
+        seed_dir=stock_seed, hosts=hosts, crypt_options=1 if stock else 0,
         callback_share=share, buddy=waiter, report=report, pair=pair,
     )
+    if stock:
+        return peer, wait_for_stock_target(waiter, base, args.api_key, report)
     if waiter.control is None or waiter.ec_port is None:
         raise ValueError("Missing target client")
     meta = amule_client.wait_for_shared_file_hash(
