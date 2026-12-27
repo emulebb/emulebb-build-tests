@@ -12,7 +12,7 @@ import pytest
 
 from emule_test_harness import amule_client, native_kad_nat as nat, native_kad_nat_guest as guest
 
-ROLES = ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_out", "observed")
+ROLES = ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_out", "observed", "remapped")
 
 
 def test_linux_pair_defers_desktop_imports_for_each_swarm(tmp_path, monkeypatch):
@@ -53,6 +53,7 @@ def transfer(*, restricted=False):
         counters(observed=600, signal_in=800, attempted=110 if not restricted else 0,
                  peer_in=110 if not restricted else 0, peer_out=size if not restricted else 64),
         counters(observed=300, signal_out=300, attempted=size if not restricted else 64,
+                 remapped=64 if restricted else 0,
                  peer_in=size if not restricted else 0, peer_out=110 if not restricted else 0),
     ]
     return dict(before=before, after=after, restricted=restricted, size=size, delivered=not restricted)
@@ -109,12 +110,23 @@ def test_counter_proof_cannot_substitute_signalling_for_transfer(fault):
         nat.evidence(**values)
 
 
+def test_restricted_attempts_require_the_other_routers_remapped_port():
+    values = transfer(restricted=True)
+    values["after"][1]["remapped"] = {"bytes": 0, "packets": 0}
+    with pytest.raises(ValueError, match="destination-specific UDP source port"):
+        nat.evidence(**values)
+
+
+
 def test_no_external_route_or_unbound_ingress_and_no_host_firewall():
     normal = nat._rules(nat.TARGET, False)
     restricted = nat._rules(nat.TARGET, True)
     assert 'ip saddr 203.0.113.222 ip daddr 198.51.100.221 udp dport @active dnat to 10.64.1.2' in normal
     assert "timeout 6m" in normal and "size 1" in normal
     assert "dnat" not in restricted and "snat to 198.51.100.221:43211" in restricted
+    assert restricted.index("snat to 198.51.100.221:43211") < restricted.index("snat to 198.51.100.221:41102")
+    assert "udp sport 44212 counter name remapped" in restricted
+    assert "remapped" not in normal and ":43211" not in normal
     for rules in (normal, restricted):
         assert "flush" not in rules and "policy drop" in rules and "0.0.0.0/0" not in rules
     with pytest.raises(ValueError):

@@ -51,9 +51,15 @@ def _rules(endpoint: Endpoint, restricted: bool) -> str:
     pinhole = "" if restricted else (
         f'iifname "wan" ip saddr {other} ip daddr {outer} udp dport @active dnat to {local}'
     )
+    # With only an address in the fallback SNAT rule, conntrack can
+    # reuse the peer-facing port for the subsequent Buddy request.
     remap = (
         f'oifname "wan" ip saddr {local} ip daddr {other} udp sport {udp} '
-        f'snat to {outer}:{endpoint.symmetric}'
+        f'snat to {outer}:{endpoint.symmetric}\n'
+        f'        oifname "wan" ip saddr {local} udp sport {udp} snat to {outer}:{udp}'
+    ) if restricted else ""
+    remapped = (
+        f'iifname "wan" ip saddr {other} ip daddr {outer} udp sport {peer.symmetric} counter name remapped'
     ) if restricted else ""
     return f"""table ip buddy {{
     set active {{
@@ -63,6 +69,7 @@ def _rules(endpoint: Endpoint, restricted: bool) -> str:
         size 1
     }}
     counter attempted {{ }}
+    {"counter remapped { }" if restricted else ""}
     counter peer_in {{ }}
     counter peer_out {{ }}
     counter peer_tcp {{ }}
@@ -72,6 +79,7 @@ def _rules(endpoint: Endpoint, restricted: bool) -> str:
     chain arrival {{
         type filter hook prerouting priority -150; policy accept;
         iifname "wan" ip saddr {other} ip daddr {outer} meta l4proto udp counter name attempted
+        {remapped}
         iifname "wan" ip saddr {other} ip daddr {outer} meta l4proto tcp counter name peer_tcp
     }}
     chain destination {{
@@ -265,7 +273,8 @@ def evidence(
     result = []
     for previous, latest in zip(before, after, strict=True):
         row = {}
-        for name in ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_out", "observed"):
+        names = ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_out", "observed")
+        for name in (*names, "remapped") if restricted else names:
             fields = {}
             for field in ("bytes", "packets"):
                 lo, hi = previous[name][field], latest[name][field]
@@ -292,6 +301,8 @@ def evidence(
     if restricted:
         if delivered or any(row["peer_in"]["packets"] for row in result):
             raise ValueError("An incompatible mapping delivered application traffic")
+        if any(row["attempted"] != row["remapped"] for row in result):
+            raise ValueError("Peer traffic did not use the destination-specific UDP source port")
     elif not delivered or min(target["peer_out"]["bytes"], reader["peer_in"]["bytes"]) < size or not (
         target["peer_in"]["packets"] and reader["peer_out"]["packets"]
     ):
