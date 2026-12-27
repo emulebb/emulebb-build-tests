@@ -42,6 +42,8 @@ def test_migration_snapshot_readback_preserves_the_standalone_restore_files(tmp_
     assert {file.name for file in guest_backup.iterdir()} == {DATABASE, BOOTSTRAP}
 
     class Guest:
+        prefix = upgrade.PREFIX
+
         @staticmethod
         def command(*arguments, **kwargs):
             if "stat" in arguments:
@@ -75,7 +77,7 @@ def delivery(monkeypatch):
     clock = Mock()
     clock.monotonic.side_effect = [0, 0, 120, 121]
     monkeypatch.setattr(rust_local_ed2k, "time", clock)
-    monkeypatch.setattr(upgrade, "guest_sha256", lambda command, leaf: "b" * 64)
+    monkeypatch.setattr(upgrade, "guest_sha256", lambda command, leaf, *, prefix: "b" * 64)
     row = {"id": "7", "hash": "a" * 32, "sizeBytes": 42, "state": "completed", "payloadVerified": True,
            "delivery": {"state": "delivered", "path": "/incoming/sample"}}
     request = Mock()
@@ -128,7 +130,7 @@ def test_delivery_accepts_verified_bytes_after_catalog_catches_up(delivery, tran
 ])
 def test_delivery_rejects_proven_substitution_immediately(delivery, monkeypatch, change, message):
     deliver, request, row = delivery
-    monkeypatch.setattr(upgrade, "guest_sha256", lambda command, leaf: "c" * 64)
+    monkeypatch.setattr(upgrade, "guest_sha256", lambda command, leaf, *, prefix: "c" * 64)
     request.side_effect = [dict(row, **change), {"present": True, "sizeBytes": 42},
                            {"data": [{"present": True, "path": "/incoming/sample"}],
                             "meta": {"hasMore": False, "nextCursor": None}}]

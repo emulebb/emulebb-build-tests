@@ -379,6 +379,116 @@ def test_guest_uses_a_unique_wifi_address_for_route_proof():
     assert networks == {"127.0.0.1": "other", "10.0.0.1": "cellular", "10.0.0.2": "ambiguous", "10.0.0.3": "wifi"}
 
 
+@pytest.mark.parametrize("case", ["offline", "api", "abi", "fdroid", "route", "capture", "bridge",
+                                  "schema", "unowned", "no-hash", "unselected"])
+def test_partial_upgrade_admits_one_separate_offline_guest(tmp_path, monkeypatch, case):
+    from emule_test_harness import android_apk_peer
+
+    path = tmp_path / "packages/android-apk-peer" / ("d" * 32)
+    path.mkdir(parents=True)
+    args = SimpleNamespace(
+        partial_peer=path, partial_peer_sha256="b" * 64, previous_schema=150, current_schema=152,
+        abi="x86_64", expected_api=34, baseline_abi="matching", route_recovery=False, fdroid=False, capture_webui=False,
+    )
+    identity = {"version": "0.1.2"}
+    calls = []
+    monkeypatch.setattr(android_apk_peer, "admit_peer", lambda *a, **kw: calls.append((a, kw)) or "ok")
+    candidate = {"buildIdentity": identity}
+    if case == "offline":
+        assert smoke._partial_peer(args, tmp_path, candidate) == "ok"
+        assert calls == [((path,), dict(manifest_sha256="b" * 64, identity=identity, expected_abi="x86_64"))]
+        return
+    if case == "unselected":
+        args.partial_peer = args.partial_peer_sha256 = args.previous_schema = args.current_schema = None
+        assert smoke._partial_peer(args, tmp_path, candidate) is None
+    else:
+        changes = {
+            "api": {"expected_api": 37}, "abi": {"abi": "arm64-v8a"}, "fdroid": {"fdroid": True},
+            "route": {"route_recovery": True}, "capture": {"capture_webui": True},
+            "bridge": {"baseline_abi": "guest-default"}, "schema": {"current_schema": 149},
+            "unowned": {"partial_peer": tmp_path}, "no-hash": {"partial_peer_sha256": None},
+        }
+        vars(args).update(changes[case])
+        with pytest.raises(ValueError, match="exact local"):
+            smoke._partial_peer(args, tmp_path, candidate)
+    assert calls == []
+
+
+def test_guest_replacement_checks_the_selected_device_and_installed_bytes():
+    from emule_test_harness.android_apk_rollback import OwnedAndroidInstall
+
+    calls = []
+
+    def command(*args, **kw):
+        calls.append(args)
+        assert args[:2] == smoke.PREFIX
+        if args[2] == "install":
+            assert "-r" in args and args[-1] == "candidate.apk"
+            return "Success"
+        if args[3] == "pm":
+            return "package:/data/app/guest/base.apk"
+        assert args[3] == "sha256sum"
+        return "a" * 64 + "  /data/app/guest/base.apk"
+
+    with pytest.raises(ValueError, match="owned emulator"):
+        OwnedAndroidInstall(command, ("-s", "device"))
+    install = OwnedAndroidInstall(command, smoke.PREFIX)
+    payload = {"payloadPath": "candidate.apk", "apk": {"sha256": "a" * 64}}
+    install.install(payload, replace=True)
+    assert len(calls) == 3
+    payload["apk"]["sha256"] = "c" * 64
+    with pytest.raises(RuntimeError, match="installed APK"):
+        install.install(payload, replace=True)
+
+
+@pytest.mark.parametrize("change", [None, "uid", "key", "unverified"])
+def test_private_peer_and_replacement_keep_the_original_owner(tmp_path, monkeypatch, change):
+    from emule_test_harness import android_apk_device, android_apk_upgrade, workspace_layout
+
+    calls = []
+    args = SimpleNamespace(expected_api=34, server_port=6012, abi="x86_64", report=tmp_path / "report",
+                           previous_schema=150, current_schema=152, adb=tmp_path / "adb")
+    ui = SimpleNamespace(shell=lambda *a: None, click=lambda item: calls.append(item),
+                         wait_state=lambda state: None, find=lambda *a, **kw: {"text": "changed" if change == "key" else "k"})
+    evidence = {}
+    monkeypatch.setattr(workspace_layout, "resolve_selected_workspace_repo", lambda *a: tmp_path)
+    monkeypatch.setattr(smoke, "existing_adb_server_version", lambda port: 41)
+    monkeypatch.setattr(smoke, "_offline", lambda shell, api: calls.append("offline"))
+    monkeypatch.setattr(smoke, "_foreground", lambda shell, uid: calls.append(uid))
+    monkeypatch.setattr(smoke, "_installed", lambda *a: {"uid": 13 if change == "uid" else 12})
+    monkeypatch.setattr(android_apk_device, "spawn_owned_peer", lambda *a: calls.append(a))
+
+    def exercise(command, old, new, **kw):
+        assert old == "published" and new == "selected"
+        assert kw["prefix"] == smoke.PREFIX and kw["api_key"] == "k"
+        assert kw["report_dir"].parent == tmp_path and kw["rust_source"] == tmp_path
+        assert kw["baseline_schema"] == 150 and kw["target_schema"] == 152
+        kw["spawn_daemon"]("ignore", {}, "exe", "cwd", "lib", "log")
+        assert calls[-1][:4] == (args.adb, smoke.PREFIX[1], 6012, 41)
+        kw["set_stage"]("candidate-start")
+        if change != "unverified":
+            kw["start_service"]()
+            kw["stop_service"]()
+        return {"status": "passed"}
+
+    monkeypatch.setattr(android_apk_upgrade, "exercise_signed_upgrade", exercise)
+    def run():
+        smoke._partial_upgrade(None, args, ui, baseline="published", candidate="selected", peer={},
+                               port=1256, key="k", uid=12, evidence=evidence)
+
+    if change:
+        with pytest.raises(RuntimeError, match="UID|bootstrap key|service evidence"):
+            run()
+        assert "profileUpgrade" not in evidence
+    else:
+        run()
+        assert evidence["sameUid"] and evidence["sameBootstrapKey"]
+        assert evidence["profileUpgrade"]["status"] == "passed"
+        assert evidence["candidate"]["gracefulStop"] and 12 in calls
+        assert "start_service" in calls and "stop_service" in calls and calls.count("offline") >= 4
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("broken", [None, "stale", "no-change", "restart", "new-process", "lost-job", "filter"])
 def test_only_continuous_service_and_matching_routes_prove_recovery(monkeypatch, broken):
     trace, observation = [], {}

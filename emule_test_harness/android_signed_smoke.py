@@ -428,12 +428,87 @@ def _route_recovery(shell, api, uid, port, key, job_id, observation):
                        sameInstance=True, sameStoppedDownload=True)
 
 
-def _exercise(command, args, candidate, baseline, evidence):
+def _partial_upgrade(command, args, ui, *, baseline, candidate, peer, port, key, uid, evidence):
+    """Reuse the production transfer case on Builder's private, egress-blocked API 34 guest."""
+    from .android_apk_device import AdbDevice, spawn_owned_peer
+    from .android_apk_upgrade import exercise_signed_upgrade
+    from .workspace_layout import resolve_selected_workspace_repo
+
+    shell = ui.shell
+    source = resolve_selected_workspace_repo(Path(__file__).resolve().parents[1], "emulebb-rust")
+    version = existing_adb_server_version(args.server_port)
+
+    def mark(phase):
+        evidence["phase"] = "transfer-" + phase
+        _offline(shell, args.expected_api)
+
+    def launch(adb, child, executable, cwd, library_dir, report_dir):
+        _offline(shell, args.expected_api)
+        return spawn_owned_peer(args.adb, PREFIX[1], args.server_port, version,
+                                executable, cwd, library_dir, report_dir)
+
+    def start():
+        if evidence["phase"] == "transfer-candidate-start":
+            installed = _installed(shell, candidate, args.abi)
+            if installed["uid"] != uid:
+                raise RuntimeError("Signed replacement changed the UID")
+            evidence["candidate"] = installed
+        shell("am", "start", "-W", "-n", APPLICATION_ID + "/.MainActivity")
+        ui.wait_state("Stopped")
+        if ui.find("api_key", enabled=True).get("text", "") != key:
+            raise RuntimeError("Signed replacement changed the bootstrap key")
+        ui.click("start_service")
+        ui.wait_state("Running")
+        _foreground(shell, uid)
+        if "candidate" in evidence:
+            evidence["candidate"]["foregroundService"] = True
+
+    def stop():
+        _offline(shell, args.expected_api)
+        ui.click("stop_service")
+        ui.wait_state("Stopped")
+
+    # The migration proof reads private bootstrap and SQLite copies. Keep
+    # only the bounded, structured result after closing the guest session.
+    with TemporaryDirectory(dir=args.report.parent) as scratch:
+        proof = exercise_signed_upgrade(
+            command, baseline, candidate, port=port, api_key=key, report_dir=Path(scratch),
+            peer=peer, adb=str(args.adb), child={}, rust_source=source,
+            start_service=start, stop_service=stop, set_stage=mark,
+            baseline_schema=args.previous_schema, target_schema=args.current_schema,
+            prefix=PREFIX, spawn_daemon=launch, stop_client=AdbDevice.stop_peer_client,
+        )
+    mark("complete")
+    if not evidence.get("candidate", {}).get("foregroundService"):
+        raise RuntimeError("Missing signed upgrade service evidence")
+    evidence.update(profileUpgrade=proof, sameUid=True, sameBootstrapKey=True)
+    evidence["candidate"].update(authenticated=True, gracefulStop=True)
+
+
+def _partial_peer(args, output, candidate):
+    """Allow an exact native package pair only on the matching offline transfer lane."""
+    from .android_apk_peer import admit_peer
+
+    selection = (args.partial_peer, args.partial_peer_sha256, args.previous_schema, args.current_schema)
+    if all(value is None for value in selection):
+        return None
+    if (not all(selection) or args.fdroid or args.capture_webui or args.route_recovery
+            or args.abi != "x86_64" or args.expected_api != 34 or args.baseline_abi != "matching"
+            or not 0 < args.previous_schema <= args.current_schema
+            or args.partial_peer.is_symlink()
+            or args.partial_peer.resolve().parent != output / "packages/android-apk-peer"
+            or not re.fullmatch("[a-f0-9]{32}", args.partial_peer.name)):
+        raise ValueError("Signed transfer requires the exact local API 34 x86_64 pair")
+    return admit_peer(args.partial_peer, manifest_sha256=args.partial_peer_sha256,
+                      identity=candidate["buildIdentity"], expected_abi=args.abi)
+
+
+def _exercise(command, args, candidate, baseline, evidence, *, peer=None):
     ui = ProductionUi(command, prefix=PREFIX)
     shell = ui.shell
     evidence["phase"] = "guest-isolation"
     _prepare(command, shell, args.expected_api, args.abi, evidence)
-    if args.route_recovery:
+    if args.route_recovery or peer is not None:
         evidence["phase"] = "guest-wifi"
         _prepare_wifi(shell, args.expected_api, evidence)
     port = command(*PREFIX, "forward", "--no-rebind", "tcp:0", "tcp:20017")
@@ -502,6 +577,12 @@ def _exercise(command, args, candidate, baseline, evidence):
             if status != 200 or b"<html" not in html.lower():
                 raise RuntimeError("Missing bundled WebUI")
             installed.update(foregroundService=True, authenticated=True, bundledWebui=True)
+            if peer is not None:
+                if stage != "baseline":
+                    raise RuntimeError("Transfer can start only on the published installation")
+                _partial_upgrade(command, args, ui, baseline=baseline, candidate=candidate, peer=peer,
+                                 port=int(port), key=key, uid=uid, evidence=evidence)
+                return
             if baseline is not None:
                 evidence["phase"] = stage + "-settings"
                 status, raw = _request(int(port), "/api/v1/settings", key)
@@ -582,6 +663,10 @@ def main():
     parser.add_argument("--fdroid", action="store_true")
     parser.add_argument("--capture-webui", action="store_true")
     parser.add_argument("--route-recovery", action="store_true")
+    parser.add_argument("--partial-peer", type=Path)
+    parser.add_argument("--partial-peer-sha256")
+    parser.add_argument("--previous-schema", type=int)
+    parser.add_argument("--current-schema", type=int)
     args = parser.parse_args()
     output = get_workspace_output_root().resolve()
     inputs = (args.baseline, args.baseline_manifest_sha256, args.baseline_source_sha)
@@ -614,7 +699,10 @@ def main():
                 universal_api28=True)
             require_upgrade_pair(baseline, candidate)
             evidence["baselineManifestSha256"] = args.baseline_manifest_sha256
-        _exercise(_adb(args.adb, args.server_port), args, candidate, baseline, evidence)
+        peer = _partial_peer(args, output, candidate)
+        if peer:
+            evidence.update(scope=scope + "-partial", peerManifestSha256=args.partial_peer_sha256)
+        _exercise(_adb(args.adb, args.server_port), args, candidate, baseline, evidence, peer=peer)
         evidence.update(status="passed", phase="complete")
     except Exception as error:
         if isinstance(error, AdbOperationFailure):

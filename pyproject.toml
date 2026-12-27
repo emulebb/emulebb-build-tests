@@ -48,7 +48,20 @@ testpaths = [
     "test_native_kad_rotation.py",
     "test_native_peer_listener.py",
 ]
+"emule_test_harness/android_apk_device.py" = [
+    "test_android_signed_smoke.py",
+]
 "emule_test_harness/android_apk_lifecycle.py" = [
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/android_apk_peer.py" = [
+    "test_android_apk_lifecycle.py",
+    "test_android_apk_upgrade.py",
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/android_apk_rollback.py" = [
+    "test_android_apk_upgrade.py",
+    "test_android_emulator.py",
     "test_android_signed_smoke.py",
 ]
 "emule_test_harness/android_apk_upgrade.py" = [

@@ -746,30 +746,41 @@ class AdbDevice:
 
     def spawn_peer(self, adb, child, executable, cwd, library_dir, report_dir):
         """Own one selected-device CLI client; discard potentially private native logs."""
-        if (re.fullmatch(r"/data/local/tmp/emulebb-apk-peer-[0-9a-f]{32}", cwd) is None
-                or executable != cwd + "/emulebb-rust" or library_dir != cwd):
-            raise RuntimeError("Physical peer launcher requires its fresh owned temporary directory")
-        if existing_adb_server_version(self.server_port) != self.version:
-            raise RuntimeError("Operator ADB server version changed before peer launch")
-        script = ("cd " + shlex.quote(cwd) + " && printf '%s\\n' \"$$\" > "
-                  + shlex.quote(cwd + "/owned-daemon.pid") + " && exec env LD_LIBRARY_PATH="
-                  + shlex.quote(library_dir) + " " + shlex.quote(executable))
-        options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-        try:
-            process = subprocess.Popen([str(self.adb), "-H", "127.0.0.1", "-P", str(self.server_port),
-                "-s", self.serial, "shell", "sh", "-c", shlex.quote(script)], env=os.environ.copy(),
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
-        except (OSError, subprocess.SubprocessError) as error:
-            raise AdbOperationFailure(("shell", "sh"), error=error) from None
-        capture = StartupSummaryCapture(report_dir)
-        capture.start(process.stdout, stop_process=lambda: self.stop_peer_client(process))
-        return process, capture
+        return spawn_owned_peer(self.adb, self.serial, self.server_port, self.version,
+                                executable, cwd, library_dir, report_dir)
 
     @staticmethod
     def stop_peer_client(process):
         """Stop only the owned local ADB client after guest identity-aware cleanup."""
         from .rust_client import stop_process_tree
         stop_process_tree(process)
+
+
+def spawn_owned_peer(adb, serial, server_port, version, executable, cwd, library_dir, report_dir):
+    """Start one CLI child on the owner's explicit server and serial."""
+    if (re.fullmatch(r"/data/local/tmp/emulebb-apk-peer-[0-9a-f]{32}", cwd) is None
+            or executable != cwd + "/emulebb-rust" or library_dir != cwd):
+        raise RuntimeError("APK peer launcher requires its fresh owned temporary directory")
+    if existing_adb_server_version(server_port) != version:
+        raise RuntimeError("Selected ADB server version changed before peer launch")
+    script = ("cd " + shlex.quote(cwd) + " && printf '%s\\n' \"$$\" > "
+              + shlex.quote(cwd + "/owned-daemon.pid") + " && exec env LD_LIBRARY_PATH="
+              + shlex.quote(library_dir) + " " + shlex.quote(executable))
+    options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    try:
+        process = subprocess.Popen([str(adb), "-H", "127.0.0.1", "-P", str(server_port),
+            "-s", serial, "shell", "sh", "-c", shlex.quote(script)], env=os.environ.copy(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AdbOperationFailure(("shell", "sh"), error=error) from None
+    capture = StartupSummaryCapture(report_dir)
+    try:
+        capture.start(process.stdout, stop_process=lambda: AdbDevice.stop_peer_client(process))
+    except BaseException:
+        AdbDevice.stop_peer_client(process)
+        capture.close()
+        raise
+    return process, capture
 
 
 def _owned_installation(path: Path | None, digest: str | None, *, payload: dict, device_hash: str) -> bool:
