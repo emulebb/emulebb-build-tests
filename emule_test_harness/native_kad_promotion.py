@@ -332,42 +332,8 @@ def witnessed_fallback(
     }
 
 
-class _SourceMismatch(ValueError):
-    """Preserve the first projection failure through independent wire verification."""
-
-    def __init__(self, reason, row=None):
-        super().__init__(reason)
-        self.endpoint = None if not row else f"{row.get('address')}:{row.get('port')}"
-
-
 def _fallback_source(client, key, job_id, target, *, existing=None):
-    """Read the admitted connection through the same page and detail used by Downloads."""
-    prefix = f"/api/v1/downloads/{job_id}/sources"
-    page = rest.request_json(client.base, "GET", prefix + "?limit=2", key)
-    rows = page["data"]
-    if not rows and existing is None:
-        return None
-    if len(rows) != 1 or page["meta"]["hasMore"] is not False:
-        raise _SourceMismatch("One source must own both independent Kad callback opportunities")
-    row = rows[0]
-    source_id = rest.canonical_download_id(row["id"])
-    if existing is not None and source_id != existing:
-        raise _SourceMismatch("The returning peer changed source identity")
-    expected = {
-        "id": source_id, "userHash": target.user_hash.hex(), "discoverySource": "kad",
-        "lowId": True, "address": "", "port": 0, "serverIp": "", "serverPort": 0,
-        "viewSharedFiles": False,
-    }
-    for value in (row, rest.request_json(client.base, "GET", prefix + "/" + source_id, key)):
-        mismatched = [field for field, wanted in expected.items() if value.get(field) != wanted]
-        if mismatched:
-            raise _SourceMismatch(f"Unexpected LowID source fields {mismatched}", value)
-        if value.get("connectionRoute") not in {"idle", "kadBuddyCallback"}:
-            raise _SourceMismatch("A failed direct request must never appear as the admitted connection")
-        if value["connectionRoute"] != row["connectionRoute"]:
-            # The two projections may straddle admission or teardown.
-            return None
-    return {"id": source_id, "discoverySource": "kad", "connectionRoute": row["connectionRoute"]}
+    return rest.callback_source(client.base, key, job_id, target.user_hash, existing=existing)
 
 
 def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_seed=None):
@@ -461,7 +427,7 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
                 return row
             try:
                 current = _fallback_source(client, key, job["jobId"], target, existing=source.get("sourceId"))
-            except _SourceMismatch as error:
+            except rest.CallbackSourceMismatch as error:
                 mismatch = error
                 return row
             if current is not None:
@@ -479,7 +445,7 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         )
         report["transfer"] = {"downloadBytes": len(payload), "sha256": sha256}
         if mismatch is None and "active" not in source:
-            mismatch = _SourceMismatch(
+            mismatch = rest.CallbackSourceMismatch(
                 f"No active Downloads route ({source['withRow']} source observations in {source['reads']} reads)"
             )
 

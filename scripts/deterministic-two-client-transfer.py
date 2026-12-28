@@ -3204,11 +3204,51 @@ def require_wire_identity(
     }
 
 
+def decode_native_sx2_receipt(
+    packets, *, seed: str, server: str, target_id: int, target_port: int, target_hash: bytes,
+    file_hash: bytes, callback_seq: int,
+) -> dict[str, object]:
+    """Decode the solicited v4 row from Rust's independent wire trace before the callback."""
+    request, answer = [], []
+    for packet in packets:
+        if packet["remote_addr"] != seed or packet.get("protocol_marker") != ed2k_wire.PROTO_EMULE:
+            continue
+        if (packet["direction"], packet["opcode"]) == ("send", ed2k_wire.OP_REQUESTSOURCES2):
+            request.append(packet)
+        if (packet["direction"], packet["opcode"]) == ("recv", ed2k_wire.OP_ANSWERSOURCES2):
+            answer.append(packet)
+    if len(request) != 1 or len(answer) != 1:
+        raise RuntimeError(f"Expected one SX2 exchange on the seed, saw {len(request)} requests and {len(answer)} replies")
+    sent, received = request[0], answer[0]
+    if (sent["flow"] != "native_download" or received["flow"] != sent["flow"]
+            or not sent["trace_key"] or sent["trace_key"] != received["trace_key"]
+            or sent["outcome"] != "send_succeeded" or received["outcome"] != "accepted"):
+        raise RuntimeError("The SX2 request and response did not complete on the original seed trace")
+    if (not sent["event_seq"] < received["event_seq"] < callback_seq
+            or sent["payload_hex"] != "040000" + file_hash.hex()):
+        raise RuntimeError("Missing solicited SX2 request for the original file before the callback")
+    layout = struct.Struct("<B16sHIH4sH16sB")
+    payload = bytes.fromhex(received["payload_hex"])
+    if len(payload) != layout.size:
+        raise RuntimeError("Expected one complete SX2 v4 result")
+    version, digest, count, low_id, port, address, service, peer, flags = layout.unpack(payload)
+    observed = f"{socket.inet_ntoa(address)}:{service}"
+    if ((version, digest, count, low_id, port, observed, peer, flags)
+            != (4, file_hash, 1, target_id, target_port, server, target_hash, 0)
+            or not 0 < low_id < ed2k_wire.LOW_ID_CEILING):
+        raise RuntimeError("SX2 result did not identify this server, LowID, listener and file")
+    return {"request": sent["event_seq"], "reply": received["event_seq"], "version": version,
+            "server": observed, "lowId": low_id, "port": port, "userHash": peer.hex(), "hash": digest.hex()}
+
+
+
 def require_native_sx2_callback_transfer(
     rust_diagnostics_dir: Path,
     *,
     process_id: int,
     server: str,
+    seed: str,
+    target_port: int,
     target_id: int,
     target_hash: bytes,
     file_hash: bytes,
@@ -3261,7 +3301,12 @@ def require_native_sx2_callback_transfer(
     ]
     if not empty_server_sources:
         raise RuntimeError("The same Rust server connection did not prove an empty source lookup")
+    decoded = decode_native_sx2_receipt(
+        packets, seed=seed, server=server, target_id=target_id, target_port=target_port, target_hash=target_hash,
+        file_hash=file_hash, callback_seq=callback["event_seq"],
+    )
     return {
+        "solicitedSource": decoded,
         "callbackRequest": callback, "nativeHello": hello, "originalFileStartup": by_file[0],
         "callbackSendOutcome": send_outcomes[0],
         "emptyServerSourceReplies": empty_server_sources,
@@ -5404,6 +5449,8 @@ def main(argv: list[str] | None = None) -> int:
                 **({'network.peerBrowsing.autoBrowseEnabled': True}
                    if args.verify_automatic_peer_browse else {}),
                 **({'transfers.uploadLimitBytesPerSecond': 262_144} if args.verify_native_identity else {}),
+                # Observe the admitted server route before the 10 MiB delivery retires.
+                **({'transfers.downloadLimitBytesPerSecond': 1_048_576} if native_sx2_callback else {}),
                 **({'transfers.uploadLimitBytesPerSecond': 65_536 if verify_amule_browse else 262_144,
                     'transfers.upload.sharedFilesVisibility': 'everyone'}
                    if args.verify_peer_browse else {}),
@@ -7100,6 +7147,26 @@ def main(argv: list[str] | None = None) -> int:
                     start_stopped_download(base_url, args.api_key, download_id)
                 )
             current_phase = "complete_transfer"
+        observe_transfer = None
+        if native_sx2_callback:
+            source = report["checks"]["native_sx2_source"] = {"reads": 0}
+
+            def read_sx2():
+                return rust_local_ed2k.callback_source(
+                    base_url, args.api_key, download_id, target_user_hash, existing=source.get("id"),
+                    server=(server_address, ports["ed2k_tcp"]), seed=(seed_host, seed_port),
+                )
+
+            def observe_transfer():
+                row = rust_local_ed2k.download_detail(base_url, args.api_key, download_id, expected_hash=transfer_hash)
+                source["reads"] += 1
+                current = read_sx2()
+                if current is not None:
+                    source["id"] = current["id"]
+                    if current["connectionRoute"] == "serverCallback" and row["state"] == "downloading":
+                        source["active"] = current
+                return row
+
         report["checks"]["client1_transfer_completed_file"] = (
             rust_local_ed2k.wait_for_download_completed(
                 base_url,
@@ -7111,6 +7178,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_delivery_path=rust_incoming / fixture_file.name,
                 timeout_seconds=min(args.transfer_completion_timeout_seconds, 180.0)
                 if native_sx2_callback else args.transfer_completion_timeout_seconds,
+                request_detail=observe_transfer,
             )
         )
         if native_sx2_callback:
@@ -7119,6 +7187,7 @@ def main(argv: list[str] | None = None) -> int:
                 rust_diagnostics_dir,
                 process_id=client1_process.pid,
                 server=f"{server_address}:{ports['ed2k_tcp']}",
+                seed=f"{seed_host}:{seed_port}", target_port=ports["client2_tcp"],
                 target_id=target_id,
                 target_hash=target_user_hash,
                 file_hash=bytes.fromhex(transfer_hash),
@@ -7128,6 +7197,17 @@ def main(argv: list[str] | None = None) -> int:
                 network_capture.output_path, server=f"{server_address}:{ports['ed2k_tcp']}",
                 target_hash=target_user_hash, target_id=target_id,
                 requester=(p2p_address, ports["client1_tcp"]),
+            )
+            if "active" not in source:
+                raise RuntimeError(f"No active server callback in {source['reads']} download observations")
+
+            def retired():
+                current = read_sx2()
+                return current if current and current["connectionRoute"] == "idle" else None
+
+            source["released"] = rust_local_ed2k.wait_for(
+                retired, timeout_seconds=15, interval_seconds=0.25, retry_exceptions=(),
+                description="same LowID from source exchange after callback retirement",
             )
         if args.verify_queued_grant:
             current_phase = "verify_queued_grant"

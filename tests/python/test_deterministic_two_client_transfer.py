@@ -58,15 +58,15 @@ def test_native_sx2_callback_receipt_requires_original_file_on_native_connection
     server = "192.0.2.5:4661"
     callback = {
         "flow": "server", "remote_addr": server, "direction": "send", "protocol_marker": 0xE3,
-        "opcode": 0x1C, "payload_hex": "34120000", "trace_key": "server:01", "event_seq": 1, "send_attempt_id": 3,
+        "opcode": 0x1C, "payload_hex": "34120000", "trace_key": "server:01", "event_seq": 11, "send_attempt_id": 3,
     }
     hello = {
         "flow": "listener", "direction": "recv", "protocol_marker": 0xE3, "opcode": 0x01,
         "payload_hex": "10" + target_hash.hex(), "remote_addr": "192.0.2.7:61001",
-        "trace_key": "listener:target", "event_seq": 2,
+        "trace_key": "listener:target", "event_seq": 12,
     }
     startup = {
-        "flow": "source_probe", "direction": "send", "remote_addr": startup_endpoint, "event_seq": 3,
+        "flow": "source_probe", "direction": "send", "remote_addr": startup_endpoint, "event_seq": 13,
         "file_hash": file_hash.hex(), "peer_hash": target_hash.hex(), "phase": "file_request", "trace_key": "probe:target",
     }
     source_reply = {
@@ -79,14 +79,117 @@ def test_native_sx2_callback_receipt_requires_original_file_on_native_connection
     }
     capture = SimpleNamespace(records=[send_outcome], selected_segments=[tmp_path / "rust.ndjson"])
     monkeypatch.setattr(module.converged_live_wire, "load_current_diag_capture", lambda *args, **kwargs: capture)
-    monkeypatch.setattr(module, "ed2k_tcp_packet_views", lambda records: [source_reply, callback, hello, startup])
-    options = dict(process_id=7, server=server, target_id=0x1234, target_hash=target_hash, file_hash=file_hash)
+    seed = "192.0.2.1:4662"
+    context = {"flow": "native_download", "trace_key": f"native_download:{seed}"}
+    request = {**context, "outcome": "send_succeeded", "direction": "send", "remote_addr": seed,
+               "event_seq": 8, "protocol_marker": 0xC5,
+               "opcode": 0x83, "payload_hex": "040000" + file_hash.hex()}
+    reply = {**context, "outcome": "accepted", "direction": "recv", "remote_addr": seed,
+              "event_seq": 9, "protocol_marker": 0xC5,
+             "opcode": 0x84, "payload_hex": "04" + file_hash.hex() + "0100341200003612c00002053512" + target_hash.hex() + "00"}
+    wire = [source_reply, request, reply, callback, hello, startup]
+    monkeypatch.setattr(module, "ed2k_tcp_packet_views", lambda records: wire)
+    options = dict(process_id=7, server=server, seed=seed, target_port=4662,
+                   target_id=0x1234, target_hash=target_hash, file_hash=file_hash)
     if startup_endpoint == hello["remote_addr"]:
         evidence = module.require_native_sx2_callback_transfer(tmp_path, **options)
         assert evidence["originalFileStartup"] == startup
+        assert evidence["solicitedSource"]["lowId"] == 0x1234
     else:
         with pytest.raises(RuntimeError, match="original download"):
             module.require_native_sx2_callback_transfer(tmp_path, **options)
+
+
+def test_low_id_from_source_exchange_preserves_server_and_separate_file_link(monkeypatch):
+    rest = load_suite_module().rust_local_ed2k
+    peer = bytes(range(16))
+    seed = ("192.0.2.4", 5555)
+    server = ("192.0.2.5", 4661)
+    direct = {"id": "8", "lowId": False, "discoverySource": "fileLink", "address": seed[0], "port": seed[1]}
+    row = {
+        "id": "9", "userHash": peer.hex(), "discoverySource": "sourceExchange", "connectionRoute": "serverCallback",
+        "lowId": True, "address": "", "port": 0, "serverIp": server[0], "serverPort": server[1], "viewSharedFiles": False,
+    }
+    page = {"meta": {"hasMore": False}, "data": [direct]}
+    detail = dict(row)
+
+    def request(base, method, path, key):
+        assert (base, method, key) == ("base", "GET", "key")
+        if path == "/api/v1/downloads/4/sources?limit=3":
+            return page
+        assert path == "/api/v1/downloads/4/sources/9"
+        return detail
+
+    monkeypatch.setattr(rest, "request_json", request)
+
+    def read(existing=None):
+        return rest.callback_source("base", "key", "4", peer, existing=existing, seed=seed, server=server)
+
+    assert read() is None
+    page["data"].insert(0, row)
+    assert read() == {"id": "9", "discoverySource": "sourceExchange", "connectionRoute": "serverCallback"}
+    for change in (
+        {"discoverySource": "serverTcp"}, {"serverIp": "192.0.2.9"}, {"serverPort": 4663}, {"address": seed[0]},
+        {"connectionRoute": "directTcp"}, {"connectionRoute": "kadBuddyCallback"}, {"id": "11"}, {"port": 48123},
+    ):
+        detail = {**row, **change}
+        with pytest.raises(rest.CallbackSourceMismatch):
+            read("9")
+    detail = {**row, "connectionRoute": "idle"}
+    assert read("9") is None
+    row["connectionRoute"] = "idle"
+    assert read("9")["connectionRoute"] == "idle"
+    page["data"].append({**direct, "id": "10", "port": 51111})
+    with pytest.raises(rest.CallbackSourceMismatch):
+        read("9")
+    page["data"] = [row]
+    with pytest.raises(rest.CallbackSourceMismatch):
+        read("9")
+
+
+@pytest.mark.parametrize("fault", [
+    "reply", "request", "route", "peer", "lowid", "late", "duplicate", "truncated", "trace", "unsent", "rejected",
+])
+def test_sx2_independent_wire_decode_rejects_unrelated_or_partial_rows(fault):
+    module = load_suite_module()
+    target, digest, seed = bytes(range(16)), b"f" * 16, "192.0.2.1:4662"
+    context = {"flow": "native_download", "trace_key": f"native_download:{seed}"}
+    request = {**context, "outcome": "send_succeeded", "direction": "send", "remote_addr": seed,
+               "event_seq": 8, "protocol_marker": 0xC5,
+               "opcode": 0x83, "payload_hex": "040000" + digest.hex()}
+    expected = "04" + digest.hex() + "0100341200003612c00002053512" + target.hex() + "00"
+    answer = {**context, "outcome": "accepted", "direction": "recv", "remote_addr": seed,
+              "event_seq": 9, "protocol_marker": 0xC5,
+              "opcode": 0x84, "payload_hex": expected}
+    peers = [request, answer]
+    options = dict(seed=seed, server="192.0.2.5:4661", target_id=0x1234, target_port=4662, target_hash=target,
+                   file_hash=digest, callback_seq=10)
+    assert module.decode_native_sx2_receipt(peers, **options)["reply"] == 9
+    if fault == "reply":
+        answer["remote_addr"] = "192.0.2.1:4711"
+    elif fault == "trace":
+        answer["trace_key"] = "another"
+    elif fault == "unsent":
+        request["outcome"] = "attempted"
+    elif fault == "rejected":
+        answer["outcome"] = "rejected"
+    elif fault == "request":
+        request["payload_hex"] = "040000" + target.hex()
+    elif fault == "route":
+        options["server"] = "192.0.2.5:4711"
+    elif fault == "peer":
+        options["target_hash"] = digest
+    elif fault == "lowid":
+        options["target_id"] = 0x3412
+    elif fault == "late":
+        answer["event_seq"] = 11
+    elif fault == "duplicate":
+        peers.append(answer)
+    else:
+        answer["payload_hex"] = expected[:-2]
+    with pytest.raises(RuntimeError):
+        module.decode_native_sx2_receipt(peers, **options)
+
 
 
 @pytest.mark.parametrize("notification_port", [4663, 4664])

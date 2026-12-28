@@ -130,6 +130,58 @@ def download_detail(base_url: str, api_key: str, download_id: str, *, expected_h
     return row
 
 
+class CallbackSourceMismatch(ValueError):
+    """Retain the unexpected endpoint for comparison with the matched inbound HELLO."""
+
+    def __init__(self, reason, row=None):
+        super().__init__(reason)
+        self.endpoint = None if not row else f"{row.get('address')}:{row.get('port')}"
+
+
+def callback_source(base: str, key: str, job_id: str, target_hash: bytes, *, existing=None,
+                    server: tuple[str, int] | None = None, seed: tuple[str, int] | None = None):
+    """Check both authenticated Downloads views during Kad fallback or a solicited LowID SX2 return."""
+    if (server is None) != (seed is None):
+        raise ValueError("The SX2 witness requires both the original seed and callback server")
+    prefix = f"/api/v1/downloads/{job_id}/sources"
+    page = request_json(base, "GET", prefix + ("?limit=3" if seed else "?limit=2"), key)
+    rows = page["data"]
+    if seed:
+        direct = [row for row in rows if (row.get("address"), row.get("port")) == seed]
+        if len(direct) != 1 or direct[0].get("discoverySource") != "fileLink" or direct[0].get("lowId") is not False:
+            raise CallbackSourceMismatch("The direct file-link seed must remain independent")
+        rows = [row for row in rows if row is not direct[0]]
+    if not rows and existing is None and page["meta"]["hasMore"] is False:
+        return None
+    if len(rows) != 1 or page["meta"]["hasMore"] is not False:
+        raise CallbackSourceMismatch("One source must own the LowID return")
+    row = rows[0]
+    source_id = canonical_download_id(row["id"])
+    if seed and source_id == direct[0].get("id"):
+        raise CallbackSourceMismatch("One identity cannot be the serving seed and the LowID")
+    if existing is not None and source_id != existing:
+        raise CallbackSourceMismatch("The returning peer changed source identity")
+    method = "sourceExchange" if seed else "kad"
+    route = "serverCallback" if seed else "kadBuddyCallback"
+    host, port = server or ("", 0)
+    expected = {
+        "id": source_id, "userHash": target_hash.hex(), "discoverySource": method,
+        "lowId": True, "address": "", "port": 0, "serverIp": host, "serverPort": port,
+        "viewSharedFiles": False,
+    }
+    for value in (row, request_json(base, "GET", prefix + "/" + source_id, key)):
+        mismatched = [field for field, wanted in expected.items() if value.get(field) != wanted]
+        if mismatched:
+            raise CallbackSourceMismatch(f"Unexpected LowID source fields {mismatched}", value)
+        if value.get("connectionRoute") not in {"idle", route}:
+            raise CallbackSourceMismatch("An unrelated route replaced the admitted connection")
+        if value["connectionRoute"] != row["connectionRoute"]:
+            # The two projections may straddle admission or teardown.
+            return None
+    return {"id": source_id, "discoverySource": method, "connectionRoute": row["connectionRoute"]}
+
+
+
 def require_download_batch(document: dict[str, object], download_id: str) -> dict[str, object]:
     """A successful HTTP batch still needs a successful item for the captured job."""
     rows = document.get("data")
