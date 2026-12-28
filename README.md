@@ -84,6 +84,12 @@ Rust live OpenVPN lane:
 - VPN configuration and credentials stay outside the workspace, are mounted
   read-only, and are consumed as Docker secrets. Reports and bounded per-search
   PCAPs go below the operator's external output root.
+- Server, global and Kad searches allow 60, 90 and 120 seconds of inactivity
+  respectively. A search starting to run, a new peak result count or progress
+  through the global server list renews the wait. Reports keep the last 128
+  samples. Each on-tunnel search capture records up to 32,768 packets with
+  up to 2,048 bytes each. Check `packetLimitReached` before interpreting packet
+  counts. The tunnel shutdown check uses a separate sensor.
 - The lane verifies the release executable hash, `tun0` routing, Rust interface
   binding, eD2K/Kad readiness, and server/global/Kad searches. Use
   `--disable-protocol-obfuscation` only for an explicit wire-diagnostics run.

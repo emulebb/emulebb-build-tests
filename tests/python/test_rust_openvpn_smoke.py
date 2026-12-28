@@ -6,6 +6,7 @@ import json
 import shlex
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import urllib.error
 import urllib.request
@@ -59,6 +60,104 @@ def test_run_search_reads_current_session_and_bounded_page(monkeypatch) -> None:
     assert result["samples"][-1]["resultCount"] == 5
     assert result["samples"][-1]["pageItemCount"] == 2
     assert [row[1] for row in requests] == ["POST", "GET", "GET", "DELETE"]
+
+
+def _poll_search(monkeypatch, method, states, idle=10):
+    module = load_module()
+    now = 0.0
+    calls = []
+    updates = iter(states)
+
+    def advance(seconds):
+        nonlocal now
+        assert 0 < seconds <= 5
+        now += seconds
+
+    def request(url, key, *, method="GET", payload=None):
+        calls.append(method)
+        if method == "POST":
+            return {"data": {"id": "7"}}
+        if method == "DELETE":
+            return {}
+        if url.endswith("/results?limit=2"):
+            return {"data": [{}] * min(2, state["resultCount"])}
+        state.update(next(updates))
+        return {"data": state.copy()}
+
+    state = {"id": "7", "status": "running", "requestedMethod": method, "resultCount": 0}
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr(module, "request_json", request)
+    result = module.run_search("api", "key", method=method, query="fixture", timeout_seconds=idle)
+    assert calls[-1] == "DELETE" and calls.count("DELETE") == 1
+    assert result["samples"][-1]["elapsedSeconds"] == now
+    return result
+
+
+@pytest.mark.parametrize(("method", "idle"), [("global", 90), ("kad", 120)])
+def test_live_search_keeps_progressing_past_original_deadline(monkeypatch, method, idle):
+    states = [{"resultCount": i} for i in range(idle // 5 + 2)]
+    states.append({"status": "completed"})
+    result = _poll_search(monkeypatch, method, states, idle)
+    assert result["finalStatus"] == "completed" and not result["timedOut"]
+    assert result["samples"][-1]["elapsedSeconds"] > idle
+    assert result["samples"][-1]["pageItemCount"] == 2
+
+
+def test_empty_global_search_gets_credit_for_start_and_new_servers(monkeypatch):
+    sweep = {"phase": "global-server-sweep", "unit": "servers", "totalUnits": 3}
+    result = _poll_search(monkeypatch, "global", [
+        {"status": "queued"}, {"status": "running"}, {},
+        {"progress": {**sweep, "completedUnits": 1}}, {},
+        {"progress": {**sweep, "completedUnits": 2}}, {"status": "completed"},
+    ])
+    assert not result["timedOut"]
+    assert result["samples"][-1]["pageItemCount"] == 0
+
+
+def test_live_search_does_not_renew_on_fluctuating_or_invalid_progress(monkeypatch):
+    sweep = {"phase": "global-server-sweep", "unit": "servers", "totalUnits": 3}
+    result = _poll_search(monkeypatch, "global", [
+        {"resultCount": 5, "progress": {**sweep, "completedUnits": 2}},
+        {"resultCount": 4, "progress": {**sweep, "completedUnits": 1}},
+        {"resultCount": 5, "progress": {**sweep, "completedUnits": 2}},
+        {"progress": {**sweep, "completedUnits": 4}},
+        {"progress": {"phase": "other", "completedUnits": 3}},
+    ], idle=17)
+    assert result["timedOut"] and result["maximumResultCount"] == 5
+    assert result["samples"][-1]["elapsedSeconds"] == 17
+    assert all("pageItemCount" not in sample for sample in result["samples"])
+
+
+def test_long_search_retains_bounded_samples_and_final_page(monkeypatch):
+    result = _poll_search(monkeypatch, "kad", [
+        *({"resultCount": i} for i in range(150)), {"status": "completed"},
+    ])
+    assert result["sampleCount"] == 151
+    assert len(result["samples"]) == 128
+    assert result["samples"][-1]["pageItemCount"] == 2
+    assert result["maximumResultCount"] == 149
+
+
+def test_diagnostic_capture_is_bounded_independently_of_search(monkeypatch, tmp_path):
+    module = load_module()
+    calls = []
+    monkeypatch.setattr(module, "docker", lambda *args: calls.append(args))
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None))
+    module.start_packet_capture(
+        namespace_container="vpn", capture_name="search", capture_image="image",
+        capture_mount="proof", pcap_name="trace.pcap",
+    )
+    args, = calls
+    assert args[args.index("-c") + 1] == "32768"
+    assert args[args.index("-s") + 1] == "2048"
+    pcap = tmp_path / "trace.pcap"
+    pcap.write_bytes(bytes(24))
+    for packets in (32767, 32768):
+        monkeypatch.setattr(module, "decoded_packet_count", lambda **_: packets)
+        summary = module.packet_capture_summary(
+            capture_image="image", capture_mount="proof", pcap=pcap, tun_ip="127.0.0.1",
+        )
+        assert summary["packetLimitReached"] is (packets == 32768)
 
 
 def test_openvpn_compose_keeps_control_port_image_and_log_selection() -> None:

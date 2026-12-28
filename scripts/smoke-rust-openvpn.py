@@ -21,6 +21,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path, PurePosixPath
 
 
@@ -42,6 +43,7 @@ from emule_test_harness import (
 )
 
 
+SEARCH_CAPTURE_PACKETS = 32_768
 REQUIRED_PRIVATE_FILES = (
     "custom.conf",
     "ca.pem",
@@ -263,6 +265,10 @@ def start_packet_capture(
         "-n",
         "-i",
         "tun0",
+        "-c",
+        str(SEARCH_CAPTURE_PACKETS),
+        "-s",
+        "2048",
         "-w",
         f"/proof/{pcap_name}",
         "ip and (tcp or udp)",
@@ -380,10 +386,12 @@ def packet_capture_summary(
         "capture_mount": capture_mount,
         "pcap_name": pcap.name,
     }
+    packets = decoded_packet_count(packet_filter="ip and (tcp or udp)", **common)
     return {
         "pcap": str(pcap),
         "pcapBytes": pcap.stat().st_size,
-        "packetCount": decoded_packet_count(packet_filter="ip and (tcp or udp)", **common),
+        "packetCount": packets,
+        "packetLimitReached": packets >= SEARCH_CAPTURE_PACKETS,
         "outboundPacketCount": decoded_packet_count(
             packet_filter=f"src host {tun_ip}", **common
         ),
@@ -461,6 +469,20 @@ def download_document(
     }
 
 
+def completed_global_servers(current: dict) -> int:
+    """Only the global sweep reports a measurable number of servers visited."""
+    progress = current.get("progress")
+    if (
+        current["requestedMethod"] != "global"
+        or not isinstance(progress, dict)
+        or progress.get("phase") != "global-server-sweep"
+        or progress.get("unit") != "servers"
+    ):
+        return 0
+    done, total = progress.get("completedUnits"), progress.get("totalUnits")
+    return done if type(done) is int and type(total) is int and 0 <= done <= total else 0
+
+
 def run_search(
     api: str,
     api_key: str,
@@ -484,10 +506,14 @@ def run_search(
     search_id = str(started.get("id") or "").strip()
     if not search_id:
         raise RuntimeError(f"{method} search did not return an id")
-    deadline = time.monotonic() + timeout_seconds
+    started_at = time.monotonic()
+    deadline = started_at + timeout_seconds
+    seen_running = False
+    maximum_servers = 0
     maximum_count = 0
     final_status = "unknown"
-    samples: list[dict[str, object]] = []
+    samples: deque[dict[str, object]] = deque(maxlen=128)
+    sample_count = 0
     try:
         while True:
             current = response_data(
@@ -499,9 +525,18 @@ def run_search(
             result_count = current["resultCount"]
             if type(result_count) is not int or result_count < 0:
                 raise RuntimeError(f"{method} search returned an invalid result count")
+            now = time.monotonic()
+            servers = completed_global_servers(current)
+            # Repeated or regressing counts cannot keep a stalled session alive.
+            first_run = final_status == "running" and not seen_running
+            if first_run or result_count > maximum_count or servers > maximum_servers:
+                deadline = now + timeout_seconds
+            seen_running = seen_running or first_run
+            maximum_servers = max(maximum_servers, servers)
             maximum_count = max(maximum_count, result_count)
+            sample_count += 1
             sample = {
-                "elapsedSeconds": timeout_seconds - max(0, int(deadline - time.monotonic())),
+                "elapsedSeconds": int(now - started_at),
                 "resultCount": result_count,
                 "status": final_status,
             }
@@ -524,9 +559,10 @@ def run_search(
                 break
             if final_status not in ("queued", "running"):
                 raise RuntimeError(f"{method} search did not complete successfully")
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            time.sleep(5)
+            time.sleep(min(5, remaining))
     finally:
         try:
             request_json(api + f"/searches/{search_id}", api_key, method="DELETE")
@@ -537,7 +573,8 @@ def run_search(
         "maximumResultCount": maximum_count,
         "finalStatus": final_status,
         "timedOut": final_status != "completed",
-        "samples": samples,
+        "sampleCount": sample_count,
+        "samples": list(samples),
     }
 
 
