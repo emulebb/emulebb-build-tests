@@ -1124,6 +1124,7 @@ def test_native_ed2k_legacy_offers_runs_existing_server_session(tmp_path: Path) 
 
 @pytest.mark.parametrize(("suite", "flag", "excluded"), [
     ("native-ed2k-unlimited-offers", "--verify-unlimited-offers", "--verify-search-phrases"),
+    ("native-ed2k-delayed-offers", "--verify-delayed-offers", "--verify-unlimited-offers"),
     ("native-ed2k-phrase-search", "--verify-search-phrases", "--verify-unlimited-offers"),
 ])
 def test_opt_in_stock_lan_sessions_are_independent(tmp_path: Path, suite: str, flag: str, excluded: str) -> None:

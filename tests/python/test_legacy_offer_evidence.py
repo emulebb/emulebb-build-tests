@@ -102,3 +102,59 @@ def test_classic_budget_rejects_duplicate_files_at_the_same_packet_count():
     trace = legacy_offer_evidence.publication_transcript(records, "192.0.2.1:4661")
     with pytest.raises(ValueError, match="different files"):
         legacy_offer_evidence.validate_epochs(trace, "192.0.2.1:4661", 2)
+
+
+def test_late_policy_requires_its_exact_advertisement():
+    expected = {0x88: 1000, "offerfiles_v": 1, "offerfiles_batch_max": 50}
+    tags = [{"name": name, "value": value} for name, value in expected.items()]
+    legacy_offer_evidence._require_tags({"tags": tags}, expected)
+    for invalid in (tags[:-1], tags + tags[-1:], tags[:-1] + [{"name": "offerfiles_batch_max", "value": 200}]):
+        with pytest.raises(ValueError, match="offerfiles_batch_max"):
+            legacy_offer_evidence._require_tags({"tags": invalid}, expected)
+
+
+def test_rejected_hashes_can_be_repaired_once_but_never_credited_twice():
+    raw = bytes.fromhex(packets()[1]["payload_hex"])
+    catalog = {i.to_bytes(16, "little").hex() for i in range(1, 201)}
+    check = legacy_offer_evidence._offer_hashes
+    assert check(raw, 200, catalog, set()) == catalog
+    repeated = ed2k_wire.encode_offer_file(file_hash=(1).to_bytes(16, "little"), name="sample.bin", size=4)
+    single = check(repeated, 1, catalog, set())
+    for body, count, known, accepted in (
+        (raw, 50, catalog, set()), (raw, 200, catalog - single, set()), (raw, 200, catalog, single),
+        (struct.pack("<I", 2) + repeated[4:] * 2, 2, catalog, set()),
+        (ed2k_wire.encode_offer_file(file_hash=(1).to_bytes(16, "little"), name="sample.bin", size=5),
+         1, catalog, set()),
+    ):
+        with pytest.raises(ValueError, match="publication packet"):
+            check(body, count, known, accepted)
+
+
+@pytest.mark.parametrize("missing", [None, "server", "client", "timestamp"])
+def test_final_index_and_last_success_must_agree_by_hash(missing):
+    hashes = {bytes([number] * 16).hex() for number in (1, 2)}
+    last = max(hashes)
+
+    class Observer:
+        @staticmethod
+        def search_hash(digest):
+            if digest.hex() == last and missing == "server":
+                return [{"hash": min(hashes).upper(), "size": 4}]
+            return [{"hash": digest.hex().upper(), "size": 4}]
+
+    def get(path):
+        digest = path.split("/")[-1]
+        status = {"state": "published", "lastSuccessAt": "2026-01-01T01:00:00Z"}
+        if digest == last and missing == "client":
+            status["state"] = "pending"
+        if digest == last and missing == "timestamp":
+            status["lastSuccessAt"] = None
+        return {"hash": digest, "publication": {"ed2k": status}}
+
+    if missing:
+        with pytest.raises(ValueError, match="searchable"):
+            legacy_offer_evidence._confirm_index(Observer(), get, hashes)
+    else:
+        assert legacy_offer_evidence._confirm_index(Observer(), get, hashes) == {
+            "searched": 2, "credited": 2, "hashes": sorted(hashes),
+        }

@@ -453,6 +453,7 @@ def build_server_config(
     advertised_address: str,
     protocol_obfuscation: bool = True,
     offerfiles_v1: bool = False,
+    offerfiles_batch_max: int | None = None,
     soft_limit_files: int = 5000,
     hard_limit_files: int = 200000,
     get_sources_cache_seconds: int = 1,
@@ -470,6 +471,11 @@ def build_server_config(
         raise ValueError("soft_limit_files must be non-negative.")
     if hard_limit_files < 0:
         raise ValueError("hard_limit_files must be non-negative.")
+    if offerfiles_batch_max is not None and (
+        not offerfiles_v1 or type(offerfiles_batch_max) is not int
+        or not 0 < offerfiles_batch_max < hard_limit_files or not soft_limit_files
+    ):
+        raise ValueError("offerfiles_batch_max requires v1, a positive soft limit and a larger hard limit.")
     if not 1 <= get_sources_cache_seconds <= 600:
         raise ValueError("get_sources_cache_seconds must be between 1 and 600.")
     hash_filter_paths = [hash_filter_path] if hash_filter_path else []
@@ -492,6 +498,7 @@ def build_server_config(
             "hard_limit_files": hard_limit_files,
             "ping_delay_seconds": 600,
             "offerfiles_v1": offerfiles_v1,
+            **({"offerfiles_batch_max": offerfiles_batch_max} if offerfiles_batch_max is not None else {}),
             "getsources_cache_secs": get_sources_cache_seconds,
         },
         "content_filter": {
@@ -541,6 +548,7 @@ def build_server_config(
         f"hard_limit_files = {hard_limit_files}",
         "ping_delay_seconds = 600",
         f"offerfiles_v1 = {str(offerfiles_v1).lower()}",
+        *([f"offerfiles_batch_max = {offerfiles_batch_max}"] if offerfiles_batch_max is not None else []),
         f"getsources_cache_secs = {get_sources_cache_seconds}",
         "",
         "[content_filter]",
@@ -729,6 +737,7 @@ def launch_server(
     allow_historical: bool = False,
     protocol_obfuscation: bool = True,
     offerfiles_v1: bool = False,
+    offerfiles_batch_max: int | None = None,
     soft_limit_files: int = 5000,
     hard_limit_files: int = 200000,
     server_udp: bool = True,
@@ -794,6 +803,7 @@ def launch_server(
         advertised_address=advertised_address,
         protocol_obfuscation=protocol_obfuscation,
         offerfiles_v1=offerfiles_v1,
+        offerfiles_batch_max=offerfiles_batch_max,
         soft_limit_files=soft_limit_files,
         hard_limit_files=hard_limit_files,
         get_sources_cache_seconds=1,

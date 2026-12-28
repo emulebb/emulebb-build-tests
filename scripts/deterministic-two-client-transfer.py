@@ -292,6 +292,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-offerfiles-v1-stock-fallback", action="store_true")
     parser.add_argument("--verify-legacy-offer-budget", action="store_true")
     parser.add_argument("--verify-unlimited-offers", action="store_true")
+    parser.add_argument("--verify-delayed-offers", action="store_true")
     parser.add_argument("--verify-search-phrases", action="store_true")
     parser.add_argument("--verify-rust-wire-identity", choices=("emulebbRust", "stockEmule072a"))
     parser.add_argument("--ed2k-server-repo")
@@ -323,13 +324,21 @@ def historical_server_allowed(args: argparse.Namespace) -> bool:
     """Only explicit stock comparisons can opt into an archived upstream server."""
     return (
         args.client2_identity == "stock_emule"
-        and not args.verify_unlimited_offers and not args.verify_search_phrases
+        and not args.verify_unlimited_offers and not args.verify_search_phrases and not args.verify_delayed_offers
         and not args.verify_native_identity and not args.verify_queued_grant
     )
 
 
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects unsupported deterministic transfer evidence combinations."""
+
+    if args.verify_delayed_offers and (
+        args.client2_identity != "stock_emule" or args.transfer_scenario != FULL_METADATA_LINK
+        or args.ed2k_server_repo or args.ed2k_server_connect_address
+        or any(value for name, value in vars(args).items()
+               if name.startswith("verify_") and name != "verify_delayed_offers")
+    ):
+        raise ValueError("Delayed offers require the current managed server and an isolated publishing session.")
 
     if args.verify_duplicate_blocks and (
         args.client2_identity != "mfc_oracle" or args.protocol_case != "plain-server-plain-clients"
@@ -4991,11 +5000,13 @@ def main(argv: list[str] | None = None) -> int:
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
-                else not (native_sx2_callback or args.verify_queued_grant)
+                else not (native_sx2_callback or args.verify_queued_grant or args.verify_delayed_offers)
             ),
-            offerfiles_v1=args.verify_offerfiles_v1_stock_fallback,
+            offerfiles_v1=args.verify_offerfiles_v1_stock_fallback or args.verify_delayed_offers,
+            offerfiles_batch_max=legacy_offer_evidence.LATE_BATCH if args.verify_delayed_offers else None,
+            hard_limit_files=5000 if args.verify_delayed_offers else 200_000,
             soft_limit_files=(
-                0 if args.verify_unlimited_offers
+                1000 if args.verify_delayed_offers else 0 if args.verify_unlimited_offers
                 else LEGACY_OFFER_SOFT_LIMIT if args.verify_legacy_offer_budget else 5_000
             ),
             server_udp=(
@@ -5421,13 +5432,19 @@ def main(argv: list[str] | None = None) -> int:
                     "name": SERVER_METADATA_SEED_NAME,
                     "description": "seed metadata before OP_SERVERIDENT",
                 }
+        client_server = f"{server_address}:{ports['ed2k_tcp']}"
+        if args.verify_delayed_offers:
+            used = set(ports.values()) | {ports["ed2k_tcp"] + offset for offset in (8, 12, 14)}
+            ports["delayed_ident_tcp"] = choose_server_port_block(p2p_address, used)
+            client_server = f"{p2p_address}:{ports['delayed_ident_tcp']}"
         rust_client.write_rust_profile(
             rust_profile,
             rust_repo=rust_repo,
             rest_addr=args.lan_bind_addr,
             rest_port=ports['client1_rest'],
             api_key=args.api_key,
-            server_endpoint=f"{server_address}:{ports['ed2k_tcp']}",
+            server_endpoint=client_server,
+            replace_servers=args.verify_delayed_offers,
             server_entry=rust_server_entry,
             local_only_discovery=True,
             local_kad_seed=rust_isolated_kad_seed,
@@ -5441,7 +5458,8 @@ def main(argv: list[str] | None = None) -> int:
                 'network.p2p.udpPort': ports['client1_udp'],
                 'security.obfuscationEnabled': (
                     protocol_case.client_crypt_supported if protocol_case is not None
-                    else not (native_sx2_callback or args.verify_download_slot_recycle or args.verify_queued_grant)
+                    else not (native_sx2_callback or args.verify_download_slot_recycle or args.verify_queued_grant
+                              or args.verify_delayed_offers)
                 ),
                 'network.servers.acceptServerListUpdates': args.transfer_scenario == SERVER_TCP_METADATA,
                 'network.connections.connectTimeoutSeconds': 10,
@@ -5496,6 +5514,58 @@ def main(argv: list[str] | None = None) -> int:
             )
         if rust_server_entry is not None:
             report["checks"]["rust_server_entry"] = rust_server_entry
+
+        publisher_profile = {
+            "client_key": CLIENT01.key,
+            "nick": rust_nickname,
+            "profile_dir": str(rust_profile),
+            "app_exe": str(rust_exe),
+            "app_sha256": file_sha256(rust_exe),
+            "source_repo": str(rust_repo),
+            "source_revision": (runtime_identity["source"]["revision"]
+                                if runtime_identity else git_head_revision(rust_repo)),
+            **({"runtime_stage_receipt": runtime_identity["receipt"]} if runtime_identity else {}),
+            "settings": str(rust_profile / rust_client.RUST_PROFILE_SETTINGS_FILE),
+            "metadata": str(rust_profile / rust_client.RUST_PROFILE_METADATA_FILE),
+            "diagnostics_dir": str(rust_diagnostics_dir),
+        }
+
+        def launch_publisher() -> str:
+            nonlocal client1_process
+            client1_process = rust_client.start_rust_client_executable(
+                rust_exe,
+                rust_profile,
+                rust_output,
+                env=rust_diagnostics_env,
+            )
+            base_url = f"http://{args.lan_bind_addr}:{ports['client1_rest']}"
+            report["checks"]["client1_rest_ready"] = rust_local_ed2k.wait_for_rest_ready(
+                base_url,
+                client1_process,
+                rust_output,
+                args.api_key,
+                args.rest_ready_timeout_seconds,
+            )
+            return base_url
+
+        if args.verify_delayed_offers:
+            # Only the Rust publisher and a stock-wire search observer participate.
+            report["profiles"] = {CLIENT01.profile_id: publisher_profile}
+            current_phase = "prepare_delayed_offers"
+            base_url = launch_publisher()
+            prepare_legacy_offer_catalog(
+                paths.source_artifacts_dir / "delayed-offer-library", base_url, args.api_key,
+                args.server_publish_timeout_seconds, count=legacy_offer_evidence.LATE_FILES,
+            )
+            current_phase = "observe_delayed_offers"
+            evidence = report["checks"]["delayed_offers"] = {}
+            legacy_offer_evidence.observe_delayed_offers(
+                evidence=evidence, server_control=server_control, server=(server_address, ports["ed2k_tcp"]),
+                listen=(p2p_address, ports["delayed_ident_tcp"]), publisher_port=ports["client1_tcp"],
+                nickname=rust_nickname, base_url=base_url, api_key=args.api_key,
+            )
+            report["status"] = "passed"
+            return 0
         if args.client2_identity == "amule":
             client2 = prepare_amule_profile(
                 paths.source_artifacts_dir, client2_identity.profile_id
@@ -5746,20 +5816,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         report["profiles"] = {
-            CLIENT01.profile_id: {
-                "client_key": CLIENT01.key,
-                "nick": rust_nickname,
-                "profile_dir": str(rust_profile),
-                "app_exe": str(rust_exe),
-                "app_sha256": file_sha256(rust_exe),
-                "source_repo": str(rust_repo),
-                "source_revision": (runtime_identity["source"]["revision"]
-                                    if runtime_identity else git_head_revision(rust_repo)),
-                **({"runtime_stage_receipt": runtime_identity["receipt"]} if runtime_identity else {}),
-                "settings": str(rust_profile / rust_client.RUST_PROFILE_SETTINGS_FILE),
-                "metadata": str(rust_profile / rust_client.RUST_PROFILE_METADATA_FILE),
-                "diagnostics_dir": str(rust_diagnostics_dir),
-            },
+            CLIENT01.profile_id: publisher_profile,
             client2_identity.profile_id: {
                 "client_key": client2_identity.key,
                 "nick": client2_identity.nick,
@@ -6049,20 +6106,7 @@ def main(argv: list[str] | None = None) -> int:
             ]
 
         current_phase = "launch_client1"
-        client1_process = rust_client.start_rust_client_executable(
-            rust_exe,
-            rust_profile,
-            rust_output,
-            env=rust_diagnostics_env,
-        )
-        base_url = f"http://{args.lan_bind_addr}:{ports['client1_rest']}"
-        report["checks"]["client1_rest_ready"] = rust_local_ed2k.wait_for_rest_ready(
-            base_url,
-            client1_process,
-            rust_output,
-            args.api_key,
-            args.rest_ready_timeout_seconds,
-        )
+        base_url = launch_publisher()
         if args.verify_legacy_offer_budget or args.verify_unlimited_offers:
             current_phase = "prepare_legacy_offer_catalog"
             prepare_legacy_offer_catalog(

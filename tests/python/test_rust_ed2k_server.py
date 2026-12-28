@@ -112,6 +112,20 @@ def test_build_server_config_writes_private_minimal_toml(tmp_path: Path) -> None
     assert "private_highid_probe" not in text
     assert "password" not in text
     assert text.endswith("\n")
+    assert "offerfiles_batch_max" not in text and "offerfiles_batch_max" not in config["limits"]
+
+
+@pytest.mark.unit
+def test_late_ident_limits_are_explicit_and_require_a_valid_policy(tmp_path: Path) -> None:
+    args = dict(ed2k_port=4661, admin_port=8080, listen_address="0.0.0.0",
+                advertised_address="172.20.0.2", soft_limit_files=1000, hard_limit_files=5000)
+    path = tmp_path / "config.toml"
+    config = rust_ed2k.build_server_config(path, **args, offerfiles_v1=True, offerfiles_batch_max=50)
+    assert config["limits"]["offerfiles_batch_max"] == 50
+    assert "offerfiles_batch_max = 50" in path.read_text(encoding="utf-8").splitlines()
+    for enabled, maximum in [(False, 50), (True, 0), (True, 5000), (True, True)]:
+        with pytest.raises(ValueError, match="offerfiles_batch_max"):
+            rust_ed2k.build_server_config(path, **args, offerfiles_v1=enabled, offerfiles_batch_max=maximum)
 
 
 @pytest.mark.unit

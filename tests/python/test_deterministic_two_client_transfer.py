@@ -620,6 +620,7 @@ def test_source_lifecycle_arguments_are_opt_in() -> None:
     assert defaults.verify_source_lifecycle is False
     assert defaults.verify_offerfiles_v1_stock_fallback is False
     assert defaults.verify_unlimited_offers is False
+    assert defaults.verify_delayed_offers is False
     assert defaults.verify_search_phrases is False
     assert defaults.source_withdraw_timeout_seconds == 30.0
     assert defaults.protocol_case is None
@@ -668,6 +669,21 @@ def test_phrase_searches_require_exact_order_and_document_and_audio_families(mon
     for wrong in [(0, 1, 2, 3), (0,), (0, 3, 3)]:
         with pytest.raises(RuntimeError, match="wrong rows"):
             run(wrong)
+
+
+def test_delayed_ident_requires_its_own_session_and_current_server() -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--client2-identity", "stock_emule", "--verify-delayed-offers"]
+    for extra in (["--ed2k-server-repo", "alternate"], ["--ed2k-server-connect-address", "192.0.2.1"]):
+        with pytest.raises(ValueError, match="Delayed offers"):
+            module.validate_args(module.parse_args([*args, *extra]))
+    accepted = module.parse_args(args)
+    module.validate_args(accepted)
+    assert not module.historical_server_allowed(accepted)
+    for flag in ("--verify-unlimited-offers", "--verify-legacy-offer-budget", "--verify-offerfiles-v1-stock-fallback",
+                 "--verify-search-phrases", "--verify-source-lifecycle"):
+        with pytest.raises(ValueError, match="Delayed offers"):
+            module.validate_args(module.parse_args([*args, flag]))
 
 
 def test_unlimited_offers_excludes_other_offer_policies() -> None:
