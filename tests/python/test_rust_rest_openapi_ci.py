@@ -708,10 +708,29 @@ def test_delayed_page_has_matching_terms_and_an_independent_identity(more):
     assert result["name"] == "oldquery newquery 42.bin"
     assert result["hash"] == "2A" * 16
     assert result["result_source_id"] == result["result_source_port"] == 0
-    snapshot = {"status": "completed", "items": [result], "resultCount": 1}
-    module._check_search_snapshot(snapshot, status="completed", digest="2a"*16)
+    snapshot = {"status": "completed", "statusReason": None, "items": [result], "resultCount": 1}
+    module._check_search_snapshot(snapshot, status="completed", digests=("2a"*16,))
     with pytest.raises(RuntimeError, match="own result"):
-        module._check_search_snapshot(snapshot, status="completed", digest="2b"*16)
+        module._check_search_snapshot(snapshot, status="completed", digests=("2b"*16,))
+
+
+@pytest.mark.parametrize("reason, count", [(None, 1), ("server-continuation-timeout", 1), ("server-page-limit", 6)])
+def test_completed_search_requires_the_exact_reason_and_all_results(reason, count):
+    module = load_module()
+    digests = tuple(f"{marker:02x}" * 16 for marker in range(1, count + 1))
+    snapshot = {"status": "completed", "statusReason": reason, "resultCount": count,
+                "items": [{"hash": digest} for digest in reversed(digests)]}
+    module._check_search_snapshot(snapshot, status="completed", digests=digests, reason=reason)
+    for wrong in {None, "server-timeout", "server-continuation-timeout", "server-page-limit"} - {reason}:
+        with pytest.raises(RuntimeError, match="statusReason"):
+            module._check_search_snapshot(dict(snapshot, statusReason=wrong), status="completed",
+                                          digests=digests, reason=reason)
+    with pytest.raises(RuntimeError, match="own result"):
+        module._check_search_snapshot(dict(snapshot, items=snapshot["items"][1:]), status="completed",
+                                      digests=digests, reason=reason)
+    del snapshot["statusReason"]
+    with pytest.raises(RuntimeError, match="statusReason"):
+        module._check_search_snapshot(snapshot, status="completed", digests=digests, reason=reason)
 
 
 def test_empty_final_search_page_is_a_valid_zero_result_reply():
@@ -725,20 +744,34 @@ def test_empty_final_search_page_is_a_valid_zero_result_reply():
 
 def test_reopened_searches_reject_missing_extra_and_cross_session_observations():
     module = load_module()
-    expected = {5: ("stopped", "11"*16), 6: ("completed", "33"*16), 7: ("stopped", None)}
+    expected = {5: ("stopped", None, ("11"*16,)), 6: ("completed", None, ("33"*16,)), 7: ("stopped", None, ()),
+                8: ("completed", "server-continuation-timeout", ("44"*16,)),
+                9: ("completed", "server-page-limit", tuple(f"{i:02x}" * 16 for i in range(1, 7)))}
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.executescript("""
-            CREATE TABLE search_sessions (id, status, result_count);
+            CREATE TABLE search_sessions (id, status, status_reason, result_count);
             CREATE TABLE search_results (session_id, claim_id, ed2k_hash);
             CREATE TABLE search_result_observations (session_id, claim_id, observation_count);
-            INSERT INTO search_sessions VALUES (5, 'stopped', 1), (6, 'completed', 1), (7, 'stopped', 0);
+            INSERT INTO search_sessions VALUES (5, 'stopped', NULL, 1), (6, 'completed', NULL, 1),
+                (7, 'stopped', NULL, 0), (8, 'completed', 'server-continuation-timeout', 1),
+                (9, 'completed', 'server-page-limit', 6);
             INSERT INTO search_results VALUES (5, 1, X'11111111111111111111111111111111'),
-                                              (6, 2, X'33333333333333333333333333333333');
-            INSERT INTO search_result_observations VALUES (5, 1, 1), (6, 2, 1);
+                                              (6, 2, X'33333333333333333333333333333333'),
+                                              (8, 3, X'44444444444444444444444444444444');
+            INSERT INTO search_result_observations VALUES (5, 1, 1), (6, 2, 1), (8, 3, 1);
         """)
+        with connection:
+            for i in range(6, 0, -1):
+                connection.execute("INSERT INTO search_results VALUES (9, ?, ?)", (i+3, bytes([i]) * 16))
+                connection.execute("INSERT INTO search_result_observations VALUES (9, ?, 1)", (i+3,))
         module.check_reopened_searches(connection, expected)
         for change in (
             "UPDATE search_sessions SET result_count=1 WHERE id=7",
+            "UPDATE search_sessions SET status_reason='server-page-limit' WHERE id=6",
+            "UPDATE search_sessions SET status_reason=NULL WHERE id=8",
+            "UPDATE search_sessions SET status_reason='server-continuation-timeout' WHERE id=9",
+            "UPDATE search_result_observations SET observation_count=2 WHERE session_id=8",
+            "DELETE FROM search_results WHERE session_id=9 AND claim_id=9",
             "UPDATE search_result_observations SET observation_count=2 WHERE session_id=5",
             "UPDATE search_result_observations SET session_id=5 WHERE session_id=6",
             "DELETE FROM search_result_observations WHERE session_id=5",
@@ -847,7 +880,7 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
     package.API_KEY = "synthetic-private"
     listener = Mock()
     monkeypatch.setattr(module.socket, "create_server", Mock(return_value=closing(listener)))
-    handoff = Mock(return_value=({1: ("stopped", None)}, True))
+    handoff = Mock(return_value=({1: ("stopped", None, ())}, True))
     reopened = Mock()
     monkeypatch.setattr(module, "prove_search_replacement", handoff)
     monkeypatch.setattr(module, "check_reopened_searches", reopened)
@@ -939,6 +972,10 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
         assert report["status"] == "passed" and report["provenRoutes"] == 6
         assert report["sourcePreparationStorage"]["persistedAcrossReopen"]
         assert report["lateSearchPhase"]["persistedAcrossReopen"]
+        assert report["lateSearchPhase"]["completed"] == report["lateSearchPhase"]["stopped"] == 4
+        assert report["partialSearchPhase"]["persistedAcrossReopen"]
+        assert report["partialSearchPhase"]["server-continuation-timeout"] == {"results": 1, "moreRequests": 1}
+        assert report["partialSearchPhase"]["server-page-limit"] == {"results": 6, "moreRequests": 5}
         assert handoff.call_args.kwargs["listener"] is listener
         assert reopened.call_args.args[1] == handoff.return_value[0]
         listener.close.assert_called_once_with()

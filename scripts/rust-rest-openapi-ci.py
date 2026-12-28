@@ -1681,19 +1681,19 @@ def _expect_search_silence(stream, duration):
     while (left := end - time.monotonic()) > 0 and select.select([stream], [], [], left)[0]:
         _, frame = native_server_login.receive_frame(stream, end + 1)
         if frame.opcode not in (0x14, ed2k_wire.OP_OFFERFILES):
-            raise RuntimeError("Unexpected request while draining a stopped search")
+            raise RuntimeError("Unexpected request while waiting for search silence")
 
 
-def _check_search_snapshot(snapshot, *, status, digest):
-    items = snapshot["items"]
-    hashes = [item["hash"].lower() for item in items]
-    expected = [digest] if digest is not None else []
-    if snapshot["status"] != status or snapshot["resultCount"] != len(expected) or hashes != expected:
-        raise RuntimeError("A search did not keep exactly its own result")
+def _check_search_snapshot(snapshot, *, status, digests, reason=None):
+    if "statusReason" not in snapshot or snapshot["statusReason"] != reason:
+        raise RuntimeError("Search statusReason did not match the server reply sequence")
+    hashes = sorted(item["hash"].lower() for item in snapshot["items"])
+    if snapshot["status"] != status or snapshot["resultCount"] != len(digests) or hashes != sorted(digests):
+        raise RuntimeError("A search did not keep exactly its own results")
 
 
 def prove_search_replacement(*, owned, listener, peer, api_key, remaining, checkpoint):
-    """Stop with a page outstanding and reuse the same server for a different search."""
+    """Prove ownership and completion reasons across searches on one server stream."""
     base = peer["base"]
     root = "/api/v1/searches"
     listener.settimeout(min(10, remaining()))
@@ -1707,7 +1707,7 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
                                              {"query": term, "method": "server"}, expected_status=201)
         return result["id"]
 
-    def await_state(session, state, count):
+    def await_state(session, state, count, *, wait_for_expiry=False):
         def ready():
             header = rust_local_ed2k.request_json(base, "GET", f"{root}/{session}", api_key)
             if header["status"] == state and header["resultCount"] == count:
@@ -1715,12 +1715,35 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
             if header["status"] not in ("queued", "running") or header["resultCount"] > count:
                 raise RuntimeError("Search reached an unexpected state before its reply")
             return None
-        # An abandoned page has a one-second grace once the next request
-        # reaches the server driver. Observe actual dispatch, not creation.
-        rust_local_ed2k.wait_for(ready, timeout_seconds=min(remaining(), 20), interval_seconds=0.05,
+        # Only the intentionally silent continuation waits out the daemon's
+        # original search deadline. Keep the phase deadline and normal waits.
+        rust_local_ed2k.wait_for(ready, timeout_seconds=remaining() if wait_for_expiry else min(remaining(), 20),
+                                 interval_seconds=0.5 if wait_for_expiry else 0.05,
                                  description=f"local search {state}", retry_exceptions=())
 
     expected = {}
+
+    def verify(session, status, markers, *, reason=None):
+        digests = tuple((bytes([value]) * 16).hex() for value in markers)
+        snapshot = rust_local_ed2k.read_search_snapshot(base, api_key, session)
+        _check_search_snapshot(snapshot, status=status, digests=digests, reason=reason)
+        for item in snapshot["items"]:
+            path = f"{root}/{session}/results/{item['id']}/observations?limit=1"
+            page = rust_local_ed2k.request_json(base, "GET", path, api_key)
+            if page["meta"]["hasMore"] or [row["observationCount"] for row in page["data"]] != [1]:
+                raise RuntimeError("Search result did not retain exactly one observation")
+        if int(session) in expected:
+            raise RuntimeError("Search replacement reused a session")
+        expected[int(session)] = (status, reason, digests)
+
+    def drain_then_dispatch(session, term, late_page):
+        # An abandoned page has a one-second grace once the next request
+        # reaches the server driver. Observe actual dispatch, not creation.
+        await_state(session, "running", 0)
+        _expect_search_silence(stream, 0.075)
+        stream.sendall(late_page)
+        _expect_search_command(stream, time.monotonic() + min(remaining(), 10), term)
+
     # None is a genuine zero-result first reply to A, followed by a paged B.
     for i, (continuation, more) in enumerate(((True, True), (True, False), (False, True), (False, None))):
         first, second = f"amberleaf{i}", f"cobaltleaf{i}"
@@ -1735,11 +1758,9 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
         rust_local_ed2k.request_json(base, "POST", f"{root}/{a}/stop", api_key, expected_status=204)
         checkpoint("search", "stopped-continuation" if continuation else "stopped-first-page", peer["role"])
         b = start(second)
-        await_state(b, "running", 0)
-        _expect_search_silence(stream, 0.075)
         paged = more is None
-        stream.sendall(_empty_final_search_page() if paged else _search_page(first, second, marker + 1, more=more))
-        _expect_search_command(stream, time.monotonic() + min(remaining(), 10), second)
+        late_page = _empty_final_search_page() if paged else _search_page(first, second, marker + 1, more=more)
+        drain_then_dispatch(b, second, late_page)
         stream.sendall(_search_page(first, second, marker + 2, more=paged))
         if paged:
             _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
@@ -1747,30 +1768,52 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
             stream.sendall(_empty_final_search_page())
         await_state(b, "completed", 1)
         checkpoint("search", "result-ownership", peer["role"])
-        for session, status, value in ((a, "stopped", marker if continuation else None), (b, "completed", marker + 2)):
-            digest = (bytes([value]) * 16).hex() if value is not None else None
-            snapshot = rust_local_ed2k.read_search_snapshot(base, api_key, session)
-            _check_search_snapshot(snapshot, status=status, digest=digest)
-            if int(session) in expected:
-                raise RuntimeError("Search replacement reused a session")
-            expected[int(session)] = (status, digest)
+        verify(a, "stopped", (marker,) if continuation else ())
+        verify(b, "completed", (marker + 2,))
         _expect_search_silence(stream, 0.075)
+
+    checkpoint("search", "continuation-timeout", peer["role"])
+    first, second = "amberbranch", "cobaltbranch"
+    a = start(first)
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 20), first)
+    stream.sendall(_search_page(first, second, 31, more=True))
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
+    await_state(a, "running", 1)
+    await_state(a, "completed", 1, wait_for_expiry=True)
+
+    checkpoint("search", "late-after-timeout", peer["role"])
+    b = start(second)
+    drain_then_dispatch(b, second, _search_page(first, second, 32, more=True))
+    checkpoint("search", "page-limit", peer["role"])
+    # All six pages advertise more. Only the first five may elicit 0x21.
+    markers = range(33, 39)
+    for marker in markers:
+        stream.sendall(_search_page(first, second, marker, more=True))
+        if marker != markers[-1]:
+            _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
+    await_state(b, "completed", len(markers))
+    _expect_search_silence(stream, 0.075)
+    checkpoint("search", "partial-result-ownership", peer["role"])
+    verify(a, "completed", (31,), reason="server-continuation-timeout")
+    verify(b, "completed", markers, reason="server-page-limit")
     return expected, refused
 
 
 def check_reopened_searches(connection, expected):
-    for session, (status, digest) in expected.items():
+    """Check each terminal reason, session membership and occurrence count after shutdown."""
+    for session, (status, reason, digests) in expected.items():
         rows = connection.execute("""
-            SELECT s.status, s.result_count, r.ed2k_hash, o.observation_count
+            SELECT s.status, s.status_reason, s.result_count, r.ed2k_hash, o.observation_count
               FROM search_sessions s
               LEFT JOIN search_results r ON r.session_id = s.id
               LEFT JOIN search_result_observations o
                 ON o.session_id = r.session_id AND o.claim_id = r.claim_id
              WHERE s.id = ?
+             ORDER BY r.ed2k_hash
         """, (session,)).fetchall()
-        result = (status, 1, bytes.fromhex(digest), 1) if digest else (status, 0, None, None)
-        if rows != [result]:
-            raise RuntimeError("A stopped or replacement search changed ownership on disk")
+        results = [(status, reason, len(digests), bytes.fromhex(digest), 1) for digest in sorted(digests)]
+        if rows != (results or [(status, reason, 0, None, None)]):
+            raise RuntimeError("A search changed its completion reason or result ownership on disk")
 
 
 def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
@@ -1896,6 +1939,12 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                                              "emptyFirstReplyThenPagedReplacement": True,
                                              "lateContinuation": [True, False],
                                              "refusedPreferredTransport": refused, "persistedAcrossReopen": False}
+                report["partialSearchPhase"] = {
+                    "completed": 2, "lateContinuationIsolated": True, "observationsPerResult": 1,
+                    "server-continuation-timeout": {"results": 1, "moreRequests": 1},
+                    "server-page-limit": {"results": 6, "moreRequests": 5},
+                    "persistedAcrossReopen": False,
+                }
         seeder = peers[0]
         checkpoint("search", "create", "seeder")
         first_search = request(seeder, "POST", "/api/v1/searches",
@@ -2110,6 +2159,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                             check = "reopen-searches"
                             check_reopened_searches(connection, peer["expectedSearches"])
                             report["lateSearchPhase"]["persistedAcrossReopen"] = True
+                            report["partialSearchPhase"]["persistedAcrossReopen"] = True
                     if integrity != ("ok",) or triggers or (process is not None and process.poll() is None):
                         raise RuntimeError("Local friend fixture teardown or database integrity was incomplete")
                     if "storageSnapshot" in peer:
