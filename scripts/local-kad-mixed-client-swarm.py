@@ -547,7 +547,9 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
         if recovery or translated:
             child_env["RUST_LOG"] = "info,emulebb_core=debug"
         if serving:
-            child_env["RUST_LOG"] += ",emulebb_core::persistence_owner=debug"
+            # The physical affinity is applied once the daemon has started.
+            # Choose the worker budget before Tokio builds its scheduler.
+            native_kad_serving.constrain_child(child_env)
         if correlation:
             child_env["RUST_LOG"] += ",emulebb_kad_dht::publish=debug"
         if pair:
@@ -717,6 +719,7 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
                     dtt=dtt, lab=lab, relay=identity, base=base, key=args.api_key, process=process,
                     stream=stream, profile=profile,
                 )
+                report["serving"]["requestedRuntimeWorkers"] = int(child_env["TOKIO_WORKER_THREADS"])
             elif fallback:
                 report["fallback"] = native_kad_promotion.observe_fallback(
                     dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,

@@ -86,6 +86,17 @@ def test_account_for_every_delivery_and_refusal_without_counting_a_transfer():
             serving.coherent({**state, **change}, **observations)
 
 
+def test_one_cpu_request_is_fixed_before_launch_and_preserves_operator_limits():
+    child = {"RUST_LOG": "info"}
+    serving.constrain_child(child)
+    assert child["TOKIO_WORKER_THREADS"] == "1"
+    assert child["RUST_LOG"].startswith("info,")
+    conflict = {"RUST_LOG": "info", "TOKIO_WORKER_THREADS": "4"}
+    with pytest.raises(ValueError, match="one Tokio worker"):
+        serving.constrain_child(conflict)
+    assert conflict == {"RUST_LOG": "info", "TOKIO_WORKER_THREADS": "4"}
+
+
 def test_schedule_includes_two_real_keepalives_under_per_ip_budgets():
     total = serving.LIMITS["network.connections.maxConnections"]
     assert serving.CAPACITY == total // 10 == len(serving.TRANSPORTS)

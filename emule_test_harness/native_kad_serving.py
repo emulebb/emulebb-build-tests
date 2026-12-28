@@ -31,6 +31,13 @@ REASK_TCP = 0x9A
 TRANSPORTS = (0x40, 0x80, 0xC0, None)
 
 
+def constrain_child(env):
+    """Request one runtime worker for the one-CPU case without replacing an operator setting."""
+    if env.setdefault("TOKIO_WORKER_THREADS", "1") != "1":
+        raise ValueError("The one-CPU Buddy comparison needs one Tokio worker")
+    env["RUST_LOG"] += ",emulebb_core::persistence_owner=debug,axum::serve=trace"
+
+
 def identity(role: str, number: int) -> bytes:
     return hashlib.sha256(f"serving-{role}-{number}".encode()).digest()[:16]
 
