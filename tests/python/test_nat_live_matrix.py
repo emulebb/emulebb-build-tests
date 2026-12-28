@@ -304,3 +304,111 @@ def test_advertisement_is_joined_to_the_translated_grant(advertised) -> None:
     else:
         assert failures == ["ed2k_peer_tcp advertised port did not match the gateway grant"]
         assert "ed2k_peer_tcp" not in ports
+
+
+def shared_status():
+    return {"data": {
+        "stats": {"ed2kConnected": True},
+        "kad": {"connected": True, "contactCount": 3, "firewallState": "firewalled"},
+        "network": {
+            "ports": {"tcp": 41662, "udp": 41662},
+            "binding": {"activeInterfaceName": "tun0", "activeConfiguredAddress": "10.8.0.2"},
+            "vpnGuard": {"mode": "block", "startupBlocked": False, "egressVerified": False, "allowedPublicIpCidrs": []},
+            "diagnostics": {
+                "readiness": "ready", "ed2kServerVerdict": "low_id",
+                "endpoints": [{
+                    "role": role, "advertisedPort": port, "localAddress": "10.8.0.2:41662",
+                    "gatewayGrant": {
+                        "backend": "pcp-natpmp", "externalAddress": f"192.0.2.2:{port}",
+                        "leaseKind": "finite", "leaseExpiresInSecs": 75,
+                    },
+                    "inbound": {"status": "unknown"},
+                } for role, port in (("ed2k_peer_tcp", 51662), ("kad_udp", 51672))],
+            },
+        },
+    }}
+
+
+def test_live_shared_listeners_keep_grants_separate_from_inbound_proof() -> None:
+    status = shared_status()
+    check = nat_live_matrix.shared_port_evidence
+    evidence = check(status, "10.8.0.2", 41662)
+    assert evidence["tcp"]["grant"]["externalPort"] == 51662
+    assert evidence["udp"]["grant"]["externalPort"] == 51672
+    assert "verifiedPort" not in evidence["tcp"] and "verifiedPort" not in evidence["udp"]
+    assert evidence["ed2kServerVerdict"] == "low_id" and evidence["kadFirewallState"] == "firewalled"
+    assert evidence["egressVerified"] is False
+    assert "192.0.2." not in str(evidence) and "10.8." not in str(evidence)
+    tcp, udp = status["data"]["network"]["diagnostics"]["endpoints"]
+    tcp.update(gatewayGrant=None, advertisedPort=41662)
+    udp["inbound"] = {"status": "peer_verified", "externalAddress": "192.0.2.2:51672"}
+    partial = check(status, "10.8.0.2", 41662)
+    assert partial["tcp"]["grant"] is None and partial["udp"]["verifiedPort"] == 51672
+
+
+@pytest.mark.parametrize("fault", [
+    "duplicate", "address", "guard", "binding", "advertisement", "evidence", "owner", "session",
+])
+def test_live_shared_listeners_reject_stale_or_unguarded_state(fault) -> None:
+    status = shared_status()
+    network = status["data"]["network"]
+    rows = network["diagnostics"]["endpoints"]
+    if fault == "duplicate":
+        rows.append(rows[0])
+    elif fault == "address":
+        rows[1]["localAddress"] = "10.8.0.4:41662"
+    elif fault == "guard":
+        network["vpnGuard"]["startupBlocked"] = True
+    elif fault == "binding":
+        network["binding"]["activeInterfaceName"] = "eth0"
+    elif fault == "advertisement":
+        rows[1]["advertisedPort"] = 51662
+    elif fault == "evidence":
+        rows[1]["inbound"] = {"status": "peer_verified", "externalAddress": "192.0.2.2:51662"}
+    elif fault == "owner":
+        rows[1]["gatewayGrant"]["backend"] = "upnp"
+    else:
+        status["data"]["kad"]["connected"] = False
+    with pytest.raises(RuntimeError):
+        nat_live_matrix.shared_port_evidence(status, "10.8.0.2", 41662)
+
+
+def test_exit_allowlist_is_required_on_every_shared_port_observation() -> None:
+    status = shared_status()
+    guard = status["data"]["network"]["vpnGuard"]
+    policy = ["192.0.2.0/24"]
+
+    def observe():
+        return nat_live_matrix.shared_port_evidence(status, "10.8.0.2", 41662, exit_policy=policy)
+
+    with pytest.raises(RuntimeError):
+        observe()
+    guard.update(allowedPublicIpCidrs=policy, publicIp="192.0.2.30")
+    with pytest.raises(RuntimeError):
+        observe()
+    guard.update(egressVerified=True, publicIp="198.51.100.10")
+    with pytest.raises(RuntimeError):
+        observe()
+    guard.update(publicIp="192.0.2.30")
+    assert observe()["egressVerified"] is True
+    guard.update(allowedPublicIpCidrs=[])
+    with pytest.raises(RuntimeError):
+        observe()
+
+
+def test_direct_listener_uses_current_udp_proof_without_relabeling_grant() -> None:
+    network = shared_status()["data"]["network"]
+    network["binding"]["activeInterfaceName"] = None
+    network["vpnGuard"]["mode"] = "off"
+    tcp, udp = network["diagnostics"]["endpoints"]
+    for row in (tcp, udp):
+        row["gatewayGrant"]["backend"] = "upnp"
+    udp.update(advertisedPort=43100, inbound={"status": "peer_verified", "externalAddress": "192.0.2.2:43100"})
+    evidence = nat_live_matrix.shared_listener_evidence(network, "10.8.0.2", 41662, backends=("upnp",))
+    assert evidence["udp"]["verifiedPort"] == evidence["udp"]["advertisedPort"] == 43100
+    assert evidence["udp"]["grant"]["externalPort"] == 51672
+    with pytest.raises(RuntimeError):
+        nat_live_matrix.shared_listener_evidence(network, "10.8.0.2", 41662, backends=())
+    udp.update(inbound={"status": "unknown"})
+    with pytest.raises(RuntimeError, match="advertisement"):
+        nat_live_matrix.shared_listener_evidence(network, "10.8.0.2", 41662, backends=("upnp",))

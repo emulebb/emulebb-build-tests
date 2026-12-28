@@ -306,6 +306,82 @@ def _advertised_ports(
     return ports, failures
 
 
+def shared_listener_evidence(
+    network: dict[str, Any], bind_ip: str, port: int, *, backends: tuple[str, ...],
+) -> dict[str, Any]:
+    """Check the live socket pair. Keep grant, advertisement and witness distinct."""
+    diag = network["diagnostics"]
+    if (network["binding"]["activeConfiguredAddress"] != bind_ip or diag["readiness"] != "ready"):
+        raise RuntimeError("shared listeners are not ready on the selected address")
+    results = {}
+    for role, protocol in (("ed2k_peer_tcp", "tcp"), ("kad_udp", "udp")):
+        matches = [row for row in diag["endpoints"] if row["role"] == role]
+        if len(matches) != 1 or network["ports"][protocol] != port:
+            raise RuntimeError(f"expected one configured {protocol} listener")
+        endpoint = matches[0]
+        if _ipv4_socket(endpoint["localAddress"]) != (bind_ip, port):
+            raise RuntimeError(f"incorrect active {protocol} listener")
+        advertised = endpoint["advertisedPort"]
+        if type(advertised) is not int or not 1 <= advertised <= 65535:
+            raise RuntimeError(f"invalid {protocol} advertisement")
+        grant = endpoint["gatewayGrant"]
+        evidence = {"localPort": port, "advertisedPort": advertised, "grant": None}
+        expected_port = port
+        if grant is not None:
+            _, mapped = _ipv4_socket(grant["externalAddress"])
+            if grant["backend"] not in backends:
+                raise RuntimeError(f"unexpected {protocol} mapping owner")
+            expected_port = mapped
+            evidence["grant"] = {
+                "backend": grant["backend"], "externalPort": mapped,
+                "leaseKind": grant["leaseKind"], "leaseExpiresInSecs": grant["leaseExpiresInSecs"],
+            }
+        inbound = endpoint["inbound"]
+        if inbound["status"] == "peer_verified" and protocol == "udp":
+            _, observed = _ipv4_socket(inbound["externalAddress"])
+            if observed != advertised:
+                raise RuntimeError(f"stale {protocol} inbound evidence")
+            # A peer-confirmed UDP route takes precedence over the gateway's suggestion.
+            expected_port = observed
+            evidence["verifiedPort"] = observed
+        elif inbound["status"] != "unknown":
+            raise RuntimeError(f"unknown {protocol} inbound verdict")
+        if advertised != expected_port:
+            raise RuntimeError(f"stale {protocol} advertisement")
+        results[protocol] = evidence
+    return results
+
+
+def shared_port_evidence(
+    status_payload: dict[str, Any], tunnel_ip: str, port: int, *, exit_policy: list[str] | None = None,
+) -> dict[str, Any]:
+    """Require both pinned listeners. Report grants and inbound evidence separately."""
+    data = _response_data(status_payload)
+    network = data["network"]
+    guard = network["vpnGuard"]
+    binding = network["binding"]
+    diag = network["diagnostics"]
+    if (guard["mode"] != "block" or guard["startupBlocked"] is not False
+            or set(guard["allowedPublicIpCidrs"]) != set(exit_policy or ())
+            or binding["activeInterfaceName"] != "tun0"
+            or binding["activeConfiguredAddress"] != tunnel_ip):
+        raise RuntimeError("shared listeners are not admitted on the guarded tunnel")
+    if exit_policy:
+        address = guard["publicIp"]
+        if (guard["egressVerified"] is not True or not isinstance(address, str)
+                or not any(ipaddress.IPv4Address(address) in ipaddress.IPv4Network(cidr) for cidr in exit_policy)):
+            raise RuntimeError("guarded egress is not verified under the expected exit policy")
+    if (data["stats"]["ed2kConnected"] is not True or data["kad"]["connected"] is not True
+            or data["kad"]["contactCount"] <= 0):
+        raise RuntimeError("live server and Kad sessions are required")
+    return {
+        "ed2kServerVerdict": diag["ed2kServerVerdict"],
+        "kadFirewallState": data["kad"]["firewallState"],
+        "egressVerified": guard["egressVerified"],
+        **shared_listener_evidence(network, tunnel_ip, port, backends=(PCP_BACKEND,)),
+    }
+
+
 def run_matrix(
     *,
     read_settings: Callable[[], dict[str, Any]],

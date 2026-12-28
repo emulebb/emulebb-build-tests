@@ -109,6 +109,84 @@ def kad_udp_packet(sequence: int = 2) -> dict[str, object]:
     )
 
 
+def test_disposable_iso_selects_one_exact_row_without_relaxing_existing_validation(tmp_path) -> None:
+    module = load_module()
+    inputs = tmp_path / "inputs.json"
+    write_inputs(inputs, [
+        {"name": "incomplete.iso"}, transfer("distribution.iso", "2" * 32),
+        transfer("linux-manual.pdf", "3" * 32),
+    ])
+    rows = module.load_safe_transfers(inputs, iso_entry=2)
+    assert rows == [transfer("distribution.iso", "2" * 32) | {"suffix": ".iso"}]
+    for entry in (None, -1, 0, 1, 3, 4):
+        with pytest.raises(RuntimeError):
+            module.load_safe_transfers(inputs, iso_entry=entry)
+
+
+def test_disposable_iso_removes_only_its_run_payload(tmp_path) -> None:
+    module = load_module()
+    run_id = "20261201T010203Z"
+    profile = tmp_path / "profiles" / "rust-windows-direct-smoke" / run_id
+    payload = profile / "payload"
+    for sub in ("incoming", "temp"):
+        (payload / sub).mkdir(parents=True)
+        (payload / sub / "example").write_bytes(b"fixture")
+    sibling = profile / "proof"
+    sibling.write_text("retained", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        module.remove_test_payload(tmp_path, run_id, profile)
+    with pytest.raises(RuntimeError):
+        module.remove_test_payload(tmp_path, "20261201T010204Z", payload)
+    module.remove_test_payload(tmp_path, run_id, payload)
+    assert not payload.exists() and sibling.read_text(encoding="utf-8") == "retained"
+
+
+@pytest.mark.parametrize("extra", [
+    [], ["--complete-transfers", "--require-diagnostics"], ["--complete-transfers", "--nat-matrix"],
+    ["--complete-transfers", "--probe-count", "1"], ["--complete-transfers", "--require-stock-bytes"],
+])
+def test_disposable_iso_cannot_mix_with_other_modes(extra):
+    with pytest.raises(RuntimeError, match="disposable ISO requires"):
+        load_module().main(["--native-windows", "--disposable-iso-entry", "1", *extra])
+
+
+def test_iso_wait_extends_only_for_new_bytes(monkeypatch, tmp_path) -> None:
+    module = load_module()
+    row = transfer("distribution.iso", "a" * 32) | {"suffix": ".iso"}
+    clock = [0]
+    parts = iter([(0, 0), (2, 0), (3, 0), (3, 1), (2, 1), (3, 1)])
+    monkeypatch.setattr(module, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+    ))
+    monkeypatch.setattr(module, "add_allowlisted_transfer", lambda *_: "only")
+
+    def snapshot(*args):
+        present, verified = next(parts)
+        return {"state": "active", "presentBytes": present, "verifiedBytes": verified}
+
+    monkeypatch.setattr(module, "transfer_snapshot", snapshot)
+    result = module.completed_transfer_evidence("unused", row, tmp_path, 11, progress=True)
+    assert clock[0] == 26 and result["reason"] == "stalled"
+    assert result["verifiedBytes"] == 1 and result["presentBytes"] == 3
+
+
+def test_native_windows_runtime_does_not_substitute_diagnostic_build(monkeypatch, tmp_path):
+    from emule_test_harness import workspace_layout
+
+    module = load_module()
+    source = tmp_path / "selected"
+    binary = tmp_path / "emulebb-rust.exe"
+    proof = {"executable": str(binary)}
+    monkeypatch.setattr(workspace_layout, "resolve_selected_workspace_repo", lambda *_: source)
+    monkeypatch.setattr(module.rust_client, "verified_runtime_stage", lambda root, output: (
+        proof if (root, output) == (source, tmp_path) else None
+    ))
+    assert module.windows_runtime(tmp_path, disposable=True) == (source, binary, proof)
+    diagnostic = tmp_path / "emulebb-rust-diagnostics.exe"
+    monkeypatch.setattr(module.rust_client, "resolve_diagnostics_executable", lambda *_: (diagnostic, None))
+    assert module.windows_runtime(tmp_path, disposable=False) == (source, diagnostic, None)
+
+
 def test_safe_transfers_require_requested_types_and_put_pdf_first(tmp_path: Path) -> None:
     module = load_module()
     inputs = tmp_path / "inputs.json"
