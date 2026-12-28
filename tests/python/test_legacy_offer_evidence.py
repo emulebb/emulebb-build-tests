@@ -12,6 +12,55 @@ from emule_test_harness import ed2k_wire, legacy_offer_evidence
 from emule_test_harness.protocol_evidence_registration import build_transfer_registration
 
 
+def _typed_packet(opcode: int, entries: dict) -> dict:
+    payload = bytearray(struct.pack("<I", len(entries)))
+    for index, (name, kind) in enumerate(entries.items(), 1):
+        row = bytearray(ed2k_wire.encode_offer_file(file_hash=bytes([index]) * 16, name=name, size=4)[4:])
+        if kind is not None:
+            struct.pack_into("<I", row, 22, 3)
+            if isinstance(kind, str):
+                row.extend(struct.pack("<BBH", 0x82, 3, len(kind)) + kind.encode("ascii"))
+            else:
+                row.extend(bytes([0x89, 3, kind]))
+        payload.extend(row)
+    direction = "send" if opcode == ed2k_wire.OP_OFFERFILES else "recv"
+    return {"direction": direction, "opcode": opcode, "payload_hex": payload.hex()}
+
+
+@pytest.mark.parametrize("integers", [True, False])
+def test_negotiated_offers_and_search_results_use_independent_type_ids(integers) -> None:
+    flags = 0x80 if integers else 0
+    login = {"direction": "recv", "opcode": ed2k_wire.OP_IDCHANGE,
+             "payload_hex": struct.pack("<II", 42, flags).hex()}
+    sent = {
+        "Orchid.Book.m4b": 1 if integers else "Audio",
+        "Orchid.Film.m2ts": 2 if integers else "Video",
+        "Orchid.Photo.cr2": 3 if integers else "Image",
+        "Orchid.Sheet.xlsx": 5 if integers else "Doc",
+        "Orchid.List.emulecollection": "EmuleCollection",
+        "Orchid.Unknown.zzunknown": None, "Orchid": None, "mp3": None,
+    }
+    for suffix in ("Package.msi", "Addon.xpi", "Bundle.zip", "Comic.cbz", "Disc.iso"):
+        sent[f"Orchid.{suffix}"] = 4 if integers else "Pro"
+    packet = _typed_packet(ed2k_wire.OP_OFFERFILES, sent)
+    check = legacy_offer_evidence.check_offered_types
+    assert check([login, packet]) == {"integerTypes": integers, "offeredTypes": sent}
+    for bad in ({"mp3": "Audio"}, {"Orchid.List.emulecollection": 8}, {"Orchid.Bundle.zip": 6},
+                {"Orchid.Book.m4b": None}, {"Orchid.Disc.iso": "Pro" if integers else 4}):
+        with pytest.raises(ValueError, match="Wrong OFFERFILES"):
+            check([login, _typed_packet(ed2k_wire.OP_OFFERFILES, sent | bad)])
+    with pytest.raises(ValueError, match="Duplicate OFFERFILES"):
+        check([login, packet, packet])
+    replies = sent.copy()
+    del replies["mp3"]
+    replies.update({"Orchid.Bundle.zip": 6, "Orchid.Disc.iso": 7, "Orchid.List.emulecollection": 8})
+    read = legacy_offer_evidence.result_type_tags
+    assert read([packet, _typed_packet(ed2k_wire.OP_SEARCHRESULT, replies)]) == replies
+    with pytest.raises(ValueError, match="Missing result packet"):
+        read([packet])
+
+
+
 def packets():
     epoch = datetime(2026, 1, 1, tzinfo=timezone.utc)
 

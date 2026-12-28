@@ -545,12 +545,13 @@ def rust_diagnostics_child_env(diagnostics_dir: Path, *, full_transfer: bool = F
 
 def prepare_legacy_offer_catalog(
     root: Path, base_url: str, api_key: str, timeout_seconds: float,
-    *, count: int = LEGACY_OFFER_CATALOG_COUNT,
+    *, count: int = LEGACY_OFFER_CATALOG_COUNT, names: tuple[str, ...] = (),
 ) -> None:
     """Hydrate the complete synthetic catalog before the first server login."""
     root.mkdir()
     for index in range(count):
-        (root / f"sample-{index:04}.bin").write_bytes(index.to_bytes(4, "little"))
+        name = names[index] if index < len(names) else f"sample-{index:04}.bin"
+        (root / name).write_bytes(index.to_bytes(4, "little"))
     rust_local_ed2k.request_json(
         base_url, "POST", "/api/v1/library/roots", api_key,
         {"path": str(root), "watchEnabled": False},
@@ -609,6 +610,7 @@ def require_unlimited_offer_packets(packets, catalog: set[str], evidence: dict) 
 
 PHRASE_SEARCH_FILES = (
     "Alpha.Beta.xlsx", "Beta.Alpha.xlsx", "Alpha.Other.Beta.xlsx", "Alpha.Beta.wv",
+    *legacy_offer_evidence.TYPE_CONTROLS,
 )
 
 
@@ -635,12 +637,20 @@ def observe_phrase_searches(
     base_url: str, api_key: str, entries: list[dict], timeout_seconds: float, evidence: list[dict],
 ) -> None:
     """Check exact sets so reordered words, gaps, omissions and duplicates all fail."""
-    for query, family, indices in (
+    cases = [
         ("Alpha Beta", "", (0, 1, 2, 3)),
         ('"Alpha Beta"', "", (0, 3)),
         ('"Alpha Beta"', "doc", (0,)),
         ('"Alpha Beta"', "audio", (3,)),
-    ):
+    ]
+    controls = legacy_offer_evidence.TYPE_CONTROLS
+    for family in ("", "audio", "video", "image", "pro", "doc", "arc", "iso", "emulecollection"):
+        indices = tuple(
+            i for i, entry in enumerate(entries) if entry["name"] in controls
+            and (not family or controls[entry["name"]][0].lower() == family)
+        )
+        cases.append(("Orchid", family, indices))
+    for query, family, indices in cases:
         request = {"query": query, "type": family, "method": "server"}
         created = rust_local_ed2k.request_json(base_url, "POST", "/api/v1/searches", api_key, request)
         search_id = str(created["id"])
@@ -658,6 +668,11 @@ def observe_phrase_searches(
         evidence.append({"request": request, "id": search_id, "expected": expected, "actual": actual})
         if actual != expected or int(page["total"]) != len(expected):
             raise RuntimeError(f"Server search returned the wrong rows: {evidence[-1]}")
+        if query == "Orchid":
+            families = {row["hash"].casefold(): row["fileType"] for row in page["items"]}
+            evidence[-1]["resultTypes"] = families
+            if families != {digest: controls[name][0] for digest, name in expected}:
+                raise RuntimeError(f"Wrong local search families: {evidence[-1]}")
 
 
 def observe_unlimited_offers(
@@ -713,10 +728,12 @@ def observe_unlimited_offers(
         )
     packets = [
         packet for packet in ed2k_tcp_packet_views(capture.records)
-        if packet["direction"] == "send" and packet["flow"] == "server" and packet["remote_addr"] == endpoint
+        if packet["flow"] == "server" and packet["remote_addr"] == endpoint
     ]
     final = evidence["afterQuietTick"]
-    tail_hash = require_unlimited_offer_packets(packets, catalog, evidence)
+    sent = [p for p in packets if p["direction"] == "send"]
+    tail_hash = require_unlimited_offer_packets(sent, catalog, evidence)
+    evidence.update(legacy_offer_evidence.check_offered_types(packets))
     observation = file_observer.observe(tail_hash, 4)
     evidence["tailSearch"] = observation
     if observation["indexed"] is not True:
@@ -6113,6 +6130,7 @@ def main(argv: list[str] | None = None) -> int:
                 paths.source_artifacts_dir / "legacy-offer-library", base_url,
                 args.api_key, args.server_publish_timeout_seconds,
                 count=UNLIMITED_OFFER_CATALOG_COUNT if args.verify_unlimited_offers else LEGACY_OFFER_CATALOG_COUNT,
+                names=legacy_offer_evidence.OFFER_TYPE_NAMES if args.verify_unlimited_offers else (),
             )
         if args.verify_unlimited_offers:
             from emule_test_harness.rust_rest_contract import iter_library_files
@@ -6152,6 +6170,14 @@ def main(argv: list[str] | None = None) -> int:
                 base_url, args.api_key, report["phrase_search_files"], args.server_publish_timeout_seconds,
                 report["checks"]["phrase_searches"],
             )
+            capture = converged_live_wire.load_current_diag_capture(
+                rust_diagnostics_dir, side="rust", process_id=client1_process.pid, allow_incomplete_active_tail=True,
+            )
+            endpoint = f"{file_observer.host}:{file_observer.port}"
+            report["checks"]["result_type_tags"] = legacy_offer_evidence.result_type_tags([
+                p for p in ed2k_tcp_packet_views(capture.records)
+                if p["flow"] == "server" and p["remote_addr"] == endpoint
+            ])
         if args.verify_unlimited_offers:
             current_phase = "observe_unlimited_offers"
             report["checks"]["unlimited_offers"] = {}

@@ -15,6 +15,68 @@ CATALOG_FILES = 1_000
 SOFT_LIMIT = sum(EPOCH_COUNTS)
 QUIET_SECONDS = 62.0
 
+# Final local result type, stock offer string, negotiated offer ID. Keep
+# server-specific reply IDs independent of all three fixture expectations.
+TYPE_CONTROLS = {
+    "Orchid.Book.m4b": ("Audio", "Audio", 1),
+    "Orchid.Film.m2ts": ("Video", "Video", 2),
+    "Orchid.Photo.cr2": ("Image", "Image", 3),
+    "Orchid.Package.msi": ("Pro", "Pro", 4),
+    "Orchid.Addon.xpi": ("Pro", "Pro", 4),
+    "Orchid.Sheet.xlsx": ("Doc", "Doc", 5),
+    "Orchid.Bundle.zip": ("Arc", "Pro", 4),
+    "Orchid.Comic.cbz": ("Arc", "Pro", 4),
+    "Orchid.Disc.iso": ("Iso", "Pro", 4),
+    "Orchid.List.emulecollection": ("EmuleCollection", "EmuleCollection", None),
+    "Orchid.Unknown.zzunknown": ("unknown", None, None),
+    "Orchid": ("unknown", None, None),
+}
+OFFER_TYPE_NAMES = (*TYPE_CONTROLS, "mp3")
+
+
+def check_offered_types(packets: list[dict]) -> dict:
+    """Validate the original file-type tags independently of server indexing."""
+    logins = [
+        bytes.fromhex(p["payload_hex"]) for p in packets
+        if p["direction"] == "recv" and p["opcode"] == ed2k_wire.OP_IDCHANGE
+    ]
+    if len(logins) != 1 or len(logins[0]) < 8:
+        raise ValueError("Expected one server login including the TCP capability flags")
+    integers = bool(int.from_bytes(logins[0][4:8], "little") & 0x80)
+    expected = {
+        name: code if integers and code is not None else term
+        for name, (_, term, code) in TYPE_CONTROLS.items()
+    }
+    expected["mp3"] = None
+    observed = {}
+    for packet in packets:
+        if packet["direction"] != "send" or packet["opcode"] != ed2k_wire.OP_OFFERFILES:
+            continue
+        for row in ed2k_wire.decode_offer_files(bytes.fromhex(packet["payload_hex"]), include_types=True):
+            name = row["name"]
+            if name in expected:
+                if name in observed:
+                    raise ValueError(f"Duplicate OFFERFILES control {name}")
+                observed[name] = row["fileType"]
+    if observed != expected:
+        raise ValueError(f"Wrong OFFERFILES type tags (integer flag {integers}): {observed!r}")
+    return {"integerTypes": integers, "offeredTypes": observed}
+
+
+def result_type_tags(packets: list[dict]) -> dict:
+    """Record what this server actually returned without prescribing a reply enum."""
+    observed = {}
+    for packet in packets:
+        if packet["direction"] != "recv" or packet["opcode"] != ed2k_wire.OP_SEARCHRESULT:
+            continue
+        for row in ed2k_wire.decode_search_results(bytes.fromhex(packet["payload_hex"]), include_types=True):
+            name = row["name"]
+            if name in TYPE_CONTROLS:
+                observed[name] = row["fileType"]
+    if observed.keys() != TYPE_CONTROLS.keys():
+        raise ValueError(f"Missing result packet evidence for {sorted(TYPE_CONTROLS.keys() - observed.keys())}")
+    return observed
+
 
 def publication_transcript(packets: list[dict], endpoint: str) -> list[dict]:
     """Retain only the login boundaries and raw outbound offers, never login payloads."""

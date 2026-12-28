@@ -56,6 +56,7 @@ CT_EMULE_MISCOPTIONS2 = 0xFE
 CT_EMULE_UDPPORTS = 0xF9
 FT_FILENAME = 0x01
 FT_FILESIZE = 0x02
+FT_FILETYPE = 0x03
 FT_SOURCES = 0x15
 FT_COMPLETE_SOURCES = 0x30
 FT_FILESIZE_HI = 0x3A
@@ -1047,7 +1048,7 @@ def _server_file_rows(reader: _Reader) -> Iterable[tuple[bytes, int, int, dict[i
         yield digest, source_id, source_port, tags
 
 
-def decode_offer_files(payload: bytes) -> list[dict[str, object]]:
+def decode_offer_files(payload: bytes, *, include_types: bool = False) -> list[dict[str, object]]:
     """Decodes OFFERFILES while preserving the original size-tag presence."""
     reader = _Reader(payload)
     rows = [
@@ -1057,6 +1058,7 @@ def decode_offer_files(payload: bytes) -> list[dict[str, object]]:
             "sourcePort": source_port,
             "sizeLow": tags.get(FT_FILESIZE),
             "sizeHigh": tags.get(FT_FILESIZE_HI),
+            **({"name": tags.get(FT_FILENAME), "fileType": tags.get(FT_FILETYPE)} if include_types else {}),
         }
         for digest, source_id, source_port, tags in _server_file_rows(reader)
     ]
@@ -1065,7 +1067,7 @@ def decode_offer_files(payload: bytes) -> list[dict[str, object]]:
     return rows
 
 
-def decode_search_results(payload: bytes) -> list[dict[str, object]]:
+def decode_search_results(payload: bytes, *, include_types: bool = False) -> list[dict[str, object]]:
     """Decodes one SEARCHRESULT page into normalized file rows."""
 
     reader = _Reader(payload)
@@ -1081,6 +1083,7 @@ def decode_search_results(payload: bytes) -> list[dict[str, object]]:
                 "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
                 "result_source_id": source_id,
                 "result_source_port": source_port,
+                **({"fileType": tags.get(FT_FILETYPE)} if include_types else {}),
             }
         )
     if reader.remaining == 1:
