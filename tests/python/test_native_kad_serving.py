@@ -108,6 +108,17 @@ def test_schedule_includes_two_real_keepalives_under_per_ip_budgets():
     assert (serving.ROUNDS - 1 - 14) * serving.ADDRESS_INTERVAL > 780
 
 
+def test_late_first_batch_cannot_borrow_the_next_address_window():
+    # A 45 second discovery can consume the entire nominal first round.
+    starts = [45 + serving.ADDRESS_INTERVAL * n for n in range(serving.ROUNDS)]
+    assert serving._round_spacing(starts) == serving.ADDRESS_INTERVAL
+    with pytest.raises(ValueError, match="Missing"):
+        serving._round_spacing(starts[1:])
+    starts[1] = starts[0] + 2 * serving.RETRY_INTERVAL
+    with pytest.raises(ValueError, match="quota"):
+        serving._round_spacing(starts)
+
+
 @pytest.mark.parametrize("failure, expected", [(None, "204"), (TimeoutError, "TimeoutError")])
 def test_network_timeout_is_fatal_and_distinct_from_wire_timeouts(monkeypatch, failure, expected):
     visits = []

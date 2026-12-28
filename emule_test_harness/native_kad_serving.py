@@ -367,6 +367,16 @@ def _refused(previous, current):
     return current
 
 
+def _round_spacing(sent):
+    """Only real first sends count towards the per-address introduction budget."""
+    if len(sent) != ROUNDS:
+        raise ValueError("Missing a measured introduction round")
+    gaps = [current - previous for previous, current in zip(sent, sent[1:])]
+    if min(gaps) <= 30:
+        raise ValueError("Introductions crossed the per-address quota")
+    return round(min(gaps), 4)
+
+
 def run(*, dtt, lab, relay, base, key, process, stream, profile):
     """Compare idle serving capacity and four active slots on one CPU across two keepalives each."""
     import psutil
@@ -475,6 +485,7 @@ def run(*, dtt, lab, relay, base, key, process, stream, profile):
                  "duplicates": 0, "incompatible": 0, "malformed": 0}
         timings = []
         loaded = []
+        sent = []
 
         def batch(step, attempt):
             need = []
@@ -489,14 +500,17 @@ def run(*, dtt, lab, relay, base, key, process, stream, profile):
                 total["callbacks"] += wire.OP_CALLBACK in expected
                 total["introductions"] += 1
                 need.append(expected)
+            if attempt == 0:
+                # Source preparation can take longer than an address window.
+                # Start the next window from actual traffic, after the last send.
+                sent.append(time.monotonic())
             for link, expected in zip(links, need, strict=True):
                 total["octets"] += receive(link, expected)
             timings.append(round(time.monotonic() - began, 4))
 
         for step in range(ROUNDS):
             if step:
-                time.sleep(max(0, next_round - time.monotonic()))
-            next_round = time.monotonic() + ADDRESS_INTERVAL
+                time.sleep(max(0, sent[-1] + ADDRESS_INTERVAL - time.monotonic()))
             if step == PING_ROUND:
                 keepalive(links, expect_pong=False)
             if step == 2:
@@ -533,6 +547,7 @@ def run(*, dtt, lab, relay, base, key, process, stream, profile):
         keepalive(links, expect_pong=True)
         comparison = _window(start, observations, loaded)
         _check_pairs(controls, loaded)
+        spacing = _round_spacing(sent)
         if measured.cpu_affinity() != [cpu]:
             raise RuntimeError("Missing two keepalive intervals under one logical CPU")
         if shared_endpoint() != shared:
@@ -548,4 +563,4 @@ def run(*, dtt, lab, relay, base, key, process, stream, profile):
             "sharedEndpoint": shared, "rounds": ROUNDS, "logicalCpus": 1,
             "connectionLimit": CONNECTIONS, "halfOpenLimit": LIMITS["network.connections.maxHalfOpenConnections"],
             "capacityRefused": True, "totals": total, "last": last, "keepaliveRounds": 2, "pongs": CAPACITY, "cleanShutdown": True,
-            "maxBatchSeconds": max(timings)}
+            "minimumRoundSeconds": spacing, "maxBatchSeconds": max(timings)}
