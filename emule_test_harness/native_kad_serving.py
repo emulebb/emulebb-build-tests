@@ -301,6 +301,27 @@ def _check_pairs(controls, loaded):
             raise ValueError("Expected one verified file with exactly the original suffix")
 
 
+def _serving_status(base, key, count, reads):
+    """Keep a network timeout distinct from a slow wire peer or a failed process."""
+    start = time.monotonic()
+    try:
+        current = relay_case.serving(base, key, count)
+    except TimeoutError as failure:
+        elapsed = time.monotonic() - start
+        # A separate liveness observation cannot redeem the failed request.
+        try:
+            rest.request_json(base, "GET", "/healthz", "", timeout_seconds=2, expected_status=204)
+            health = "204"
+        except (OSError, RuntimeError, ValueError) as error:
+            health = type(error).__name__
+        raise TimeoutError(
+            f"GET /api/v1/network timed out after {elapsed:.3f}s with {count} expected Buddies, "
+            f"{reads['count']} prior reads, healthz={health}"
+        ) from failure
+    reads["count"] += 1
+    reads["maxSeconds"] = max(reads["maxSeconds"], round(time.monotonic() - start, 4))
+    return current
+
 
 def _refused(previous, current):
     if not current or current["refused"] == previous["refused"]:
@@ -309,6 +330,7 @@ def _refused(previous, current):
             or any(current[k] != previous[k] for k in ("admitted", "capacity", "available", "active", "pending"))):
         raise ValueError("Expected one refusal and no other Buddy ownership change")
     return current
+
 
 def run(*, dtt, lab, relay, base, key, process, stream, profile):
     """Compare idle serving capacity and four active slots on one CPU across two keepalives each."""
@@ -330,8 +352,10 @@ def run(*, dtt, lab, relay, base, key, process, stream, profile):
     def wait_for(check, why):
         return rest.wait_for(check, timeout_seconds=15, interval_seconds=0.2, description=why, retry_exceptions=())
 
+    reads = {"count": 0, "maxSeconds": 0.0}
+
     def status(count=CAPACITY):
-        return relay_case.serving(base, key, count)
+        return _serving_status(base, key, count, reads)
 
     def shared_endpoint():
         return rest.shared_port_evidence(
@@ -484,7 +508,9 @@ def run(*, dtt, lab, relay, base, key, process, stream, profile):
         for link in links:
             if link.recv(1):
                 raise ValueError("Unexpected trailing payload during shutdown")
-    return {**comparison, "sourceLimit": LIMITS["transfers.maxSourcesPerFile"], "withoutServing": baseline, "busyDownload": transition, "sharedEndpoint": shared, "rounds": ROUNDS, "logicalCpus": 1,
+    return {**comparison, "sourceLimit": LIMITS["transfers.maxSourcesPerFile"], "networkReads": reads,
+            "withoutServing": baseline, "busyDownload": transition,
+            "sharedEndpoint": shared, "rounds": ROUNDS, "logicalCpus": 1,
             "connectionLimit": CONNECTIONS, "halfOpenLimit": LIMITS["network.connections.maxHalfOpenConnections"],
             "capacityRefused": True, "totals": total, "last": last, "keepaliveRounds": 2, "pongs": CAPACITY, "cleanShutdown": True,
             "maxBatchSeconds": max(timings)}

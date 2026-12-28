@@ -97,6 +97,31 @@ def test_schedule_includes_two_real_keepalives_under_per_ip_budgets():
     assert (serving.ROUNDS - 1 - 14) * serving.ADDRESS_INTERVAL > 780
 
 
+@pytest.mark.parametrize("failure, expected", [(None, "204"), (TimeoutError, "TimeoutError")])
+def test_network_timeout_is_fatal_and_distinct_from_wire_timeouts(monkeypatch, failure, expected):
+    visits = []
+
+    def read(base, key, count):
+        visits.append("network")
+        if len(visits) == 1:
+            return {"active": count}
+        raise TimeoutError("timed out")
+
+    def health(base, method, path, key, *, timeout_seconds, expected_status):
+        visits.append(path)
+        assert method == "GET" and key == "" and timeout_seconds == 2 and expected_status == 204
+        if failure:
+            raise failure
+
+    monkeypatch.setattr(serving.relay_case, "serving", read)
+    monkeypatch.setattr(serving.rest, "request_json", health)
+    reads = {"count": 0, "maxSeconds": 0.0}
+    assert serving._serving_status("local", "private", 0, reads) == {"active": 0}
+    with pytest.raises(TimeoutError, match=rf"/network timed out .*1 prior reads, healthz={expected}"):
+        serving._serving_status("local", "private", 0, reads)
+    assert visits == ["network", "network", "/healthz"] and reads["count"] == 1
+
+
 def test_pressure_batch_sits_between_the_exact_server_query_and_reply():
     wire = serving.ed2k_wire
     digest = serving.identity("search", 4)
