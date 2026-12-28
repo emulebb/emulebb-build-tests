@@ -47,6 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     backend.add_argument("--shared-port", help="Use PCP/NAT-PMP on both OpenVPN listeners")
     parser.add_argument("--dns-server", action="append", default=[], help="OpenVPN IPv4:port resolver")
     parser.add_argument("--vpn-guard-config", type=Path, help="OpenVPN exit CIDR policy")
+    parser.add_argument("--hideme-forwarding", action="store_true", help="Request hide.me forwarding on this test login")
     parser.add_argument("--document-sample", action="store_true")
     parser.add_argument("--vpn-gateway")
     parser.add_argument("--allow-unsupported-nat", action="store_true")
@@ -66,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--shared-port cannot override matrix options")
     if args.vpn_guard_config and args.shared_port is None:
         parser.error("--vpn-guard-config requires --shared-port")
+    if args.hideme_forwarding and not args.vpn_guard_config:
+        parser.error("--hideme-forwarding requires --shared-port and --vpn-guard-config")
     if args.document_sample and (not args.vpn_guard_config or args.skip_complete_transfer):
         parser.error("--document-sample requires the VPN exit policy and transfer checks")
 
@@ -168,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         command.extend(("--nat-matrix", "--igd-url", args.igd_url))
     if args.vpn_guard_config:
         command.extend(("--vpn-guard-config", translated["guard"]))
+    if args.hideme_forwarding:
+        command.append("--hideme-forwarding")
     if not args.skip_complete_transfer:
         command.extend(("--inputs", translated["inputs"]))
         command.append("--document-sample" if args.document_sample else "--complete-transfer")

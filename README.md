@@ -102,6 +102,12 @@ Rust live OpenVPN lane:
   resolver above. Include the expected executable digest. Keep the VPN
   profile outside the workspace and choose a separate report directory
   below the output root. Pass `--skip-complete-transfer` for searches only.
+  With [hide.me manual forwarding](https://hide.me/en/help/how-do-i-activate-dynamic-port-forwarding/),
+  include `--hideme-forwarding` and `--vpn-guard-config`. The tunnel container
+  adds the provider's `@pf` suffix once to the temporary login in private
+  memory. It leaves the mounted profile and secrets unchanged. Missing
+  TCP or UDP grants before or after the outage make this check inconclusive.
+  Assess HighID and the two Kad verdicts separately from the leases.
   For strict completion, supply `--inputs` with one exact approved transfer.
   For an operator-approved disposable document check, pass `--document-sample`,
   `--inputs` and `--vpn-guard-config` with `--shared-port`. Apply the

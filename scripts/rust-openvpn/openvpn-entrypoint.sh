@@ -9,7 +9,18 @@ iptables -C INPUT -i tun+ -p tcp --dport 20017 -j DROP 2>/dev/null ||
 umask 077
 mkdir -p /run/openvpn
 {
-    tr -d '\r\n' < /run/secrets/openvpn_user
+    case "${EMULEBB_TEST_HIDEME_FORWARDING:-0}" in
+        0) tr -d '\r\n' < /run/secrets/openvpn_user ;;
+        1)
+            # Only the transient login opts in. Never pass user data in argv.
+            awk '
+                { sub(/\r$/, ""); if (NR != 1 || !length($0) || /\r/) exit 1 }
+                { printf "%s%s", $0, ($0 ~ /@pf$/ ? "" : "@pf") }
+                END { if (NR != 1) exit 1 }
+            ' /run/secrets/openvpn_user
+            ;;
+        *) exit 1 ;;
+    esac
     printf '\n'
     tr -d '\r\n' < /run/secrets/openvpn_password
     printf '\n'

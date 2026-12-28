@@ -3,7 +3,10 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shlex
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -174,6 +177,8 @@ def test_openvpn_compose_keeps_control_port_image_and_log_selection() -> None:
     assert "}/StaticKey.pem:/gluetun/StaticKey.pem:ro" in compose
     assert "}:/gluetun" not in compose
     assert "secrets: [openvpn_user, openvpn_password]" in compose
+    assert '${EMULEBB_TEST_HIDEME_FORWARDING:-0}' in compose
+    assert "/run/openvpn:mode=0700" in compose
     assert "${EMULEBB_TEST_RUST_LOG-info}" in compose
     assert "${EMULEBB_TEST_RUST_IMAGE-ghcr.io/emulebb/emulebb-rust:0.1.0-beta.1}" in compose
 
@@ -423,6 +428,75 @@ def test_shared_listeners_require_the_interface_guard_and_one_lease_owner() -> N
     assert "network.nat.pcpServerIp" not in settings
     assert "network.p2p.bindIp" not in settings
     assert "obfuscation" not in str(settings)
+
+
+@pytest.mark.parametrize("enabled,login,expected", [
+    ("0", "fixture", "fixture"),
+    ("1", "fixture", "fixture@pf"),
+    ("1", "fixture@pf", "fixture@pf"),
+    ("1", "two\nlines", None),
+    ("1", "", None),
+    ("bad", "fixture", None),
+])
+def test_ephemeral_tunnel_login(tmp_path, enabled, login, expected):
+    # Exercise only the account file writer, using synthetic inputs under the test root.
+    shell = shutil.which("sh")
+    if os.name == "nt" and (git := shutil.which("git")):
+        git_shell = Path(git).resolve().parents[1] / "bin" / "sh.exe"
+        if git_shell.is_file():
+            shell = str(git_shell)
+    if not shell:
+        pytest.skip("POSIX shell or Git for Windows required for container entrypoint")
+    owner = Path(__file__).resolve().parents[2] / "scripts" / "rust-openvpn" / "openvpn-entrypoint.sh"
+    entry = owner.read_text(encoding="utf-8")
+    writer = entry[entry.index("umask 077"):entry.index("exec openvpn")].replace("/run/", "./run/")
+    secrets_dir = tmp_path / "run" / "secrets"
+    secrets_dir.mkdir(parents=True)
+    account = secrets_dir / "openvpn_user"
+    secret = secrets_dir / "openvpn_password"
+    original = (login + "\r\n").encode()
+    account.write_bytes(original)
+    secret.write_bytes(b"synthetic$phrase\r\n")
+    proc = subprocess.run(
+        [shell, "-s"], input="set -eu\n" + writer, text=True, capture_output=True, cwd=tmp_path,
+        env={**os.environ, "EMULEBB_TEST_HIDEME_FORWARDING": enabled}, check=False,
+    )
+    assert proc.stdout == proc.stderr == ""
+    assert account.read_bytes() == original
+    assert secret.read_bytes() == b"synthetic$phrase\r\n"
+    if expected is None:
+        assert proc.returncode != 0
+    else:
+        assert proc.returncode == 0
+        target = tmp_path / "run" / "openvpn" / "auth.conf"
+        assert target.read_bytes() == (expected + "\nsynthetic$phrase\n").encode()
+        if os.name != "nt":
+            assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_requested_forwarding_requires_current_grants_on_both_sides_of_replacement():
+    module = load_module()
+    owner = module.nat_live_matrix.PCP_BACKEND
+    nat = {"enabled": True, "backend": owner, "protocol": "nat_pmp_v0", "gatewayDiscovered": True}
+    grant = {"backend": owner, "leaseKind": "finite", "leaseExpiresInSecs": 12}
+    active = {"grant": grant}
+    missing = {"grant": None}
+    good = module.forwarding_observation({"tcp": active, "udp": active}, {"data": nat})
+    report = {"forwarding": {"beforeOutage": good, "afterRecovery": good}}
+    assert module.forwarding_verified(report)
+    for protocol in ("tcp", "udp"):
+        for invalid in (missing, {"grant": dict(grant, leaseExpiresInSecs=0)}):
+            ports = {"tcp": active, "udp": active, protocol: invalid}
+            partial = module.forwarding_observation(ports, dict(nat, lastError="private detail"))
+            assert partial["activeGrants"][protocol] is False
+            assert "private detail" not in str(partial)
+            for phase in ("beforeOutage", "afterRecovery", "afterTransfer"):
+                run = {"forwarding": {**report["forwarding"], phase: partial}}
+                if phase == "afterTransfer":
+                    run["sharedPortAfterTransfer"] = ports
+                assert not module.forwarding_verified(run)
+    with pytest.raises(RuntimeError, match="owner"):
+        module.forwarding_observation({}, dict(nat, backend="upnp"))
 
 
 def test_openvpn_document_uses_only_selected_inputs_and_exit_policy(tmp_path) -> None:

@@ -23,12 +23,12 @@ def load_module():
     return module
 
 
-@pytest.mark.parametrize("topology, shared, document", [
-    ("gluetun", False, False), ("openvpn", False, False),
-    ("openvpn", True, False), ("openvpn", True, True),
+@pytest.mark.parametrize("topology, shared, document, forwarding", [
+    ("gluetun", False, False, False), ("openvpn", False, False, False),
+    ("openvpn", True, False, False), ("openvpn", True, True, False), ("openvpn", True, True, True),
 ])
 def test_launcher_uses_selected_checkout_and_tunnel_policy(
-    monkeypatch, tmp_path: Path, topology: str, shared: bool, document: bool,
+    monkeypatch, tmp_path: Path, topology: str, shared: bool, document: bool, forwarding: bool,
 ) -> None:
     module = load_module()
     workspace = tmp_path / "workspace"
@@ -78,6 +78,7 @@ def test_launcher_uses_selected_checkout_and_tunnel_policy(
             str(report),
             *(["--inputs", str(inputs)] if not shared or document else []),
             *(["--vpn-guard-config", str(guard), "--document-sample"] if document else []),
+            *(["--hideme-forwarding"] if forwarding else []),
             "--image",
             "local/emulebb-rust:test",
             "--expected-executable-sha256",
@@ -111,6 +112,7 @@ def test_launcher_uses_selected_checkout_and_tunnel_policy(
     assert ("--inputs" in command) == (not shared or document)
     assert ("--document-sample" in command) == document
     assert ("--vpn-guard-config" in command) == document
+    assert ("--hideme-forwarding" in command) == forwarding
     if document:
         assert command[command.index("--vpn-guard-config") + 1] == "/wsl/workspace/guard.json"
         assert command[command.index("--inputs") + 1] == "/wsl/workspace/inputs.json"

@@ -657,6 +657,37 @@ def require_tunnel_routes(container: str, resolvers: list[str]) -> None:
             raise RuntimeError("the public or resolver route did not use tun0")
 
 
+def forwarding_observation(snapshot: dict, nat_payload: dict) -> dict:
+    """Record settled grants without treating them as inbound peer evidence."""
+    nat = response_data(nat_payload)
+    if nat.get("enabled") is not True or nat.get("backend") not in (None, nat_live_matrix.PCP_BACKEND):
+        raise RuntimeError("unexpected tunnel mapping owner")
+    protocol = nat.get("protocol")
+    if protocol is not None and protocol not in nat_live_matrix.PCP_PROTOCOLS:
+        raise RuntimeError("unexpected tunnel mapping protocol")
+    current = {}
+    for transport in ("tcp", "udp"):
+        grant = snapshot[transport]["grant"]
+        expires = grant.get("leaseExpiresInSecs") if grant else None
+        current[transport] = bool(
+            grant and grant["backend"] == nat_live_matrix.PCP_BACKEND
+            and grant["leaseKind"] == "finite" and type(expires) is int and expires > 0
+        )
+    return {
+        "gatewayDiscovered": nat.get("gatewayDiscovered") is True,
+        "protocol": protocol, "reportedError": bool(nat.get("lastError")),
+        "activeGrants": current, "bothGranted": all(current.values()),
+    }
+
+
+def forwarding_verified(report: dict) -> bool:
+    """Require independent current grants after both walks and any later transfer."""
+    phases = ["beforeOutage", "afterRecovery"]
+    if "sharedPortAfterTransfer" in report:
+        phases.append("afterTransfer")
+    return all(report["forwarding"][phase]["bothGranted"] is True for phase in phases)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -716,6 +747,9 @@ def main() -> int:
         help="Pin TCP and UDP to one local number with tunnel-only PCP/NAT-PMP discovery.",
     )
     parser.add_argument("--vpn-guard-config", type=Path, help="Operator VPN Guard exit allowlist")
+    parser.add_argument(
+        "--hideme-forwarding", action="store_true", help="Request hide.me forwarding for this guarded test only",
+    )
     parser.add_argument("--document-sample", action="store_true", help="Request one small Linux PDF on the guarded route")
     parser.add_argument(
         "--nat-matrix",
@@ -753,6 +787,8 @@ def main() -> int:
 
     if args.vpn_guard_config and args.shared_port is None:
         parser.error("--vpn-guard-config requires --shared-port")
+    if args.hideme_forwarding and not args.vpn_guard_config:
+        parser.error("--hideme-forwarding requires --shared-port and --vpn-guard-config")
     if args.document_sample and (not args.vpn_guard_config or args.complete_transfer or not args.inputs.is_file()):
         parser.error("an isolated document sample requires --inputs and --vpn-guard-config without --complete-transfer")
     profile_settings = openvpn_profile_settings(args.binding_mode, args.dns_server, args.shared_port)
@@ -798,6 +834,7 @@ def main() -> int:
     env = {
         **os.environ,
         "EMULEBB_TEST_VPN_PRIVATE_ROOT": str(args.private_root.resolve()),
+        "EMULEBB_TEST_HIDEME_FORWARDING": "1" if args.hideme_forwarding else "0",
         "EMULEBB_TEST_RUST_LOG": args.rust_log,
         "EMULEBB_TEST_RUST_IMAGE": args.image,
     }
@@ -827,6 +864,8 @@ def main() -> int:
             args.disable_protocol_obfuscation or args.nat_matrix
         ),
     }
+    if args.hideme_forwarding:
+        report["forwarding"] = {"requested": True}
     if args.drop_inbound_packets_over is not None:
         report["inboundPacketDropThresholdBytes"] = args.drop_inbound_packets_over
     if args.tunnel_egress_delay_ms is not None:
@@ -1219,6 +1258,10 @@ def main() -> int:
             report["sharedPortAfter"] = nat_live_matrix.shared_port_evidence(
                 request_json(api + "/status", api_key), tun_ip, args.shared_port, exit_policy=prefixes,
             )
+            if args.hideme_forwarding:
+                report["forwarding"]["beforeOutage"] = forwarding_observation(
+                    report["sharedPortAfter"], request_json(api + "/nat", api_key),
+                )
             if any(item.get("finalStatus") != "completed" for item in observations):
                 raise RuntimeError("a guarded search did not complete")
         rust_logs = docker("logs", rust, check=False)
@@ -1469,6 +1512,10 @@ def main() -> int:
             report["sharedPortFinal"] = nat_live_matrix.shared_port_evidence(
                 request_json(api + "/status", api_key), recovered_ip, args.shared_port, exit_policy=prefixes,
             )
+            if args.hideme_forwarding:
+                report["forwarding"]["afterRecovery"] = forwarding_observation(
+                    report["sharedPortFinal"], request_json(api + "/nat", api_key),
+                )
         report["tunnelRecovered"] = True
         report["recoveryAccounting"] = (
             server_failure_accounting.compare_after_local_failure(
@@ -1488,6 +1535,10 @@ def main() -> int:
                 report["sharedPortAfterTransfer"] = nat_live_matrix.shared_port_evidence(
                     request_json(api + "/status", api_key), recovered_ip, args.shared_port, exit_policy=prefixes,
                 )
+                if args.hideme_forwarding:
+                    report["forwarding"]["afterTransfer"] = forwarding_observation(
+                        report["sharedPortAfterTransfer"], request_json(api + "/nat", api_key),
+                    )
             else:
                 report["documentSample"] = {"status": "no_eligible_result"}
         completed = True
@@ -1549,7 +1600,8 @@ def main() -> int:
         report["remainingTestVolumes"] = remaining_volumes
         report["cleanTeardown"] = clean_teardown
         if completed and clean_teardown:
-            report["status"] = "inconclusive" if documents == [] else "passed"
+            missing_grants = args.hideme_forwarding and not forwarding_verified(report)
+            report["status"] = "inconclusive" if documents == [] or missing_grants else "passed"
         elif completed and "error" not in report:
             report["error"] = "isolated Compose teardown was not clean"
         args.report.write_text(
