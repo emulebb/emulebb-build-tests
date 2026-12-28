@@ -713,6 +713,7 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
             if serving:
                 report["serving"] = native_kad_serving.run(
                     dtt=dtt, lab=lab, relay=identity, base=base, key=args.api_key, process=process,
+                    stream=stream, profile=profile,
                 )
             elif fallback:
                 report["fallback"] = native_kad_promotion.observe_fallback(

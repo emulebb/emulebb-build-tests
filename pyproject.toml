@@ -271,9 +271,11 @@ testpaths = [
     "test_deterministic_two_client_transfer.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_promotion.py",
+    "test_native_kad_serving.py",
 ]
 "emule_test_harness/native_slot_recycle.py" = [
     "test_native_kad_promotion.py",
+    "test_native_kad_serving.py",
     "test_native_kad_source_replay.py",
     "test_rust_gluetun_smoke.py",
 ]

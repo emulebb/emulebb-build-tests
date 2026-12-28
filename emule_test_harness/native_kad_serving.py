@@ -11,11 +11,14 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 
 from . import buddy_callback_probe as wire, ed2k_wire, native_kad_rendezvous as relay_case, rust_local_ed2k as rest
+from . import native_server_login, native_slot_recycle as recycle
 
 CONNECTIONS = 40
 LIMITS = {
     "network.connections.maxConnections": CONNECTIONS,
     "network.connections.maxHalfOpenConnections": 8,
+    # Only one source exists for each synthetic file in both measured windows.
+    "transfers.maxSourcesPerFile": 1,
 }
 CAPACITY = CONNECTIONS // 10
 PING_ROUND = 20
@@ -177,8 +180,138 @@ def coherent(state, *, callbacks, introductions, octets, replaced, duplicates, i
     return state
 
 
-def run(*, dtt, lab, relay, base, key, process):
-    """Observe two upstream ten-minute keepalive intervals on a constrained daemon."""
+def _wait_for_source(listener, stream, digest: bytes, *, wait_seconds: float) -> int:
+    """Answer the private server if the scheduler asks before using the file-link hint."""
+    host, port = listener.getsockname()
+    replies = 0
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("The downloader never connected to its serving fixture")
+        ready, _, _ = select.select([stream, listener], [], [], remaining)
+        if stream not in ready:
+            if listener in ready:
+                return replies
+            continue
+        _, request = native_server_login.receive_frame(stream, deadline)
+        if request.opcode in (0x14, ed2k_wire.OP_OFFERFILES):
+            continue
+        if (request.opcode != ed2k_wire.OP_GETSOURCES
+                or request.payload != ed2k_wire.encode_source_request(digest, len(recycle.PAYLOAD)) or replies):
+            raise ValueError("Unexpected source request during single-source qualification")
+        # Only the original listener may serve this file. The link and
+        # server advertise the very same HighID and TCP port.
+        body = digest + b"\x01" + socket.inet_aton(host) + struct.pack("<H", port)
+        stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_FOUNDSOURCES, body))
+        replies += 1
+
+
+def _serve_search(stream, term: str, digest: bytes, concurrent) -> None:
+    """Run a measured round while a particular live server query awaits its reply."""
+    deadline = time.monotonic() + 10
+    while True:
+        _, request = native_server_login.receive_frame(stream, deadline)
+        if request.opcode in (0x14, ed2k_wire.OP_OFFERFILES, ed2k_wire.OP_GETSOURCES, ed2k_wire.OP_GETSOURCES_OBFU):
+            # The same private login also carries list, sharing and source requests.
+            continue
+        if (request.opcode, request.payload) != (ed2k_wire.OP_SEARCHREQUEST, ed2k_wire.encode_search_request(term)):
+            raise ValueError(f"Unexpected server request during serving comparison: {request.opcode:#x}")
+        break
+    offer = ed2k_wire.encode_offer_file(file_hash=digest, name=term + ".bin", size=4096)
+    # Return a neutral result without another peer or a continuation page.
+    page = offer[:20] + bytes(6) + offer[26:] + b"\x00"
+    concurrent()
+    stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_SEARCHRESULT, page))
+
+
+def _search(base, key, stream, serial, concurrent):
+    term = f"homelabcheck{serial}"
+    digest = identity("search", serial)
+    start = time.monotonic()
+    created = rest.request_json(base, "POST", "/api/v1/searches", key,
+                                {"query": term, "method": "server"}, expected_status=201)
+    session = created["id"]
+    _serve_search(stream, term, digest, concurrent)
+
+    def completed():
+        result = rest.read_search_snapshot(base, key, session)
+        if result["status"] in ("queued", "running"):
+            return None
+        if (result["status"] != "completed" or result["resultCount"] != 1
+                or [item["hash"].lower() for item in result["items"]] != [digest.hex()]):
+            raise ValueError("The active server search did not receive exactly its own file")
+        return result
+
+    rest.wait_for(completed, timeout_seconds=10, interval_seconds=0.05,
+                  description="exact server result while queued", retry_exceptions=())
+    return {"session": session, "resultHash": digest.hex(), "seconds": round(time.monotonic() - start, 4)}
+
+
+def _traffic(*, dtt, base, key, stream, profile, source, serial, concurrent, while_queued=None):
+    """Keep a real download queued across an independent search and optional relay batch."""
+    name = f"serving-{serial}.bin"
+    expected, sha = recycle.fixture_identity(serial)
+    result = {}
+
+    def submit(link, file_hash):
+        if file_hash != expected:
+            raise ValueError("Wrong serving control fixture")
+        result["job"] = dtt.add_download(base, key, link, expected)["jobId"]
+
+    def before_accept(listener, digest):
+        result["sourceReplies"] = _wait_for_source(listener, stream, digest, wait_seconds=listener.gettimeout())
+
+    def between_grants(port, owner):
+        if while_queued:
+            while_queued(port, owner)
+        result["search"] = _search(base, key, stream, serial, concurrent)
+
+    start = time.monotonic()
+    wire_result = recycle.observe(
+        source, serial, submit, file_name=name, before_accept=before_accept, between_grants=between_grants,
+    )
+    if wire_result["fileHash"] != expected or wire_result["sha256"] != sha or "search" not in result:
+        raise ValueError("Serving control lost the queue or file identity")
+    delivery = rest.wait_for_download_completed(
+        base, key, result["job"], expected_hash=expected, expected_size=len(recycle.PAYLOAD),
+        expected_sha256=sha, expected_delivery_path=profile / "incoming" / name, timeout_seconds=45,
+    )
+    return {**result, "fileHash": expected, "sha256": sha, "verifiedBytes": delivery["sizeBytes"],
+            "regrantedRange": wire_result["regrantedRange"], "seconds": round(time.monotonic() - start, 4)}
+
+
+def _window(start, observations, traffic):
+    seconds = time.monotonic() - start
+    if seconds < 1200 or len(observations) != ROUNDS + 1 or len(traffic) != 3:
+        raise RuntimeError("Incomplete constrained comparison window")
+    return {"seconds": round(seconds, 3), "initial": observations[0], "final": observations[-1],
+            "peakSampled": {field: max(row[field] for row in observations) for field in observations[0]},
+            "traffic": traffic}
+
+
+def _check_pairs(controls, loaded):
+    pairs = [*controls, *loaded]
+    for get in (lambda row: row["job"], lambda row: row["search"]["session"], lambda row: row["sha256"]):
+        if len({get(row) for row in pairs}) != 6:
+            raise ValueError("Reused a file, download or search in the comparison")
+    for row in pairs:
+        if (row["regrantedRange"] != [recycle.PREFIX_LENGTH, len(recycle.PAYLOAD)]
+                or row["verifiedBytes"] != len(recycle.PAYLOAD)):
+            raise ValueError("Expected one verified file with exactly the original suffix")
+
+
+
+def _refused(previous, current):
+    if not current or current["refused"] == previous["refused"]:
+        return None
+    if (current["refused"] != previous["refused"] + 1
+            or any(current[k] != previous[k] for k in ("admitted", "capacity", "available", "active", "pending"))):
+        raise ValueError("Expected one refusal and no other Buddy ownership change")
+    return current
+
+def run(*, dtt, lab, relay, base, key, process, stream, profile):
+    """Compare idle serving capacity and four active slots on one CPU across two keepalives each."""
     import psutil
 
     measured = psutil.Process(process.pid)
@@ -187,8 +320,12 @@ def run(*, dtt, lab, relay, base, key, process):
 
     def snapshot():
         usage = measured.cpu_times()
+        sockets = measured.net_connections(kind="inet4")
+        tcp = [item for item in sockets if item.type == socket.SOCK_STREAM]
         return {"cpuSeconds": round(usage.user + usage.system, 3), "rssBytes": measured.memory_info().rss,
-                "handles": measured.num_handles(), "threads": measured.num_threads()}
+                "handles": measured.num_handles(), "threads": measured.num_threads(),
+                "tcpSockets": len(tcp), "udpSockets": len(sockets) - len(tcp),
+                "established": sum(item.status == psutil.CONN_ESTABLISHED for item in tcp)}
 
     def wait_for(check, why):
         return rest.wait_for(check, timeout_seconds=15, interval_seconds=0.2, description=why, retry_exceptions=())
@@ -201,10 +338,65 @@ def run(*, dtt, lab, relay, base, key, process):
             rest.request_json(base, "GET", "/api/v1/status", key), relay.bind_ip, relay.tcp_port,
         )
 
+    def work(step, count, batch):
+        # Fit three independent payloads per window around both real keepalives.
+        return _traffic(
+            dtt=dtt, base=base, key=key, stream=stream, profile=profile, source=lab.reader_hosts[CAPACITY + 1],
+            serial=1 + step // PING_ROUND + (3 if count else 0), concurrent=batch,
+        )
+
+    def require(count):
+        current = status(count)
+        if not current or current["capacity"] != CAPACITY:
+            raise RuntimeError(f"Expected eligible service with {count} active clients")
+        return current
+
     with ExitStack() as owned:
         shared = shared_endpoint()
+        if len(lab.reader_hosts) < CAPACITY + 2 or len(set(lab.reader_hosts)) != len(lab.reader_hosts):
+            raise RuntimeError("The download needs one reserved address distinct from every Buddy")
+        require(0)
+        start = time.monotonic()
+        observations = [snapshot()]
+        controls = []
+        for step in range(ROUNDS):
+            if step:
+                time.sleep(max(0, next_round - time.monotonic()))
+            next_round = time.monotonic() + ADDRESS_INTERVAL
+            sample_at = time.monotonic() + 2 * RETRY_INTERVAL
+            if step % PING_ROUND == 0:
+                controls.append(work(step, 0, lambda: None))
+            # Match the idle sample time to the third batch of the loaded round.
+            time.sleep(max(0, sample_at - time.monotonic()))
+            if require(0)["admitted"]:
+                raise RuntimeError("The no-Buddy control admitted a client")
+            observations.append(snapshot())
+        baseline = _window(start, observations, controls)
+        if measured.cpu_affinity() != [cpu] or shared_endpoint() != shared:
+            raise RuntimeError("Control changed CPU affinity or listener")
         peers = [Peer.create(dtt, address, i) for i, address in enumerate(lab.reader_hosts[:CAPACITY])]
-        links = [peer.attach(owned, relay) for peer in peers]
+        # Outside the measured windows, hold a real transfer while capacity
+        # is available. Send the identical offer from the same UDP socket
+        # before and after the download has released its peer endpoint.
+        free = require(0)
+        probe = udp(owned, peers[0].address)
+
+        def occupied(port, owner):
+            peers[0] = replace(peers[0], tcp=port, owner=owner)
+            peers[0].offer(probe, relay)
+            wait_for(lambda: _refused(free, status(0)), "conflict with the active download")
+            if select.select([probe], [], [], 0)[0]:
+                raise ValueError("Active download also received a FINDBUDDY response")
+
+        transition = _traffic(
+            dtt=dtt, base=base, key=key, stream=stream, profile=profile, source=peers[0].address,
+            serial=7, concurrent=lambda: None, while_queued=occupied,
+        )
+        if (transition["regrantedRange"] != [recycle.PREFIX_LENGTH, len(recycle.PAYLOAD)]
+                or transition["verifiedBytes"] != len(recycle.PAYLOAD) or not _refused(free, require(0))):
+            raise ValueError("Busy Buddy admission lost the original transfer or changed ownership")
+        links = [peers[0].attach(owned, relay, datagram=probe)]
+        links.extend(peer.attach(owned, relay) for peer in peers[1:])
         first = wait_for(status, "four active native Buddy sockets")
         if first["capacity"] != CAPACITY:
             raise RuntimeError(f"Wrong effective serving budget {first}")
@@ -213,13 +405,7 @@ def run(*, dtt, lab, relay, base, key, process):
         overflow = udp(owned, extra.address)
         extra.offer(overflow, relay)
 
-        def refused():
-            data = status()
-            if data and data["refused"] > first["refused"]:
-                return data
-            return None
-
-        wait_for(refused, "capacity refusal retaining four owners")
+        wait_for(lambda: _refused(first, status()), "capacity refusal retaining four owners")
         if select.select([overflow], [], [], 0)[0]:
             raise ValueError("Excess FINDBUDDY received a reply")
         requesters = [udp(owned, address) for address in lab.helpers[1:CAPACITY + 1]]
@@ -229,6 +415,25 @@ def run(*, dtt, lab, relay, base, key, process):
         total = {"callbacks": 0, "introductions": 0, "octets": 0, "replaced": 0,
                  "duplicates": 0, "incompatible": 0, "malformed": 0}
         timings = []
+        loaded = []
+
+        def batch(step, attempt):
+            need = []
+            began = time.monotonic()
+            for peer, sender in zip(peers, requesters, strict=True):
+                packets, expected = peer.packets(sender, step, attempt == 0 and step % 2 == 0)
+                for packet in packets:
+                    send(sender, relay, packet)
+                if attempt == 0:
+                    send(sender, relay, packets[0])
+                    total["duplicates"] += 1
+                total["callbacks"] += wire.OP_CALLBACK in expected
+                total["introductions"] += 1
+                need.append(expected)
+            for link, expected in zip(links, need, strict=True):
+                total["octets"] += receive(link, expected)
+            timings.append(round(time.monotonic() - began, 4))
+
         for step in range(ROUNDS):
             if step:
                 time.sleep(max(0, next_round - time.monotonic()))
@@ -258,28 +463,18 @@ def run(*, dtt, lab, relay, base, key, process):
             for attempt in range(3):
                 if attempt:
                     time.sleep(RETRY_INTERVAL)
-                need = []
-                began = time.monotonic()
-                for peer, sender in zip(peers, requesters, strict=True):
-                    packets, expected = peer.packets(sender, step, attempt == 0 and step % 2 == 0)
-                    for packet in packets:
-                        send(sender, relay, packet)
-                    if attempt == 0:
-                        send(sender, relay, packets[0])
-                        total["duplicates"] += 1
-                    total["callbacks"] += wire.OP_CALLBACK in expected
-                    total["introductions"] += 1
-                    need.append(expected)
-                for link, expected in zip(links, need, strict=True):
-                    total["octets"] += receive(link, expected)
-                timings.append(round(time.monotonic() - began, 4))
+                if attempt == 0 and step % PING_ROUND == 0:
+                    loaded.append(work(step, CAPACITY, lambda: batch(step, attempt)))
+                else:
+                    batch(step, attempt)
             last = wait_for(lambda: coherent(status(), **total), "matching Buddy byte and delivery counts")
             if select.select([*links, *requesters, overflow, stale], [], [], 0)[0]:
                 raise ValueError("Unsolicited packet or closed socket outside the selected round")
             observations.append(snapshot())
         keepalive(links, expect_pong=True)
-        elapsed = time.monotonic() - start
-        if elapsed < 1200 or measured.cpu_affinity() != [cpu]:
+        comparison = _window(start, observations, loaded)
+        _check_pairs(controls, loaded)
+        if measured.cpu_affinity() != [cpu]:
             raise RuntimeError("Missing two keepalive intervals under one logical CPU")
         if shared_endpoint() != shared:
             raise ValueError("Listener changed during shared-port service")
@@ -289,8 +484,7 @@ def run(*, dtt, lab, relay, base, key, process):
         for link in links:
             if link.recv(1):
                 raise ValueError("Unexpected trailing payload during shutdown")
-    return {"sharedEndpoint": shared, "rounds": ROUNDS, "seconds": round(elapsed, 3), "logicalCpus": 1,
+    return {**comparison, "sourceLimit": LIMITS["transfers.maxSourcesPerFile"], "withoutServing": baseline, "busyDownload": transition, "sharedEndpoint": shared, "rounds": ROUNDS, "logicalCpus": 1,
             "connectionLimit": CONNECTIONS, "halfOpenLimit": LIMITS["network.connections.maxHalfOpenConnections"],
             "capacityRefused": True, "totals": total, "last": last, "keepaliveRounds": 2, "pongs": CAPACITY, "cleanShutdown": True,
-            "maxBatchSeconds": max(timings), "initial": observations[0], "final": observations[-1],
-            "peakSampled": {field: max(row[field] for row in observations) for field in observations[0]}}
+            "maxBatchSeconds": max(timings)}

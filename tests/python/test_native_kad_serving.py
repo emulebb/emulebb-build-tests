@@ -95,3 +95,136 @@ def test_schedule_includes_two_real_keepalives_under_per_ip_budgets():
     assert 600 <= serving.PING_ROUND * serving.ADDRESS_INTERVAL < 780
     assert (serving.ROUNDS - 1) * serving.ADDRESS_INTERVAL >= 1200
     assert (serving.ROUNDS - 1 - 14) * serving.ADDRESS_INTERVAL > 780
+
+
+def test_pressure_batch_sits_between_the_exact_server_query_and_reply():
+    wire = serving.ed2k_wire
+    digest = serving.identity("search", 4)
+    term = "homelabcheck4"
+    progress = []
+    client, listener = socket.socketpair()
+    with client, listener:
+        client.settimeout(2)
+        client.sendall(
+            wire.encode_frame(wire.OP_GETSOURCES, bytes(20))
+            + wire.encode_frame(wire.OP_SEARCHREQUEST, wire.encode_search_request(term))
+        )
+
+        def batch():
+            assert not serving.select.select([client], [], [], 0)[0]
+            progress.append("overlap")
+
+        serving._serve_search(listener, term, digest, batch)
+        frame = serving.wire._recv_frame(client)
+        assert frame.opcode == wire.OP_SEARCHRESULT
+        result, = wire.decode_search_results(frame.payload)
+        assert (result["hash"].lower(), result["name"]) == (digest.hex(), term + ".bin")
+        assert progress == ["overlap"]
+        client.sendall(wire.encode_frame(wire.OP_SEARCHREQUEST, wire.encode_search_request("oldterm")))
+        with pytest.raises(ValueError, match="Unexpected server request"):
+            serving._serve_search(listener, term, digest, batch)
+        assert progress == ["overlap"]
+
+
+def test_comparison_requires_independent_downloads_and_searches_and_verified_suffix():
+    rows = [
+        {"job": str(i), "search": {"session": str(6 + i)}, "sha256": serving.recycle.fixture_identity(i)[1],
+         "verifiedBytes": 32768, "regrantedRange": [10240, 32768]}
+        for i in range(1, 7)
+    ]
+    serving._check_pairs(rows[:3], rows[3:])
+    for field in ("job", "search", "sha256"):
+        with pytest.raises(ValueError, match="Reused"):
+            serving._check_pairs(rows[:3], [*rows[3:5], {**rows[-1], field: rows[0][field]}])
+    for change in ({"verifiedBytes": 10240}, {"regrantedRange": [0, 32768]}):
+        with pytest.raises(ValueError, match="original suffix"):
+            serving._check_pairs(rows[:3], [*rows[3:5], {**rows[-1], **change}])
+
+
+def test_ordinary_file_and_real_search_run_while_queued(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    order = []
+    expected, digest = serving.recycle.fixture_identity(1)
+
+    def download(base, key, link, file_hash):
+        assert link == "link" and file_hash == expected
+        order.append("job")
+        return {"jobId": "11"}
+
+    def observe(host, variant, submit, *, file_name, before_accept, between_grants):
+        assert file_name == "serving-1.bin"
+        submit("link", expected)
+        before_accept(SimpleNamespace(gettimeout=lambda: 55), bytes.fromhex(expected))
+        order.append("rank")
+        between_grants(4567, b"c" * 16)
+        order.append("suffix")
+        return {"fileHash": expected, "sha256": digest, "regrantedRange": [10240, 32768]}
+
+    def verify(base, key, job, **proof):
+        assert job == "11" and proof["expected_sha256"] == digest
+        assert proof["expected_delivery_path"] == tmp_path / "incoming" / "serving-1.bin"
+        order.append("verified")
+        return {"sizeBytes": proof["expected_size"]}
+
+    def search(base, key, stream, serial, concurrent):
+        assert serial == 1
+        order.append("search")
+        concurrent()
+        order.append("reply")
+        return {"session": "7"}
+
+    monkeypatch.setattr(serving.recycle, "observe", observe)
+    monkeypatch.setattr(serving, "_search", search)
+    monkeypatch.setattr(serving, "_wait_for_source", lambda listener, stream, digest, *, wait_seconds: 1)
+    monkeypatch.setattr(serving.rest, "wait_for_download_completed", verify)
+    data = serving._traffic(dtt=SimpleNamespace(add_download=download), profile=tmp_path, base="", key="",
+                            stream=None, source="192.0.2.2", serial=1, concurrent=lambda: order.append("relay"),
+                            while_queued=lambda port, owner: order.append((port, owner)))
+    assert order == ["job", "rank", (4567, b"c" * 16), "search", "relay", "reply", "suffix", "verified"]
+    assert data["sha256"] == digest and data["verifiedBytes"] == 32768
+    assert data["search"] == {"session": "7"} and data["sourceReplies"] == 1
+
+
+def test_busy_or_capacity_refusal_cannot_consume_owner_or_slot():
+    for n in (0, serving.CAPACITY):
+        before = dict(refused=1, admitted=n, active=n, available=serving.CAPACITY - n, pending=0,
+                      capacity=serving.CAPACITY)
+        after = {**before, "refused": 2}
+        assert serving._refused(before, None) is None
+        assert serving._refused(before, before) is None
+        assert serving._refused(before, after) == after
+        for field in after:
+            with pytest.raises(ValueError, match="no other Buddy"):
+                serving._refused(before, {**after, field: after[field] + 1})
+
+
+def test_file_link_and_server_supply_only_the_same_original_source(monkeypatch):
+    wire = serving.ed2k_wire
+    digest = b"b" * 16
+    request = wire.encode_frame(wire.OP_GETSOURCES, wire.encode_source_request(digest, len(serving.recycle.PAYLOAD)))
+    client, login = socket.socketpair()
+    listener = Requester()
+    progress = []
+
+    def ready(sockets, write, error, timeout):
+        assert sockets == [login, listener] and timeout > 0
+        progress.append("wait")
+        return ([login] if len(progress) == 1 else [listener]), [], []
+
+    monkeypatch.setattr(serving.select, "select", ready)
+    with client, login:
+        client.settimeout(2)
+        client.sendall(request)
+        assert serving._wait_for_source(listener, login, digest, wait_seconds=2) == 1
+        response = serving.wire._recv_frame(client)
+        assert response.opcode == wire.OP_FOUNDSOURCES
+        decoded = wire.decode_found_sources(response.payload, obfuscated=False)
+        assert decoded["hash"].lower() == digest.hex() and decoded["source_count"] == 1
+        row, = decoded["sources"]
+        assert (row["host"], row["port"]) == listener.getsockname() and row["kind"] == "high-id"
+        assert serving._wait_for_source(listener, login, digest, wait_seconds=2) == 0
+        progress.clear()
+        client.sendall(request)
+        with pytest.raises(ValueError, match="Unexpected source request"):
+            serving._wait_for_source(listener, login, b"c" * 16, wait_seconds=2)
