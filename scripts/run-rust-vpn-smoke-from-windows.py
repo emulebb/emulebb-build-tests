@@ -38,17 +38,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compose-override", type=Path)
     parser.add_argument("--private-root", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--inputs", type=Path)
     parser.add_argument("--image", required=True)
     parser.add_argument("--expected-executable-sha256", required=True)
     parser.add_argument("--expected-gluetun-image", default="qmcgaw/gluetun:v3.41.3")
-    parser.add_argument("--igd-url", required=True)
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--igd-url", help="Run the existing NAT backend matrix")
+    backend.add_argument("--shared-port", help="Use PCP/NAT-PMP on both OpenVPN listeners")
+    parser.add_argument("--dns-server", action="append", default=[], help="OpenVPN IPv4:port resolver")
+    parser.add_argument("--vpn-guard-config", type=Path, help="OpenVPN exit CIDR policy")
+    parser.add_argument("--document-sample", action="store_true")
     parser.add_argument("--vpn-gateway")
     parser.add_argument("--allow-unsupported-nat", action="store_true")
     parser.add_argument("--skip-complete-transfer", action="store_true")
     parser.add_argument("--transfer-timeout-seconds", type=float, default=3600.0)
     parser.add_argument("--wsl-distribution")
     args = parser.parse_args(argv)
+
+    if args.topology == "openvpn":
+        if not args.dns_server:
+            parser.error("supply --dns-server for the selected OpenVPN tunnel")
+        if args.compose_override:
+            parser.error("--compose-override requires Gluetun")
+    elif args.dns_server or args.shared_port is not None:
+        parser.error("--dns-server and --shared-port require OpenVPN")
+    if args.shared_port is not None and (args.vpn_gateway or args.allow_unsupported_nat):
+        parser.error("--shared-port cannot override matrix options")
+    if args.vpn_guard_config and args.shared_port is None:
+        parser.error("--vpn-guard-config requires --shared-port")
+    if args.document_sample and (not args.vpn_guard_config or args.skip_complete_transfer):
+        parser.error("--document-sample requires the VPN exit policy and transfer checks")
 
     if os.name != "nt":
         raise RuntimeError("this boundary launcher must run on Windows")
@@ -61,23 +80,36 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("EMULEBB_WORKSPACE_OUTPUT_ROOT must remain outside the workspace")
     if cargo_target == output_root or not cargo_target.is_relative_to(output_root):
         raise RuntimeError("CARGO_TARGET_DIR must remain below EMULEBB_WORKSPACE_OUTPUT_ROOT")
-    required_files = [args.archive, args.compose, args.inputs]
+    required_files = [args.archive, args.compose]
+    if not args.skip_complete_transfer:
+        if args.inputs is None:
+            parser.error("--inputs is required for transfer completion")
+        required_files.append(args.inputs)
+    if args.vpn_guard_config:
+        required_files.append(args.vpn_guard_config)
     if args.compose_override:
         required_files.append(args.compose_override)
     for path in required_files:
         if not path.resolve().is_file():
             raise RuntimeError(f"required VPN smoke input is missing: {path}")
-    if not args.private_root.resolve().is_dir():
-        raise RuntimeError(f"VPN private root is missing: {args.private_root}")
+    private = args.private_root.resolve()
+    if not private.is_dir() or private.is_relative_to(workspace_root):
+        raise RuntimeError("VPN private root must be a directory outside the workspace")
+    report = args.report.resolve()
+    if (not report.is_relative_to(output_root) or report.parent.is_relative_to(private)
+            or private.is_relative_to(report.parent)):
+        raise RuntimeError("VPN report needs a separate directory under the output root")
     if args.topology == "gluetun" and not args.compose_override:
         raise RuntimeError("Gluetun smoke requires --compose-override")
     if args.report.exists():
         raise RuntimeError(f"refusing to overwrite VPN report: {args.report}")
     if args.transfer_timeout_seconds <= 0:
         raise RuntimeError("--transfer-timeout-seconds must be positive")
-    args.report.parent.mkdir(parents=True, exist_ok=True)
+    build_tests = Path(__file__).resolve().parents[1]
+    if not build_tests.is_relative_to(workspace_root):
+        raise RuntimeError("launch the VPN smoke from a workspace checkout")
+    report.parent.mkdir(parents=True, exist_ok=True)
 
-    build_tests = workspace_root / "repos" / "emulebb-build-tests"
     translated = {
         "workspaceRoot": wsl_path(workspace_root, args.wsl_distribution),
         "outputRoot": wsl_path(output_root, args.wsl_distribution),
@@ -87,8 +119,11 @@ def main(argv: list[str] | None = None) -> int:
         "compose": wsl_path(args.compose.resolve(), args.wsl_distribution),
         "privateRoot": wsl_path(args.private_root.resolve(), args.wsl_distribution),
         "report": wsl_path(args.report.resolve(), args.wsl_distribution),
-        "inputs": wsl_path(args.inputs.resolve(), args.wsl_distribution),
     }
+    if not args.skip_complete_transfer:
+        translated["inputs"] = wsl_path(args.inputs.resolve(), args.wsl_distribution)
+    if args.vpn_guard_config:
+        translated["guard"] = wsl_path(args.vpn_guard_config.resolve(), args.wsl_distribution)
     if args.compose_override:
         translated["composeOverride"] = wsl_path(
             args.compose_override.resolve(), args.wsl_distribution
@@ -117,21 +152,25 @@ def main(argv: list[str] | None = None) -> int:
             translated["privateRoot"],
             "--report",
             translated["report"],
-            "--inputs",
-            translated["inputs"],
             "--image",
             args.image,
             "--expected-executable-sha256",
             args.expected_executable_sha256,
-            "--nat-matrix",
-            "--igd-url",
-            args.igd_url,
             "--transfer-timeout-seconds",
             str(args.transfer_timeout_seconds),
         )
     )
+    for endpoint in args.dns_server:
+        command.extend(("--dns-server", endpoint))
+    if args.shared_port is not None:
+        command.extend(("--shared-port", str(args.shared_port)))
+    else:
+        command.extend(("--nat-matrix", "--igd-url", args.igd_url))
+    if args.vpn_guard_config:
+        command.extend(("--vpn-guard-config", translated["guard"]))
     if not args.skip_complete_transfer:
-        command.append("--complete-transfer")
+        command.extend(("--inputs", translated["inputs"]))
+        command.append("--document-sample" if args.document_sample else "--complete-transfer")
     if args.vpn_gateway:
         command.extend(("--vpn-gateway", args.vpn_gateway))
     if args.allow_unsupported_nat:
@@ -141,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
             (
                 "--compose-override",
                 translated["composeOverride"],
+                "--vpn-guard-mode",
+                "block",
                 "--expected-gluetun-image",
                 args.expected_gluetun_image,
             )

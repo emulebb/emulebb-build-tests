@@ -7,6 +7,7 @@ import shlex
 import sys
 from pathlib import Path
 
+import urllib.error
 import urllib.request
 
 import pytest
@@ -22,7 +23,7 @@ def load_module():
     return module
 
 
-def test_run_search_reads_canonical_items_and_total(monkeypatch) -> None:
+def test_run_search_reads_current_session_and_bounded_page(monkeypatch) -> None:
     module = load_module()
     requests: list[tuple[str, str, dict[str, object] | None]] = []
 
@@ -38,13 +39,11 @@ def test_run_search_reads_canonical_items_and_total(monkeypatch) -> None:
             return {"data": {"id": "7"}}
         if method == "DELETE":
             return {"data": {}}
-        return {
-            "data": {
-                "status": "complete",
-                "items": [{"hash": "a" * 32}, {"hash": "b" * 32}],
-                "total": 5,
-            }
-        }
+        if url.endswith("/searches/7/results?limit=2"):
+            return {"data": [{"id": "1"}, {"id": "2"}]}
+        return {"data": {
+            "id": "7", "status": "completed", "requestedMethod": "server", "resultCount": 5,
+        }}
 
     monkeypatch.setattr(module, "request_json", request_json)
     result = module.run_search(
@@ -56,10 +55,10 @@ def test_run_search_reads_canonical_items_and_total(monkeypatch) -> None:
     )
 
     assert result["maximumResultCount"] == 5
-    assert result["finalStatus"] == "complete"
+    assert result["finalStatus"] == "completed" and result["timedOut"] is False
     assert result["samples"][-1]["resultCount"] == 5
     assert result["samples"][-1]["pageItemCount"] == 2
-    assert [row[1] for row in requests] == ["POST", "GET", "DELETE"]
+    assert [row[1] for row in requests] == ["POST", "GET", "GET", "DELETE"]
 
 
 def test_openvpn_compose_keeps_control_port_image_and_log_selection() -> None:
@@ -71,6 +70,11 @@ def test_openvpn_compose_keeps_control_port_image_and_log_selection() -> None:
     ).read_text(encoding="utf-8")
 
     assert '"127.0.0.1:14712:20017/tcp"' in compose
+    assert "}/custom.conf:/gluetun/custom.conf:ro" in compose
+    assert "}/ca.pem:/gluetun/ca.pem:ro" in compose
+    assert "}/StaticKey.pem:/gluetun/StaticKey.pem:ro" in compose
+    assert "}:/gluetun" not in compose
+    assert "secrets: [openvpn_user, openvpn_password]" in compose
     assert "${EMULEBB_TEST_RUST_LOG-info}" in compose
     assert "${EMULEBB_TEST_RUST_IMAGE-ghcr.io/emulebb/emulebb-rust:0.1.0-beta.1}" in compose
 
@@ -103,9 +107,9 @@ def test_reachability_treats_connection_reset_as_not_ready(monkeypatch) -> None:
     def reset(*_args, **_kwargs):
         raise ConnectionResetError(104, "reset")
 
-    monkeypatch.setattr(urllib.request, "urlopen", reset)
+    monkeypatch.setattr(module._CONTROL, "open", reset)
 
-    assert module.url_is_reachable("http://127.0.0.1:14712/status", "key") is False
+    assert module.url_is_reachable("http://127.0.0.1:14712/status") is False
 
 
 
@@ -129,6 +133,8 @@ def test_openvpn_profile_applies_resolver_list_through_offline_settings() -> Non
     script = module.rust_client.container_profile_setup_script(profile)
     arguments = next(shlex.split(line) for line in script.splitlines() if "dnsServers" in line)
     assert json.loads(arguments[-1]) == resolvers
+    assert profile["network.hostnameLookup.enabled"] == "true"
+    assert script.index("dnsServers") < script.index("hostnameLookup.enabled") < script.index("bindInterface")
     assert module.openvpn_profile_settings("none", []) == {}
 
 
@@ -150,3 +156,253 @@ def test_selected_tunnel_loss_requires_guard_denial_over_live_rest(monkeypatch) 
     api = "http://127.0.0.1:20017/api/v1"
     module.require_tunnel_guard_denial("rust", api, "key")
     assert calls == [(api + "/network", "GET", 200), (api + "/servers/operations/connect", "POST", 400)]
+
+
+@pytest.mark.parametrize("bad", [
+    {"id": "8"}, {"requestedMethod": "server"}, {"status": "error"}, {"status": "stopped"},
+    {"status": "complete"}, {"resultCount": True}, {"resultCount": -1}, {"resultCount": 1},
+])
+def test_live_search_rejects_stale_or_inconsistent_evidence(monkeypatch, bad) -> None:
+    module = load_module()
+    calls = []
+
+    def request(url, key, *, method="GET", payload=None):
+        calls.append(method)
+        if "/results?" in url:
+            return {"data": []}
+        return {"data": {
+            "id": "7", "status": "completed", "requestedMethod": "kad", "resultCount": 0,
+            **(bad if method == "GET" else {}),
+        }}
+
+    monkeypatch.setattr(module, "request_json", request)
+    with pytest.raises(RuntimeError):
+        module.run_search("api", "test", method="kad", query="test", timeout_seconds=1)
+    assert calls[-1] == "DELETE"
+
+
+def test_live_status_requires_an_active_session_not_just_saved_contacts() -> None:
+    module = load_module()
+    data = {"stats": {"ed2kConnected": True}, "kad": {"connected": False, "contactCount": 100}}
+    assert module.public_network_state({"data": data}) == (True, 0)
+    data["kad"]["connected"] = True
+    assert module.public_network_state({"data": data}) == (True, 100)
+
+
+def test_control_key_is_not_in_process_arguments(monkeypatch) -> None:
+    module = load_module()
+
+    def docker(*args, stdin_text):
+        assert "-i" in args and "@-" in args and "fake-control-key" not in str(args)
+        assert args[args.index("curl") + 1:args.index("curl") + 4] == ("--disable", "--noproxy", "*")
+        assert stdin_text == "X-API-Key: fake-control-key\n"
+        return module.subprocess.CompletedProcess(args, 0, stdout='{"data":{}}\n200')
+
+    monkeypatch.setattr(module, "docker", docker)
+    assert module.container_request_json("rust", "api", "fake-control-key") == {"data": {}}
+
+
+def test_control_rejects_redirects_and_ambient_proxies(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("X-API-Key")))
+            self.send_response(302 if self.path == "/redirect" else 401)
+            self.send_header("Location", "/other")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}"
+        # If urllib loads an ambient proxy, the server receives an absolute URI.
+        monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": url})
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda _: False)
+        module = load_module()
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with pytest.raises(urllib.error.HTTPError) as error:
+                module.request_json(url + "/redirect", "control-test")
+            error.value.close()
+            assert error.value.code == 302
+            assert module.url_is_reachable(url + "/probe")
+        finally:
+            server.shutdown()
+            worker.join()
+    assert seen == [("/redirect", "control-test"), ("/probe", None)]
+
+
+def test_management_block_precedes_both_starts_and_keeps_tunnel_closed(monkeypatch):
+    module = load_module()
+    script = module.SCRIPT_PATH.read_text(encoding="utf-8")
+    owner = (module.SCRIPT_PATH.parent / "rust-openvpn" / "openvpn-entrypoint.sh").read_text(encoding="utf-8")
+    rule = "-i tun+ -p tcp --dport 20017 -j DROP"
+    assert owner.index("iptables -I INPUT 1 " + rule) < owner.index("exec openvpn")
+    starts = script.split("        require_management_block(openvpn)")
+    assert len(starts) == 3
+    assert "prepare_container_profile" in starts[1]
+    assert '"restart", "emulebb-rust"' in starts[2]
+    assert script.index("sensor = arm_transition_capture(") < script.index('"stop", "--timeout", "10", "openvpn"')
+    assert script.index("require_tunnel_guard_denial(rust") < script.index("finish_transition_capture(sensor)")
+
+    def denied(*args):
+        assert args == ("exec", "test", "iptables", "-C", "INPUT", *rule.split())
+        raise RuntimeError("missing rule")
+
+    monkeypatch.setattr(module, "docker", denied)
+    with pytest.raises(RuntimeError, match="missing rule"):
+        module.require_management_block("test")
+
+
+@pytest.mark.parametrize("transport,expected", [("UDPv4", "udp"), ("TCPv4_CLIENT", "tcp")])
+def test_transition_excludes_only_the_live_outer_flow(monkeypatch, transport, expected):
+    module = load_module()
+    monkeypatch.setattr(module, "docker", lambda *args: module.subprocess.CompletedProcess(
+        args, 0, stdout="2: eth0@if65: <UP,LOWER_UP>"))
+    monkeypatch.setattr(module, "container_logs", lambda _: (
+        "UDPv4 link remote: [AF_INET]8.8.8.8:100\n"
+        f"{transport} link remote: [AF_INET]9.9.9.9:444\n"
+    ))
+    scope, encrypted = module.carrier_filter("owned", "172.20.0.7")
+    observed = "veth In IP 172.20.0.7.44556 > 9.9.9.9.444: short"
+    assert module.transition_filter(scope, encrypted, "172.20.0.7", observed) == (
+        "ifindex 65 and inbound and ip and (tcp or udp) and not ("
+        f"{expected} and src host 172.20.0.7 and dst host 9.9.9.9 and dst port 444 and src port 44556)"
+    )
+    with pytest.raises(RuntimeError, match="source port"):
+        module.transition_filter(scope, encrypted, "172.20.0.8", observed)
+    monkeypatch.setattr(module, "container_logs", lambda _: "no selected carrier")
+    with pytest.raises(RuntimeError, match="carrier"):
+        module.carrier_filter("owned", "172.20.0.7")
+
+
+@pytest.mark.parametrize("alive,count,drops", [(False, 1, 0), (True, 1, 0), (True, 0, 1), (True, 0, 0)])
+def test_transition_rejects_one_packet_drops_or_an_early_exit(monkeypatch, alive, count, drops):
+    module = load_module()
+    seen = []
+
+    def docker(*args, **kwargs):
+        seen.append(args[0])
+        return module.subprocess.CompletedProcess(
+            args, 0,
+            stdout=str(alive).lower() if args[0] == "inspect" else "0\n",
+            stderr=f"{count} packets captured\n{drops} packets dropped by kernel\n",
+        )
+
+    monkeypatch.setattr(module, "docker", docker)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    if alive and count == drops == 0:
+        module.finish_transition_capture("owned")
+        assert seen == ["inspect", "kill", "wait", "logs", "rm"]
+    else:
+        with pytest.raises(RuntimeError, match="off-tunnel"):
+            module.finish_transition_capture("owned")
+
+
+def test_shared_listeners_require_the_interface_guard_and_one_lease_owner() -> None:
+    module = load_module()
+    for raw in ("0", "+9000", "1_000", "20017", "65536"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            module.shared_listener_port(raw)
+    port = module.shared_listener_port("41662")
+    with pytest.raises(ValueError):
+        module.openvpn_profile_settings("none", [], port)
+    with pytest.raises(ValueError):
+        module.openvpn_profile_settings("interface-ip", ["192.0.2.1:53"], port)
+    settings = module.openvpn_profile_settings("interface", ["192.0.2.1:53"], port)
+    assert settings["security.vpnGuard.mode"] == "block"
+    assert settings["network.p2p.bindInterface"] == "tun0"
+    assert settings["network.p2p.tcpPort"] == settings["network.p2p.udpPort"] == "41662"
+    assert settings["network.nat.enabled"] == "true"
+    assert json.loads(settings["network.nat.backendOrder"]) == ["pcp-natpmp"]
+    assert "network.nat.pcpServerIp" not in settings
+    assert "network.p2p.bindIp" not in settings
+    assert "obfuscation" not in str(settings)
+
+
+def test_openvpn_document_uses_only_selected_inputs_and_exit_policy(tmp_path) -> None:
+    module = load_module()
+    config = tmp_path / "guard.json"
+    policy = {
+        "schema": module.vpn_guard_live.SCHEMA,
+        "p2pBindInterfaceName": "unused-host-adapter",
+        "allowedPublicIpCidrs": "1.1.1.0/24",
+    }
+    config.write_text(json.dumps(policy), encoding="utf-8")
+    assert module.public_exit_prefixes(config) == ["1.1.1.0/24"]
+    for bad in ("", [], "10.0.0.0/8", "invalid"):
+        config.write_text(json.dumps(policy | {"allowedPublicIpCidrs": bad}), encoding="utf-8")
+        with pytest.raises(RuntimeError):
+            module.public_exit_prefixes(config)
+    inputs = tmp_path / "inputs.json"
+    terms = {"generic_open": ["unrelated"], "documents": ["LiNuX"]}
+    values = {
+        "schema": module.live_wire_inputs.SCHEMA, "search_terms": terms,
+        "bandwidth": {"upload_limit_kibps": 7},
+    }
+    inputs.write_text(json.dumps(values), encoding="utf-8")
+    assert module.document_inputs(inputs) == ("linux", 7 * 1024)
+    terms["documents"] = ["other"]
+    inputs.write_text(json.dumps(values), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="no approved"):
+        module.document_inputs(inputs)
+
+
+def test_openvpn_document_checks_selected_query_size_and_exact_output(monkeypatch) -> None:
+    module = load_module()
+    candidate = {"displayName": "Linux primer.pdf", "hash": "a" * 32, "sizeBytes": "600", "sources": 3}
+    results = [
+        candidate | {"displayName": "archive.pdf", "sources": 20},
+        candidate | {"displayName": "linux.exe", "sources": 15},
+        candidate | {"sizeBytes": str(module.MAX_PDF_BYTES + 1), "sources": 12},
+        candidate | {"hash": "a", "sources": 8}, candidate,
+    ]
+    delivered = "/data/incoming/network-sample.pdf"
+
+    def request(url, key, *, method="GET", payload=None):
+        if method == "DELETE":
+            return {}
+        if url.endswith("/searches"):
+            assert payload["extension"] == "pdf"
+            assert payload["maxSizeBytes"] == str(module.MAX_PDF_BYTES)
+            return {"data": {"id": "6"}}
+        if url.endswith("/searches/6/results?limit=100"):
+            return {"data": results}
+        if url.endswith("/searches/6"):
+            return {"data": {
+                "id": "6", "requestedMethod": "kad", "status": "completed", "resultCount": len(results),
+            }}
+        if url.endswith("/downloads"):
+            assert payload["source"]["link"].startswith("ed2k://|file|network-sample.pdf|600|")
+            return {"data": {"id": "8", "hash": candidate["hash"]}}
+        assert url.endswith("/downloads/8")
+        return {"data": {
+            "id": "8", "hash": candidate["hash"], "state": "completed", "sizeBytes": 600,
+            "completedAt": 1, "payloadVerified": True, "delivery": {"state": "delivered", "path": delivered},
+        }}
+
+    def digest(_run, container, path, size):
+        assert (container, path, size) == ("only", delivered, 600)
+        return "b" * 64
+
+    monkeypatch.setattr(module, "request_json", request)
+    monkeypatch.setattr(module.vpn_transfer_completion, "container_delivery_digest", digest)
+    documents = []
+    report = module.run_search(
+        "local", "key", method="kad", query="linux", timeout_seconds=2, document_candidates=documents,
+    )
+    assert "primer" not in str(report)
+    assert len(documents) == 1 and documents[0]["sources"] == 3
+    result = module.download_document("local", "key", "only", documents[0], "/data/incoming", 2)
+    assert result == {
+        "status": "passed", "downloadId": "8", "verifiedBytes": 600,
+        "payloadVerified": True, "observedSha256": "b" * 64,
+    }
+    with pytest.raises(RuntimeError, match="delivery path"):
+        module.download_document("local", "key", "only", documents[0], "/other", 2)

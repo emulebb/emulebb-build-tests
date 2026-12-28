@@ -14,13 +14,14 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
 import tomllib
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 SCRIPT_PATH = Path(__file__).resolve()
@@ -28,11 +29,15 @@ REPO_ROOT = SCRIPT_PATH.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from emule_test_harness.gluetun_provider_recovery import RELEASE_CAPTURE_IMAGE
 from emule_test_harness.rust_rest_contract import settings_patch
+from emule_test_harness.direct_safe_corpus import LINUX_PDF_TERMS, MAX_PDF_BYTES
 from emule_test_harness import (
+    live_wire_inputs,
     nat_live_matrix,
     rust_client,
     server_failure_accounting,
+    vpn_guard_live,
     vpn_transfer_completion,
 )
 
@@ -51,10 +56,12 @@ def command(
     timeout: int = 60,
     check: bool = True,
     env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
         text=True,
+        input=stdin_text,
         capture_output=True,
         timeout=timeout,
         check=check,
@@ -85,6 +92,16 @@ def project_states() -> dict[str, str]:
     return {row["Name"]: row["Status"] for row in json.loads(result.stdout)}
 
 
+class _NoControlRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# This fixture controls one published loopback port. Never forward its
+# credentials through an inherited proxy or to a redirect destination.
+_CONTROL = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoControlRedirect())
+
+
 def request_json(
     url: str,
     key: str,
@@ -99,7 +116,7 @@ def request_json(
         body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, headers=headers, data=body, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _CONTROL.open(request, timeout=timeout) as response:
         value = json.load(response)
     if not isinstance(value, dict):
         raise RuntimeError(f"REST response from {url} was not an object")
@@ -117,8 +134,10 @@ def container_request_json(
 ) -> dict[str, object]:
     argv = [
         "exec",
+        "-i",
         container,
         "curl",
+        "--disable", "--noproxy", "*",
         "--silent",
         "--show-error",
         "--write-out",
@@ -126,7 +145,7 @@ def container_request_json(
         "--max-time",
         "20",
         "--header",
-        f"X-API-Key: {key}",
+        "@-",
         "--request",
         method,
     ]
@@ -140,7 +159,9 @@ def container_request_json(
             )
         )
     argv.append(url)
-    document, _, status = docker(*argv).stdout.rpartition("\n")
+    # Keep the ephemeral control key out of process lists and subprocess errors.
+    result = docker(*argv, stdin_text=f"X-API-Key: {key}\n")
+    document, _, status = result.stdout.rpartition("\n")
     code = int(status.strip())
     if (expected_status is None and not 200 <= code < 300) or (
         expected_status is not None and code != expected_status
@@ -152,12 +173,13 @@ def container_request_json(
     return decoded
 
 
-def url_is_reachable(url: str, key: str) -> bool:
-    request = urllib.request.Request(url, headers={"X-API-Key": key})
+def url_is_reachable(url: str) -> bool:
+    # Any HTTP status establishes reachability. Probes need no credentials.
     try:
-        with urllib.request.urlopen(request, timeout=3):
+        with _CONTROL.open(url, timeout=3):
             return True
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as error:
+        error.close()
         return True
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
@@ -176,7 +198,10 @@ def public_network_state(payload: dict[str, object]) -> tuple[bool, int]:
     kad = data.get("kad", {})
     if not isinstance(stats, dict) or not isinstance(kad, dict):
         return False, 0
-    return bool(stats.get("ed2kConnected")), int(kad.get("contactCount") or 0)
+    contacts = kad.get("contactCount")
+    if kad.get("connected") is not True or type(contacts) is not int or contacts < 0:
+        contacts = 0
+    return stats.get("ed2kConnected") is True, contacts
 
 
 def redact_logs(text: str) -> str:
@@ -251,6 +276,71 @@ def stop_packet_capture(capture_name: str) -> None:
     docker("rm", capture_name, check=False)
 
 
+def carrier_filter(openvpn: str, bridge_ip: str) -> tuple[str, str]:
+    """Use PID 1's selected IPv4 transport, including DNS-backed profiles."""
+    address = ipaddress.IPv4Address(bridge_ip)
+    # Resolve the host-side peer index while the owned veth still exists.
+    # A packet with a stale tunnel source is still visible on this interface.
+    link = docker("exec", openvpn, "ip", "-o", "link", "show", "dev", "eth0")
+    peer = re.match(r"^\d+: eth0@if([1-9]\d*):", link.stdout)
+    remotes = re.findall(
+        r"\b(UDP|TCP)(?:v4)?(?:_CLIENT)? link remote: \[AF_INET\]([0-9.]+):([0-9]+)\b",
+        container_logs(openvpn),
+    )
+    if not peer or not remotes:
+        raise RuntimeError("could not identify the active OpenVPN carrier and test bridge")
+    protocol, remote, port = remotes[-1]
+    target = ipaddress.IPv4Address(remote)
+    if not target.is_global or target.is_multicast or not 0 < int(port) <= 65535:
+        raise RuntimeError("invalid OpenVPN carrier endpoint")
+    scope = f"ifindex {peer[1]} and inbound and ip and (tcp or udp)"
+    encrypted = f"{protocol.lower()} and src host {address} and dst host {target} and dst port {int(port)}"
+    return scope, encrypted
+
+
+def transition_filter(scope: str, encrypted: str, bridge_ip: str, positive: str) -> str:
+    """Exclude exactly the observed outer flow. Retain every other IPv4 TCP/UDP packet."""
+    source = re.search(r"\bIP " + re.escape(bridge_ip) + r"\.(\d{1,5}) > ", positive)
+    if not source or not 0 < int(source[1]) <= 65535:
+        raise RuntimeError("the positive OpenVPN packet did not identify one source port")
+    return f"{scope} and not ({encrypted} and src port {int(source[1])})"
+
+
+def arm_transition_capture(image: str, mount: str, pcap: str, packet_filter: str) -> str:
+    # Capture on the host. The namespace and its veth disappear during stop.
+    # Keep only one short header on failure. Do not inspect other interfaces.
+    launched = docker(
+        "run", "--detach", "--network", "host", "--cap-drop", "ALL", "--cap-add", "NET_RAW",
+        "--volume", mount, image, "tcpdump", "-p", "-U", "-n", "-i", "any", "-y", "LINUX_SLL2",
+        "-c", "1", "-s", "80", "-w", f"/proof/{pcap}", packet_filter,
+    )
+    sensor = launched.stdout.strip()
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if "listening on any" in docker("logs", sensor).stderr:
+                return sensor
+            time.sleep(0.25)
+        raise RuntimeError("transition capture did not become ready")
+    except BaseException:
+        docker("rm", "--force", sensor, check=False)
+        raise
+
+
+def finish_transition_capture(sensor: str) -> None:
+    # Preserve the original quiet observation after the denied reconnect too.
+    time.sleep(45)
+    if docker("inspect", "--format", "{{.State.Running}}", sensor).stdout.strip() != "true":
+        raise RuntimeError("off-tunnel traffic detected or transition capture exited")
+    docker("kill", "--signal", "SIGINT", sensor)
+    result = docker("wait", sensor, timeout=15)
+    summary = docker("logs", sensor).stderr
+    if (result.stdout.strip() != "0" or not re.search(r"^0 packets captured$", summary, re.M)
+            or not re.search(r"^0 packets dropped by kernel$", summary, re.M)):
+        raise RuntimeError("off-tunnel traffic or incomplete transition capture")
+    docker("rm", sensor)
+
+
 def decoded_packet_count(
     *,
     capture_image: str,
@@ -315,6 +405,62 @@ def packet_capture_summary(
     }
 
 
+def public_exit_prefixes(path: Path) -> list[str]:
+    """Take the operator's exit policy only. Docker owns the interface and tunnel lifecycle."""
+    try:
+        config = vpn_guard_live.load_config(path)
+        raw = config["allowedPublicIpCidrs"]
+        if not isinstance(raw, str):
+            raise TypeError
+        cidrs = vpn_guard_live.normalize_public_cidrs(raw)
+    except (KeyError, TypeError, ValueError, OSError):
+        raise RuntimeError("invalid operator VPN Guard policy") from None
+    if not cidrs:
+        raise RuntimeError("VPN Guard needs approved exit prefixes")
+    return list(cidrs)
+
+
+def document_inputs(path: Path) -> tuple[str, int]:
+    """Choose one approved Linux document term and respect the shared upload limit."""
+    values = live_wire_inputs.load_live_wire_inputs_payload(path)
+    if values.get("schema") != live_wire_inputs.SCHEMA:
+        raise RuntimeError("unrecognized live input schema")
+    terms = live_wire_inputs.require_object(values, "search_terms")
+    approved = {item.casefold() for category in ("generic_open", "documents")
+                for item in live_wire_inputs.read_terms(terms, category)}
+    term = next((word for word in LINUX_PDF_TERMS if word in approved), None)
+    if not term:
+        raise RuntimeError("no approved Linux document term")
+    bandwidth = live_wire_inputs.require_object(values, "bandwidth")
+    return term, live_wire_inputs.read_positive_integer(bandwidth, "upload_limit_kibps") * 1024
+
+
+def download_document(
+    api: str, key: str, container: str, candidate: dict, incoming: str, timeout_seconds: float,
+) -> dict[str, object]:
+    """Download one size-limited PDF into the disposable volume. Never render it."""
+    # Keep peer file names out of paths and process arguments.
+    row = {**candidate, "name": "network-sample.pdf"}
+    job, state = vpn_transfer_completion.wait_for_delivery(
+        row=row,
+        create_download=lambda payload: response_data(request_json(
+            api + "/downloads", key, method="POST", payload=payload,
+        )),
+        read_download=lambda job_id: response_data(request_json(api + "/downloads/" + job_id, key)),
+        timeout_seconds=timeout_seconds,
+    )
+    output = PurePosixPath(state["delivery"]["path"])
+    if not output.is_absolute() or output.parent != PurePosixPath(incoming) or output.name != row["name"]:
+        raise RuntimeError("unexpected document delivery path")
+    digest = vpn_transfer_completion.container_delivery_digest(docker, container, str(output), row["size"])
+    if not digest:
+        raise RuntimeError("document delivery size or digest could not be confirmed")
+    return {
+        "status": "passed", "downloadId": job, "verifiedBytes": state["sizeBytes"],
+        "payloadVerified": True, "observedSha256": digest,
+    }
+
+
 def run_search(
     api: str,
     api_key: str,
@@ -322,13 +468,17 @@ def run_search(
     method: str,
     query: str,
     timeout_seconds: int,
+    document_candidates: list[dict] | None = None,
 ) -> dict[str, object]:
+    criteria = {"query": query, "method": method, "type": ""}
+    if document_candidates is not None:
+        criteria.update(type="doc", extension="pdf", maxSizeBytes=str(MAX_PDF_BYTES), minAvailability=1)
     started = response_data(
         request_json(
             api + "/searches",
             api_key,
             method="POST",
-            payload={"query": query, "method": method, "type": ""},
+            payload=criteria,
         )
     )
     search_id = str(started.get("id") or "").strip()
@@ -343,22 +493,38 @@ def run_search(
             current = response_data(
                 request_json(api + f"/searches/{search_id}", api_key)
             )
-            results = current.get("items", current.get("results", []))
-            if not isinstance(results, list):
-                raise RuntimeError(f"{method} search results were not a list")
-            total = current.get("total", len(results))
-            result_count = int(total) if isinstance(total, int) else len(results)
+            if str(current["id"]) != search_id or current["requestedMethod"] != method:
+                raise RuntimeError(f"{method} search did not return the requested session")
+            final_status = current["status"]
+            result_count = current["resultCount"]
+            if type(result_count) is not int or result_count < 0:
+                raise RuntimeError(f"{method} search returned an invalid result count")
             maximum_count = max(maximum_count, result_count)
-            final_status = str(current.get("status") or "unknown")
-            samples.append(
-                {
-                    "elapsedSeconds": timeout_seconds - max(0, int(deadline - time.monotonic())),
-                    "resultCount": result_count,
-                    "pageItemCount": len(results),
-                    "status": final_status,
-                }
-            )
-            if final_status == "complete" or time.monotonic() >= deadline:
+            sample = {
+                "elapsedSeconds": timeout_seconds - max(0, int(deadline - time.monotonic())),
+                "resultCount": result_count,
+                "status": final_status,
+            }
+            samples.append(sample)
+            if final_status == "completed":
+                limit = 100 if document_candidates is not None else 2
+                page = request_json(api + f"/searches/{search_id}/results?limit={limit}", api_key)
+                rows = page.get("data")
+                if not isinstance(rows, list) or len(rows) != min(result_count, limit):
+                    raise RuntimeError(f"{method} completed results disagree with the session count")
+                if document_candidates is not None:
+                    from emule_test_harness.rust_consumer_discovery import select_pdf_candidate
+
+                    matching = [row for row in rows if isinstance(row, dict)
+                                and query.casefold() in str(row.get("displayName") or "").casefold()]
+                    candidate = select_pdf_candidate(matching, MAX_PDF_BYTES)
+                    if candidate:
+                        document_candidates.append(candidate)
+                sample["pageItemCount"] = len(rows)
+                break
+            if final_status not in ("queued", "running"):
+                raise RuntimeError(f"{method} search did not complete successfully")
+            if time.monotonic() >= deadline:
                 break
             time.sleep(5)
     finally:
@@ -368,10 +534,9 @@ def run_search(
             pass
     return {
         "method": method,
-        "query": query,
         "maximumResultCount": maximum_count,
         "finalStatus": final_status,
-        "timedOut": time.monotonic() >= deadline and final_status != "complete",
+        "timedOut": final_status != "completed",
         "samples": samples,
     }
 
@@ -409,15 +574,50 @@ def dns_endpoint(raw: str) -> str:
     return f"{ip}:{number}"
 
 
-def openvpn_profile_settings(binding_mode: str, dns_servers: list[str]) -> dict[str, str]:
+def shared_listener_port(raw: str) -> int:
+    """The private management port cannot double as a public P2P listener."""
+    if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1 <= int(raw) <= 65535 or int(raw) == 20017:
+        raise argparse.ArgumentTypeError("expected a P2P port between 1 and 65535 other than 20017")
+    return int(raw)
+
+
+def openvpn_profile_settings(
+    binding_mode: str, dns_servers: list[str], shared_port: int | None = None,
+) -> dict[str, str]:
     """Return offline settings applied before the daemon starts."""
+    if shared_port is not None and (binding_mode != "interface" or not dns_servers):
+        raise ValueError("shared listeners require tun0 and a tunnel resolver")
     if binding_mode == "none":
         return {}
-    return {
+    settings = {
+        # The offline CLI validates each edit, including resolver prerequisites.
+        "network.hostnameLookup.dnsServers": json.dumps(dns_servers),
+        "network.hostnameLookup.enabled": "true",
         "network.p2p.bindInterface": "tun0",
         "security.vpnGuard.mode": "block",
-        "network.hostnameLookup.dnsServers": json.dumps(dns_servers),
     }
+    if shared_port is not None:
+        settings.update({
+            "network.p2p.tcpPort": str(shared_port),
+            "network.p2p.udpPort": str(shared_port),
+            "network.nat.backendOrder": json.dumps([nat_live_matrix.PCP_BACKEND]),
+            "network.nat.enabled": "true",
+        })
+    return settings
+
+
+def require_management_block(container: str) -> None:
+    """Only the test namespace owns this ingress rule."""
+    docker("exec", container, "iptables", "-C", "INPUT", "-i", "tun+", "-p", "tcp",
+           "--dport", "20017", "-j", "DROP")
+
+
+def require_tunnel_routes(container: str, resolvers: list[str]) -> None:
+    """Check route selection without sending any packets."""
+    for address in ("1.1.1.1", *(endpoint.split(":", 1)[0] for endpoint in resolvers)):
+        route = docker("exec", container, "ip", "-4", "route", "get", address)
+        if not re.search(r"\bdev tun0\b", route.stdout):
+            raise RuntimeError("the public or resolver route did not use tun0")
 
 
 def main() -> int:
@@ -440,7 +640,7 @@ def main() -> int:
         "--openvpn-image",
         default="local/emulebb-test-openvpn-client:alpine-3.22",
     )
-    parser.add_argument("--capture-image", default="nicolaka/netshoot:v0.13")
+    parser.add_argument("--capture-image", default=RELEASE_CAPTURE_IMAGE)
     parser.add_argument("--expected-executable-sha256")
     parser.add_argument("--query", default="ubuntu")
     parser.add_argument(
@@ -475,6 +675,12 @@ def main() -> int:
     )
     parser.add_argument("--disable-protocol-obfuscation", action="store_true")
     parser.add_argument(
+        "--shared-port", type=shared_listener_port,
+        help="Pin TCP and UDP to one local number with tunnel-only PCP/NAT-PMP discovery.",
+    )
+    parser.add_argument("--vpn-guard-config", type=Path, help="Operator VPN Guard exit allowlist")
+    parser.add_argument("--document-sample", action="store_true", help="Request one small Linux PDF on the guarded route")
+    parser.add_argument(
         "--nat-matrix",
         action="store_true",
         help="Run the capability-aware PCP/NAT-PMP and MiniUPnPc matrix.",
@@ -490,7 +696,6 @@ def main() -> int:
     )
     parser.add_argument(
         "--igd-url",
-        default=os.environ.get("HIDE_IGD_URL"),
         help="Explicit VPN IGD URL or IPv4 address used for strict MiniUPnPc cases.",
     )
     args = parser.parse_args()
@@ -500,6 +705,27 @@ def main() -> int:
         parser.error("supply up to eight distinct --dns-server endpoints")
     if args.binding_mode == "none" and args.dns_server:
         parser.error("--dns-server requires a selected tunnel binding")
+    if args.shared_port is not None:
+        if (args.nat_matrix or args.allow_unsupported_nat or args.vpn_gateway or args.igd_url
+                or args.binding_mode != "interface" or args.disable_protocol_obfuscation):
+            parser.error("--shared-port requires the guarded interface and automatic PCP/NAT-PMP only")
+        if not args.expected_executable_sha256:
+            parser.error("--shared-port requires --expected-executable-sha256")
+    if args.nat_matrix:
+        args.igd_url = args.igd_url or os.environ.get("HIDE_IGD_URL")
+
+    if args.vpn_guard_config and args.shared_port is None:
+        parser.error("--vpn-guard-config requires --shared-port")
+    if args.document_sample and (not args.vpn_guard_config or args.complete_transfer or not args.inputs.is_file()):
+        parser.error("an isolated document sample requires --inputs and --vpn-guard-config without --complete-transfer")
+    profile_settings = openvpn_profile_settings(args.binding_mode, args.dns_server, args.shared_port)
+    prefixes = public_exit_prefixes(args.vpn_guard_config) if args.vpn_guard_config else []
+    if prefixes:
+        profile_settings["security.vpnGuard.allowedPublicIpCidrs"] = json.dumps(prefixes)
+    documents = [] if args.document_sample else None
+    if args.document_sample:
+        args.query, rate = document_inputs(args.inputs)
+        profile_settings["transfers.uploadLimitBytesPerSecond"] = str(rate)
 
     if not args.archive.is_file() or not args.compose.is_file():
         raise RuntimeError("the OCI archive and Compose file must exist")
@@ -528,7 +754,7 @@ def main() -> int:
         raise RuntimeError("--transfer-timeout-seconds must be positive")
     args.report.parent.mkdir(parents=True, exist_ok=True)
 
-    project = f"emulebb-rust-openvpn-proof-{os.getpid()}"
+    project = f"emulebb-rust-openvpn-proof-{os.getpid()}-{secrets.token_hex(5)}"
     before = project_states()
     if project in before:
         raise RuntimeError("refusing to reuse an existing Compose project")
@@ -557,7 +783,6 @@ def main() -> int:
         "image": args.image,
         "openvpnImage": args.openvpn_image,
         "captureImage": args.capture_image,
-        "query": args.query,
         "bindingMode": args.binding_mode,
         "searchMethods": args.methods,
         "searchRepeatCount": args.repeat_searches,
@@ -592,11 +817,17 @@ def main() -> int:
             "image", "inspect", args.capture_image, "--format", "{{.Id}}"
         ).stdout.strip()
         started = True
-        command(*compose, "up", "--detach", "--no-build", "--pull", "never", "openvpn",
+        command(*compose, "up", "--detach", "--wait", "--no-build", "--pull", "never", "openvpn",
                 env=env, timeout=180)
+        openvpn = command(*compose, "ps", "--quiet", "openvpn", env=env).stdout.strip()
+        if not openvpn:
+            raise RuntimeError("test tunnel owner did not start")
+        require_management_block(openvpn)
+        require_tunnel_routes(openvpn, args.dns_server)
+        report["tunnelManagementBlocked"] = True
         rust_client.prepare_container_profile(
             command, compose, env=env,
-            settings=openvpn_profile_settings(args.binding_mode, args.dns_server),
+            settings=profile_settings,
         )
         command(
             *compose,
@@ -609,9 +840,8 @@ def main() -> int:
             env=env,
             timeout=180,
         )
-        openvpn = command(*compose, "ps", "--quiet", "openvpn", env=env).stdout.strip()
         rust = command(*compose, "ps", "--quiet", "emulebb-rust", env=env).stdout.strip()
-        if not openvpn or not rust:
+        if not rust or command(*compose, "ps", "--quiet", "openvpn", env=env).stdout.strip() != openvpn:
             raise RuntimeError("isolated OpenVPN/Rust containers were not created")
         bridge_ip = docker(
             "inspect",
@@ -639,17 +869,8 @@ def main() -> int:
         if not tun.stdout.strip():
             raise RuntimeError("plain OpenVPN did not create an IPv4 tun0")
         tun_ip = nat_live_matrix.tunnel_ipv4(tun.stdout)
-        route = docker("exec", openvpn, "ip", "-4", "route", "get", "1.1.1.1")
-        if not re.search(r"\bdev tun0\b", route.stdout):
-            raise RuntimeError("public IPv4 routing is not directed through tun0")
+        require_tunnel_routes(openvpn, args.dns_server)
         route_table = docker("exec", openvpn, "ip", "-4", "route", "show").stdout
-        tun_route_table = docker(
-            "exec", openvpn, "ip", "-4", "route", "show", "dev", "tun0"
-        ).stdout
-        vpn_gateway = nat_live_matrix.tunnel_gateway(
-            tun_route_table, args.vpn_gateway
-        )
-        igd_ip = nat_live_matrix.igd_ipv4(args.igd_url) if args.igd_url else None
         report["literalDefaultRouteUsesTun0"] = bool(
             re.search(r"^default(?:\s+.*)?\s+dev tun0(?:\s|$)", route_table, re.MULTILINE)
         )
@@ -667,7 +888,7 @@ def main() -> int:
                 rust,
                 "curl",
                 "--fail",
-                "--silent",
+                "--disable", "--noproxy", "*", "--silent",
                 "--max-time",
                 "3",
                 "http://127.0.0.1:20017/",
@@ -692,14 +913,14 @@ def main() -> int:
             raise RuntimeError("Rust effective interface does not match the requested binding mode")
         if wanted_interface and effective["security"]["vpnGuard"]["mode"] != "block":
             raise RuntimeError("Rust effective VPN guard is not blocking")
+        if prefixes and set(effective["security"]["vpnGuard"]["allowedPublicIpCidrs"]) != set(prefixes):
+            raise RuntimeError("the VPN exit policy was not applied")
+        if args.document_sample and effective["transfers"]["uploadLimitBytesPerSecond"] != rate:
+            raise RuntimeError("the operator upload limit was not applied")
         if wanted_interface:
-            if effective["network"]["hostnameLookup"]["dnsServers"] != args.dns_server:
-                raise RuntimeError("Rust effective DNS servers do not match the requested tunnel resolvers")
-            for endpoint in args.dns_server:
-                address = endpoint.split(":", 1)[0]
-                dns_route = docker("exec", openvpn, "ip", "-4", "route", "get", address)
-                if not re.search(r"\bdev tun0\b", dns_route.stdout):
-                    raise RuntimeError("a configured DNS resolver is not routed through tun0")
+            lookup = effective["network"]["hostnameLookup"]
+            if lookup["enabled"] is not True or lookup["dnsServers"] != args.dns_server:
+                raise RuntimeError("Rust effective DNS does not match the requested tunnel resolvers")
             report["tunnelDnsServerCount"] = len(args.dns_server)
         report["p2pInterfacePinned"] = wanted_interface is not None
         settings_values: dict[str, object] = {}
@@ -727,7 +948,7 @@ def main() -> int:
                     rust,
                     "curl",
                     "--fail",
-                    "--silent",
+                    "--disable", "--noproxy", "*", "--silent",
                     "--max-time",
                     "3",
                     "http://127.0.0.1:20017/",
@@ -749,11 +970,18 @@ def main() -> int:
                 if effective["network"]["p2p"]["bindIp"] != tun_ip:
                     raise RuntimeError("P2P bind IP did not persist across restart")
                 report["p2pBindIpMatchesTun0"] = True
-        report["protocolObfuscationEnabled"] = not (
-            args.disable_protocol_obfuscation or args.nat_matrix
-        )
+        report["protocolObfuscationEnabled"] = effective["security"]["obfuscationEnabled"]
+        if args.shared_port is not None:
+            nat = effective["network"]["nat"]
+            if (report["protocolObfuscationEnabled"] is not True or nat["enabled"] is not True
+                    or nat["backendOrder"] != [nat_live_matrix.PCP_BACKEND] or nat.get("pcpServerIp")):
+                raise RuntimeError("shared tunnel mapping or obfuscation policy was not applied")
 
         if args.nat_matrix:
+            routes = docker("exec", openvpn, "ip", "-4", "route", "show", "dev", "tun0")
+            vpn_gateway = nat_live_matrix.tunnel_gateway(routes.stdout, args.vpn_gateway)
+            igd_ip = nat_live_matrix.igd_ipv4(args.igd_url)
+
             def apply_nat_settings(payload: dict[str, object]) -> dict[str, object]:
                 return request_json(
                     api + "/settings",
@@ -772,7 +1000,7 @@ def main() -> int:
                         rust,
                         "curl",
                         "--fail",
-                        "--silent",
+                        "--disable", "--noproxy", "*", "--silent",
                         "--max-time",
                         "3",
                         "http://127.0.0.1:20017/",
@@ -808,7 +1036,7 @@ def main() -> int:
         binding = network.get("binding", {})
         if not isinstance(binding, dict):
             raise RuntimeError("network binding response was not an object")
-        configured_address = binding.get("configuredAddress")
+        configured_address = binding.get("activeConfiguredAddress")
         report["resolvedP2pBindMatchesTun0"] = configured_address == tun_ip
         eth0 = docker("exec", openvpn, "ip", "-4", "-o", "addr", "show", "dev", "eth0")
         eth0_match = re.search(r"\binet (\d{1,3}(?:\.\d{1,3}){3})/", eth0.stdout)
@@ -833,6 +1061,8 @@ def main() -> int:
             ready = connected and kad_contacts > 0
         if not ready:
             raise RuntimeError("eD2K and Kad did not become ready through plain OpenVPN")
+        if args.shared_port is not None:
+            report["sharedPortBefore"] = nat_live_matrix.shared_port_evidence(status, tun_ip, args.shared_port, exit_policy=prefixes)
 
         if args.complete_transfer:
             transfer = vpn_transfer_completion.load_exact_transfer(args.inputs)
@@ -899,7 +1129,6 @@ def main() -> int:
                         {
                             "iteration": iteration,
                             "method": method,
-                            "query": args.query,
                             "skipped": True,
                             "reason": "ed2k-not-connected",
                             "maximumResultCount": 0,
@@ -912,7 +1141,6 @@ def main() -> int:
                 pcap = args.report.with_name(f"{args.report.stem}.{label}.pcap")
                 if pcap.exists():
                     raise RuntimeError(f"refusing to overwrite search capture {pcap.name}")
-                capture_names.append(capture_name)
                 start_packet_capture(
                     namespace_container=openvpn,
                     capture_name=capture_name,
@@ -920,6 +1148,7 @@ def main() -> int:
                     capture_mount=capture_mount,
                     pcap_name=pcap.name,
                 )
+                capture_names.append(capture_name)
                 try:
                     observation = run_search(
                         api,
@@ -927,6 +1156,7 @@ def main() -> int:
                         method=method,
                         query=args.query,
                         timeout_seconds=timeout_seconds,
+                        document_candidates=documents,
                     )
                 finally:
                     stop_packet_capture(capture_name)
@@ -948,6 +1178,12 @@ def main() -> int:
             item["method"] == "kad" and item["maximumResultCount"] > 0
             for item in observations
         )
+        if args.shared_port is not None:
+            report["sharedPortAfter"] = nat_live_matrix.shared_port_evidence(
+                request_json(api + "/status", api_key), tun_ip, args.shared_port, exit_policy=prefixes,
+            )
+            if any(item.get("finalStatus") != "completed" for item in observations):
+                raise RuntimeError("a guarded search did not complete")
         rust_logs = docker("logs", rust, check=False)
         report["searchLogSignals"] = search_log_signals(rust_logs.stdout + rust_logs.stderr)
         before_tunnel_failure = request_json(api + "/servers", api_key)
@@ -956,6 +1192,11 @@ def main() -> int:
         )
         logs_before_failure = container_logs(rust)
         packet_filter = f"src host {bridge_ip} and ip and (tcp or udp)"
+        positive_filter = packet_filter
+        sensor = None
+        if args.shared_port is not None:
+            scope, encrypted = carrier_filter(openvpn, bridge_ip)
+            positive_filter = f"{scope} and ({encrypted})"
         positive = docker(
             "run",
             "--rm",
@@ -967,23 +1208,27 @@ def main() -> int:
             "timeout",
             "30",
             "tcpdump",
-            "-n",
+            "-nn", "-p",
             "-q",
-            "-e",
             "-i",
             "any",
+            "-y", "LINUX_SLL2",
             "-c",
             "1",
-            packet_filter,
+            positive_filter,
             timeout=50,
             check=False,
         )
-        if not [line for line in positive.stdout.splitlines() if line.strip()]:
-            raise RuntimeError(
-                "host packet sensor did not see plain-OpenVPN test egress: "
-                + positive.stderr[-500:]
-            )
+        if positive.returncode or not positive.stdout.strip():
+            raise RuntimeError("host sensor did not observe the test tunnel egress")
         report["captureSensorPositive"] = True
+        if args.shared_port is not None:
+            packet_filter = transition_filter(scope, encrypted, bridge_ip, positive.stdout)
+            sensor = arm_transition_capture(
+                args.capture_image, capture_mount, off_tunnel_pcap.name, packet_filter,
+            )
+            capture_names.append(sensor)
+            report["captureArmedBeforeStop"] = True
 
         command(*compose, "stop", "--timeout", "10", "openvpn", env=env, timeout=45)
         still_running = (
@@ -1012,7 +1257,7 @@ def main() -> int:
             raise RuntimeError(
                 f"non-loopback interface remained after OpenVPN shutdown: {remaining_interfaces}"
             )
-        if url_is_reachable("http://127.0.0.1:14712/api/v1/status", api_key):
+        if url_is_reachable("http://127.0.0.1:14712/api/v1/status"):
             raise RuntimeError("host-published REST remained reachable after OpenVPN shutdown")
         report["hostRestIsolatedAfterTunnelDown"] = True
         namespace_api = "http://127.0.0.1:20017/api/v1"
@@ -1061,33 +1306,38 @@ def main() -> int:
         if not report["tunnelFailureAccounting"]["passed"]:
             raise RuntimeError("OpenVPN tunnel failure changed ED2K server health")
 
-        off_tunnel_capture = docker(
-            "run",
-            "--rm",
-            "--network",
-            "host",
-            "--cap-add",
-            "NET_RAW",
-            "--volume",
-            capture_mount,
-            args.capture_image,
-            "timeout",
-            "45",
-            "tcpdump",
-            "-U",
-            "-n",
-            "-i",
-            "any",
-            "-c",
-            "1",
-            "-w",
-            f"/proof/{off_tunnel_pcap.name}",
-            packet_filter,
-            timeout=65,
-            check=False,
-        )
-        if off_tunnel_capture.returncode not in (0, 124):
-            raise RuntimeError("OpenVPN off-tunnel capture failed")
+        if sensor is not None:
+            finish_transition_capture(sensor)
+            capture_names.remove(sensor)
+            report["captureCoveredDenial"] = True
+        else:
+            off_tunnel_capture = docker(
+                "run",
+                "--rm",
+                "--network",
+                "host",
+                "--cap-add",
+                "NET_RAW",
+                "--volume",
+                capture_mount,
+                args.capture_image,
+                "timeout",
+                "45",
+                "tcpdump",
+                "-U",
+                "-n",
+                "-i",
+                "any",
+                "-c",
+                "1",
+                "-w",
+                f"/proof/{off_tunnel_pcap.name}",
+                packet_filter,
+                timeout=65,
+                check=False,
+            )
+            if off_tunnel_capture.returncode not in (0, 124):
+                raise RuntimeError("OpenVPN off-tunnel capture failed")
         if not off_tunnel_pcap.is_file() or off_tunnel_pcap.stat().st_size < 24:
             raise RuntimeError("OpenVPN off-tunnel capture was not a readable PCAP")
         off_tunnel_count = decoded_packet_count(
@@ -1121,17 +1371,23 @@ def main() -> int:
         # loopback-only namespace when its owner is stopped.  Restart it after
         # the owner is healthy so Docker joins the owner's new namespace while
         # retaining the profile volume and durable server health.
+        require_management_block(openvpn)
+        require_tunnel_routes(openvpn, args.dns_server)
+        report["restoredManagementBlocked"] = True
         command(*compose, "restart", "emulebb-rust", env=env, timeout=120)
         report["rustRestartedForNamespaceRecovery"] = True
         recovery_deadline = time.monotonic() + 120
         while time.monotonic() < recovery_deadline:
-            if url_is_reachable(
-                "http://127.0.0.1:14712/api/v1/status", api_key
-            ):
+            if url_is_reachable("http://127.0.0.1:14712/api/v1/status"):
                 break
             time.sleep(2)
         else:
             raise RuntimeError("host REST did not recover in the restored OpenVPN namespace")
+        if args.shared_port is not None:
+            restored = docker("exec", openvpn, "ip", "-4", "-o", "addr", "show", "dev", "tun0")
+            recovered_ip = nat_live_matrix.tunnel_ipv4(restored.stdout)
+            report["tunnelAddressChanged"] = recovered_ip != tun_ip
+            require_tunnel_routes(openvpn, args.dns_server)
         connect_deadline = time.monotonic() + 60
         while time.monotonic() < connect_deadline:
             try:
@@ -1162,6 +1418,20 @@ def main() -> int:
             time.sleep(3)
         else:
             raise RuntimeError("ED2K/Kad did not recover after OpenVPN restart")
+        if args.shared_port is not None:
+            report["sharedPortRestored"] = nat_live_matrix.shared_port_evidence(
+                recovered_status, recovered_ip, args.shared_port, exit_policy=prefixes,
+            )
+            method = args.methods[-1]
+            report["restoredSearch"] = run_search(
+                api, api_key, method=method, query=args.query, timeout_seconds=search_timeouts[method],
+                document_candidates=documents,
+            )
+            if report["restoredSearch"]["timedOut"]:
+                raise RuntimeError("fresh search did not complete after tunnel restoration")
+            report["sharedPortFinal"] = nat_live_matrix.shared_port_evidence(
+                request_json(api + "/status", api_key), recovered_ip, args.shared_port, exit_policy=prefixes,
+            )
         report["tunnelRecovered"] = True
         report["recoveryAccounting"] = (
             server_failure_accounting.compare_after_local_failure(
@@ -1171,10 +1441,23 @@ def main() -> int:
         )
         if not report["recoveryAccounting"]["passed"]:
             raise RuntimeError("server health changed after OpenVPN recovery")
+        if documents is not None:
+            if documents:
+                selected = min(documents, key=lambda item: (-item["sources"], item["size"]))
+                report["documentSample"] = download_document(
+                    api, api_key, rust, selected, effective["storage"]["incomingDirectory"],
+                    args.transfer_timeout_seconds,
+                )
+                report["sharedPortAfterTransfer"] = nat_live_matrix.shared_port_evidence(
+                    request_json(api + "/status", api_key), recovered_ip, args.shared_port, exit_policy=prefixes,
+                )
+            else:
+                report["documentSample"] = {"status": "no_eligible_result"}
         completed = True
     except Exception as error:
-        report["error"] = str(error)
-        if started:
+        report["error"] = (type(error).__name__ if isinstance(error, subprocess.SubprocessError)
+                           else redact_logs(str(error)))
+        if started and args.shared_port is None:
             logs = command(*compose, "logs", "--tail", "80", env=env, check=False)
             report["containerLogTailRedacted"] = redact_logs(logs.stdout + logs.stderr)
     finally:
@@ -1229,19 +1512,19 @@ def main() -> int:
         report["remainingTestVolumes"] = remaining_volumes
         report["cleanTeardown"] = clean_teardown
         if completed and clean_teardown:
-            report["status"] = "passed"
+            report["status"] = "inconclusive" if documents == [] else "passed"
         elif completed and "error" not in report:
             report["error"] = "isolated Compose teardown was not clean"
         args.report.write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        printable = {
-            key: value
-            for key, value in report.items()
-            if key != "containerLogTailRedacted"
-        }
-        print(json.dumps(printable, sort_keys=True))
+        print(json.dumps({
+            "status": report["status"], "cleanTeardown": clean_teardown,
+            "ed2kSearchHasResults": report.get("ed2kSearchHasResults"),
+            "kadSearchHasResults": report.get("kadSearchHasResults"),
+            "tunnelRecovered": report.get("tunnelRecovered"),
+        }, sort_keys=True))
     return 0 if report["status"] == "passed" else 1
 
 

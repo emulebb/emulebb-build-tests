@@ -90,6 +90,34 @@ Rust live OpenVPN lane:
 - For a selected binding, pass one or more `--dns-server IPv4:port` endpoints
   reachable through `tun0`. The runner applies them to the fresh profile and
   verifies the effective settings and kernel route.
+- On Windows, run `scripts/run-rust-vpn-smoke-from-windows.py` from the
+  selected Harness checkout. For a provider that maps both protocols over
+  the tunnel, use `--topology openvpn --shared-port 41662` and the tunnel
+  resolver above. Include the expected executable digest. Keep the VPN
+  profile outside the workspace and choose a separate report directory
+  below the output root. Pass `--skip-complete-transfer` for searches only.
+  For strict completion, supply `--inputs` with one exact approved transfer.
+  For an operator-approved disposable document check, pass `--document-sample`,
+  `--inputs` and `--vpn-guard-config` with `--shared-port`. Apply the
+  configured exit networks to tun0 before startup and verify them again
+  after recovery. Use one Linux PDF up to 20 MiB from an approved search.
+  Only the eD2K identity, size and locally observed digest are available for
+  this sample. Treat the contents as untrusted. Never open the file. The
+  smoke removes its own data volume, including partial bytes, at teardown.
+- Shared listeners use the daemon's PCP/NAT-PMP backend with VPN Guard
+  in Block mode and obfuscation enabled. The gateway may translate the
+  two protocols differently or grant only one. Compare the per-protocol
+  advertisements with the recorded grants, server verdict and independent
+  inbound evidence. A completed search alone does not establish inbound
+  connectivity. Stopping the namespace owner leaves the daemon isolated.
+  The smoke explicitly restarts it to join Docker's new namespace.
+- The plain OpenVPN test namespace rejects management TCP on its tunnel
+  before starting the daemon. The shared-port check verifies that rule
+  again before rejoining. Its control requests bypass configured proxies
+  and refuse redirects. A host sensor checks the test veth from before
+  tunnel shutdown through the denied reconnect and 45 quiet seconds.
+  It excludes only the observed outer OpenVPN flow. Keep all local
+  packet captures and provider reports private.
 - Use `--tunnel-egress-delay-ms` for a bounded `netem` latency experiment after
   readiness; the delay and its installation are recorded in the JSON report.
 - Gluetun and Windows hide.me lanes remain useful topology-specific comparisons,
