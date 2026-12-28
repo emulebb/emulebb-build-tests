@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inputs", type=Path)
     parser.add_argument("--image", required=True)
     parser.add_argument("--expected-executable-sha256", required=True)
-    parser.add_argument("--expected-gluetun-image", default="qmcgaw/gluetun:v3.41.3")
+    parser.add_argument("--expected-gluetun-image", default="qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6")
     backend = parser.add_mutually_exclusive_group(required=True)
     backend.add_argument("--igd-url", help="Run the existing NAT backend matrix")
     backend.add_argument("--shared-port", help="Use PCP/NAT-PMP on both OpenVPN listeners")

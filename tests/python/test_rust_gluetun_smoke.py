@@ -543,7 +543,7 @@ def provider_authority():
         "releaseVersion": "0.1.0-beta.2.nightly.20261206.g1881bf51", "sourceSha": "a" * 40,
         "platform": "linux/amd64", "image": module.PUBLIC_IMAGE + "sha256:" + "b" * 64,
         "imageConfigDigest": "sha256:" + "c" * 64,
-        "gluetunImage": "qmcgaw/gluetun:v3.41.3@sha256:" + "d" * 64, "dnsEndpoint": "9.9.9.9:53",
+        "gluetunImage": local_helpers.GLUETUN, "dnsEndpoint": "9.9.9.9:53",
         **{name: str(index) * 64 for index, name in enumerate(module.AUTHORITY_DIGESTS, 1)},
     }
     return module, module.check_authority(authority)
@@ -648,7 +648,9 @@ def test_isolated_gluetun_compose_is_pinned_and_secret_safe() -> None:
         / "compose.yaml"
     ).read_text(encoding="utf-8")
 
-    assert "qmcgaw/gluetun:v3.41.3" in compose
+    assert f"    image: {local_helpers.GLUETUN}" in compose.splitlines()
+    launcher = Path(__file__).resolve().parents[2] / "scripts" / "run-rust-vpn-smoke-from-windows.py"
+    assert f'"--expected-gluetun-image", default="{local_helpers.GLUETUN}"' in launcher.read_text(encoding="utf-8")
     assert "network_mode: service:gluetun" in compose
     assert '"127.0.0.1:20017:20017/tcp"' in compose
     assert "EMULEBB_TEST_VPN_PRIVATE_ROOT" in compose
