@@ -714,6 +714,15 @@ def test_delayed_page_has_matching_terms_and_an_independent_identity(more):
         module._check_search_snapshot(snapshot, status="completed", digest="2b"*16)
 
 
+def test_empty_final_search_page_is_a_valid_zero_result_reply():
+    module = load_module()
+    wire = module.ed2k_wire
+    frame = wire.decode_frame_bytes(module._empty_final_search_page())
+    assert frame.opcode == wire.OP_SEARCHRESULT
+    assert frame.payload == bytes(5)
+    assert wire.decode_search_results(frame.payload) == []
+
+
 def test_reopened_searches_reject_missing_extra_and_cross_session_observations():
     module = load_module()
     expected = {5: ("stopped", "11"*16), 6: ("completed", "33"*16), 7: ("stopped", None)}

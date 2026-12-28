@@ -1658,6 +1658,11 @@ def _search_page(term: str, other: str, marker: int, *, more: bool) -> bytes:
     return ed2k_wire.encode_frame(ed2k_wire.OP_SEARCHRESULT, page)
 
 
+def _empty_final_search_page() -> bytes:
+    """A valid answer has a four-byte zero count and no further page."""
+    return ed2k_wire.encode_frame(ed2k_wire.OP_SEARCHRESULT, bytes(5))
+
+
 def _expect_search_command(stream, deadline, term=None):
     expected = ((ed2k_wire.OP_SEARCHREQUEST, ed2k_wire.encode_search_request(term))
                 if term is not None else (0x21, b""))
@@ -1716,7 +1721,8 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
                                  description=f"local search {state}", retry_exceptions=())
 
     expected = {}
-    for i, (continuation, more) in enumerate(((True, True), (True, False), (False, True))):
+    # None is a genuine zero-result first reply to A, followed by a paged B.
+    for i, (continuation, more) in enumerate(((True, True), (True, False), (False, True), (False, None))):
         first, second = f"amberleaf{i}", f"cobaltleaf{i}"
         marker = 17 + 3 * i
         checkpoint("search", "first-page", peer["role"])
@@ -1731,9 +1737,14 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
         b = start(second)
         await_state(b, "running", 0)
         _expect_search_silence(stream, 0.075)
-        stream.sendall(_search_page(first, second, marker + 1, more=more))
+        paged = more is None
+        stream.sendall(_empty_final_search_page() if paged else _search_page(first, second, marker + 1, more=more))
         _expect_search_command(stream, time.monotonic() + min(remaining(), 10), second)
-        stream.sendall(_search_page(first, second, marker + 2, more=False))
+        stream.sendall(_search_page(first, second, marker + 2, more=paged))
+        if paged:
+            _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
+            await_state(b, "running", 1)
+            stream.sendall(_empty_final_search_page())
         await_state(b, "completed", 1)
         checkpoint("search", "result-ownership", peer["role"])
         for session, status, value in ((a, "stopped", marker if continuation else None), (b, "completed", marker + 2)):
@@ -1881,7 +1892,8 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                 peer["expectedSearches"], refused = prove_search_replacement(
                     owned=search_sockets, listener=listener, peer=peer, api_key=package.API_KEY,
                     remaining=remaining, checkpoint=checkpoint)
-                report["lateSearchPhase"] = {"stopped": 3, "completed": 3, "lateFirstPage": True,
+                report["lateSearchPhase"] = {"stopped": 4, "completed": 4, "lateFirstPage": True,
+                                             "emptyFirstReplyThenPagedReplacement": True,
                                              "lateContinuation": [True, False],
                                              "refusedPreferredTransport": refused, "persistedAcrossReopen": False}
         seeder = peers[0]
