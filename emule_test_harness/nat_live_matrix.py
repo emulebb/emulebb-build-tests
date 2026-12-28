@@ -374,8 +374,15 @@ def shared_port_evidence(
     if (data["stats"]["ed2kConnected"] is not True or data["kad"]["connected"] is not True
             or data["kad"]["contactCount"] <= 0):
         raise RuntimeError("live server and Kad sessions are required")
+    verdicts = (diag["kadTcpVerdict"], diag["kadUdpVerdict"])
+    if (any(value not in ("unknown", "open", "firewalled") for value in verdicts)
+            or not isinstance(diag["ed2kCallbackRefreshPending"], bool)):
+        raise RuntimeError("invalid callback or Kad listener evidence")
     return {
         "ed2kServerVerdict": diag["ed2kServerVerdict"],
+        "ed2kCallbackRefreshPending": diag["ed2kCallbackRefreshPending"],
+        "kadTcpVerdict": diag["kadTcpVerdict"],
+        "kadUdpVerdict": diag["kadUdpVerdict"],
         "kadFirewallState": data["kad"]["firewallState"],
         "egressVerified": guard["egressVerified"],
         **shared_listener_evidence(network, tunnel_ip, port, backends=(PCP_BACKEND,)),

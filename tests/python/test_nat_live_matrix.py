@@ -316,6 +316,7 @@ def shared_status():
             "vpnGuard": {"mode": "block", "startupBlocked": False, "egressVerified": False, "allowedPublicIpCidrs": []},
             "diagnostics": {
                 "readiness": "ready", "ed2kServerVerdict": "low_id",
+                "ed2kCallbackRefreshPending": False, "kadTcpVerdict": "open", "kadUdpVerdict": "firewalled",
                 "endpoints": [{
                     "role": role, "advertisedPort": port, "localAddress": "10.8.0.2:41662",
                     "gatewayGrant": {
@@ -337,6 +338,8 @@ def test_live_shared_listeners_keep_grants_separate_from_inbound_proof() -> None
     assert evidence["udp"]["grant"]["externalPort"] == 51672
     assert "verifiedPort" not in evidence["tcp"] and "verifiedPort" not in evidence["udp"]
     assert evidence["ed2kServerVerdict"] == "low_id" and evidence["kadFirewallState"] == "firewalled"
+    assert evidence["ed2kCallbackRefreshPending"] is False
+    assert evidence["kadTcpVerdict"] == "open" and evidence["kadUdpVerdict"] == "firewalled"
     assert evidence["egressVerified"] is False
     assert "192.0.2." not in str(evidence) and "10.8." not in str(evidence)
     tcp, udp = status["data"]["network"]["diagnostics"]["endpoints"]
@@ -348,6 +351,7 @@ def test_live_shared_listeners_keep_grants_separate_from_inbound_proof() -> None
 
 @pytest.mark.parametrize("fault", [
     "duplicate", "address", "guard", "binding", "advertisement", "evidence", "owner", "session",
+    "tcp_verdict", "udp_verdict", "callback_refresh",
 ])
 def test_live_shared_listeners_reject_stale_or_unguarded_state(fault) -> None:
     status = shared_status()
@@ -367,6 +371,12 @@ def test_live_shared_listeners_reject_stale_or_unguarded_state(fault) -> None:
         rows[1]["inbound"] = {"status": "peer_verified", "externalAddress": "192.0.2.2:51662"}
     elif fault == "owner":
         rows[1]["gatewayGrant"]["backend"] = "upnp"
+    elif fault == "tcp_verdict":
+        network["diagnostics"]["kadTcpVerdict"] = "high_id"
+    elif fault == "udp_verdict":
+        network["diagnostics"]["kadUdpVerdict"] = True
+    elif fault == "callback_refresh":
+        network["diagnostics"]["ed2kCallbackRefreshPending"] = "false"
     else:
         status["data"]["kad"]["connected"] = False
     with pytest.raises(RuntimeError):
