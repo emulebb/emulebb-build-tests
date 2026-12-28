@@ -546,6 +546,8 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
         child_env["RUST_LOG"] = "info,emulebb_core::kad_udp_firewall_check=debug"
         if recovery or translated:
             child_env["RUST_LOG"] = "info,emulebb_core=debug"
+        if serving:
+            child_env["RUST_LOG"] += ",emulebb_core::persistence_owner=debug"
         if correlation:
             child_env["RUST_LOG"] += ",emulebb_kad_dht::publish=debug"
         if pair:

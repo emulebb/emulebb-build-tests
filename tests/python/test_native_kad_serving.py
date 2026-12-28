@@ -122,6 +122,35 @@ def test_network_timeout_is_fatal_and_distinct_from_wire_timeouts(monkeypatch, f
     assert visits == ["network", "network", "/healthz"] and reads["count"] == 1
 
 
+@pytest.mark.parametrize("accepted", [True, False])
+def test_search_timeout_only_reads_independent_witnesses(accepted, monkeypatch):
+    calls = []
+
+    def request(base, method, path, key, *args, **kwargs):
+        calls.append((method, path))
+        if method == "POST" and accepted:
+            return {"id": "sample"}
+        if method == "POST" or path.endswith("network"):
+            raise TimeoutError("private payload")
+        assert key == ("" if path == "/healthz" else "private") and not args
+        assert kwargs["timeout_seconds"] == 2
+        return {}
+
+    def no_response(*args):
+        raise TimeoutError("private payload")
+
+    monkeypatch.setattr(serving.rest, "request_json", request)
+    monkeypatch.setattr(serving, "_serve_search", no_response)
+    with pytest.raises(TimeoutError) as caught:
+        serving._search("local", "private", None, 3, None)
+    message = str(caught.value)
+    assert ("server search packet" if accepted else "POST /api/v1/searches") in message
+    assert "healthz=204, network=TimeoutError, headers=200" in message
+    assert "private" not in message
+    assert calls == [("POST", "/api/v1/searches"), ("GET", "/healthz"),
+                     ("GET", "/api/v1/network"), ("GET", "/api/v1/searches?limit=1")]
+
+
 def test_pressure_batch_sits_between_the_exact_server_query_and_reply():
     wire = serving.ed2k_wire
     digest = serving.identity("search", 4)

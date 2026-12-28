@@ -225,14 +225,37 @@ def _serve_search(stream, term: str, digest: bytes, concurrent) -> None:
     stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_SEARCHRESULT, page))
 
 
+def _timeout_evidence(base, key):
+    """Separate listener, network state and durable search reads without a second mutation."""
+    result = []
+    for label, path, status in (("healthz", "/healthz", 204), ("network", "/api/v1/network", 200),
+                                ("headers", "/api/v1/searches?limit=1", 200)):
+        try:
+            rest.request_json(base, "GET", path, key if status == 200 else "",
+                              timeout_seconds=2, expected_status=status)
+            outcome = str(status)
+        except (OSError, RuntimeError, ValueError) as error:
+            outcome = type(error).__name__
+        result.append(f"{label}={outcome}")
+    return ", ".join(result)
+
+
 def _search(base, key, stream, serial, concurrent):
     term = f"homelabcheck{serial}"
     digest = identity("search", serial)
     start = time.monotonic()
-    created = rest.request_json(base, "POST", "/api/v1/searches", key,
-                                {"query": term, "method": "server"}, expected_status=201)
-    session = created["id"]
-    _serve_search(stream, term, digest, concurrent)
+    stage = "POST /api/v1/searches"
+    try:
+        created = rest.request_json(base, "POST", "/api/v1/searches", key,
+                                    {"query": term, "method": "server"}, expected_status=201)
+        session = created["id"]
+        stage = "server search packet and concurrent Buddy batch"
+        _serve_search(stream, term, digest, concurrent)
+    except TimeoutError as failure:
+        elapsed = time.monotonic() - start
+        raise TimeoutError(
+            f"Queued fixture {serial}, {stage} timed out after {elapsed:.3f}s, {_timeout_evidence(base, key)}"
+        ) from failure
 
     def completed():
         result = rest.read_search_snapshot(base, key, session)
@@ -257,7 +280,12 @@ def _traffic(*, dtt, base, key, stream, profile, source, serial, concurrent, whi
     def submit(link, file_hash):
         if file_hash != expected:
             raise ValueError("Wrong serving control fixture")
-        result["job"] = dtt.add_download(base, key, link, expected)["jobId"]
+        try:
+            result["job"] = dtt.add_download(base, key, link, expected)["jobId"]
+        except TimeoutError as failure:
+            raise TimeoutError(
+                f"Fixture {serial} admission timed out, {_timeout_evidence(base, key)}"
+            ) from failure
 
     def before_accept(listener, digest):
         result["sourceReplies"] = _wait_for_source(listener, stream, digest, wait_seconds=listener.gettimeout())
