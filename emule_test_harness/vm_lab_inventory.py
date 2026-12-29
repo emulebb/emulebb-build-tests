@@ -31,8 +31,28 @@ def load_inventory(workspace: Path) -> dict:
 def workload_volume(workspace: Path, inventory: dict, workload: str) -> tuple[str, Path]:
     """Resolve the single registered volume assigned to a workload."""
     assignments = inventory.get("workloads")
-    volumes = inventory.get("volumes")
     volume_id = assignments.get(workload) if isinstance(assignments, dict) else None
+    return _registered_volume(workspace, inventory, volume_id, workload)
+
+
+def default_volume(workspace: Path, inventory: dict, inherited: Path) -> Path:
+    """Check the default disk without borrowing an unrelated workload assignment."""
+    volumes = inventory.get("volumes")
+    if not isinstance(volumes, dict):
+        raise ValueError("Register the default mechanical volume in the VM lab inventory")
+    matches = [key for key, row in volumes.items() if isinstance(row, dict)
+               and isinstance(row.get("root"), str) and Path(row["root"]) == inherited]
+    if len(matches) != 1:
+        raise ValueError("Select exactly one registered default mechanical volume")
+    if "storage" in inventory:
+        default = inventory["storage"].get("environment", {}).get("EMULEBB_MECHANICAL_VOLUME_ROOT")
+        if not default or Path(default) != inherited:
+            raise ValueError("The inherited mechanical volume disagrees with the registered default")
+    return _registered_volume(workspace, inventory, matches[0], "default mechanical volume")[1]
+
+
+def _registered_volume(workspace: Path, inventory: dict, volume_id: str | None, workload: str) -> tuple[str, Path]:
+    volumes = inventory.get("volumes")
     row = volumes.get(volume_id) if isinstance(volumes, dict) and isinstance(volume_id, str) else None
     if not isinstance(row, dict) or not isinstance(row.get("root"), str) or not row.get("owner"):
         raise ValueError(f"Assign {workload} to a registered, owned VM lab volume")

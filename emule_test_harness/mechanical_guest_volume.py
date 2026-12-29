@@ -11,6 +11,7 @@ from typing import Iterator
 
 from .paths import exclusive_file_lock
 from .rust_shared_library_storage import _windows_volume_identity
+from .vm_lab_inventory import INVENTORY, default_volume, load_inventory, run_directory, workload_volume
 
 
 VOLUME_ROOT_ENV = "EMULEBB_MECHANICAL_VOLUME_ROOT"
@@ -19,16 +20,24 @@ QEMU_CUSTODY_NAME = "qemu-custody.json"
 QEMU_CUSTODY_SCHEMA = "emulebb.windows-qemu-disk-custody/1"
 
 
-def configured_volume(*, required: bool = False, workload: str | None = None) -> Path | None:
-    """Use an assigned lab volume for named workloads on inventoried hosts."""
-    if workload and os.environ.get("EMULEBB_WORKSPACE_ROOT"):
-        from .vm_lab_inventory import INVENTORY, load_inventory, workload_volume
-
+def configured_volume(
+    *, required: bool = False, workload: str | None = None, workspace: Path | None = None,
+) -> Path | None:
+    """Validate the disk actually used by a named workload or a default-volume guest."""
+    if workspace is None and os.environ.get("EMULEBB_WORKSPACE_ROOT"):
         workspace = Path(os.environ["EMULEBB_WORKSPACE_ROOT"]).resolve(strict=True)
-        if (workspace / INVENTORY).exists():
-            inventory = load_inventory(workspace)
-            _, volume = workload_volume(workspace, inventory, workload)
-            return volume
+    if workspace is not None and os.path.lexists(workspace / INVENTORY):
+        inventory = load_inventory(workspace)
+        if workload:
+            return workload_volume(workspace, inventory, workload)[1]
+        volume = inherited_volume(required=True)
+        assert volume is not None
+        return default_volume(workspace, inventory, volume)
+    return inherited_volume(required=required)
+
+
+def inherited_volume(*, required: bool = False) -> Path | None:
+    """Read the default for comparison. Use configured_volume before accessing a disk."""
     value = os.environ.get(VOLUME_ROOT_ENV)
     if not value and not required:
         return None
@@ -38,14 +47,14 @@ def configured_volume(*, required: bool = False, workload: str | None = None) ->
         volume = Path(value).resolve(strict=True)
     except (OSError, RuntimeError):
         raise ValueError(f"Configure {VOLUME_ROOT_ENV} as an existing absolute directory") from None
-    if not volume.is_dir():
+    if volume != Path(value) or not volume.is_dir():
         raise ValueError(f"Configure {VOLUME_ROOT_ENV} as an existing absolute directory")
     return volume
 
 
 def local_media_volume(destination: Path, workspace: Path, output: Path, inputs: list[Path]) -> Path:
     """Select one local media volume with no inputs on another mechanical disk."""
-    volume = configured_volume(required=True)
+    volume = configured_volume(required=True, workspace=workspace)
     assert volume is not None
     if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume)
             or not destination.is_relative_to(volume)):
@@ -144,12 +153,17 @@ def record_windows_qemu_custody(lease: Path, pid: int, command: list[str], media
 @contextmanager
 def local_or_hosted_disk_lease(output: Path, workspace: Path, work_dir: Path) -> Iterator[bool]:
     """Serialize a local guest on the physical volume or a hosted guest on its runner."""
-    volume = configured_volume()
-    if volume is None:
+    if not os.path.lexists(workspace / INVENTORY):
+        if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get(VOLUME_ROOT_ENV)
+                or work_dir.resolve() != work_dir or not work_dir.is_relative_to(output) or work_dir == output):
+            raise ValueError("Use a registered local VM lab or a GitHub Actions disk under the runner output")
         with exclusive_file_lock(output / ".qemu-guest-disk.lock", busy_message="Wait for the active QEMU disk replay"):
             yield False
         return
-    if volume.is_relative_to(workspace) or workspace.is_relative_to(volume) or not work_dir.is_relative_to(volume):
-        raise ValueError("Place local guest disks on the selected mechanical volume outside sources")
+    inherited = inherited_volume(required=True)
+    assert inherited is not None
+    volume = default_volume(workspace, load_inventory(workspace), inherited)
+    if work_dir != run_directory(volume, work_dir.name):
+        raise ValueError("Place local guest disks in emulebb-lab/runs/<run-id> on the selected mechanical volume")
     with mechanical_volume_lease(volume):
         yield True

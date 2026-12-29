@@ -139,7 +139,7 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
         raise ValueError("The signed POWER64LE diagnostic requires the local pseries guest")
     if args.target not in LOCAL_SINGLE_TRANSFER_TARGETS or os.environ.get("GITHUB_ACTIONS") == "true":
         raise ValueError("Local replay requires a portable GNU guest")
-    volume = configured_volume(required=True)
+    volume = configured_volume(required=True, workspace=workspace)
     assert volume is not None
     if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume)
             or not args.work_dir.is_relative_to(volume)):
@@ -270,7 +270,7 @@ def _intake_ppc64le_base(work_dir: Path, output_dir: Path, workspace: Path) -> P
     """Stage the pinned PPC64LE cloud base without opening the guest disk."""
     if os.environ.get("GITHUB_ACTIONS") == "true":
         raise ValueError("PPC64LE cloud base intake is local-only")
-    volume = configured_volume(required=True)
+    volume = configured_volume(required=True, workspace=workspace)
     assert volume is not None
     if (volume.is_relative_to(workspace) or workspace.is_relative_to(volume)
             or not work_dir.is_relative_to(volume)):

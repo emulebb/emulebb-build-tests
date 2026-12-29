@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from emule_test_harness.mechanical_guest_volume import (  # noqa: E402
     VOLUME_ROOT_ENV,
     configured_volume,
+    inherited_volume,
     mechanical_volume_lease,
 )
 from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root  # noqa: E402
@@ -52,7 +53,7 @@ def local_placement() -> tuple[dict, str, Path, Path]:
     workspace = get_required_emule_workspace_root()
     inventory = load_inventory(workspace)
     volume_id, volume = workload_volume(workspace, inventory, "windows-x86")
-    inherited = configured_volume()
+    inherited = inherited_volume()
     # WHY: the default disk can serve a different workload. Only accept that
     # split when both the default and the assigned disk are registered.
     default = inventory.get("storage", {}).get("environment", {}).get(VOLUME_ROOT_ENV)
