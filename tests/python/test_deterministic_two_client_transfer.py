@@ -651,14 +651,14 @@ def test_phrase_searches_require_exact_order_and_document_and_audio_families(mon
     assert [row["sizeLow"] for row in decoded] == [entry["size"] for entry in entries]
     monkeypatch.setattr(module.rust_local_ed2k, "request_json", lambda *_: {"id": "test"})
 
-    def run(quoted, *, stale_type=False):
+    def run(quoted, *, stale_type=False, unclassified="Unknown"):
         results = iter([
             (0, 1, 2, 3), quoted, (0,), (3,),
             range(4, 16), (4,), (5,), (6,), (7, 8), (9,), (10, 11), (12,), (13,),
         ])
         families = [
             "Doc", "Doc", "Doc", "Audio", "Audio", "Video", "Image", "Pro", "Pro", "Doc",
-            "Arc", "Arc", "Iso", "EmuleCollection", "unknown", "unknown",
+            "Arc", "Arc", "Iso", "EmuleCollection", unclassified, unclassified,
         ]
         if stale_type:
             families[4] = "Video"
@@ -680,6 +680,8 @@ def test_phrase_searches_require_exact_order_and_document_and_audio_families(mon
     ]
     with pytest.raises(RuntimeError, match="Wrong local search families"):
         run((0, 3), stale_type=True)
+    with pytest.raises(RuntimeError, match="Wrong local search families"):
+        run((0, 3), unclassified="Pro")
     for wrong in [(0, 1, 2, 3), (0,), (0, 3, 3)]:
         with pytest.raises(RuntimeError, match="wrong rows"):
             run(wrong)

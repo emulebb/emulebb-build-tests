@@ -28,8 +28,10 @@ TYPE_CONTROLS = {
     "Orchid.Comic.cbz": ("Arc", "Pro", 4),
     "Orchid.Disc.iso": ("Iso", "Pro", 4),
     "Orchid.List.emulecollection": ("EmuleCollection", "EmuleCollection", None),
-    "Orchid.Unknown.zzunknown": ("unknown", None, None),
-    "Orchid": ("unknown", None, None),
+    # The persisted result keeps its Unknown placeholder when an observation
+    # supplies no usable type. Neither name should carry an offer type tag.
+    "Orchid.Unknown.zzunknown": ("Unknown", None, None),
+    "Orchid": ("Unknown", None, None),
 }
 OFFER_TYPE_NAMES = (*TYPE_CONTROLS, "mp3")
 
