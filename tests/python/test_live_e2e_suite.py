@@ -3278,7 +3278,9 @@ def test_live_process_monitor_profile_dir_is_separate_from_synthetic_seed(tmp_pa
 
 def test_package_helper_profile_forwards_dependency_options(tmp_path: Path, monkeypatch) -> None:
     commands: list[list[str]] = []
-    cache_root = tmp_path / "arr-cache"
+    output = tmp_path / "output"
+    monkeypatch.setattr(live_e2e_suite.live_dependencies, "get_workspace_output_root", lambda: output)
+    cache_root = output / "cache/test-tools-cache"
     prowlarr_exe = tmp_path / "tools" / "Prowlarr.exe"
     radarr_exe = tmp_path / "tools" / "Radarr.exe"
     sonarr_exe = tmp_path / "tools" / "Sonarr.exe"

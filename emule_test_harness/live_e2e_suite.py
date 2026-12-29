@@ -14,6 +14,19 @@ from pathlib import Path
 from typing import Iterable
 
 
+from emule_test_harness.artifact_names import result_file_name
+from emule_test_harness.live_seed_sources import EMULE_SECURITY_HOME_URL
+from emule_test_harness import (
+    campaign_scenarios,
+    cpu_profile,
+    live_dependencies,
+    live_wire_inputs,
+    local_swarm_media,
+    vpn_guard_live,
+    windows_processes,
+)
+
+
 class LiveE2EArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that records options whose defaults are profile-sensitive."""
 
@@ -24,17 +37,6 @@ class LiveE2EArgumentParser(argparse.ArgumentParser):
         parsed._live_wire_inputs_file_explicit = "--live-wire-inputs-file" in tokens
         return parsed
 
-
-from emule_test_harness.artifact_names import result_file_name
-from emule_test_harness.live_seed_sources import EMULE_SECURITY_HOME_URL
-from emule_test_harness import (
-    campaign_scenarios,
-    cpu_profile,
-    live_wire_inputs,
-    local_swarm_media,
-    vpn_guard_live,
-    windows_processes,
-)
 
 SHARED_FILES_UI_CORE_SCENARIOS = (
     "fixture-three-files",
@@ -1702,7 +1704,7 @@ def build_suite_command(
         command.extend(["--dependency-mode", dependency_mode])
         command.extend(["--dependency-channel", dependency_channel])
         if dependency_cache_root is not None:
-            command.extend(["--dependency-cache-root", str(dependency_cache_root.resolve())])
+            command.extend(["--dependency-cache-root", str(live_dependencies.dependency_cache_root(dependency_cache_root))])
         if refresh_dependencies:
             command.append("--refresh-dependencies")
         if prowlarr_exe is not None:
@@ -2503,7 +2505,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-admin-fixtures", action="store_true")
     parser.add_argument("--dependency-mode", choices=["cache-only", "auto-download", "off"], default="cache-only")
     parser.add_argument("--dependency-channel", choices=["pinned", "latest"], default="pinned")
-    parser.add_argument("--dependency-cache-root")
+    parser.add_argument("--dependency-cache-root", help="Confirm EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache")
     parser.add_argument("--refresh-dependencies", action="store_true")
     parser.add_argument("--ed2k-server-exe")
     parser.add_argument("--amule-revision", help="Official aMule revision selected for this run.")
@@ -2733,6 +2735,8 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_args(args: argparse.Namespace) -> None:
     """Validates aggregate runner arguments that affect child network searches."""
 
+    if args.dependency_cache_root is not None:
+        live_dependencies.dependency_cache_root(Path(args.dependency_cache_root))
     if args.rest_server_search_count < 0 or args.rest_kad_search_count < 0:
         raise ValueError("REST live search counts must be zero or greater.")
     if args.rest_download_trigger_count < 0:

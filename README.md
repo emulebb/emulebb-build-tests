@@ -6,13 +6,19 @@ It exercises Rust with stock eMule, eMuleBB MFC, upstream aMule, and a local eD2
 
 The offline stock/MFC import tool can run from this checkout alone with Python
 and an installed Rust executable or Docker image. Start with
-`python scripts/import-emule-profile.py --config import.toml` and the
+`python -B scripts/import-emule-profile.py --config import.toml` and the
 [operator guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-PROFILE-IMPORT/).
 Copy a `manifests/profile-import-*.example.toml` job and edit its paths first.
 It never starts networking or executes payload hashing.
 
 Development and live-test workflows assume the canonical workspace created by
 `python -B -m emule_workspace materialize` from `repos\emulebb-build`.
+
+Portable package-helper downloads belong under
+`EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache`. Omit
+`--dependency-cache-root` or supply that exact absolute directory.
+Use executable overrides for existing read-only inputs. A refresh stops
+on unrecognized files, redirected paths or a mismatched archive receipt.
 
 For local VM work, use the Builder-managed Python environment and the
 registered workload volume in the private VM lab inventory. Preview local
