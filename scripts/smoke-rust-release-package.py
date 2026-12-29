@@ -142,11 +142,17 @@ def _temporary_root(*, directory: Path | None = None):
     try:
         yield path
     finally:
+        # The direct transfer intentionally crosses MAX_PATH on Windows.
+        cleanup_path = path
+        if os.name == "nt":
+            from emule_test_harness.rust_shared_library_storage import filesystem_path
+
+            cleanup_path = Path(filesystem_path(path))
         last_error = None
         for _ in range(10):
             try:
                 gc.collect()
-                shutil.rmtree(path)
+                shutil.rmtree(cleanup_path)
                 break
             except FileNotFoundError:
                 break
@@ -364,6 +370,21 @@ def _write_transfer_payload(path: Path, size_bytes: int = TRANSFER_SIZE_BYTES, *
         "sizeBytes": path.stat().st_size,
         "sha256": file_sha256(path),
     }
+
+
+def _primary_transfer(root: Path, size_bytes: int = TRANSFER_SIZE_BYTES) -> tuple[dict, Path]:
+    """Seed from a long Unicode Windows content path while keeping both profiles short."""
+    shared = root / "shared"
+    if os.name == "nt":
+        from emule_test_harness.rust_shared_library_storage import filesystem_path, logical_path
+
+        # Only the fixture writer needs a verbatim spelling. Give REST the normal operator path.
+        segment = "\u8cc7\u6599-\u00dc-" + "d" * 62
+        shared = logical_path(shared).joinpath(*([segment] * 4))
+        path = Path(filesystem_path(shared / TRANSFER_FILE_NAME))
+    else:
+        path = shared / TRANSFER_FILE_NAME
+    return _write_transfer_payload(path, size_bytes), shared
 
 
 def _read_partial_snapshot(base_url: str, download_id: str, expected_hash: str, expected_size: int,
@@ -1410,11 +1431,11 @@ def _smoke_binary(
 
         print("packageLifecycle: authenticated REST and WebUI verified, starting direct transfer",
               file=sys.stderr, flush=True)
-        payload = _write_transfer_payload(temp_root / "shared" / TRANSFER_FILE_NAME)
+        payload, shared_root = _primary_transfer(temp_root)
         shared_tree = publish_shared_tree(
             seeder_base_url,
             API_KEY,
-            root=Path(str(payload["path"])).parent,
+            root=shared_root,
             file_name=TRANSFER_FILE_NAME,
             timeout_seconds=60.0,
         )
@@ -1499,6 +1520,11 @@ def _smoke_binary(
             "partialRestart": {"before": before, "after": after, "sameProfile": True, "sameBinary": True,
                                "startRequested": True, "downloadLimitRestored": True},
         }
+        if os.name == "nt":
+            units = len(str(shared_root).encode("utf-16-le")) // 2
+            if units <= 260:
+                raise RuntimeError("Windows package transfer did not exercise a long shared root")
+            local_download["sourceRootUtf16Units"] = units
         if transfer_checkpoint is not None:
             transfer_checkpoint(local_download)
 

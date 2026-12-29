@@ -1254,6 +1254,31 @@ def test_webui_asset_paths_accepts_relative_assets() -> None:
     assert smoke._webui_asset_paths(html) == ["/assets/app.js"]
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_primary_transfer_uses_a_long_windows_root_and_releases_scratch(tmp_path, interrupt):
+    from emule_test_harness.rust_shared_library_storage import filesystem_path
+
+    class Interrupted(Exception):
+        pass
+
+    try:
+        with smoke._temporary_root(directory=tmp_path) as root:
+            payload, shared = smoke._primary_transfer(root, 79)
+            assert payload["name"] == smoke.TRANSFER_FILE_NAME
+            assert Path(filesystem_path(shared / payload["name"])).stat().st_size == 79
+            if os.name == "nt":
+                assert len(str(shared).encode("utf-16-le")) // 2 > 260
+                assert not str(shared).isascii()
+                assert shared.is_relative_to(root)
+            else:
+                assert shared == root / "shared"
+            if interrupt:
+                raise Interrupted
+    except Interrupted:
+        assert interrupt
+    assert not root.exists()
+
+
 def test_transfer_payload_is_deterministic(tmp_path) -> None:
     first = smoke._write_transfer_payload(tmp_path / "first.bin", 79)
     second = smoke._write_transfer_payload(tmp_path / "second.bin", 79)
