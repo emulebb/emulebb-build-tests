@@ -366,7 +366,7 @@ def test_arm64_installer_bounds_prompts_and_shutdown_independently_of_disk_insta
 
 
 def test_netbsd_toolchain_only_reaches_boot_without_source_identity(tmp_path, monkeypatch):
-    disk = tmp_path / "bsd-release-media" / "netbsd-x64-boot" / "disk.img.gz"
+    disk = tmp_path / "emulebb-lab/media/bsd/netbsd-x64-boot/disk.img.gz"
     disk.parent.mkdir(parents=True)
     compressed = gzip.compress(bytes(512))
     disk.write_bytes(compressed)
@@ -390,7 +390,7 @@ def test_netbsd_toolchain_only_reaches_boot_without_source_identity(tmp_path, mo
 
 @pytest.mark.parametrize(("build_scratch", "with_toolchain"), [(True, False), (True, True), (False, True)])
 def test_netbsd_arm64_probe_selects_resources_without_release_source(tmp_path, monkeypatch, build_scratch, with_toolchain):
-    disk = tmp_path / "bsd-release-media" / "netbsd-arm64-boot" / "disk.img.gz"
+    disk = tmp_path / "emulebb-lab/media/bsd/netbsd-arm64-boot/disk.img.gz"
     disk.parent.mkdir(parents=True)
     compressed = gzip.compress(bytes(512))
     disk.write_bytes(compressed)
@@ -1256,7 +1256,7 @@ def test_media_only_becomes_reusable_after_checksum_and_under_lease(tmp_path, mo
         with pytest.raises(RuntimeError, match="already leased"):
             media.admit_media(target, tmp_path)
 
-    stored = tmp_path / "bsd-release-media" / target / file
+    stored = tmp_path / "emulebb-lab/media/bsd" / target / file
     if matching:
         report = media.admit_media(target, tmp_path)
         assert report["sha256"] == expected and stored.read_bytes() == data

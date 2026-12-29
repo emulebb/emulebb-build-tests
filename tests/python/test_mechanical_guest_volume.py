@@ -11,6 +11,34 @@ from emule_test_harness.mechanical_guest_volume import LEASE_NAME, VOLUME_ROOT_E
 from emule_test_harness.mechanical_guest_volume import local_or_hosted_disk_lease, mechanical_volume_lease
 
 
+def test_named_bsd_workload_requires_inventory_identity(tmp_path, monkeypatch):
+    from emule_test_harness.vm_lab_inventory import INVENTORY, SCHEMA
+    workspace = tmp_path / "source"
+    destination = tmp_path / "disk"
+    destination.mkdir()
+    inventory = workspace / INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps({
+        "schema": SCHEMA, "volumes": {"a": {"root": str(destination), "owner": "test"}},
+        "workloads": {"openbsd": "a"},
+        "storage": {"identities": {"a": {"mount": "test", "volumeId": "uid"}}, "reservePercent": 10},
+    }))
+    monkeypatch.setenv("EMULEBB_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv(VOLUME_ROOT_ENV, str(tmp_path))
+    monkeypatch.setattr(guest_volume, "_windows_volume_identity", lambda *a, **kw: ("test", "uid", 1))
+    monkeypatch.setattr(guest_volume.shutil, "disk_usage", lambda _: SimpleNamespace(total=100, free=25))
+    assert configured_volume(required=True, workload="openbsd") == destination
+    assert configured_volume(required=True) == tmp_path
+    with pytest.raises(ValueError, match="Assign"):
+        configured_volume(required=True, workload="netbsd")
+    monkeypatch.setattr(guest_volume.shutil, "disk_usage", lambda _: SimpleNamespace(total=100, free=9))
+    with pytest.raises(ValueError, match="reserve"):
+        configured_volume(required=True, workload="openbsd")
+    monkeypatch.setattr(guest_volume, "_windows_volume_identity", lambda *a, **kw: ("test", "other", 2))
+    with pytest.raises(ValueError, match="physical disk"):
+        configured_volume(required=True, workload="openbsd")
+
+
 def test_requires_an_explicit_existing_volume_when_requested(monkeypatch, tmp_path):
     monkeypatch.delenv(VOLUME_ROOT_ENV, raising=False)
     assert configured_volume() is None

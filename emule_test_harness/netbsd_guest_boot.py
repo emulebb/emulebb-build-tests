@@ -19,6 +19,7 @@ from time import monotonic
 
 from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_upgrade, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .vm_lab_inventory import BSD_MEDIA
 from .openbsd_installer import (
     InstallerCleanupError, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _cargo_progress, _clean_console, _read_native_return,
     _last_upgrade_failure, _last_upgrade_stage, _native_stage_observer, _start_guest,
@@ -370,7 +371,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
     progress = {} if progress is None else progress
     name, sectors, machine, kernel, sha512 = _IMAGES[args.architecture]
     image_bytes = sectors * 512
-    image = volume / "bsd-release-media" / f"netbsd-{args.architecture}-boot" / name
+    image = volume / BSD_MEDIA / f"netbsd-{args.architecture}-boot" / name
     if image.resolve() != image:
         raise ValueError("NetBSD image escaped the managed media path")
     selected = Input.read([str(image), media["sha256"]])
@@ -663,7 +664,7 @@ def main() -> None:
             args.pkgsrc = Input.read(args.pkgsrc)
             if args.rust_input_dir is None or not args.pkgsrc.path.is_relative_to(output):
                 raise ValueError("Select NetBSD Rust inputs and the pkgsrc manifest below workspace output")
-        volume = configured_volume(required=True)
+        volume = configured_volume(required=True, workload="netbsd")
         directory = args.report_dir.resolve()
         if (directory == output or not directory.is_relative_to(output)
                 or volume.is_relative_to(workspace) or workspace.is_relative_to(volume)):

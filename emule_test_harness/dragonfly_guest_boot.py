@@ -15,6 +15,7 @@ from time import monotonic
 
 from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_upgrade, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .vm_lab_inventory import BSD_MEDIA
 from .openbsd_installer import (
     InstallerCleanupError, InstallerConsole, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _read_native_return,
     _last_upgrade_failure, _last_upgrade_stage, _start_guest,
@@ -269,7 +270,7 @@ def main() -> None:
             "dragonfly-x64", _ASSET, _SHA256, _MD5, "verified",
         ):
             raise ValueError("Select the admitted DragonFly 6.4.2 image")
-        volume = configured_volume(required=True)
+        volume = configured_volume(required=True, workload="dragonfly-bsd")
         output = get_workspace_output_root().resolve(strict=True)
         if args.upgrade_inputs:
             if source_inputs is None:
@@ -286,7 +287,7 @@ def main() -> None:
         if (directory == output or not directory.is_relative_to(output) or volume.is_relative_to(workspace)
                 or workspace.is_relative_to(volume)):
             raise ValueError("Place the report below workspace output and the guest volume outside sources")
-        path = volume / "bsd-release-media" / "dragonfly-x64" / _ASSET
+        path = volume / BSD_MEDIA / "dragonfly-x64" / _ASSET
         if path.resolve() != path:
             raise ValueError("DragonFly media escaped its admitted path")
         directory.mkdir(parents=True, exist_ok=False)

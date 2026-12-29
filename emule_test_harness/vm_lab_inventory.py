@@ -7,6 +7,8 @@ import re
 
 INVENTORY = Path("workspaces/.local/vm-lab/vm-io-volumes.local.json")
 SCHEMA = "emulebb.vm-io-volume-inventory/2"
+BSD_MEDIA = Path("emulebb-lab/media/bsd")
+BSD_BASES = Path("emulebb-lab/bases/bsd")
 
 
 def load_inventory(workspace: Path) -> dict:
