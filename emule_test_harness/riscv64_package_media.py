@@ -1,10 +1,9 @@
-"""Seal an exact Builder RISC-V64 archive for isolated, nonpublishing replay."""
+"""Seal an exact RISC-V64 archive for isolated, nonpublishing replay."""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
-import json
 import os
 from pathlib import Path
 import re
@@ -14,7 +13,7 @@ from .armv7_package_media import _assemble_package_capsule
 from .armv7_userspace_boot import _extract_storage_modules, _staged_package_files
 from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
-from .portable_cidata_media import _archive, _hosted_workflow
+from .portable_cidata_media import _archive, _gnu_guest_workflow
 from .portable_guest_replay import GUESTS, Input, _checked_chain, _confirmed_tools, _pinned_document, _readonly_image, _write_json
 from .portable_initramfs_media import GIT_SHA
 from .rust_local_ed2k import file_sha256
@@ -24,27 +23,8 @@ from .signed_storage_probe import _PORTS, _package, _run_storage_probe, _storage
 _LOCK_SHA256 = "7a34740d241c0f869c678ae54d18629e2f5cbe72252437042bf9d1375b2c176b"
 
 
-def _diagnostic_workflow(target: str = "riscv64") -> dict[str, str]:
-    workflow = _hosted_workflow()
-    branch = os.environ.get("GITHUB_REF_NAME")
-    event_path = os.environ.get("GITHUB_EVENT_PATH")
-    if not event_path:
-        raise ValueError("Hosted GNU scratch requires the Builder workflow dispatch input")
-    event = json.loads(Path(event_path).read_bytes())
-    default_branch = event.get("repository", {}).get("default_branch")
-    if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or os.environ.get("GITHUB_REF_TYPE") != "branch"
-            or not branch or not default_branch or branch in {"main", default_branch}
-            or event.get("inputs", {}).get("gnu_port_preflight") != f"{target}-runtime"
-            or workflow["repository"] != "emulebb/emulebb-build"
-            or os.environ.get("GITHUB_WORKFLOW_REF")
-            != f"emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@refs/heads/{branch}"
-            or os.environ.get("GITHUB_SHA") != workflow["workflowSha"]):
-        raise ValueError("Hosted GNU scratch is limited to the exact noncanonical Builder diagnostic")
-    return workflow
-
-
 def _verified_archive(authority: Input, package: Input, manifest_sha: str, source: str,
-                      *, target: str = "riscv64gc-unknown-linux-gnu") -> dict:
+                      *, target: str = "riscv64gc-unknown-linux-gnu", current: dict[str, str] | None = None) -> dict:
     proof = _pinned_document(authority)
     expected = {
         "scope": "archive and hosted producer provenance", "target": target,
@@ -57,10 +37,10 @@ def _verified_archive(authority: Input, package: Input, manifest_sha: str, sourc
             or proof["artifactId"] <= 0 or re.fullmatch(r"sha256:[a-f0-9]{64}", str(proof.get("artifactDigest"))) is None
             or re.fullmatch(r"[a-f0-9]{64}", str(proof.get("sbomSha256"))) is None
             or not isinstance(workflow, dict) or set(workflow) != {"repository", "runId", "runAttempt", "workflowSha"}
-            or workflow["repository"] != "emulebb/emulebb-build"
+            or (workflow != current if current is not None else workflow["repository"] != "emulebb/emulebb-build")
             or re.fullmatch(GIT_SHA, str(workflow["workflowSha"])) is None
             or any(re.fullmatch(r"[1-9][0-9]*", str(workflow[key])) is None for key in ("runId", "runAttempt"))):
-        raise ValueError(f"Select a verified archive-only receipt from the exact {target} Builder attempt")
+        raise ValueError(f"Select a verified archive-only receipt from the exact {target} workflow attempt")
     return proof
 
 
@@ -156,17 +136,15 @@ def seal_capsule(pins: dict[str, Input], output: Path, source: str, harness: str
     if output.exists():
         raise FileExistsError(output)
     package = pins["package"]
-    authority = _verified_archive(pins["authority"], package, manifest_sha, source)
+    workflow, channel = _gnu_guest_workflow("riscv64", source) if hosted else (None, "nightly")
+    authority = _verified_archive(pins["authority"], package, manifest_sha, source, current=workflow)
     if hosted:
-        workflow = _diagnostic_workflow()
-        if authority["workflow"] != workflow:
-            raise ValueError("Hosted replay requires the RISC-V64 package from this exact attempt")
         kernel_deb = _hosted_storage_inputs(pins, workflow)
     else:
         _verified_storage(pins)
         kernel_deb, _ = _storage_inputs("riscv64", pins)
-    metadata, manifest, sbom = _archive("riscv64", package, manifest_sha, source, authority["workflow"], "nightly",
-                                       riscv64_builder_diagnostic=True)
+    metadata, manifest, sbom = _archive("riscv64", package, manifest_sha, source, authority["workflow"], channel,
+                                       signed_gnu_guest=True)
     if sbom.digest != authority["sbomSha256"]:
         raise ValueError("The RISC-V64 archive SBOM differs from its verified artifact")
     port = _PORTS["riscv64"]

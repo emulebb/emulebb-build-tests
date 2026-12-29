@@ -256,3 +256,122 @@ def test_smart_id_rejects_out_of_order_ready_listener(monkeypatch):
     with pytest.raises(wire.Ed2kWireError, match="Unexpected server connection order at Smart ID attempt 1"):
         observe("stock_emule", listeners)
     assert all(not listener.closed and not listener.stream.sent for listener in listeners)
+
+
+def _u32(name, value):
+    return struct.pack("<BHBI", wire.TAGTYPE_UINT32, 1, name, value)
+
+
+def _preference_input():
+    network = {
+        "server": "10.0.0.2:24444", "bridge": "10.0.0.1",
+        "subject": "192.0.2.241", "observer": "192.0.2.242",
+    }
+    trailer = bytes([10, 0, 0, 2]) + struct.pack("<H", 24444)
+    subject = (bytes([0x51]) * 16, 0xF10200C0, 41101)
+    observer = (bytes([0x52]) * 16, 0xF20200C0, 41102)
+    callback = (bytes([0x53]) * 16, 72, 41103)
+
+    def login(peer, options, transport, current):
+        flags = 0x119 | (options << 9)
+        raw = wire.encode_login_request(user_hash=peer[0], tcp_port=peer[2],
+                                        nickname="Sample Login", server_flags=flags)
+        flags_offset = len(raw) - 6
+        raw = (raw[:22] + struct.pack("<I", 4) + raw[26:flags_offset]
+               + _u32(0x11, 60) + raw[flags_offset:] + _u32(0xFB, 0x4800))
+        return {"server": network["server"], "transport": transport, "assignedId": peer[1],
+                "matchesProduction": current, "login": raw.hex()}
+
+    def hello(sender, receiver, mode):
+        if mode == "clear-suppressed-by-fixture":
+            return {"mode": mode}
+
+        def packet(identity):
+            tags = ((0xFE, (1 if identity == observer else 3) << 7),)
+            return wire.peer_hello_payload(*identity, numeric_tags=tags)[:-6] + trailer
+        return {"mode": mode, "hello": packet(sender).hex(), "answer": packet(receiver)[1:].hex()}
+
+    def source(peer, options, file):
+        return struct.pack("<16sBIHB16s", bytes([file]) * 16, 1, peer[1], peer[2], options | 0x80, peer[0]).hex()
+
+    controls = {
+        "observer": login(observer, 1, "obfuscated", True),
+        "callback": login(callback, 3, "obfuscated", False),
+    }
+    cases = [("known", 3), ("endpoint-only", 3), ("plaintext-control", 3), ("known", 7), ("endpoint-only", 7)]
+    trials = []
+    for entry, options in cases:
+        transport = "plaintext" if entry == "plaintext-control" else "obfuscated"
+        for masked in (True, False):
+            advertised = 1 if masked else options
+            incoming = "obfuscated"
+            if masked:
+                incoming = "plaintext" if options == 3 else "clear-suppressed-by-fixture"
+            trials.append({
+                "entry": entry, "options": options, "masked": masked,
+                "subject": login(subject, advertised, transport, masked == (transport == "obfuscated")),
+                "outgoing": {"reply": source(observer, 1, 0x71), "peer": hello(subject, observer, "obfuscated")},
+                "incoming": {"reply": source(subject, advertised, 0x31 + len(trials)),
+                             "peer": hello(observer, subject, incoming)},
+                "callback": {"lowId": 72, "peer": hello(callback, subject, "obfuscated"),
+                             "reply": struct.pack("<IHB16s", subject[1], subject[2], advertised, subject[0]).hex()},
+            })
+    return network, controls, trials
+
+
+def test_login_preferences_separate_server_transport_from_peer_directions():
+    proof = fixture.verify_login_preferences(*_preference_input())
+    assert [row["loginFlags"] for row in proof] == [0x319, 0x719] * 3 + [0x319, 0xF19] * 2
+    assert [row["sourceOptionsWithHash"] for row in proof] == [0x81, 0x83] * 3 + [0x81, 0x87] * 2
+    assert [row["callbackOptions"] for row in proof] == [1, 3] * 3 + [1, 7] * 2
+    assert {row["fromSubject"] for row in proof} == {"obfuscated"}
+    assert {row["fromRequestingCallbackPeer"] for row in proof} == {"obfuscated"}
+    assert [row["fromSupportOnlyPeer"] for row in proof[:2]] == ["plaintext", "obfuscated"]
+    assert proof[6]["fromSupportOnlyPeer"] == "clear-suppressed-by-fixture"
+
+
+@pytest.mark.parametrize("field", [
+    "omission", "duplicate", "wrong_transport", "changed_identity", "other_tag", "wrong_production",
+    "source_options", "missing_hash_bit", "wrong_file", "short_callback", "callback_hash", "wrong_low_id",
+    "wrong_hello", "wrong_endpoint", "required_downgrade", "false_suppression", "swapped_directions",
+])
+def test_login_preferences_reject_unpaired_or_misattributed_wire_evidence(field):
+    network, controls, trials = _preference_input()
+    first = trials[0]
+    if field == "omission":
+        trials.pop()
+    elif field == "duplicate":
+        trials[1] = first
+    elif field == "wrong_transport":
+        first["subject"]["transport"] = "plaintext"
+    elif field == "changed_identity":
+        first["subject"]["assignedId"] = controls["observer"]["assignedId"]
+    elif field == "other_tag":
+        first["subject"]["login"] = first["subject"]["login"][:-2] + "01"
+    elif field == "wrong_production":
+        first["subject"]["matchesProduction"] = False
+    elif field == "source_options":
+        reply = first["incoming"]["reply"]
+        first["incoming"]["reply"] = reply[:46] + "83" + reply[48:]
+    elif field == "missing_hash_bit":
+        first["incoming"]["reply"] = first["incoming"]["reply"][:46] + "01"
+    elif field == "wrong_file":
+        first["incoming"]["reply"] = trials[1]["incoming"]["reply"]
+    elif field == "short_callback":
+        first["callback"]["reply"] = first["callback"]["reply"][:12]
+    elif field == "callback_hash":
+        first["callback"]["reply"] = first["callback"]["reply"][:-2] + "ab"
+    elif field == "wrong_low_id":
+        first["callback"]["lowId"] = 73
+    elif field == "wrong_hello":
+        first["incoming"]["peer"]["hello"] = first["callback"]["peer"]["hello"]
+    elif field == "wrong_endpoint":
+        first["outgoing"]["peer"]["answer"] = first["outgoing"]["peer"]["answer"][:-2] + "aa"
+    elif field == "required_downgrade":
+        trials[6]["incoming"]["peer"] = first["incoming"]["peer"]
+    elif field == "false_suppression":
+        trials[6]["incoming"]["peer"]["hello"] = "10"
+    elif field == "swapped_directions":
+        first["outgoing"], first["incoming"] = first["incoming"], first["outgoing"]
+    with pytest.raises(wire.Ed2kWireError):
+        fixture.verify_login_preferences(network, controls, trials)

@@ -111,6 +111,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "direct", "buddy", "translated", "stock-direct", "stock-buddy", "stock-translated",
     ))
     native.add_argument("--native-ingress-admission", action="store_true")
+    native.add_argument("--native-keyword-phrases", choices=("stock", "amule"),
+                        help="Isolated Kad keyword index and requester observations (RUST-BUG-641).")
     return parser.parse_args(argv)
 
 
@@ -1036,7 +1038,10 @@ def main(argv: list[str] | None = None) -> int:
         app_exe=args.app_exe,
         artifacts_dir=args.artifacts_dir,
         keep_artifacts=args.keep_artifacts,
-        require_app_exe=not (args.native_firewall_case or args.native_ingress_admission or args.native_source_replay or args.native_direct_callback or args.native_queued_callback),
+        require_app_exe=not (
+            args.native_firewall_case or args.native_ingress_admission or args.native_source_replay
+            or args.native_direct_callback or args.native_queued_callback or args.native_keyword_phrases
+        ),
     )
     report: dict[str, object] = {
         "suite": SUITE_NAME,
@@ -1049,6 +1054,18 @@ def main(argv: list[str] | None = None) -> int:
     current_phase = "initializing"
 
     try:
+        if args.native_keyword_phrases:
+            from emule_test_harness import native_kad_keywords
+
+            current_phase = f"native_keyword_phrases_{args.native_keyword_phrases}"
+            evidence = report["checks"]["keywordPhrases"] = {"runnerRevision": dtt.git_head_revision(REPO_ROOT)}
+            native_kad_keywords.observe(
+                dtt=dtt, paths=paths, args=args, report=evidence,
+                stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                if args.native_keyword_phrases == "stock" else None,
+            )
+            report["status"] = "passed"
+            return 0
         if args.native_direct_callback or args.native_queued_callback:
             role = "queued" if args.native_queued_callback else "discovery"
             case = args.native_direct_callback or args.native_queued_callback

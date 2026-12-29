@@ -260,3 +260,128 @@ def observe_smart_id_assignments(
                     amule_resets=amule_resets,
                 )
     return transcript
+
+
+def _login_record(
+    row: dict, network: dict, name: str, transport: str, options: int, *, masked: bool,
+) -> tuple[dict, bytes]:
+    """Check a decoded login and normalize only the four CT_SERVER_FLAGS value bytes."""
+    raw = bytes.fromhex(row["login"])
+    login = wire.decode_login_request(raw)
+    tags = wire.decode_tag_sequence(raw[26:], login["tag_count"])
+    expected = {"subject": "51", "observer": "52", "callback": "53"}[name] * 16
+    assigned = row["assignedId"]
+    if (row["server"] != network["server"] or row["transport"] != transport
+            or login["user_hash"] != expected or login["client_id"] != 0 or not login["tcp_port"]
+            or type(assigned) is not int or assigned <= 0
+            or [key for key, _, _ in tags] != [wire.CT_NAME, 0x11, wire.CT_SERVER_FLAGS, 0xFB]
+            or tags[0][1] != "Sample Login"):
+        raise wire.Ed2kWireError(f"Changed {name} login authority, transport or tag sequence")
+    if name == "callback":
+        if assigned >= wire.LOW_ID_CEILING:
+            raise wire.Ed2kWireError("The independent callback witness must receive a LowID")
+    elif assigned != int.from_bytes(IPv4Address(network[name]).packed, "little"):
+        raise wire.Ed2kWireError(f"Wrong {name} HighID")
+    advertised = 1 if masked else options
+    flags = 0x0119 | (advertised << 9)
+    if tags[2][1] != flags or tags[2][2][-4:] != struct.pack("<I", flags):
+        raise wire.Ed2kWireError("Unexpected CT_SERVER_FLAGS in the managed login")
+    normalized = raw[:26] + b"".join(
+        tag[:-4] if key == wire.CT_SERVER_FLAGS else tag for key, _, tag in tags
+    )
+    return {
+        "hash": expected, "id": assigned, "port": login["tcp_port"],
+        "options": options, "advertised": advertised, "flags": flags,
+    }, normalized
+
+
+def _peer_transfer(record: dict, sender: dict, target: dict, server: bytes, mode: str) -> None:
+    """Join the two peer messages to the accepted logins, including the HELLO server trailer."""
+    if record.get("mode") != mode:
+        raise wire.Ed2kWireError("Unexpected peer transport selected from server metadata")
+    if mode == "clear-suppressed-by-fixture":
+        if set(record) != {"mode"}:
+            raise wire.Ed2kWireError("A required connection must not send a clear HELLO")
+        return
+    for key, identity in (("hello", sender), ("answer", target)):
+        payload = bytes.fromhex(record[key])
+        if key == "hello" and payload[:1] != b"\x10":
+            raise wire.Ed2kWireError("Invalid HELLO hash length")
+        peer = wire.decode_login_request(payload[int(key == "hello"):-6])
+        misc = [tag["value"] for tag in peer["tags"] if tag["name"] == 0xFE]
+        # Test the request/support preferences independently of the synthetic
+        # required-policy control, which is not an exposed client setting.
+        if (payload[-6:] != server or peer["user_hash"] != identity["hash"]
+                or peer["client_id"] != identity["id"] or peer["tcp_port"] != identity["port"]
+                or len(misc) != 1 or (misc[0] >> 7) & 3 != identity["options"] & 3):
+            raise wire.Ed2kWireError(f"Peer {key} did not match the accepted login and preferences")
+
+
+def _source_reply(record: dict, file: int, target: dict, host: str) -> int:
+    """Require the single HighID, complete hash-bearing options byte and requested file."""
+    reply = wire.decode_found_sources(bytes.fromhex(record["reply"]), obfuscated=True)
+    options = target["advertised"] | 0x80
+    expected = {
+        "client_id": target["id"], "port": target["port"], "kind": "high-id", "host": host,
+        "crypt_options": options, "user_hash": target["hash"],
+    }
+    if reply["hash"] != f"{file:02X}" * 16 or reply["sources"] != [expected]:
+        raise wire.Ed2kWireError("FOUNDSOURCES_OBFU changed file, source identity, hash bit or preferences")
+    return options
+
+
+def verify_login_preferences(network: dict, controls: dict, trials: list[dict]) -> list[dict]:
+    """Check both A/B directions against one endpoint with a stable pair of observers.
+
+    This controlled eD2K server comparison cannot grant a cross-client catalog verdict.
+    """
+    host, port = network["server"].split(":")
+    trailer = IPv4Address(host).packed + struct.pack("<H", int(port))
+    observer, _ = _login_record(controls["observer"], network, "observer", "obfuscated", 1, masked=False)
+    callback, _ = _login_record(controls["callback"], network, "callback", "obfuscated", 3, masked=False)
+    plans = [
+        (entry, options, masked)
+        for options in (3, 7)
+        for entry in ("known", "endpoint-only", "plaintext-control")
+        if not (options == 7 and entry == "plaintext-control")
+        for masked in (True, False)
+    ]
+    if len(trials) != len(plans):
+        raise wire.Ed2kWireError("Incomplete login A/B matrix")
+    normalized = None
+    checked = []
+    for index, (entry, options, masked) in enumerate(plans):
+        trial = trials[index]
+        if (trial["entry"] != entry or trial["options"] != options or trial["masked"] is not masked):
+            raise wire.Ed2kWireError("Wrong or repeated login control")
+        transport = "plaintext" if entry == "plaintext-control" else "obfuscated"
+        subject, identity = _login_record(trial["subject"], network, "subject", transport, options, masked=masked)
+        if normalized is None:
+            normalized = identity
+        if normalized != identity:
+            raise wire.Ed2kWireError("The trials changed login bytes outside CT_SERVER_FLAGS")
+        production = trial["subject"]["matchesProduction"]
+        if production is not (masked == (transport == "obfuscated")):
+            raise wire.Ed2kWireError("The production transport mask changed. Review the interoperability decision.")
+        outgoing, incoming, reverse = trial["outgoing"], trial["incoming"], trial["callback"]
+        _source_reply(outgoing, 0x71, observer, network["observer"])
+        advertised = _source_reply(incoming, 0x31 + index, subject, network["subject"])
+        request = wire.decode_callback_requested(bytes.fromhex(reverse["reply"]))
+        if (reverse["lowId"] != callback["id"] or request["payload_length"] != 23
+                or request["peer_host"] != network["subject"] or request["peer_port"] != subject["port"]
+                or request["user_hash"] != subject["hash"] or request["connect_options"] != subject["advertised"]):
+            raise wire.Ed2kWireError("CALLBACKREQUESTED changed peer attribution, extension or preferences")
+        inbound = "obfuscated"
+        if masked:
+            inbound = "plaintext" if options == 3 else "clear-suppressed-by-fixture"
+        _peer_transfer(outgoing["peer"], subject, observer, trailer, "obfuscated")
+        _peer_transfer(incoming["peer"], observer, subject, trailer, inbound)
+        _peer_transfer(reverse["peer"], callback, subject, trailer, "obfuscated")
+        checked.append({
+            "entry": entry, "serverTransport": transport, "localOptions": options, "masked": masked,
+            "matchesProduction": production, "loginFlags": subject["flags"], "acceptedId": subject["id"],
+            "sourceOptionsWithHash": advertised, "callbackOptions": request["connect_options"],
+            "fromSubject": outgoing["peer"]["mode"], "fromSupportOnlyPeer": incoming["peer"]["mode"],
+            "fromRequestingCallbackPeer": reverse["peer"]["mode"],
+        })
+    return checked

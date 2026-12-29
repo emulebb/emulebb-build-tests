@@ -4348,7 +4348,7 @@ def launch_native_server_fixture(
         configure_client_profile(
             config_dir=config_dir, app_exe=native.executable, nick=native.identity.nick,
             tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
-            ed2k_enabled=True, autoconnect=True, p2p_bind_addr=bind_address,
+            ed2k_enabled=not required_kad_only, autoconnect=True, p2p_bind_addr=bind_address,
             crypt_layer_supported=bool(crypt_options & 1), crypt_layer_requested=bool(crypt_options & 2),
             crypt_layer_required=bool(crypt_options & 4),
             network_kademlia=local_kad_seed is not None,
@@ -4376,7 +4376,10 @@ def launch_native_server_fixture(
             )
             live_common.apply_section_preferences(config_dir, "Proxy", (("ProxyEnableProxy", "0"),))
             live_common.apply_section_preferences(config_dir, "WebServer", (("Enabled", "0"),))
-        app = live_common.launch_app(native.executable, Path(profile["profile_base"]), minimized_to_tray=True)
+        app = live_common.launch_app(
+            native.executable, Path(profile["profile_base"]),
+            minimized_to_tray=not required_kad_only, requires_interactive_ui=required_kad_only,
+        )
 
     def stop() -> None:
         try:

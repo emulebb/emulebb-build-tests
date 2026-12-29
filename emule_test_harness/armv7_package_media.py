@@ -1,4 +1,4 @@
-"""Seal an ARMv7 package diagnostic from signed Debian and exact package inputs."""
+"""Seal an ARMv7 package guest from signed Debian and exact package inputs."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from . import armv7_resource_admission, rust_cgroup_budget
 from .armv7_userspace_boot import _GUEST_INIT, _assemble, _package_pins, _smoke_dependency_pins, _storage_modules
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
-from .portable_cidata_media import _archive, _hosted_workflow
+from .portable_cidata_media import _archive, _gnu_guest_workflow
 from .portable_guest_replay import Input, _pinned_document, _readonly_image, _write_json
 from .portable_initramfs_media import GIT_SHA, MAX_ARCHIVE_BYTES
 from .rust_local_ed2k import file_sha256
@@ -33,20 +33,21 @@ def _authority(pin: Input | None, source: str, package: Input, manifest_sha: str
             raise ValueError("Hosted ARMv7 staging requires independent package artifact authority")
         return None
     doc = _pinned_document(pin)
+    current, channel = _gnu_guest_workflow("armv7", source) if hosted else (None, "nightly")
     expected = {
         "schema": _AUTHORITY_SCHEMA, "origin": "github-actions", "sourceSha": source,
-        "channel": "nightly", "packageSha256": package.digest, "manifestSha256": manifest_sha,
+        "channel": channel, "packageSha256": package.digest, "manifestSha256": manifest_sha,
     }
     workflow = doc.get("workflow")
     if (any(doc.get(key) != value for key, value in expected.items()) or doc.get("publicationEligible") is not False
             or type(doc.get("artifactId")) is not int or doc["artifactId"] <= 0
             or any(re.fullmatch(_DIGEST, str(doc.get(key))) is None for key in ("artifactSha256", "sbomSha256"))
             or not isinstance(workflow, dict) or set(workflow) != {"repository", "runId", "runAttempt", "workflowSha"}
-            or workflow["repository"] != "emulebb/emulebb-build"
+            or workflow["repository"] != (current["repository"] if current else "emulebb/emulebb-build")
             or re.fullmatch(GIT_SHA, str(workflow["workflowSha"])) is None
             or any(re.fullmatch(r"[1-9][0-9]*", str(workflow[key])) is None for key in ("runId", "runAttempt"))):
-        raise ValueError("ARMv7 package authority does not identify an exact Builder diagnostic artifact")
-    if hosted and workflow != _hosted_workflow():
+        raise ValueError("ARMv7 package authority does not identify the exact hosted artifact")
+    if hosted and workflow != current:
         raise ValueError("The ARMv7 package authority must match this exact hosted workflow attempt")
     return doc
 
@@ -102,8 +103,10 @@ def seal_capsule(
     expected = _authority(authority, source, package, manifest_sha, hosted=hosted)
     origin = expected["workflow"] if expected else None
     channel = expected["channel"] if expected else "development"
+    if channel == "stable" and mode != "full-smoke":
+        raise ValueError("ARMv7 Stable replay requires the full package lifecycle")
     metadata, manifest, sbom = _archive(
-        "armv7", package, manifest_sha, source, origin, channel, armv7_builder_diagnostic=expected is not None,
+        "armv7", package, manifest_sha, source, origin, channel, signed_gnu_guest=expected is not None,
     )
     if expected and (metadata["version"] != expected.get("version") or sbom.digest != expected["sbomSha256"]):
         raise ValueError("ARMv7 package version or SBOM differs from independent artifact authority")

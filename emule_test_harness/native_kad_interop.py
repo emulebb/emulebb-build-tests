@@ -224,8 +224,15 @@ def start_native_helper(
     pair=None,
     reachable=None,
     required_bridge: native_kad_network.ReaderBridge | None = None,
+    phrase_probe=None,
 ) -> NativeKadPeer:
     """Use independent Kad witnesses and a dedicated native profile for each role."""
+    if phrase_probe is not None and (
+        any(role is not None for role in (buddy, waiter, required_bridge, pair, reachable, callback_share))
+        or identity not in {"amule", "stock_emule"} or len(hosts) != 4 or crypt_options
+    ):
+        raise ValueError("A keyword probe requires a dedicated native Kad profile and three witnesses")
+    kad_only = required_bridge is not None or phrase_probe is not None
     if buddy is not None and (waiter is not None or identity not in {"amule", "stock_emule"} or callback_share is None):
         raise ValueError("A Buddy waiter requires a dedicated LowID and a share")
     if pair and buddy is None:
@@ -254,6 +261,8 @@ def start_native_helper(
     server_ip, *addresses = hosts
     helper = pair.target.peer.outside if pair else server_ip
     profile_id = f"{native.identity.profile_id}-kad-helper"
+    if phrase_probe is not None:
+        profile_id = f"{native.identity.profile_id}-kad-phrases-{phrase_probe.case}"
     if reachable is not None:
         profile_id = f"{native.identity.profile_id}-kad-reachable"
     root = (pair.profiles if pair else paths.source_artifacts_dir) / profile_id
@@ -281,6 +290,8 @@ def start_native_helper(
     # CPrefs::ReadFile consumes the last address, a reserved port and the
     # native UInt128. Both oracles use this same on-disk word order.
     (config / "preferencesKad.dat").write_bytes(bytes(6) + peer.node_id + bytes(1))
+    if phrase_probe is not None:
+        phrase_probe.seed(config, peer)
     testers = []
     referrals = {}
     assign_referral = threading.Lock()
@@ -308,7 +319,7 @@ def start_native_helper(
 
     witnesses = []
     for ip in addresses:
-        witness = LocalKadPeer(
+        witness = phrase_probe.witness(ip, peer) if phrase_probe is not None else LocalKadPeer(
             ip, {helper}, route_referrals=refer_tester,
             firewall_reply="disconnect" if buddy is not None else "probe",
         )
@@ -327,7 +338,7 @@ def start_native_helper(
     (config / "nodes.dat").write_bytes(kad_nodes.encode_nodes_dat(
         contacts, node_ids=[w.node_id for w in witnesses],
     ))
-    if required_bridge is None:
+    if not kad_only:
         server = owned.enter_context(socket.create_server((server_ip, ports["ed2k_tcp"])))
         server.settimeout(45)
     dtt.write_server_met(
@@ -349,10 +360,10 @@ def start_native_helper(
         shared_dir, cleanup=cleanup,
         crypt_options=1 if identity == "stock_emule" and crypt_options == 7 else crypt_options,
         local_kad_seed=(seed.bind_ip, urlsplit(seed.nodes_url).port),
-        scoped_control=control, required_kad_only=required_bridge is not None,
+        scoped_control=control, required_kad_only=kad_only,
     )
     stream = None
-    if required_bridge is None:
+    if not kad_only:
         stream, remote = server.accept()
         session.enter_context(stream)
         if remote[0] != helper:
@@ -376,6 +387,13 @@ def start_native_helper(
         if buddy is not None:
             buddy.control = control or Path(native.control_executable)
             buddy.ec_port = ports["client2_ec"]
+            report["controlSha256"] = dtt.file_sha256(native.control_executable)
+    if phrase_probe is not None:
+        phrase_probe.app = app
+        report.update(kadOnly=True)
+        if identity == "amule":
+            phrase_probe.control = Path(native.control_executable)
+            phrase_probe.ec_port = ports["client2_ec"]
             report["controlSha256"] = dtt.file_sha256(native.control_executable)
     if buddy is not None:
         buddy.stream = stream

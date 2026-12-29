@@ -214,9 +214,9 @@ def _local_replay_volume(args: argparse.Namespace, workspace: Path, output: Path
 
 
 def _admit_hosted_direct_media(args: argparse.Namespace, output: Path) -> None:
-    from .riscv64_package_media import _diagnostic_workflow
+    from .portable_cidata_media import _gnu_guest_workflow
 
-    workflow = _diagnostic_workflow(args.target)
+    workflow, channel = _gnu_guest_workflow(args.target, args.source)
     receipt = Input.read(args.hosted_signed_gnu_receipt)
     if not receipt.path.is_relative_to(output) or args.backing_file or not args.work_dir.is_relative_to(output):
         raise ValueError("Hosted native GNU replay requires managed scratch and one pristine base")
@@ -225,17 +225,18 @@ def _admit_hosted_direct_media(args: argparse.Namespace, output: Path) -> None:
         "schema": "emulebb.rust.portable-replay-media/1", "target": args.target, "status": "verified",
         "mode": "full-smoke", "runtimeExecuted": False, "publicationEligible": False, "packageSmokeExecuted": False,
         "sourceSha": args.source, "harnessSha": args.harness, "packageSha256": args.package, "manifestSha256": args.manifest,
-        "packageOrigin": "github-actions", "channel": "nightly", "packageWorkflow": workflow,
+        "packageOrigin": "github-actions", "channel": channel, "packageWorkflow": workflow,
         "initramfsSha256": args.initrd[1], "kernelSha256": args.kernel[1],
         "firmwareSha256": args.firmware[1], "profileDiskSha256": args.base[1],
     }
     if (any(media.get(key) != value for key, value in expected.items())
             or media.get("publicationEligible") is not False or media.get("runtimeExecuted") is not False
+            or (channel == "stable" and media.get("version") != os.environ.get("RELEASE_VERSION"))
             or media.get("packageSmokeExecuted") is not False or any(
                 re.fullmatch(r"[a-f0-9]{64}", str(media.get(key))) is None
                 for key in ("storageProofSha256", "firmwareReceiptSha256", "packageAuthoritySha256", "sbomSha256")
             )):
-        raise ValueError("Hosted native GNU media must match the exact Builder attempt and signed inputs")
+        raise ValueError("Hosted native GNU media must match the exact workflow attempt and signed inputs")
     for part in (args.base, args.initrd, args.kernel, args.firmware):
         if not Path(part[0]).resolve(strict=True).is_relative_to(output):
             raise ValueError("Hosted native GNU boot files must remain in managed scratch")
@@ -1008,7 +1009,7 @@ def main() -> None:
     scope.add_argument("--local-ppc64le-diagnostic-receipt", nargs=2, metavar=("PATH", "SHA256"),
                        help="Replay a verified Builder POWER64LE archive with the signed pseries kernel")
     scope.add_argument("--hosted-signed-gnu-receipt", nargs=2, metavar=("PATH", "SHA256"),
-                       help="Replay the i686 or POWER64LE package from this exact hosted Builder attempt")
+                       help="Replay the i686 or POWER64LE package from this exact hosted workflow attempt")
     parser.add_argument("--freebsd-accelerator", choices=("kvm", "tcg"),
                         help="FreeBSD ARM64 native package replay accelerator (default: kvm).")
     args = parser.parse_args()
@@ -1036,7 +1037,7 @@ def main() -> None:
         good["ppc64le"] = {"kernel", "initrd", "firmware"}
     if args.hosted_signed_gnu_receipt:
         if args.target not in {"i686", "ppc64le"}:
-            parser.error("Hosted signed GNU replay supports the i686 and POWER64LE diagnostic routes")
+            parser.error("Hosted signed GNU replay supports the i686 and POWER64LE direct boot routes")
         good[args.target] = {"kernel", "initrd", "firmware"}
     boot_keys = {key for key in ("kernel", "initrd", "iso", "firmware", "firmware_vars",
                                 "runtime_iso", "media_receipt", "authority", "native_media_receipt") if getattr(args, key)}

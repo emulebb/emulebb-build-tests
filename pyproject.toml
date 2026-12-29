@@ -209,6 +209,7 @@ testpaths = [
 "emule_test_harness/native_kad_interop.py" = [
     "test_native_direct_callback.py",
     "test_native_kad_crypt.py",
+    "test_native_kad_keywords.py",
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
@@ -269,6 +270,7 @@ testpaths = [
 ]
 "emule_test_harness/native_server_login.py" = [
     "test_deterministic_two_client_transfer.py",
+    "test_ed2k_server_state_campaign.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_promotion.py",
     "test_native_kad_serving.py",
@@ -285,6 +287,13 @@ testpaths = [
 "emule_test_harness/paths.py" = [
     "test_bounded_process_output.py",
     "test_persisted_soak_controller.py",
+]
+"emule_test_harness/portable_cidata_media.py" = [
+    "test_armv7_package_media.py",
+    "test_riscv64_package_media.py",
+]
+"emule_test_harness/portable_guest_replay.py" = [
+    "test_riscv64_package_media.py",
 ]
 "emule_test_harness/protocol_evidence_registration.py" = [
     "test_client_udp_diagnostic_evidence.py",
@@ -339,6 +348,9 @@ testpaths = [
 ]
 "emule_test_harness/scripted_actions.py" = [
     "test_native_kad_crypt.py",
+]
+"emule_test_harness/signed_gnu_package_media.py" = [
+    "test_riscv64_package_media.py",
 ]
 "emule_test_harness/soak_launch.py" = [
     "test_launch_soak.py",

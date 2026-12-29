@@ -296,6 +296,64 @@ def test_hosted_ibm_z_archive_requires_the_current_run_attempt_and_source(tmp_pa
         media._hosted_workflow()
 
 
+@pytest.mark.parametrize("target", ["armv7", "riscv64", "ppc64le", "i686"])
+@pytest.mark.parametrize("branch,publish", [("feature/ports", False), ("main", False), ("main", True)])
+def test_signed_gnu_archive_requires_this_stable_target_and_attempt(tmp_path, monkeypatch, target, branch, publish):
+    source, version = "a" * 40, "0.1.2"
+    ref = f"refs/heads/{branch}"
+    event = tmp_path / "event.json"
+    inputs = {
+        "ref": source, "platform_profile": "full", f"gnu_{target}": "true",
+        "stable_rehearsal": "false" if publish else "true", "publish_stable": f"rust-v{version}" if publish else "",
+    }
+    for name, value in {
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "emulebb/emulebb-rust", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_SHA": source, "GITHUB_WORKFLOW_SHA": source, "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_REF": ref, "GITHUB_REF_TYPE": "branch", "GITHUB_REF_NAME": branch,
+        "GITHUB_WORKFLOW_REF": f"emulebb/emulebb-rust/.github/workflows/release.yml@{ref}",
+        "GITHUB_RUN_ID": "1234", "GITHUB_RUN_ATTEMPT": "2", "RELEASE_VERSION": version,
+        "GNU_RUNTIME_PORT": target, "GNU_RUNTIME_TARGET": media.GNU_TARGETS[target],
+    }.items():
+        monkeypatch.setenv(name, value)
+    event.write_text(json.dumps({"inputs": inputs}), encoding="utf-8")
+    workflow, channel = media._gnu_guest_workflow(target, source)
+    assert channel == "stable" and workflow == media._hosted_workflow()
+    stem = f"emulebb-rust-v{version}-linux-{target}-gnu"
+    package = _pin(tmp_path / f"{stem}.tar.zst", b"exact package")
+    sbom = _pin(tmp_path / f"{stem}.sbom.spdx.json", b"exact SBOM")
+    manifest = {
+        "schema": "emulebb.rust.package/2", "version": version, "channel": channel,
+        "origin": "github-actions", "workflow": workflow, "sourceDirty": False, "platform": f"linux-{target}-gnu",
+        "target": media.GNU_TARGETS[target], "source": {"emulebbRust": {"commit": source}},
+        "asset": package.path.name, "sha256": package.digest, "sbom": sbom.path.name, "sbomSha256": sbom.digest,
+    }
+    pin = _pin(tmp_path / (package.path.name + ".manifest.json"), json.dumps(manifest).encode())
+    assert media._archive(target, package, pin.digest, source, workflow, channel, signed_gnu_guest=True) == (manifest, pin, sbom)
+    with pytest.raises(ValueError, match="exact release archive"):
+        media._archive(target, package, pin.digest, source, workflow, channel)
+    with pytest.raises(ValueError, match="exact release archive"):
+        media._archive(target, package, pin.digest, source, {**workflow, "runAttempt": "1"}, channel, signed_gnu_guest=True)
+    faults = [
+        {f"gnu_{target}": "false"}, {"platform_profile": "windows-linux"}, {"ref": "b" * 40},
+        {"publish_stable": "rust-v0.1.1"}, {"publish_stable": "", "stable_rehearsal": "false"},
+    ]
+    if branch != "main":
+        faults.append({"stable_rehearsal": "false", "publish_stable": f"rust-v{version}"})
+    for override in faults:
+        event.write_text(json.dumps({"inputs": inputs | override}), encoding="utf-8")
+        with pytest.raises(ValueError, match="exact full Rust Stable dispatch"):
+            media._gnu_guest_workflow(target, source)
+    event.write_text(json.dumps({"inputs": inputs}), encoding="utf-8")
+    for name, changed in {
+        "GITHUB_REPOSITORY": "example/project", "GITHUB_WORKFLOW_SHA": "b" * 40,
+        "GITHUB_WORKFLOW_REF": f"emulebb/emulebb-rust/.github/workflows/ci.yml@{ref}",
+        "GNU_RUNTIME_TARGET": "s390x-unknown-linux-gnu", "GITHUB_REF_TYPE": "tag", "GITHUB_ACTIONS": "false",
+    }.items():
+        with monkeypatch.context() as scoped, pytest.raises(ValueError):
+            scoped.setenv(name, changed)
+            media._gnu_guest_workflow(target, source)
+
+
 def test_ibm_z_fixture_seals_native_dependencies_and_the_selected_channel(tmp_path, monkeypatch):
     pytest.importorskip("pycdlib")
     repo = tmp_path / "repo"
