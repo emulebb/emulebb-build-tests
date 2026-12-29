@@ -28,7 +28,7 @@ jobs:
         with:
           repository: emulebb/emulebb-tooling
           # Keep both inputs on the same verified API contract when the router changes.
-          ref: f38d96f0ed46235cca829f3999864f2dbdfec5e9
+          ref: 36abf1fc0bf6bbed2110ddb8cb5a42880d871cfe
           path: repos/emulebb-tooling
 
       - &checkout-rust
@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-rust
-          ref: e1cab33f8961d1685acdf58ac1d881646f4d6c57
+          ref: 2ab617b26f6d260a244d352e212775c647590957
           path: repos/emulebb-rust
 
       - &setup-python

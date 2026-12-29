@@ -714,7 +714,23 @@ def test_delayed_page_has_matching_terms_and_an_independent_identity(more):
         module._check_search_snapshot(snapshot, status="completed", digests=("2b"*16,))
 
 
-@pytest.mark.parametrize("reason, count", [(None, 1), ("server-continuation-timeout", 1), ("server-page-limit", 6)])
+def test_automatic_search_requests_and_observes_complete_copies_independently(monkeypatch):
+    module = load_module()
+    wire = module.ed2k_wire
+    answer = wire.decode_frame_bytes(module._search_page("sample", "complete", 16, more=False, complete=True))
+    item, = wire.decode_search_results(answer.payload)
+    assert item["complete_sources"] == 1
+    keyword = wire.encode_search_request("sample")
+    payload = b"\x00\x00" + keyword + bytes.fromhex("03 01000000 03 0100 30")
+    request = SimpleNamespace(opcode=wire.OP_SEARCHREQUEST, payload=payload)
+    monkeypatch.setattr(module.native_server_login, "receive_frame", lambda *_: (None, request))
+    module._expect_search_command(None, 1, "sample", minimum_complete=1)
+    request.payload = keyword
+    with pytest.raises(RuntimeError, match="Unexpected command"):
+        module._expect_search_command(None, 1, "sample", minimum_complete=1)
+
+
+@pytest.mark.parametrize("reason, count", [(None, 1), ("global-udp-no-destinations", 1), ("server-continuation-timeout", 1), ("server-page-limit", 6)])
 def test_completed_search_requires_the_exact_reason_and_all_results(reason, count):
     module = load_module()
     digests = tuple(f"{marker:02x}" * 16 for marker in range(1, count + 1))
@@ -973,6 +989,8 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
         assert report["sourcePreparationStorage"]["persistedAcrossReopen"]
         assert report["lateSearchPhase"]["persistedAcrossReopen"]
         assert report["lateSearchPhase"]["completed"] == report["lateSearchPhase"]["stopped"] == 4
+        assert report["completeSourceSearch"]["persistedAcrossReopen"]
+        assert report["completeSourceSearch"]["statusReason"] == "global-udp-no-destinations"
         assert report["partialSearchPhase"]["persistedAcrossReopen"]
         assert report["partialSearchPhase"]["server-continuation-timeout"] == {"results": 1, "moreRequests": 1}
         assert report["partialSearchPhase"]["server-page-limit"] == {"results": 6, "moreRequests": 5}

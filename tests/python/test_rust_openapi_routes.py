@@ -80,6 +80,19 @@ def selected_rust_openapi():
     return path, load_openapi_document(path)
 
 
+def test_kad_complete_source_filter_is_rejected_by_the_request_schema(selected_rust_openapi):
+    _, document = selected_rust_openapi
+    schema = openapi_schema_component(document, "SearchCreateRequest")
+    criteria = {"query": "sample", "minCompleteSources": 1}
+    for method in ("server", "global", "automatic"):
+        validate_openapi_schema(document, schema, dict(criteria, method=method))
+    validate_openapi_schema(document, schema, criteria)
+    validate_openapi_schema(document, schema, dict(criteria, method="kad", minCompleteSources=0))
+    validate_openapi_schema(document, schema, {"query": "sample", "method": "kad", "minAvailability": 1})
+    with pytest.raises(jsonschema.ValidationError):
+        validate_openapi_schema(document, schema, dict(criteria, method="kad"))
+
+
 def test_search_size_and_download_size_use_exact_standard_schema_bounds(selected_rust_openapi):
     _, document = selected_rust_openapi
     search_size = openapi_schema_component(document, "SearchSizeBytes")

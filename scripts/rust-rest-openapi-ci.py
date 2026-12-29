@@ -1644,14 +1644,20 @@ class FriendPeerError(RuntimeError):
         super().__init__("Local friend-peer proof failed")
 
 
-def _search_page(term: str, other: str, marker: int, *, more: bool) -> bytes:
+def _search_page(term: str, other: str, marker: int, *, more: bool, complete: bool = False) -> bytes:
     # Both query terms match every filename. A local filter must not mask a
     # delayed reply being attributed to the wrong session.
     name = f"{term} {other} {marker}.bin"
     digest = bytes([marker]) * 16
     offer = ed2k_wire.encode_offer_file(file_hash=digest, name=name, size=4096)
     # Replace the complete-file offer sentinel with a neutral search source.
-    page = offer[:20] + bytes(6) + offer[26:] + bytes([more])
+    tags = offer[26:]
+    if complete:
+        # Supply an independent complete-source count. No availability tag.
+        count, = struct.unpack_from("<I", tags)
+        tags = (struct.pack("<I", count + 1) + tags[4:]
+                + struct.pack("<BHBI", ed2k_wire.TAGTYPE_UINT32, 1, ed2k_wire.FT_COMPLETE_SOURCES, 1))
+    page = offer[:20] + bytes(6) + tags + bytes([more])
     items = ed2k_wire.decode_search_results(page)
     if len(items) != 1 or items[0]["hash"] != digest.hex().upper() or items[0]["name"] != name:
         raise RuntimeError("Invalid server result page in the local search fixture")
@@ -1663,9 +1669,16 @@ def _empty_final_search_page() -> bytes:
     return ed2k_wire.encode_frame(ed2k_wire.OP_SEARCHRESULT, bytes(5))
 
 
-def _expect_search_command(stream, deadline, term=None):
-    expected = ((ed2k_wire.OP_SEARCHREQUEST, ed2k_wire.encode_search_request(term))
-                if term is not None else (0x21, b""))
+def _expect_search_command(stream, deadline, term=None, *, minimum_complete=None):
+    if term is None:
+        expected = (0x21, b"")
+    else:
+        payload = ed2k_wire.encode_search_request(term)
+        if minimum_complete is not None:
+            payload = (bytes([ed2k_wire.SEARCH_PARAM_BOOLEAN, ed2k_wire.SEARCH_BOOL_AND])
+                       + payload + struct.pack("<BIBHB", ed2k_wire.SEARCH_PARAM_NUMERIC32, minimum_complete,
+                                               ed2k_wire.SEARCH_OP_GREATER_EQUAL, 1, ed2k_wire.FT_COMPLETE_SOURCES))
+        expected = (ed2k_wire.OP_SEARCHREQUEST, payload)
     while True:
         _, frame = native_server_login.receive_frame(stream, deadline)
         if frame.opcode in (0x14, ed2k_wire.OP_OFFERFILES):  # server list request or ordinary offer
@@ -1743,6 +1756,19 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
         _expect_search_silence(stream, 0.075)
         stream.sendall(late_page)
         _expect_search_command(stream, time.monotonic() + min(remaining(), 10), term)
+
+    # One configured server leaves zero eligible UDP destinations. Automatic
+    # must still send the complete-source constraint to that TCP server.
+    checkpoint("search", "complete-source-coverage", peer["role"])
+    criteria = {"query": "ambercopies", "method": "automatic", "minCompleteSources": 1}
+    auto = rust_local_ed2k.request_json(base, "POST", root, api_key, criteria, expected_status=201)["id"]
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 20), criteria["query"], minimum_complete=1)
+    stream.sendall(_search_page(criteria["query"], "complete", 16, more=False, complete=True))
+    await_state(auto, "completed", 1)
+    verify(auto, "completed", (16,), reason="global-udp-no-destinations")
+    saved = rust_local_ed2k.request_json(base, "GET", f"{root}/{auto}", api_key)
+    if saved["resolvedMethod"] != "global" or saved["criteria"]["minCompleteSources"] != 1:
+        raise RuntimeError("Automatic search lost the server-only complete-source filter")
 
     # None is a genuine zero-result first reply to A, followed by a paged B.
     for i, (continuation, more) in enumerate(((True, True), (True, False), (False, True), (False, None))):
@@ -1939,6 +1965,10 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                                              "emptyFirstReplyThenPagedReplacement": True,
                                              "lateContinuation": [True, False],
                                              "refusedPreferredTransport": refused, "persistedAcrossReopen": False}
+                report["completeSourceSearch"] = {
+                    "method": "global", "minCompleteSources": 1, "results": 1,
+                    "statusReason": "global-udp-no-destinations", "persistedAcrossReopen": False,
+                }
                 report["partialSearchPhase"] = {
                     "completed": 2, "lateContinuationIsolated": True, "observationsPerResult": 1,
                     "server-continuation-timeout": {"results": 1, "moreRequests": 1},
@@ -2160,6 +2190,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                             check_reopened_searches(connection, peer["expectedSearches"])
                             report["lateSearchPhase"]["persistedAcrossReopen"] = True
                             report["partialSearchPhase"]["persistedAcrossReopen"] = True
+                            report["completeSourceSearch"]["persistedAcrossReopen"] = True
                     if integrity != ("ok",) or triggers or (process is not None and process.poll() is None):
                         raise RuntimeError("Local friend fixture teardown or database integrity was incomplete")
                     if "storageSnapshot" in peer:
