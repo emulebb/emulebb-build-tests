@@ -649,12 +649,35 @@ def require_management_block(container: str) -> None:
            "--dport", "20017", "-j", "DROP")
 
 
-def require_tunnel_routes(container: str, resolvers: list[str]) -> None:
-    """Check route selection without sending any packets."""
-    for address in ("1.1.1.1", *(endpoint.split(":", 1)[0] for endpoint in resolvers)):
+def require_tunnel_routes(container: str, resolvers: list[str]) -> bool:
+    """Check selection without sending packets and report only whether the public route has a next hop."""
+    public_via_gateway = False
+    addresses = ("1.1.1.1", *(endpoint.split(":", 1)[0] for endpoint in resolvers))
+    for index, address in enumerate(addresses):
         route = docker("exec", container, "ip", "-4", "route", "get", address)
         if not re.search(r"\bdev tun0\b", route.stdout):
             raise RuntimeError("the public or resolver route did not use tun0")
+        if index == 0:
+            public_via_gateway = bool(re.search(r"\bvia\s+\S+\s+dev tun0\b", route.stdout))
+    return public_via_gateway
+
+
+def forwarding_failure_reason(error: str | None) -> str | None:
+    """The raw REST error can contain provider and local addresses. Only retain fixed labels."""
+    if not error:
+        return None
+    for marker, reason in (
+        ("no route-matching PCP/NAT-PMP server was discovered", "no_matching_gateway"),
+        ("pin native PCP/NAT-PMP control socket", "binding_failed"),
+        ("libpcpnatpmp failed to initialize a client context", "client_init_failed"),
+        ("PCP/NAT-PMP mapping timed out", "mapping_timeout"),
+        ("PCP/NAT-PMP mapping failed", "mapping_failed"),
+        ("automatic retry deferred", "deferred"),
+        ("all mappings deferred", "deferred"),
+    ):
+        if marker in error:
+            return reason
+    return "other"
 
 
 def forwarding_observation(snapshot: dict, nat_payload: dict) -> dict:
@@ -676,6 +699,7 @@ def forwarding_observation(snapshot: dict, nat_payload: dict) -> dict:
     return {
         "gatewayDiscovered": nat.get("gatewayDiscovered") is True,
         "protocol": protocol, "reportedError": bool(nat.get("lastError")),
+        "failureReason": forwarding_failure_reason(nat.get("lastError")),
         "activeGrants": current, "bothGranted": all(current.values()),
     }
 
@@ -945,7 +969,9 @@ def main() -> int:
         if not tun.stdout.strip():
             raise RuntimeError("plain OpenVPN did not create an IPv4 tun0")
         tun_ip = nat_live_matrix.tunnel_ipv4(tun.stdout)
-        require_tunnel_routes(openvpn, args.dns_server)
+        public_via_gateway = require_tunnel_routes(openvpn, args.dns_server)
+        if args.hideme_forwarding:
+            report["forwarding"]["publicRouteViaGateway"] = public_via_gateway
         route_table = docker("exec", openvpn, "ip", "-4", "route", "show").stdout
         report["literalDefaultRouteUsesTun0"] = bool(
             re.search(r"^default(?:\s+.*)?\s+dev tun0(?:\s|$)", route_table, re.MULTILINE)
@@ -1467,7 +1493,9 @@ def main() -> int:
             restored = docker("exec", openvpn, "ip", "-4", "-o", "addr", "show", "dev", "tun0")
             recovered_ip = nat_live_matrix.tunnel_ipv4(restored.stdout)
             report["tunnelAddressChanged"] = recovered_ip != tun_ip
-            require_tunnel_routes(openvpn, args.dns_server)
+            restored_via_gateway = require_tunnel_routes(openvpn, args.dns_server)
+            if args.hideme_forwarding:
+                report["forwarding"]["restoredPublicRouteViaGateway"] = restored_via_gateway
         connect_deadline = time.monotonic() + 60
         while time.monotonic() < connect_deadline:
             try:

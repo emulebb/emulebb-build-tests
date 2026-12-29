@@ -474,6 +474,41 @@ def test_ephemeral_tunnel_login(tmp_path, enabled, login, expected):
             assert target.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize(("next_hop", "expected"), [("via 192.0.2.1 ", True), ("", False)])
+def test_tunnel_next_hop_uses_the_public_route_and_still_checks_dns(monkeypatch, next_hop, expected):
+    module = load_module()
+    routes = {
+        "1.1.1.1": f"1.1.1.1 {next_hop}dev tun0 src 192.0.2.7",
+        "192.0.2.53": "192.0.2.53 dev tun0 src 192.0.2.7",
+    }
+    monkeypatch.setattr(module, "docker", lambda *args: SimpleNamespace(stdout=routes[args[-1]]))
+    assert module.require_tunnel_routes("vpn", ["192.0.2.53:53"]) is expected
+    routes["192.0.2.53"] = "192.0.2.53 via 192.0.2.1 dev eth0"
+    with pytest.raises(RuntimeError, match="did not use tun0"):
+        module.require_tunnel_routes("vpn", ["192.0.2.53:53"])
+
+
+@pytest.mark.parametrize(("message", "reason"), [
+    (None, None),
+    ("no route-matching PCP/NAT-PMP server was discovered", "no_matching_gateway"),
+    ("pin native PCP/NAT-PMP control socket", "binding_failed"),
+    ("libpcpnatpmp failed to initialize a client context", "client_init_failed"),
+    ("PCP/NAT-PMP mapping timed out; gateway result codes: 0", "mapping_timeout"),
+    ("PCP/NAT-PMP mapping failed; gateway result codes: 2", "mapping_failed"),
+    ("automatic retry deferred", "deferred"),
+    ("unexpected provider diagnostic", "other"),
+])
+def test_forwarding_error_reports_only_fixed_categories(message, reason):
+    module = load_module()
+    snapshot = {key: {"grant": None} for key in ("tcp", "udp")}
+    error = f"NAT reconcile failed after 1 backend: private detail 192.0.2.1: {message}" if message else None
+    result = module.forwarding_observation(snapshot, {"enabled": True, "lastError": error})
+    assert result["failureReason"] == reason
+    assert result["reportedError"] is bool(message)
+    assert not result["bothGranted"] and not result["gatewayDiscovered"]
+    assert "private detail" not in str(result) and "192.0.2.1" not in str(result)
+
+
 def test_requested_forwarding_requires_current_grants_on_both_sides_of_replacement():
     module = load_module()
     owner = module.nat_live_matrix.PCP_BACKEND

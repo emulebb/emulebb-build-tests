@@ -107,6 +107,9 @@ Rust live OpenVPN lane:
   adds the provider's `@pf` suffix once to the temporary login in private
   memory. It leaves the mounted profile and secrets unchanged. Missing
   TCP or UDP grants before or after the outage make this check inconclusive.
+  The report records whether each public route names a next hop and a
+  fixed failure category for unanswered requests, absent gateways and
+  other errors. A route alone gives no evidence of a mapping service.
   Assess HighID and the two Kad verdicts separately from the leases.
   For strict completion, supply `--inputs` with one exact approved transfer.
   For an operator-approved disposable document check, pass `--document-sample`,
