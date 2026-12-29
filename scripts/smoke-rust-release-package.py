@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -29,7 +30,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from collections import deque
 from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
@@ -117,6 +118,14 @@ PORTABLE_PORTS = {
         64, 183, (9,), "/libexec/ld-elf.so.1"),
 }
 PORTABLE_APP_ARCHES = {port.application_arch for port in PORTABLE_PORTS.values()}
+
+# Keep desktop assets separate from the CLI's alternate portable archive routes.
+_APPIMAGE_PORTS = {
+    "x86_64": PortablePort("x86_64-unknown-linux-gnu", "linux-x86_64", "x64", ("x86_64",),
+                           64, 62, (0, 3), "/lib64/ld-linux-x86-64.so.2"),
+    "aarch64": PortablePort("aarch64-unknown-linux-gnu", "linux-aarch64", "arm64", ("aarch64",),
+                            64, 183, (0, 3), "/lib/ld-linux-aarch64.so.1"),
+}
 
 PANEL_ROUTES = {
     "overview": "/api/v1/status",
@@ -273,7 +282,18 @@ def _write_profile(
 
 
 def _start_daemon(binary: Path, profile: Path, log_path: Path, *,
-                  log_delivery: bool = False) -> tuple[subprocess.Popen[str], TextIO]:
+                  log_delivery: bool = False, app_run: Path | None = None) -> tuple[subprocess.Popen[str], TextIO]:
+    env = {}
+    if app_run is not None:
+        # WHY: the desktop launcher probes a fixed browser port if it finds xdg-open.
+        # Only dirname is needed to resolve the extracted app. Keep the probe off
+        # unrelated local services and bind the daemon's dynamic symbols at startup.
+        dirname = shutil.which("dirname", path=os.defpath)
+        if not dirname:
+            raise RuntimeError("AppRun requires the system dirname command")
+        commands = Path(tempfile.mkdtemp(prefix="appimage-tools-", dir=profile.parent))
+        (commands / "dirname").symlink_to(dirname)
+        env.update(PATH=str(commands), XDG_CONFIG_HOME=str(commands), LD_BIND_NOW="1")
     log = log_path.open("a", encoding="utf-8")
     log_filter = "warn,emulebb_core::network_api=info,emulebb_core::download_preparation=trace,transfer_persistence=info"
     if log_delivery:
@@ -282,12 +302,13 @@ def _start_daemon(binary: Path, profile: Path, log_path: Path, *,
         log.write(DAEMON_START_MARKER + "\n")
         log.flush()
         process = subprocess.Popen(
-            [str(binary), "--profile", str(profile)],
+            [str(app_run or binary), "--profile", str(profile)],
             stdout=log,
             stderr=subprocess.STDOUT,
             # Keep network startup stages and the local admission details needed
             # to explain a source that stays remembered throughout the transfer.
-            env={**os.environ, "RUST_LOG": log_filter},
+            env={**os.environ, **env, "RUST_LOG": log_filter},
+            start_new_session=app_run is not None,
             text=True,
         )
     except Exception:
@@ -1313,6 +1334,7 @@ def _smoke_binary(
     transfer_checkpoint: Callable[[dict[str, object]], None] | None = None,
     local_single_transfer: bool = False,
     armv7_delivery_diagnostics: bool = False,
+    app_run: Path | None = None,
 ) -> dict[str, object]:
     if not binary.is_file() or not (webui / "index.html").is_file():
         raise RuntimeError("package is missing its daemon or embedded WebUI")
@@ -1368,15 +1390,24 @@ def _smoke_binary(
     leecher_process: subprocess.Popen[str] | None = None
     log_handles: list[TextIO] = []
     failure = None
+    # CLI ownership contenders and source fixtures still address the daemon directly.
+    launch_options: dict[str, Any] = {"log_delivery": True} if armv7_delivery_diagnostics else {}
+    if app_run is not None:
+        launch_options["app_run"] = app_run
+
+    def leecher_identity(process: subprocess.Popen[str]) -> dict:
+        identity = _app_metadata(_wait_for_rest(leecher_base_url, process, leecher_log_path), expected_identity)
+        if app_run is not None:
+            _verify_appimage_daemon(process, binary, leecher_profile)
+        return identity
+
     try:
         seeder_process, seeder_log = _start_daemon(binary, seeder_profile, seeder_log_path)
-        leecher_process, leecher_log = _start_daemon(
-            binary, leecher_profile, leecher_log_path,
-            **({"log_delivery": True} if armv7_delivery_diagnostics else {}),
-        )
-        log_handles.extend((seeder_log, leecher_log))
+        log_handles.append(seeder_log)
+        leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path, **launch_options)
+        log_handles.append(leecher_log)
         app = _app_metadata(_wait_for_rest(seeder_base_url, seeder_process, seeder_log_path), expected_identity)
-        if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
+        if leecher_identity(leecher_process) != app:
             raise RuntimeError("Packaged peers disagree about their release identity")
         _verify_unauthenticated_status(seeder_base_url)
         _verify_unauthenticated_status(leecher_base_url)
@@ -1463,12 +1494,9 @@ def _smoke_binary(
         _graceful_shutdown(leecher_base_url, leecher_process)
         leecher_process = None
         leecher_log.close()
-        leecher_process, leecher_log = _start_daemon(
-            binary, leecher_profile, leecher_log_path,
-            **({"log_delivery": True} if armv7_delivery_diagnostics else {}),
-        )
+        leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path, **launch_options)
         log_handles.append(leecher_log)
-        if _app_metadata(_wait_for_rest(leecher_base_url, leecher_process, leecher_log_path), expected_identity) != app:
+        if leecher_identity(leecher_process) != app:
             raise RuntimeError("Restarted packaged daemon has a different release identity")
         # Read durable progress before reconnecting or restarting the job; new
         # downloaded parts must not conceal a missing persisted checkpoint.
@@ -1600,6 +1628,11 @@ def _smoke_binary(
         raise
     finally:
         _shutdown_or_stop(leecher_base_url, leecher_process)
+        if app_run is not None and failure is not None and leecher_process is not None:
+            # WHY: the wrapper can exit before its background daemon on a failed
+            # launch. The session belongs exclusively to this AppRun invocation.
+            with suppress(ProcessLookupError):
+                os.killpg(leecher_process.pid, signal.SIGKILL)
         _shutdown_or_stop(seeder_base_url, seeder_process)
         for handle in log_handles:
             if not handle.closed:
@@ -2558,6 +2591,16 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
     return result
 
 
+def _verify_appimage_daemon(process: subprocess.Popen[str], binary: Path, profile: Path) -> None:
+    """Require the launcher's only child to run the audited daemon with our disposable profile."""
+    import psutil
+
+    children = psutil.Process(process.pid).children()
+    if (len(children) != 1 or not binary.samefile(children[0].exe())
+            or children[0].cmdline()[1:] != ["--profile", str(profile)]):
+        raise RuntimeError("AppRun must start exactly one packaged daemon with the selected profile")
+
+
 def _smoke_linux_appimage(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
@@ -2578,11 +2621,25 @@ def _smoke_linux_appimage(
         stdout=subprocess.DEVNULL,
     )
     root = extracted / "squashfs-root"
-    if not (root / "AppRun").is_file():
-        raise RuntimeError("AppImage is missing AppRun")
+    app_run = root / "AppRun"
+    if not app_run.is_file() or app_run.is_symlink():
+        raise RuntimeError("AppImage is missing a regular AppRun launcher")
     package = root / "usr" / "lib" / "emulebb-rust"
-    return _smoke_binary(
-        package / "emulebb-rust",
+    binary = package / "emulebb-rust"
+    evidence: dict[str, object] = {"appImageEntryPoint": app_run.name}
+    if shutil.which("readelf"):
+        port = _APPIMAGE_PORTS.get(asset.stem.rsplit("-", 1)[-1])
+        if port is None or (expected_identity is not None and expected_identity["platform"] != port.application_arch):
+            raise RuntimeError("AppImage filename does not match the selected CPU")
+        audit = _audit_portable_elf(binary, port)
+        libraries = audit["dynamicLibraries"]
+        if "libc.so.6" not in libraries or any(not re.fullmatch(r"[A-Za-z0-9_.+-]+", name) for name in libraries):
+            raise RuntimeError("AppImage daemon requires GNU libc and shared library names without paths")
+        evidence["daemonElf"] = audit
+    elif expected_identity is not None and expected_identity["channel"] == "stable":
+        raise RuntimeError("Stable AppImage dependency inspection requires readelf from binutils")
+    result = _smoke_binary(
+        binary,
         package / "webui",
         temp_root,
         rust_repo=rust_repo,
@@ -2590,7 +2647,9 @@ def _smoke_linux_appimage(
         verify_profile_ownership=verify_profile_ownership,
         expected_identity=expected_identity,
         public_capture_path=public_capture_path,
+        app_run=app_run,
     )
+    return {**result, **evidence}
 
 
 @contextmanager

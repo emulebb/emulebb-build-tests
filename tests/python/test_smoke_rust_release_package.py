@@ -1462,40 +1462,113 @@ def test_download_delivery_never_opens_a_display_only_path(monkeypatch, tmp_path
     ) is None
 
 
-def test_linux_appimage_restores_owner_execute_bit_on_its_disposable_copy(monkeypatch, tmp_path) -> None:
-    asset = tmp_path / "package.AppImage"
+@pytest.mark.parametrize(("machine", "arch", "elf_machine", "loader"), [
+    ("x86_64", "x64", 62, "/lib64/ld-linux-x86-64.so.2"),
+    ("aarch64", "arm64", 183, "/lib/ld-linux-aarch64.so.1"),
+])
+@pytest.mark.parametrize("fault", [None, "no-readelf", "nightly-no-readelf", "loader", "abi", "library", "no-glibc"])
+def test_linux_appimage_audits_disposable_copy_and_uses_apprun(
+    monkeypatch, tmp_path, machine, arch, elf_machine, loader, fault
+):
+    asset = tmp_path / f"release-linux-{machine}.AppImage"
     asset.write_bytes(b"appimage")
-    chmod_calls = []
-
-    def fake_chmod(path, mode):
-        assert path != asset, "The retained AppImage can be on a read-only filesystem"
-        chmod_calls.append((path, mode))
-
-    def fake_run(command, *, cwd, **_kwargs):
-        executable = cwd / asset.name
-        assert _kwargs["check"] and "timeout" not in _kwargs
-        assert command == [str(executable), "--appimage-extract"]
-        assert executable.read_bytes() == asset.read_bytes()
-        package = cwd / "squashfs-root" / "usr" / "lib" / "emulebb-rust"
-        package.mkdir(parents=True)
-        (cwd / "squashfs-root" / "AppRun").write_text("launcher", encoding="utf-8")
-
-    monkeypatch.setattr(smoke.os, "chmod", fake_chmod)
-    monkeypatch.setattr(smoke.subprocess, "run", fake_run)
-    monkeypatch.setattr(smoke, "_smoke_binary", lambda *_args, **_kwargs: {"status": "passed"})
-    smoke_root = tmp_path / "smoke"
+    smoke_root = tmp_path / "smoke with spaces"
     smoke_root.mkdir()
+    root = smoke_root / "appimage" / "squashfs-root"
+    daemon = root / "usr" / "lib" / "emulebb-rust" / "emulebb-rust"
+    executable = root.parent / asset.name
+    channel = "nightly" if fault == "nightly-no-readelf" else "stable"
+    identity = {"platform": arch, "channel": channel}
+    chmod_calls, events = [], []
 
-    report = smoke._smoke_linux_appimage(
-        asset,
-        smoke_root,
-        rust_repo=tmp_path / "rust",
-        render_webui=False,
-    )
+    def extract(command, *, cwd, **kwargs):
+        assert kwargs["check"] and "timeout" not in kwargs
+        assert cwd == root.parent and command == [str(executable), "--appimage-extract"]
+        assert executable.read_bytes() == asset.read_bytes()
+        daemon.parent.mkdir(parents=True)
+        (root / "AppRun").write_text("launcher", encoding="utf-8")
+        header = bytearray(64)
+        header[:8] = b"\x7fELF\x02\x01\x01\x00"
+        struct.pack_into("<H", header, 18, 0 if fault == "abi" else elf_machine)
+        daemon.write_bytes(header)
+        events.append("extract")
 
-    assert report == {"status": "passed"}
-    executable = smoke_root / "appimage" / asset.name
+    def readelf(command, **kwargs):
+        assert command == ["readelf", "-l", "-d", str(daemon)]
+        assert kwargs["env"]["LC_ALL"] == "C" and kwargs["timeout"] == 30
+        events.append("audit")
+        runtime = "/lib/ld-musl.so.1" if fault == "loader" else loader
+        library = "/tmp/private.so" if fault == "library" else "libgcc_s.so.1"
+        libc = "" if fault == "no-glibc" else "\n(NEEDED) [libc.so.6]"
+        return f"[Requesting program interpreter: {runtime}]\n(NEEDED) [{library}]{libc}"
+
+    def lifecycle(binary, webui, scratch, **options):
+        assert (binary, webui, scratch) == (daemon, daemon.parent / "webui", smoke_root)
+        assert options["app_run"] == root / "AppRun" and options["verify_profile_ownership"] is True
+        assert options["expected_identity"] == identity
+        events.append("lifecycle")
+        return {"status": "passed", "localDownload": {"gracefulShutdowns": 3}}
+
+    available = fault not in {"no-readelf", "nightly-no-readelf"}
+    monkeypatch.setattr(smoke.shutil, "which", lambda name: name if available else None)
+    monkeypatch.setattr(smoke.os, "chmod", lambda path, mode: chmod_calls.append((path, mode)))
+    monkeypatch.setattr(smoke.stat, "S_IMODE", lambda _: 0o755)
+    monkeypatch.setattr(smoke.subprocess, "run", extract)
+    monkeypatch.setattr(smoke.subprocess, "check_output", readelf)
+    monkeypatch.setattr(smoke, "_smoke_binary", lifecycle)
+    options = dict(rust_repo=tmp_path / "rust", render_webui=False, verify_profile_ownership=True,
+                   expected_identity=identity)
+    if fault not in {None, "nightly-no-readelf"}:
+        diagnostic = {"no-readelf": "requires readelf", "abi": "ELF ABI", "loader": "dynamic runtime"}
+        with pytest.raises(RuntimeError, match=diagnostic.get(fault, "GNU libc")):
+            smoke._smoke_linux_appimage(asset, smoke_root, **options)
+        assert "lifecycle" not in events
+    else:
+        report = smoke._smoke_linux_appimage(asset, smoke_root, **options)
+        assert report["appImageEntryPoint"] == "AppRun" and report["localDownload"]["gracefulShutdowns"] == 3
+        if available:
+            assert events == ["extract", "audit", "lifecycle"]
+            assert report["daemonElf"] == {"elfBits": 64, "elfMachine": elf_machine, "interpreter": loader,
+                                           "dynamicLibraries": ["libgcc_s.so.1", "libc.so.6"]}
+        else:
+            assert events == ["extract", "lifecycle"] and "daemonElf" not in report
     assert chmod_calls == [(executable, executable.stat().st_mode | stat.S_IXUSR)]
+
+
+def test_appimage_launcher_uses_explicit_profile_without_browser_probe(monkeypatch, tmp_path):
+    profile, app_run = tmp_path / "private profile", tmp_path / "AppRun"
+    commands, links = [], []
+    monkeypatch.setattr(smoke.shutil, "which", lambda name, *, path: "/usr/bin/dirname" if name == "dirname" else None)
+    monkeypatch.setattr(Path, "symlink_to", lambda path, target: links.append((path, target)))
+    monkeypatch.setattr(smoke.subprocess, "Popen", lambda args, **options: commands.append((args, options)))
+    _, log = smoke._start_daemon(tmp_path / "daemon", profile, tmp_path / "output.log", app_run=app_run)
+    log.close()
+    (command, options), = commands
+    assert command == [str(app_run), "--profile", str(profile)]
+    assert options["start_new_session"] is True
+    env = options["env"]
+    assert env["LD_BIND_NOW"] == "1"
+    assert Path(env["PATH"]).parent == tmp_path
+    assert links == [(Path(env["PATH"]) / "dirname", "/usr/bin/dirname")]
+
+
+@pytest.mark.parametrize("fault", [None, "duplicate", "different-daemon", "different-profile"])
+def test_appimage_requires_exactly_one_audited_daemon_and_profile(monkeypatch, tmp_path, fault):
+    binary = tmp_path / "daemon"
+    other = tmp_path / "different"
+    binary.touch()
+    other.touch()
+    profile = tmp_path / "profile"
+    selected = other if fault == "different-profile" else profile
+    daemon = SimpleNamespace(exe=lambda: str(other if fault == "different-daemon" else binary),
+                             cmdline=lambda: ["daemon", "--profile", str(selected)])
+    launcher = SimpleNamespace(children=lambda: [daemon] * (2 if fault == "duplicate" else 1))
+    monkeypatch.setitem(smoke.sys.modules, "psutil", SimpleNamespace(Process=lambda pid: launcher))
+    if fault:
+        with pytest.raises(RuntimeError, match="exactly one"):
+            smoke._verify_appimage_daemon(SimpleNamespace(pid=1), binary, profile)
+    else:
+        smoke._verify_appimage_daemon(SimpleNamespace(pid=1), binary, profile)
 
 
 def partial_details(*, size=12, verified=True, state="stopped", intent="stopped"):
@@ -1680,9 +1753,18 @@ def test_download_page_requires_settled_bounded_envelope(monkeypatch):
         smoke._download_page("http://127.0.0.1:4711", "/api/v1/downloads?view=completed")
 
 
-@pytest.mark.parametrize("fault", [None, "lost-parts", "lost-setting", "changed-part-count"])
+@pytest.mark.parametrize(("fault", "appimage"), [
+    (None, False), (None, True), ("lost-parts", False), ("lost-setting", False),
+    ("changed-part-count", False), ("lost-setting", True),
+])
 @pytest.mark.parametrize("initial_mode", ["default", "custom"])
-def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monkeypatch, tmp_path, fault, initial_mode):
+def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
+    monkeypatch, tmp_path, fault, initial_mode, appimage
+):
+    entry = tmp_path / "AppRun" if appimage else None
+    launches, verified, ownership, stopped_groups = [], [], [], []
+    monkeypatch.setattr(smoke.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(smoke.os, "killpg", lambda pid, sig: stopped_groups.append((pid, sig)), raising=False)
     binary = tmp_path / "emulebb-rust"
     binary.write_bytes(b"synthetic binary")
     webui = tmp_path / "webui"
@@ -1695,8 +1777,9 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
     def write_profile(profile, **kwargs):
         profile.mkdir()
         (profile / "emulebb-rust-metadata.db").write_bytes(b"synthetic metadata")
-    def start(program, profile, log_path):
-        process = SimpleNamespace(returncode=None, ordinal=len(processes) + 1)
+    def start(program, profile, log_path, *, app_run=None):
+        launches.append(app_run)
+        process = SimpleNamespace(returncode=None, ordinal=len(processes) + 1, pid=100 + len(processes))
         process.poll = lambda: process.returncode
         processes.append(process)
         starts.append((program, profile))
@@ -1780,6 +1863,10 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
     monkeypatch.setattr(smoke, "_available_unique_port", lambda *args, **kwargs: next(ports))
     monkeypatch.setattr(smoke, "_write_profile", write_profile)
     monkeypatch.setattr(smoke, "_start_daemon", start)
+    monkeypatch.setattr(smoke, "_verify_appimage_daemon",
+                        lambda process, binary, profile: verified.append((process.ordinal, binary, profile)))
+    monkeypatch.setattr(smoke, "_reject_offline_profile_writers",
+                        lambda binary, profile, *_: ownership.append((binary, profile)) or [{"profileBusy": True}])
     monkeypatch.setattr(smoke, "_graceful_shutdown", shutdown)
     monkeypatch.setattr(smoke, "_wait_for_rest", lambda *args: {"name": "eMuleBB", "apiVersion": "v1", "version": "0.1.0-beta.2",
                                                                "build": "release", "platform": "x64", "lifecycle": {"state": "running"}})
@@ -1802,11 +1889,21 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(monke
     if fault:
         with pytest.raises(RuntimeError, match="did not survive|did not preserve"):
             smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
-                                transfer_checkpoint=checkpoints.append)
+                                transfer_checkpoint=checkpoints.append, app_run=entry)
         assert checkpoints == []
+        assert stopped_groups == ([(102, 9)] if appimage else [])
     else:
         result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
-                                     transfer_checkpoint=checkpoints.append)
+                                     transfer_checkpoint=checkpoints.append, app_run=entry,
+                                     verify_profile_ownership=appimage)
+        assert not stopped_groups and launches == [None, entry, entry]
+        if appimage:
+            profile = tmp_path / "leecher-profile"
+            assert verified == [(2, binary, profile), (3, binary, profile)]
+            assert ownership == [(binary, profile)]
+            assert result["profileOwnership"]["offlineSettingsAfterShutdown"] is True
+        else:
+            assert not verified and not ownership
         assert result["unauthenticatedStatus"] == 401
         assert result["localDownload"]["gracefulShutdowns"] == 3
         assert result["localDownload"]["jobId"] == "7"
