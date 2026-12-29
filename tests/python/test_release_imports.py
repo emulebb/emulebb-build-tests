@@ -11,9 +11,17 @@ import pytest
 from emule_test_harness import release_imports
 
 
-def _pe(magic=0x20B, dll=b"KERNEL32.DLL", delayed=None):
-    """One file-backed section with separate import descriptors and DLL names."""
-    image = bytearray(0x400)
+_MANIFEST = (
+    b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
+    b'<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
+    b'<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
+    b'</windowsSettings></application></assembly>'
+)
+
+
+def _pe(magic=0x20B, dll=b"KERNEL32.DLL", delayed=None, manifest=_MANIFEST):
+    """One file-backed section with separate import descriptors, DLL names and a resource tree."""
+    image = bytearray(0x600)
     image[:2] = b"MZ"
     struct.pack_into("<I", image, 0x3C, 0x40)
     offset = 96 if magic == 0x10B else 112
@@ -21,7 +29,7 @@ def _pe(magic=0x20B, dll=b"KERNEL32.DLL", delayed=None):
     struct.pack_into("<H", image, 0x58, magic)
     directories = 0x58 + offset
     struct.pack_into("<I", image, directories - 4, 16)
-    struct.pack_into("<III", image, directories + 128 + 12, 0x1000, 0x200, 0x200)
+    struct.pack_into("<III", image, directories + 128 + 12, 0x1000, 0x400, 0x200)
     struct.pack_into("<II", image, directories + 8, 0x1000, 40)
     struct.pack_into("<I", image, 0x20C, 0x1100)
     image[0x300:0x300 + len(dll)] = dll
@@ -29,7 +37,36 @@ def _pe(magic=0x20B, dll=b"KERNEL32.DLL", delayed=None):
         struct.pack_into("<II", image, directories + 13 * 8, 0x1040, 64)
         struct.pack_into("<II", image, 0x240, 1, 0x1140)
         image[0x340:0x340 + len(delayed)] = delayed
+    struct.pack_into("<II", image, directories + 2 * 8, 0x1200, 88 + len(manifest))
+    for offset, key, target in [(0, 24, 0x80000018), (24, 1, 0x80000030), (48, 1033, 72)]:
+        struct.pack_into("<HHII", image, 0x400 + offset + 12, 0, 1, key, target)
+    struct.pack_into("<II", image, 0x448, 0x1258, len(manifest))
+    image[0x458:0x458 + len(manifest)] = manifest
     return image
+
+
+@pytest.mark.parametrize(("offset", "value"), [
+    (0x58 + 112 + 16, 0), (0x410, 16), (0x414, 24), (0x428, 2),
+    (0x42C, 0x80001000), (0x444, 0x80000048), (0x448, 0x1000), (0x44C, 0x10001),
+])
+def test_windows_requires_application_manifest_at_the_correct_resource(tmp_path, offset, value):
+    binary = tmp_path / "daemon.exe"
+    image = _pe()
+    struct.pack_into("<I", image, offset, value)
+    binary.write_bytes(image)
+    with pytest.raises(RuntimeError, match="Windows PE"):
+        release_imports.windows_runtime_imports(binary)
+
+
+@pytest.mark.parametrize("manifest", [
+    _MANIFEST.replace(b"true", b"false"), _MANIFEST.replace(b"2016", b"2019"),
+    _MANIFEST.replace(b"windowsSettings", b"other"), _MANIFEST[:-1], b"<!DOCTYPE assembly>" + _MANIFEST,
+])
+def test_windows_requires_enabled_long_paths_in_the_manifest(tmp_path, manifest):
+    binary = tmp_path / "daemon.exe"
+    binary.write_bytes(_pe(manifest=manifest))
+    with pytest.raises(RuntimeError, match="Windows PE"):
+        release_imports.windows_runtime_imports(binary)
 
 
 @pytest.mark.parametrize("magic", [0x10B, 0x20B])
