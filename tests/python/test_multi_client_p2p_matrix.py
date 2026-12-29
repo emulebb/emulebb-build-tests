@@ -564,6 +564,7 @@ def test_emulebb_rust_exchange_scenario_uses_existing_local_client_campaign(monk
     assert result["report_path"] == str(tmp_path / "matrix" / "r5" / "emulebb-rust-peer-exchange-result.json")
     assert captured["command"] == [
         sys.executable,
+        "-B",
         "-m",
         "emule_workspace",
         "test",
@@ -624,7 +625,7 @@ def test_emulebb_rust_emulebb_bidirectional_scenario_uses_cross_client_script(mo
         tmp_path / "matrix" / "r5-e1" / "emulebb-rust-emulebb-cross-client-result.json"
     )
     command = captured["command"]
-    assert "emulebb-rust-emulebb-cross-client.py" in str(command[1])
+    assert "emulebb-rust-emulebb-cross-client.py" in str(command[2])
     assert command[command.index("--artifacts-dir") + 1].endswith("\\r5-e1") or command[command.index("--artifacts-dir") + 1].endswith("/r5-e1")
     assert option_value(command, "--lan-bind-addr") == "192.0.2.10"
     assert option_value(command, "--p2p-bind-interface-address") == "10.1.2.3"

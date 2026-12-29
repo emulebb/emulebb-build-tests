@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
             "GIT_CONFIG_KEY_0=core.autocrlf",
             "GIT_CONFIG_VALUE_0=true",
             "python3",
+            "-B",
             "-m",
             "emule_workspace",
             "package-emulebb-rust",
@@ -112,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
 
     build_command = [
         sys.executable,
+        "-B",
         "-m",
         "emule_workspace",
         "build",

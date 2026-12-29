@@ -105,7 +105,7 @@ def build_repo(workspace_root: Path) -> Path:
 def run_pytest_case(case: PytestCase, build_repo_path: Path, artifacts_dir: Path) -> dict[str, Any]:
     """Runs one orchestrated pytest case and returns summary evidence."""
 
-    command = [sys.executable, "-m", "emule_workspace", "test", "python"]
+    command = [sys.executable, "-B", "-m", "emule_workspace", "test", "python"]
     for path in case.paths:
         command.extend(["--path", path])
     command.append("--quiet")

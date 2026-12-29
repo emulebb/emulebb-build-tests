@@ -79,6 +79,7 @@ def run_rust_proof_packages(
     for package in RUST_PROOF_PACKAGES:
         command = [
             sys.executable,
+            "-B",
             "-m",
             "emule_workspace",
             "test",

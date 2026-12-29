@@ -92,9 +92,9 @@ def test_rust_proof_packages_run_through_workspace_wrapper(
     assert [row["package"] for row in rows] == list(module.RUST_PROOF_PACKAGES)
     assert [row["status"] for row in rows] == ["passed"] * 5
     assert all(call[1]["cwd"] == build_repo for call in calls)
-    assert all(call[0][1:6] == ["-m", "emule_workspace", "test", "rust-unit", "--package"] for call in calls)
+    prefix = ["-B", "-m", "emule_workspace", "test", "rust-unit", "--package"]
     suffix = [] if workstream is None else ["--workstream", workstream]
-    assert all(call[0][7:] == suffix for call in calls)
+    assert [call[0][1:] for call in calls] == [[*prefix, name, *suffix] for name in module.RUST_PROOF_PACKAGES]
 
 
 def test_build_checks_requires_every_rust_proof_package_when_execution_is_blocking() -> None:

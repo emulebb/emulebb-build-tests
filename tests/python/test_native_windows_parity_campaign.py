@@ -35,8 +35,9 @@ def test_fresh_build_order_retains_regular_rust_before_diagnostics() -> None:
     assert "--diagnostics" not in commands[0]
     assert "--diagnostics" in commands[1]
     assert "--clean" not in commands[1]
-    assert commands[2][4:6] == ("app", "--variant")
-    assert ("--config", "Debug") == commands[2][7:9]
+    assert all(command[:5] == ("python", "-B", "-m", "emule_workspace", "build") for command in commands)
+    assert commands[2][5:7] == ("app", "--variant")
+    assert ("--config", "Debug") == commands[2][8:10]
     assert "--diagnostics" in commands[4]
 
 
