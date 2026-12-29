@@ -6,7 +6,6 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
 from typing import Iterator
 
@@ -28,16 +27,7 @@ def configured_volume(*, required: bool = False, workload: str | None = None) ->
         workspace = Path(os.environ["EMULEBB_WORKSPACE_ROOT"]).resolve(strict=True)
         if (workspace / INVENTORY).exists():
             inventory = load_inventory(workspace)
-            key, volume = workload_volume(workspace, inventory, workload)
-            if "storage" in inventory:
-                pin = inventory["storage"].get("identities", {}).get(key, {})
-                mount, uid, number = _windows_volume_identity(volume, require_single_disk=True)
-                if not uid or number is None or uid != pin.get("volumeId") or str(mount) != pin.get("mount"):
-                    raise ValueError(f"Unexpected physical disk for {workload}")
-                usage = shutil.disk_usage(volume)
-                reserve = inventory["storage"].get("reservePercent", 0)
-                if not 10 <= reserve < 100 or usage.free * 100 <= usage.total * reserve:
-                    raise ValueError(f"Insufficient free space reserve for {workload}")
+            _, volume = workload_volume(workspace, inventory, workload)
             return volume
     value = os.environ.get(VOLUME_ROOT_ENV)
     if not value and not required:

@@ -14,8 +14,12 @@ It never starts networking or executes payload hashing.
 Development and live-test workflows assume the canonical workspace created by
 `python -B -m emule_workspace materialize` from `repos\emulebb-build`.
 
-For local BSD work, use the Builder-managed Python environment and the
-registered workload volume in the private VM lab inventory. Put admitted
+For local VM work, use the Builder-managed Python environment and the
+registered workload volume in the private VM lab inventory. Preview local
+Windows x86 placement with
+`python -B scripts/qualify-windows-x86-nightly.py --plan-placement`.
+The assigned disk can differ from the registered default. Keep the sealed
+base, media, run and lease together on the assigned disk. Put admitted BSD
 media under `emulebb-lab/media/bsd/<target>` and installed bases under
 `emulebb-lab/bases/bsd` on that disk. Hosted runners without the inventory
 use `EMULEBB_MECHANICAL_VOLUME_ROOT`. Never redirect a busy workload by

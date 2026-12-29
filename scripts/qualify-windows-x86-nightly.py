@@ -39,10 +39,10 @@ def pinned_bundle(repo: Path, revision: str, destination: Path, *, ref: str = "H
                    check=True, stdout=log, stderr=log)
 
 
-def run_script(name: str, *args: str | Path, check: bool = True, log=None, env=None) -> int:
+def run_script(name: str, *args: str | Path, check: bool = True, log=None) -> int:
     """Use the maintained replay entry point with this interpreter."""
     return subprocess.run([sys.executable, "-B", ROOT / "scripts" / name, *args],
-                          check=check, stdout=log, stderr=log, env=env).returncode
+                          check=check, stdout=log, stderr=log).returncode
 
 
 def local_placement() -> tuple[dict, str, Path, Path]:
@@ -53,7 +53,14 @@ def local_placement() -> tuple[dict, str, Path, Path]:
     inventory = load_inventory(workspace)
     volume_id, volume = workload_volume(workspace, inventory, "windows-x86")
     inherited = configured_volume()
-    if inherited is not None and inherited != volume:
+    # WHY: the default disk can serve a different workload. Only accept that
+    # split when both the default and the assigned disk are registered.
+    default = inventory.get("storage", {}).get("environment", {}).get(VOLUME_ROOT_ENV)
+    if default and inherited is not None:
+        if inherited != Path(default) or not any(row.get("root") and Path(row["root"]) == inherited
+                                                 for row in inventory["volumes"].values()):
+            raise ValueError("The inherited mechanical volume disagrees with the registered default")
+    elif inherited is not None and inherited != volume:
         raise ValueError("The inherited mechanical volume disagrees with the registered Windows x86 volume")
     return inventory, volume_id, volume, run_directory(volume, f"windows-x86-{uuid4().hex}")
 
@@ -251,14 +258,11 @@ def qualify(args, package: Path, rust_repo: Path, report: Path, operator: dict, 
     """Run the exact package witness and reclaim its leased scratch after shutdown."""
     manifest = package.with_name(package.name + ".manifest.json")
     base = operator["BASE"]
-    media_env = None
     if local_run is not None:
         local_run = run_directory(lease.parent, local_run.name)
         local_run.mkdir(parents=True)
         iso = local_run / "replay.iso"
         overlay = local_run / "guest.qcow2"
-        if not os.environ.get(VOLUME_ROOT_ENV):
-            media_env = {**os.environ, VOLUME_ROOT_ENV: str(lease.parent)}
     else:
         replay_name = f"replay-{workflow['runId']}-{workflow['runAttempt']}"
         iso = base.with_name(f"{replay_name}.iso")
@@ -282,13 +286,13 @@ def qualify(args, package: Path, rust_repo: Path, report: Path, operator: dict, 
     producer.write_text(json.dumps(workflow) + "\n", encoding="utf-8")
     media_receipt = report / "media.json"
     volume_kit = ("--leased-guest-kit",) if lease is not None else ()
+    registered_run = ("--registered-local-run",) if local_run is not None else ()
     run_script("prepare-windows-x86-replay-media.py", "--package", package, "--guest-inputs", kit,
                "--output", iso, "--receipt", media_receipt, "--source-sha", args.source_sha,
                "--harness-sha", args.harness_sha, "--contract-sha256", file_sha256(contract),
                "--producer-workflow", producer, "--manifest-sha256", manifest_pin or file_sha256(manifest),
-               "--channel", args.channel, *volume_kit, log=log, env=media_env)
+               "--channel", args.channel, *volume_kit, *registered_run, log=log)
     guest = report / "guest"
-    registered_run = ("--registered-local-run",) if local_run is not None else ()
     status = run_script("run-windows-x86-replay.py", "--qemu-dir", operator["QEMU_DIR"], "--iso", iso,
                         "--media-receipt", media_receipt, "--base", base, "--base-receipt",
                         operator["BASE_RECEIPT"], "--overlay", overlay, "--report-dir", guest, "--unattended",

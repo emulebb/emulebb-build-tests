@@ -3,6 +3,9 @@
 import json
 from pathlib import Path
 import re
+import shutil
+
+from .rust_shared_library_storage import _windows_volume_identity
 
 
 INVENTORY = Path("workspaces/.local/vm-lab/vm-io-volumes.local.json")
@@ -40,8 +43,20 @@ def workload_volume(workspace: Path, inventory: dict, workload: str) -> tuple[st
         root = path.resolve(strict=True)
     except OSError as error:
         raise ValueError(f"VM lab volume {volume_id} is unavailable") from error
-    if not root.is_dir() or root.is_relative_to(workspace) or workspace.is_relative_to(root):
+    if root != path or not root.is_dir() or root.is_relative_to(workspace) or workspace.is_relative_to(root):
         raise ValueError(f"VM lab volume {volume_id} requires an existing directory outside the workspace")
+    # WHY: replay and package launchers also call this resolver directly.
+    # Verify the assigned disk after remounts before planning any new run.
+    if "storage" in inventory:
+        storage = inventory["storage"]
+        pin = storage.get("identities", {}).get(volume_id, {})
+        mount, uid, number = _windows_volume_identity(root, require_single_disk=True)
+        if not uid or number is None or uid != pin.get("volumeId") or str(mount) != pin.get("mount"):
+            raise ValueError(f"Unexpected physical disk for {workload}")
+        usage = shutil.disk_usage(root)
+        reserve = storage.get("reservePercent", 0)
+        if not 10 <= reserve < 100 or usage.free * 100 <= usage.total * reserve:
+            raise ValueError(f"Insufficient free space reserve for {workload}")
     return volume_id, root
 
 
