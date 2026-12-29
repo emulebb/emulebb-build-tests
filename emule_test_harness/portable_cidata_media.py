@@ -28,6 +28,7 @@ GNU_TARGETS = {
     "i686": "i686-unknown-linux-gnu",
     "loong64": "loongarch64-unknown-linux-gnu",
 }
+_SIGNED_GNU_GUESTS = {"armv7", "riscv64", "i686", "ppc64le"}
 CIDATA_TARGETS = ("ppc64le", "s390x", "i686")
 CLOUD_MEMBERS = {"meta-data", "network-config", "user-data"}
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -139,10 +140,42 @@ def _hosted_workflow() -> dict[str, str]:
     return context
 
 
+def _gnu_guest_workflow(target: str, source: str) -> tuple[dict[str, str], str]:
+    """Select the hosted caller and channel independently of the downloaded package."""
+    workflow = _hosted_workflow()
+    branch = os.environ.get("GITHUB_REF_NAME")
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if (target not in _SIGNED_GNU_GUESTS or not event_path or not branch
+            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or os.environ.get("GITHUB_REF_TYPE") != "branch"
+            or os.environ.get("GITHUB_REF") != f"refs/heads/{branch}" or os.environ.get("GITHUB_SHA") != workflow["workflowSha"]):
+        raise ValueError("Hosted GNU replay requires an exact branch workflow dispatch")
+    event = json.loads(Path(event_path).read_bytes())
+    inputs = event.get("inputs")
+    if not isinstance(inputs, dict):
+        raise ValueError("Hosted GNU replay requires the caller's dispatch inputs")
+    repository = workflow["repository"]
+    ref = os.environ.get("GITHUB_WORKFLOW_REF")
+    if repository == "emulebb/emulebb-build":
+        default_branch = event.get("repository", {}).get("default_branch")
+        if (not default_branch or branch in {"main", default_branch} or inputs.get("gnu_port_preflight") != f"{target}-runtime"
+                or ref != f"{repository}/.github/workflows/rust-distribution-candidates.yml@refs/heads/{branch}"):
+            raise ValueError("Hosted GNU scratch requires the exact noncanonical Builder diagnostic")
+        return workflow, "nightly"
+    version = os.environ.get("RELEASE_VERSION", "")
+    rehearsal = inputs.get("stable_rehearsal") == "true"
+    tag = inputs.get("publish_stable", "")
+    if (repository != "emulebb/emulebb-rust" or ref != f"{repository}/.github/workflows/release.yml@refs/heads/{branch}"
+            or not hosted_release_version(version, "stable", source, workflow) or inputs.get("ref") != source
+            or inputs.get("platform_profile") != "full" or inputs.get(f"gnu_{target}") != "true"
+            or os.environ.get("GNU_RUNTIME_PORT") != target or os.environ.get("GNU_RUNTIME_TARGET") != GNU_TARGETS[target]
+            or (rehearsal and tag) or (not rehearsal and (branch != "main" or tag != f"rust-v{version}"))):
+        raise ValueError("Hosted GNU replay requires this target on the exact full Rust Stable dispatch")
+    return workflow, "stable"
+
+
 def _archive(target: str, package: Input, manifest_sha: str, source: str,
              hosted_workflow: dict[str, str] | None = None, channel: str = "nightly",
-             *, armv7_builder_diagnostic: bool = False, riscv64_builder_diagnostic: bool = False,
-             signed_gnu_builder_diagnostic: bool = False) -> tuple[dict, Input, Input]:
+             *, signed_gnu_guest: bool = False) -> tuple[dict, Input, Input]:
     manifest = Input.read([str(package.path) + ".manifest.json", manifest_sha])
     data = json.loads(manifest.path.read_bytes())
     version = data["version"]
@@ -160,15 +193,17 @@ def _archive(target: str, package: Input, manifest_sha: str, source: str,
         if (data.get("origin"), data.get("channel")) != ("local-development", "development"):
             raise ValueError("Replay package must have a local development origin and channel")
     else:
-        armv7_diagnostic = (armv7_builder_diagnostic and target == "armv7" and channel == "nightly"
-                            and hosted_workflow.get("repository") == "emulebb/emulebb-build")
-        riscv64_diagnostic = (riscv64_builder_diagnostic and target == "riscv64" and channel == "nightly"
-                              and hosted_workflow.get("repository") == "emulebb/emulebb-build"
-                              and (os.environ.get("GITHUB_ACTIONS") != "true" or hosted_workflow == _hosted_workflow()))
-        signed_gnu_diagnostic = (signed_gnu_builder_diagnostic and target in {"i686", "ppc64le"} and channel == "nightly"
-                                  and hosted_workflow.get("repository") == "emulebb/emulebb-build"
-                                  and (os.environ.get("GITHUB_ACTIONS") != "true" or hosted_workflow == _hosted_workflow()))
-        if ((target not in {"s390x", "loong64"} and not armv7_diagnostic and not riscv64_diagnostic and not signed_gnu_diagnostic)
+        allowed = target in {"s390x", "loong64"}
+        if signed_gnu_guest and target in _SIGNED_GNU_GUESTS:
+            # WHY: Local replay can inspect a retained Builder diagnostic. Stable
+            # must use the archive produced by this exact Rust workflow attempt.
+            if channel == "stable":
+                allowed = (version == os.environ.get("RELEASE_VERSION")
+                           and _gnu_guest_workflow(target, source) == (hosted_workflow, channel))
+            else:
+                allowed = (channel == "nightly" and hosted_workflow.get("repository") == "emulebb/emulebb-build"
+                           and (os.environ.get("GITHUB_ACTIONS") != "true" or hosted_workflow == _hosted_workflow()))
+        if (not allowed
                 or data.get("origin") != "github-actions" or data.get("channel") != channel
                 or data.get("workflow") != hosted_workflow
                 or not hosted_release_version(version, channel, source, hosted_workflow)):

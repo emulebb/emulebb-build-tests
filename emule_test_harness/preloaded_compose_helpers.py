@@ -12,7 +12,7 @@ import subprocess
 SCHEMA = "emulebb.rust.arm64-compose-preloaded-helpers/1"
 PLATFORM = "linux/arm64"
 REGISTRY = "docker.io/library/registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e"
-GLUETUN = "qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027"
+GLUETUN = "qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6"
 CONFIG = re.compile(r"sha256:[a-f0-9]{64}")
 CAPTURE = re.compile(r"nicolaka/netshoot:v0\.13@sha256:[a-f0-9]{64}")
 MAX_BYTES = 16 * 1024

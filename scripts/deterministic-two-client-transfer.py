@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -37,12 +38,14 @@ from emule_test_harness import direct_callback_diagnostic_evidence  # noqa: E402
 from emule_test_harness import direct_callback_probe  # noqa: E402
 from emule_test_harness import docker_ed2k_source_publisher  # noqa: E402
 from emule_test_harness import kad_nodes  # noqa: E402
+from emule_test_harness import legacy_offer_evidence  # noqa: E402
 from emule_test_harness import mfc_known_met  # noqa: E402
 from emule_test_harness import mfc_profile_import  # noqa: E402
 from emule_test_harness import relayed_reask_diagnostic_evidence  # noqa: E402
 from emule_test_harness import relayed_reask_probe  # noqa: E402
 from emule_test_harness import rust_client  # noqa: E402
 from emule_test_harness import rust_local_ed2k  # noqa: E402
+from emule_test_harness import rust_upload_soak  # noqa: E402
 from emule_test_harness import rust_metadata  # noqa: E402
 from emule_test_harness import server_login_diagnostic_evidence  # noqa: E402
 from emule_test_harness import server_callback_diagnostic_evidence  # noqa: E402
@@ -54,8 +57,10 @@ from emule_test_harness import server_udp_metadata_diagnostic_evidence  # noqa: 
 from emule_test_harness import server_udp_source_diagnostic_evidence  # noqa: E402
 from emule_test_harness import scripted_ed2k_udp_source  # noqa: E402
 from emule_test_harness import transfer_diagnostic_evidence  # noqa: E402
+from emule_test_harness import duplicate_block_evidence  # noqa: E402
 from emule_test_harness.ini import read_ini_text  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
+from emule_test_harness import native_queued_grant  # noqa: E402
 from emule_test_harness import native_windows_network  # noqa: E402
 from emule_test_harness import windows_processes  # noqa: E402
 from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
@@ -74,19 +79,20 @@ from emule_test_harness.script_modules import load_script_module  # noqa: E402
 
 harness_cli_common = load_script_module("harness_cli_common", "harness-cli-common.py")
 live_common = load_script_module(
-    "emule_live_profile_common", "emule-live-profile-common.py"
+    "emule_live_profile_common", "emule-live-profile-common.py", desktop_owner=__name__,
 )
-rest_smoke = load_script_module("rest_api_smoke", "rest-api-smoke.py")
+rest_smoke = load_script_module("rest_api_smoke", "rest-api-smoke.py", desktop_owner=__name__)
 
 SUITE_NAME = "deterministic-two-client-transfer"
 API_KEY = "deterministic-two-client-transfer-key"
 DEFAULT_FIXTURE_SIZE_BYTES = 132 * 1024 * 1024
 DEFAULT_SERVER_PROTOCOL_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
 WIRE_IDENTITY_NICKNAME = "https://emulebb.org"
-LEGACY_OFFER_CATALOG_COUNT = 1_000
-LEGACY_OFFER_BATCH_COUNTS = [200, 150]
-LEGACY_OFFER_SOFT_LIMIT = sum(LEGACY_OFFER_BATCH_COUNTS)
-LEGACY_OFFER_QUIET_SECONDS = 62.0
+LEGACY_OFFER_CATALOG_COUNT = legacy_offer_evidence.CATALOG_FILES
+LEGACY_OFFER_SOFT_LIMIT = legacy_offer_evidence.SOFT_LIMIT
+LEGACY_OFFER_QUIET_SECONDS = legacy_offer_evidence.QUIET_SECONDS
+UNLIMITED_OFFER_CATALOG_COUNT = 201
+UNLIMITED_OFFER_DEADLINE_SECONDS = 70.0
 NATIVE_BROWSE_MAX_BUCKETS = 271
 NATIVE_BROWSE_FILES_PER_BUCKET = 369
 NATIVE_BROWSE_READY_SECONDS = 900
@@ -106,6 +112,7 @@ SERVER_CALLBACK_REPLY = "server-callback-reply"
 NATIVE_SX2_CALLBACK = "native-sx2-callback"
 NATIVE_SERVER_SIZE_BOUNDARY = "native-server-size-boundary"
 NATIVE_SMART_ID = "native-smart-id"
+NATIVE_PEER_LISTENER = "native-peer-listener"
 NATIVE_SX2_FIXTURE_SIZE_BYTES = 10 * 1024 * 1024
 DIRECT_CALLBACK = "direct-callback"
 BUDDY_CALLBACK = "buddy-callback"
@@ -182,6 +189,7 @@ TRANSFER_SCENARIOS = (
     NATIVE_SX2_CALLBACK,
     NATIVE_SERVER_SIZE_BOUNDARY,
     NATIVE_SMART_ID,
+    NATIVE_PEER_LISTENER,
     DIRECT_CALLBACK,
     BUDDY_CALLBACK,
     RELAYED_REASK,
@@ -273,6 +281,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-peer-browse", action="store_true")
     parser.add_argument("--verify-disconnected-peer-browse", action="store_true")
     parser.add_argument("--verify-automatic-peer-browse", action="store_true")
+    parser.add_argument("--verify-native-identity", action="store_true")
+    parser.add_argument("--verify-queued-grant", action="store_true")
+    parser.add_argument("--verify-duplicate-blocks", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
     parser.add_argument("--verify-download-slot-recycle", action="store_true")
@@ -280,6 +291,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--native-reverse-browse-buckets", type=int, default=0)
     parser.add_argument("--verify-offerfiles-v1-stock-fallback", action="store_true")
     parser.add_argument("--verify-legacy-offer-budget", action="store_true")
+    parser.add_argument("--verify-unlimited-offers", action="store_true")
+    parser.add_argument("--verify-delayed-offers", action="store_true")
+    parser.add_argument("--verify-search-phrases", action="store_true")
     parser.add_argument("--verify-rust-wire-identity", choices=("emulebbRust", "stockEmule072a"))
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
@@ -306,8 +320,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def historical_server_allowed(args: argparse.Namespace) -> bool:
+    """Only explicit stock comparisons can opt into an archived upstream server."""
+    return (
+        args.client2_identity == "stock_emule"
+        and not args.verify_unlimited_offers and not args.verify_search_phrases and not args.verify_delayed_offers
+        and not args.verify_native_identity and not args.verify_queued_grant
+    )
+
+
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects unsupported deterministic transfer evidence combinations."""
+
+    if args.verify_delayed_offers and (
+        args.client2_identity != "stock_emule" or args.transfer_scenario != FULL_METADATA_LINK
+        or args.ed2k_server_repo or args.ed2k_server_connect_address
+        or any(value for name, value in vars(args).items()
+               if name.startswith("verify_") and name != "verify_delayed_offers")
+    ):
+        raise ValueError("Delayed offers require the current managed server and an isolated publishing session.")
+
+    if args.verify_duplicate_blocks and (
+        args.client2_identity != "mfc_oracle" or args.protocol_case != "plain-server-plain-clients"
+        or args.transfer_scenario != FULL_METADATA_LINK or args.verify_source_lifecycle
+        or args.fixture_size_bytes < duplicate_block_evidence.FOLLOW_UP[1]
+        or args.p2p_bind_interface_name or args.p2p_bind_interface_address or args.ed2k_server_connect_address
+    ):
+        raise ValueError("Duplicate blocks need an isolated full-link plaintext MFC case with a second part")
+
+    if args.verify_queued_grant and (
+        args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
+        or args.verify_legacy_offer_budget or args.verify_download_slot_recycle or args.verify_rust_wire_identity
+        or args.verify_search_phrases or args.verify_unlimited_offers or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_native_partial_threshold or args.verify_native_large_file_status or args.verify_native_identity
+        or args.verify_peer_browse or args.verify_source_lifecycle or args.fixture_size_bytes != 256 * 1024
+    ):
+        raise ValueError("Queued grant needs one fresh 256 KiB stock or aMule transfer")
+
+    if args.verify_native_identity and (
+        args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
+        or args.verify_legacy_offer_budget or args.verify_download_slot_recycle or args.verify_rust_wire_identity
+        or args.verify_search_phrases or args.verify_unlimited_offers or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_native_partial_threshold or args.verify_native_large_file_status
+        or args.verify_peer_browse or args.verify_source_lifecycle or args.fixture_size_bytes != 2 * 1024 * 1024
+    ):
+        raise ValueError("Native identity needs one fresh 2 MiB stock or aMule transfer")
 
     if args.verify_rust_wire_identity and (
         args.client2_identity != "stock_emule"
@@ -316,6 +373,20 @@ def validate_args(args: argparse.Namespace) -> None:
         or args.verify_legacy_offer_budget
     ):
         raise ValueError("Rust wire identity proof requires a stock full-link transfer with an explicit local server.")
+
+    if args.verify_search_phrases and (
+        args.verify_unlimited_offers or args.verify_legacy_offer_budget or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_rust_wire_identity or args.transfer_scenario != FULL_METADATA_LINK
+        or args.client2_identity != "stock_emule"
+    ):
+        raise ValueError("Phrase searches require a separate stock full-link session and the current server.")
+
+    if args.verify_unlimited_offers and (
+        args.verify_legacy_offer_budget or args.verify_offerfiles_v1_stock_fallback
+        or args.verify_rust_wire_identity or args.transfer_scenario != FULL_METADATA_LINK
+        or args.client2_identity != "stock_emule"
+    ):
+        raise ValueError("Unlimited offers require a separate stock full-link session with v1 disabled.")
 
     if args.verify_legacy_offer_budget and (
         args.verify_offerfiles_v1_stock_fallback
@@ -326,16 +397,16 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.verify_download_slot_recycle and args.client2_identity != "stock_emule":
         raise ValueError("Download slot recycle comparison requires the stock eMule adapter")
 
-    if args.transfer_scenario in {NATIVE_SX2_CALLBACK, NATIVE_SERVER_SIZE_BOUNDARY, NATIVE_SMART_ID} and (
+    if args.transfer_scenario in {NATIVE_SX2_CALLBACK, NATIVE_SERVER_SIZE_BOUNDARY, NATIVE_SMART_ID, NATIVE_PEER_LISTENER} and (
         args.client2_identity not in {"stock_emule", "amule"} or args.verify_source_lifecycle
     ):
         raise ValueError("The selected native protocol case requires a separate stock eMule or aMule profile.")
 
-    if args.transfer_scenario == NATIVE_SMART_ID and (
+    if args.transfer_scenario in {NATIVE_SMART_ID, NATIVE_PEER_LISTENER} and (
         args.p2p_bind_interface_name or args.p2p_bind_interface_address or args.ed2k_server_connect_address
         or args.ed2k_server_exe or args.ed2k_server_repo
     ):
-        raise ValueError("Native Smart ID owns the isolated test address and scripted server endpoints.")
+        raise ValueError("The native fixture owns the isolated test address and scripted server endpoints.")
 
     browse_bucket_counts = (args.native_browse_buckets, args.native_reverse_browse_buckets)
     if args.verify_disconnected_peer_browse and (not args.verify_peer_browse or any(browse_bucket_counts)):
@@ -460,22 +531,27 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError("Callback proof uses the single canonical plaintext case.")
 
 
-def rust_diagnostics_child_env(diagnostics_dir: Path) -> dict[str, str]:
+def rust_diagnostics_child_env(diagnostics_dir: Path, *, full_transfer: bool = False) -> dict[str, str]:
     """Builds a child-only Rust diagnostics environment without mutating operator state."""
 
-    diagnostics_dir.mkdir(parents=True, exist_ok=True)
-    child_env = os.environ.copy()
-    child_env["EMULEBB_RUST_LOG_DIR"] = str(diagnostics_dir.resolve())
-    return child_env
+    env = rust_client.local_packet_diagnostics_env(diagnostics_dir)
+    # Packet JSON includes the payload and both clear and wire frames in hex.
+    # The 132 MiB comparison needs its startup frames beyond the normal 8 x 64 MiB.
+    # Keep explicit operator limits and the daemon's default retention elsewhere.
+    if full_transfer and "EMULEBB_RUST_DIAG_SEGMENT_BYTES" not in env:
+        env.setdefault("EMULEBB_RUST_DIAG_RETAINED_SEGMENTS", "20")
+    return env
 
 
 def prepare_legacy_offer_catalog(
-    root: Path, base_url: str, api_key: str, timeout_seconds: float
+    root: Path, base_url: str, api_key: str, timeout_seconds: float,
+    *, count: int = LEGACY_OFFER_CATALOG_COUNT, names: tuple[str, ...] = (),
 ) -> None:
     """Hydrate the complete synthetic catalog before the first server login."""
     root.mkdir()
-    for index in range(LEGACY_OFFER_CATALOG_COUNT):
-        (root / f"sample-{index:04}.bin").write_bytes(index.to_bytes(4, "little"))
+    for index in range(count):
+        name = names[index] if index < len(names) else f"sample-{index:04}.bin"
+        (root / name).write_bytes(index.to_bytes(4, "little"))
     rust_local_ed2k.request_json(
         base_url, "POST", "/api/v1/library/roots", api_key,
         {"path": str(root), "watchEnabled": False},
@@ -486,9 +562,9 @@ def prepare_legacy_offer_catalog(
             base_url, "GET", "/api/v1/library/files?view=shared&limit=1&countTotal=true", api_key,
         )
         total = response["meta"]["total"]
-        if total > LEGACY_OFFER_CATALOG_COUNT:
+        if total > count:
             raise RuntimeError(f"Legacy offer catalog has unexpected additional shares: {total}")
-        return total if total == LEGACY_OFFER_CATALOG_COUNT else None
+        return total if total == count else None
 
     rust_local_ed2k.wait_for(
         catalog_ready, timeout_seconds=timeout_seconds, interval_seconds=0.25,
@@ -509,19 +585,174 @@ def legacy_offer_packet_counts(records, server_endpoint: str) -> list[int]:
     ]
 
 
+def require_unlimited_offer_packets(packets, catalog: set[str], evidence: dict) -> str:
+    """Join the second offer to the one offline hash absent from the first packet."""
+    offers = [packet for packet in packets if packet["opcode"] == ed2k_wire.OP_OFFERFILES]
+    batches = [
+        [row["fileHash"] for row in ed2k_wire.decode_offer_files(bytes.fromhex(packet["payload_hex"]))]
+        for packet in offers
+    ]
+    counts = [len(batch) for batch in batches]
+    logins = sum(packet["opcode"] == ed2k_wire.OP_LOGINREQUEST for packet in packets)
+    evidence.update(packetCounts=counts, loginCount=logins)
+    if logins != 1 or counts != [200, 1]:
+        raise RuntimeError(f"Expected one login and OFFERFILES [200, 1], observed logins={logins}, batches={counts}")
+    remainder = catalog - set(batches[0])
+    if len(catalog) != UNLIMITED_OFFER_CATALOG_COUNT or remainder != set(batches[1]):
+        raise RuntimeError("Second OFFERFILES did not publish the unique remaining catalog hash")
+    first, second = (datetime.fromisoformat(packet["ts_utc"]) for packet in offers)
+    interval = (second - first).total_seconds()
+    evidence["intervalSeconds"] = interval
+    if not 59 <= interval <= UNLIMITED_OFFER_DEADLINE_SECONDS:
+        raise RuntimeError(f"Expected a 60-second classic OFFERFILES interval, observed {interval}s")
+    return batches[1][0]
+
+
+PHRASE_SEARCH_FILES = (
+    "Alpha.Beta.xlsx", "Beta.Alpha.xlsx", "Alpha.Other.Beta.xlsx", "Alpha.Beta.wv",
+    *legacy_offer_evidence.TYPE_CONTROLS,
+)
+
+
+def publish_phrase_search_files(publisher, observer, timeout_seconds: float) -> list[dict]:
+    """Publish distinguishable controls in one packet before the Rust login."""
+    entries = [
+        {"hash": (bytes([index]) * 16).hex(), "name": name, "size": SERVER_SEARCH_FILE_SIZE + index}
+        for index, name in enumerate(PHRASE_SEARCH_FILES, start=1)
+    ]
+    payload = struct.pack("<I", len(entries)) + b"".join(
+        ed2k_wire.encode_offer_file(file_hash=bytes.fromhex(entry["hash"]),
+                                    name=entry["name"], size=entry["size"])[4:]
+        for entry in entries
+    )
+    publisher.send(ed2k_wire.OP_OFFERFILES, payload)
+    for entry in entries:
+        observed = observer.wait_for_file(entry["hash"], entry["size"], timeout_seconds)
+        if observed.get("indexed") is not True or observed.get("name") != entry["name"]:
+            raise RuntimeError(f"Phrase search control was not indexed correctly: {observed}")
+    return entries
+
+
+def observe_phrase_searches(
+    base_url: str, api_key: str, entries: list[dict], timeout_seconds: float, evidence: list[dict],
+) -> None:
+    """Check exact sets so reordered words, gaps, omissions and duplicates all fail."""
+    cases = [
+        ("Alpha Beta", "", (0, 1, 2, 3)),
+        ('"Alpha Beta"', "", (0, 3)),
+        ('"Alpha Beta"', "doc", (0,)),
+        ('"Alpha Beta"', "audio", (3,)),
+    ]
+    controls = legacy_offer_evidence.TYPE_CONTROLS
+    for family in ("", "audio", "video", "image", "pro", "doc", "arc", "iso", "emulecollection"):
+        indices = tuple(
+            i for i, entry in enumerate(entries) if entry["name"] in controls
+            and (not family or controls[entry["name"]][0].lower() == family)
+        )
+        cases.append(("Orchid", family, indices))
+    for query, family, indices in cases:
+        request = {"query": query, "type": family, "method": "server"}
+        created = rust_local_ed2k.request_json(base_url, "POST", "/api/v1/searches", api_key, request)
+        search_id = str(created["id"])
+
+        def completed(search_id=search_id):
+            page = rust_local_ed2k.read_search_snapshot(base_url, api_key, search_id)
+            state = str(page["status"]).casefold()
+            if state in {"error", "cancelled", "failed"}:
+                raise RuntimeError(f"Server search failed: {page}")
+            return page if state in {"complete", "completed"} else None
+
+        page = ed2k_file_observer.wait_for("completed phrase search", timeout_seconds, completed)
+        actual = sorted((row["hash"].casefold(), row.get("displayName", row.get("name"))) for row in page["items"])
+        expected = sorted((entries[i]["hash"], entries[i]["name"]) for i in indices)
+        evidence.append({"request": request, "id": search_id, "expected": expected, "actual": actual})
+        if actual != expected or int(page["total"]) != len(expected):
+            raise RuntimeError(f"Server search returned the wrong rows: {evidence[-1]}")
+        if query == "Orchid":
+            families = {row["hash"].casefold(): row["fileType"] for row in page["items"]}
+            evidence[-1]["resultTypes"] = families
+            if families != {digest: controls[name][0] for digest, name in expected}:
+                raise RuntimeError(f"Wrong local search families: {evidence[-1]}")
+
+
+def observe_unlimited_offers(
+    *, evidence: dict, catalog: set[str], base_url: str, api_key: str,
+    server_control: ed2k_server.Ed2kServerControl, file_observer: ed2k_file_observer.Ed2kFileObserver,
+    diagnostics_dir: Path, process_id: int, timeout_seconds: float,
+) -> None:
+    """Prove unlimited classic publication in one real session, retaining partial failure evidence."""
+    policy = server_control.stats()["data"]
+    evidence.update(catalogFiles=len(catalog), softLimit=policy["soft_limit_files"], v1=policy["offerfiles_v1"])
+    if evidence["softLimit"] != 0 or evidence["v1"] is not False:
+        raise RuntimeError("Unlimited offers require server soft_limit_files=0 and offerfiles_v1=false")
+
+    def snapshot(indexed: int) -> dict:
+        status = rust_local_ed2k.request_json(base_url, "GET", "/api/v1/status", api_key)
+        diagnostics = rust_local_ed2k.request_json(base_url, "GET", "/api/v1/diagnostics", api_key)
+        current = status["servers"]["currentServer"]
+        return {
+            "serverIndexedFiles": indexed, "mode": current["offerFilesMode"],
+            "published": current["offerFilesPublishedEntries"], "pending": current["offerFilesPendingEntries"],
+            "diagnostics": diagnostics["ed2kPublish"],
+        }
+
+    def indexed_count() -> int:
+        return int(server_control.wait_for_client(CLIENT01.nick, 5.0)["shared_files"])
+
+    initial = server_control.wait_for_client_shared_files(CLIENT01.nick, 200, min(timeout_seconds, 30.0))
+    evidence["initial"] = snapshot(int(initial["shared_files"]))
+    if evidence["initial"]["serverIndexedFiles"] != 200:
+        raise RuntimeError("Expected 200 indexed files before the first classic tick")
+
+    # Stop at the first missed tick so a stalled 200-file session retains its actual progress.
+    deadline = time.monotonic() + min(timeout_seconds, UNLIMITED_OFFER_DEADLINE_SECONDS)
+    indexed = 200
+    while indexed == 200 and time.monotonic() < deadline:
+        time.sleep(1.0)
+        indexed = indexed_count()
+    evidence["nextTick"] = snapshot(indexed)
+    if indexed == len(catalog):
+        time.sleep(LEGACY_OFFER_QUIET_SECONDS)
+        evidence["quietSeconds"] = LEGACY_OFFER_QUIET_SECONDS
+        evidence["afterQuietTick"] = snapshot(indexed_count())
+    capture = converged_live_wire.load_current_diag_capture(
+        diagnostics_dir, side="rust", process_id=process_id, allow_incomplete_active_tail=True,
+    )
+    endpoint = f"{file_observer.host}:{file_observer.port}"
+    if indexed != len(catalog):
+        evidence["packetCounts"] = legacy_offer_packet_counts(capture.records, endpoint)
+        raise RuntimeError(
+            f"Unlimited OFFERFILES indexed {indexed} of {len(catalog)} after one tick, "
+            f"batches={evidence['packetCounts']} client published={evidence['nextTick']['published']} "
+            f"pending={evidence['nextTick']['pending']}"
+        )
+    packets = [
+        packet for packet in ed2k_tcp_packet_views(capture.records)
+        if packet["flow"] == "server" and packet["remote_addr"] == endpoint
+    ]
+    final = evidence["afterQuietTick"]
+    sent = [p for p in packets if p["direction"] == "send"]
+    tail_hash = require_unlimited_offer_packets(sent, catalog, evidence)
+    evidence.update(legacy_offer_evidence.check_offered_types(packets))
+    observation = file_observer.observe(tail_hash, 4)
+    evidence["tailSearch"] = observation
+    if observation["indexed"] is not True:
+        raise RuntimeError("Exact-hash search did not find the second OFFERFILES batch")
+    if (final["serverIndexedFiles"] != len(catalog) or final["mode"] != "legacy"
+            or final["published"] != len(catalog) or final["pending"] != 0):
+        raise RuntimeError("Unlimited legacy OFFERFILES failed to settle at 201 published, 0 pending")
+
+
 def observe_legacy_offer_budget(
     *, base_url: str, api_key: str, server_endpoint: str,
     server_control: ed2k_server.Ed2kServerControl, diagnostics_dir: Path,
     process_id: int, timeout_seconds: float,
 ) -> dict[str, object]:
     """Require the same bounded legacy publication before and after a real reconnect."""
-    def counts():
-        capture = converged_live_wire.load_current_diag_capture(
-            diagnostics_dir, side="rust", process_id=process_id, allow_incomplete_active_tail=True,
-        )
-        return legacy_offer_packet_counts(capture.records, server_endpoint)
+    trace = []
 
-    def require_epoch(expected: list[int]) -> dict[str, object]:
+    def require_epoch(epochs: int) -> dict[str, object]:
+        nonlocal trace
         observed = server_control.wait_for_client_shared_files(
             CLIENT01.nick, LEGACY_OFFER_SOFT_LIMIT, timeout_seconds,
         )
@@ -529,21 +760,28 @@ def observe_legacy_offer_budget(
             raise RuntimeError("Server observed more shares than its legacy soft limit")
         # Allow another full 60-second legacy publication interval to elapse.
         time.sleep(LEGACY_OFFER_QUIET_SECONDS)
-        actual = counts()
-        if actual != expected:
-            raise RuntimeError(f"Legacy OFFERFILES sequence differs: expected={expected}, observed={actual}")
+        capture = converged_live_wire.load_current_diag_capture(
+            diagnostics_dir, side="rust", process_id=process_id, allow_incomplete_active_tail=True,
+        )
+        packets = ed2k_tcp_packet_views(capture.records)
+        current = legacy_offer_evidence.publication_transcript(packets, server_endpoint)
+        if current[:len(trace)] != trace:
+            raise RuntimeError("First classic offer epoch changed across reconnect")
+        trace = current
+        actual = legacy_offer_evidence.validate_epochs(trace, server_endpoint, epochs)
         return {"cumulativePacketCounts": actual, "serverIndexedFiles": int(observed["shared_files"])}
 
-    first = require_epoch(LEGACY_OFFER_BATCH_COUNTS)
+    first = require_epoch(1)
     rust_local_ed2k.request_json(base_url, "POST", "/api/v1/servers/operations/disconnect", api_key)
     server_control.wait_for_client_absent(CLIENT01.nick, timeout_seconds)
     rust_local_ed2k.request_json(base_url, "POST", "/api/v1/servers/operations/connect", api_key)
     rust_local_ed2k.wait_for_ed2k_connected(base_url, api_key, timeout_seconds)
-    second = require_epoch(LEGACY_OFFER_BATCH_COUNTS * 2)
+    second = require_epoch(2)
     return {
         "catalogFiles": LEGACY_OFFER_CATALOG_COUNT,
         "advertisedSoftLimit": LEGACY_OFFER_SOFT_LIMIT,
         "quietSecondsPerConnection": LEGACY_OFFER_QUIET_SECONDS,
+        "publicationPackets": trace,
         "initial": first,
         "reconnected": second,
     }
@@ -575,6 +813,7 @@ def collect_transfer_diagnostics(
     rust_process_id: int,
     mfc_diagnostics_dir: Path,
     mfc_process_id: int,
+    verify_duplicate_blocks: bool = False,
 ) -> dict[str, object]:
     """Loads the two current runs and builds the exact-hash transfer gate."""
 
@@ -597,6 +836,10 @@ def collect_transfer_diagnostics(
         raise RuntimeError("Rust diagnostic metadata lost the captured job identity or size.")
     verified_content = (manifest.get("verified_local_content")
                         if manifest.get("internal_storage_retired") is True else None)
+    rust_records, mfc_records = rust_capture.records, mfc_capture.records
+    if verify_duplicate_blocks:
+        rust_records = duplicate_block_evidence.transfer_records(rust_records)
+        mfc_records = duplicate_block_evidence.transfer_records(mfc_records)
     evidence = transfer_diagnostic_evidence.build_transfer_diagnostic_evidence(
         file_hash=file_hash,
         expected_file_name=expected_file_name,
@@ -605,8 +848,8 @@ def collect_transfer_diagnostics(
         expected_payload_encoding=expected_payload_encoding,
         rust_manifest=manifest,
         rust_verified_content=verified_content,
-        rust_records=rust_capture.records,
-        mfc_records=mfc_capture.records,
+        rust_records=rust_records,
+        mfc_records=mfc_records,
         metadata_recovery_required=metadata_recovery_required,
         expected_source_host=expected_source_host,
         expected_source_port=expected_source_port,
@@ -700,6 +943,11 @@ def collect_transfer_diagnostics(
             "selectedSegments": [str(path) for path in mfc_capture.selected_segments],
         },
     }
+    if verify_duplicate_blocks:
+        evidence["duplicateBlocks"] = {
+            "rust": duplicate_block_evidence.rejections(rust_capture.records, file_hash),
+            "mfc": duplicate_block_evidence.rejections(mfc_capture.records, file_hash),
+        }
     return evidence
 
 
@@ -1513,7 +1761,8 @@ def require_local_control_bind_addr(lan_bind_addr: str | None = None) -> str:
     """Returns the explicit IPv4 bind used by this deterministic local suite."""
 
     candidate = lan_bind_addr or rest_smoke.lan_bind_addr_from_env()
-    return rest_smoke.require_webserver_bind_addr(candidate, allow_loopback=True)
+    # An explicit control IP needs no Windows desktop or MFC API contract.
+    return require_unicast_ipv4(candidate or "", option_name="The explicit LAN address")
 
 
 def choose_tcp_port_with_udp_offset(
@@ -1583,6 +1832,15 @@ def choose_server_port_block(lan_bind_addr: str, used: set[int]) -> int:
         used.update(block)
         return tcp_port
     raise RuntimeError("Could not allocate a complete local ED2K server port block.")
+
+
+def select_shared_identity_port(ports: dict[str, int], peer_address: str) -> None:
+    """Exercise both native transfer directions with a single Rust peer port."""
+    used = set(ports.values())
+    # Offset listeners belong to the eD2K server, not to either client.
+    used.update(ports["ed2k_tcp"] + offset for offset in (8, 12, 14))
+    shared = rust_upload_soak.free_lan_port_with_udp_offset(peer_address, used, udp_offset=0)
+    ports["client1_tcp"] = ports["client1_udp"] = shared
 
 
 def choose_distinct_ports(
@@ -2143,15 +2401,32 @@ def snapshot_directory(path: Path, *, hash_limit_bytes: int) -> list[dict[str, o
 
 
 def collect_client1_download_snapshot(
-    *,
-    base_url: str,
-    api_key: str,
-    download_id: str,
-    incoming_path: Path,
-    temp_dir: Path,
+    *, base_url: str, api_key: str, download_id: str, incoming_path: Path, temp_dir: Path,
     hash_limit_bytes: int,
 ) -> dict[str, object]:
-    """Collects REST and filesystem state for one Rust download job."""
+    """Inspect a Rust download using its allocated job ID."""
+    return _collect_download_snapshot(
+        base_url, api_key, "download", f"/api/v1/downloads/{download_id}",
+        incoming_path, temp_dir, hash_limit_bytes,
+    )
+
+
+def collect_client1_transfer_snapshot(
+    *, base_url: str, api_key: str, transfer_hash: str, incoming_path: Path, temp_dir: Path,
+    hash_limit_bytes: int,
+) -> dict[str, object]:
+    """Inspect an MFC transfer using its eD2K hash."""
+    return _collect_download_snapshot(
+        base_url, api_key, "transfer", f"/api/v1/transfers/{transfer_hash}",
+        incoming_path, temp_dir, hash_limit_bytes,
+    )
+
+
+def _collect_download_snapshot(
+    base_url: str, api_key: str, label: str, route: str, incoming_path: Path, temp_dir: Path,
+    hash_limit_bytes: int,
+) -> dict[str, object]:
+    """Record the requester REST evidence alongside the on-disk transfer state."""
 
     snapshot: dict[str, object] = {
         "observed_at": round(time.time(), 3),
@@ -2163,11 +2438,7 @@ def collect_client1_download_snapshot(
         ),
         "temp_dir": snapshot_directory(temp_dir, hash_limit_bytes=hash_limit_bytes),
     }
-    endpoints = {
-        "download": f"/api/v1/downloads/{download_id}",
-        "details": f"/api/v1/downloads/{download_id}/details",
-        "sources": f"/api/v1/downloads/{download_id}/sources",
-    }
+    endpoints = {label: route, "details": route + "/details", "sources": route + "/sources"}
     for name, endpoint in endpoints.items():
         try:
             snapshot[name] = compact_transfer_http(
@@ -2383,7 +2654,12 @@ def provision_windows_high_id_address(*, amule_source_link: bool = False) -> tup
         first_octet4=RELAYED_REASK_HIGH_ID_FIRST_OCTET4,
         last_octet4=RELAYED_REASK_HIGH_ID_LAST_OCTET4,
     )
-    return pool, pool.acquire(1)[0], windows_route_address
+    try:
+        (address,) = pool.acquire(1, probe_lan=False)
+        return pool, address, windows_route_address
+    except BaseException:
+        pool.release()
+        raise
 
 
 def configure_client_profile(
@@ -2759,24 +3035,50 @@ def add_transfer(
     return {"response": summary, "item": item}
 
 
+def post_rust_download(base_url: str, api_key: str, link: str, *,
+                       intent: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Submit one link and leave success-envelope checks to the calling campaign."""
+    # Same bounded backoff as release smoke. Retry only an unambiguous
+    # refusal before creation. A lost reply can mean the job already exists.
+    retry_delays = (0.25, 0.5, 1.0, 2.0)
+    refusals = []
+    for attempt in range(len(retry_delays) + 1):
+        result = rest_smoke.http_request(
+            base_url, "/api/v1/downloads", method="POST", api_key=api_key,
+            json_body={"source": {"type": "ed2k-link", "link": link}, "intent": intent},
+            request_timeout_seconds=30.0, retry_transient=False,
+        )
+        status = result.get("status")
+        if status in (200, 201):
+            break
+        raw = result.get("raw_json")
+        error = raw.get("error") if isinstance(raw, dict) else None
+        if (
+            status != 503 or not isinstance(error, dict)
+            or error.get("code") != "PERSISTENCE_BUSY" or error.get("details") != {}
+            or attempt == len(retry_delays)
+        ):
+            raise AssertionError({"response": rest_smoke.compact_http_result(result), "busyRetries": refusals})
+        delay = retry_delays[attempt]
+        refusals.append({"status": status, "code": error["code"], "retryAfterSeconds": delay})
+        time.sleep(delay)
+    return result, refusals
+
+
 def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
                  intent: str = "started") -> dict[str, object]:
     """Admit one Rust job and retain the allocated ID returned by the daemon."""
-    result = rest_smoke.http_request(
-        base_url, "/api/v1/downloads", method="POST", api_key=api_key,
-        json_body={"source": {"type": "ed2k-link", "link": link}, "intent": intent},
-        request_timeout_seconds=30.0,
-    )
-    status = result.get("status")
-    if status not in (200, 201):
-        raise AssertionError(rest_smoke.compact_http_result(result))
-    item = response_payload(result, status)
+    result, refusals = post_rust_download(base_url, api_key, link, intent=intent)
+    item = response_payload(result, result["status"])
     job_id = item.get("id") if isinstance(item, dict) else None
     if (not isinstance(job_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", job_id)
             or int(job_id) > 9223372036854775807
             or item.get("hash") != expected_hash.lower()):
         raise AssertionError(rest_smoke.compact_http_result(result))
-    return {"response": rest_smoke.compact_http_result(result), "item": item, "jobId": job_id}
+    return {
+        "response": rest_smoke.compact_http_result(result), "item": item, "jobId": job_id,
+        "busyRetries": refusals,
+    }
 
 
 def wait_for_download(base_url: str, api_key: str, *, download_id: str,
@@ -2928,11 +3230,51 @@ def require_wire_identity(
     }
 
 
+def decode_native_sx2_receipt(
+    packets, *, seed: str, server: str, target_id: int, target_port: int, target_hash: bytes,
+    file_hash: bytes, callback_seq: int,
+) -> dict[str, object]:
+    """Decode the solicited v4 row from Rust's independent wire trace before the callback."""
+    request, answer = [], []
+    for packet in packets:
+        if packet["remote_addr"] != seed or packet.get("protocol_marker") != ed2k_wire.PROTO_EMULE:
+            continue
+        if (packet["direction"], packet["opcode"]) == ("send", ed2k_wire.OP_REQUESTSOURCES2):
+            request.append(packet)
+        if (packet["direction"], packet["opcode"]) == ("recv", ed2k_wire.OP_ANSWERSOURCES2):
+            answer.append(packet)
+    if len(request) != 1 or len(answer) != 1:
+        raise RuntimeError(f"Expected one SX2 exchange on the seed, saw {len(request)} requests and {len(answer)} replies")
+    sent, received = request[0], answer[0]
+    if (sent["flow"] != "native_download" or received["flow"] != sent["flow"]
+            or not sent["trace_key"] or sent["trace_key"] != received["trace_key"]
+            or sent["outcome"] != "send_succeeded" or received["outcome"] != "accepted"):
+        raise RuntimeError("The SX2 request and response did not complete on the original seed trace")
+    if (not sent["event_seq"] < received["event_seq"] < callback_seq
+            or sent["payload_hex"] != "040000" + file_hash.hex()):
+        raise RuntimeError("Missing solicited SX2 request for the original file before the callback")
+    layout = struct.Struct("<B16sHIH4sH16sB")
+    payload = bytes.fromhex(received["payload_hex"])
+    if len(payload) != layout.size:
+        raise RuntimeError("Expected one complete SX2 v4 result")
+    version, digest, count, low_id, port, address, service, peer, flags = layout.unpack(payload)
+    observed = f"{socket.inet_ntoa(address)}:{service}"
+    if ((version, digest, count, low_id, port, observed, peer, flags)
+            != (4, file_hash, 1, target_id, target_port, server, target_hash, 0)
+            or not 0 < low_id < ed2k_wire.LOW_ID_CEILING):
+        raise RuntimeError("SX2 result did not identify this server, LowID, listener and file")
+    return {"request": sent["event_seq"], "reply": received["event_seq"], "version": version,
+            "server": observed, "lowId": low_id, "port": port, "userHash": peer.hex(), "hash": digest.hex()}
+
+
+
 def require_native_sx2_callback_transfer(
     rust_diagnostics_dir: Path,
     *,
     process_id: int,
     server: str,
+    seed: str,
+    target_port: int,
     target_id: int,
     target_hash: bytes,
     file_hash: bytes,
@@ -2985,7 +3327,12 @@ def require_native_sx2_callback_transfer(
     ]
     if not empty_server_sources:
         raise RuntimeError("The same Rust server connection did not prove an empty source lookup")
+    decoded = decode_native_sx2_receipt(
+        packets, seed=seed, server=server, target_id=target_id, target_port=target_port, target_hash=target_hash,
+        file_hash=file_hash, callback_seq=callback["event_seq"],
+    )
     return {
+        "solicitedSource": decoded,
         "callbackRequest": callback, "nativeHello": hello, "originalFileStartup": by_file[0],
         "callbackSendOutcome": send_outcomes[0],
         "emptyServerSourceReplies": empty_server_sources,
@@ -3289,6 +3636,76 @@ def publish_reverse_browse_fixture(
         anchor.name, str(anchor_row["hash"]), anchor_sha256, anchor.stat().st_size,
         link, expected, expected_count,
     )
+
+
+def observe_native_identity(
+    *, args, paths, diagnostics, process_id, base_url, p2p_address, ports, client, app, control,
+    initial_hash, report,
+) -> None:
+    """Reverse one real transfer on the same two profiles and compare the admission modes."""
+    import hashlib
+
+    from emule_test_harness import diag_event_runs, secident_audit
+
+    def events():
+        for part in diag_event_runs.select_latest_diag_run(
+            diagnostics.glob("*.jsonl"), client="rust", process_id=process_id,
+        ):
+            yield from diag_event_runs.load_diag_event_segment(part, allow_incomplete_tail=True)
+
+    identity = {
+        "peer_hash": native_network_user_hash(Path(client["config_dir"]), args.client2_identity),
+        "peer_port": ports["client2_tcp"], "expected_ip": p2p_address,
+    }
+    report["processId"] = process_id
+    report["peerIdentitySha256"] = hashlib.sha256(identity["peer_hash"]).hexdigest()
+    report["download"] = secident_audit.verified_native_transfer(
+        events(), **identity, file_hash=initial_hash, upload=False,
+    )
+    if report["download"]["requestMode"] != "key-and-signature":
+        raise RuntimeError("Fresh Rust profile did not request the native peer's public key")
+    anchor = publish_reverse_browse_fixture(
+        base_url, args.api_key, paths.source_artifacts_dir / "identity-share",
+        host=p2p_address, port=ports["client1_tcp"],
+    )
+    report["expectedUploadSha256"] = anchor.anchor_sha256
+    incoming = Path(client["incoming_dir"]) / anchor.anchor_name
+    if incoming.exists():
+        raise RuntimeError("Expected an unused native transfer destination")
+    if args.client2_identity == "stock_emule":
+        submit_stock_download_link(app, anchor.source_link)
+    else:
+        amule_client.run_command(
+            control, ec_port=ports["client2_ec"], ec_password=args.api_key, command=f"add {anchor.source_link}",
+        )
+
+    def selected_score():
+        rows = rows_from_result(rest_smoke.http_request(base_url, "/api/v1/uploads", api_key=args.api_key))
+        active = [row for row in rows if isinstance(row, dict)
+                  and row.get("requestedFileHash", "").lower() == anchor.anchor_hash.lower()
+                  and row.get("uploadState") == "uploading" and row.get("sessionUploadedBytes", 0) > 0]
+        if not active:
+            return None
+        if len(active) != 1:
+            raise RuntimeError("Ambiguous active upload for the returning native peer")
+        detail = rust_local_ed2k.request_json(base_url, "GET", f"/api/v1/uploads/{active[0]['id']}", args.api_key)
+        return secident_audit.verified_upload_score(detail, **identity, file_hash=anchor.anchor_hash)
+
+    report["active"] = live_common.wait_for(
+        selected_score, args.transfer_completion_timeout_seconds, 0.25, "active native upload and scoring details",
+    )
+    if report["active"]["scoreBreakdown"]["creditRatio"] <= 1:
+        raise RuntimeError("Verified peer did not receive credit from the preceding download")
+    report["delivery"] = wait_for_completed_file(
+        incoming, expected_size=anchor.anchor_size, expected_sha256=anchor.anchor_sha256,
+        timeout_seconds=args.transfer_completion_timeout_seconds,
+    )
+    report["upload"] = secident_audit.verified_native_transfer(
+        events(), **identity, file_hash=anchor.anchor_hash, upload=True,
+    )
+    if (report["upload"]["requestMode"] != "signature-only"
+            or report["upload"]["hello"] <= report["download"]["partRequest"]):
+        raise RuntimeError("Expected a new connection using the original verified key")
 
 
 def wait_for_reverse_browse_upload(base_url: str, api_key: str, file_hash: str) -> None:
@@ -3897,29 +4314,57 @@ def launch_native_server_fixture(
     owned: ExitStack, native: ClientAvailability, profile: dict, args: argparse.Namespace,
     ports: dict[str, int], bind_address: str, shared_dir: Path, *, automatic_smart_id: bool = False,
     cleanup: dict | None = None,
-) -> None:
+    local_kad_seed: tuple[str, int] | None = None,
+    crypt_options: int = 0,
+    scoped_control: amule_client.ScopedControl | None = None,
+    required_kad_only: bool = False,
+):
     """Start and tear down a native client through the existing profile adapters."""
     if native.executable is None:
         raise RuntimeError(f"Missing native executable: {native.reason}")
     config_dir = Path(profile["config_dir"])
+    if scoped_control and (native.identity.key != "amule" or native.control_executable != scoped_control.executable
+                        or config_dir != scoped_control.config_dir):
+        raise ValueError("Reader control is not from this profile and build")
     if native.identity.key == "amule":
         if native.control_executable is None:
             raise RuntimeError("Native aMule fixture requires its matching control executable")
+        guest = ({"wsl_distribution": scoped_control.distribution}
+                 if isinstance(scoped_control, amule_client.WslControl) else {})
         amule_client.configure_profile(
             config_dir=config_dir, incoming_dir=Path(profile["incoming_dir"]), temp_dir=Path(profile["temp_dir"]),
             shared_dir=shared_dir, nick=native.identity.nick,
             tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
             ec_port=ports["client2_ec"], ec_password=args.api_key, bind_address=bind_address,
             create_sparse_files=False, automatic_smart_id=automatic_smart_id,
+            local_kad_seed=local_kad_seed,
+            required_kad_only=required_kad_only,
+            **guest,
         )
-        app = amule_client.launch_daemon(native.executable, config_dir)
+        if isinstance(scoped_control, amule_client.NamespaceControl):
+            guest["command_prefix"] = tuple(scoped_control.prefix())
+        app = amule_client.launch_daemon(native.executable, config_dir, **guest)
     else:
         configure_client_profile(
             config_dir=config_dir, app_exe=native.executable, nick=native.identity.nick,
             tcp_port=ports["client2_tcp"], udp_port=ports["client2_udp"],
-            ed2k_enabled=True, autoconnect=True, p2p_bind_addr=bind_address,
-            crypt_layer_supported=False, crypt_layer_requested=False, crypt_layer_required=False,
+            ed2k_enabled=not required_kad_only, autoconnect=True, p2p_bind_addr=bind_address,
+            crypt_layer_supported=bool(crypt_options & 1), crypt_layer_requested=bool(crypt_options & 2),
+            crypt_layer_required=bool(crypt_options & 4),
+            network_kademlia=local_kad_seed is not None,
         )
+        if local_kad_seed is not None:
+            # The only known peers and fallback URL belong to this test.
+            address, port = local_kad_seed
+            if not (config_dir / "nodes.dat").is_file():
+                raise RuntimeError("A native Kad profile requires isolated seeds")
+            live_common.apply_emule_preferences(
+                config_dir, (
+                    ("KadNodesUrl", f"http://{address}:{port}/nodes.dat"),
+                    ("AddServersFromClient", "0"), ("Serverlist", "0"),
+                    ("Check4NewVersionDelay", "5"), ("VersionCheckLastAutomatic", str(int(time.time()))),
+                ),
+            )
         if automatic_smart_id:
             live_common.apply_emule_preferences(
                 config_dir, (
@@ -3931,13 +4376,16 @@ def launch_native_server_fixture(
             )
             live_common.apply_section_preferences(config_dir, "Proxy", (("ProxyEnableProxy", "0"),))
             live_common.apply_section_preferences(config_dir, "WebServer", (("Enabled", "0"),))
-        app = live_common.launch_app(native.executable, Path(profile["profile_base"]), minimized_to_tray=True)
+        app = live_common.launch_app(
+            native.executable, Path(profile["profile_base"]),
+            minimized_to_tray=not required_kad_only, requires_interactive_ui=required_kad_only,
+        )
 
     def stop() -> None:
         try:
             if native.identity.key == "amule":
                 result = amule_client.shutdown_daemon(
-                    app, native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key,
+                    app, scoped_control or native.control_executable, ec_port=ports["client2_ec"], ec_password=args.api_key,
                 )
                 if cleanup is not None:
                     cleanup.update(result)
@@ -3953,6 +4401,7 @@ def launch_native_server_fixture(
             cleanup["ok"] = True
 
     owned.callback(stop)
+    return app
 
 
 def observe_native_server_size_boundary(
@@ -4050,7 +4499,9 @@ def observe_native_smart_id(
     if not native.available or native.executable is None:
         raise RuntimeError(f"Could not resolve the native Smart ID oracle: {native.reason}")
     identity = native.identity.key
-    assignments = native_server_login.smart_id_assignments(identity)
+    # aMule #3084 restored progression past a rejected automatic login.
+    # Witness both zero cases without changing either client's retry budget.
+    assignments = native_server_login.smart_id_assignments(identity, pending_zero=True)
     root = paths.source_artifacts_dir / NATIVE_SMART_ID
     share = root / "share" / "smart-id-offer.bin"
     sha256 = write_fixture_file(share, 4097)
@@ -4077,6 +4528,8 @@ def observe_native_smart_id(
     evidence = {
         "schema": "emulebb.native-smart-id/1",
         "nativeOracle": native.as_report(),
+        "pendingZero": True,
+        "establishedZero": True,
         "executableSha256": file_sha256(native.executable),
         "sourceBuildReceiptVerified": identity == "amule" and native.build_receipt is not None,
         "bindAddress": bind_address,
@@ -4086,14 +4539,14 @@ def observe_native_smart_id(
         "cleanup": cleanup,
     }
     results["nativeSmartId"] = evidence
+    amule_resets: list[tuple[str, int]] | None = [] if identity == "amule" else None
     with ExitStack() as owned:
         listeners, entries = [], []
-        for index, assigned_id in enumerate(assignments):
+        for index in range(len(assignments)):
             port = choose_server_port_block(bind_address, used)
             listeners.append(owned.enter_context(socket.create_server((bind_address, port))))
-            name = "high" if assigned_id is None else "zero" if assigned_id == 0 else f"low-{assigned_id}"
             entries.append({
-                "address": bind_address, "port": port, "name": f"smart-id-{index + 1}-{name}",
+                "address": bind_address, "port": port, "name": f"smart-id-{index + 1}",
                 "priority": SERVER_PRIORITY_NORMAL,
             })
         server_met = config_dir / "server.met"
@@ -4106,8 +4559,15 @@ def observe_native_smart_id(
         native_server_login.observe_smart_id_assignments(
             listeners, identity=identity, expected_user_hash=expected_user_hash,
             expected_shared_hash=bytes.fromhex(ed2k_hash), expected_shared_size=size,
+            pending_zero=True, check_established=True, follow_native_order=True,
             timeout_seconds=args.server_connect_timeout_seconds, transcript=transcript,
+            amule_resets=amule_resets,
         )
+    if amule_resets is not None:
+        native_server_login.confirm_amule_resets(config_dir / "logfile", amule_resets)
+        evidence["confirmedResets"] = [
+            {"serverEndpoint": endpoint, "assignedId": assigned_id} for endpoint, assigned_id in amule_resets
+        ]
 
 
 def observe_amule_publisher(
@@ -4393,6 +4853,7 @@ def main(argv: list[str] | None = None) -> int:
     test_high_id_address: str | None = None
     native_sx2_callback = args.transfer_scenario == NATIVE_SX2_CALLBACK
     native_sx2_capture: native_windows_network.ManagedDumpcapCapture | None = None
+    grant_capture: native_windows_network.ManagedDumpcapCapture | None = None
     native_target_bind_address = ""
     verify_amule_browse = args.verify_peer_browse and args.client2_identity == "amule"
     # The baseline checks both directions. Each scale input selects its publisher.
@@ -4407,6 +4868,13 @@ def main(argv: list[str] | None = None) -> int:
     current_phase = "initializing"
 
     try:
+        if args.transfer_scenario == NATIVE_PEER_LISTENER:
+            from emule_test_harness import native_peer_listener
+
+            current_phase = "native_peer_listener"
+            native_peer_listener.observe(sys.modules[__name__], paths, args, profile_seed_dir, report["checks"])
+            report["status"] = "passed"
+            return 0
         if args.transfer_scenario == NATIVE_SMART_ID:
             current_phase = "native_smart_id"
             test_high_id_pool, test_high_id_address, _ = provision_windows_high_id_address(amule_source_link=True)
@@ -4433,7 +4901,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not amule_availability.available:
                 raise RuntimeError(f"Could not verify the aMule reference client: {amule_availability.reason}")
-        if args.transfer_scenario == RELAYED_REASK or verify_amule_browse or native_sx2_callback:
+        use_test_net_2 = (
+            verify_amule_browse or native_sx2_callback or args.verify_native_identity
+            or args.verify_queued_grant or args.verify_duplicate_blocks
+        )
+        if args.transfer_scenario == RELAYED_REASK or use_test_net_2:
             if args.p2p_bind_interface_name or args.p2p_bind_interface_address:
                 raise ValueError(
                     "This scenario owns its deterministic HighID address; "
@@ -4445,7 +4917,7 @@ def main(argv: list[str] | None = None) -> int:
                 test_high_id_address,
                 windows_route_address,
             ) = provision_windows_high_id_address(
-                amule_source_link=verify_amule_browse or native_sx2_callback,
+                amule_source_link=use_test_net_2,
             )
             p2p_address = test_high_id_address
             if native_sx2_callback:
@@ -4456,7 +4928,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         ports = choose_distinct_ports(
             args.lan_bind_addr,
-            include_search_publisher=args.transfer_scenario in SERVER_SEARCH_VARIANTS,
+            include_search_publisher=args.transfer_scenario in SERVER_SEARCH_VARIANTS or args.verify_search_phrases,
             include_source_publisher=args.transfer_scenario == SERVER_TCP_SOURCE,
             include_callback_requester=args.transfer_scenario
             in {SERVER_CALLBACK_REPLY, DIRECT_CALLBACK, BUDDY_CALLBACK},
@@ -4465,6 +4937,8 @@ def main(argv: list[str] | None = None) -> int:
             include_metadata_target=args.transfer_scenario == SERVER_UDP_METADATA,
             include_udp_source_target=udp_source_request_version is not None,
         )
+        if args.verify_native_identity:
+            select_shared_identity_port(ports, p2p_address)
         report["network"] = {
             "p2p_bind_interface_name": args.p2p_bind_interface_name,
             "p2p_bind_interface_address": p2p_address,
@@ -4476,7 +4950,7 @@ def main(argv: list[str] | None = None) -> int:
                 "mode": "upstream-server-identity-probe",
                 "address": test_high_id_address,
                 "interfaceAddress": windows_route_address,
-                "candidateNetwork": RELAYED_REASK_HIGH_ID_NETWORK,
+                "candidateNetwork": test_high_id_pool.candidate_network,
                 "ephemeral": True,
             }
 
@@ -4542,14 +5016,19 @@ def main(argv: list[str] | None = None) -> int:
             windows_client_address=server_connect_address,
             repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
-            allow_historical=args.client2_identity == "stock_emule",
+            allow_historical=historical_server_allowed(args),
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
-                else not native_sx2_callback
+                else not (native_sx2_callback or args.verify_queued_grant or args.verify_delayed_offers)
             ),
-            offerfiles_v1=args.verify_offerfiles_v1_stock_fallback,
-            soft_limit_files=LEGACY_OFFER_SOFT_LIMIT if args.verify_legacy_offer_budget else 5_000,
+            offerfiles_v1=args.verify_offerfiles_v1_stock_fallback or args.verify_delayed_offers,
+            offerfiles_batch_max=legacy_offer_evidence.LATE_BATCH if args.verify_delayed_offers else None,
+            hard_limit_files=5000 if args.verify_delayed_offers else 200_000,
+            soft_limit_files=(
+                1000 if args.verify_delayed_offers else 0 if args.verify_unlimited_offers
+                else LEGACY_OFFER_SOFT_LIMIT if args.verify_legacy_offer_budget else 5_000
+            ),
             server_udp=(
                 protocol_case.server_udp if protocol_case is not None else True
             ),
@@ -4778,7 +5257,7 @@ def main(argv: list[str] | None = None) -> int:
                 "stats": metadata_server_control.stats(),
             }
 
-        if args.transfer_scenario in SERVER_SEARCH_VARIANTS:
+        if args.transfer_scenario in SERVER_SEARCH_VARIANTS or args.verify_search_phrases:
             current_phase = "publish_server_search_fixture"
             server_search_publisher = ed2k_wire.Ed2kWireClient(
                 server_address,
@@ -4791,6 +5270,11 @@ def main(argv: list[str] | None = None) -> int:
                 tcp_port=ports["search_publisher_tcp"],
                 nickname=SERVER_SEARCH_PUBLISHER_NICK,
             )
+        if args.verify_search_phrases:
+            report["phrase_search_files"] = publish_phrase_search_files(
+                server_search_publisher, file_observer, args.server_publish_timeout_seconds,
+            )
+        if args.transfer_scenario in SERVER_SEARCH_VARIANTS:
             server_search_publisher.offer_file(
                 file_hash=SERVER_SEARCH_FILE_HASH,
                 name=SERVER_SEARCH_FILE_NAME,
@@ -4935,18 +5419,18 @@ def main(argv: list[str] | None = None) -> int:
 
         rust_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
         output_root = get_workspace_output_root()
-        runtime_identity = None
-        if rust_repo == resolve_manifest_repo(paths.workspace_root, "emulebb_rust"):
-            rust_exe = converged_live_wire.resolve_rust_diagnostics_exe(output_root)
-        else:
-            runtime_identity = rust_client.verified_runtime_stage(rust_repo, output_root, diagnostics=True)
-            rust_exe = Path(runtime_identity["executable"])
+        rust_exe, runtime_identity = rust_client.resolve_diagnostics_executable(rust_repo, output_root)
         rust_profile = paths.source_artifacts_dir / "profiles" / CLIENT01.profile_id
         rust_incoming = rust_profile / "incoming"
         rust_incoming.mkdir(parents=True, exist_ok=True)
         rust_output = paths.source_artifacts_dir / "rust-client.out"
         rust_diagnostics_dir = paths.source_artifacts_dir / "diagnostics" / "rust"
-        rust_diagnostics_env = rust_diagnostics_child_env(rust_diagnostics_dir)
+        rust_diagnostics_env = rust_diagnostics_child_env(
+            rust_diagnostics_dir,
+            full_transfer=(
+                args.client2_identity == "mfc_oracle" and args.fixture_size_bytes >= DEFAULT_FIXTURE_SIZE_BYTES
+            ),
+        )
         rust_server_entry = (
             ed2k_protocol_cases.rust_server_entry(
                 protocol_case,
@@ -4968,13 +5452,19 @@ def main(argv: list[str] | None = None) -> int:
                     "name": SERVER_METADATA_SEED_NAME,
                     "description": "seed metadata before OP_SERVERIDENT",
                 }
+        client_server = f"{server_address}:{ports['ed2k_tcp']}"
+        if args.verify_delayed_offers:
+            used = set(ports.values()) | {ports["ed2k_tcp"] + offset for offset in (8, 12, 14)}
+            ports["delayed_ident_tcp"] = choose_server_port_block(p2p_address, used)
+            client_server = f"{p2p_address}:{ports['delayed_ident_tcp']}"
         rust_client.write_rust_profile(
             rust_profile,
             rust_repo=rust_repo,
             rest_addr=args.lan_bind_addr,
             rest_port=ports['client1_rest'],
             api_key=args.api_key,
-            server_endpoint=f"{server_address}:{ports['ed2k_tcp']}",
+            server_endpoint=client_server,
+            replace_servers=args.verify_delayed_offers,
             server_entry=rust_server_entry,
             local_only_discovery=True,
             local_kad_seed=rust_isolated_kad_seed,
@@ -4988,13 +5478,17 @@ def main(argv: list[str] | None = None) -> int:
                 'network.p2p.udpPort': ports['client1_udp'],
                 'security.obfuscationEnabled': (
                     protocol_case.client_crypt_supported if protocol_case is not None
-                    else not (native_sx2_callback or args.verify_download_slot_recycle)
+                    else not (native_sx2_callback or args.verify_download_slot_recycle or args.verify_queued_grant
+                              or args.verify_delayed_offers)
                 ),
                 'network.servers.acceptServerListUpdates': args.transfer_scenario == SERVER_TCP_METADATA,
                 'network.connections.connectTimeoutSeconds': 10,
                 'network.servers.reconnectIntervalSeconds': 60,
                 **({'network.peerBrowsing.autoBrowseEnabled': True}
                    if args.verify_automatic_peer_browse else {}),
+                **({'transfers.uploadLimitBytesPerSecond': 262_144} if args.verify_native_identity else {}),
+                # Observe the admitted server route before the 10 MiB delivery retires.
+                **({'transfers.downloadLimitBytesPerSecond': 1_048_576} if native_sx2_callback else {}),
                 **({'transfers.uploadLimitBytesPerSecond': 65_536 if verify_amule_browse else 262_144,
                     'transfers.upload.sharedFilesVisibility': 'everyone'}
                    if args.verify_peer_browse else {}),
@@ -5040,6 +5534,58 @@ def main(argv: list[str] | None = None) -> int:
             )
         if rust_server_entry is not None:
             report["checks"]["rust_server_entry"] = rust_server_entry
+
+        publisher_profile = {
+            "client_key": CLIENT01.key,
+            "nick": rust_nickname,
+            "profile_dir": str(rust_profile),
+            "app_exe": str(rust_exe),
+            "app_sha256": file_sha256(rust_exe),
+            "source_repo": str(rust_repo),
+            "source_revision": (runtime_identity["source"]["revision"]
+                                if runtime_identity else git_head_revision(rust_repo)),
+            **({"runtime_stage_receipt": runtime_identity["receipt"]} if runtime_identity else {}),
+            "settings": str(rust_profile / rust_client.RUST_PROFILE_SETTINGS_FILE),
+            "metadata": str(rust_profile / rust_client.RUST_PROFILE_METADATA_FILE),
+            "diagnostics_dir": str(rust_diagnostics_dir),
+        }
+
+        def launch_publisher() -> str:
+            nonlocal client1_process
+            client1_process = rust_client.start_rust_client_executable(
+                rust_exe,
+                rust_profile,
+                rust_output,
+                env=rust_diagnostics_env,
+            )
+            base_url = f"http://{args.lan_bind_addr}:{ports['client1_rest']}"
+            report["checks"]["client1_rest_ready"] = rust_local_ed2k.wait_for_rest_ready(
+                base_url,
+                client1_process,
+                rust_output,
+                args.api_key,
+                args.rest_ready_timeout_seconds,
+            )
+            return base_url
+
+        if args.verify_delayed_offers:
+            # Only the Rust publisher and a stock-wire search observer participate.
+            report["profiles"] = {CLIENT01.profile_id: publisher_profile}
+            current_phase = "prepare_delayed_offers"
+            base_url = launch_publisher()
+            prepare_legacy_offer_catalog(
+                paths.source_artifacts_dir / "delayed-offer-library", base_url, args.api_key,
+                args.server_publish_timeout_seconds, count=legacy_offer_evidence.LATE_FILES,
+            )
+            current_phase = "observe_delayed_offers"
+            evidence = report["checks"]["delayed_offers"] = {}
+            legacy_offer_evidence.observe_delayed_offers(
+                evidence=evidence, server_control=server_control, server=(server_address, ports["ed2k_tcp"]),
+                listen=(p2p_address, ports["delayed_ident_tcp"]), publisher_port=ports["client1_tcp"],
+                nickname=rust_nickname, base_url=base_url, api_key=args.api_key,
+            )
+            report["status"] = "passed"
+            return 0
         if args.client2_identity == "amule":
             client2 = prepare_amule_profile(
                 paths.source_artifacts_dir, client2_identity.profile_id
@@ -5083,7 +5629,10 @@ def main(argv: list[str] | None = None) -> int:
             # For the requester proof, reproduce the server-verified HighID
             # route instead of relying on Windows to select the managed alias.
             amule_bind_address = (
-                p2p_address if verify_amule_browse and verify_reverse_browse else native_target_bind_address
+                p2p_address if args.verify_native_identity or args.verify_queued_grant or (
+                    verify_amule_browse and verify_reverse_browse
+                )
+                else native_target_bind_address
             )
             amule_client.configure_profile(
                 config_dir=Path(client2["config_dir"]),
@@ -5100,9 +5649,10 @@ def main(argv: list[str] | None = None) -> int:
                 create_sparse_files=not (args.verify_native_large_file_status or args.verify_native_partial_threshold),
                 flush_partial_fixture=args.verify_native_partial_threshold,
                 bind_address=amule_bind_address,
+                queued_upload=args.verify_queued_grant,
             )
         else:
-            fixture_crypt_override = False if args.verify_download_slot_recycle else None
+            fixture_crypt_override = False if args.verify_download_slot_recycle or args.verify_queued_grant else None
             configure_client_profile(
                 config_dir=Path(client2["config_dir"]),
                 app_exe=client2_app_exe,
@@ -5145,6 +5695,11 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 add_servers_from_server=(args.transfer_scenario == SERVER_TCP_METADATA),
             )
+            if args.verify_queued_grant:
+                live_common.apply_emule_preferences(
+                    Path(client2["config_dir"]),
+                    (("UploadCapacityNew", "4"), ("MaxUpload", "4"), ("USSEnabled", "0")),
+                )
             if args.verify_peer_browse:
                 live_common.apply_emule_preferences(
                     Path(client2["config_dir"]), (("SeeShare", "0"), ("MaxUpload", "1024")),
@@ -5281,20 +5836,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         report["profiles"] = {
-            CLIENT01.profile_id: {
-                "client_key": CLIENT01.key,
-                "nick": rust_nickname,
-                "profile_dir": str(rust_profile),
-                "app_exe": str(rust_exe),
-                "app_sha256": file_sha256(rust_exe),
-                "source_repo": str(rust_repo),
-                "source_revision": (runtime_identity["source"]["revision"]
-                                    if runtime_identity else git_head_revision(rust_repo)),
-                **({"runtime_stage_receipt": runtime_identity["receipt"]} if runtime_identity else {}),
-                "settings": str(rust_profile / rust_client.RUST_PROFILE_SETTINGS_FILE),
-                "metadata": str(rust_profile / rust_client.RUST_PROFILE_METADATA_FILE),
-                "diagnostics_dir": str(rust_diagnostics_dir),
-            },
+            CLIENT01.profile_id: publisher_profile,
             client2_identity.profile_id: {
                 "client_key": client2_identity.key,
                 "nick": client2_identity.nick,
@@ -5584,26 +6126,28 @@ def main(argv: list[str] | None = None) -> int:
             ]
 
         current_phase = "launch_client1"
-        client1_process = rust_client.start_rust_client_executable(
-            rust_exe,
-            rust_profile,
-            rust_output,
-            env=rust_diagnostics_env,
-        )
-        base_url = f"http://{args.lan_bind_addr}:{ports['client1_rest']}"
-        report["checks"]["client1_rest_ready"] = rust_local_ed2k.wait_for_rest_ready(
-            base_url,
-            client1_process,
-            rust_output,
-            args.api_key,
-            args.rest_ready_timeout_seconds,
-        )
-        if args.verify_legacy_offer_budget:
+        base_url = launch_publisher()
+        if args.verify_legacy_offer_budget or args.verify_unlimited_offers:
             current_phase = "prepare_legacy_offer_catalog"
             prepare_legacy_offer_catalog(
                 paths.source_artifacts_dir / "legacy-offer-library", base_url,
                 args.api_key, args.server_publish_timeout_seconds,
+                count=UNLIMITED_OFFER_CATALOG_COUNT if args.verify_unlimited_offers else LEGACY_OFFER_CATALOG_COUNT,
+                names=legacy_offer_evidence.OFFER_TYPE_NAMES if args.verify_unlimited_offers else (),
             )
+        if args.verify_unlimited_offers:
+            from emule_test_harness.rust_rest_contract import iter_library_files
+
+            catalog = {
+                row["hash"] for row in iter_library_files(
+                    lambda path: rust_local_ed2k.request_json(base_url, "GET", "/api/v1" + path, args.api_key),
+                    view="shared",
+                )
+            }
+            if len(catalog) != UNLIMITED_OFFER_CATALOG_COUNT or rust_local_ed2k.request_json(
+                base_url, "GET", "/api/v1/status", args.api_key,
+            )["stats"]["ed2kConnected"] is not False:
+                raise RuntimeError("Expected 201 distinct offline shares before server login")
         current_phase = "client1_server_connect"
         report["checks"]["client1_server_connect"] = rust_local_ed2k.request_json(
             base_url,
@@ -5618,6 +6162,34 @@ def main(argv: list[str] | None = None) -> int:
                 args.server_connect_timeout_seconds,
             )
         )
+        if args.verify_native_identity:
+            report["checks"]["shared_peer"] = rust_local_ed2k.shared_port_evidence(
+                report["checks"]["client1_ed2k_connected"], p2p_address, ports["client1_tcp"],
+            )
+        if args.verify_search_phrases:
+            current_phase = "observe_phrase_searches"
+            report["checks"]["phrase_searches"] = []
+            observe_phrase_searches(
+                base_url, args.api_key, report["phrase_search_files"], args.server_publish_timeout_seconds,
+                report["checks"]["phrase_searches"],
+            )
+            capture = converged_live_wire.load_current_diag_capture(
+                rust_diagnostics_dir, side="rust", process_id=client1_process.pid, allow_incomplete_active_tail=True,
+            )
+            endpoint = f"{file_observer.host}:{file_observer.port}"
+            report["checks"]["result_type_tags"] = legacy_offer_evidence.result_type_tags([
+                p for p in ed2k_tcp_packet_views(capture.records)
+                if p["flow"] == "server" and p["remote_addr"] == endpoint
+            ])
+        if args.verify_unlimited_offers:
+            current_phase = "observe_unlimited_offers"
+            report["checks"]["unlimited_offers"] = {}
+            observe_unlimited_offers(
+                evidence=report["checks"]["unlimited_offers"], catalog=catalog, base_url=base_url,
+                api_key=args.api_key, server_control=server_control, file_observer=file_observer,
+                diagnostics_dir=rust_diagnostics_dir, process_id=client1_process.pid,
+                timeout_seconds=args.server_publish_timeout_seconds,
+            )
         if args.verify_legacy_offer_budget:
             current_phase = "observe_legacy_offer_budget"
             report["checks"]["legacy_offer_budget"] = observe_legacy_offer_budget(
@@ -6587,6 +7159,22 @@ def main(argv: list[str] | None = None) -> int:
                 "targetId": target_id, "serverIndexMissing": True, "peerFrames": receipt,
             }
             current_phase = "complete_native_sx2_callback_transfer"
+        elif args.verify_queued_grant:
+            current_phase = "native_queued_grant"
+            assigned = report["checks"]["client_id_classes"]["clients"]
+            if any(assigned[side]["high_id"] is not True for side in ("client1", "client2")):
+                raise RuntimeError("Native queue test requires two verified HighID clients")
+            holder_ips = test_high_id_pool.acquire(2, probe_lan=False)
+            grant_capture = native_queued_grant.start_capture(paths.source_artifacts_dir, p2p_address, ports)
+            grant = report["checks"]["native_queued_grant"] = {}
+            admission = native_queued_grant.queue_and_reask(
+                grant, holder_ips=holder_ips, host=p2p_address, ports=ports,
+                file_hash=transfer_hash, fixture=fixture_file,
+                add=lambda: add_download(base_url, args.api_key, direct_source_link, transfer_hash),
+                log_dir=rust_diagnostics_dir, process=client1_process,
+                base_url=base_url, api_key=args.api_key,
+            )
+            current_phase = "complete_native_queued_grant"
         else:
             intent = "stopped" if args.verify_disconnected_peer_browse else "started"
             admission = add_download(base_url, args.api_key, direct_source_link, transfer_hash, intent=intent)
@@ -6632,6 +7220,26 @@ def main(argv: list[str] | None = None) -> int:
                     start_stopped_download(base_url, args.api_key, download_id)
                 )
             current_phase = "complete_transfer"
+        observe_transfer = None
+        if native_sx2_callback:
+            source = report["checks"]["native_sx2_source"] = {"reads": 0}
+
+            def read_sx2():
+                return rust_local_ed2k.callback_source(
+                    base_url, args.api_key, download_id, target_user_hash, existing=source.get("id"),
+                    server=(server_address, ports["ed2k_tcp"]), seed=(seed_host, seed_port),
+                )
+
+            def observe_transfer():
+                row = rust_local_ed2k.download_detail(base_url, args.api_key, download_id, expected_hash=transfer_hash)
+                source["reads"] += 1
+                current = read_sx2()
+                if current is not None:
+                    source["id"] = current["id"]
+                    if current["connectionRoute"] == "serverCallback" and row["state"] == "downloading":
+                        source["active"] = current
+                return row
+
         report["checks"]["client1_transfer_completed_file"] = (
             rust_local_ed2k.wait_for_download_completed(
                 base_url,
@@ -6643,6 +7251,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_delivery_path=rust_incoming / fixture_file.name,
                 timeout_seconds=min(args.transfer_completion_timeout_seconds, 180.0)
                 if native_sx2_callback else args.transfer_completion_timeout_seconds,
+                request_detail=observe_transfer,
             )
         )
         if native_sx2_callback:
@@ -6651,6 +7260,7 @@ def main(argv: list[str] | None = None) -> int:
                 rust_diagnostics_dir,
                 process_id=client1_process.pid,
                 server=f"{server_address}:{ports['ed2k_tcp']}",
+                seed=f"{seed_host}:{seed_port}", target_port=ports["client2_tcp"],
                 target_id=target_id,
                 target_hash=target_user_hash,
                 file_hash=bytes.fromhex(transfer_hash),
@@ -6660,6 +7270,22 @@ def main(argv: list[str] | None = None) -> int:
                 network_capture.output_path, server=f"{server_address}:{ports['ed2k_tcp']}",
                 target_hash=target_user_hash, target_id=target_id,
                 requester=(p2p_address, ports["client1_tcp"]),
+            )
+            if "active" not in source:
+                raise RuntimeError(f"No active server callback in {source['reads']} download observations")
+
+            def retired():
+                current = read_sx2()
+                return current if current and current["connectionRoute"] == "idle" else None
+
+            source["released"] = rust_local_ed2k.wait_for(
+                retired, timeout_seconds=15, interval_seconds=0.25, retry_exceptions=(),
+                description="same LowID from source exchange after callback retirement",
+            )
+        if args.verify_queued_grant:
+            current_phase = "verify_queued_grant"
+            native_queued_grant.verify_capture(
+                grant, grant_capture.stop().output_path, host=p2p_address, ports=ports, file_hash=transfer_hash,
             )
         if args.verify_source_lifecycle:
             report["source_lifecycle"]["completed"] = report["checks"][
@@ -6671,6 +7297,19 @@ def main(argv: list[str] | None = None) -> int:
                 rust_diagnostics_dir, process_id=client1_process.pid,
                 peer=f"{p2p_address}:{ports['client2_tcp']}", file_hash=transfer_hash,
             )
+        if args.verify_native_identity:
+            current_phase = "native_secure_identity"
+            assigned = report["checks"]["client_id_classes"]["clients"]
+            evidence = report["checks"]["native_secure_identity"] = {
+                "rustHighId": assigned["client1"]["high_id"], "nativeHighId": assigned["client2"]["high_id"],
+            }
+            observe_native_identity(
+                args=args, paths=paths, diagnostics=rust_diagnostics_dir, process_id=client1_process.pid,
+                base_url=base_url, p2p_address=p2p_address, ports=ports, client=client2,
+                app=client2_app, control=client2_control_exe, initial_hash=transfer_hash, report=evidence,
+            )
+            from emule_test_harness import secident_audit
+            secident_audit.verify_identity_result(evidence, report["checks"])
         reverse_browse = None
         if verify_reverse_browse:
             current_phase = "publish_rust_reverse_browse_fixture"
@@ -6810,6 +7449,15 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     witnesses[identity] = witness
                 report["checks"]["native_download_slot_recycle"] = witnesses
+        if args.verify_duplicate_blocks:
+            current_phase = "duplicate_block_uploads"
+            (address,) = test_high_id_pool.acquire(1, probe_lan=False)
+            observations = report["checks"]["duplicateBlockUploads"] = {}
+            for client, port in (("rust", ports["client1_tcp"]), ("mfc", ports["client2_tcp"])):
+                current_phase = f"duplicate_block_uploads_{client}"
+                observations[client] = duplicate_block_evidence.observe(
+                    host=p2p_address, port=port, source=address, file_hash=transfer_hash, fixture=fixture_file,
+                )
         final_transfer = rest_smoke.http_request(
             base_url, f"/api/v1/downloads/{download_id}", api_key=args.api_key
         )
@@ -6863,6 +7511,7 @@ def main(argv: list[str] | None = None) -> int:
                 rust_process_id=int(client1_process.pid),
                 mfc_diagnostics_dir=Path(client2["log_dir"]),
                 mfc_process_id=client2_process_id,
+                verify_duplicate_blocks=args.verify_duplicate_blocks,
             )
             diagnostics["externalAuthorities"] = {
                 "wirePublication": report["checks"]["client2_server_file"],
@@ -6906,6 +7555,11 @@ def main(argv: list[str] | None = None) -> int:
                     client_identity=args.client2_identity,
                 ),
             }
+        if args.verify_native_large_file_status:
+            current_phase = "native_shared_hashsets"
+            report["checks"]["native_shared_hashsets"] = native_large_file_status.observe_shared_hashsets(
+                args.client2_identity, p2p_address, ports["client2_tcp"], transfer_hash, int(link_info["size"]),
+            )
         if args.verify_rust_wire_identity:
             current_phase = "verify_rust_wire_identity"
             version = subprocess.check_output([str(rust_exe), "--version"], text=True, timeout=20).split()
@@ -6922,6 +7576,11 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.verify_rust_wire_identity,
                 build_version=version[1],
             )
+        current_phase = "native_transfer_shutdown"
+        _, code = rust_client.shutdown_via_rest(
+            client1_process, base_url, args.api_key, request_json=rust_local_ed2k.request_json,
+        )
+        report["checks"]["client1_shutdown"] = {"returnCode": code}
         report["status"] = "passed"
         return 0
     except Exception as exc:
@@ -6981,6 +7640,12 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     finally:
         close_results: dict[str, object] = {}
+        if grant_capture is not None and grant_capture.is_running:
+            try:
+                grant_capture.stop()
+                close_results["native_queued_capture"] = {"ok": True}
+            except Exception as exc:
+                close_results["native_queued_capture"] = {"ok": False, "message": str(exc)}
         if native_sx2_capture is not None and native_sx2_capture.is_running:
             try:
                 native_sx2_capture.stop()
@@ -7114,6 +7779,8 @@ def main(argv: list[str] | None = None) -> int:
                 "relayed_reask_high_id_address" if args.transfer_scenario == RELAYED_REASK
                 else "native_sx2_high_id_address" if native_sx2_callback
                 else "native_smart_id_address" if args.transfer_scenario == NATIVE_SMART_ID
+                else "native_identity_high_id_address" if args.verify_native_identity
+                else "native_queued_high_id_address" if args.verify_queued_grant
                 else "amule_browse_high_id_address"
             )
             close_results[cleanup_key] = {

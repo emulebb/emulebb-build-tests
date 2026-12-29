@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import ed2k_server as ed2k_harness, kad_nodes, live_process_monitor, rust_client, rust_ed2k, rust_metadata
+from . import ed2k_server as ed2k_harness, kad_nodes, rust_client, rust_ed2k, rust_metadata
 from .local_kad_peer import LocalKadPeer
 from .rust_rest_contract import settings_patch
 from .vm_guest_profiles import http_json
@@ -87,14 +87,16 @@ def free_lan_port(host: str, used: set[int] | None = None) -> int:
     raise RuntimeError("Could not allocate a free LAN TCP port.")
 
 
-def free_lan_port_with_udp_offset(host: str, used: set[int]) -> int:
-    """Allocates a TCP port whose stock obfuscation UDP offset is also free."""
+def free_lan_port_with_udp_offset(host: str, used: set[int], *, udp_offset: int = 4) -> int:
+    """Probe TCP and UDP together, retaining the stock server offset by default."""
+    if udp_offset not in (0, 4):
+        raise ValueError("Expected a shared peer port or the stock server UDP offset")
 
     last_error: OSError | None = None
     for _ in range(100):
         # Windows often reserves UDP ports adjacent to ephemeral TCP ports.
         port = random.SystemRandom().randrange(20_000, 40_000)
-        udp_port = port + 4
+        udp_port = port + udp_offset
         if port in used or udp_port in used:
             continue
         try:
@@ -109,7 +111,7 @@ def free_lan_port_with_udp_offset(host: str, used: set[int]) -> int:
         used.add(port)
         used.add(udp_port)
         return port
-    raise RuntimeError(f"Could not allocate a free LAN TCP port with UDP offset on {host}: {last_error}")
+    raise RuntimeError(f"Could not allocate a LAN TCP and UDP (+{udp_offset}) pair on {host}: {last_error}")
 
 
 def free_lan_udp_port(host: str, used: set[int]) -> int:
@@ -383,6 +385,8 @@ def write_payload(path: Path, size_bytes: int) -> dict[str, object]:
 
 def open_process_metrics(process: subprocess.Popen, label: str, report_dir: Path, interval_seconds: float) -> dict[str, object]:
     """Creates one mutable process metrics sampler state."""
+    # The WSL peer reuses the port selectors without a Win32 process monitor.
+    from . import live_process_monitor
 
     return {
         "process": process,
@@ -405,6 +409,8 @@ def sample_process_metrics(state: dict[str, object] | None, interval_seconds: fl
     now = time.monotonic()
     if now < float(state["nextSample"]):
         return None
+    from . import live_process_monitor
+
     row = live_process_monitor.sample_process_metrics(
         handle=int(state["handle"]),
         started_monotonic=float(state["started"]),
@@ -427,6 +433,8 @@ def close_process_metrics(state: dict[str, object] | None) -> dict[str, object] 
 
     if state is None:
         return None
+    from . import live_process_monitor
+
     rows = state["rows"]
     assert isinstance(rows, list)
     try:

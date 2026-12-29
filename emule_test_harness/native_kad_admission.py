@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import json
 import socket
+from contextlib import ExitStack
 import struct
 import time
 
@@ -18,6 +19,34 @@ PING = b"\xe4\x60"
 PONG = b"\xe4\x61"
 FIXTURE_VERIFY_KEY = 0x605B47A1
 PING_SAMPLE_SIZE = 12
+
+
+def accept_plain_server_login(
+    owned: ExitStack, listener: socket.socket, *, expect_probe: bool | None,
+) -> tuple[socket.socket, bool]:
+    """Refuse at most one preferred transport probe on this plaintext-only fixture.
+
+    A fresh Rust server gets a preferred attempt even when it has only
+    plaintext UDP metadata. The MFC reference has its own selection policy.
+    Keep both connections on the same listener and leave the login untouched
+    for the caller's full frame and identity checks.
+    """
+    expected_ip = listener.getsockname()[0]
+    for attempt in range(2):
+        stream, peer = listener.accept()
+        owned.enter_context(stream)
+        if peer[0] != expected_ip:
+            raise RuntimeError("Fixture server received a login outside its selected binding")
+        stream.settimeout(10)
+        prefix = stream.recv(1, socket.MSG_PEEK)
+        if prefix == b"\xe3":
+            if not attempt and expect_probe is True:
+                raise RuntimeError("Fresh Rust server skipped its preferred transport probe")
+            return stream, bool(attempt)
+        if not prefix or prefix == b"\xc5" or attempt or expect_probe is False:
+            raise RuntimeError("Expected a plaintext login on the selected fixture transport")
+        stream.close()
+    raise AssertionError("Unreachable server transport state")
 
 
 def _socket(source: str, port: int = 0) -> socket.socket:
@@ -50,6 +79,27 @@ def _pong(sock: socket.socket, timeout: float, *, keyed: bool = False) -> bool:
     return _receive(sock, PONG + struct.pack("<H", port), timeout, keyed=keyed) is not None
 
 
+def _measure_ping(peer: socket.socket) -> int:
+    """Time one connected, port-matched control exchange, including OS scheduling."""
+    started = time.monotonic_ns()
+    peer.send(PING)
+    if not _pong(peer, 2):
+        raise RuntimeError("The client did not return a matching Kad fixture PONG")
+    return time.monotonic_ns() - started
+
+
+def observe_endpoint_ping(source: str, address: str, port: int) -> int:
+    """Require a PONG to the exact witness port from the selected listener."""
+    with _socket(source) as peer:
+        peer.connect((address, port))
+        _measure_ping(peer)
+        return peer.getsockname()[1]
+
+
+def observe_loopback_ping(port: int) -> int:
+    return observe_endpoint_ping("127.0.0.1", "127.0.0.1", port)
+
+
 def observe_tracking(destination: tuple[str, int], tracked_source: str, control_source: str) -> dict:
     """Exercise admission from one alias and preserve a second alias as a control."""
     if tracked_source == control_source or any(
@@ -60,19 +110,26 @@ def observe_tracking(destination: tuple[str, int], tracked_source: str, control_
     with _socket(tracked_source) as tracked, _socket(control_source) as control:
         for peer in (tracked, control):
             peer.connect(destination)
-            peer.send(PING)
-            if not _pong(peer, 2):
-                raise RuntimeError("The client did not answer an initial Kad fixture ping")
+        before = _measure_ping(tracked)
+        control_before = _measure_ping(control)
         for _ in range(PING_SAMPLE_SIZE):
             tracked.send(PING)
         replies = 0
         deadline = time.monotonic() + 1
         while (remaining := deadline - time.monotonic()) > 0 and _pong(tracked, remaining):
             replies += 1
-        control.send(PING)
-        if replies == PING_SAMPLE_SIZE or not _pong(control, 2):
-            raise RuntimeError("Kad tracking did not limit the fixture peer while retaining the control")
-    return {"trackedPings": PING_SAMPLE_SIZE, "trackedReplies": replies, "controlStillAccepted": True}
+        control_after = _measure_ping(control)
+        if replies >= PING_SAMPLE_SIZE:
+            raise RuntimeError("Kad tracking did not limit the fixture peer")
+        # An unverified burst exhausts only its family budget on Rust.
+        # Observe the same independent request on the comparison client.
+        tracked.send(BOOTSTRAP_REQUEST)
+        other = _receive(tracked, BOOTSTRAP_RESPONSE, 2)
+    return {
+        "trackedPings": PING_SAMPLE_SIZE, "trackedReplies": replies, "controlStillAccepted": True,
+        "bootstrapAfterBurst": other is not None and len(other) >= 23,
+        "pingRoundTripNs": {"tracked": before, "controlBefore": control_before, "controlAfter": control_after},
+    }
 
 
 def observe_port_admission(destination: tuple[str, int], source: str) -> dict:

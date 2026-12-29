@@ -7,6 +7,9 @@ from zipfile import ZipFile
 
 import pytest
 
+from emule_test_harness import vm_lab_inventory as lab
+from emule_test_harness import windows_x86_replay_media as media
+
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, VOLUME_ROOT_ENV, mechanical_volume_lease
 from emule_test_harness.vm_lab_inventory import INVENTORY, SCHEMA
 from emule_test_harness.windows_x86_replay_media import GUEST_TOOLS, _verify_executable, _verify_package_origin
@@ -136,6 +139,73 @@ def test_local_placement_rejects_an_unregistered_volume_without_writing(tmp_path
     assert not run.exists()
 
 
+def test_local_placement_uses_the_assigned_disk_without_changing_default(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[2] / "scripts/qualify-windows-x86-nightly.py"
+    preview = runpy.run_path(str(script))["local_placement"]
+    workspace = tmp_path / "workspace"
+    default, assigned = tmp_path / "default", tmp_path / "assigned"
+    default.mkdir()
+    assigned.mkdir()
+    inventory = workspace / INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps({
+        "schema": SCHEMA,
+        "volumes": {p.name: {"root": str(p), "owner": "Lab operator"} for p in (default, assigned)},
+        "workloads": {"windows-x86": "assigned"},
+        "storage": {"environment": {VOLUME_ROOT_ENV: str(default)}, "reservePercent": 10,
+                    "identities": {"assigned": {"mount": "mount", "volumeId": "uid"}}},
+    }), encoding="utf-8")
+    monkeypatch.setitem(preview.__globals__, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setitem(preview.__globals__, "os", SimpleNamespace(name="nt", environ={}))
+    monkeypatch.setattr(lab, "_windows_volume_identity", lambda *a, **kw: ("mount", "uid", 2))
+    monkeypatch.setattr(lab.shutil, "disk_usage", lambda _: SimpleNamespace(total=100, free=25))
+    monkeypatch.setenv(VOLUME_ROOT_ENV, str(default))
+    _, key, volume, run = preview()
+    assert key == "assigned" and volume == assigned
+    assert run.parent == assigned / "emulebb-lab/runs"
+    assert not list(default.iterdir()) and not list(assigned.iterdir())
+    monkeypatch.setenv(VOLUME_ROOT_ENV, str(assigned))
+    with pytest.raises(ValueError, match="registered default"):
+        preview()
+
+
+def test_registered_media_checks_assigned_run_and_lease_before_reading(tmp_path, monkeypatch, capsys):
+    workspace, output, volume = tmp_path / "workspace", tmp_path / "output", tmp_path / "volume"
+    inventory = workspace / INVENTORY
+    inventory.parent.mkdir(parents=True)
+    output.mkdir()
+    run = volume / "emulebb-lab/runs/windows-x86-test"
+    run.mkdir(parents=True)
+    inventory.write_text(json.dumps({
+        "schema": SCHEMA, "volumes": {"disk": {"root": str(volume), "owner": "Lab operator"}},
+        "workloads": {"windows-x86": "disk"},
+    }), encoding="utf-8")
+    monkeypatch.setenv(VOLUME_ROOT_ENV, str(output))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(media, "get_required_emule_workspace_root", lambda: workspace)
+    monkeypatch.setattr(media, "get_workspace_output_root", lambda: output)
+
+    def invoke(directory):
+        monkeypatch.setattr("sys.argv", ["media", "--registered-local-run", "--leased-guest-kit",
+            "--package", str(output / "emulebb-rust-v0.1.0-windows-x86.zip"),
+            "--receipt", str(output / "receipt.json"), "--output", str(directory / "replay.iso"),
+            "--guest-inputs", str(volume / LEASE_NAME / "guest-inputs"),
+            "--source-sha", "a"*40, "--harness-sha", "b"*40, "--contract-sha256", "c"*64])
+        media.main()
+
+    with pytest.raises(SystemExit):
+        invoke(run)
+    assert "active mechanical volume lease" in capsys.readouterr().err
+    with mechanical_volume_lease(volume):
+        with pytest.raises(SystemExit):
+            invoke(volume)
+        assert "registered Windows x86 run" in capsys.readouterr().err
+        with pytest.raises(FileNotFoundError) as failed:
+            invoke(run)
+        assert Path(failed.value.filename).parent == output
+    assert not list(run.iterdir())
+
+
 @pytest.mark.parametrize("shutdown_confirmed,readback", [(True, 0), (True, 1), (False, 0)])
 @pytest.mark.parametrize("local", [True, False])
 def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, capsys, shutdown_confirmed, readback,
@@ -172,8 +242,8 @@ def test_replay_holds_lease_through_readback_and_cleanup(tmp_path, monkeypatch, 
         if name == "prepare-windows-x86-replay-media.py":
             assert "--leased-guest-kit" in arguments
             assert arguments[arguments.index("--output") + 1] == iso
-            if local:
-                assert kwargs["env"][VOLUME_ROOT_ENV] == str(volume)
+            assert ("--registered-local-run" in arguments) == local
+            assert "env" not in kwargs
             assert (lock_path / "guest-inputs" / "rust.bundle").is_file()
             iso.touch()
         elif name == "run-windows-x86-replay.py":

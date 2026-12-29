@@ -6,13 +6,31 @@ It exercises Rust with stock eMule, eMuleBB MFC, upstream aMule, and a local eD2
 
 The offline stock/MFC import tool can run from this checkout alone with Python
 and an installed Rust executable or Docker image. Start with
-`python scripts/import-emule-profile.py --config import.toml` and the
+`python -B scripts/import-emule-profile.py --config import.toml` and the
 [operator guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-PROFILE-IMPORT/).
 Copy a `manifests/profile-import-*.example.toml` job and edit its paths first.
 It never starts networking or executes payload hashing.
 
 Development and live-test workflows assume the canonical workspace created by
-`python -m emule_workspace materialize` from `repos\emulebb-build`.
+`python -B -m emule_workspace materialize` from `repos\emulebb-build`.
+
+Portable package-helper downloads belong under
+`EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache`. Omit
+`--dependency-cache-root` or supply that exact absolute directory.
+Use executable overrides for existing read-only inputs. A refresh stops
+on unrecognized files, redirected paths or a mismatched archive receipt.
+
+For local VM work, use the Builder-managed Python environment and the
+registered workload volume in the private VM lab inventory. Preview local
+Windows x86 placement with
+`python -B scripts/qualify-windows-x86-nightly.py --plan-placement`.
+The assigned disk can differ from the registered default. Keep the sealed
+base, media, run and lease together on the assigned disk. Put admitted BSD
+media under `emulebb-lab/media/bsd/<target>` and installed bases under
+`emulebb-lab/bases/bsd` on that disk. Hosted runners without the inventory
+use `EMULEBB_MECHANICAL_VOLUME_ROOT`. Never redirect a busy workload by
+changing the environment. Follow the local VM lab placement rules in
+`repos/emulebb-tooling/docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
 
 Minimum expected roots:
 
@@ -84,12 +102,55 @@ Rust live OpenVPN lane:
 - VPN configuration and credentials stay outside the workspace, are mounted
   read-only, and are consumed as Docker secrets. Reports and bounded per-search
   PCAPs go below the operator's external output root.
+- Server, global and Kad searches allow 60, 90 and 120 seconds of inactivity
+  respectively. A search starting to run, a new peak result count or progress
+  through the global server list renews the wait. Reports keep the last 128
+  samples. Each on-tunnel search capture records up to 32,768 packets with
+  up to 2,048 bytes each. Check `packetLimitReached` before interpreting packet
+  counts. The tunnel shutdown check uses a separate sensor.
 - The lane verifies the release executable hash, `tun0` routing, Rust interface
   binding, eD2K/Kad readiness, and server/global/Kad searches. Use
   `--disable-protocol-obfuscation` only for an explicit wire-diagnostics run.
 - For a selected binding, pass one or more `--dns-server IPv4:port` endpoints
   reachable through `tun0`. The runner applies them to the fresh profile and
   verifies the effective settings and kernel route.
+- On Windows, run `scripts/run-rust-vpn-smoke-from-windows.py` from the
+  selected Harness checkout. For a provider that maps both protocols over
+  the tunnel, use `--topology openvpn --shared-port 41662` and the tunnel
+  resolver above. Include the expected executable digest. Keep the VPN
+  profile outside the workspace and choose a separate report directory
+  below the output root. Pass `--skip-complete-transfer` for searches only.
+  With [hide.me manual forwarding](https://hide.me/en/help/how-do-i-activate-dynamic-port-forwarding/),
+  include `--hideme-forwarding` and `--vpn-guard-config`. The tunnel container
+  adds the provider's `@pf` suffix once to the temporary login in private
+  memory. It leaves the mounted profile and secrets unchanged. Missing
+  TCP or UDP grants before or after the outage make this check inconclusive.
+  The report records whether each public route names a next hop and a
+  fixed failure category for unanswered requests, absent gateways and
+  other errors. A route alone gives no evidence of a mapping service.
+  Assess HighID and the two Kad verdicts separately from the leases.
+  For strict completion, supply `--inputs` with one exact approved transfer.
+  For an operator-approved disposable document check, pass `--document-sample`,
+  `--inputs` and `--vpn-guard-config` with `--shared-port`. Apply the
+  configured exit networks to tun0 before startup and verify them again
+  after recovery. Use one Linux PDF up to 20 MiB from an approved search.
+  Only the eD2K identity, size and locally observed digest are available for
+  this sample. Treat the contents as untrusted. Never open the file. The
+  smoke removes its own data volume, including partial bytes, at teardown.
+- Shared listeners use the daemon's PCP/NAT-PMP backend with VPN Guard
+  in Block mode and obfuscation enabled. The gateway may translate the
+  two protocols differently or grant only one. Compare the per-protocol
+  advertisements with the recorded grants, server verdict and independent
+  inbound evidence. A completed search alone does not establish inbound
+  connectivity. Stopping the namespace owner leaves the daemon isolated.
+  The smoke explicitly restarts it to join Docker's new namespace.
+- The plain OpenVPN test namespace rejects management TCP on its tunnel
+  before starting the daemon. The shared-port check verifies that rule
+  again before rejoining. Its control requests bypass configured proxies
+  and refuse redirects. A host sensor checks the test veth from before
+  tunnel shutdown through the denied reconnect and 45 quiet seconds.
+  It excludes only the observed outer OpenVPN flow. Keep all local
+  packet captures and provider reports private.
 - Use `--tunnel-egress-delay-ms` for a bounded `netem` latency experiment after
   readiness; the delay and its installation are recorded in the JSON report.
 - Gluetun and Windows hide.me lanes remain useful topology-specific comparisons,
@@ -194,6 +255,11 @@ External parity references in the multi-client matrix:
 - The harness checks the receipt against the selected upstream revision and
   executable SHA-256 digests before running aMule. Native requester browse also
   checks the GUI executable. Overrides must match the verified build's digests.
+- Current eD2K tests use the official `andrey23127/ed2k-server` default branch.
+  Builder fetches the advertised commit and builds its archive. The harness
+  verifies the staged executable against the receipt and records the upstream
+  revision even when the local checkout is older. Explicit historical server
+  builds are reserved for replay.
 - Use `--require-scenario` for focused runs such as a stock-only transfer.
 | `scripts\rust-shared-library-io.py` | operator-facing Rust I/O characterization | maintained | owned 100k-file SSD fixture with long paths, live watcher lifecycle, restart/no-change proof, and offline 1% mutation |
 | `scripts\rest-cold-start-dump-stress.py` | operator-facing Python diagnostic E2E | maintained | cold-start REST search/download stress with Sysinternals dump evidence |

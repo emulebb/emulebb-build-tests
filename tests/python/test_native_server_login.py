@@ -45,6 +45,12 @@ class ScriptedListener:
         self.stream = ScriptedStream(data)
         self.closed = False
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
     def getsockname(self):
         return self.endpoint
 
@@ -64,10 +70,10 @@ def ready_listener(monkeypatch):
     monkeypatch.setattr(fixture, "select", lambda listeners, *_args: ([listeners[0]], [], []))
 
 
-def observe(identity, listeners, *, user_hash=USER_HASH):
+def observe(identity, listeners, *, user_hash=USER_HASH, follow_native_order=False):
     return fixture.observe_smart_id_assignments(
         listeners, identity=identity, expected_user_hash=user_hash,
-        expected_shared_hash=SHARED_HASH, timeout_seconds=1,
+        expected_shared_hash=SHARED_HASH, timeout_seconds=1, follow_native_order=follow_native_order,
     )
 
 
@@ -84,6 +90,10 @@ def test_smart_id_requires_seed_offer_zero_retries_and_final_offer(identity, low
     assert [row["assignedId"] for row in report] == expected
     assert [row["socketClosedWithoutOffer"] for row in report] == [False, *([True] * len(low_ids)), False]
     assert [row["offerFrameHex"] for row in report] == [OFFER.hex(), *([None] * len(low_ids)), OFFER.hex()]
+    assert report[0]["assignmentOffsetSeconds"] >= 0
+    for previous, following in zip(report[:-1], report[1:], strict=True):
+        end = previous["assignmentOffsetSeconds"] + previous["observationSeconds"]
+        assert following["assignmentOffsetSeconds"] >= end
     for listener, assigned_id, row in zip(listeners, expected, report, strict=True):
         assert listener.closed
         assert row["serverEndpoint"] == f"{listener.endpoint[0]}:{listener.endpoint[1]}"
@@ -122,9 +132,246 @@ def test_smart_id_never_assigns_to_another_client_or_uses_wildcard_endpoints():
     assert all(not listener.closed and not listener.stream.sent for listener in listeners)
 
 
+@pytest.mark.parametrize("change", ["none", "ip", "port", "login", "hash", "id", "opcode", "tags"])
+def test_established_zero_requires_a_matching_callback_on_the_original_identity(monkeypatch, change):
+    host = "127.0.0.1"
+    server = ("127.0.0.1", 42101)
+    expected_hash = USER_HASH if change != "hash" else SHARED_HASH
+    hello = wire.peer_hello_payload(expected_hash, 0 if change == "id" else 2, 4663 if change == "port" else 4662)
+    tail = b"\x7f\x00\x00\x01" + struct.pack("<H", 42102 if change == "login" else server[1])
+    if change == "tags":
+        hello = hello[:23] + struct.pack("<I", 256) + hello[27:]
+    frame = wire.encode_frame(wire.OP_HELLOANSWER if change == "opcode" else wire.OP_HELLO, hello[:-6] + tail)
+    listener = ScriptedListener(9, frame)
+    monkeypatch.setattr(fixture.socket, "create_server", lambda _: listener)
+    stream = ScriptedStream(b"")
+    args = dict(
+        identity="stock_emule", login_ip=host if change != "ip" else "127.0.0.2", endpoint=server,
+        expected_user_hash=USER_HASH, accepted_id=2, tcp_port=4662, deadline=fixture.time.monotonic() + 2,
+    )
+    if change != "none":
+        with pytest.raises(wire.Ed2kWireError, match="Tag vector" if change == "tags" else "post-zero HELLO"):
+            fixture.observe_established_zero(stream, **args)
+        return
+    response = fixture.observe_established_zero(stream, **args)
+    assert listener.closed and response["acceptedId"] == 2 and not response["closedByClient"]
+    zero = wire.encode_frame(wire.OP_IDCHANGE, bytes(8))
+    callback = wire.encode_frame(wire.OP_CALLBACKREQUESTED, b"\x7f\x00\x00\x01" + struct.pack("<H", 42009))
+    assert stream.sent == [zero + callback]
+    assert response["helloFrameHex"] == frame.hex()
+
+
+def test_established_zero_requires_a_clean_disconnect_from_amule():
+    args = dict(
+        identity="amule", login_ip="127.0.0.1", endpoint=("127.0.0.1", 42101),
+        expected_user_hash=USER_HASH, accepted_id=3, tcp_port=4662, deadline=fixture.time.monotonic() + 2,
+    )
+    stream = ScriptedStream(OFFER)
+    response = fixture.observe_established_zero(stream, **args)
+    assert response["closedByClient"] is True
+    assert stream.sent == [wire.encode_frame(wire.OP_IDCHANGE, bytes(8))]
+    with pytest.raises(wire.Ed2kWireError):
+        fixture.observe_established_zero(ScriptedStream(OFFER[:-1]), **args)
+
+
+def test_smart_id_can_isolate_the_ordinary_amule_retry_budget():
+    listeners = [ScriptedListener(i, LOGIN + (OFFER if i in (0, 4) else b"")) for i in range(5)]
+    report = fixture.observe_smart_id_assignments(
+        listeners, identity="amule", expected_user_hash=USER_HASH, expected_shared_hash=SHARED_HASH,
+        timeout_seconds=1, pending_zero=False,
+    )
+    assert [row["assignedId"] for row in report] == [0x0100007F, 1, 2, 3, 4]
+    assert [row["socketClosedWithoutOffer"] for row in report] == [False, True, True, True, False]
+    assert all("established" not in row for row in report)
+
+
+class ResetStream(ScriptedStream):
+    def recv(self, size):
+        if self.data:
+            return super().recv(size)
+        raise ConnectionResetError
+
+
+def test_smart_id_requires_correlated_evidence_for_each_amule_reset(tmp_path):
+    listeners = [ScriptedListener(i, LOGIN) for i in range(5)]
+    for index, listener in enumerate(listeners):
+        listener.stream = ResetStream(LOGIN + (OFFER if index in (0, 4) else b""))
+    resets = []
+    report = fixture.observe_smart_id_assignments(
+        listeners, identity="amule", expected_user_hash=USER_HASH, expected_shared_hash=SHARED_HASH,
+        timeout_seconds=1, amule_resets=resets, check_established=True,
+    )
+    assert report[-1]["established"]["closedByClient"]
+    assert resets == [(f"127.0.0.1:4200{i}", assigned) for i, assigned in enumerate((0, 1, 2, 0), start=1)]
+    log = tmp_path / "logfile"
+    rejected = "rejected our login (no client ID assigned). Disconnecting."
+    lines = [f"Server ({endpoint}) {rejected if assigned == 0 else 'timed out.'}" for endpoint, assigned in resets]
+    log.write_text("\n".join(lines), encoding="utf-8")
+    fixture.confirm_amule_resets(log, resets)
+    for invalid in (lines[:-1], lines + [lines[0]], [line.replace(rejected, "timed out.") for line in lines]):
+        log.write_text("\n".join(invalid), encoding="utf-8")
+        with pytest.raises(wire.Ed2kWireError, match="Unconfirmed"):
+            fixture.confirm_amule_resets(log, resets)
+
+
+@pytest.mark.parametrize("prefix", [b"", OFFER[:2], OFFER[:-1]])
+def test_reset_cannot_hide_truncation_or_replace_clean_eof_by_default(prefix):
+    resets = []
+    with pytest.raises(ConnectionResetError):
+        fixture.receive_frame(
+            ResetStream(prefix), fixture.time.monotonic() + 1, allow_eof=True,
+            on_reset=(lambda: resets.append(True)) if prefix else None,
+        )
+    assert not resets
+
+
+def test_smart_id_follows_serial_logins_after_native_shuffle(monkeypatch):
+    order = [2, 0, 3, 1]
+    listeners = [ScriptedListener(i, LOGIN + (OFFER if i in (2, 1) else b"")) for i in range(4)]
+    selected = iter(order)
+
+    def ready(pending, *_args):
+        assert all(not listener.closed for listener in pending)
+        return [listeners[next(selected)]], [], []
+
+    monkeypatch.setattr(fixture, "select", ready)
+    report = observe("stock_emule", listeners, follow_native_order=True)
+    assert [row["assignedId"] for row in report] == [0x0100007F, 0, 1, 2]
+    assert [row["serverEndpoint"] for row in report] == [f"127.0.0.1:{42000 + i}" for i in order]
+    assert all(listener.closed for listener in listeners)
+
+
+def test_smart_id_rejects_simultaneous_native_logins(monkeypatch):
+    listeners = [ScriptedListener(i, LOGIN) for i in range(4)]
+    monkeypatch.setattr(fixture, "select", lambda *_args: (listeners[:2], [], []))
+    with pytest.raises(wire.Ed2kWireError, match="Unexpected server connection order at Smart ID attempt 1"):
+        observe("stock_emule", listeners, follow_native_order=True)
+    assert all(not listener.closed and not listener.stream.sent for listener in listeners)
+
+
+
 def test_smart_id_rejects_out_of_order_ready_listener(monkeypatch):
     listeners = [ScriptedListener(index, LOGIN) for index in range(4)]
     monkeypatch.setattr(fixture, "select", lambda *_args: ([listeners[1]], [], []))
     with pytest.raises(wire.Ed2kWireError, match="Unexpected server connection order at Smart ID attempt 1"):
         observe("stock_emule", listeners)
     assert all(not listener.closed and not listener.stream.sent for listener in listeners)
+
+
+def _u32(name, value):
+    return struct.pack("<BHBI", wire.TAGTYPE_UINT32, 1, name, value)
+
+
+def _preference_input():
+    network = {
+        "server": "10.0.0.2:24444", "bridge": "10.0.0.1",
+        "subject": "192.0.2.241", "observer": "192.0.2.242",
+    }
+    trailer = bytes([10, 0, 0, 2]) + struct.pack("<H", 24444)
+    subject = (bytes([0x51]) * 16, 0xF10200C0, 41101)
+    observer = (bytes([0x52]) * 16, 0xF20200C0, 41102)
+    callback = (bytes([0x53]) * 16, 72, 41103)
+
+    def login(peer, options, transport, current):
+        flags = 0x119 | (options << 9)
+        raw = wire.encode_login_request(user_hash=peer[0], tcp_port=peer[2],
+                                        nickname="Sample Login", server_flags=flags)
+        flags_offset = len(raw) - 6
+        raw = (raw[:22] + struct.pack("<I", 4) + raw[26:flags_offset]
+               + _u32(0x11, 60) + raw[flags_offset:] + _u32(0xFB, 0x4800))
+        return {"server": network["server"], "transport": transport, "assignedId": peer[1],
+                "matchesProduction": current, "login": raw.hex()}
+
+    def hello(sender, receiver, mode):
+        if mode == "clear-suppressed-by-fixture":
+            return {"mode": mode}
+
+        def packet(identity):
+            tags = ((0xFE, (1 if identity == observer else 3) << 7),)
+            return wire.peer_hello_payload(*identity, numeric_tags=tags)[:-6] + trailer
+        return {"mode": mode, "hello": packet(sender).hex(), "answer": packet(receiver)[1:].hex()}
+
+    def source(peer, options, file):
+        return struct.pack("<16sBIHB16s", bytes([file]) * 16, 1, peer[1], peer[2], options | 0x80, peer[0]).hex()
+
+    controls = {
+        "observer": login(observer, 1, "obfuscated", True),
+        "callback": login(callback, 3, "obfuscated", False),
+    }
+    cases = [("known", 3), ("endpoint-only", 3), ("plaintext-control", 3), ("known", 7), ("endpoint-only", 7)]
+    trials = []
+    for entry, options in cases:
+        transport = "plaintext" if entry == "plaintext-control" else "obfuscated"
+        for masked in (True, False):
+            advertised = 1 if masked else options
+            incoming = "obfuscated"
+            if masked:
+                incoming = "plaintext" if options == 3 else "clear-suppressed-by-fixture"
+            trials.append({
+                "entry": entry, "options": options, "masked": masked,
+                "subject": login(subject, advertised, transport, masked == (transport == "obfuscated")),
+                "outgoing": {"reply": source(observer, 1, 0x71), "peer": hello(subject, observer, "obfuscated")},
+                "incoming": {"reply": source(subject, advertised, 0x31 + len(trials)),
+                             "peer": hello(observer, subject, incoming)},
+                "callback": {"lowId": 72, "peer": hello(callback, subject, "obfuscated"),
+                             "reply": struct.pack("<IHB16s", subject[1], subject[2], advertised, subject[0]).hex()},
+            })
+    return network, controls, trials
+
+
+def test_login_preferences_separate_server_transport_from_peer_directions():
+    proof = fixture.verify_login_preferences(*_preference_input())
+    assert [row["loginFlags"] for row in proof] == [0x319, 0x719] * 3 + [0x319, 0xF19] * 2
+    assert [row["sourceOptionsWithHash"] for row in proof] == [0x81, 0x83] * 3 + [0x81, 0x87] * 2
+    assert [row["callbackOptions"] for row in proof] == [1, 3] * 3 + [1, 7] * 2
+    assert {row["fromSubject"] for row in proof} == {"obfuscated"}
+    assert {row["fromRequestingCallbackPeer"] for row in proof} == {"obfuscated"}
+    assert [row["fromSupportOnlyPeer"] for row in proof[:2]] == ["plaintext", "obfuscated"]
+    assert proof[6]["fromSupportOnlyPeer"] == "clear-suppressed-by-fixture"
+
+
+@pytest.mark.parametrize("field", [
+    "omission", "duplicate", "wrong_transport", "changed_identity", "other_tag", "wrong_production",
+    "source_options", "missing_hash_bit", "wrong_file", "short_callback", "callback_hash", "wrong_low_id",
+    "wrong_hello", "wrong_endpoint", "required_downgrade", "false_suppression", "swapped_directions",
+])
+def test_login_preferences_reject_unpaired_or_misattributed_wire_evidence(field):
+    network, controls, trials = _preference_input()
+    first = trials[0]
+    if field == "omission":
+        trials.pop()
+    elif field == "duplicate":
+        trials[1] = first
+    elif field == "wrong_transport":
+        first["subject"]["transport"] = "plaintext"
+    elif field == "changed_identity":
+        first["subject"]["assignedId"] = controls["observer"]["assignedId"]
+    elif field == "other_tag":
+        first["subject"]["login"] = first["subject"]["login"][:-2] + "01"
+    elif field == "wrong_production":
+        first["subject"]["matchesProduction"] = False
+    elif field == "source_options":
+        reply = first["incoming"]["reply"]
+        first["incoming"]["reply"] = reply[:46] + "83" + reply[48:]
+    elif field == "missing_hash_bit":
+        first["incoming"]["reply"] = first["incoming"]["reply"][:46] + "01"
+    elif field == "wrong_file":
+        first["incoming"]["reply"] = trials[1]["incoming"]["reply"]
+    elif field == "short_callback":
+        first["callback"]["reply"] = first["callback"]["reply"][:12]
+    elif field == "callback_hash":
+        first["callback"]["reply"] = first["callback"]["reply"][:-2] + "ab"
+    elif field == "wrong_low_id":
+        first["callback"]["lowId"] = 73
+    elif field == "wrong_hello":
+        first["incoming"]["peer"]["hello"] = first["callback"]["peer"]["hello"]
+    elif field == "wrong_endpoint":
+        first["outgoing"]["peer"]["answer"] = first["outgoing"]["peer"]["answer"][:-2] + "aa"
+    elif field == "required_downgrade":
+        trials[6]["incoming"]["peer"] = first["incoming"]["peer"]
+    elif field == "false_suppression":
+        trials[6]["incoming"]["peer"]["hello"] = "10"
+    elif field == "swapped_directions":
+        first["outgoing"], first["incoming"] = first["incoming"], first["outgoing"]
+    with pytest.raises(wire.Ed2kWireError):
+        fixture.verify_login_preferences(network, controls, trials)

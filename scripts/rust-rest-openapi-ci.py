@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import re
+import select
 import socket
 import sqlite3
 import struct
@@ -25,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ REPO_ROOT = SCRIPT_PATH.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from emule_test_harness import ed2k_wire, native_kad_admission, native_server_login  # noqa: E402
 from emule_test_harness import rust_client, rust_local_ed2k, rust_metadata, rust_rest_conformance  # noqa: E402
 from emule_test_harness.ed2k_file_observer import Ed2kFilePeerObserver  # noqa: E402
 from emule_test_harness.paths import get_required_emule_workspace_root, get_workspace_output_root  # noqa: E402
@@ -1642,6 +1644,204 @@ class FriendPeerError(RuntimeError):
         super().__init__("Local friend-peer proof failed")
 
 
+def _search_page(term: str, other: str, marker: int, *, more: bool, complete: bool = False) -> bytes:
+    # Both query terms match every filename. A local filter must not mask a
+    # delayed reply being attributed to the wrong session.
+    name = f"{term} {other} {marker}.bin"
+    digest = bytes([marker]) * 16
+    offer = ed2k_wire.encode_offer_file(file_hash=digest, name=name, size=4096)
+    # Replace the complete-file offer sentinel with a neutral search source.
+    tags = offer[26:]
+    if complete:
+        # Supply an independent complete-source count. No availability tag.
+        count, = struct.unpack_from("<I", tags)
+        tags = (struct.pack("<I", count + 1) + tags[4:]
+                + struct.pack("<BHBI", ed2k_wire.TAGTYPE_UINT32, 1, ed2k_wire.FT_COMPLETE_SOURCES, 1))
+    page = offer[:20] + bytes(6) + tags + bytes([more])
+    items = ed2k_wire.decode_search_results(page)
+    if len(items) != 1 or items[0]["hash"] != digest.hex().upper() or items[0]["name"] != name:
+        raise RuntimeError("Invalid server result page in the local search fixture")
+    return ed2k_wire.encode_frame(ed2k_wire.OP_SEARCHRESULT, page)
+
+
+def _empty_final_search_page() -> bytes:
+    """A valid answer has a four-byte zero count and no further page."""
+    return ed2k_wire.encode_frame(ed2k_wire.OP_SEARCHRESULT, bytes(5))
+
+
+def _expect_search_command(stream, deadline, term=None, *, minimum_complete=None):
+    if term is None:
+        expected = (0x21, b"")
+    else:
+        payload = ed2k_wire.encode_search_request(term)
+        if minimum_complete is not None:
+            payload = (bytes([ed2k_wire.SEARCH_PARAM_BOOLEAN, ed2k_wire.SEARCH_BOOL_AND])
+                       + payload + struct.pack("<BIBHB", ed2k_wire.SEARCH_PARAM_NUMERIC32, minimum_complete,
+                                               ed2k_wire.SEARCH_OP_GREATER_EQUAL, 1, ed2k_wire.FT_COMPLETE_SOURCES))
+        expected = (ed2k_wire.OP_SEARCHREQUEST, payload)
+    while True:
+        _, frame = native_server_login.receive_frame(stream, deadline)
+        if frame.opcode in (0x14, ed2k_wire.OP_OFFERFILES):  # server list request or ordinary offer
+            continue
+        if (frame.opcode, frame.payload) != expected:
+            raise RuntimeError(f"Unexpected command during search replacement: {frame.opcode:#x}")
+        return
+
+
+def _expect_search_silence(stream, duration):
+    # Do not consume a partial frame and then treat its timeout as silence.
+    end = time.monotonic() + duration
+    while (left := end - time.monotonic()) > 0 and select.select([stream], [], [], left)[0]:
+        _, frame = native_server_login.receive_frame(stream, end + 1)
+        if frame.opcode not in (0x14, ed2k_wire.OP_OFFERFILES):
+            raise RuntimeError("Unexpected request while waiting for search silence")
+
+
+def _check_search_snapshot(snapshot, *, status, digests, reason=None):
+    if "statusReason" not in snapshot or snapshot["statusReason"] != reason:
+        raise RuntimeError("Search statusReason did not match the server reply sequence")
+    hashes = sorted(item["hash"].lower() for item in snapshot["items"])
+    if snapshot["status"] != status or snapshot["resultCount"] != len(digests) or hashes != sorted(digests):
+        raise RuntimeError("A search did not keep exactly its own results")
+
+
+def prove_search_replacement(*, owned, listener, peer, api_key, remaining, checkpoint):
+    """Prove ownership and completion reasons across searches on one server stream."""
+    base = peer["base"]
+    root = "/api/v1/searches"
+    listener.settimeout(min(10, remaining()))
+    stream, refused = native_kad_admission.accept_plain_server_login(owned, listener, expect_probe=True)
+    native_server_login.send_assignment(
+        stream, time.monotonic() + min(10, remaining()), expected_user_hash=peer["userHash"], flags=0)
+    rust_local_ed2k.wait_for_ed2k_connected(base, api_key, min(10, remaining()))
+
+    def start(term):
+        result = rust_local_ed2k.request_json(base, "POST", root, api_key,
+                                             {"query": term, "method": "server"}, expected_status=201)
+        return result["id"]
+
+    def await_state(session, state, count, *, wait_for_expiry=False):
+        def ready():
+            header = rust_local_ed2k.request_json(base, "GET", f"{root}/{session}", api_key)
+            if header["status"] == state and header["resultCount"] == count:
+                return header
+            if header["status"] not in ("queued", "running") or header["resultCount"] > count:
+                raise RuntimeError("Search reached an unexpected state before its reply")
+            return None
+        # Only the intentionally silent continuation waits out the daemon's
+        # original search deadline. Keep the phase deadline and normal waits.
+        rust_local_ed2k.wait_for(ready, timeout_seconds=remaining() if wait_for_expiry else min(remaining(), 20),
+                                 interval_seconds=0.5 if wait_for_expiry else 0.05,
+                                 description=f"local search {state}", retry_exceptions=())
+
+    expected = {}
+
+    def verify(session, status, markers, *, reason=None):
+        digests = tuple((bytes([value]) * 16).hex() for value in markers)
+        snapshot = rust_local_ed2k.read_search_snapshot(base, api_key, session)
+        _check_search_snapshot(snapshot, status=status, digests=digests, reason=reason)
+        for item in snapshot["items"]:
+            path = f"{root}/{session}/results/{item['id']}/observations?limit=1"
+            page = rust_local_ed2k.request_json(base, "GET", path, api_key)
+            if page["meta"]["hasMore"] or [row["observationCount"] for row in page["data"]] != [1]:
+                raise RuntimeError("Search result did not retain exactly one observation")
+        if int(session) in expected:
+            raise RuntimeError("Search replacement reused a session")
+        expected[int(session)] = (status, reason, digests)
+
+    def drain_then_dispatch(session, term, late_page):
+        # An abandoned page has a one-second grace once the next request
+        # reaches the server driver. Observe actual dispatch, not creation.
+        await_state(session, "running", 0)
+        _expect_search_silence(stream, 0.075)
+        stream.sendall(late_page)
+        _expect_search_command(stream, time.monotonic() + min(remaining(), 10), term)
+
+    # One configured server leaves zero eligible UDP destinations. Automatic
+    # must still send the complete-source constraint to that TCP server.
+    checkpoint("search", "complete-source-coverage", peer["role"])
+    criteria = {"query": "ambercopies", "method": "automatic", "minCompleteSources": 1}
+    auto = rust_local_ed2k.request_json(base, "POST", root, api_key, criteria, expected_status=201)["id"]
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 20), criteria["query"], minimum_complete=1)
+    stream.sendall(_search_page(criteria["query"], "complete", 16, more=False, complete=True))
+    await_state(auto, "completed", 1)
+    verify(auto, "completed", (16,), reason="global-udp-no-destinations")
+    saved = rust_local_ed2k.request_json(base, "GET", f"{root}/{auto}", api_key)
+    if saved["resolvedMethod"] != "global" or saved["criteria"]["minCompleteSources"] != 1:
+        raise RuntimeError("Automatic search lost the server-only complete-source filter")
+
+    # None is a genuine zero-result first reply to A, followed by a paged B.
+    for i, (continuation, more) in enumerate(((True, True), (True, False), (False, True), (False, None))):
+        first, second = f"amberleaf{i}", f"cobaltleaf{i}"
+        marker = 17 + 3 * i
+        checkpoint("search", "first-page", peer["role"])
+        a = start(first)
+        _expect_search_command(stream, time.monotonic() + min(remaining(), 20), first)
+        if continuation:
+            stream.sendall(_search_page(first, second, marker, more=True))
+            _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
+        await_state(a, "running", int(continuation))
+        rust_local_ed2k.request_json(base, "POST", f"{root}/{a}/stop", api_key, expected_status=204)
+        checkpoint("search", "stopped-continuation" if continuation else "stopped-first-page", peer["role"])
+        b = start(second)
+        paged = more is None
+        late_page = _empty_final_search_page() if paged else _search_page(first, second, marker + 1, more=more)
+        drain_then_dispatch(b, second, late_page)
+        stream.sendall(_search_page(first, second, marker + 2, more=paged))
+        if paged:
+            _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
+            await_state(b, "running", 1)
+            stream.sendall(_empty_final_search_page())
+        await_state(b, "completed", 1)
+        checkpoint("search", "result-ownership", peer["role"])
+        verify(a, "stopped", (marker,) if continuation else ())
+        verify(b, "completed", (marker + 2,))
+        _expect_search_silence(stream, 0.075)
+
+    checkpoint("search", "continuation-timeout", peer["role"])
+    first, second = "amberbranch", "cobaltbranch"
+    a = start(first)
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 20), first)
+    stream.sendall(_search_page(first, second, 31, more=True))
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
+    await_state(a, "running", 1)
+    await_state(a, "completed", 1, wait_for_expiry=True)
+
+    checkpoint("search", "late-after-timeout", peer["role"])
+    b = start(second)
+    drain_then_dispatch(b, second, _search_page(first, second, 32, more=True))
+    checkpoint("search", "page-limit", peer["role"])
+    # All six pages advertise more. Only the first five may elicit 0x21.
+    markers = range(33, 39)
+    for marker in markers:
+        stream.sendall(_search_page(first, second, marker, more=True))
+        if marker != markers[-1]:
+            _expect_search_command(stream, time.monotonic() + min(remaining(), 10))
+    await_state(b, "completed", len(markers))
+    _expect_search_silence(stream, 0.075)
+    checkpoint("search", "partial-result-ownership", peer["role"])
+    verify(a, "completed", (31,), reason="server-continuation-timeout")
+    verify(b, "completed", markers, reason="server-page-limit")
+    return expected, refused
+
+
+def check_reopened_searches(connection, expected):
+    """Check each terminal reason, session membership and occurrence count after shutdown."""
+    for session, (status, reason, digests) in expected.items():
+        rows = connection.execute("""
+            SELECT s.status, s.status_reason, s.result_count, r.ed2k_hash, o.observation_count
+              FROM search_sessions s
+              LEFT JOIN search_results r ON r.session_id = s.id
+              LEFT JOIN search_result_observations o
+                ON o.session_id = r.session_id AND o.claim_id = r.claim_id
+             WHERE s.id = ?
+             ORDER BY r.ed2k_hash
+        """, (session,)).fetchall()
+        results = [(status, reason, len(digests), bytes.fromhex(digest), 1) for digest in sorted(digests)]
+        if rows != (results or [(status, reason, 0, None, None)]):
+            raise RuntimeError("A search changed its completion reason or result ownership on disk")
+
+
 def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                           openapi_contract: Path) -> dict[str, object]:
     """Prove six populated peer-control frontdoors using local-only disposable peers."""
@@ -1660,6 +1860,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
     primary = None
     teardown = []
     current: dict[str, Any] = {}
+    search_sockets = ExitStack()
 
     def checkpoint(stage, check, role=None):
         # WHY: only fixed fixture labels enter the retained failure report. The
@@ -1709,11 +1910,25 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     "rest": package._available_unique_port(ports), "tcp": package._available_unique_port(ports),
                     "udp": package._available_unique_port(ports, socket_type=socket.SOCK_DGRAM)}
             peer["base"] = f"http://127.0.0.1:{peer['rest']}"
+            endpoint = unused_server_endpoint
+            if role == "leecher-two":
+                # A single persistent loopback server owns only this peer.
+                # Keep the seeder's unrelated zero-result control unchanged.
+                port = package._available_unique_port(ports, host=REST_ADDR)
+                listener = search_sockets.enter_context(socket.create_server((REST_ADDR, port), backlog=2))
+                endpoint = f"{REST_ADDR}:{port}"
             package._write_profile(profile, rust_repo=rust_repo, incoming=profile / "incoming", rest_port=peer["rest"],
-                                   ed2k_port=peer["tcp"], kad_port=peer["udp"], runtime_server_endpoint=unused_server_endpoint,
+                                   ed2k_port=peer["tcp"], kad_port=peer["udp"], runtime_server_endpoint=endpoint,
                                    p2p_ip=REST_ADDR)
-            peer["userHash"] = hashlib.sha256(f"local-friend-contract-{role}".encode("ascii")).digest()[:16]
-            rust_metadata.seed_local_user_hash(peer["database"], peer["userHash"])
+            seed = hashlib.sha256(f"local-friend-contract-{role}".encode("ascii")).digest()[:16]
+            rust_metadata.seed_local_user_hash(peer["database"], seed)
+            # The profile owner normalizes the two eMule marker bytes. Pin
+            # the stored identity before launch, independently of the login.
+            if role == "leecher-two":
+                with closing(sqlite3.connect(peer["database"].resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                    peer["userHash"], = conn.execute(
+                        "SELECT public_identity FROM local_identities WHERE identity_kind='ed2k-user-hash'"
+                    ).fetchone()
             if role == "seeder":
                 # Start above JSON's exact-integer range before any session exists.
                 # The HTTP contract must preserve these IDs as decimal strings.
@@ -1741,6 +1956,25 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
             poll(f"{role} REST readiness", ready)
             checkpoint("setup", "connect", role)
             request(peer, "POST", "/api/v1/servers/operations/connect")
+            if role == "leecher-two":
+                checkpoint("search", "server-login", role)
+                peer["expectedSearches"], refused = prove_search_replacement(
+                    owned=search_sockets, listener=listener, peer=peer, api_key=package.API_KEY,
+                    remaining=remaining, checkpoint=checkpoint)
+                report["lateSearchPhase"] = {"stopped": 4, "completed": 4, "lateFirstPage": True,
+                                             "emptyFirstReplyThenPagedReplacement": True,
+                                             "lateContinuation": [True, False],
+                                             "refusedPreferredTransport": refused, "persistedAcrossReopen": False}
+                report["completeSourceSearch"] = {
+                    "method": "global", "minCompleteSources": 1, "results": 1,
+                    "statusReason": "global-udp-no-destinations", "persistedAcrossReopen": False,
+                }
+                report["partialSearchPhase"] = {
+                    "completed": 2, "lateContinuationIsolated": True, "observationsPerResult": 1,
+                    "server-continuation-timeout": {"results": 1, "moreRequests": 1},
+                    "server-page-limit": {"results": 6, "moreRequests": 5},
+                    "persistedAcrossReopen": False,
+                }
         seeder = peers[0]
         checkpoint("search", "create", "seeder")
         first_search = request(seeder, "POST", "/api/v1/searches",
@@ -1951,6 +2185,12 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                         triggers = connection.execute(
                             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'harness_friend_failure_%'"
                         ).fetchall()
+                        if "expectedSearches" in peer:
+                            check = "reopen-searches"
+                            check_reopened_searches(connection, peer["expectedSearches"])
+                            report["lateSearchPhase"]["persistedAcrossReopen"] = True
+                            report["partialSearchPhase"]["persistedAcrossReopen"] = True
+                            report["completeSourceSearch"]["persistedAcrossReopen"] = True
                     if integrity != ("ok",) or triggers or (process is not None and process.poll() is None):
                         raise RuntimeError("Local friend fixture teardown or database integrity was incomplete")
                     if "storageSnapshot" in peer:
@@ -1965,6 +2205,10 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                         "friendRows": rows, "reopenedAfterShutdown": True, "integrity": "ok", "faultTriggersRemoved": True})
                 except Exception as error:
                     teardown_failure(peer["role"], check, error)
+        try:
+            search_sockets.close()
+        except OSError as error:
+            teardown_failure("leecher-two", "close-search-sockets", error)
         try:
             write_report(root / "report.json", report)
         except Exception:
@@ -2044,6 +2288,27 @@ def run_settings_cli_phase(executable: Path, profile: Path, rust_repo: Path) -> 
             "canonicalFieldDiagnostics": True, "explicitDefaultResolutionRecovery": True}
 
 
+def retained_peer_ratings(document, fetch, job_id: str) -> dict[str, int]:
+    """Check both short pages, including an invalid rating-only row at the boundary."""
+    path = "/downloads/{id}/comments"
+    schema = response_json_schema(openapi_operation_response(document, "GET", path, 200), path)
+    comments = []
+    cursor = None
+    for more in (True, False):
+        query = {"limit": "3"}
+        if cursor is not None:
+            query["cursor"] = cursor
+        page = fetch(f"/downloads/{job_id}/comments?" + urllib.parse.urlencode(query))
+        validate_openapi_schema(document, schema, page)
+        cursor = page["meta"]["nextCursor"]
+        if page["meta"]["hasMore"] is not more or bool(cursor) != more:
+            raise RuntimeError("Unexpected peer comments continuation")
+        comments.extend((row["comment"], row["rating"]) for row in page["data"])
+    if comments != [("zero", 0), ("low", 1), ("high", 5), ("six", 0), ("last", 0)]:
+        raise RuntimeError("Peer comments or votes changed across retained pages")
+    return {"comments": len(comments), "votes": sum(1 <= rating <= 5 for _, rating in comments)}
+
+
 def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root: Path,
                                       openapi_contract: Path) -> dict[str, object]:
     """Browse 100k retained jobs and reopen them through the packaged daemon.
@@ -2081,6 +2346,7 @@ def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root
             "network.ed2kEnabled": False, "network.kadEnabled": False,
         })
         fixture = rust_metadata.seed_retained_download_scale(database)
+        comment_job = rust_metadata.seed_legacy_peer_ratings(database)
         report["fixtureCounts"] = fixture
         document = load_openapi_document(openapi_contract)
         schema = response_json_schema(openapi_operation_response(document, "GET", "/downloads", 200), "/downloads")
@@ -2101,10 +2367,13 @@ def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root
         report["dashboardCounts"] = {"waiting": stats["downloadResources"]["waiting"], "downloadCount": stats["downloadCount"]}
         if report["dashboardCounts"] != expected_counts:
             raise RuntimeError("Retained-scale dashboard counts differ from the seeded jobs")
+        def fetch(path):
+            return http_json(base_url, "/api/v1" + path, api_key=api_key, timeout_seconds=30.0)
+
         report["views"] = rust_rest_conformance.prove_retained_download_pages(
-            lambda path: http_json(base_url, "/api/v1" + path, api_key=api_key, timeout_seconds=30.0),
-            fixture, validate_first_page=lambda payload: validate_openapi_schema(document, schema, payload),
+            fetch, fixture, validate_first_page=lambda payload: validate_openapi_schema(document, schema, payload),
         )
+        report["peerComments"] = retained_peer_ratings(document, fetch, comment_job)
         package._graceful_shutdown(base_url, process)
         handle.close()
         handle = None
@@ -2115,6 +2384,8 @@ def run_retained_download_scale_phase(*, executable: Path, rust_repo: Path, root
         stats = ready()["data"]["stats"]
         if {"waiting": stats["downloadResources"]["waiting"], "downloadCount": stats["downloadCount"]} != expected_counts:
             raise RuntimeError("Retained job counts changed across clean restart")
+        if retained_peer_ratings(document, fetch, comment_job) != report["peerComments"]:
+            raise RuntimeError("Peer ratings changed after reopening the retained profile")
         report["restartCountsPreserved"] = True
         report["status"] = "passed"
     except Exception as error:

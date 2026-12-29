@@ -71,13 +71,17 @@ class LocalKadPeer:
         allowed_peers: set[str],
         *,
         route_referrals: Callable[[bytes], tuple[LocalKadPeer, ...]] | None = None,
+        node_only_referrals: bool = False,
         firewall_reply: Literal["probe", "keyed-probe", "disconnect", "silent", "reject-hello"] = "probe",
         reported_udp_port: int | None = None,
+        advertise_verify_key: bool = True,
         nodes_contacts: Callable[[], list[BootstrapContact]] | None = None,
+        nodes_ids: Callable[[], list[bytes]] | None = None,
     ) -> None:
         self.bind_ip = str(ipaddress.IPv4Address(bind_ip))
         self.allowed_peers = {str(ipaddress.IPv4Address(ip)) for ip in allowed_peers}
         self._route_referrals = route_referrals
+        self._node_only_referrals = node_only_referrals
         self._firewall_reply = firewall_reply
         self._reported_udp_port = reported_udp_port
         self._firewall_requests: list[dict[str, object]] = []
@@ -97,6 +101,7 @@ class LocalKadPeer:
             f"{self.bind_ip}:{self.udp_port}".encode("ascii")
         ).digest()[:16]
         self._receiver_key = secrets.randbelow(0xFFFFFFFF) + 1
+        self._advertise_verify_key = advertise_verify_key
         self._sources: dict[bytes, dict[bytes, tuple[int, bytes]]] = {}
         self._last_source_reply: bytes | None = None
         self._known_udp_ips: set[str] = set()
@@ -123,7 +128,7 @@ class LocalKadPeer:
                         )
                     ]
                 )
-                body = encode_nodes_dat(contacts)
+                body = encode_nodes_dat(contacts, node_ids=nodes_ids() if nodes_ids else None)
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -149,6 +154,13 @@ class LocalKadPeer:
         """Start the bounded local witness thread."""
 
         self._thread.start()
+
+    def send_hello(self, remote: tuple[str, int]) -> None:
+        """Refresh only this native test contact's original Kad endpoint."""
+        if remote[0] not in self.allowed_peers:
+            raise ValueError("Kad refresh requires the selected daemon")
+        message = b"\xe4\x11" + self.node_id + self.tcp_port.to_bytes(2, "little") + b"\x09\x00"
+        self._udp.sendto(message, remote)
 
     def evidence(self) -> dict[str, object]:
         """Return counters without peer addresses or UDP verification keys."""
@@ -221,7 +233,13 @@ class LocalKadPeer:
                         self._counts["sessionErrors"] += 1
 
     def _handle_udp(self) -> None:
-        packet, peer = self._udp.recvfrom(65536)
+        try:
+            packet, peer = self._udp.recvfrom(65536)
+        except ConnectionResetError:
+            # WHY: Windows can report a closed destination on the next UDP
+            # read. Count it without killing the independent fixture thread.
+            self._counts["udpResets"] += 1
+            return
         if peer[0] not in self.allowed_peers:
             return
         self._known_udp_ips.add(peer[0])
@@ -234,11 +252,16 @@ class LocalKadPeer:
             if reply is not None:
                 if sender_key:
                     reply = encode_receiver_key_packet(
-                        reply, sender_key, secrets.randbits(16), sender_key=self._receiver_key,
+                        reply, sender_key, secrets.randbits(16),
+                        sender_key=self._receiver_key if self._advertise_verify_key else 0,
                     )
-                self._udp.sendto(reply, peer)
+                self._reply_socket(plaintext).sendto(reply, peer)
         except (ValueError, ed2k_wire.Ed2kWireError, struct.error):
             self._counts["malformedKadPackets"] += 1
+
+    def _reply_socket(self, _request: bytes) -> socket.socket:
+        """Keep replies on this contact unless a fixture explicitly rebinds."""
+        return self._udp
 
     def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> bytes | None:
         """Handle the bounded stock Kad2 variants used by the local proof.
@@ -260,7 +283,10 @@ class LocalKadPeer:
             return b"\xe4\x61" + struct.pack("<H", self._reported_udp_port or peer[1])
         if opcode == 0x21 and len(body) == 33 and body[17:] == self.node_id:
             self._counts["routingReplies"] += 1
-            referrals = self._route_referrals(body[1:17]) if self._route_referrals else ()
+            # WHY: A concurrent STORE lookup (0x04) must not consume the
+            # one-use fresh referral reserved for the NODE lookup (0x0B).
+            eligible = not self._node_only_referrals or body[0] == 0x0B
+            referrals = self._route_referrals(body[1:17]) if eligible and self._route_referrals else ()
             self._counts["routingReferrals"] += len(referrals)
             return b"\xe4\x29" + body[1:17] + bytes([len(referrals)]) + b"".join(
                 target.node_id + struct.pack(
@@ -351,6 +377,13 @@ class LocalKadPeer:
         )
         return self._last_source_reply
 
+    def _keyed_probe_ports(self, internal: int, external: int) -> tuple[int, ...]:
+        return tuple(dict.fromkeys(filter(None, (external, internal))))
+
+    def _send_keyed_probe(self, packet: bytes, host: str, internal: int, port: int) -> None:
+        """Deliver the encoded probe to the bound port unless using a forwarding fixture."""
+        self._udp.sendto(packet, (host, internal))
+
     def _handle_tcp(self, stream: socket.socket, peer_ip: str) -> None:
         marker, opcode, payload = receive_frame(stream)
         if marker != 0xE3 or opcode != 0x01 or len(payload) < 23 or payload[0] != 16:
@@ -402,14 +435,12 @@ class LocalKadPeer:
             if self._firewall_reply == "keyed-probe":
                 if not sender_key:
                     raise ValueError("keyed fixture requires the request's sender verify key")
-                # Model destination port translation without changing the
-                # witness source. The external proof retains the original port
-                # in its payload while both datagrams arrive at the bound socket.
-                for port in dict.fromkeys(filter(None, (external_port, internal_port))):
-                    self._udp.sendto(encode_receiver_key_packet(
+                for port in self._keyed_probe_ports(internal_port, external_port):
+                    packet = encode_receiver_key_packet(
                         bytes([KAD_HEADER, FIREWALL_UDP, error]) + struct.pack("<H", port),
                         sender_key, secrets.randbits(16),
-                    ), (peer_ip, internal_port))
+                    )
+                    self._send_keyed_probe(packet, peer_ip, internal_port, port)
                     self._counts["keyedUdpProbeReplies"] += 1
                 return
             for port in {internal_port, external_port} - {0}:

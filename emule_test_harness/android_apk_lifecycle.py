@@ -5,6 +5,7 @@ storage, or installs test-only control receivers. UI credentials stay in memory.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import http.client
 from ipaddress import IPv4Address
@@ -15,6 +16,7 @@ import shlex
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 from uuid import uuid4
 
 APPLICATION_ID = "org.emulebb.android"
@@ -36,6 +38,12 @@ POWER_WAKEFULNESS_SCRIPT = (
     "/^  mWakefulness=/ { n++; "
     "if ($0 ~ /^  mWakefulness=(Asleep|Dozing)[[:space:]]*$/) asleep=1; else asleep=0 } "
     "END { if (n != 1) print \"unknown\"; else if (asleep) print \"sleep\"; else print \"other\" }'")
+# Only query these global fields after a rejected interaction. Preserve
+# duplicate or malformed records as ambiguity without copying their text.
+NOTIFICATION_POWER_SCRIPT = (
+    "set -o pipefail || exit 1; dumpsys power | awk -F= '"
+    "/^  m(Wakefulness|IsPowered|StayOn)=/ { "
+    "print substr($1,3) \"=\" (NF==2 && $2 ~ /^(Awake|Asleep|Dreaming|Dozing|true|false)$/ ? $2 : \"unknown\") }'")
 TRANSFER_FAILURE_PHASES = frozenset({
     "admit-original-settings", "admit-prior-downloads-and-roots", "admit-network-binding", "fixture-directory-create",
     "fixture-occupant-push", "persist-fixture-settings", "restart-fixture-destination", "verify-fixture-destination",
@@ -159,12 +167,52 @@ def admit_production_certificate(payload: dict, *, expected_cert_sha256: str) ->
 
 
 def admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
-                  expected_cert_sha256: str, universal_api28: bool = False) -> dict:
-    """Bind immutable release identities to one bounded, source-built signed APK."""
-    return _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
-                          expected_cert_sha256=expected_cert_sha256, debug=False,
-                          abis=TV_DEVELOPMENT_ABIS if universal_api28 else PRODUCTION_ABIS,
-                          min_sdk=28 if universal_api28 else 31)
+                  expected_cert_sha256: str, universal_api28: bool = False, standalone_abi: str | None = None) -> dict:
+    """Bind the release receipt and all its sibling APKs before selecting install bytes."""
+    if standalone_abi is not None and (not universal_api28 or standalone_abi not in TV_DEVELOPMENT_ABIS):
+        raise ValueError("Select a supported standalone API 28 ABI")
+    value = _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
+                           expected_cert_sha256=expected_cert_sha256, debug=False,
+                           abis=TV_DEVELOPMENT_ABIS if universal_api28 else PRODUCTION_ABIS,
+                           min_sdk=28 if universal_api28 else 31)
+    version = value["buildIdentity"]["version"]
+    # Earlier tag and nightly receipts are pinned by their callers. They predate
+    # standalone APKs and must never be treated as a standalone selection.
+    if not universal_api28 or (standalone_abi is None and "standaloneApks" not in value
+                               and re.fullmatch(r"0\.1\.[01](?:-[A-Za-z0-9.-]+)?", version)):
+        return value
+    records = value.get("standaloneApks")
+    stem = f"emulebb-rust-v{version}-android-"
+    if (not isinstance(records, dict) or set(records) != set(TV_DEVELOPMENT_ABIS)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version)
+            or value["apk"]["path"] != stem + "universal.apk"):
+        raise RuntimeError("API 28 receipt requires the exact standalone APK inventory")
+    for abi, item in records.items():
+        if (not isinstance(item, dict) or set(item) != {"path", "sha256", "sizeBytes"}
+                or item["path"] != stem + abi + ".apk"):
+            raise RuntimeError("Invalid standalone APK identity")
+        verified_apk(root / item["path"], item, abi)
+    if standalone_abi is None:
+        return value
+    selected = records[standalone_abi]
+    return {**value, "apk": selected, "abis": [standalone_abi], "payloadPath": str(root / selected["path"])}
+
+
+def verified_apk(path: Path, item: dict, abi: str) -> None:
+    """Check retained singleton bytes and JNI selection, independently of the archive's name."""
+    size, digest = item.get("sizeBytes"), item.get("sha256")
+    if (type(size) is not int or not 0 < size <= 512 * 1024**2 or not isinstance(digest, str)
+            or re.fullmatch("[0-9a-f]{64}", digest) is None or path.is_symlink() or not path.is_file()
+            or path.stat().st_size != size):
+        raise RuntimeError("Standalone APK is missing, redirected or changed")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise RuntimeError("Standalone APK payload hash differs")
+        with zipfile.ZipFile(stream) as archive:
+            libraries = [name for name in archive.namelist() if name.startswith("lib/") and not name.endswith("/")]
+    jni = f"lib/{abi}/libemulebb_android.so"
+    if sorted(libraries) not in ([jni], sorted([jni, f"lib/{abi}/libc++_shared.so"])):
+        raise RuntimeError("Standalone APK must contain only the selected native ABI")
 
 
 def admit_debug_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
@@ -306,8 +354,11 @@ def ui_nodes(xml: str) -> dict[str, dict[str, str]]:
 class DeviceUiUnavailable(RuntimeError):
     """A fixed, non-sensitive reason why production UI interaction is unsafe."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, hierarchy_owner=None, policy_signal=None):
         self.reason = reason
+        self.hierarchy_owner = hierarchy_owner
+        self.policy_signal = policy_signal
+        self.notification_guard = None
         super().__init__("Android device is locked" if reason == "device-locked" else "Production Android app UI is not visible")
 
 
@@ -608,7 +659,44 @@ def _default_display_focus(shell) -> str:
     return _window_focus(default_displays[0]) if len(default_displays) == 1 else "unavailable"
 
 
-def _initial_visibility_facts(shell) -> dict:
+def _api33_keyguard_signal(policy: str) -> str | None:
+    """! Require one live KeyguardStateMonitor for the disposable Android 13 user."""
+    # Android 13 KeyguardServiceDelegate.reset sets showingAndNotOccluded=true.
+    # Only a failed service bind clears it. The state and input callbacks update
+    # KeyguardStateMonitor instead. Never infer visibility from a missing field.
+    direct = re.search(r"(?m)^\s*(mShowingLockscreen|mKeyguardShowing)\s*[:=]\s*true\b", policy)
+    if direct:
+        return direct[1]
+    lines = policy.splitlines()
+    delegates = [i for i, row in enumerate(lines) if row.strip() == "KeyguardServiceDelegate"]
+    monitors = [i for i, row in enumerate(lines) if row.strip() == "KeyguardStateMonitor"]
+    if len(delegates) != 1 or len(monitors) != 1 or delegates[0] >= monitors[0]:
+        return "monitor-unavailable"
+    start, monitor = delegates[0], monitors[0]
+    prefix = lines[start].removesuffix("KeyguardServiceDelegate") + "  "
+    if (lines[monitor] != prefix + "KeyguardStateMonitor"
+            or any(not row.startswith(prefix) for row in lines[start + 1:monitor])):
+        return "monitor-unavailable"
+    fields = {}
+    for row in lines[monitor + 1:]:
+        if not row.startswith(prefix + "  "):
+            break
+        name, _, value = row.removeprefix(prefix + "  ").partition("=")
+        if name in {"mCurrentUserId", "mIsShowing", "mInputRestricted"}:
+            if name in fields:
+                return "monitor-unavailable"
+            fields[name] = value
+    if fields.get("mCurrentUserId") != "0":
+        return "monitor-unavailable"
+    for key in ("mIsShowing", "mInputRestricted"):
+        if fields.get(key) == "true":
+            return key
+        if fields.get(key) != "false":
+            return "monitor-unavailable"
+    return None
+
+
+def _initial_visibility_facts(shell, *, hosted_api33=False) -> dict:
     """Read only closed owned-window, process and keyguard facts; never launch."""
     facts = {key: "unavailable" for key in ("resumed", "window", "process", "keyguard")}
     owned_activity = {APPLICATION_ID + "/.MainActivity", APPLICATION_ID + "/" + APPLICATION_ID + ".MainActivity"}
@@ -627,6 +715,11 @@ def _initial_visibility_facts(shell) -> dict:
     if re.fullmatch(r"\d+(?:\s+\d+)*", pid):
         facts["process"] = "present"
     policy = _diagnostic_read(shell, "dumpsys", "window", "policy") or ""
+    if hosted_api33:
+        signal = _api33_keyguard_signal(policy)
+        if signal != "monitor-unavailable":
+            facts["keyguard"] = "showing" if signal else "hidden"
+        return facts
     values = re.findall(r"(?m)^\s*(?:mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*(true|false)\b", policy)
     if values and len(set(values)) == 1:
         facts["keyguard"] = "showing" if values[0] == "true" else "hidden"
@@ -634,19 +727,20 @@ def _initial_visibility_facts(shell) -> dict:
 
 
 def _wait_for_initial_controls(wait_state, shell, relaunch, recovery: dict, *, observed_hierarchy,
-                               enable_focused_window=None) -> None:
+                               enable_focused_window=None, hosted_api33=False) -> None:
     """Reacquire only the owned fresh activity once, before exercising service startup."""
     try:
         wait_state("Stopped")
     except DeviceUiUnavailable as error:
         if error.reason != "app-not-visible":
             raise
-        facts = _initial_visibility_facts(shell)
+        facts = _initial_visibility_facts(shell, hosted_api33=hosted_api33)
         if owner := observed_hierarchy():
             facts["hierarchyOwner"] = owner
         recovery["firstVisibility"] = facts
         if (facts["resumed"] != "owned" or facts["window"] != "present"
-                or facts["process"] != "present" or facts["keyguard"] == "showing"):
+                or facts["process"] != "present" or facts["keyguard"] == "showing"
+                or (hosted_api33 and facts["keyguard"] != "hidden")):
             raise
         # WHY: an owned resumed window can yield a foreign accessibility root.
         # Reset the fresh activity once without tapping the foreign hierarchy.
@@ -667,8 +761,42 @@ def _require_notifications_denied(shell) -> None:
         raise RuntimeError("Android notification permission remained granted after revocation")
 
 
-def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenticated) -> None:
+def _notification_visibility(error: DeviceUiUnavailable, shell, *, hosted_api33=False) -> dict:
+    """! Preserve the failed guard separately from later read-only AVD observations."""
+    facts = {"source": "system-ui" if error.reason == "device-locked" else "hierarchy"}
+    if error.notification_guard in {"wait-stopped", "navigate-start", "before-start", "recheck-start", "wait-running"}:
+        facts["guard"] = error.notification_guard
+    if error.hierarchy_owner in {"owned", "other", "mixed", "empty"}:
+        facts["hierarchyOwner"] = error.hierarchy_owner
+    if error.policy_signal in {"mShowingLockscreen", "mKeyguardShowing", "showingAndNotOccluded", "multiple",
+                               "mIsShowing", "mInputRestricted", "monitor-unavailable"}:
+        facts.update(source="window-policy", policySignal=error.policy_signal)
+    power = _diagnostic_read(shell, "sh", "-c", shlex.quote(NOTIFICATION_POWER_SCRIPT)) or ""
+    for name, allowed in (("wakefulness", {"Awake", "Asleep", "Dreaming", "Dozing"}),
+                          ("isPowered", {"true", "false"}), ("stayOn", {"true", "false"})):
+        field = "m" + name[0].upper() + name[1:]
+        values = re.findall(r"(?m)^" + field + r"=([^\n]*)$", power)
+        if len(values) == 1 and values[0] in allowed:
+            facts[name] = values[0]
+    visibility = _initial_visibility_facts(shell, hosted_api33=hosted_api33)
+    facts.update({key: visibility[key] for key in ("windowFocus", "keyguard", "resumed") if key in visibility})
+    return facts
+
+
+def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenticated, *,
+                                     allow_focused_window: bool) -> None:
     """Reacquire stopped, owned controls without repeating a service action."""
+    guard = "wait-stopped"
+
+    def require_denied_before_tap():
+        nonlocal guard
+        guard = "before-start"
+        if signal := ui._keyguard_signal():
+            reason = "app-not-visible" if signal == "monitor-unavailable" else "device-locked"
+            raise DeviceUiUnavailable(reason, hierarchy_owner=ui.hierarchy_owner, policy_signal=signal)
+        _require_notifications_denied(ui.shell)
+        guard = "recheck-start"
+
     previous_fallback = ui.focused_window_fallback
     ui.focused_window_fallback = False
     ui.require_owned_hierarchy = True
@@ -676,7 +804,7 @@ def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenti
         try:
             ui.wait_state("Stopped", observe_only=True)
         except DeviceUiUnavailable as error:
-            if (error.reason != "app-not-visible" or ui.hierarchy_owner != "other"
+            if (not allow_focused_window or error.reason != "app-not-visible" or ui.hierarchy_owner != "other"
                     or not isinstance(launch, str)
                     or re.findall(r"(?m)^Status:\s*(ok|timeout|error)\s*$", launch) != ["ok"]):
                 raise
@@ -689,11 +817,15 @@ def _start_after_notification_revoke(ui, diagnostic_shell, launch: str, authenti
             controls = ui.inspect()
             if ui.hierarchy_owner != "owned" or controls.get("service_status", {}).get("text") != "Stopped":
                 raise
-        _require_notifications_denied(ui.shell)
-        ui.click("start_service")
+        guard = "navigate-start"
+        ui.click("start_service", before_tap=require_denied_before_tap)
+        guard = "wait-running"
         ui.wait_state("Running")
         authenticated()
         _require_notifications_denied(ui.shell)
+    except DeviceUiUnavailable as error:
+        error.notification_guard = guard
+        raise
     finally:
         ui.require_owned_hierarchy = False
         ui.focused_window_fallback = previous_fallback
@@ -703,7 +835,7 @@ def _start_after_local_network_revoke(ui, permission: str) -> None:
     from .android_apk_device import runtime_permission_granted
 
     def require_denied_before_tap():
-        if ui._keyguard_showing():
+        if ui._keyguard_signal():
             raise DeviceUiUnavailable("device-locked")
         if runtime_permission_granted(ui.shell("dumpsys", "package", APPLICATION_ID),
                                       permission, require_record=True):
@@ -780,6 +912,7 @@ class ProductionUi:
         self.pointer_scroll = None
         self.hierarchy_owner = None
         self.focused_window_fallback = False
+        self.hosted_api33 = False
         self.require_owned_hierarchy = False
         self.focused_window_used = False
         self.focused_window_selection = "not-observed"
@@ -914,19 +1047,27 @@ class ProductionUi:
         """Inspect stock permission UI only in memory, with the same size bound."""
         return self._observe_hierarchy()[1]
 
-    def _keyguard_showing(self):
+    def _keyguard_signal(self):
         policy = self.shell("dumpsys", "window", "policy")
-        return re.search(r"(?m)^\s*(?:mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*true\b", policy) is not None
+        if self.hosted_api33:
+            return _api33_keyguard_signal(policy)
+        signals = re.findall(r"(?m)^\s*(mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded)\s*[:=]\s*true\b", policy)
+        if not signals:
+            return None
+        return signals[0] if len(signals) == 1 else "multiple"
 
     def _require_app(self, nodes):
         if nodes and (not self.require_owned_hierarchy or self.hierarchy_owner == "owned"):
             return
+        owner = self.hierarchy_owner
         elements = self.elements()
         locked = any(node.get("resource-id") in {
             "com.android.systemui:id/keyguard_root_view", "com.android.systemui:id/keyguard_status_view",
         } for node in elements)
-        locked = locked or self._keyguard_showing()
-        raise DeviceUiUnavailable("device-locked" if locked else "app-not-visible")
+        signal = None if locked else self._keyguard_signal()
+        locked = locked or signal not in {None, "monitor-unavailable"}
+        raise DeviceUiUnavailable("device-locked" if locked else "app-not-visible",
+                                  hierarchy_owner=owner, policy_signal=signal)
 
     def wait_for_owned_app(self, timeout=90):
         """Observe the production hierarchy before existing control navigation."""
@@ -1129,7 +1270,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
              peer_payload: dict | None = None, rust_source: Path | None = None,
              adb: str | None = None, child: dict | None = None, qualify_file_links: bool = False,
              universal_api28: bool = False, expected_runtime_abi: str = "x86_64",
-             exercise_apk36_recovery: bool = False, upgrade_to: dict | None = None,
+             exercise_apk36_recovery: bool = False, release_display: Callable[[], None] | None = None,
+             upgrade_to: dict | None = None,
              upgrade_stage=None, upgrade_schemas: tuple[int, int] | None = None) -> dict:
     """Install and exercise the actual APK through its normal UI and loopback REST.
 
@@ -1403,9 +1545,11 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         # These are the verified producer and boot inputs carried into the
         # isolated emulator container by Builder.
         channel = payload["buildIdentity"]["channel"]
-        use_focused_window = (api == 36 and universal_api28 and expected_runtime_abi == "x86_64"
-                              and payload.get("origin") == "github-actions"
-                              and channel in {"nightly", "stable"})
+        hosted_universal = (universal_api28 and expected_runtime_abi == "x86_64"
+                            and payload.get("origin") == "github-actions"
+                            and channel in {"nightly", "stable"})
+        use_focused_window = api == 36 and hosted_universal
+        ui.hosted_api33 = api == 33 and hosted_universal
         if exercise_apk36_recovery and (not use_focused_window or channel != "nightly"):
             raise RuntimeError("Recovery replay requires the hosted API 36 Nightly proof inputs")
 
@@ -1415,7 +1559,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
 
         try:
             _wait_for_initial_controls(wait_initial_state, diagnostic_shell, relaunch_initial_activity,
-                recovery, observed_hierarchy=lambda: ui.hierarchy_owner,
+                recovery, observed_hierarchy=lambda: ui.hierarchy_owner, hosted_api33=ui.hosted_api33,
                 enable_focused_window=enable_focused_window if use_focused_window else None)
             if exercise_apk36_recovery and not ui.focused_window_used:
                 raise RuntimeError("Recovery replay did not exercise the focused-window path")
@@ -1495,11 +1639,15 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
             # Runtime notification denial exists only from Android 13 onward.
             setup_stage = "notification-denial"
             shell("pm", "revoke", APPLICATION_ID, "android.permission.POST_NOTIFICATIONS")
-            # Permission changes may terminate the activity's UID.
-            launch = reopen()
-            if use_focused_window:
-                _start_after_notification_revoke(ui, diagnostic_shell, launch, authenticated)
+            # WHY: Status checks at boot do not prove that this disposable
+            # guest still has an interactive display after permission changes.
+            if hosted_universal:
+                prepare_fresh_guest_ui()
+                launch = reopen()
+                _start_after_notification_revoke(ui, diagnostic_shell, launch, authenticated,
+                                                 allow_focused_window=use_focused_window)
             else:
+                reopen()
                 click("start_service")
                 wait_state("Running")
                 authenticated()
@@ -1637,6 +1785,8 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         screen_substage = "home-authentication"
         authenticated()
         screen_substage = "sleep"
+        if release_display is not None:
+            release_display()
         shell("input", "keyevent", "KEYCODE_SLEEP")
         screen_substage = "unplug"
         shell("dumpsys", "battery", "unplug")
@@ -1680,6 +1830,9 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         if setup_stage is not None:
             result["failure"] = _lifecycle_failure(error, setup_stage,
                 primary_ui_observation if primary_ui_observation is not None else ui.setup_observation)
+            if setup_stage == "notification-denial" and isinstance(error, DeviceUiUnavailable):
+                result["failure"]["notificationVisibility"] = _notification_visibility(
+                    error, diagnostic_shell, hosted_api33=ui.hosted_api33)
             if setup_stage == "screen-off-doze" and screen_substage is not None:
                 result["failure"]["substage"] = screen_substage
             if setup_stage == "wait-stopped":

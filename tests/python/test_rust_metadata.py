@@ -2,16 +2,56 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
-from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
 
 import pytest
 
 from emule_test_harness import rust_metadata
+from emule_test_harness.paths import get_required_emule_workspace_root
+from emule_test_harness.workspace_layout import contract_repository
 
 
 def rust_repo() -> Path:
-    return resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-rust")
+    return contract_repository(get_required_emule_workspace_root(), Path(__file__).resolve().parents[2], "emulebb-rust")
+
+
+@pytest.mark.parametrize("source", [149, 150, 151, 152, 153])
+def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
+    database = tmp_path / "metadata.db"
+    rust_metadata.create_metadata_db(rust_repo(), database)
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute("INSERT INTO profile_compatibility(id, stable_schema) VALUES(1, ?)",
+                     (rust_metadata.UPGRADE_FIXTURE_SCHEMA,))
+        conn.commit()
+        rust_metadata.prepare_upgrade_fixture(conn, source)
+        assert conn.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source,)
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        route = {row[1] for row in conn.execute("PRAGMA table_info(kad_outbound_publish_schedule)")}
+        assert route.isdisjoint({"source_route", "source_ip", "source_tcp_port", "source_udp_port",
+                                 "buddy_ip", "buddy_kad_port"})
+        sources = {row[1] for row in conn.execute("PRAGMA table_info(download_job_sources)")}
+        assert ("kad_low_id" in sources) == (source == 153)
+        if source == 149:
+            assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='profile_compatibility'").fetchall()
+        else:
+            assert conn.execute("SELECT stable_schema FROM profile_compatibility").fetchone() == (source,)
+        with pytest.raises(RuntimeError, match="Refresh the upgrade fixture"):
+            rust_metadata.prepare_upgrade_fixture(conn, 149)
+
+
+def test_upgrade_fixture_rolls_back_an_unexpected_schema_shape(tmp_path):
+    database = tmp_path / "metadata.db"
+    rust_metadata.create_metadata_db(rust_repo(), database)
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute("DROP INDEX download_job_sources_kad_idx")
+        with pytest.raises(sqlite3.OperationalError, match="no such index"):
+            rust_metadata.prepare_upgrade_fixture(conn, 149)
+        assert conn.execute("SELECT schema_version FROM metadata_schema").fetchone() == (
+            rust_metadata.UPGRADE_FIXTURE_SCHEMA,
+        )
+        assert "source_route" in {row[1] for row in conn.execute("PRAGMA table_info(kad_outbound_publish_schedule)")}
 
 
 def test_create_metadata_db_preserves_existing_tables_on_schema_collision(tmp_path):
@@ -42,6 +82,18 @@ def test_create_metadata_db_rolls_back_schema_when_a_seed_fails(tmp_path, monkey
 
     with sqlite3.connect(database) as conn:
         assert conn.execute("SELECT name FROM sqlite_schema").fetchall() == []
+
+
+def test_legacy_ratings_belong_only_to_a_fresh_stopped_job(tmp_path):
+    database = tmp_path / "metadata.db"
+    rust_metadata.create_metadata_db(rust_repo(), database)
+    rust_metadata.seed_retained_download_scale(database, count=10)
+    job_id = rust_metadata.seed_legacy_peer_ratings(database)
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT file_rating FROM download_job_sources WHERE job_id=? ORDER BY id",
+                            (job_id,)).fetchall() == [(0,), (1,), (6,), (5,), (6,), (255,)]
+    with pytest.raises(ValueError, match="fresh stopped"):
+        rust_metadata.seed_legacy_peer_ratings(database)
 
 
 def test_retained_download_scale_fixture_has_consistent_counts_and_no_storage_authority(tmp_path):

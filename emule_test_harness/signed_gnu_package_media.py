@@ -1,4 +1,4 @@
-"""Seal a verified Builder i686 or POWER64LE archive for isolated package smoke."""
+"""Seal a verified i686 or POWER64LE archive for isolated package smoke."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from .armv7_package_media import _assemble_package_capsule
 from .armv7_userspace_boot import _extract_storage_modules, _staged_package_files
 from .mechanical_guest_volume import local_media_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
-from .portable_cidata_media import GNU_TARGETS, _archive
+from .portable_cidata_media import GNU_TARGETS, _archive, _gnu_guest_workflow
 from .portable_guest_replay import Input, _pinned_document, _readonly_image, _write_json
 from .portable_initramfs_media import GIT_SHA
-from .riscv64_package_media import _diagnostic_workflow, _prove_hosted_storage, _verified_archive
+from .riscv64_package_media import _prove_hosted_storage, _verified_archive
 from .rust_local_ed2k import file_sha256
 from .signed_storage_probe import _PORTS, _i686_storage_inputs, _package, _storage_inputs
 
@@ -105,15 +105,13 @@ def seal_capsule(target: str, pins: dict[str, Input], output: Path, source: str,
     if output.exists():
         raise FileExistsError(output)
     package = pins["package"]
-    authority = _verified_archive(pins["authority"], package, manifest_sha, source, target=GNU_TARGETS[target])
-    if hosted:
-        workflow = _diagnostic_workflow(target)
-        if authority["workflow"] != workflow:
-            raise ValueError(f"Hosted {target} replay requires the package from this exact attempt")
-    else:
+    workflow, channel = _gnu_guest_workflow(target, source) if hosted else (None, "nightly")
+    authority = _verified_archive(pins["authority"], package, manifest_sha, source, target=GNU_TARGETS[target],
+                                  current=workflow)
+    if not hosted:
         _verified_local_storage(target, pins)
-    metadata, manifest, sbom = _archive(target, package, manifest_sha, source, authority["workflow"], "nightly",
-                                       signed_gnu_builder_diagnostic=True)
+    metadata, manifest, sbom = _archive(target, package, manifest_sha, source, authority["workflow"], channel,
+                                       signed_gnu_guest=True)
     if sbom.digest != authority["sbomSha256"]:
         raise ValueError(f"The {target} archive SBOM differs from its verified artifact")
     if hosted:

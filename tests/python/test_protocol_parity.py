@@ -95,7 +95,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
     assert report["valid"] is True
     assert report["coverage"] == {
         "coveredGroupCount": 8,
-        "coveredIdCount": 39,
+        "coveredIdCount": 45,
         "groupVerdictCounts": {
             "parity": 8,
             "divergence": 0,
@@ -104,9 +104,9 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
             "intentional-difference": 0,
         },
         "idVerdictCounts": {
-            "parity": 39,
+            "parity": 45,
             "divergence": 0,
-            "evidence-incomplete": 70,
+            "evidence-incomplete": 64,
             "not-observed": 0,
             "intentional-difference": 0,
         },
@@ -151,6 +151,12 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "client-udp.v3",
         "client-udp.v4",
         "download.slot-recycle-regrant",
+        "ident.v1",
+        "kad.crypto.node-id",
+        "kad.crypto.receiver-key",
+        "kad.flow.firewall",
+        "kad.flow.search",
+        "kad.frame.e4",
         "kad.ingress.admission",
         "kad.ingress.port53-verify-key",
         "lowid.buddy-callback",
@@ -318,7 +324,7 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "server.login.request",
         "transfer.block.uncompressed",
     ]
-    assert len(payload["evidenceReceipts"]) == 32
+    assert len(payload["evidenceReceipts"]) == 40
     assert payload["evidenceReceipts"][21]["coverageIds"] == ["client-udp.queue-full"]
     assert payload["evidenceReceipts"][22]["coverageIds"] == [
         "client-udp.file-not-found"
@@ -347,6 +353,38 @@ def test_catalog_report_records_per_id_evidence_and_complete_group_coverage() ->
         "kad.ingress.port53-verify-key",
     ]
     assert [subject["authorityId"] for subject in mixed_ingress["subjects"]] == ["mfc-oracle", "rust-product"]
+    for previous, current in ((28, 32), (29, 33), (31, 34)):
+        original = payload["evidenceReceipts"][previous]
+        repeated = payload["evidenceReceipts"][current]
+        assert repeated["coverageIds"] == original["coverageIds"]
+        assert [s["authorityId"] for s in repeated["subjects"]] == [s["authorityId"] for s in original["subjects"]]
+        assert repeated["artifactSha256"] != original["artifactSha256"]
+        assert repeated["runnerRevision"] != original["runnerRevision"]
+    disabled, enabled = payload["evidenceReceipts"][35:37]
+    assert disabled["coverageIds"] == enabled["coverageIds"] == [
+        "kad.crypto.node-id",
+        "kad.crypto.receiver-key",
+        "kad.flow.firewall",
+        "kad.frame.e4",
+    ]
+    assert disabled["subjects"] == enabled["subjects"]
+    assert [s["authorityId"] for s in enabled["subjects"]] == ["rust-product", "stock-instrumented"]
+    assert disabled["artifactSha256"] != enabled["artifactSha256"]
+    assert disabled["runnerRevision"] == enabled["runnerRevision"]
+    direct, buddy = payload["evidenceReceipts"][37:39]
+    assert direct["coverageIds"] == buddy["coverageIds"] == ["kad.flow.search"]
+    assert direct["subjects"] == buddy["subjects"]
+    assert [s["authorityId"] for s in direct["subjects"]] == ["rust-product", "stock-instrumented"]
+    assert direct["artifactSha256"] != buddy["artifactSha256"]
+    assert direct["runnerRevision"] == buddy["runnerRevision"]
+    assert "/native-kad-stock-replay-direct/" in direct["artifactLocator"]
+    assert "/native-kad-stock-replay-buddy/" in buddy["artifactLocator"]
+    identity = payload["evidenceReceipts"][39]
+    assert identity["coverageIds"] == ["ident.v1"]
+    assert [s["authorityId"] for s in identity["subjects"]] == [
+        "rust-product", "stock-instrumented", "ed2k-server-dependency",
+    ]
+    assert "/native-ed2k-secure-ident-stock/" in identity["artifactLocator"]
     assert [
         subject["authorityId"]
         for subject in payload["evidenceReceipts"][24]["subjects"]

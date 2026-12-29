@@ -26,14 +26,23 @@ if str(REPO_ROOT) not in sys.path:
 
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracle_client  # noqa: E402
 from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
+from emule_test_harness import native_kad_nat_guest  # noqa: E402
+from emule_test_harness import native_kad_interop, native_kad_network, native_kad_promotion, native_kad_rendezvous  # noqa: E402
+from emule_test_harness import native_kad_crypt, native_kad_tcp_check  # noqa: E402
+from emule_test_harness import native_kad_serving  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
 from emule_test_harness.local_kad_peer import LocalKadPeer, receive_frame  # noqa: E402
-from emule_test_harness.native_kad_admission import BENCHMARK_NETWORK, observe_tracking  # noqa: E402
+from emule_test_harness.native_kad_admission import (  # noqa: E402
+    BENCHMARK_NETWORK, accept_plain_server_login, observe_tracking,
+)
+from emule_test_harness import native_direct_callback, native_kad_source_replay, native_kad_translation  # noqa: E402
 from emule_test_harness.native_kad_buddy import BuddyCandidate, OutboundBuddyOffers, sample_buddy_tags  # noqa: E402
 from emule_test_harness.native_kad_correlation import CorrelationPeer, FILE_NAME, fixture_targets  # noqa: E402
+from emule_test_harness.native_kad_recovery import RecoveryRound  # noqa: E402
+from emule_test_harness.native_kad_rotation import RotationOffers, RotationPeer, observe_rotation  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
-    RustRestFailure, publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected,
+    RustRestFailure, publish_shared_tree, request_json, wait_for, wait_for_ed2k_connected, wait_for_rest_ready,
 )
 
 
@@ -79,14 +88,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--p2p-bind-interface-name", default="")
     parser.add_argument("--p2p-bind-interface-address")
     parser.add_argument("--mfc-oracle-exe")
+    parser.add_argument("--amule-revision", help="Official aMule revision selected by Builder.")
     parser.add_argument("--rest-ready-timeout-seconds", type=float, default=90.0)
     parser.add_argument("--kad-running-timeout-seconds", type=float, default=90.0)
     parser.add_argument("--swarm-ready-timeout-seconds", type=float, default=300.0)
     parser.add_argument("--bootstrap-throttle-seconds", type=float, default=DEFAULT_BOOTSTRAP_THROTTLE_SECONDS)
     parser.add_argument("--min-contacts-per-emule-client", type=int, default=DEFAULT_MIN_CONTACTS_PER_EMULE_CLIENT)
     native = parser.add_mutually_exclusive_group()
-    native.add_argument("--native-firewall-case", choices=("disconnect", "keyed-probe", "silent", "buddy", "correlation"))
+    native.add_argument("--native-firewall-case", choices=(
+        "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy",
+        "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "correlation",
+        *native_kad_nat_guest.CASES,
+        "stock-buddy-rotation", "stock-buddy-promotion",
+        "tcp-check-stock", "tcp-check-amule",
+        "buddy-crypt-stock", "buddy-crypt-amule",
+        "buddy-fallback", "stock-buddy-fallback",
+        "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
+    ))
+    native.add_argument("--native-direct-callback", choices=tuple(native_direct_callback.CASES))
+    native.add_argument("--native-queued-callback", choices=native_direct_callback.QUEUED_CASES)
+    native.add_argument("--native-source-replay", choices=(
+        "direct", "buddy", "translated", "stock-direct", "stock-buddy", "stock-translated",
+    ))
     native.add_argument("--native-ingress-admission", action="store_true")
+    native.add_argument("--native-keyword-phrases", choices=("stock", "amule"),
+                        help="Isolated Kad keyword index and requester observations (RUST-BUG-641).")
     return parser.parse_args(argv)
 
 
@@ -107,16 +133,20 @@ def _ingress_transport(client: str, operation: str):
         raise RuntimeError(f"{client} {operation} transport failed{detail}") from None
 
 
-def _connect_ingress_client(client: str, base: str, api_key: str) -> None:
+def _start_ingress_network(client: str, base: str, api_key: str, *, kad: bool) -> None:
     """Retry only an MFC refusal before the request reached a handler."""
 
-    path = "/api/v1/servers/operations/connect"
-    with _ingress_transport(client, "eD2K connect"):
+    path = "/api/v1/kad/operations/start" if kad else "/api/v1/servers/operations/connect"
+    operation = "Kad start" if kad else "eD2K connect"
+    with _ingress_transport(client, operation):
         if client == "rust":
             request_json(base, "POST", path, api_key, {})
             return
         if client != "mfc":
             raise ValueError("Unknown ingress client")
+        # The single MFC worker can still be draining the readiness GET
+        # after the response reaches us. Space out writes before dispatch.
+        time.sleep(0.25)
         for attempt in range(2):
             result = rest_smoke.http_request(
                 base, path, method="POST", api_key=api_key, json_body={},
@@ -132,9 +162,9 @@ def _connect_ingress_client(client: str, base: str, api_key: str) -> None:
                 time.sleep(10)
                 continue
             if not 200 <= status < 300:
-                raise RuntimeError(f"mfc eD2K connect returned HTTP {status}")
+                raise RuntimeError(f"mfc {operation} returned HTTP {status}")
             if not isinstance(result["raw_json"], dict):
-                raise RuntimeError("mfc eD2K connect did not return a JSON object")
+                raise RuntimeError(f"mfc {operation} did not return a JSON object")
             return
 
 
@@ -225,13 +255,18 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
             env=dtt.rust_diagnostics_child_env(rust_diagnostics),
         )
         owned.callback(rust_client.stop_process_tree, rust_process)
+        rejected_probes = {}
         for name, spec in (("rust", rust_spec), ("mfc", mfc_spec)):
             base = local_kad.base_url(bind, spec)
-            rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
-            _connect_ingress_client(name, base, args.api_key)
+            if name == "mfc":
+                dtt.wait_for_mfc_mutation_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+            else:
+                rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+            _start_ingress_network(name, base, args.api_key, kad=False)
             with _ingress_transport(name, "eD2K accept"):
-                stream = owned.enter_context(server.accept()[0])
-            stream.settimeout(10)
+                stream, rejected_probes[name] = accept_plain_server_login(
+                    owned, server, expect_probe=True if name == "rust" else None,
+                )
             marker, opcode, payload = receive_frame(stream)
             if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
                 raise RuntimeError(f"The local Kad fixture did not receive the {name} eD2K login")
@@ -243,8 +278,7 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
                 identity += struct.pack("<I", 0) + socket.inet_aton(control_source)
             stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, identity))
             wait_for_ed2k_connected(base, args.api_key, 15)
-            with _ingress_transport(name, "Kad start"):
-                local_kad.start_kad(base, args.api_key)
+            _start_ingress_network(name, base, args.api_key, kad=True)
             rest_smoke.wait_for_kad_running(base, args.api_key, args.kad_running_timeout_seconds)
         results: dict[str, object] = {}
         for name, spec, diagnostics_dir in (
@@ -255,6 +289,8 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
                 tracking = observe_tracking((bind, spec.udp_port), tracked_source, control_source)
             except (OSError, RuntimeError) as error:
                 raise RuntimeError(f"{name} tracking witness failed: {error}") from error
+            if name == "rust" and (tracking["trackedReplies"] != 1 or not tracking["bootstrapAfterBurst"]):
+                raise RuntimeError(f"Unexpected Rust Kad family admission after an unverified burst: {tracking}")
             port_check = subprocess.run(
                 [
                     "wsl.exe", "--user", "root", "--cd", runner_root, "--",
@@ -294,52 +330,117 @@ def observe_native_ingress_admission(paths, args: argparse.Namespace) -> dict[st
                     description=f"{name} tracked admission verdict for the bounded local peer",
                 ),
             }
+            if name == "rust" and results[name]["trackerVerdict"] != "anti_flood_drop":
+                raise RuntimeError("Unverified Kad requests must receive an ordinary quota drop")
     with mfc.executable.open("rb") as binary:
         oracle_digest = hashlib.file_digest(binary, "sha256").hexdigest()
     return {
         "witnesses": results,
+        "refusedPreferredTransport": rejected_probes,
         "rustRuntime": rust_runtime,
+        "runnerRevision": dtt.git_head_revision(REPO_ROOT),
+        "rustExecutableSha256": dtt.file_sha256(Path(rust_runtime["executable"])),
         "oracleCheckoutRevision": mfc.source_revision,
         "oracleExecutableSha256": oracle_digest,
     }
 
 
-def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object]:
+def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> dict[str, object]:
     """Drive one fresh native Kad round through reachable, closed, or silent helpers."""
-    profile = paths.source_artifacts_dir / "rust-native-firewall"
-    rust_repo = dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
-    runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
+    profile = (pair.profiles if pair else paths.source_artifacts_dir) / "rust-native-firewall"
+    if pair:
+        rust_repo = Path(pair.config["rust"])
+        runtime = {"source": {"revision": pair.config["revision"]},
+                   "executable": pair.config["executables"]["emulebb-rust-diagnostics"]}
+    else:
+        rust_repo = dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
+        if args.native_firewall_case in native_kad_nat_guest.CASES:
+            return native_kad_nat_guest.observe(dtt=dtt, paths=paths, args=args, rust_repo=rust_repo)
+        runtime = rust_client.verified_runtime_stage(rust_repo, dtt.get_workspace_output_root(), diagnostics=True)
+        protocol = {
+            "tcp-check-stock": native_kad_tcp_check, "tcp-check-amule": native_kad_tcp_check,
+            "buddy-crypt-stock": native_kad_crypt, "buddy-crypt-amule": native_kad_crypt,
+        }.get(args.native_firewall_case)
+        if protocol:
+            return protocol.observe(
+                dtt=dtt, paths=paths, args=args, runtime=runtime,
+                runner=dtt.git_head_revision(REPO_ROOT), rust_repo=rust_repo,
+                stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                if args.native_firewall_case.endswith("-stock") else None,
+            )
     executable = Path(runtime["executable"])
     bind = "127.0.0.1"
+    rest_host = bind
     arm_referrals = threading.Event()
     referral_used = threading.Event()
     referral_lock = threading.Lock()
-    offers = OutboundBuddyOffers() if args.native_firewall_case == "buddy" else None
+    offers = None
+    recovery = args.native_firewall_case == "recovery"
+    translated = args.native_firewall_case == "translation"
+    stock_fallback = args.native_firewall_case == "stock-buddy-fallback"
+    fallback = stock_fallback or args.native_firewall_case == "buddy-fallback"
+    stock_promotion = args.native_firewall_case == "stock-buddy-promotion"
+    promotion = stock_promotion or args.native_firewall_case == "buddy-promotion"
+    serving = args.native_firewall_case == "buddy-serving"
+    intermediary = fallback or promotion or serving or args.native_firewall_case == "buddy-rendezvous"
+    if args.native_firewall_case in {"buddy-rotation", "stock-buddy-rotation"}:
+        offers = RotationOffers()
+    elif args.native_firewall_case == "buddy" or recovery:
+        offers = OutboundBuddyOffers()
     correlation = fixture_targets() if args.native_firewall_case == "correlation" else None
     firewall_case = args.native_firewall_case
     if offers:
         firewall_case = "disconnect"
-    if correlation:
+    if correlation or intermediary:
         firewall_case = "keyed-probe"
 
+    verify = firewall_case.startswith("verify-")
     with ExitStack() as owned:
+        lab = None
+        if isinstance(offers, RotationOffers) or verify or intermediary:
+            lab = pair.lab if pair else native_kad_network.acquire(
+                owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK, rendezvous=intermediary,
+            )
+            bind = lab.daemon
+        if isinstance(offers, RotationOffers):
+            offers.reader_hosts = lab.reader_hosts
         modes = ("reject-hello", "silent", "silent") if firewall_case == "silent" else (firewall_case,) * 2
+        if translated:
+            modes = ()
         candidates = []
+        native_proof = {"ed2kObfuscation": intermediary or isinstance(offers, RotationOffers)}
+        if verify:
+            _, oracle, setting = firewall_case.split("-")
+            native_proof["ed2kObfuscation"] = setting == "enabled"
+            seed_dir = harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+            native_helper = native_kad_interop.start_native_helper(
+                owned, dtt=dtt, paths=paths, args=args, identity="stock_emule" if oracle == "stock" else oracle,
+                seed_dir=seed_dir, hosts=lab.reader_hosts, report=native_proof,
+            )
+            candidates.append(native_helper)
+            modes = ()
         # Each referral needs a separate /24 to exercise the production
         # response admission limit without introducing any external route.
         for index, mode in enumerate(modes, start=1):
-            tester = LocalKadPeer(f"127.0.{index}.21", {bind}, firewall_reply=mode)
+            host = lab.helpers[index - 1] if lab else f"127.0.{index}.21"
+            tester = LocalKadPeer(host, {bind}, firewall_reply=mode)
             owned.callback(tester.close)
             tester.start()
             candidates.append(tester)
         testers = tuple(candidates)
 
+        def arm_recovery(fresh: tuple[LocalKadPeer, ...]) -> None:
+            nonlocal testers
+            with referral_lock:
+                testers = fresh
+                referral_used.clear()
+
         def referrals(_target: bytes) -> tuple[LocalKadPeer, ...]:
             with referral_lock:
                 if not arm_referrals.is_set() or referral_used.is_set():
                     return ()
-                if sum(bool(peer.evidence().get("pongReplies")) for peer in reporters) < 2:
-                    return ()
+                # The UDP check now discovers fresh TCP helpers before asking
+                # known contacts for the external port. Check PONGs at verdict.
                 referral_used.set()
                 return testers
 
@@ -356,7 +457,8 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         used_prefixes: set[int] = set()
         for suffix in range(2, 32):
             reporter_options = {
-                "route_referrals": referrals, "nodes_contacts": known_contacts, "reported_udp_port": external_port,
+                "route_referrals": referrals, "node_only_referrals": True,
+                "nodes_contacts": known_contacts, "reported_udp_port": None if verify or serving else external_port,
             }
             if correlation:
                 reporter = CorrelationPeer(
@@ -370,7 +472,15 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
                     continue
                 used_prefixes.add(prefix)
             elif offers:
-                reporter = BuddyCandidate(f"127.0.0.{suffix}", {bind}, offers=offers, **reporter_options)
+                participant = RotationPeer if isinstance(offers, RotationOffers) else BuddyCandidate
+                host = lab.reporters[suffix - 2] if lab else f"127.0.0.{suffix}"
+                reporter = participant(host, {bind}, offers=offers, **reporter_options)
+            elif intermediary:
+                reporter = native_kad_rendezvous.ReachabilityReporter(lab.reporters[suffix - 2], {bind}, **reporter_options)
+            elif verify:
+                reporter = LocalKadPeer(lab.reporters[suffix - 2], {bind}, **reporter_options)
+            elif translated:
+                reporter = native_kad_translation.TranslationReporter(f"127.0.0.{suffix}", {bind}, **reporter_options)
             else:
                 reporter = LocalKadPeer(f"127.0.0.{suffix}", {bind}, **reporter_options)
             owned.callback(reporter.close)
@@ -386,19 +496,28 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         server = owned.enter_context(socket.create_server((bind, 0)))
         server.settimeout(15)
         server_port = server.getsockname()[1]
+        # Probe both transport namespaces before reserving a shared static listener.
+        proposed = dtt.rust_upload_soak.free_lan_port_with_udp_offset(
+            bind, {external_port, server_port}, udp_offset=0,
+        ) if serving else 0
         with (
-            socket.create_server((bind, 0)) as rest_listener,
-            socket.create_server((bind, 0)) as tcp_listener,
+            socket.create_server((rest_host, 0)) as rest_listener,
+            socket.create_server((bind, proposed)) as tcp_listener,
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_listener,
         ):
-            udp_listener.bind((bind, 0))
+            udp_listener.bind((bind, proposed))
             rest_port = rest_listener.getsockname()[1]
             tcp_port = tcp_listener.getsockname()[1]
             udp_port = udp_listener.getsockname()[1]
+            if translated:
+                translation = native_kad_translation.Translation(owned, external_listener, udp_port)
+                for reporter in reporters:
+                    reporter.witness = translation
+                arm_recovery(tuple(translation.old.testers))
         rust_client.write_rust_profile(
             profile,
             rust_repo=rust_repo,
-            rest_addr=bind,
+            rest_addr=rest_host,
             rest_port=rest_port,
             api_key=args.api_key,
             server_endpoint=f"{bind}:{server_port}",
@@ -408,41 +527,85 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             replace_servers=True,
             local_only_discovery=True,
             local_kad_seed=known_contacts()[0],
+            openapi_contract=Path(pair.config["openapi"]) if pair else None,
             settings={
                 "network.ed2kEnabled": True,
                 "network.kadEnabled": True,
                 "network.p2p.bindIp": bind,
                 "network.p2p.tcpPort": tcp_port,
                 "network.p2p.udpPort": udp_port,
-                "security.obfuscationEnabled": correlation is not None,
+                **(native_kad_serving.LIMITS if serving else {}),
+                "security.obfuscationEnabled": correlation is not None or native_proof.get("ed2kObfuscation", False),
             },
         )
+        if intermediary:
+            relay = native_kad_source_replay.Index(
+                bind, udp_port, tcp_port, native_kad_rendezvous.relay_node_id(stock=stock_promotion or stock_fallback),
+            )
+            native_kad_source_replay.seed_id(profile / rust_client.RUST_PROFILE_METADATA_FILE, relay)
         output = paths.source_artifacts_dir / "rust-native-firewall.out"
         child_env = dtt.rust_diagnostics_child_env(paths.source_artifacts_dir / "diagnostics" / "rust")
         child_env["RUST_LOG"] = "info,emulebb_core::kad_udp_firewall_check=debug"
+        if recovery or translated:
+            child_env["RUST_LOG"] = "info,emulebb_core=debug"
+        if serving:
+            # The physical affinity is applied once the daemon has started.
+            # Choose the worker budget before Tokio builds its scheduler.
+            native_kad_serving.constrain_child(child_env)
         if correlation:
             child_env["RUST_LOG"] += ",emulebb_kad_dht::publish=debug"
-        process = rust_client.start_rust_client_executable(
-            executable,
-            profile,
-            output,
-            env=child_env,
-        )
+        if pair:
+            process = pair.start(rust_client, output, profile, child_env)
+        else:
+            process = rust_client.start_rust_client_executable(
+                executable,
+                profile,
+                output,
+                env=child_env,
+            )
         owned.callback(rust_client.stop_process_tree, process)
-        base = f"http://{bind}:{rest_port}"
-        rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
+        base = f"http://{rest_host}:{rest_port}"
+        if pair:
+            wait_for_rest_ready(base, process, output, args.api_key, args.rest_ready_timeout_seconds)
+        else:
+            rest_smoke.wait_for_rest_ready(base, args.api_key, args.rest_ready_timeout_seconds)
         request_json(base, "POST", "/api/v1/servers/operations/connect", args.api_key, {})
-        stream, _ = server.accept()
-        owned.enter_context(stream)
-        stream.settimeout(10)
+        stream, refused_probe = accept_plain_server_login(
+            owned, server, expect_probe=correlation is not None or native_proof.get("ed2kObfuscation", False),
+        )
+        if verify:
+            native_proof["refusedPreferredTransport"] = refused_probe
         marker, opcode, payload = receive_frame(stream)
         if (marker, opcode) != (ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_LOGINREQUEST):
             raise RuntimeError("Local witness did not receive a plaintext eD2K login")
         login = ed2k_wire.decode_login_request(payload)
-        assigned_low_id = 7
-        stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, struct.pack("<II", assigned_low_id, 0)))
+        if serving and (login["tcp_port"] != tcp_port or tcp_port != udp_port):
+            raise RuntimeError("Shared Buddy listener and eD2K login ports differ")
+        if intermediary:
+            identity = native_kad_interop.NativeKadPeer(
+                bind, tcp_port, udp_port, relay.node_id, bytes.fromhex(login["user_hash"]),
+            )
+            for reporter in reporters:
+                reporter.relay = identity
+        assigned_id = int.from_bytes(socket.inet_aton(bind), "little") if intermediary else 7
+        assignment = struct.pack("<II", assigned_id, 0)
+        if translated:
+            # Keep LowID but establish the public IPv4 used by both Kad checks.
+            assignment += struct.pack("<I", 0) + socket.inet_aton(bind)
+        stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, assignment))
         wait_for_ed2k_connected(base, args.api_key, 15)
         request_json(base, "POST", "/api/v1/kad/operations/start", args.api_key, {})
+        if verify:
+            keep = paths.source_artifacts_dir / "diagnostics" / "rust"
+
+            def bootstrap(host: str, port: int) -> None:
+                request_json(
+                    base, "POST", "/api/v1/kad/operations/bootstrap", args.api_key, {"address": host, "port": port},
+                )
+
+            legacy, native_proof["clear"] = native_kad_interop.legacy_exchange(
+                owned, bind, lab.helpers[0], directory=keep, pid=process.pid, bootstrap=bootstrap,
+            )
         request_json(
             base, "POST", "/api/v1/kad/operations/import-nodes-url", args.api_key,
             {"url": reporters[0].nodes_url},
@@ -458,17 +621,38 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             get_ready,
             timeout_seconds=args.kad_running_timeout_seconds,
             interval_seconds=1,
-            description="native Kad proof's ten known loopback reporters",
+            description="native Kad proof's ten known local reporters",
         )
-        arm_referrals.set()
         with output.open("rb") as log_file:
             log_offset = log_file.seek(0, os.SEEK_END)
+        arm_referrals.set()
         request_json(base, "POST", "/api/v1/kad/operations/recheck-firewall", args.api_key, {})
+        if translated:
+            evidence = translation.run(
+                process=process, artifacts=paths.source_artifacts_dir, output=output, arm=arm_recovery,
+                base=base, key=args.api_key, tcp=tcp_port, user_hash=login["user_hash"],
+            )
+            return {
+                "sourceRevision": runtime["source"]["revision"], "executableSha256": dtt.file_sha256(executable),
+                "runnerRevision": dtt.git_head_revision(REPO_ROOT), "knownContacts": contacts["contactCount"],
+                "ed2kServerLowId": assigned_id, "translation": evidence,
+            }
 
         def round_summary() -> str | None:
             with output.open("rb") as log_file:
                 log_file.seek(log_offset)
                 log = log_file.read().decode("utf-8", errors="replace")
+            # A positive UDP result is immediate. Wait for the associated
+            # TCP exchange to finish as well so the helper's untouched UDP
+            # path is released before the separate HELLO test.
+            if (
+                verify
+                and f"Kad UDP firewall check completed from {native_helper.udp}" in log
+                and f"sent OP_FWCHECKUDPREQ to firewall-check helper {native_helper.tcp}" in log
+            ):
+                return "independent-keyed"
+            if serving and "Kad UDP firewall check completed from" in log and "external_udp_port=0" in log:
+                return "open-shared"
             if firewall_case == "disconnect" and "Kad UDP firewall check: firewalled" in log:
                 return "firewalled"
             if firewall_case == "keyed-probe" and log.count("Kad UDP firewall check completed from") >= 2:
@@ -487,6 +671,19 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
             interval_seconds=1,
             description=f"Kad native {firewall_case} round verdict",
         )
+        pong_reporters = sum(bool(peer.evidence().get("pongReplies")) for peer in reporters)
+        if pong_reporters < 2:
+            raise RuntimeError("Firewall check lacked two independent UDP port reporters")
+        if verify:
+            proof = native_kad_interop.verify_exchange(
+                native_helper, legacy, native_proof, directory=keep, pid=process.pid,
+                local_port=udp_port, bootstrap=bootstrap,
+            )
+            return {
+                "sourceRevision": runtime["source"]["revision"], "rustExecutableSha256": dtt.file_sha256(executable),
+                "runnerRevision": dtt.git_head_revision(REPO_ROOT), "distinctPongReporters": pong_reporters,
+                "verdict": verdict, "nativePeer": proof,
+            }
         witnesses = [tester.evidence() for tester in testers]
         accepted = [row for row in witnesses if row.get("unbiasedRequests") == 1]
         if len(accepted) < (1 if firewall_case == "keyed-probe" else 2):
@@ -494,28 +691,73 @@ def observe_native_firewall(paths, args: argparse.Namespace) -> dict[str, object
         for row in accepted:
             if row.get("priorUdpPackets", 0) or row["firewallRequestDetails"] != [{
                 "internalPort": udp_port,
-                "externalPort": external_port,
+                "externalPort": 0 if serving else external_port,
                 "senderKeyPresent": True,
                 "priorUdp": False,
             }]:
                 raise RuntimeError("Native tester saw a biased request or unexpected UDP port or key")
             if firewall_case == "disconnect" and row.get("closedAfterRequest") != 1:
                 raise RuntimeError("Closed verdict lacked a post-request helper disconnect")
-            if firewall_case == "keyed-probe" and row.get("keyedUdpProbeReplies") != 2:
-                raise RuntimeError("Open verdict lacked keyed external and internal probes")
+            expected_probes = 1 if serving else 2
+            if firewall_case == "keyed-probe" and row.get("keyedUdpProbeReplies") != expected_probes:
+                raise RuntimeError("Open verdict lacked a keyed probe for each distinct port")
         report = {
             "sourceRevision": runtime["source"]["revision"],
             "executableSha256": dtt.file_sha256(executable),
-            "runnerRevision": dtt.git_head_revision(REPO_ROOT),
+            "runnerRevision": pair.config["runner"] if pair else dtt.git_head_revision(REPO_ROOT),
             "knownContacts": contacts["contactCount"],
-            "distinctPongReporters": sum(bool(peer.evidence().get("pongReplies")) for peer in reporters),
-            "ed2kServerLowId": assigned_low_id,
+            "distinctPongReporters": pong_reporters,
+            ("ed2kServerHighId" if intermediary else "ed2kServerLowId"): assigned_id,
+            "refusedPreferredTransport": refused_probe,
             "verdict": verdict,
             "testerWitnesses": witnesses,
         }
+        if intermediary:
+            if assigned_id < ed2k_wire.LOW_ID_CEILING:
+                raise RuntimeError("A reachable intermediary needs a local HighID")
+            report["tcpChecks"] = native_kad_rendezvous.require_eligible(reporters, base, args.api_key)
+            if serving:
+                report["serving"] = native_kad_serving.run(
+                    dtt=dtt, lab=lab, relay=identity, base=base, key=args.api_key, process=process,
+                    stream=stream, profile=profile,
+                )
+                report["serving"]["requestedRuntimeWorkers"] = int(child_env["TOKIO_WORKER_THREADS"])
+            elif fallback:
+                report["fallback"] = native_kad_promotion.observe_fallback(
+                    dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
+                    rust_repo=rust_repo, exe=executable,
+                    stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                    if stock_fallback else None,
+                )
+            elif promotion:
+                report["promotion"] = native_kad_promotion.observe(
+                    dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
+                    rust_repo=rust_repo, exe=executable,
+                    stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                    if stock_promotion else None,
+                )
+            else:
+                report["rendezvous"] = native_kad_rendezvous.observe(
+                    pair=pair,
+                    dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
+                )
         if offers:
+            if isinstance(offers, RotationOffers) or recovery:
+                # Hold the ten routes live across both Buddy searches. The
+                # imported rows otherwise become due together and maintenance
+                # refreshes just one unrelated contact per minute.
+                for reporter in reporters:
+                    assert isinstance(reporter, BuddyCandidate)
+                    reporter.send_hello((bind, udp_port))
+            round_two = None
+            if recovery:
+                round_two = RecoveryRound(
+                    owned, bind=bind, tcp=tcp_port, internal=udp_port, external=external_port,
+                    output=output, arm=arm_recovery,
+                )
             report["buddy"] = observe_outbound_buddy(
                 offers, reporters, paths.source_artifacts_dir, base, args.api_key, bind, tcp_port, login["user_hash"],
+                paths=paths, args=args, recovery=round_two, pid=process.pid,
             )
         if correlation:
             report["targetCorrelation"] = observe_target_correlation(
@@ -589,6 +831,7 @@ def observe_outbound_buddy(
     bind: str,
     tcp_port: int,
     user_hash: str,
+    *, pid: int, paths=None, args=None, recovery: RecoveryRound | None = None,
 ) -> dict[str, object]:
     """Prove outgoing HELLO readiness, callback relay, and withdrawn publish eligibility."""
     if not offers.first_hello.wait(55) or not offers.reserve_offer.wait(3):
@@ -629,6 +872,8 @@ def observe_outbound_buddy(
         lambda: relay_publication(first_hash),
         timeout_seconds=45, interval_seconds=0.5, description="source publication through the verified reserve",
     )
+    if recovery is not None:
+        recovery.start(base, api_key, reporters, first_hash, expected_tags)
     with socket.create_server((bind, 0)) as requester:
         requester.settimeout(6)
         offers.relay(bytes.fromhex(first_hash), requester.getsockname())
@@ -642,6 +887,26 @@ def observe_outbound_buddy(
                 or payload[1:17].hex().upper() != user_hash
             ):
                 raise RuntimeError("Native requester did not receive the verified daemon's callback HELLO")
+
+    if recovery is not None:
+        return {
+            "advertisedDuringInitialHandshake": False, "reserveHelloVerified": True,
+            "sourcePublication": publication, "callbackHelloMatched": True,
+            "recovery": recovery.finish(offers, user_hash),
+        }
+
+    if isinstance(offers, RotationOffers):
+        assert isinstance(offers.reserve, RotationPeer)
+        rotation = observe_rotation(
+            dtt=dtt, paths=paths, args=args, reserve=offers.reserve, reporters=reporters,
+            target_hash=first_hash, bind=bind, tcp_port=tcp_port, previous=expected_tags, pid=pid, publisher_hash=bytes.fromhex(user_hash),
+            stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+            if args.native_firewall_case == "stock-buddy-rotation" else None,
+        )
+        return {
+            "advertisedDuringInitialHandshake": False, "reserveHelloVerified": True,
+            "sourcePublication": publication, "callbackHelloMatched": True, "rotation": rotation,
+        }
 
     offers.close_reserve.set()
     wait_for(
@@ -773,7 +1038,10 @@ def main(argv: list[str] | None = None) -> int:
         app_exe=args.app_exe,
         artifacts_dir=args.artifacts_dir,
         keep_artifacts=args.keep_artifacts,
-        require_app_exe=not (args.native_firewall_case or args.native_ingress_admission),
+        require_app_exe=not (
+            args.native_firewall_case or args.native_ingress_admission or args.native_source_replay
+            or args.native_direct_callback or args.native_queued_callback or args.native_keyword_phrases
+        ),
     )
     report: dict[str, object] = {
         "suite": SUITE_NAME,
@@ -786,6 +1054,41 @@ def main(argv: list[str] | None = None) -> int:
     current_phase = "initializing"
 
     try:
+        if args.native_keyword_phrases:
+            from emule_test_harness import native_kad_keywords
+
+            current_phase = f"native_keyword_phrases_{args.native_keyword_phrases}"
+            evidence = report["checks"]["keywordPhrases"] = {"runnerRevision": dtt.git_head_revision(REPO_ROOT)}
+            native_kad_keywords.observe(
+                dtt=dtt, paths=paths, args=args, report=evidence,
+                stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                if args.native_keyword_phrases == "stock" else None,
+            )
+            report["status"] = "passed"
+            return 0
+        if args.native_direct_callback or args.native_queued_callback:
+            role = "queued" if args.native_queued_callback else "discovery"
+            case = args.native_direct_callback or args.native_queued_callback
+            current_phase = f"native_direct_callback_{role}_{case}"
+            report["checks"]["directCallback"] = native_direct_callback.observe_callback(
+                dtt=dtt, paths=paths, args=args, runner_revision=dtt.git_head_revision(REPO_ROOT),
+                rust_repo=dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust"),
+                case=case, role=role,
+                seed_dir=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir),
+            )
+            report["status"] = "passed"
+            return 0
+        if args.native_source_replay:
+            current_phase = f"native_source_replay_{args.native_source_replay}"
+            report["checks"]["sourceReplay"] = native_kad_source_replay.observe(
+                dtt=dtt, paths=paths, args=args, runner_revision=dtt.git_head_revision(REPO_ROOT),
+                rust_repo=dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust"),
+                route={"direct": 1, "buddy": 3, "translated": 6}[args.native_source_replay.removeprefix("stock-")],
+                stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
+                if args.native_source_replay.startswith("stock-") else None,
+            )
+            report["status"] = "passed"
+            return 0
         if args.native_ingress_admission:
             current_phase = "native_ingress_admission"
             report["checks"]["nativeIngressAdmission"] = observe_native_ingress_admission(paths, args)

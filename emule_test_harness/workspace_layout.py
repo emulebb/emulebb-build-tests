@@ -89,6 +89,15 @@ def resolve_rust_openapi_contract() -> Path:
     return tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
 
 
+def contract_repository(workspace_root: Path, caller: Path, repository: str) -> Path:
+    """Use registered companions when the harness is running in a workstream."""
+    # The fast CI preflight checks out only three pinned repositories. It
+    # deliberately has neither Builder nor a local workstream registry.
+    if caller == (workspace_root / "repos" / "emulebb-build-tests").resolve():
+        return workspace_root / "repos" / repository
+    return resolve_selected_workspace_repo(caller, repository)
+
+
 def resolve_selected_workspace_repo(test_repo_root: Path, repository: str) -> Path:
     """Resolve a companion through Builder topology and verified registration.
 

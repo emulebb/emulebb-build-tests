@@ -18,16 +18,18 @@ from pathlib import Path
 from typing import Any
 
 from .ed2k_server import ManagedProcess, UnsupportedEd2kServerCapability
-from .multi_client import resolve_manifest_repo
 from .paths import get_workspace_output_root, reject_windows_temp_path
 from .script_modules import load_script_module
 from .workspace_layout import resolve_selected_workspace_repo
 
 
-live_common = load_script_module("emule_live_profile_common_rust_ed2k", "emule-live-profile-common.py")
+live_common = load_script_module(
+    "emule_live_profile_common_rust_ed2k", "emule-live-profile-common.py", desktop_owner=__name__,
+)
 RUST_ED2K_SERVER_EXE_ENV = "EMULEBB_TEST_RUST_ED2K_SERVER_EXE"
 RUST_ED2K_WSL_DISTRIBUTION_ENV = "EMULEBB_TEST_WSL_DISTRIBUTION"
 MANAGED_SERVER_BUILD_SCHEMA = "emulebb.ed2k-server-managed-build/1"
+SERVER_UPSTREAM_URL = "https://github.com/andrey23127/ed2k-server.git"
 
 
 def server_build_command(*, clean: bool = False) -> list[str]:
@@ -74,15 +76,6 @@ class RustEd2kServerLaunch:
     health: dict[str, Any]
 
 
-def resolve_server_repo(workspace_root: Path, override: str | None) -> Path:
-    """Resolves the managed Rust server repository from the workspace manifest."""
-
-    candidate = Path(override).resolve() if override else resolve_manifest_repo(workspace_root, "ed2k_server")
-    if not (candidate / "Cargo.toml").is_file():
-        raise RuntimeError(f"Rust ED2K server repo was not found at '{candidate}'.")
-    return candidate
-
-
 def resolve_server_exe(override: str | None) -> Path:
     """Resolves the staged Linux Rust server binary under the output root."""
 
@@ -123,7 +116,8 @@ def build_or_skip_server_binary(
         raise RuntimeError(
             "Rust --ed2k-server-repo overrides require --ed2k-server-exe; canonical Rust builds are owned by emule_workspace."
         )
-    resolve_server_repo(workspace_root, None)
+    # Builder owns the upstream checkout and refresh. Harness-only and
+    # registered workspaces need no local server clone or generated manifest.
     build_repo = resolve_selected_workspace_repo(Path(__file__).resolve().parents[1], "emulebb-build")
     command = server_build_command()
     completed = subprocess.run(
@@ -131,7 +125,6 @@ def build_or_skip_server_binary(
         cwd=build_repo,
         text=True,
         capture_output=True,
-        timeout=900,
         check=False,
     )
     result = {
@@ -192,8 +185,21 @@ def _verify_current_override(
         raise RuntimeError(f"Current ed2k-server verification failed: {completed.stderr.strip()}")
 
 
+def is_current_server_source(receipt: dict[str, object]) -> bool:
+    """Require a managed build of the exact official tip selected for the campaign."""
+    revision = receipt.get("sourceRevision")
+    return (
+        receipt.get("schema") == MANAGED_SERVER_BUILD_SCHEMA
+        and receipt.get("sourceUrl") == SERVER_UPSTREAM_URL
+        and receipt.get("upstreamUrl") == SERVER_UPSTREAM_URL
+        and isinstance(revision, str)
+        and revision == receipt.get("upstreamTip")
+        and re.fullmatch(r"[0-9a-f]{40}", revision) is not None
+    )
+
+
 def verify_server_stage(server_exe: Path, receipt_path: Path) -> dict[str, object]:
-    """Verify executable bytes for a managed fork stage or a historical upstream stage."""
+    """Verify executable bytes for a current or historical upstream stage."""
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -210,11 +216,8 @@ def verify_server_stage(server_exe: Path, receipt_path: Path) -> dict[str, objec
                for field in ("sourceRevision", "upstreamTip", "builderRevision"))
     ):
         raise RuntimeError(f"Invalid ed2k-server build receipt: {receipt_path}")
-    if receipt["schema"] == MANAGED_SERVER_BUILD_SCHEMA and (
-        receipt.get("sourceUrl") != "https://github.com/emulebb/ed2k-server.git"
-        or receipt.get("upstreamUrl") != "https://github.com/andrey23127/ed2k-server.git"
-    ):
-        raise RuntimeError(f"Invalid managed ed2k-server source URLs in receipt: {receipt_path}")
+    if receipt["schema"] == MANAGED_SERVER_BUILD_SCHEMA and not is_current_server_source(receipt):
+        raise RuntimeError(f"Managed ed2k-server receipt must identify the official upstream tip: {receipt_path}")
     with server_exe.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     if digest != receipt.get("sha256"):
@@ -329,6 +332,7 @@ def start_wsl_managed_executable(
     distribution: str | None = None,
     rust_log: str | None = None,
     stdin: int | None = None,
+    python_script: bool = False,
 ) -> RustWslProcess:
     """Start a PID-backed WSL executable with optional caller-owned stdin.
 
@@ -339,6 +343,11 @@ def start_wsl_managed_executable(
     linux_exe = wsl_path(executable, distribution)
     linux_pid = wsl_path(pid_path, distribution)
     linux_helper = wsl_path(Path(__file__).with_name("wsl_managed_process.sh"), distribution)
+    if python_script:
+        if executable.suffix != ".py" or executable.resolve().parent != Path(__file__).resolve().parent:
+            raise ValueError("Only installed Harness modules can start via the guest Python")
+        linux_args = ["-B", linux_exe, *linux_args]
+        linux_exe = "/usr/bin/python3"
     child_command = wsl_managed_child_command(linux_exe, linux_args, rust_log)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("wb", buffering=0) as log_handle:
@@ -444,6 +453,7 @@ def build_server_config(
     advertised_address: str,
     protocol_obfuscation: bool = True,
     offerfiles_v1: bool = False,
+    offerfiles_batch_max: int | None = None,
     soft_limit_files: int = 5000,
     hard_limit_files: int = 200000,
     get_sources_cache_seconds: int = 1,
@@ -461,6 +471,11 @@ def build_server_config(
         raise ValueError("soft_limit_files must be non-negative.")
     if hard_limit_files < 0:
         raise ValueError("hard_limit_files must be non-negative.")
+    if offerfiles_batch_max is not None and (
+        not offerfiles_v1 or type(offerfiles_batch_max) is not int
+        or not 0 < offerfiles_batch_max < hard_limit_files or not soft_limit_files
+    ):
+        raise ValueError("offerfiles_batch_max requires v1, a positive soft limit and a larger hard limit.")
     if not 1 <= get_sources_cache_seconds <= 600:
         raise ValueError("get_sources_cache_seconds must be between 1 and 600.")
     hash_filter_paths = [hash_filter_path] if hash_filter_path else []
@@ -483,6 +498,7 @@ def build_server_config(
             "hard_limit_files": hard_limit_files,
             "ping_delay_seconds": 600,
             "offerfiles_v1": offerfiles_v1,
+            **({"offerfiles_batch_max": offerfiles_batch_max} if offerfiles_batch_max is not None else {}),
             "getsources_cache_secs": get_sources_cache_seconds,
         },
         "content_filter": {
@@ -532,6 +548,7 @@ def build_server_config(
         f"hard_limit_files = {hard_limit_files}",
         "ping_delay_seconds = 600",
         f"offerfiles_v1 = {str(offerfiles_v1).lower()}",
+        *([f"offerfiles_batch_max = {offerfiles_batch_max}"] if offerfiles_batch_max is not None else []),
         f"getsources_cache_secs = {get_sources_cache_seconds}",
         "",
         "[content_filter]",
@@ -590,40 +607,6 @@ class RustEd2kAdminError(RuntimeError):
         super().__init__(f"Rust ED2K admin request failed: {path} status={status_code} body={body!r}")
 
 
-def normalize_file_response(payload: dict[str, Any]) -> dict[str, Any]:
-    """Normalizes the Rust exact-file response to the provider-neutral shape."""
-
-    native_sources = payload.get("sources")
-    endpoints: list[dict[str, Any]] = []
-    if isinstance(native_sources, list):
-        for source in native_sources:
-            if not isinstance(source, dict):
-                continue
-            endpoints.append(
-                {
-                    "host": str(source.get("ip") or ""),
-                    "port": int(source.get("port") or 0),
-                    "complete": bool(source.get("complete")),
-                    "user_hash": str(source.get("user_hash") or "").upper(),
-                }
-            )
-    source_count = payload.get("source_count")
-    complete_source_count = payload.get("complete_source_count")
-    return {
-        "hash": str(payload.get("hash") or "").upper(),
-        "name": str(payload.get("name") or ""),
-        "size": int(payload.get("size") or 0),
-        "sources": int(source_count) if source_count is not None else len(endpoints),
-        "complete_sources": (
-            int(complete_source_count)
-            if complete_source_count is not None
-            else sum(1 for endpoint in endpoints if endpoint["complete"])
-        ),
-        "endpoints": endpoints,
-        "sources_truncated": bool(payload.get("sources_truncated")),
-    }
-
-
 @dataclass(frozen=True)
 class RustEd2kServerControl:
     """Semantic control adapter over the Rust server's native admin API."""
@@ -645,17 +628,6 @@ class RustEd2kServerControl:
             normalized["client_name"] = str(row.get("nick") or "")
             clients.append(normalized)
         return clients
-
-    def get_file(self, file_hash: str) -> dict[str, Any] | None:
-        try:
-            payload = admin_request(self.admin_base_url, f"/api/files/{file_hash.upper()}")
-        except RustEd2kAdminError as exc:
-            if exc.status_code == 404:
-                return None
-            raise
-        if not isinstance(payload, dict):
-            raise RuntimeError(f"Rust ED2K file response was not an object: {payload!r}")
-        return normalize_file_response(payload)
 
     def wait_for_client(self, name_fragment: str, timeout_seconds: float) -> dict[str, Any]:
         observations: list[dict[str, object]] = []
@@ -748,91 +720,6 @@ class RustEd2kServerControl:
             f"ED2K client {name_fragment!r} shared-file publication",
         )
 
-    def wait_for_file(self, file_hash: str, timeout_seconds: float) -> dict[str, Any]:
-        observations: list[dict[str, object]] = []
-
-        def resolve():
-            row = self.get_file(file_hash)
-            if row is not None:
-                result = dict(row)
-                result["observations"] = observations
-                return result
-            observations.append({"observed_at": round(time.time(), 3), "indexed": False})
-            return None
-
-        return live_common.wait_for(resolve, timeout_seconds, 1.0, "ED2K server file publication")
-
-    def wait_for_file_endpoint(
-        self,
-        file_hash: str,
-        host: str,
-        port: int,
-        timeout_seconds: float,
-        description: str = "ED2K server file endpoint publication",
-    ) -> dict[str, Any]:
-        def resolve():
-            row = self.get_file(file_hash)
-            if row is None:
-                return None
-            endpoints = row.get("endpoints")
-            if not isinstance(endpoints, list):
-                return None
-            if any(
-                isinstance(endpoint, dict)
-                and endpoint.get("host") == host
-                and int(endpoint.get("port") or 0) == port
-                for endpoint in endpoints
-            ):
-                return row
-            return None
-
-        return live_common.wait_for(resolve, timeout_seconds, 1.0, description)
-
-    def wait_for_file_endpoint_absent(
-        self,
-        file_hash: str,
-        host: str,
-        port: int,
-        timeout_seconds: float,
-        description: str = "ED2K server file endpoint withdrawal",
-    ) -> dict[str, Any]:
-        """Waits until one exact published endpoint is absent from a file."""
-
-        observations: list[dict[str, object]] = []
-
-        def resolve():
-            row = self.get_file(file_hash)
-            if row is None:
-                observations.append(
-                    {
-                        "indexed": False,
-                        "endpoint_present": False,
-                        "observed_at": round(time.time(), 3),
-                    }
-                )
-                return {"absent": True, "file": None, "observations": observations}
-            endpoints = row.get("endpoints")
-            endpoint_rows = endpoints if isinstance(endpoints, list) else []
-            endpoint_present = any(
-                isinstance(endpoint, dict)
-                and endpoint.get("host") == host
-                and int(endpoint.get("port") or 0) == port
-                for endpoint in endpoint_rows
-            )
-            observations.append(
-                {
-                    "indexed": True,
-                    "endpoint_count": len(endpoint_rows),
-                    "endpoint_present": endpoint_present,
-                    "observed_at": round(time.time(), 3),
-                }
-            )
-            if endpoint_present:
-                return None
-            return {"absent": True, "file": row, "observations": observations}
-
-        return live_common.wait_for(resolve, timeout_seconds, 1.0, description)
-
 
 def launch_server(
     *,
@@ -850,6 +737,7 @@ def launch_server(
     allow_historical: bool = False,
     protocol_obfuscation: bool = True,
     offerfiles_v1: bool = False,
+    offerfiles_batch_max: int | None = None,
     soft_limit_files: int = 5000,
     hard_limit_files: int = 200000,
     server_udp: bool = True,
@@ -915,6 +803,7 @@ def launch_server(
         advertised_address=advertised_address,
         protocol_obfuscation=protocol_obfuscation,
         offerfiles_v1=offerfiles_v1,
+        offerfiles_batch_max=offerfiles_batch_max,
         soft_limit_files=soft_limit_files,
         hard_limit_files=hard_limit_files,
         get_sources_cache_seconds=1,

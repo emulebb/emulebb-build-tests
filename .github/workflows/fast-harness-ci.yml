@@ -27,8 +27,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          # Keep the beta API contract aligned with the tested Rust revision.
-          ref: ecd61279e217c42a994ee0e144871804f4ce2d12
+          # Keep both inputs on the same verified API contract when the router changes.
+          ref: 36abf1fc0bf6bbed2110ddb8cb5a42880d871cfe
           path: repos/emulebb-tooling
 
       - &checkout-rust
@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-rust
-          ref: 744731e0f9f00dc0bb3ea032b7de1d5752b2118d
+          ref: d187df17f1cb8e4d718d2f06187b5b4fe2329061
           path: repos/emulebb-rust
 
       - &setup-python
@@ -51,6 +51,13 @@ jobs:
       - name: Check Rust OpenAPI metadata drift
         working-directory: repos/emulebb-build-tests
         run: python -B scripts/check-rust-openapi-routes.py
+
+      - name: Verify upgrade fixtures against the selected Rust schema
+        working-directory: repos/emulebb-build-tests
+        run: >-
+          python -B -m pytest -q -p no:cacheprovider
+          tests/python/test_rust_metadata.py::test_upgrade_fixture_tracks_selected_rust_schema
+          tests/python/test_rust_metadata.py::test_upgrade_fixture_rolls_back_an_unexpected_schema_shape
 
       - name: Check stock oracle and Harness log artifact names
         working-directory: repos/emulebb-build-tests
@@ -150,15 +157,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: 988b3e4f61eeec8bde68089a695ac2ef3c7e6d9f
+          ref: f6c7aad10123682b52a45c7a2eb8e35e3665688e
           path: repos/emulebb-build
 
       - *checkout-rust
 
-      - name: Checkout the managed ed2k-server fork
+      - name: Checkout current upstream ed2k-server
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: emulebb/ed2k-server
+          repository: andrey23127/ed2k-server
           path: repos/ed2k-server
 
       # The emulebb-miniupnpc-sys crate's build script compiles the bundled

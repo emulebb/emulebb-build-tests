@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .vm_lab_inventory import BSD_MEDIA
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 
 
@@ -71,7 +72,7 @@ def admit_media(target: str, volume: Path, *, retained: Path | None = None) -> d
     if len(checksums) > 2 * 1024**2:
         raise RuntimeError("The official checksum list exceeded its size bound")
     expected = _expected_digest(checksums, name, algorithm)
-    dest = volume / "bsd-release-media" / target / name
+    dest = volume / BSD_MEDIA / target / name
     error = None
     with mechanical_volume_lease(volume) as lease:
         if dest.resolve() != dest:
@@ -115,7 +116,7 @@ def main() -> None:
     parser.add_argument("--report", type=Path, required=True, help="Fresh report under the normal workspace output root.")
     args = parser.parse_args()
     try:
-        volume = configured_volume(required=True)
+        volume = configured_volume(required=True, workload="dragonfly-bsd" if args.target.startswith("dragonfly-") else args.target.split("-")[0])
         sources = get_required_emule_workspace_root().resolve(strict=True)
         output = get_workspace_output_root().resolve(strict=True)
         report = args.report.resolve()

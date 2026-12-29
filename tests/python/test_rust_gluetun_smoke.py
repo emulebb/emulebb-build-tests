@@ -26,6 +26,333 @@ def load_module(name: str = "smoke-rust-gluetun"):
     return module
 
 
+@pytest.mark.parametrize("wrong_owner", [False, True])
+def test_translation_is_scoped_to_exclusive_compose_fixture(monkeypatch, wrong_owner):
+    fixture = load_module("smoke-rust-gluetun-controlled")
+    calls = []
+    project = "emulebb-gluetun-controlled-owned"
+    labels = {"com.docker.compose.service": fixture.SERVER, "com.docker.compose.project": project}
+    record = {"Config": {"Labels": labels},
+              "HostConfig": {"NetworkMode": "host" if wrong_owner else project + "_default"}}
+
+    def docker(*command):
+        if command == ("inspect", "private"):
+            return SimpleNamespace(stdout=json.dumps([record]))
+        calls.append(command)
+
+    monkeypatch.setattr(fixture, "docker", docker)
+    if wrong_owner:
+        with pytest.raises(RuntimeError, match="gateway ownership"):
+            fixture.configure_translations("private", project)
+        assert not calls
+        return
+    fixture.configure_translations("private", project)
+    assert len(calls) == 12 and all(c[:2] == ("exec", "private") for c in calls)
+    for client, (public, port) in fixture.GATEWAY_TARGETS.items():
+        assert ("exec", "private", "ip", "-4", "route", "add", public + "/32",
+                "dev", "tun0", "src", fixture.VPN_IP) in calls
+        for transport in ("tcp", "udp"):
+            assert ("exec", "private", "iptables", "-t", "nat", "-A", "OUTPUT", "-o", "tun0",
+                    "-s", fixture.VPN_IP, "-d", public, "-p", transport, "--dport", str(port),
+                    "-j", "DNAT", "--to-destination", f"{client}:45678") in calls
+
+
+def test_gateway_requires_both_mappings_renewals_and_translated_witnesses():
+    import struct
+    from emule_test_harness import gluetun_recovery_peer as peer
+
+    fixture = load_module("smoke-rust-gluetun-controlled")
+    address, public, port = "10.77.0.241", "198.51.100.8", 45680
+    gateway = peer._translated_gateway(address)
+    rows = [
+        dict(kind="ed2kLogin", port=port), dict(kind="helloAnswer", port=port, udp=port),
+        dict(kind="inboundPong", port=port, witness=40000),
+        dict(kind="kadExchange", port=45678, reply=0x09), dict(kind="kadExchange", port=45678, reply=0x29),
+    ]
+    rows = [dict(row, source=address) for row in rows]
+    endpoints = [dict(role=role, localAddress=f"{address}:45678", advertisedPort=port,
+                      gatewayGrant=dict(externalAddress=f"{public}:{port}", leaseKind="finite"))
+                 for role in ("kad_udp", "ed2k_peer_tcp")]
+    status = {"network": {"binding": {"activeInterfaceId": "tun0", "activeConfiguredAddress": address},
+                          "diagnostics": {"endpoints": endpoints}},
+              "stats": {"ed2kHighId": True}, "kad": {"connected": True, "contactCount": 10}}
+    report = {"assignments": []}
+
+    def ready():
+        return fixture.gateway_ready(address, status, rows, report)
+
+    for i in range(2):
+        for protocol, kind in [(peer.TCP_MAPPING, "tcpGrant"), (peer.UDP_MAPPING, "udpGrant")]:
+            assert not ready()
+            answer = gateway.reply(struct.pack("!BBHHHI", 0, protocol, 0, 45678, 45678, 120))
+            assert struct.unpack_from("!HHI", answer, 8) == (45678, port, 30)
+            action = gateway.snapshot()[1][-1].action
+            assert action == ("grant" if i == 0 else "renew")
+            rows.append(dict(source=address, kind=kind, action=action, internal=45678, port=port, lifetime=30))
+    rows[-1]["source"] = "10.77.0.240"
+    assert not ready()
+    rows[-1]["source"] = address
+    rows[1]["udp"] = 45678
+    assert not ready()
+    rows[1]["udp"] = port
+    for endpoint in endpoints:
+        endpoint["gatewayGrant"]["externalAddress"] = "198.51.100.7:45679"
+        assert not ready()
+        endpoint["gatewayGrant"]["externalAddress"] = f"{public}:{port}"
+    assert not report["assignments"]
+    assert ready()
+    assert report["assignments"][0]["udpRenewals"] == report["assignments"][0]["tcpRenewals"] == 1
+    rows.append(dict(kind="unexpectedPort", source=address))
+    with pytest.raises(RuntimeError, match="internal port"):
+        ready()
+
+
+def test_tunnel_bootstrap_refers_only_other_live_witnesses():
+    import struct
+    from emule_test_harness import gluetun_recovery_peer as peer
+
+    nodes = [SimpleNamespace(node_id=bytes([i]) * 16, bind_ip=ip, udp_port=31000 + i, tcp_port=32000 + i)
+             for i, ip in enumerate(peer.KAD_ADDRESSES, 1)]
+    for sender in nodes:
+        reply = peer._bootstrap_reply(sender, nodes)
+        assert reply[:18] == b"\xe4\x09" + sender.node_id
+        assert struct.unpack_from("<HBH", reply, 18) == (sender.tcp_port, 9, len(nodes) - 1)
+        assert list(struct.iter_unpack("<16sIHHB", reply[23:])) == [
+            (node.node_id, int(peer.IPv4Address(node.bind_ip)), node.udp_port, node.tcp_port, 9)
+            for node in nodes if node is not sender
+        ]
+
+
+def test_tunnel_source_reserves_complete_metadata_and_splits_delivery(monkeypatch):
+    import struct
+    from emule_test_harness import gluetun_recovery_peer as peer
+    from emule_test_harness import native_slot_recycle as slots
+
+    wire = peer.ed2k_wire
+    file_hash, parts = b"x" * 16, b"s" * 32
+    monkeypatch.setattr(slots, "_fixture_hashes", lambda: (file_hash, parts))
+    events = []
+    source_a, source_b = peer.TRANSFER_HOSTS
+
+    def replay(address, ranges, *, same=True):
+        payload = b"\x10" + b"u" * 16 + struct.pack("<IH", 8, peer.TRANSFER_HOSTS[address])
+        frames = [wire.Ed2kFrame(wire.PROTO_EDONKEY, slots.OP_HELLO, payload)]
+        for code in (slots.OP_REQUESTFILENAME, slots.OP_SETREQFILEID, slots.OP_HASHSETREQUEST, slots.OP_STARTUPLOADREQ):
+            frames.append(wire.Ed2kFrame(wire.PROTO_EDONKEY, code, file_hash))
+        for start, end in ranges:
+            data = file_hash + struct.pack("<6I", start, 0, 0, end, 0, 0)
+            frames.append(wire.Ed2kFrame(wire.PROTO_EDONKEY, wire.OP_REQUESTPARTS, data))
+        monkeypatch.setattr(slots, "_receive", lambda *_: frames.pop(0))
+
+        def send(data):
+            frame = wire.decode_frame_bytes(data)
+            if frame.opcode == slots.OP_HASHSETANSWER:
+                assert frame.payload == file_hash + b"\x02\x00" + parts
+            if frame.opcode == wire.OP_SENDINGPART:
+                start, end = struct.unpack_from("<II", frame.payload, 16)
+                assert frame.payload[24:] == (b"A" if address == source_a else b"B") * (end - start)
+
+        sock = SimpleNamespace(sendall=send, recv=lambda _: b"")
+        peer._serve_download(sock, "10.77.0.1", address, lambda value: same and value == b"u" * 16, events.append)
+        assert not frames
+
+    head = [(i, min(i + slots.TAIL_SIZE, slots.PART_SIZE)) for i in range(0, slots.PART_SIZE, slots.TAIL_SIZE)]
+    tail = [(slots.PART_SIZE, slots.OVERLAP_PAYLOAD_BYTES)]
+    replay(source_a, head + tail)
+    replay(source_b, tail)
+    assert [row["sentBytes"] for row in events] == [slots.PART_SIZE, slots.TAIL_SIZE]
+    assert [row["kind"] for row in events] == ["heldTail", "transferTail"]
+    with pytest.raises(wire.Ed2kWireError, match="range"):
+        replay(source_b, head)
+    with pytest.raises(wire.Ed2kWireError, match="identity"):
+        replay(source_b, tail, same=False)
+
+
+def test_tunnel_download_requires_identical_job_verified_prefix_and_cold_digest(monkeypatch):
+    from emule_test_harness import gluetun_recovery_peer as peer
+    from emule_test_harness import native_slot_recycle as slots
+
+    monkeypatch.setattr(slots, "_fixture_hashes", lambda: (b"x" * 16, b"s" * 32))
+    first = {"index": 0, "presentBytes": slots.PART_SIZE, "complete": False}
+    parts = [first, {"index": 1, "presentBytes": 0, "complete": False}]
+    row = {"id": "7", "hash": (b"x" * 16).hex(), "sizeBytes": slots.OVERLAP_PAYLOAD_BYTES,
+           "state": "downloading", "payloadVerified": False}
+    events, posts, report = [], [], {}
+
+    def request(path, body=None):
+        if body:
+            assert path == "/downloads" and body["intent"] == "started"
+            posts.append(body["source"]["link"])
+        elif "parts?" in path:
+            return parts
+        else:
+            assert path == "/downloads/7"
+        return row
+
+    digest = "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e"
+    trial = peer.TransferTrial(request, lambda: list(events), lambda _: digest, report)
+    assert not trial.held()
+    events.append({"kind": "heldTail", "sentBytes": slots.PART_SIZE})
+    assert not trial.held()
+    first["complete"] = True
+    assert trial.held()
+    row["id"] = "8"
+    with pytest.raises(RuntimeError, match="identity"):
+        trial.held(offline=True)
+    row["id"] = "7"
+    assert trial.held(offline=True)
+    row.update(state="completed", payloadVerified=True,
+               delivery={"state": "delivered", "path": "/data/incoming/" + peer.TRANSFER_NAME})
+    assert not trial.finished()
+    events.append({"kind": "transferTail", "sentBytes": slots.TAIL_SIZE})
+    assert trial.finished() and trial.finished(cold=True)
+    assert len(posts) == 1 and posts[0].endswith(f"|/|sources,10.77.0.1:{peer.TRANSFER_PORT}|/")
+    assert report["transfer"]["coldSha256"] == digest
+    digest = "0" * 64
+    with pytest.raises(RuntimeError, match="bytes differ"):
+        trial.finished(cold=True)
+    events.append({"kind": "transferError"})
+    with pytest.raises(RuntimeError, match="source failed"):
+        trial.finished(cold=True)
+
+
+def test_lease_trial_requires_fresh_independent_evidence(tmp_path, monkeypatch):
+    # Linux guests cannot import the Windows host process monitor.
+    monkeypatch.setitem(sys.modules, "emule_test_harness.nat_lease_campaign", None)
+    module = load_module("smoke-rust-gluetun-controlled")
+    address = "10.77.0.241"
+    port = module.LEASE_PORTS[1]
+    current = [{"source": address, "kind": kind, "port": port} for kind in ("ed2kLogin", "kadExchange")]
+    current[1].update(responder="10.77.0.4", reply=0x09)
+    current.extend([{"source": address, "kind": "inboundPong", "port": port, "witness": 32001},
+                    {"source": address, "kind": "helloAnswer", "port": port, "udp": port}])
+    rows = current.copy()
+    endpoints = [{"localAddress": f"{address}:{port}", "advertisedPort": port, "gatewayGrant": None, "role": role}
+                 for role in ("ed2k_peer_tcp", "kad_udp")]
+    network = {"diagnostics": {"forwardedPort": {"source": "leaseFile", "status": "assigned", "port": port,
+                                                  "lastChangedAtUnixSecs": 7, "bindConflict": False},
+                               "endpoints": [], "readiness": "stopped"},
+               "binding": {"resolveResult": "resolved", "activeConfiguredAddress": address,
+                           "activeInterfaceId": "tun0", "activeInterfaceIndex": 12}}
+    report = {"assignments": []}
+    trial = module.LeaseTrial(tmp_path, lambda: network, lambda: rows, report)
+    monkeypatch.setattr(module, "wait_until", lambda test, *_: test() or pytest.fail("unexpected incomplete binding"))
+    status = {"network": network, "stats": {"ed2kHighId": True},
+              "kad": {"connected": True, "running": True, "contactCount": 10}}
+    trial.assign(address, port)
+    assert json.loads((tmp_path / "lease.json").read_text())["port"] == port
+    assert report["lastBinding"]["readiness"] == "stopped"
+    network["diagnostics"].update(endpoints=endpoints, readiness="ready")
+    assert not trial.verified(address, status)
+    rows.extend(dict(row, source="10.77.0.240") for row in current)
+    rows.extend(dict(row, port=port - 1) for row in current)
+    assert not trial.verified(address, status)
+    rows.extend(current[:2])
+    assert not trial.verified(address, status)
+    rows.append(current[2])
+    rows.append(dict(current[3], udp=port - 1))
+    assert not trial.verified(address, status)
+    rows.append(current[3])
+    network["diagnostics"]["endpoints"] = endpoints[:1]
+    assert not trial.verified(address, status)
+    assert not report["latestPeerServices"]["matchingListeners"]
+    network["diagnostics"]["endpoints"] = endpoints
+    assert not trial.verified(address, status)  # No independent lookup yet.
+    status["kad"].update(connected=False, contactCount=9)
+    rows.extend([current[1], dict(current[1], reply=0x29), dict(current[1], port=port + 1, responder="10.77.0.5")])
+    assert not trial.verified(address, status)
+    pending = report["latestPeerServices"]
+    assert pending["kadRunning"] and pending["kadContacts"] == 9
+    assert pending["bootstrapResponders"] == 1 and pending["lookupResponders"] == 1
+    status["kad"].update(connected=True)
+    assert not trial.verified(address, status)  # The full set must be recovered.
+    status["kad"].update(contactCount=10)
+    assert trial.verified(address, status)
+    assert len(report["assignments"]) == 1
+    clock = [0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    trial.renew()
+
+    def wait_for_tail(probe, **options):
+        assert options["timeout_seconds"] > 20 * 60
+        for moment in range(0, 1200, 150):
+            clock[0] = moment
+            assert not probe()
+        clock[0] = 1200
+        assert probe()
+
+    monkeypatch.setattr(module, "wait_for", wait_for_tail)
+    transfer = SimpleNamespace(finished=lambda: clock[0] >= 1200)
+    trial.await_delivery(address, transfer)
+    assert report["samePortRenewals"] == 8
+    assert len(report["assignments"]) == 1 and trial.port == port
+    network["diagnostics"]["forwardedPort"] = dict(network["diagnostics"]["forwardedPort"], lastChangedAtUnixSecs=9)
+    with pytest.raises(RuntimeError, match="assignment changed"):
+        trial.await_delivery(address, transfer)
+    rows.append({"kind": "competingMapping", "source": "10.77.0.240"})
+    with pytest.raises(RuntimeError, match="ownership"):
+        trial.verified(address, status)
+
+
+def test_tunnel_withdrawal_requires_route_loss_and_no_retained_listener(tmp_path):
+    module = load_module("smoke-rust-gluetun-controlled")
+    grant = {"source": "leaseFile", "port": None, "status": "route_unavailable"}
+    state = {"forwardedPort": grant, "endpoints": []}
+    network = {"diagnostics": state, "binding": {"resolveResult": "waiting"}}
+    trial = module.LeaseTrial(tmp_path, lambda: network, lambda: [], {})
+    assert trial.withdrawn()
+    grant["status"] = "expired"
+    assert not trial.withdrawn()
+    grant["status"] = "route_unavailable"
+    grant["port"] = module.LEASE_PORTS[0]
+    assert not trial.withdrawn()
+    grant["port"] = None
+    state["endpoints"] = [{"role": "kad_udp"}]
+    assert not trial.withdrawn()
+    state["endpoints"] = []
+    network["binding"]["resolveResult"] = "resolved"
+    assert not trial.withdrawn()
+
+
+@pytest.mark.parametrize("fault", ["hosted", "mode", "helper", "peer", "identity", "config", "absent", None])
+def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatch, fault):
+    module = load_module("smoke-rust-gluetun-controlled")
+    archive = tmp_path / "image.oci.tar"
+    archive.write_bytes(b"local")
+    peer = "docker.io/library/python:3.15.3-slim-bookworm@sha256:" + "a" * 64
+    platform = "linux/amd64"
+    identity = {"configDigest": "sha256:" + "b" * 64, "manifestDigest": "sha256:" + "c" * 64}
+    image = "local/emulebb-rust:0.1.2-debian"
+    args = SimpleNamespace(local_lease=(archive, peer if fault != "peer" else "latest"), compat_prior_nightly=False,
+                           preloaded_helpers=fault == "helper", expected_channel="stable" if fault == "hosted" else "development",
+                           vpn_guard_mode="off" if fault == "mode" else "block", platform=platform, image=image,
+                           test_image=image, release_version="0.1.2")
+    monkeypatch.setattr(module.image_smoke, "oci_platform_identities", lambda path: {platform: identity})
+    commands = []
+
+    def docker(*args):
+        commands.append(args)
+        if args[:2] == ("image", "inspect"):
+            assert args[2:] == ("--platform", platform, "--format", "{{json .Descriptor}}", image)
+            digest = {"identity": "other", "config": identity["configDigest"]}.get(fault, identity["manifestDigest"])
+            return SimpleNamespace(stdout=json.dumps(None if fault == "absent" else {"digest": digest}))
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(module, "docker", docker)
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            module.local_lease_identity(args)
+        assert not any(call[0] == "pull" for call in commands)
+    else:
+        receipt = module.local_lease_identity(args)
+        assert receipt["schema"] == "emulebb.rust.local-gluetun-lease/2"
+        assert receipt["publicationEligible"] is False and receipt["imageConfigDigest"] == identity["configDigest"]
+        assert commands[-1] == ("pull", "--platform", platform, peer)
+        args.local_nat_pmp = args.local_lease
+        args.local_lease = None
+        assert module.local_lease_identity(args)["schema"] == "emulebb.rust.local-gluetun-nat-pmp/1"
+
+
 def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:
     module = load_module("smoke-rust-gluetun-controlled")
     row = "41: tun0 inet 10.77.0.241/24 scope global tun0\n"
@@ -216,7 +543,7 @@ def provider_authority():
         "releaseVersion": "0.1.0-beta.2.nightly.20261206.g1881bf51", "sourceSha": "a" * 40,
         "platform": "linux/amd64", "image": module.PUBLIC_IMAGE + "sha256:" + "b" * 64,
         "imageConfigDigest": "sha256:" + "c" * 64,
-        "gluetunImage": "qmcgaw/gluetun:v3.41.3@sha256:" + "d" * 64, "dnsEndpoint": "9.9.9.9:53",
+        "gluetunImage": local_helpers.GLUETUN, "dnsEndpoint": "9.9.9.9:53",
         **{name: str(index) * 64 for index, name in enumerate(module.AUTHORITY_DIGESTS, 1)},
     }
     return module, module.check_authority(authority)
@@ -321,7 +648,9 @@ def test_isolated_gluetun_compose_is_pinned_and_secret_safe() -> None:
         / "compose.yaml"
     ).read_text(encoding="utf-8")
 
-    assert "qmcgaw/gluetun:v3.41.3" in compose
+    assert f"    image: {local_helpers.GLUETUN}" in compose.splitlines()
+    launcher = Path(__file__).resolve().parents[2] / "scripts" / "run-rust-vpn-smoke-from-windows.py"
+    assert f'"--expected-gluetun-image", default="{local_helpers.GLUETUN}"' in launcher.read_text(encoding="utf-8")
     assert "network_mode: service:gluetun" in compose
     assert '"127.0.0.1:20017:20017/tcp"' in compose
     assert "EMULEBB_TEST_VPN_PRIVATE_ROOT" in compose

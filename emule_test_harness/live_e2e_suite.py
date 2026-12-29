@@ -14,6 +14,19 @@ from pathlib import Path
 from typing import Iterable
 
 
+from emule_test_harness.artifact_names import result_file_name
+from emule_test_harness.live_seed_sources import EMULE_SECURITY_HOME_URL
+from emule_test_harness import (
+    campaign_scenarios,
+    cpu_profile,
+    live_dependencies,
+    live_wire_inputs,
+    local_swarm_media,
+    vpn_guard_live,
+    windows_processes,
+)
+
+
 class LiveE2EArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that records options whose defaults are profile-sensitive."""
 
@@ -24,17 +37,6 @@ class LiveE2EArgumentParser(argparse.ArgumentParser):
         parsed._live_wire_inputs_file_explicit = "--live-wire-inputs-file" in tokens
         return parsed
 
-
-from emule_test_harness.artifact_names import result_file_name
-from emule_test_harness.live_seed_sources import EMULE_SECURITY_HOME_URL
-from emule_test_harness import (
-    campaign_scenarios,
-    cpu_profile,
-    live_wire_inputs,
-    local_swarm_media,
-    vpn_guard_live,
-    windows_processes,
-)
 
 SHARED_FILES_UI_CORE_SCENARIOS = (
     "fixture-three-files",
@@ -122,15 +124,42 @@ DEFAULT_GODZILLA_ADVERSE_KILL_WARMUP_SECONDS = 45.0
 DEFAULT_GODZILLA_ADVERSE_RECOVERY_TIMEOUT_SECONDS = 300.0
 NATIVE_ED2K_FILE_METADATA_SUITE = "native-ed2k-file-metadata"
 NATIVE_ED2K_LEGACY_OFFERS_SUITE = "native-ed2k-legacy-offers"
+NATIVE_ED2K_UNLIMITED_OFFERS_SUITE = "native-ed2k-unlimited-offers"
+NATIVE_ED2K_DELAYED_OFFERS_SUITE = "native-ed2k-delayed-offers"
+NATIVE_ED2K_PHRASE_SEARCH_SUITE = "native-ed2k-phrase-search"
 NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
+NATIVE_DUPLICATE_BLOCKS = "native-ed2k-duplicate-blocks"
+NATIVE_QUEUED_CALLBACK_SUITES = tuple(
+    f"native-kad-queued-callback-{policy}"
+    for policy in (
+        "disabled", "optional", "required", "missing-address", "required-missing-address",
+        "disabled-missing-address", "peer-disabled", "peer-disabled-missing-address",
+    )
+)
+NATIVE_DIRECT_CALLBACK_SUITES = tuple(
+    f"native-kad-direct-callback-{policy}"
+    for policy in (
+        "disabled", "optional", "required", "disabled-required", "missing-address", "required-missing-address",
+        "disabled-missing-address", "disabled-required-missing-address", "peer-disabled", "peer-disabled-missing-address",
+    )
+)
 ED2K_SERVER_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
+    NATIVE_DUPLICATE_BLOCKS,
+    "native-ed2k-secure-ident-stock",
+    "native-ed2k-secure-ident-amule",
+    "native-ed2k-queued-grant-stock",
+    "native-ed2k-queued-grant-amule",
     "native-download-slot-recycle",
     "multi-client-p2p-matrix",
     NATIVE_ED2K_FILE_METADATA_SUITE,
     NATIVE_ED2K_LEGACY_OFFERS_SUITE,
+    NATIVE_ED2K_UNLIMITED_OFFERS_SUITE,
+    NATIVE_ED2K_DELAYED_OFFERS_SUITE,
+    NATIVE_ED2K_PHRASE_SEARCH_SUITE,
     NATIVE_ED2K_BUDDY_CALLBACK_SUITE,
     "godzilla-local-swarm",
+    "local-parity-swarm-matrix",
     "local-ed2k-search-soak",
     "local-ed2k-chaos-mode",
     "radarr-emulebb-local",
@@ -138,6 +167,7 @@ ED2K_SERVER_EXE_SUITE_NAMES = {
 }
 CLIENT2_APP_EXE_SUITE_NAMES = {
     "deterministic-two-client-transfer",
+    NATIVE_DUPLICATE_BLOCKS,
     "multi-client-p2p-matrix",
     "godzilla-local-swarm",
     "local-ed2k-search-soak",
@@ -206,24 +236,67 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "auto-browse-live",
         "category-incoming-path-matrix",
         "deterministic-two-client-transfer",
+        NATIVE_DUPLICATE_BLOCKS,
         "disk-space-guard-live",
         "godzilla-local-swarm",
         "local-dumps-crash-smoke",
+        "local-parity-swarm-matrix",
         "local-ed2k-chaos-mode",
         "local-ed2k-search-soak",
         "shared-directory-browse-stress",
         "local-kad-mixed-client-swarm",
         "native-kad-firewall-disconnect",
         "native-kad-firewall-keyed-probe",
+        "native-kad-firewall-translation",
         "native-kad-firewall-silence",
+        "native-kad-firewall-recovery",
         "native-kad-buddy-readiness",
+        "native-kad-buddy-rotation",
+        "native-kad-stock-buddy-rotation",
+        "native-kad-buddy-rendezvous",
+        "native-kad-buddy-nat",
+        "native-kad-buddy-nat-restricted",
+        "native-kad-buddy-nat-quic",
+        "native-kad-buddy-nat-utp",
+        "native-kad-buddy-promotion",
+        "native-kad-stock-buddy-promotion",
+        "native-kad-buddy-fallback",
+        "native-kad-stock-buddy-fallback",
+        "native-kad-tcp-check-stock",
+        "native-kad-tcp-check-amule",
+        "native-kad-buddy-crypt-stock",
+        "native-kad-buddy-crypt-amule",
+        "native-kad-buddy-serving",
         "native-kad-target-correlation",
+        "native-kad-verify-stock-disabled",
+        "native-kad-verify-stock-enabled",
+        "native-kad-verify-amule-disabled",
+        "native-kad-verify-amule-enabled",
+        "native-kad-source-replay-direct",
+        "native-kad-source-replay-buddy",
+        "native-kad-stock-replay-direct",
+        "native-kad-stock-replay-buddy",
+        "native-kad-source-replay-translated",
+        "native-kad-stock-replay-translated",
+        *NATIVE_DIRECT_CALLBACK_SUITES,
+        *NATIVE_QUEUED_CALLBACK_SUITES,
         "native-kad-ingress-admission",
+        "native-ed2k-listener-stock",
+        "native-ed2k-listener-amule",
+        "native-ed2k-smart-id-stock",
+        "native-ed2k-smart-id-amule",
+        "native-ed2k-secure-ident-stock",
+        "native-ed2k-secure-ident-amule",
+        "native-ed2k-queued-grant-stock",
+        "native-ed2k-queued-grant-amule",
         "native-download-slot-recycle",
         "local-kad-swarm",
         "multi-client-p2p-matrix",
         NATIVE_ED2K_FILE_METADATA_SUITE,
         NATIVE_ED2K_LEGACY_OFFERS_SUITE,
+        NATIVE_ED2K_UNLIMITED_OFFERS_SUITE,
+        NATIVE_ED2K_DELAYED_OFFERS_SUITE,
+        NATIVE_ED2K_PHRASE_SEARCH_SUITE,
         NATIVE_ED2K_BUDDY_CALLBACK_SUITE,
         "package-helper-integration",
         "preference-ui",
@@ -325,6 +398,13 @@ SUITE_SPECS = (
         default_enabled=False,
     ),
     SuiteSpec(
+        name=NATIVE_DUPLICATE_BLOCKS,
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
         name="multi-client-p2p-matrix",
         script_name="multi-client-p2p-matrix.py",
         category="protocol",
@@ -346,6 +426,27 @@ SUITE_SPECS = (
         default_enabled=False,
     ),
     SuiteSpec(
+        name=NATIVE_ED2K_UNLIMITED_OFFERS_SUITE,
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name=NATIVE_ED2K_DELAYED_OFFERS_SUITE,
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name=NATIVE_ED2K_PHRASE_SEARCH_SUITE,
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
         name=NATIVE_ED2K_BUDDY_CALLBACK_SUITE,
         script_name="deterministic-two-client-transfer.py",
         category="protocol",
@@ -359,6 +460,13 @@ SUITE_SPECS = (
         network_scope="lan",
         default_enabled=False,
         requires_admin_volume_fixtures=True,
+    ),
+    SuiteSpec(
+        name="local-parity-swarm-matrix",
+        script_name="local-parity-swarm-matrix.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
     ),
     SuiteSpec(
         name="shared-directory-browse-stress",
@@ -398,6 +506,62 @@ SUITE_SPECS = (
         default_enabled=False,
     ),
     SuiteSpec(
+        name="native-ed2k-listener-stock",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-listener-amule",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-smart-id-stock",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-smart-id-amule",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-secure-ident-stock",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-secure-ident-amule",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-queued-grant-stock",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-ed2k-queued-grant-amule",
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
         name="native-download-slot-recycle",
         script_name="deterministic-two-client-transfer.py",
         category="protocol",
@@ -419,7 +583,21 @@ SUITE_SPECS = (
         default_enabled=False,
     ),
     SuiteSpec(
+        name="native-kad-firewall-translation",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
         name="native-kad-firewall-silence",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-firewall-recovery",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -433,11 +611,199 @@ SUITE_SPECS = (
         default_enabled=False,
     ),
     SuiteSpec(
+        name="native-kad-buddy-rotation",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-buddy-rotation",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-rendezvous",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-nat",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-nat-restricted",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-nat-quic",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-nat-utp",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-promotion",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-buddy-promotion",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-fallback",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-buddy-fallback",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-tcp-check-stock",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-tcp-check-amule",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-crypt-stock",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-crypt-amule",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-serving",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
         name="native-kad-target-correlation",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
         default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-stock-disabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-stock-enabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-amule-disabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-verify-amule-enabled",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-source-replay-direct",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-source-replay-buddy",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-replay-direct",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-stock-replay-buddy",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    *(
+        SuiteSpec(
+            name=name,
+            script_name="local-kad-mixed-client-swarm.py",
+            category="protocol",
+            network_scope="lan",
+            default_enabled=False,
+        )
+        for name in ("native-kad-source-replay-translated", "native-kad-stock-replay-translated")
+    ),
+    *(
+        SuiteSpec(
+            name=name,
+            script_name="local-kad-mixed-client-swarm.py",
+            category="protocol",
+            network_scope="lan",
+            default_enabled=False,
+        )
+        for name in (*NATIVE_DIRECT_CALLBACK_SUITES, *NATIVE_QUEUED_CALLBACK_SUITES)
     ),
     SuiteSpec(
         name="native-kad-ingress-admission",
@@ -1233,6 +1599,9 @@ def build_suite_command(
     )
     if app_root is not None:
         command.extend(["--app-root", str(app_root.resolve())])
+    if spec.name == "local-parity-swarm-matrix" and client2_app_exe is not None:
+        # A mixed selection may have a standard app or installer as the primary.
+        app_exe = client2_app_exe
     if app_exe is not None:
         command.extend(["--app-exe", str(app_exe.resolve())])
     if seed_config_dir is not None:
@@ -1335,7 +1704,7 @@ def build_suite_command(
         command.extend(["--dependency-mode", dependency_mode])
         command.extend(["--dependency-channel", dependency_channel])
         if dependency_cache_root is not None:
-            command.extend(["--dependency-cache-root", str(dependency_cache_root.resolve())])
+            command.extend(["--dependency-cache-root", str(live_dependencies.dependency_cache_root(dependency_cache_root))])
         if refresh_dependencies:
             command.append("--refresh-dependencies")
         if prowlarr_exe is not None:
@@ -1353,7 +1722,19 @@ def build_suite_command(
         command.extend(["--ui-download-lifecycle-count", str(search_ui_download_lifecycle_count)])
     if spec.name == "multi-client-p2p-matrix" and multi_client_require_optional_clients:
         command.append("--require-optional-clients")
-    if spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE} and amule_revision:
+    if amule_revision and (
+        spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation",
+                       "native-kad-buddy-rendezvous", "native-kad-buddy-promotion", "native-kad-buddy-fallback",
+                       "native-kad-tcp-check-amule",
+                       "native-kad-buddy-crypt-stock", "native-kad-buddy-crypt-amule",
+                       "native-kad-buddy-nat", "native-kad-buddy-nat-restricted",
+                       "native-kad-buddy-nat-quic", "native-kad-buddy-nat-utp"}
+        or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
+        or spec.name in {
+            "native-ed2k-secure-ident-amule", "native-ed2k-listener-amule", "native-ed2k-queued-grant-amule",
+            "native-ed2k-smart-id-amule",
+        }
+    ):
         command.extend(["--amule-revision", amule_revision])
     native_matrix_selection = multi_client_native_sx2 or multi_client_native_size_boundary
     if spec.name == NATIVE_ED2K_FILE_METADATA_SUITE:
@@ -1372,12 +1753,39 @@ def build_suite_command(
             command.extend(["--require-scenario", "rust-downloads-from-amule"])
     if spec.name == "deterministic-two-client-transfer":
         command.extend(["--protocol-case", "obfuscated-preferred"])
+    if spec.name == NATIVE_DUPLICATE_BLOCKS:
+        command.extend([
+            "--protocol-case", "plain-server-plain-clients", "--verify-duplicate-blocks",
+            "--fixture-size-bytes", "12582912",
+        ])
     if spec.name == NATIVE_ED2K_LEGACY_OFFERS_SUITE:
         command.extend(["--client2-identity", "stock_emule", "--verify-legacy-offer-budget"])
+    if spec.name == NATIVE_ED2K_UNLIMITED_OFFERS_SUITE:
+        command.extend(["--client2-identity", "stock_emule", "--verify-unlimited-offers"])
+    if spec.name == NATIVE_ED2K_DELAYED_OFFERS_SUITE:
+        command.extend(["--client2-identity", "stock_emule", "--verify-delayed-offers"])
+    if spec.name == NATIVE_ED2K_PHRASE_SEARCH_SUITE:
+        command.extend(["--client2-identity", "stock_emule", "--verify-search-phrases"])
     if spec.name == NATIVE_ED2K_BUDDY_CALLBACK_SUITE:
         command.extend([
             "--protocol-case", "plain-server-plain-clients",
             "--transfer-scenario", "buddy-callback",
+        ])
+    if spec.name in {"native-ed2k-smart-id-stock", "native-ed2k-smart-id-amule"}:
+        identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
+        command.extend(["--client2-identity", identity, "--transfer-scenario", "native-smart-id"])
+    if spec.name in {"native-ed2k-listener-stock", "native-ed2k-listener-amule"}:
+        identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
+        command.extend(["--client2-identity", identity, "--transfer-scenario", "native-peer-listener"])
+    if spec.name in {"native-ed2k-secure-ident-stock", "native-ed2k-secure-ident-amule"}:
+        identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
+        command.extend([
+            "--client2-identity", identity, "--verify-native-identity", "--fixture-size-bytes", "2097152",
+        ])
+    if spec.name in {"native-ed2k-queued-grant-stock", "native-ed2k-queued-grant-amule"}:
+        identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
+        command.extend([
+            "--client2-identity", identity, "--verify-queued-grant", "--fixture-size-bytes", "262144",
         ])
     if spec.name == "native-download-slot-recycle":
         command.extend([
@@ -1388,12 +1796,41 @@ def build_suite_command(
     firewall_case = {
         "native-kad-firewall-disconnect": "disconnect",
         "native-kad-firewall-keyed-probe": "keyed-probe",
+        "native-kad-firewall-translation": "translation",
         "native-kad-firewall-silence": "silent",
+        "native-kad-firewall-recovery": "recovery",
         "native-kad-buddy-readiness": "buddy",
+        "native-kad-buddy-rotation": "buddy-rotation",
+        "native-kad-stock-buddy-rotation": "stock-buddy-rotation",
+        "native-kad-buddy-rendezvous": "buddy-rendezvous",
+        "native-kad-buddy-nat": "buddy-nat",
+        "native-kad-buddy-nat-restricted": "buddy-nat-restricted",
+        "native-kad-buddy-nat-quic": "buddy-nat-quic",
+        "native-kad-buddy-nat-utp": "buddy-nat-utp",
+        "native-kad-buddy-promotion": "buddy-promotion",
+        "native-kad-stock-buddy-promotion": "stock-buddy-promotion",
+        "native-kad-buddy-fallback": "buddy-fallback",
+        "native-kad-stock-buddy-fallback": "stock-buddy-fallback",
+        "native-kad-tcp-check-stock": "tcp-check-stock",
+        "native-kad-tcp-check-amule": "tcp-check-amule",
+        "native-kad-buddy-crypt-stock": "buddy-crypt-stock",
+        "native-kad-buddy-crypt-amule": "buddy-crypt-amule",
+        "native-kad-buddy-serving": "buddy-serving",
         "native-kad-target-correlation": "correlation",
+        "native-kad-verify-stock-disabled": "verify-stock-disabled",
+        "native-kad-verify-stock-enabled": "verify-stock-enabled",
+        "native-kad-verify-amule-disabled": "verify-amule-disabled",
+        "native-kad-verify-amule-enabled": "verify-amule-enabled",
     }.get(spec.name)
     if firewall_case:
         command.extend(["--native-firewall-case", firewall_case])
+    if spec.name.startswith(("native-kad-source-replay-", "native-kad-stock-replay-")):
+        prefix = "stock-" if spec.name.startswith("native-kad-stock-") else ""
+        command.extend(["--native-source-replay", prefix + spec.name.rsplit("-", 1)[1]])
+    if spec.name.startswith("native-kad-direct-callback-"):
+        command.extend(["--native-direct-callback", spec.name.removeprefix("native-kad-direct-callback-")])
+    if spec.name.startswith("native-kad-queued-callback-"):
+        command.extend(["--native-queued-callback", spec.name.removeprefix("native-kad-queued-callback-")])
     if spec.name == "native-kad-ingress-admission":
         command.append("--native-ingress-admission")
     if spec.name in ED2K_SERVER_EXE_SUITE_NAMES and ed2k_server_exe is not None:
@@ -1432,6 +1869,11 @@ def build_suite_command(
         and not (spec.name == "multi-client-p2p-matrix" and multi_client_native_sx2)
     ):
         command.extend(["--p2p-bind-interface-address", p2p_bind_interface_address])
+    if spec.name == "local-parity-swarm-matrix":
+        command.extend([
+            "--mfc-count", "1", "--rust-count", "2", "--queue-slot-cap", "1",
+            "--cell", "transfer", "--cell", "queuing",
+        ])
     if spec.name == "godzilla-local-swarm":
         if godzilla_visible_ui:
             command.append("--visible-ui")
@@ -2011,6 +2453,10 @@ def suite_p2p_bind_interface_name(spec: SuiteSpec, default_interface_name: str, 
 def suite_p2p_bind_interface_address(spec: SuiteSpec, lan_interface_address: str, vpn_interface_address: str = "") -> str | None:
     """Returns the resolved interface IPv4 to pass to child suites that need it."""
 
+    if spec.name == "deterministic-two-client-transfer":
+        # REST stays on the LAN. Let the managed server choose the P2P
+        # route to WSL unless the standalone client was explicitly bound.
+        return None
     if spec.network_scope == "lan" and lan_interface_address:
         return lan_interface_address
     return None
@@ -2059,7 +2505,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-admin-fixtures", action="store_true")
     parser.add_argument("--dependency-mode", choices=["cache-only", "auto-download", "off"], default="cache-only")
     parser.add_argument("--dependency-channel", choices=["pinned", "latest"], default="pinned")
-    parser.add_argument("--dependency-cache-root")
+    parser.add_argument("--dependency-cache-root", help="Confirm EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache")
     parser.add_argument("--refresh-dependencies", action="store_true")
     parser.add_argument("--ed2k-server-exe")
     parser.add_argument("--amule-revision", help="Official aMule revision selected for this run.")
@@ -2289,6 +2735,8 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_args(args: argparse.Namespace) -> None:
     """Validates aggregate runner arguments that affect child network searches."""
 
+    if args.dependency_cache_root is not None:
+        live_dependencies.dependency_cache_root(Path(args.dependency_cache_root))
     if args.rest_server_search_count < 0 or args.rest_kad_search_count < 0:
         raise ValueError("REST live search counts must be zero or greater.")
     if args.rest_download_trigger_count < 0:

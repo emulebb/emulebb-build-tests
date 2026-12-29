@@ -636,6 +636,62 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
     assert evidence["receiverProcess"]["sampleCount"] == 2
 
 
+@pytest.mark.parametrize("fault", [None, "drain-only", "write", "malformed", "missing", "forced"])
+def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, monkeypatch, fault):
+    results = []
+    stopped = False
+    paths = SimpleNamespace(runs_root=tmp_path, reports_root=tmp_path)
+    delta = (
+        b"Kad publish cache database work operation=delta changes=3 charged_bytes=900 "
+        b"database_elapsed_us=125 succeeded=true\n"
+    )
+
+    def start(paths, profile, log, port, **kwargs):
+        assert kwargs["coupled_kad"] and kwargs["p2p_bind_ip"] == "127.0.0.1"
+        assert kwargs["retained_downloads"] == 100_000
+        log.write_bytes(b"")
+        return log, object(), SimpleNamespace(summary=lambda: {"sampleCount": 2})
+
+    def run(**kwargs):
+        assert kwargs["poll_upload_lists"] and not kwargs["require_hashing_overlap"]
+        assert isinstance(kwargs["kad_publications"], subject.CoupledKadPublications)
+        kwargs["receiver_log_path"].write_bytes(b"" if fault == "drain-only" else delta)
+
+    def stop(log, client):
+        nonlocal stopped
+        with log.open("ab") as stream:
+            if fault == "write":
+                stream.write(delta.replace(b"true", b"false"))
+            elif fault == "malformed":
+                stream.write(delta.split(b"changes")[0] + b"\n")
+            else:
+                stream.write(delta)
+        stopped = True
+        return {"exitCode": 0, "method": "forcedFallback" if fault == "forced" else "rest"}
+
+    def persisted(self, database):
+        assert stopped and database.name == subject.rust_metadata.RUST_PROFILE_METADATA_FILE
+        if fault == "missing":
+            raise RuntimeError("missing ACKed target")
+        return {"ok": True}
+
+    monkeypatch.setattr(subject, "start_daemon", start)
+    monkeypatch.setattr(subject, "run_coupled_reload", run)
+    monkeypatch.setattr(subject, "stop_daemon", stop)
+    monkeypatch.setattr(subject.CoupledKadPublications, "verify_persisted", persisted)
+    monkeypatch.setattr(subject.diagnostic_logs, "summarize_download_preparation", lambda *_: {})
+    monkeypatch.setattr(subject, "write_json", lambda _, report: results.append(report))
+    if fault:
+        with pytest.raises(RuntimeError, match="database work|ACKed target|stop gracefully"):
+            subject.run_mixed_transfer(paths)
+        assert results[0]["status"] == "failed"
+    else:
+        subject.run_mixed_transfer(paths)
+        assert results[0]["status"] == "passed" and results[0]["kadPersisted"]["ok"]
+        for phase in ("steadyState", "shutdownDrain"):
+            assert results[0]["kadDatabaseWork"][phase]["operations"]["delta"]["changes"] == 3
+
+
 @pytest.mark.parametrize("admission_fails", [False, True])
 def test_coupled_watcher_requires_durable_admission_and_cleans_up(
     tmp_path, monkeypatch, admission_fails,
@@ -843,7 +899,7 @@ def test_arm64_resource_campaign_requires_the_native_regression_target(monkeypat
         subject.run_container_campaign(args)
 
 
-@pytest.mark.parametrize("fault", [None, "wrong-failure", "catalog"])
+@pytest.mark.parametrize("fault", [None, "wrong-failure", "catalog", "automatic", "stale"])
 def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch, fault):
     mount = tmp_path / "mount"
     mount.mkdir()
@@ -884,10 +940,20 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
                 "not found", status=404, detail='{"error":{"code":"NOT_FOUND","message":"download not found","details":{}}}',
             )
         return {"id": "1002", "hash": file_hash, "state": "failed", "payloadVerified": True,
+                "deliveryRetry": {"mode": "automatic"} if fault == "automatic" else {
+                    "mode": "manual", "generation": "9007199254740993",
+                },
                 "failure": {"code": "DELIVERY_FAILED", "failedAt": 1,
                             "message": "Some other I/O error" if fault == "wrong-failure" else "No space (os error 28)"}}
 
     def document_request(_url, method, path, _key, body=None, **_kwargs):
+        if path == "/api/v1/downloads/start":
+            assert method == "POST" and _kwargs["expected_statuses"] == (207,)
+            assert body == {"retryDelivery": {"id": "1002", "generation": "9007199254740993"}}
+            assert attempts == [0]
+            attempts.append(capacity(mount)["availableInodes"])
+            status, http = ("unchanged", 200) if fault == "stale" else ("accepted", 202)
+            return {"data": [{"id": "1002", "status": status, "httpStatus": http}], "meta": {"apiVersion": "v1"}}
         if path == "/api/v1/downloads/remove":
             assert body == {"ids": ["1002"], "deleteData": True}
             assert method == "POST" and _kwargs["expected_statuses"] == (207,)
@@ -910,7 +976,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
 
     def start(_url, job_id, start_attempts, *, api_key):
         assert api_key == subject.API_KEY and job_id == "1002"
-        assert catalog_checks == [3]
+        assert catalog_checks == [3] and not attempts
         attempts.append(capacity(mount)["availableInodes"])
         start_attempts.append({"id": job_id})
 
@@ -961,6 +1027,11 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
         with pytest.raises(RuntimeError, match="did not prove ENOSPC"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
         assert result["recovered"] is False and attempts == [0]
+    elif fault in ("automatic", "stale"):
+        message = "manual delivery retry" if fault == "automatic" else "did not accept the observed generation"
+        with pytest.raises(RuntimeError, match=message):
+            subject.low_resource_disk_recovery(mount, result, **inputs)
+        assert result["recovered"] is False and attempts == ([0] if fault == "automatic" else [0, 3])
     elif fault == "catalog":
         with pytest.raises(RuntimeError, match="catalog did not quiesce"):
             subject.low_resource_disk_recovery(mount, result, **inputs)
@@ -968,7 +1039,12 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
     else:
         subject.low_resource_disk_recovery(mount, result, **inputs)
         assert result["daemonFailure"] == {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
-                                           "payloadVerified": True, "jobId": "1002", "hash": file_hash}
+                                           "payloadVerified": True, "jobId": "1002", "hash": file_hash,
+                                           "generation": "9007199254740993"}
+        assert result["deliveryRetryRequest"] == {
+            "retryDelivery": {"id": "1002", "generation": "9007199254740993"},
+        }
+        assert result["deliveryRetry"] == {"id": "1002", "status": "accepted", "httpStatus": 202}
         assert result["delivery"] == {"jobId": "1002", "hash": file_hash, "sha256": sha256, "reusedJob": True}
         assert result["recovered"] is True and states == {"removed": True, "reserve": 0}
     assert not list((mount / "pressure").iterdir())
@@ -977,6 +1053,7 @@ def test_low_disk_delivery_retries_the_exact_verified_job(tmp_path, monkeypatch,
 @pytest.mark.parametrize(("route", "field", "wrong"), [
     ("/api/v1/categories", "name", "Low Resource Disk Probe"),
     ("/api/v1/downloads", "category", {"name": "Low-Resource-Disk-Probe"}),
+    ("/api/v1/downloads/start", "retryDelivery", {"id": "1002", "generation": 1}),
     ("/api/v1/downloads/remove", "ids", [1002]),
     ("/api/v1/downloads/remove", "deleteData", "true"),
 ])
@@ -986,6 +1063,50 @@ def test_low_disk_preflight_rejects_requests_outside_the_existing_openapi(route,
     invalid = {**requests[route], field: wrong}
     with pytest.raises(jsonschema.ValidationError):
         subject._validate_low_disk_post(openapi, route, invalid)
+
+
+@pytest.mark.parametrize("fault", ["source", "provider", "mode", "scope", None])
+def test_workstream_contract_requires_both_pins_and_the_overlap_guest(tmp_path, monkeypatch, fault):
+    original = tmp_path / "pinned.yaml"
+    original.write_bytes(b"release baseline")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    baseline = "0" * 64 if fault == "source" else subject.hashlib.sha256(original.read_bytes()).hexdigest()
+    (tools / "ci-toolchain.json").write_text(json.dumps({"openapi_sha256": baseline}))
+    current = subject.rust_openapi_responses.OPENAPI_CONTRACT_PATH
+    provider = "0" * 64 if fault == "provider" else subject.hashlib.sha256(current.read_bytes()).hexdigest()
+    monkeypatch.setattr(subject.rust_openapi_responses, "OPENAPI_CONTRACT_PATH", original)
+
+    def request(method, path, *args, **kwargs):
+        if path == "/settings":
+            timeout = subject.armv7_resource_admission.OVERLAP_PEER_ALLOWANCE_SECONDS
+            return {"effective": {"network": {"connections": {"connectTimeoutSeconds": timeout}}}}
+        if path == "/snapshot":
+            return {"downloads": {"completed": 980, "unfinished": 20}}
+        if path == "/stats":
+            return {"downloadCount": 1000}
+        assert path == "/library/roots" and method == "POST"
+        raise StopIteration("library reached")
+
+    client = SimpleNamespace(request=request, samples=[], errors=[], startup_seconds=1)
+    monkeypatch.setattr(subject, "prepare_fixture", lambda *args, **kwargs: {})
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 12345)
+    monkeypatch.setattr(subject, "start_daemon", lambda *args, **kwargs: (None, client, None))
+    monkeypatch.setattr(subject, "stop_daemon", lambda *_: {})
+    result = {"gate": True}
+    with pytest.raises(RuntimeError if fault else StopIteration,
+                       match="OpenAPI pin" if fault else "library reached"):
+        subject.run_low_resource_campaign(
+            SimpleNamespace(rust_repo=tmp_path, runs_root=tmp_path, fixture_root=tmp_path), None, "regression-256",
+            {"libraryFiles": 1000, "retainedJobs": 1000, "incompleteJobs": 20, "observationSeconds": 1800}, result,
+            guest_fixture_target=None if fault == "scope" else {}, catalog_overlap=fault != "mode",
+            workstream_contract=(current, provider),
+        )
+    if not fault:
+        assert result["workstreamOpenApiSha256"] == provider
+        assert result["retainedDownloadFixture"] == {
+            "ok": True, "total": 1000, "completed": 980, "unfinished": 20, "started": 0,
+        }
 
 
 def test_low_disk_gate_refuses_unpinned_openapi_before_fixture(tmp_path, monkeypatch):
@@ -1859,6 +1980,72 @@ def test_offerfiles_scale_cancellation_requires_quiescent_clean_shutdown() -> No
 
 
 @pytest.mark.unit
+def test_offerfiles_scale_observes_page_boundary_and_tail_with_bounded_reads(monkeypatch):
+    views = []
+    client = SimpleNamespace(request=lambda method, path: {"meta": {"total": 100_000}})
+
+    def pages(fetch, **options):
+        assert options["sort"] == "displayName" and options["count_total"]
+        views.append(options["view"])
+        fetch("/library/files")
+        if options.get("order") == "desc":
+            assert options["limit"] == 1
+            yield {"hash": f"{99999:032X}", "sizeBytes": 100999}
+            return
+        assert options["limit"] == 200
+        for i in range(201):
+            yield {"hash": f"{i:032X}", "sizeBytes": 1000 + i}
+        raise AssertionError("The independent samples should not traverse the whole library")
+
+    monkeypatch.setattr(subject.rust_rest_contract, "iter_library_files", pages)
+    samples = subject.offerfiles_scale_samples(client, 100_000)
+    settled = subject.offerfiles_scale_samples(client, 100_000, settled=True)
+    assert views == ["allKnown", "allKnown", "shared", "shared"]
+    with pytest.raises(RuntimeError, match="total"):
+        subject.offerfiles_scale_samples(SimpleNamespace(request=lambda *_: {"meta": {"total": 400}}), 100_000)
+    assert [row["libraryPosition"] for row in samples] == [1, 200, 201, 100000]
+    assert [row["sizeBytes"] for row in samples] == [1000, 1199, 1200, 100999]
+
+    calls = []
+
+    def observe(file_hash, size):
+        assert (int(file_hash, 16) + 1000) == size
+        calls.append(size)
+        indexed = size == 1200 if len(calls) <= 4 else size != 1200
+        return {"indexed": indexed, "sources": 1, "search_sources": int(indexed),
+                "observer_login": {"id_kind": "low-id"}, "search_source": None}
+
+    clock = iter([10.75, 13.0, 13.1, 13.2])
+    monkeypatch.setattr(subject.time, "monotonic", lambda: next(clock))
+    reader = SimpleNamespace(observe=observe)
+    for published in (200, 10_000, 100_000):
+        subject.observe_offerfiles_scale_samples(
+            samples, reader, started=10.0, published=published, final=published == 100_000,
+        )
+    assert calls == [1000, 1199, 1200, 100999, 1000, 1199, 100999, 1000, 1199, 1200, 100999]
+    assert samples[2]["firstIndexedSeconds"] == 0.75 and samples[2]["publishedAtPoll"] == 200
+    assert samples[2]["indexed"] is False and samples[2]["searchSources"] == 0
+    assert samples[-1]["firstIndexedSeconds"] == 3.2 and samples[-1]["publishedAtPoll"] == 10_000
+
+    subject.verify_offerfiles_scale_positions(samples, settled)
+    settled[-1]["hash"] = "f" * 32
+    with pytest.raises(RuntimeError, match="positions"):
+        subject.verify_offerfiles_scale_positions(samples, settled)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("count", [0, 200, 201])
+def test_offerfiles_scale_rejects_incomplete_and_duplicate_samples(monkeypatch, count):
+    def pages(fetch, **options):
+        for i in range(count):
+            yield {"hash": f"{i:032X}", "sizeBytes": i}
+
+    monkeypatch.setattr(subject.rust_rest_contract, "iter_library_files", pages)
+    with pytest.raises(RuntimeError, match="samples"):
+        subject.offerfiles_scale_samples(SimpleNamespace(), 100_000)
+
+
+@pytest.mark.unit
 def test_offerfiles_scale_completion_requires_full_paced_reconnect() -> None:
     before = {
         "requested": 1,
@@ -2046,8 +2233,12 @@ def test_offerfiles_scale_resume_requires_accepted_cold_scan(tmp_path: Path) -> 
 
     resolved = subject.load_offerfiles_scale_resume(paths, run_id)
 
-    assert resolved[:3] == (run_root, profile_dir, report_path)
+    assert resolved[0].parent == run_root
+    assert resolved[1:3] == (profile_dir, report_path)
+    previous = resolved[0] / "previous-report.json"
+    assert json.loads(previous.read_text(encoding="utf-8")) == json.loads(report_path.read_text(encoding="utf-8"))
     resumed = resolved[3]
+    assert resumed["attemptDirectory"] == resolved[0].name
     assert resumed["status"] == "running"
     assert resumed["resumeCount"] == 1
     assert resumed["attempts"][0]["status"] == "failed"

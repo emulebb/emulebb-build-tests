@@ -58,15 +58,15 @@ def test_native_sx2_callback_receipt_requires_original_file_on_native_connection
     server = "192.0.2.5:4661"
     callback = {
         "flow": "server", "remote_addr": server, "direction": "send", "protocol_marker": 0xE3,
-        "opcode": 0x1C, "payload_hex": "34120000", "trace_key": "server:01", "event_seq": 1, "send_attempt_id": 3,
+        "opcode": 0x1C, "payload_hex": "34120000", "trace_key": "server:01", "event_seq": 11, "send_attempt_id": 3,
     }
     hello = {
         "flow": "listener", "direction": "recv", "protocol_marker": 0xE3, "opcode": 0x01,
         "payload_hex": "10" + target_hash.hex(), "remote_addr": "192.0.2.7:61001",
-        "trace_key": "listener:target", "event_seq": 2,
+        "trace_key": "listener:target", "event_seq": 12,
     }
     startup = {
-        "flow": "source_probe", "direction": "send", "remote_addr": startup_endpoint, "event_seq": 3,
+        "flow": "source_probe", "direction": "send", "remote_addr": startup_endpoint, "event_seq": 13,
         "file_hash": file_hash.hex(), "peer_hash": target_hash.hex(), "phase": "file_request", "trace_key": "probe:target",
     }
     source_reply = {
@@ -79,14 +79,117 @@ def test_native_sx2_callback_receipt_requires_original_file_on_native_connection
     }
     capture = SimpleNamespace(records=[send_outcome], selected_segments=[tmp_path / "rust.ndjson"])
     monkeypatch.setattr(module.converged_live_wire, "load_current_diag_capture", lambda *args, **kwargs: capture)
-    monkeypatch.setattr(module, "ed2k_tcp_packet_views", lambda records: [source_reply, callback, hello, startup])
-    options = dict(process_id=7, server=server, target_id=0x1234, target_hash=target_hash, file_hash=file_hash)
+    seed = "192.0.2.1:4662"
+    context = {"flow": "native_download", "trace_key": f"native_download:{seed}"}
+    request = {**context, "outcome": "send_succeeded", "direction": "send", "remote_addr": seed,
+               "event_seq": 8, "protocol_marker": 0xC5,
+               "opcode": 0x83, "payload_hex": "040000" + file_hash.hex()}
+    reply = {**context, "outcome": "accepted", "direction": "recv", "remote_addr": seed,
+              "event_seq": 9, "protocol_marker": 0xC5,
+             "opcode": 0x84, "payload_hex": "04" + file_hash.hex() + "0100341200003612c00002053512" + target_hash.hex() + "00"}
+    wire = [source_reply, request, reply, callback, hello, startup]
+    monkeypatch.setattr(module, "ed2k_tcp_packet_views", lambda records: wire)
+    options = dict(process_id=7, server=server, seed=seed, target_port=4662,
+                   target_id=0x1234, target_hash=target_hash, file_hash=file_hash)
     if startup_endpoint == hello["remote_addr"]:
         evidence = module.require_native_sx2_callback_transfer(tmp_path, **options)
         assert evidence["originalFileStartup"] == startup
+        assert evidence["solicitedSource"]["lowId"] == 0x1234
     else:
         with pytest.raises(RuntimeError, match="original download"):
             module.require_native_sx2_callback_transfer(tmp_path, **options)
+
+
+def test_low_id_from_source_exchange_preserves_server_and_separate_file_link(monkeypatch):
+    rest = load_suite_module().rust_local_ed2k
+    peer = bytes(range(16))
+    seed = ("192.0.2.4", 5555)
+    server = ("192.0.2.5", 4661)
+    direct = {"id": "8", "lowId": False, "discoverySource": "fileLink", "address": seed[0], "port": seed[1]}
+    row = {
+        "id": "9", "userHash": peer.hex(), "discoverySource": "sourceExchange", "connectionRoute": "serverCallback",
+        "lowId": True, "address": "", "port": 0, "serverIp": server[0], "serverPort": server[1], "viewSharedFiles": False,
+    }
+    page = {"meta": {"hasMore": False}, "data": [direct]}
+    detail = dict(row)
+
+    def request(base, method, path, key):
+        assert (base, method, key) == ("base", "GET", "key")
+        if path == "/api/v1/downloads/4/sources?limit=3":
+            return page
+        assert path == "/api/v1/downloads/4/sources/9"
+        return detail
+
+    monkeypatch.setattr(rest, "request_json", request)
+
+    def read(existing=None):
+        return rest.callback_source("base", "key", "4", peer, existing=existing, seed=seed, server=server)
+
+    assert read() is None
+    page["data"].insert(0, row)
+    assert read() == {"id": "9", "discoverySource": "sourceExchange", "connectionRoute": "serverCallback"}
+    for change in (
+        {"discoverySource": "serverTcp"}, {"serverIp": "192.0.2.9"}, {"serverPort": 4663}, {"address": seed[0]},
+        {"connectionRoute": "directTcp"}, {"connectionRoute": "kadBuddyCallback"}, {"id": "11"}, {"port": 48123},
+    ):
+        detail = {**row, **change}
+        with pytest.raises(rest.CallbackSourceMismatch):
+            read("9")
+    detail = {**row, "connectionRoute": "idle"}
+    assert read("9") is None
+    row["connectionRoute"] = "idle"
+    assert read("9")["connectionRoute"] == "idle"
+    page["data"].append({**direct, "id": "10", "port": 51111})
+    with pytest.raises(rest.CallbackSourceMismatch):
+        read("9")
+    page["data"] = [row]
+    with pytest.raises(rest.CallbackSourceMismatch):
+        read("9")
+
+
+@pytest.mark.parametrize("fault", [
+    "reply", "request", "route", "peer", "lowid", "late", "duplicate", "truncated", "trace", "unsent", "rejected",
+])
+def test_sx2_independent_wire_decode_rejects_unrelated_or_partial_rows(fault):
+    module = load_suite_module()
+    target, digest, seed = bytes(range(16)), b"f" * 16, "192.0.2.1:4662"
+    context = {"flow": "native_download", "trace_key": f"native_download:{seed}"}
+    request = {**context, "outcome": "send_succeeded", "direction": "send", "remote_addr": seed,
+               "event_seq": 8, "protocol_marker": 0xC5,
+               "opcode": 0x83, "payload_hex": "040000" + digest.hex()}
+    expected = "04" + digest.hex() + "0100341200003612c00002053512" + target.hex() + "00"
+    answer = {**context, "outcome": "accepted", "direction": "recv", "remote_addr": seed,
+              "event_seq": 9, "protocol_marker": 0xC5,
+              "opcode": 0x84, "payload_hex": expected}
+    peers = [request, answer]
+    options = dict(seed=seed, server="192.0.2.5:4661", target_id=0x1234, target_port=4662, target_hash=target,
+                   file_hash=digest, callback_seq=10)
+    assert module.decode_native_sx2_receipt(peers, **options)["reply"] == 9
+    if fault == "reply":
+        answer["remote_addr"] = "192.0.2.1:4711"
+    elif fault == "trace":
+        answer["trace_key"] = "another"
+    elif fault == "unsent":
+        request["outcome"] = "attempted"
+    elif fault == "rejected":
+        answer["outcome"] = "rejected"
+    elif fault == "request":
+        request["payload_hex"] = "040000" + target.hex()
+    elif fault == "route":
+        options["server"] = "192.0.2.5:4711"
+    elif fault == "peer":
+        options["target_hash"] = digest
+    elif fault == "lowid":
+        options["target_id"] = 0x3412
+    elif fault == "late":
+        answer["event_seq"] = 11
+    elif fault == "duplicate":
+        peers.append(answer)
+    else:
+        answer["payload_hex"] = expected[:-2]
+    with pytest.raises(RuntimeError):
+        module.decode_native_sx2_receipt(peers, **options)
+
 
 
 @pytest.mark.parametrize("notification_port", [4663, 4664])
@@ -219,6 +322,10 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
 
     def stop_amule(app, command, **kwargs):
         assert command == control
+        (config["config_dir"] / "logfile").write_text(
+            f"Server smart-id-2 ({bind}:42001) rejected our login (no client ID assigned). Disconnecting.\n",
+            encoding="utf-8",
+        )
         calls.append("stop amule")
         return {"already_exited": False, "return_code": 0}
 
@@ -229,9 +336,16 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
         assert [listener.endpoint for listener in owned] == [(bind, 42000 + i) for i in range(attempt_count)]
         assert inputs["identity"] == identity
         assert inputs["expected_user_hash"] == module.native_network_user_hash(config["config_dir"], identity)
+        assert inputs["pending_zero"] is True
+        assert inputs["check_established"] is True
+        assert inputs["follow_native_order"] is True
         assert inputs["expected_shared_size"] == 4097
         _, digest, _ = file_digests(tmp_path / module.NATIVE_SMART_ID / "share" / "smart-id-offer.bin")
         assert inputs["expected_shared_hash"].hex() == digest
+        if identity == "amule":
+            inputs["amule_resets"].append((f"{bind}:42001", 0))
+        else:
+            assert inputs["amule_resets"] is None
         inputs["transcript"].append({"assignedId": 0})
 
     monkeypatch.setattr(native_server_login, "observe_smart_id_assignments", observe)
@@ -247,6 +361,10 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
     assert evidence["executableSha256"] == module.file_sha256(executable)
     assert evidence["cleanup"]["ok"] is True
     assert evidence["attempts"] == [{"assignedId": 0}]
+    assert evidence["pendingZero"] is True
+    assert evidence["establishedZero"] is True
+    if identity == "amule":
+        assert evidence["confirmedResets"] == [{"serverEndpoint": f"{bind}:42001", "assignedId": 0}]
     server_met = config["config_dir"] / "server.met"
     assert evidence["serverMetSha256"] == module.file_sha256(server_met)
     actual_entries = module.mfc_profile_import.parse_server_met(server_met)
@@ -258,9 +376,10 @@ def test_native_smart_id_prepares_owned_profile_listeners_and_receipt(
     ))
 
 
-def test_native_smart_id_rejects_managed_server_and_manual_bind_options() -> None:
+@pytest.mark.parametrize("scenario", ["native-smart-id", "native-peer-listener"])
+def test_native_peer_cases_reject_managed_server_and_manual_bind_options(scenario: str) -> None:
     module = load_suite_module()
-    base = ["--lan-bind-addr", "127.0.0.1", "--transfer-scenario", module.NATIVE_SMART_ID]
+    base = ["--lan-bind-addr", "127.0.0.1", "--transfer-scenario", scenario]
     with pytest.raises(ValueError, match="separate stock eMule or aMule"):
         module.validate_args(module.parse_args(base))
     for override in ("--p2p-bind-interface-address", "--ed2k-server-connect-address", "--ed2k-server-exe"):
@@ -500,11 +619,146 @@ def test_source_lifecycle_arguments_are_opt_in() -> None:
 
     assert defaults.verify_source_lifecycle is False
     assert defaults.verify_offerfiles_v1_stock_fallback is False
+    assert defaults.verify_unlimited_offers is False
+    assert defaults.verify_delayed_offers is False
+    assert defaults.verify_search_phrases is False
     assert defaults.source_withdraw_timeout_seconds == 30.0
     assert defaults.protocol_case is None
     assert defaults.transfer_scenario == module.FULL_METADATA_LINK
     assert enabled.verify_source_lifecycle is True
     assert enabled.source_withdraw_timeout_seconds == 45.0
+
+
+def test_phrase_searches_need_separate_stock_login() -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--client2-identity", "stock_emule", "--verify-search-phrases"]
+    module.validate_args(module.parse_args(args))
+    for other in ("--verify-legacy-offer-budget", "--verify-unlimited-offers", "--verify-offerfiles-v1-stock-fallback"):
+        with pytest.raises(ValueError, match="Phrase searches"):
+            module.validate_args(module.parse_args([*args, other]))
+
+
+def test_phrase_searches_require_exact_order_and_document_and_audio_families(monkeypatch) -> None:
+    module = load_suite_module()
+    packets = []
+    wire = SimpleNamespace(send=lambda opcode, data: packets.append((opcode, data)))
+    names = iter(module.PHRASE_SEARCH_FILES)
+    observer = SimpleNamespace(wait_for_file=lambda *_: {"indexed": True, "name": next(names)})
+    entries = module.publish_phrase_search_files(wire, observer, 5.0)
+    assert len(packets) == 1 and packets[0][0] == module.ed2k_wire.OP_OFFERFILES
+    decoded = module.ed2k_wire.decode_offer_files(packets[0][1])
+    assert [row["fileHash"] for row in decoded] == [entry["hash"] for entry in entries]
+    assert [row["sizeLow"] for row in decoded] == [entry["size"] for entry in entries]
+    monkeypatch.setattr(module.rust_local_ed2k, "request_json", lambda *_: {"id": "test"})
+
+    def run(quoted, *, stale_type=False, unclassified="Unknown"):
+        results = iter([
+            (0, 1, 2, 3), quoted, (0,), (3,),
+            range(4, 16), (4,), (5,), (6,), (7, 8), (9,), (10, 11), (12,), (13,),
+        ])
+        families = [
+            "Doc", "Doc", "Doc", "Audio", "Audio", "Video", "Image", "Pro", "Pro", "Doc",
+            "Arc", "Arc", "Iso", "EmuleCollection", unclassified, unclassified,
+        ]
+        if stale_type:
+            families[4] = "Video"
+
+        def read(*_):
+            items = [dict(entries[i], fileType=families[i]) for i in next(results)]
+            return {"status": "complete", "items": items, "total": len(items)}
+
+        monkeypatch.setattr(module.rust_local_ed2k, "read_search_snapshot", read)
+        evidence = []
+        module.observe_phrase_searches("local", "test", entries, 5.0, evidence)
+        return [(row["request"]["query"], row["request"]["type"]) for row in evidence]
+
+    assert run((3, 0)) == [
+        ("Alpha Beta", ""), ('"Alpha Beta"', ""), ('"Alpha Beta"', "doc"), ('"Alpha Beta"', "audio"),
+        ("Orchid", ""), ("Orchid", "audio"), ("Orchid", "video"), ("Orchid", "image"),
+        ("Orchid", "pro"), ("Orchid", "doc"), ("Orchid", "arc"), ("Orchid", "iso"),
+        ("Orchid", "emulecollection"),
+    ]
+    with pytest.raises(RuntimeError, match="Wrong local search families"):
+        run((0, 3), stale_type=True)
+    with pytest.raises(RuntimeError, match="Wrong local search families"):
+        run((0, 3), unclassified="Pro")
+    for wrong in [(0, 1, 2, 3), (0,), (0, 3, 3)]:
+        with pytest.raises(RuntimeError, match="wrong rows"):
+            run(wrong)
+
+
+def test_delayed_ident_requires_its_own_session_and_current_server() -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--client2-identity", "stock_emule", "--verify-delayed-offers"]
+    for extra in (["--ed2k-server-repo", "alternate"], ["--ed2k-server-connect-address", "192.0.2.1"]):
+        with pytest.raises(ValueError, match="Delayed offers"):
+            module.validate_args(module.parse_args([*args, *extra]))
+    accepted = module.parse_args(args)
+    module.validate_args(accepted)
+    assert not module.historical_server_allowed(accepted)
+    for flag in ("--verify-unlimited-offers", "--verify-legacy-offer-budget", "--verify-offerfiles-v1-stock-fallback",
+                 "--verify-search-phrases", "--verify-source-lifecycle"):
+        with pytest.raises(ValueError, match="Delayed offers"):
+            module.validate_args(module.parse_args([*args, flag]))
+
+
+def test_unlimited_offers_excludes_other_offer_policies() -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--client2-identity", "stock_emule", "--verify-unlimited-offers"]
+    module.validate_args(module.parse_args(args))
+    for other in ("--verify-legacy-offer-budget", "--verify-offerfiles-v1-stock-fallback"):
+        with pytest.raises(ValueError, match="Unlimited offers"):
+            module.validate_args(module.parse_args([*args, other]))
+
+
+def test_unlimited_offers_requires_one_epoch_and_the_missing_hash() -> None:
+    module = load_suite_module()
+    hashes = [index.to_bytes(16, "little") for index in range(1, 202)]
+    catalog = {digest.hex() for digest in hashes}
+
+    def packet(values, minute):
+        payload = struct.pack("<I", len(values)) + b"".join(
+            ed2k_wire.encode_offer_file(file_hash=digest, name="sample.bin", size=4)[4:] for digest in values
+        )
+        return {"opcode": ed2k_wire.OP_OFFERFILES, "payload_hex": payload.hex(),
+                "ts_utc": f"2026-01-01T00:0{minute}:00Z"}
+
+    login = {"opcode": ed2k_wire.OP_LOGINREQUEST}
+    first = packet(hashes[1:], 0)
+    last = packet(hashes[:1], 1)
+    evidence = {}
+    check = module.require_unlimited_offer_packets
+    assert check([login, first, last], catalog, evidence) == hashes[0].hex()
+    assert evidence == {"loginCount": 1, "packetCounts": [200, 1], "intervalSeconds": 60.0}
+    for packets in ([login, first], [login, first, login, last], [login, first, last, last],
+                    [login, first, packet(hashes[-1:], 1)], [login, first, packet(hashes[:1], 0)]):
+        with pytest.raises(RuntimeError):
+            check(packets, catalog, {})
+
+
+def test_unlimited_offers_retains_stalled_progress(monkeypatch, tmp_path: Path) -> None:
+    module = load_suite_module()
+    control = SimpleNamespace(
+        stats=lambda: {"data": {"soft_limit_files": 0, "offerfiles_v1": False}},
+        wait_for_client_shared_files=lambda *_: {"shared_files": 200},
+    )
+    current = {"offerFilesPublishedEntries": 200, "offerFilesPendingEntries": 0, "offerFilesMode": "legacy"}
+    monkeypatch.setattr(module.rust_local_ed2k, "request_json", lambda *_: {
+        "servers": {"currentServer": current}, "ed2kPublish": {"publishedEntries": 200},
+    })
+    monkeypatch.setattr(module.converged_live_wire, "load_current_diag_capture",
+                        lambda *args, **kwargs: SimpleNamespace(records=[]))
+    monkeypatch.setattr(module, "legacy_offer_packet_counts", lambda *_: [200])
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 0))
+    evidence = {}
+    with pytest.raises(RuntimeError, match=r"indexed 200 of 201.*batches=\[200\]"):
+        module.observe_unlimited_offers(
+            evidence=evidence, catalog={f"{i:032x}" for i in range(201)}, base_url="http://127.0.0.1",
+            api_key="test", server_control=control, file_observer=SimpleNamespace(host="192.0.2.1", port=4661),
+            diagnostics_dir=tmp_path, process_id=1, timeout_seconds=0,
+        )
+    assert evidence["nextTick"]["diagnostics"]["publishedEntries"] == 200
+    assert "afterQuietTick" not in evidence
 
 
 def test_ed2k_server_connect_address_defaults_to_p2p_and_accepts_override() -> None:
@@ -1295,6 +1549,77 @@ def test_non_search_scenarios_keep_the_multi_part_fixture_default() -> None:
     assert args.fixture_size_bytes == module.DEFAULT_FIXTURE_SIZE_BYTES
 
 
+def test_duplicate_blocks_need_the_mfc_oracle_and_the_same_completed_part():
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-duplicate-blocks",
+        "--protocol-case", "plain-server-plain-clients", "--fixture-size-bytes", "12582912",
+    ]
+    module.validate_args(module.parse_args(base))
+    for extra in (
+        ["--client2-identity", "stock_emule"], ["--verify-source-lifecycle"],
+        ["--protocol-case", "obfuscated-preferred"], ["--fixture-size-bytes", "9728001"],
+        ["--p2p-bind-interface-address", "192.0.2.5"], ["--p2p-bind-interface-name", "Ethernet"],
+        ["--ed2k-server-connect-address", "192.0.2.6"],
+    ):
+        with pytest.raises(ValueError, match="Duplicate blocks"):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
+def test_shared_identity_port_only_changes_the_rust_pair(monkeypatch) -> None:
+    module = load_suite_module()
+    ports = {
+        "ed2k_tcp": 23000, "ed2k_udp": 23004, "client1_tcp": 24572, "client1_udp": 32261,
+        "client2_tcp": 29565, "client2_udp": 33349, "client1_rest": 29878,
+    }
+    original = ports.copy()
+
+    def choose(host, used, *, udp_offset):
+        assert host == "192.0.2.37" and udp_offset == 0
+        assert used == set(original.values()) | {23008, 23012, 23014}
+        return 23346
+
+    monkeypatch.setattr(module.rust_upload_soak, "free_lan_port_with_udp_offset", choose)
+    module.select_shared_identity_port(ports, "192.0.2.37")
+    assert ports == {**original, "client1_tcp": 23346, "client1_udp": 23346}
+
+
+@pytest.mark.parametrize("peer", ["stock_emule", "amule"])
+def test_native_identity_requires_an_independent_fresh_peer(peer) -> None:
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-native-identity", "--client2-identity", peer,
+        "--fixture-size-bytes", "2097152",
+    ]
+    args = module.parse_args(base)
+    module.validate_args(args)
+    assert not module.historical_server_allowed(args)
+    for extra in (
+        ["--client2-identity", "mfc_oracle"], ["--verify-peer-browse"], ["--verify-native-large-file-status"],
+        ["--verify-legacy-offer-budget"], ["--fixture-size-bytes", "16"],
+    ):
+        with pytest.raises(ValueError, match="Native identity"):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
+@pytest.mark.parametrize("peer", ["stock_emule", "amule"])
+def test_native_queued_grant_requires_an_independent_fresh_peer(peer) -> None:
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-queued-grant", "--client2-identity", peer,
+        "--fixture-size-bytes", "262144",
+    ]
+    args = module.parse_args(base)
+    module.validate_args(args)
+    assert not module.historical_server_allowed(args)
+    for extra in (
+        ["--client2-identity", "mfc_oracle"], ["--verify-peer-browse"], ["--verify-native-identity"], ["--verify-native-large-file-status"],
+        ["--verify-legacy-offer-budget"], ["--fixture-size-bytes", "16"],
+    ):
+        with pytest.raises(ValueError, match="Queued grant"):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
 def test_reference_clients_reject_mfc_protocol_case() -> None:
     module = load_suite_module()
     args = module.parse_args(
@@ -1556,13 +1881,25 @@ def test_is_port_available_rejects_non_ipv4_address(host: str) -> None:
         module.is_port_available(0, host=host)
 
 
-def test_require_local_control_bind_addr_accepts_explicit_loopback() -> None:
+@pytest.mark.parametrize("host", ["127.0.0.1", "198.51.100.41", "10.66.0.1"])
+def test_explicit_control_ports_do_not_require_the_desktop_rest_helper(host, monkeypatch) -> None:
     module = load_suite_module()
+    monkeypatch.setattr(module, "rest_smoke", None)
+    probes = {}
 
-    assert module.require_local_control_bind_addr("127.0.0.1") == "127.0.0.1"
+    def available(port, *, host, udp=False):
+        probes[port] = host
+        return True
+
+    monkeypatch.setattr(module, "is_port_available", available)
+    assert module.require_local_control_bind_addr(host) == host
+    ports = module.choose_distinct_ports(host, include_buddy_callback_probe=True, include_callback_requester=True)
+    assert len(ports) == len(set(ports.values()))
+    assert probes[ports["client2_ec"]] == "127.0.0.1"
+    assert all(probes[port] == host for name, port in ports.items() if name != "client2_ec")
 
 
-@pytest.mark.parametrize("host", ["", "0.0.0.0", "localhost", "::1"])
+@pytest.mark.parametrize("host", ["", "0.0.0.0", "localhost", "::1", "2001:db8::1", "239.0.0.1", "bad.host"])
 def test_require_local_control_bind_addr_rejects_non_ipv4_unicast(
     host: str, monkeypatch
 ) -> None:
@@ -1990,8 +2327,8 @@ def test_provision_windows_high_id_address_uses_wsl_route_alias(
         def __init__(self, address: str, **kwargs) -> None:
             constructed.append({"address": address, **kwargs})
 
-        def acquire(self, count: int) -> list[str]:
-            assert count == 1
+        def acquire(self, count: int, *, probe_lan: bool) -> list[str]:
+            assert count == 1 and not probe_lan
             return [expected_alias]
 
     monkeypatch.setattr(
@@ -2015,6 +2352,25 @@ def test_provision_windows_high_id_address_uses_wsl_route_alias(
             "last_octet4": 250,
         }
     ]
+
+
+def test_high_id_pool_released_on_interrupted_alias_setup(monkeypatch):
+    module = load_suite_module()
+    released = []
+
+    class FailingPool:
+        def acquire(self, count, *, probe_lan):
+            raise OSError("failed to add address")
+
+        def release(self):
+            released.append(self)
+
+    pool = FailingPool()
+    monkeypatch.setattr(module, "LanIpPool", lambda *args, **kwargs: pool)
+    monkeypatch.setattr(module.ed2k_server, "resolve_managed_server_windows_route", lambda: ("172.20.32.2", "172.20.16.1"))
+    with pytest.raises(OSError, match="failed to add address"):
+        module.provision_windows_high_id_address()
+    assert released == [pool]
 
 
 def test_write_server_met_keeps_numeric_server_as_numeric_ip(tmp_path: Path) -> None:
@@ -2089,7 +2445,7 @@ def test_deterministic_transfer_uses_canonical_server_facade() -> None:
     assert script_text.count("p2p_bind_addr=native_target_bind_address or p2p_address") == 1
     assert "'network.p2p.bindIp': p2p_address" in script_text
     assert "rust_client.start_rust_client_executable(" in script_text
-    assert "converged_live_wire.resolve_rust_diagnostics_exe(" in script_text
+    assert "rust_client.resolve_diagnostics_executable(rust_repo," in script_text
     assert "converged_live_wire.resolve_rust_regular_exe(" not in script_text
     assert (
         "transfer_diagnostic_evidence.require_transfer_diagnostic_evidence("
@@ -2336,6 +2692,24 @@ def test_server_udp_source_variants_use_one_scripted_causal_bilateral_path() -> 
     )
 
 
+def test_full_transfer_keeps_startup_packets_without_overriding_operator_limits(tmp_path: Path, monkeypatch):
+    module = load_suite_module()
+    retained = "EMULEBB_RUST_DIAG_RETAINED_SEGMENTS"
+    segment = "EMULEBB_RUST_DIAG_SEGMENT_BYTES"
+    monkeypatch.delenv(retained, raising=False)
+    monkeypatch.delenv(segment, raising=False)
+
+    child = module.rust_diagnostics_child_env(tmp_path, full_transfer=True)
+    assert int(child[retained]) * 64 * 1024 * 1024 >= module.DEFAULT_FIXTURE_SIZE_BYTES * 8
+    assert retained not in os.environ
+    assert retained not in module.rust_diagnostics_child_env(tmp_path)
+    monkeypatch.setenv(segment, "67108864")
+    assert retained not in module.rust_diagnostics_child_env(tmp_path, full_transfer=True)
+    monkeypatch.setenv(retained, "7")
+    monkeypatch.delenv(segment)
+    assert module.rust_diagnostics_child_env(tmp_path, full_transfer=True)[retained] == "7"
+
+
 def test_rust_diagnostics_child_env_does_not_mutate_parent(
     monkeypatch,
     tmp_path: Path,
@@ -2343,6 +2717,8 @@ def test_rust_diagnostics_child_env_does_not_mutate_parent(
     module = load_suite_module()
     parent_value = "operator-owned"
     monkeypatch.setenv("EMULEBB_RUST_LOG_DIR", parent_value)
+    isolated = "EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN"
+    monkeypatch.delenv(isolated, raising=False)
 
     child_env = module.rust_diagnostics_child_env(tmp_path / "diagnostics")
 
@@ -2350,45 +2726,12 @@ def test_rust_diagnostics_child_env_does_not_mutate_parent(
     assert child_env["EMULEBB_RUST_LOG_DIR"] == str(
         (tmp_path / "diagnostics").resolve()
     )
-
-
-def test_wait_for_server_file_endpoint_reuses_shared_admin_polling(monkeypatch) -> None:
-    expected = {
-        "hash": "00112233445566778899AABBCCDDEEFF",
-        "name": "fixture.bin",
-        "endpoints": [{"host": "192.0.2.10", "port": 4662}],
-    }
-    calls: list[tuple[object, ...]] = []
-
-    class FakeControl:
-        @staticmethod
-        def wait_for_file_endpoint(*args: object) -> dict[str, object]:
-            calls.append(args)
-            return expected
-
-    monkeypatch.setattr(
-        ed2k_harness, "ed2k_server_control", lambda *_args: FakeControl()
-    )
-
-    row = ed2k_harness.wait_for_server_file_endpoint(
-        "http://192.0.2.10:8080",
-        "secret",
-        "00112233445566778899aabbccddeeff",
-        "192.0.2.10",
-        4662,
-        1.0,
-    )
-
-    assert row["name"] == "fixture.bin"
-    assert calls == [
-        (
-            "00112233445566778899aabbccddeeff",
-            "192.0.2.10",
-            4662,
-            1.0,
-            "ED2K server file endpoint publication",
-        )
-    ]
+    assert child_env[isolated] == "1"
+    assert isolated not in os.environ
+    monkeypatch.setenv(isolated, "0")
+    with pytest.raises(ValueError, match="STUN"):
+        module.rust_diagnostics_child_env(tmp_path / "conflict")
+    assert os.environ[isolated] == "0"
 
 
 def test_parse_exported_ed2k_file_link() -> None:
@@ -3938,6 +4281,65 @@ def test_add_download_captures_allocated_job_id_from_current_response(monkeypatc
                     "link": "ed2k://|file|a|1|" + file_hash + "|/"}, "intent": "started"})]
 
 
+@pytest.mark.parametrize("saturate", [False, True])
+def test_add_download_records_bounded_retries_for_uncommitted_capacity_refusal(monkeypatch, saturate):
+    module = load_suite_module()
+    file_hash = "a1" * 16
+    calls, sleeps = [], []
+
+    def request(_base, path, **kwargs):
+        calls.append((path, kwargs["json_body"]))
+        if saturate or len(calls) <= 2:
+            return {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {}}}}
+        return {"status": 201, "raw_json": {"data": {"id": "42", "hash": file_hash}, "meta": {"apiVersion": "v1"}}}
+
+    monkeypatch.setattr(module.rest_smoke, "http_request", request)
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+
+    def submit():
+        return module.add_download("http://127.0.0.1:4711", "key", "ed2k://|file|a|1|" + file_hash + "|/",
+                                   file_hash, intent="stopped")
+
+    if saturate:
+        with pytest.raises(AssertionError, match="PERSISTENCE_BUSY"):
+            submit()
+        assert len(calls) == 5 and sleeps == [0.25, 0.5, 1.0, 2.0]
+    else:
+        result = submit()
+        assert len(calls) == 3 and sleeps == [0.25, 0.5]
+        assert result["jobId"] == "42"
+        assert result["busyRetries"] == [
+            {"status": 503, "code": "PERSISTENCE_BUSY", "retryAfterSeconds": delay} for delay in sleeps
+        ]
+    assert calls == [calls[0]] * len(calls)
+    assert calls[0][1]["intent"] == "stopped"
+
+
+@pytest.mark.parametrize("response", [
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {"committed": True}}}},
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY"}}},
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_CLOSING", "details": {}}}},
+    {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_UNAVAILABLE", "details": {}}}},
+    {"status": 500, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {}}}},
+    TimeoutError("lost response"),
+])
+def test_add_download_never_replays_an_ambiguous_or_terminal_result(monkeypatch, response):
+    module = load_suite_module()
+    calls = []
+
+    def request(*args, **kwargs):
+        calls.append(args)
+        if isinstance(response, TimeoutError):
+            raise response
+        return response
+
+    monkeypatch.setattr(module.rest_smoke, "http_request", request)
+    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(TimeoutError if isinstance(response, TimeoutError) else AssertionError):
+        module.add_download("http://127.0.0.1:4711", "key", "link", "a1" * 16)
+    assert len(calls) == 1
+
+
 def test_rust_source_wait_uses_captured_job_id_and_paged_source_rows(monkeypatch):
     module = load_suite_module()
     file_hash = module.SERVER_SOURCE_FILE_HASH.hex()
@@ -4286,8 +4688,9 @@ def test_wait_for_completed_file_timeout_carries_diagnostic_observations(
         raise AssertionError("Expected TransferCompletionTimeout")
 
 
+@pytest.mark.parametrize("mfc", [True, False])
 def test_collect_client1_download_snapshot_records_rest_and_workspace_files(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, mfc: bool
 ) -> None:
     module = load_suite_module()
     incoming_dir = tmp_path / "incoming"
@@ -4308,19 +4711,19 @@ def test_collect_client1_download_snapshot_records_rest_and_workspace_files(
 
     monkeypatch.setattr(module.rest_smoke, "http_request", fake_http_request)
 
-    snapshot = module.collect_client1_download_snapshot(
+    identity = {"transfer_hash": "ab" * 16} if mfc else {"download_id": "7"}
+    route = "/api/v1/transfers/" + "ab" * 16 if mfc else "/api/v1/downloads/7"
+    collect = module.collect_client1_transfer_snapshot if mfc else module.collect_client1_download_snapshot
+    snapshot = collect(
         base_url="http://127.0.0.1:4711",
         api_key="key",
-        download_id="7",
+        **identity,
         incoming_path=incoming_dir / "fixture.bin",
         temp_dir=temp_dir,
         hash_limit_bytes=10,
     )
 
-    assert requested_paths == [
-        "/api/v1/downloads/7",
-        "/api/v1/downloads/7/details",
-        "/api/v1/downloads/7/sources",
-    ]
+    assert requested_paths == [route, route + "/details", route + "/sources"]
+    assert ("transfer" if mfc else "download") in snapshot
     assert snapshot["incoming_file"]["exists"] is False
     assert snapshot["temp_dir"][0]["sha256"] == module.file_sha256(part_file)

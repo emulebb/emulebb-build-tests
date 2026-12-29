@@ -261,6 +261,20 @@ def test_rust_category_contract_uses_name_paths_and_nullable_download_body() -> 
     }
 
 
+def test_rust_client_ban_smoke_uses_a_missing_placement_not_a_live_client() -> None:
+    tooling = resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-tooling")
+    module = rust_rest_conformance.load_rest_smoke_module(
+        tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+    )
+    routes = {route["operationId"]: route for route in module.REST_CONTRACT_ROUTES}
+    assert routes["listClientBans"]["path"] == "/api/v1/bans"
+    revoke = routes["revokeClientBan"]
+    assert revoke["path"] == f"/api/v1/bans/{module.REST_SURFACE_MISSING_UPLOAD_ID}/operations/revoke"
+    assert module.normalize_contract_path_for_openapi(revoke["path"]) == revoke["openapiPath"]
+    assert module.get_contract_route_body("revokeClientBan") is None
+    assert module.REST_CONTRACT_EXPECTED_ERROR_STATUSES["revokeClientBan"] == (404,)
+
+
 def test_rust_download_path_uses_public_job_id() -> None:
     module = rust_rest_conformance.load_rest_smoke_module()
     path = module.concrete_contract_path("/downloads/{id}/parts", "listDownloadParts")

@@ -42,30 +42,387 @@ testpaths = [
 
 # Fast local checks also select these consumers when only a shared source changes.
 [tool.emulebb.local-check.python-owners]
+"emule_test_harness/amule_client.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_native_kad_nat.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
+    "test_native_peer_listener.py",
+]
+"emule_test_harness/android_apk_device.py" = [
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/android_apk_lifecycle.py" = [
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/android_apk_peer.py" = [
+    "test_android_apk_lifecycle.py",
+    "test_android_apk_upgrade.py",
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/android_apk_rollback.py" = [
+    "test_android_apk_upgrade.py",
+    "test_android_emulator.py",
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/android_apk_upgrade.py" = [
+    "test_android_signed_smoke.py",
+]
+"emule_test_harness/armv7_package_media.py" = [
+    "test_armv7_local_resource.py",
+]
 "emule_test_harness/bounded_process_output.py" = [
     "test_android_emulator.py",
     "test_launch_soak.py",
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
 ]
+"emule_test_harness/buddy_callback_probe.py" = [
+    "test_native_kad_crypt.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_serving.py",
+    "test_native_kad_tcp_check.py",
+    "test_native_kad_translation.py",
+]
+"emule_test_harness/client_udp_diagnostic_evidence.py" = [
+    "test_emulebb_rust_reask_cross_client.py",
+]
+"emule_test_harness/converged_live_wire.py" = [
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+]
+"emule_test_harness/diagnostic_logs.py" = [
+    "test_native_kad_promotion.py",
+]
+"emule_test_harness/direct_callback_probe.py" = [
+    "test_native_kad_source_replay.py",
+    "test_native_kad_translation.py",
+]
+"emule_test_harness/duplicate_block_evidence.py" = [
+    "test_deterministic_two_client_transfer.py",
+]
+"emule_test_harness/ed2k_file_observer.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_duplicate_block_evidence.py",
+    "test_native_queued_grant.py",
+]
+"emule_test_harness/ed2k_server.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_ed2k_file_observer.py",
+    "test_ed2k_server.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_reask_cross_client.py",
+    "test_local_ed2k_chaos_mode.py",
+    "test_local_ed2k_search_soak.py",
+    "test_local_parity_swarm_matrix.py",
+    "test_radarr_sonarr_emulebb_live.py",
+    "test_rust_ed2k_server.py",
+]
+"emule_test_harness/ed2k_wire.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_ed2k_file_observer.py",
+    "test_nat_lease_campaign.py",
+    "test_native_kad_crypt.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_serving.py",
+    "test_native_kad_source_replay.py",
+    "test_native_kad_translation.py",
+    "test_native_large_file_status.py",
+    "test_native_partial_publisher.py",
+    "test_native_peer_listener.py",
+    "test_native_queued_grant.py",
+    "test_native_server_login.py",
+    "test_rust_gluetun_smoke.py",
+]
+"emule_test_harness/external_port_lease.py" = [
+    "test_nat_lease_campaign.py",
+    "test_rust_gluetun_smoke.py",
+]
+"emule_test_harness/gluetun_recovery_peer.py" = [
+    "test_rust_gluetun_smoke.py",
+]
+"emule_test_harness/inbound_kad_publish.py" = [
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_source_replay.py",
+]
+"emule_test_harness/kad_nodes.py" = [
+    "test_native_kad_crypt.py",
+    "test_native_kad_tcp_check.py",
+]
+"emule_test_harness/live_e2e_suite.py" = [
+    "test_campaign_scenarios.py",
+    "test_live_bind_policy_static.py",
+    "test_run_live_e2e_suite_script.py",
+    "test_scenario_matrix.py",
+    "test_test_inventory.py",
+    "test_windows_vm_host.py",
+    "test_windows_vm_profile_smoke.py",
+]
+"emule_test_harness/live_profiles.py" = [
+    "test_nat_lease_campaign.py",
+]
+"emule_test_harness/local_kad_peer.py" = [
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_source_replay.py",
+    "test_native_kad_tcp_check.py",
+    "test_native_kad_translation.py",
+]
 "emule_test_harness/mechanical_guest_volume.py" = [
     "test_windows_x86_replay_media.py",
+]
+"emule_test_harness/multi_client.py" = [
+    "test_native_kad_interop.py",
+    "test_native_kad_nat.py",
+    "test_native_kad_rendezvous.py",
+]
+"emule_test_harness/nat_lease_campaign.py" = [
+    "test_native_kad_translation.py",
+]
+"emule_test_harness/nat_pmp_gateway.py" = [
+    "test_nat_lease_campaign.py",
+    "test_rust_gluetun_smoke.py",
+]
+"emule_test_harness/native_direct_callback.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_crypt.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_tcp_check.py",
+]
+"emule_test_harness/native_kad_admission.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_nat_lease_campaign.py",
+    "test_rust_gluetun_smoke.py",
+]
+"emule_test_harness/native_kad_buddy.py" = [
+    "test_native_kad_rotation.py",
+    "test_native_kad_translation.py",
+]
+"emule_test_harness/native_kad_crypt.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+]
+"emule_test_harness/native_kad_interop.py" = [
+    "test_native_direct_callback.py",
+    "test_native_kad_crypt.py",
+    "test_native_kad_keywords.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
+    "test_native_kad_tcp_check.py",
+]
+"emule_test_harness/native_kad_nat_guest.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_nat.py",
+]
+"emule_test_harness/native_kad_network.py" = [
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_direct_callback.py",
+    "test_native_kad_crypt.py",
+    "test_native_kad_interop.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
+    "test_native_kad_source_replay.py",
+    "test_native_kad_tcp_check.py",
+]
+"emule_test_harness/native_kad_promotion.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+]
+"emule_test_harness/native_kad_rendezvous.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_crypt.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_serving.py",
+    "test_native_kad_tcp_check.py",
+]
+"emule_test_harness/native_kad_rotation.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_crypt.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_source_replay.py",
+]
+"emule_test_harness/native_kad_serving.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_crypt.py",
+]
+"emule_test_harness/native_kad_source_replay.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+]
+"emule_test_harness/native_kad_tcp_check.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+    "test_native_kad_crypt.py",
+]
+"emule_test_harness/native_kad_translation.py" = [
+    "test_local_kad_mixed_client_swarm.py",
+]
+"emule_test_harness/native_peer_listener.py" = [
+    "test_deterministic_two_client_transfer.py",
+]
+"emule_test_harness/native_queued_grant.py" = [
+    "test_deterministic_two_client_transfer.py",
+]
+"emule_test_harness/native_server_login.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_ed2k_server_state_campaign.py",
+    "test_nat_lease_campaign.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_serving.py",
+]
+"emule_test_harness/native_slot_recycle.py" = [
+    "test_native_kad_promotion.py",
+    "test_native_kad_serving.py",
+    "test_native_kad_source_replay.py",
+    "test_rust_gluetun_smoke.py",
+]
+"emule_test_harness/netbsd_guest_boot.py" = [
+    "test_bsd_install_media.py",
 ]
 "emule_test_harness/paths.py" = [
     "test_bounded_process_output.py",
     "test_persisted_soak_controller.py",
 ]
+"emule_test_harness/portable_cidata_media.py" = [
+    "test_armv7_package_media.py",
+    "test_riscv64_package_media.py",
+]
+"emule_test_harness/portable_guest_replay.py" = [
+    "test_riscv64_package_media.py",
+]
+"emule_test_harness/protocol_evidence_registration.py" = [
+    "test_client_udp_diagnostic_evidence.py",
+    "test_legacy_offer_evidence.py",
+    "test_native_kad_interop.py",
+    "test_native_kad_source_replay.py",
+]
+"emule_test_harness/release_imports.py" = [
+    "test_smoke_rust_release_package.py",
+]
+"emule_test_harness/rust_client.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_reask_cross_client.py",
+    "test_local_parity_swarm_matrix.py",
+    "test_nat_lease_campaign.py",
+    "test_native_kad_nat.py",
+]
+"emule_test_harness/rust_ed2k.py" = [
+    "test_ed2k_server.py",
+    "test_native_kad_nat.py",
+    "test_rust_ed2k_server.py",
+]
 "emule_test_harness/rust_local_ed2k.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_reask_cross_client.py",
+    "test_local_parity_swarm_matrix.py",
+    "test_native_kad_crypt.py",
+    "test_native_kad_promotion.py",
+    "test_native_kad_serving.py",
+    "test_native_kad_tcp_check.py",
+    "test_native_kad_translation.py",
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",
+]
+"emule_test_harness/rust_metadata.py" = [
+    "test_nat_lease_campaign.py",
+    "test_profile_import_job.py",
+    "test_smoke_android_debug_tv.py",
+    "test_rust_rest_openapi_ci.py",
+]
+"emule_test_harness/rust_shared_library_io.py" = [
+    "test_profile_import_job.py",
+    "test_rust_library_heap_profile.py",
+    "test_smoke_rust_release_package.py",
+]
+"emule_test_harness/rust_shared_library_storage.py" = [
+    "test_rust_shared_library_io.py",
+    "test_smoke_rust_release_package.py",
+]
+"emule_test_harness/rust_upload_soak.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_local_kad_mixed_client_swarm.py",
+    "test_local_parity_swarm_matrix.py",
+    "test_nat_lease_campaign.py",
+    "test_native_kad_translation.py",
+]
+"emule_test_harness/scripted_actions.py" = [
+    "test_native_kad_crypt.py",
+]
+"emule_test_harness/signed_gnu_package_media.py" = [
+    "test_riscv64_package_media.py",
+]
+"emule_test_harness/soak_launch.py" = [
+    "test_launch_soak.py",
+    "test_persisted_soak_controller.py",
 ]
 "emule_test_harness/soak_report_summary.py" = [
     "test_persisted_soak_controller.py",
     "test_soak_offline_diff.py",
 ]
+"emule_test_harness/transfer_diagnostic_evidence.py" = [
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
+]
+"emule_test_harness/vm_guest_profiles.py" = [
+    "test_nat_lease_campaign.py",
+]
 "emule_test_harness/windows_x86_replay_receipt.py" = [
     "test_windows_x86_replay_media.py",
 ]
+"emule_test_harness/workspace_layout.py" = [
+    "test_rust_metadata.py",
+    "test_rust_openapi_routes.py",
+]
+"scripts/armv7-package-guest.py" = [
+    "test_armv7_package_media.py",
+    "test_rust_shared_library_io.py",
+]
+"scripts/deterministic-two-client-transfer.py" = [
+    "test_emulebb_rust_reask_cross_client.py",
+    "test_local_parity_swarm_matrix.py",
+    "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
+]
+"scripts/emulebb-rust-emulebb-cross-client.py" = [
+    "test_local_parity_swarm_matrix.py",
+]
+"scripts/emulebb-rust-reask-cross-client.py" = [
+    "test_live_bind_policy_static.py",
+    "test_native_direct_callback.py",
+]
+"scripts/godzilla-local-swarm.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_ed2k_server.py",
+]
+"scripts/local-ed2k-chaos-mode.py" = [
+    "test_ed2k_server.py",
+]
+"scripts/local-ed2k-search-soak.py" = [
+    "test_ed2k_server.py",
+]
+"scripts/local-parity-swarm-matrix.py" = [
+    "test_ed2k_server.py",
+]
 "scripts/qualify-windows-x86-nightly.py" = [
     "test_windows_x86_replay_media.py",
+]
+"scripts/radarr-sonarr-emulebb-live.py" = [
+    "test_ed2k_server.py",
+]
+"scripts/smoke-android-debug-apk.py" = [
+    "test_smoke_android_debug_tv.py",
+]
+"scripts/smoke-android-signed-apk.py" = [
+    "test_android_signed_smoke.py",
+]
+"scripts/smoke-rust-nat-lease.py" = [
+    "test_nat_lease_campaign.py",
 ]

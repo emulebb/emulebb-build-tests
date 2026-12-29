@@ -14,6 +14,8 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -49,7 +51,7 @@ from emule_test_harness.rust_client import (
 )
 from emule_test_harness.vm_guest_profiles import api_data, api_rows, http_json, retry_http_json, wait_until
 
-API_KEY = "rust-linux-direct-smoke-api-key-0001"
+API_KEY = secrets.token_hex(32)
 ROUTE_PROBE_IP = "192.0.2.1"
 REST_ADDR = "127.0.0.1"
 REST_PORT = 4731
@@ -101,11 +103,18 @@ def enforce_connect_cooldown(marker: Path) -> None:
     marker.write_text(str(time.time()), encoding="ascii", newline="\n")
 
 
-def load_safe_transfers(inputs_path: Path, required_suffixes: set[str] | None = None) -> list[dict[str, Any]]:
+def load_safe_transfers(
+    inputs_path: Path, required_suffixes: set[str] | None = None, *, iso_entry: int | None = None,
+) -> list[dict[str, Any]]:
     payload = json.loads(inputs_path.read_text(encoding="utf-8-sig"))
     rows = payload.get("auto_browse", {}).get("direct_bootstrap_transfers", [])
     if not isinstance(rows, list) or not rows:
         raise RuntimeError("direct smoke requires at least one allowlisted direct bootstrap transfer.")
+    if iso_entry is not None:
+        if not 1 <= iso_entry <= len(rows):
+            raise RuntimeError("invalid 1-based ISO entry in operator inputs")
+        rows = [rows[iso_entry - 1]]
+        required_suffixes = {".iso"}
     transfers: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
     for raw_row in rows:
@@ -478,6 +487,7 @@ def transfer_snapshot(base_url: str, download_id: str, expected_hash: str) -> di
         raise RuntimeError("Direct-smoke download failed; explicit operator action is required")
     return {key: data.get(key) for key in (
         "id", "hash", "state", "sizeBytes", "payloadVerified", "delivery", "completedAt",
+        "waitingReason", "observedSourceCounts",
     )} | download_part_totals(base_url, API_KEY, download_id)
 
 
@@ -487,22 +497,48 @@ def completed_transfer_evidence(
     incoming_dir: Path,
     timeout_seconds: float,
     monitor=None,
+    *,
+    progress: bool = False,
 ) -> dict[str, Any]:
     """Waits for and verifies one exact allowlisted transfer."""
 
     download_id = add_allowlisted_transfer(base_url, row)
     deadline = time.monotonic() + timeout_seconds
     snapshot: dict[str, Any] = {}
+    last_progress = time.monotonic() - 180
+    best_present = best_verified = 0
     while time.monotonic() < deadline:
         if monitor is not None:
             monitor()
         snapshot = transfer_snapshot(base_url, download_id, str(row["hash"]))
+        if progress:
+            present = snapshot["presentBytes"]
+            verified = snapshot["verifiedBytes"]
+            # Bound inactivity. Repeated or lost pieces never buy additional time.
+            if present > best_present or verified > best_verified:
+                best_present = max(best_present, present)
+                best_verified = max(best_verified, verified)
+                deadline = time.monotonic() + timeout_seconds
+            if time.monotonic() - last_progress >= 180:
+                last_progress = time.monotonic()
+                print(json.dumps({
+                    "state": snapshot["state"], "presentBytes": snapshot["presentBytes"],
+                    "verifiedBytes": snapshot["verifiedBytes"], "totalBytes": row["size"],
+                    "waitingReason": snapshot.get("waitingReason"),
+                    "observedSourceCounts": snapshot.get("observedSourceCounts"),
+                }), flush=True)
         if download_completed(snapshot, row):
             break
         time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
     else:
-        if not int(snapshot.get("presentBytes") or 0):
+        if not best_present and not int(snapshot.get("presentBytes") or 0):
             return {"id": download_id, "hash": row["hash"], "suffix": row["suffix"], "status": "inconclusive", "reason": "no_payload_observed"}
+        if progress:
+            return {
+                "id": download_id, "hash": row["hash"], "suffix": row["suffix"],
+                "status": "inconclusive", "reason": "stalled",
+                "presentBytes": best_present, "verifiedBytes": best_verified,
+            }
         raise RuntimeError(f"Timed out waiting for allowlisted {row['suffix']} transfer completion: {snapshot}")
 
     completed_path = wait_until(
@@ -617,15 +653,47 @@ class DiagnosticRunMonitor:
         }
 
 
+def remove_test_payload(output_root: Path, run_id: str, payload: Path) -> None:
+    """Remove only the new run's private incoming and partial files after shutdown."""
+    datetime.strptime(run_id, "%Y%m%dT%H%M%SZ")
+    expected = output_root.resolve(strict=True) / "profiles" / "rust-windows-direct-smoke" / run_id / "payload"
+    if payload.resolve(strict=True) != expected or payload != expected or payload.is_symlink():
+        raise RuntimeError("disposable payload is outside the selected run")
+    if any(child.name not in {"incoming", "temp"} for child in payload.iterdir()):
+        raise RuntimeError("unexpected files in disposable payload root")
+    shutil.rmtree(expected)
+
+
+def windows_runtime(output: Path, *, disposable: bool) -> tuple[Path, Path, dict | None]:
+    """Pair native runs with the selected Rust source and its own admitted executable."""
+    from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
+
+    source = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
+    if disposable:
+        # Avoid packet dumps of an entire multi-GiB ISO.
+        identity = rust_client.verified_runtime_stage(source, output)
+        return source, Path(identity["executable"]), identity
+    executable, identity = rust_client.resolve_diagnostics_executable(source, output)
+    return source, executable, identity
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", default=str(REPO_ROOT / "live-wire-inputs.local.json"))
+    parser.add_argument(
+        "--disposable-iso-entry", type=int, metavar="N",
+        help="Windows only. Complete one exact 1-based ISO entry using the registered standard build, "
+             "share a local TCP/UDP number and remove that run's delivered and partial bytes on exit.",
+    )
     parser.add_argument("--audit-existing-run", type=Path, help="Audit retained delivered probes; never alter the campaign verdict.")
     parser.add_argument("--connect-timeout-seconds", type=float, default=180.0)
     parser.add_argument("--observe-seconds", type=float, default=60.0)
     parser.add_argument("--complete-transfers", action="store_true", help="Download and verify every exact allowlisted transfer.")
     parser.add_argument("--probe-count", type=int, default=0, help="Queue up to 50 allowlisted transfers for bounded source/byte observation.")
-    parser.add_argument("--transfer-timeout-seconds", type=float, default=3600.0, help="Completion timeout for each allowlisted transfer.")
+    parser.add_argument(
+        "--transfer-timeout-seconds", type=float, default=3600.0,
+        help="Completion timeout per transfer. For disposable ISOs, maximum inactivity between byte gains.",
+    )
     parser.add_argument("--require-transfer-type", action="append", default=[], choices=("iso", "pdf"))
     parser.add_argument("--require-completed-type", action="append", default=[], choices=("iso", "pdf"),
                         help="Require a SHA-256-verified completed probe of this type.")
@@ -657,6 +725,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    disposable = args.disposable_iso_entry is not None
+    if disposable and (
+        not args.native_windows or not args.complete_transfers or args.audit_existing_run
+        or args.require_diagnostics or args.require_stock_bytes or args.nat_matrix
+        or args.require_transfer_type or args.require_completed_type or args.probe_count
+    ):
+        raise RuntimeError("disposable ISO requires native --complete-transfers without diagnostics or probes")
     if args.audit_existing_run:
         _, output_root = require_environment()
         audit = audit_existing_delivery(
@@ -681,30 +756,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.nat_matrix and args.nat_backend != "auto":
         raise RuntimeError("--nat-matrix cannot be combined with an explicit --nat-backend")
     workspace_root, output_root = require_environment()
-    rust_repo = workspace_root / "repos" / "emulebb-rust"
-    diagnostics_required = args.native_windows or args.require_diagnostics
-    executable_name = ("emulebb-rust-diagnostics" if diagnostics_required else "emulebb-rust") + (".exe" if args.native_windows else "")
-    executable = output_root / "tools" / "emulebb-rust" / "bin" / executable_name
+    safe_transfers = load_safe_transfers(
+        Path(args.inputs).resolve(), set(args.require_transfer_type) | set(args.require_completed_type),
+        iso_entry=args.disposable_iso_entry,
+    )
+    identity = None
+    diagnostics_required = args.require_diagnostics or (args.native_windows and not disposable)
+    if args.native_windows:
+        rust_repo, executable, identity = windows_runtime(output_root, disposable=disposable)
+    else:
+        rust_repo = workspace_root / "repos" / "emulebb-rust"
+        executable_name = "emulebb-rust-diagnostics" if diagnostics_required else "emulebb-rust"
+        executable = output_root / "tools" / "emulebb-rust" / "bin" / executable_name
     if not executable.is_file():
         raise RuntimeError(f"staged daemon is missing: {executable}")
-    safe_transfers = load_safe_transfers(
-        Path(args.inputs).resolve(), set(args.require_transfer_type) | set(args.require_completed_type)
-    )
+    if disposable:
+        from emule_test_harness.live_wire_inputs import load_live_wire_inputs
+
+        inputs = load_live_wire_inputs(Path(args.inputs))
+        upload_limit = inputs.bandwidth.upload_limit_kibps * 1024
     probe_rows = select_probe_rows(safe_transfers, args.probe_count, set(args.require_completed_type))
     direct_bind_ip = resolve_direct_bind_ip()
     rest_addr = REST_ADDR
-    if args.native_windows:
-        rest_addr = os.environ.get("X_LOCAL_IP", "").strip()
-        if not rest_addr or rest_addr.startswith("127.") or rest_addr == "0.0.0.0":
-            raise RuntimeError("Native Windows direct smoke requires inherited non-loopback X_LOCAL_IP.")
+    if args.native_windows and direct_bind_ip != os.environ.get("X_LOCAL_IP", "").strip():
+        raise RuntimeError("direct route does not match the inherited Windows P2P address")
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lane = "rust-windows-direct-smoke" if args.native_windows else "rust-linux-direct-smoke"
     run_root = output_root / "reports" / lane / run_id
     profile_dir = output_root / "profiles" / lane / run_id
-    incoming_dir = profile_dir / "incoming"
-    run_root.mkdir(parents=True, exist_ok=True)
-    incoming_dir.mkdir(parents=True, exist_ok=True)
+    payload = profile_dir / "payload" if disposable else profile_dir
+    incoming_dir = payload / "incoming"
+    run_root.mkdir(parents=True, exist_ok=False)
+    profile_dir.mkdir(parents=True, exist_ok=False)
+    incoming_dir.mkdir(parents=True, exist_ok=False)
+    if disposable:
+        (payload / "temp").mkdir(exist_ok=False)
     write_rust_profile(
         profile_dir,
         rust_repo=rust_repo,
@@ -715,13 +802,15 @@ def main(argv: list[str] | None = None) -> int:
         replace_servers=False,
         settings={
             'storage.incomingDirectory': str(incoming_dir),
+            **({"storage.tempDirectory": str(payload / "temp"),
+                "transfers.uploadLimitBytesPerSecond": upload_limit} if disposable else {}),
             'network.ed2kEnabled': True,
             'network.kadEnabled': True,
             'network.autoConnect': False,
             'network.servers.autoReconnect': False,
             'network.p2p.bindIp': direct_bind_ip,
             'network.p2p.tcpPort': ED2K_PORT,
-            'network.p2p.udpPort': KAD_PORT,
+            'network.p2p.udpPort': ED2K_PORT if disposable else KAD_PORT,
             'network.nat.enabled': args.enable_upnp,
             'network.nat.requireInitialMapping': args.enable_upnp and (not args.nat_matrix),
             **({'network.nat.backendOrder': [nat_live_matrix.UPNP_BACKEND]}
@@ -744,7 +833,8 @@ def main(argv: list[str] | None = None) -> int:
         "networkMode": "direct",
         "vpnGuard": "off",
         "upnp": {"requested": args.enable_upnp, "requestedBackend": args.nat_backend},
-        "restLoopback": not args.native_windows,
+        "restLoopback": rest_addr == REST_ADDR,
+        "runtimeStage": identity,
         "diagnosticsRequired": diagnostics_required,
         "sharedRootCount": 0,
         "bootstrap": {"mode": "product-first-run"},
@@ -880,7 +970,10 @@ def main(argv: list[str] | None = None) -> int:
             report["transfers"] = []
             for row in safe_transfers:
                 report["transfers"].append(
-                    completed_transfer_evidence(base_url, row, incoming_dir, args.transfer_timeout_seconds, monitor.sample if monitor else None)
+                    completed_transfer_evidence(
+                        base_url, row, incoming_dir, args.transfer_timeout_seconds,
+                        monitor.sample if monitor else None, progress=disposable,
+                    )
                 )
         if args.observe_seconds > 0:
             deadline = time.monotonic() + args.observe_seconds
@@ -934,7 +1027,16 @@ def main(argv: list[str] | None = None) -> int:
             "running": bool(final_kad.get("running")),
             "connected": bool(final_kad.get("connected")),
             "contactCount": int(final_kad.get("contactCount") or 0),
+            "firewallState": final_kad.get("firewallState"),
         }
+        if disposable:
+            network = final_kad["network"]
+            if network["vpnGuard"]["mode"] != "off":
+                raise RuntimeError("unexpected guard mode for selected direct route")
+            backends = (nat_live_matrix.PCP_BACKEND, nat_live_matrix.UPNP_BACKEND) if args.enable_upnp else ()
+            report["sharedPort"] = nat_live_matrix.shared_listener_evidence(
+                network, direct_bind_ip, ED2K_PORT, backends=backends,
+            )
         if args.native_windows:
             before_disconnect = server_list(base_url)
             report["intentionalDisconnectServer"] = (
@@ -1043,9 +1145,22 @@ def main(argv: list[str] | None = None) -> int:
         else:
             report["teardown"] = f"already-exited: {process.returncode}"
         handle.close()
+        if disposable:
+            if process.poll() is None:
+                raise RuntimeError("cannot remove an active transfer")
+            remove_test_payload(output_root, run_id, payload)
+            report["testPayloadRemoved"] = not payload.exists()
+            if not report["testPayloadRemoved"] or not report["teardown"].startswith("graceful"):
+                report["status"] = "failed"
 
     report_path = run_root / "report.json"
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    if disposable:
+        print(json.dumps({
+            "runId": run_id, "status": report["status"],
+            "testPayloadRemoved": report["testPayloadRemoved"], "teardown": report["teardown"],
+        }))
+        return {"passed": 0, "failed": 1, "inconclusive": 2}[report["status"]]
     print(json.dumps({
         "report": str(report_path), "status": report.get("status"),
         "error": report.get("error"), "bootstrap": report.get("bootstrap"),

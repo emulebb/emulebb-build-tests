@@ -266,6 +266,20 @@ def require_multipart_overlap(witness: dict, *, separate_disk_job: str) -> None:
         raise ValueError("The multipart overlap must retain exact hydration, publication and delivery")
 
 
+def require_delivery_retry(disk: dict) -> None:
+    """Match the exact failed generation to the one accepted retry of that job."""
+    delivery = disk["delivery"]
+    job, generation = delivery["jobId"], disk["daemonFailure"]["generation"]
+    if (not isinstance(generation, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", generation)
+            or int(generation) > 2**63 - 1
+            or disk["daemonFailure"] != {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
+                                        "payloadVerified": True, "jobId": job, "hash": delivery["hash"],
+                                        "generation": generation}
+            or disk["deliveryRetryRequest"] != {"retryDelivery": {"id": job, "generation": generation}}
+            or disk["deliveryRetry"] != {"id": job, "status": "accepted", "httpStatus": 202}):
+        raise ValueError("Incomplete ARMv7 generation-scoped delivery retry")
+
+
 def require_regression(report: dict | None, media: dict) -> None:
     """Require the distinct 30-minute workload proof, independent of boot success."""
     if not isinstance(report, dict) or not all(report.get(key) == media[key] for key in (
@@ -292,6 +306,7 @@ def require_regression(report: dict | None, media: dict) -> None:
         watcher = transfer["watcherDuringPayload"]
         disk = campaign["boundedFilesystem"]
         catalog = disk["receiverCatalog"]
+        require_delivery_retry(disk)
         if (campaign["status"] != "passed" or campaign["acceptance"]["ok"] is not True
                 or campaign["firstBlocker"] is not None or campaign["profile"] != REGRESSION_MODE
                 or campaign["target"] != "armv7-unknown-linux-gnueabihf"
@@ -324,9 +339,6 @@ def require_regression(report: dict | None, media: dict) -> None:
                 or catalog["running"] is not False or catalog["pending"] is not False
                 or disk["before"]["totalBytes"] != LOW_DISK_BYTES or disk["before"]["totalInodes"] != LOW_DISK_INODES
                 or disk["pressureErrno"] != errno.ENOSPC or disk["exhausted"]["availableInodes"] != 0
-                or disk["daemonFailure"] != {"code": "DELIVERY_FAILED", "errno": errno.ENOSPC,
-                                             "payloadVerified": True, "jobId": disk["delivery"]["jobId"],
-                                             "hash": disk["delivery"]["hash"]}
                 or disk["recovered"] is not True or disk["delivery"]["reusedJob"] is not True
                 or disk["expectedSha256"] != disk["delivery"]["sha256"]):
             raise ValueError("Incomplete ARMv7 mixed workload evidence")

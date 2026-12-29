@@ -44,19 +44,25 @@ class BootstrapContact(NamedTuple):
         return f"{self.ip}:{self.udp_port}"
 
 
-def encode_nodes_dat(contacts: list[BootstrapContact]) -> bytes:
+def encode_nodes_dat(contacts: list[BootstrapContact], *, node_ids: list[bytes] | None = None) -> bytes:
     """Encodes deterministic stock-v1 records, including isolated local seeds."""
 
     if len(contacts) > _MAX_CONTACTS:
         raise ValueError(f"nodes.dat cannot contain more than {_MAX_CONTACTS} contacts")
+    if node_ids is not None and (
+        len(node_ids) != len(contacts)
+        or any(len(node_id) != 16 for node_id in node_ids)
+        or len(set(node_ids)) != len(node_ids)
+    ):
+        raise ValueError("Kad seeds require one distinct 16-byte node ID per contact")
     records = bytearray()
-    for contact in contacts:
+    for index, contact in enumerate(contacts):
         address = ipaddress.IPv4Address(contact.ip)
         if not 1 <= contact.udp_port <= 0xFFFF:
             raise ValueError("Kad bootstrap UDP port must be between 1 and 65535")
         if not 1 <= contact.tcp_port <= 0xFFFF:
             raise ValueError("Kad bootstrap TCP port must be between 1 and 65535")
-        node_id = hashlib.sha256(contact.endpoint.encode("ascii")).digest()[:16]
+        node_id = node_ids[index] if node_ids is not None else hashlib.sha256(contact.endpoint.encode("ascii")).digest()[:16]
         records.extend(node_id)
         records.extend(struct.pack("<I", int.from_bytes(address.packed, "big")))
         records.extend(struct.pack("<HHB", contact.udp_port, contact.tcp_port, 9))

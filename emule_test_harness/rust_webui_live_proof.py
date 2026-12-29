@@ -120,13 +120,19 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
     from .rust_local_ed2k import request_json
 
     try:
-        progress["phase"] = "sign-in"
+        # The public receipt may name the blocked operation, never its URL,
+        # API key, field content or Playwright exception.
+        progress["phase"] = "handoff-navigation"
         page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
+        progress["phase"] = "sign-in"
         page.get_by_role("heading", name="Connect to the local daemon").wait_for(timeout=timeout)
         if identities(rows()) != identities(baseline) or posts:
             raise RuntimeError("File-link handoff queued a transfer before authentication")
+        progress["phase"] = "api-key-input"
         page.get_by_placeholder("X-API-Key").fill(api_key)
+        progress["phase"] = "connect-submit"
         page.get_by_role("button", name="Connect", exact=True).click(timeout=timeout)
+        progress["phase"] = "link-prefill"
         field = page.get_by_label("eD2K links", exact=True)
         field.wait_for(timeout=timeout)
         if field.input_value() != link or identities(rows()) != identities(baseline) or posts:

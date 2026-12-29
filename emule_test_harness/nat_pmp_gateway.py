@@ -31,6 +31,7 @@ class MappingOperation:
     opcode: int
     internal_port: int
     action: str
+    elapsed_seconds: float
 
 
 class NatPmpGateway:
@@ -56,7 +57,7 @@ class NatPmpGateway:
         self.clock = clock
         self._started = clock()
         self._lock = threading.Lock()
-        self._refuse = False
+        self._refused: set[int] = set()
         self._grants: dict[tuple[int, int], Grant] = {}
         self._events: list[MappingOperation] = []
 
@@ -68,10 +69,27 @@ class NatPmpGateway:
                 raise ValueError("Unrelated fixture grant must use a distinct internal port")
             self._grants[key] = Grant(external, self.clock() + 300)
 
-    def refuse_nonzero_requests(self, refuse: bool) -> None:
-        """Make renewal and replacement fail without touching still-live leases."""
+    def refuse_nonzero_requests(self, refuse: bool, *, opcode: int | None = None) -> None:
+        """Refuse new grants for one or both protocols, leaving live leases intact."""
+        if opcode not in (None, TCP_MAPPING, UDP_MAPPING):
+            raise ValueError("Only TCP or UDP mapping requests can be refused")
+        protocols = (TCP_MAPPING, UDP_MAPPING) if opcode is None else (opcode,)
         with self._lock:
-            self._refuse = refuse
+            if refuse:
+                self._refused.update(protocols)
+            else:
+                self._refused.difference_update(protocols)
+
+    def replace_assignment(self, address: str, translations: dict[tuple[int, int], int]) -> None:
+        """Change the next grant on the same gateway without extending a lease."""
+        ip = ipaddress.IPv4Address(address)
+        with self._lock:
+            if translations.keys() != self.translations.keys() or not all(
+                1 <= port <= 65535 for port in translations.values()
+            ):
+                raise ValueError("Replacement must keep both transport identities and valid ports")
+            self.translations = dict(translations)
+            self.external_ipv4 = ip
 
     def snapshot(self) -> tuple[dict[tuple[int, int], Grant], tuple[MappingOperation, ...]]:
         with self._lock:
@@ -82,14 +100,15 @@ class NatPmpGateway:
         expired = [key for key, grant in self._grants.items() if grant.expires_at <= now]
         for opcode, internal in expired:
             del self._grants[opcode, internal]
-            self._events.append(MappingOperation(opcode, internal, "expire"))
+            self._events.append(MappingOperation(opcode, internal, "expire", now - self._started))
 
     def reply(self, request: bytes) -> bytes | None:
         """Apply one request and return the exact NAT-PMP response to send."""
         now = self.clock()
         epoch = int(now - self._started)
         if request == b"\x00\x00":
-            return _RESPONSE_HEADER.pack(0, 128, 0, epoch) + self.external_ipv4.packed
+            with self._lock:
+                return _RESPONSE_HEADER.pack(0, 128, 0, epoch) + self.external_ipv4.packed
         if not request or len(request) < 2 or request[1] & 128:
             return None
         if request[0] != 0:
@@ -111,7 +130,7 @@ class NatPmpGateway:
                 else:
                     self._grants.pop(key, None)
                 action = "delete"
-            elif self._refuse or key not in self.translations:
+            elif opcode in self._refused or key not in self.translations:
                 status = OUT_OF_RESOURCES
                 action = "refuse"
             else:
@@ -119,7 +138,7 @@ class NatPmpGateway:
                 granted = min(lifetime, self.lease_seconds)
                 action = "renew" if key in self._grants else "grant"
                 self._grants[key] = Grant(external, now + granted)
-            self._events.append(MappingOperation(opcode, internal, action))
+            self._events.append(MappingOperation(opcode, internal, action, now - self._started))
         return _RESPONSE_HEADER.pack(0, opcode | 128, status, epoch) + _MAPPING_REPLY.pack(
             internal, external, granted,
         )

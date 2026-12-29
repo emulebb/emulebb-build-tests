@@ -5,16 +5,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 import socket
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Any, Callable
 
 from . import ed2k_server, ed2k_wire
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
+from .workspace_layout import WORKSPACE_NAME
 
 
 SCHEMA = "emulebb-build-tests.ed2k-server-state-campaign"
@@ -296,6 +300,96 @@ def execute_state_machine(
         observer.close()
 
 
+PREFERENCE_TEST = "ed2k_server::tests::protocol::login_preferences::managed_peer_login_preferences"
+
+
+def _clean_revision(repo: Path) -> str:
+    """Keep the managed experiment tied to the exact selected sources."""
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=repo):
+        raise RuntimeError(f"Commit the selected {repo.name} inputs before the login comparison")
+    return git_revision(repo)
+
+
+def _preference_command(tests: Path) -> tuple[list[str], dict[str, Path]]:
+    """Use the registered Builder for the ignored, test-only Rust witness."""
+    from .workspace_layout import resolve_selected_workspace_repo
+
+    builder = resolve_selected_workspace_repo(tests, "emulebb-build")
+    rust = resolve_selected_workspace_repo(tests, "emulebb-rust")
+    # The topology-owned Builder API is loaded by resolve_selected_workspace_repo.
+    from emule_workspace import workstreams
+
+    registration = workstreams.resolve_workstream(
+        get_required_emule_workspace_root(), get_workspace_output_root(), repo=tests,
+    )
+    command = [sys.executable, "-B", "-m", "emule_workspace", "test", "rust-unit"]
+    if registration:
+        command.extend(["--workstream", registration["id"]])
+    command.extend([
+        "--package", "emulebb-ed2k", "--lib", "--ignored", "--nocapture", "--filter", PREFERENCE_TEST,
+    ])
+    return command, {"builder": builder, "rust": rust, "harness": tests}
+
+
+def _preference_records(output: str, report: dict) -> None:
+    """Keep only structured trial records from Builder, including completed trials on error."""
+    trials = []
+    report["trials"] = trials
+    for line in output.splitlines():
+        if line.startswith("LOGIN_TRIAL="):
+            if len(trials) >= 10:
+                raise RuntimeError("Unexpected extra login trial")
+            trials.append(json.loads(line.removeprefix("LOGIN_TRIAL=")))
+        elif line.startswith("LOGIN_CONTROLS="):
+            if "controls" in report:
+                raise RuntimeError("Multiple login controls in one witness")
+            report["controls"] = json.loads(line.removeprefix("LOGIN_CONTROLS="))
+        elif line.startswith("LOGIN_TEST_EXE="):
+            target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
+            exe = Path(line.removeprefix("LOGIN_TEST_EXE=")).resolve(strict=True)
+            if ("testExecutableSha256" in report or not exe.is_relative_to(target / "debug")
+                    or not exe.name.startswith("emulebb_ed2k-") or exe.suffix != ".exe"):
+                raise RuntimeError("Unexpected Rust login test executable")
+            report["testExecutableSha256"] = sha256_file(exe)
+
+
+def execute_login_preferences(host: str, port: int) -> dict:
+    """Compare advertised peer bits on the same managed listener, using the Windows/WSL test bridge."""
+    from .lan_ip_pool import LanIpPool
+    from .native_server_login import verify_login_preferences
+
+    report = {"catalogClaims": [], "test": PREFERENCE_TEST}
+    try:
+        command, repos = _preference_command(Path(__file__).resolve().parents[1])
+        before = {name: _clean_revision(repo) for name, repo in repos.items()}
+        report["revisions"] = before
+        server, bridge = ed2k_server.resolve_managed_server_windows_route()
+        private = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+        if (host != server or host == bridge or not 20_000 <= port < 44_000
+                or not all(any(IPv4Address(address) in subnet for subnet in private) for address in (host, bridge))):
+            raise RuntimeError("Server is not on the selected private fixture route")
+        # A private socket is LowID on upstream. Two owned TEST-NET aliases
+        # support its inbound reachability probe without a public-network peer.
+        with LanIpPool(bridge, prefix_length=32, candidate_network="192.0.2.0/24",
+                       first_octet4=241, last_octet4=250) as pool:
+            subject, observer = pool.acquire(2, probe_lan=False)
+            network = {"server": f"{host}:{port}", "bridge": bridge, "subject": subject, "observer": observer}
+            report["network"] = network
+            completed = subprocess.run(
+                command, cwd=repos["builder"], stdout=subprocess.PIPE, text=True,
+                env=dict(os.environ, EMULEBB_TEST_LOGIN_WITNESS=json.dumps(network)),
+            )
+        _preference_records(completed.stdout, report)
+        if completed.returncode or "testExecutableSha256" not in report or "controls" not in report:
+            raise RuntimeError(f"Managed Rust login witness failed or produced no identity (exit {completed.returncode})")
+        if before != {name: _clean_revision(repo) for name, repo in repos.items()}:
+            raise RuntimeError("The selected sources changed during login qualification")
+        report["checks"] = verify_login_preferences(network, report["controls"], report["trials"])
+        return report
+    except Exception as exc:
+        raise StateCampaignFailure(exc, report) from exc
+
+
 def default_report_path(output_root: Path, run_id: str) -> Path:
     """Returns the canonical external report path."""
 
@@ -307,16 +401,11 @@ def default_report_path(output_root: Path, run_id: str) -> Path:
 def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
     """Launches the managed upstream server and writes one deterministic receipt."""
 
-    workspace_root = get_required_emule_workspace_root()
+    if args.login_preferences and sys.platform != "win32":
+        raise RuntimeError("The login preference witness needs the managed Windows/WSL test bridge")
+    workspace_root = get_required_emule_workspace_root() / "workspaces" / WORKSPACE_NAME
     output_root = get_workspace_output_root()
     tests_repo = Path(__file__).resolve().parents[1]
-    server_repo = (
-        Path(args.ed2k_server_repo).resolve()
-        if args.ed2k_server_repo
-        else workspace_root / "repos" / "ed2k-server"
-    )
-    if not server_repo.is_dir():
-        raise RuntimeError(f"Managed ed2k-server repository is missing: {server_repo}")
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_path = (
         Path(args.report).resolve()
@@ -332,10 +421,8 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
         "schema": SCHEMA,
         "runId": run_id,
         "status": "failed",
-        "scope": "test-infrastructure-only",
+        "scope": "managed-rust-login-comparison" if args.login_preferences else "test-infrastructure-only",
         "runnerRevision": git_revision(tests_repo),
-        "serverForkRevision": git_revision(server_repo),
-        "serverUpstreamRevision": git_revision(server_repo, "upstream/master"),
     }
     try:
         launch = ed2k_server.launch_ed2k_server(
@@ -346,20 +433,28 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
             token="unused-local-test-token",
             admin_address="127.0.0.1",
             ed2k_address="127.0.0.1",
-            repo_override=str(server_repo),
+            repo_override=args.ed2k_server_repo,
             exe_override=args.ed2k_server_exe,
             protocol_obfuscation=True,
             health_timeout_seconds=args.timeout_seconds,
         )
         report["serverExecutable"] = str(launch.server_exe)
         report["serverExecutableSha256"] = sha256_file(launch.server_exe)
+        # WHY: Builder builds the fetched archive without moving local checkout refs.
+        source = launch.build["source_build"]
+        if not isinstance(source, dict) or report["serverExecutableSha256"] != source["sha256"]:
+            raise RuntimeError("The staged eD2K server changed after launch.")
+        report["serverUpstreamRevision"] = source["sourceRevision"]
         report["serverBuild"] = launch.build
         report["serverHealth"] = launch.health
-        report["stateMachine"] = execute_state_machine(
-            host=launch.ed2k_host,
-            port=launch.ed2k_port,
-            timeout_seconds=args.timeout_seconds,
-        )
+        if args.login_preferences:
+            report["stateMachine"] = execute_login_preferences(launch.ed2k_host, launch.ed2k_port)
+        else:
+            report["stateMachine"] = execute_state_machine(
+                host=launch.ed2k_host,
+                port=launch.ed2k_port,
+                timeout_seconds=args.timeout_seconds,
+            )
         report["status"] = "passed"
     except StateCampaignFailure as exc:
         report["stateMachine"] = exc.evidence
@@ -391,6 +486,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
     parser.add_argument("--report")
+    parser.add_argument("--login-preferences", action="store_true",
+                        help="Compare peer preferences with two managed TEST-NET HighIDs on Windows/WSL.")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
     args = parser.parse_args(argv)
     if args.timeout_seconds <= 0:

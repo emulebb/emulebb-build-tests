@@ -20,7 +20,7 @@ from .android_adb_failure import AdbOperationFailure
 from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _request
 from .android_apk_peer import (PEER_KEY, CampaignFailure, RetainedPeerIdentity, _completion_sample, _uses_automatic_peer_route,
                                guest_sha256, local_listener, production_peer)
-from .android_apk_rollback import OwnedAndroidSnapshot
+from .android_apk_rollback import OwnedAndroidInstall
 from .rust_client import RUST_PROFILE_METADATA_FILE as DATABASE, RUST_PROFILE_SETTINGS_FILE as BOOTSTRAP
 from .rust_local_ed2k import (RustRestFailure, ed2k_link_with_source, publish_shared_tree, request_json,
                              require_download_batch, require_download_id, WaitDeadlineExceeded, wait_for)
@@ -50,18 +50,25 @@ def require_upgrade_pair(baseline: dict, candidate: dict) -> None:
         raise RuntimeError("Android upgrade requires one older and one newer production-signed APK")
 
 
-def _capture_profile(guest: OwnedAndroidSnapshot, source: str, destination: Path) -> tuple[int, str, dict]:
+def _capture_profile(guest: OwnedAndroidInstall, source: str, destination: Path) -> tuple[int, str, dict]:
     """Read one stopped profile or migration backup without exposing private bytes in ADB output."""
+    return capture_stopped_profile(guest.command, guest.prefix, source, destination, include_bootstrap=True)
+
+
+def capture_stopped_profile(command, prefix, source: str, destination: Path, *,
+                            include_bootstrap: bool = False) -> tuple[int, str, dict]:
+    """Inspect one owned guest's closed database with its sidecars, omitting the API key by default."""
     destination.mkdir(mode=0o700)
     sidecars = (DATABASE + "-wal", DATABASE + "-shm")
-    for name in (DATABASE, BOOTSTRAP, *sidecars):
+    selected = (DATABASE, BOOTSTRAP) if include_bootstrap else (DATABASE,)
+    for name in (*selected, *sidecars):
         remote = f"{source}/{name}"
-        size = guest.command(*PREFIX, "shell", "stat", "-c", "%s", remote, check=False)
+        size = command(*prefix, "shell", "stat", "-c", "%s", remote, check=False)
         if not size and name.endswith(("-wal", "-shm")):
             continue
         if re.fullmatch(r"[0-9]{1,8}", size) is None or int(size) > 64 * 1024**2:
             raise RuntimeError("Owned Android profile file is missing or exceeds its test bound")
-        guest.command(*PREFIX, "pull", remote, str(destination / name), timeout=60)
+        command(*prefix, "pull", remote, str(destination / name), timeout=60)
         if (destination / name).stat().st_size != int(size):
             raise RuntimeError("Stopped Android profile file changed during readback")
     database = (destination / DATABASE).as_uri() + "?mode=ro"
@@ -93,7 +100,7 @@ def _verify_migration_bootstrap(
         raise RuntimeError("Android candidate changed bootstrap settings outside its bundled WebUI path")
 
 
-def _backup_dir(guest: OwnedAndroidSnapshot) -> str | None:
+def _backup_dir(guest: OwnedAndroidInstall) -> str | None:
     raw = guest.shell("find", PROFILE, "-mindepth", "2", "-maxdepth", "2", "-name", "backup", "-type", "d")
     paths = raw.splitlines()
     if not paths:
@@ -103,7 +110,7 @@ def _backup_dir(guest: OwnedAndroidSnapshot) -> str | None:
     return paths[0]
 
 
-def _piece_hashes(guest: OwnedAndroidSnapshot, directory: str, verified_bytes: int) -> dict[str, str]:
+def _piece_hashes(guest: OwnedAndroidInstall, directory: str, verified_bytes: int) -> dict[str, str]:
     root = PurePosixPath(directory)
     allowed = (PRIVATE, f"/data/data/{APPLICATION_ID}/files",
                f"/storage/emulated/0/Android/data/{APPLICATION_ID}/files")
@@ -118,14 +125,15 @@ def _piece_hashes(guest: OwnedAndroidSnapshot, directory: str, verified_bytes: i
         if (not path.is_relative_to(root) or ".." in path.parts
                 or re.fullmatch(r"/[A-Za-z0-9_./-]+", name) is None or name in result):
             raise RuntimeError("Android partial transfer returned an invalid owned path")
-        result[name] = guest_sha256(guest.command, name)
+        result[name] = guest_sha256(guest.command, name, prefix=guest.prefix)
         sizes.append(int(guest.shell("stat", "-c", "%s", name)))
     if max(sizes) < verified_bytes:
         raise RuntimeError("Android transfer storage lacks the verified partial payload")
     return result
 
 
-def _deliver(request, command, incoming: str, job: str, file_hash: str, expected_size: int, digest: str) -> dict:
+def _deliver(request, command, incoming: str, job: str, file_hash: str, expected_size: int, digest: str, *,
+             prefix=PREFIX) -> dict:
     """Verify the captured upgrade job, delivered location and seeded bytes."""
     shared_lookup = "unavailable"
 
@@ -152,7 +160,7 @@ def _deliver(request, command, incoming: str, job: str, file_hash: str, expected
                            lambda path: request("GET", path), file_hash))):
             shared_lookup = "metadata-mismatch"
             return None
-        if guest_sha256(command, leaf) != digest:
+        if guest_sha256(command, leaf, prefix=prefix) != digest:
             raise RuntimeError("Android upgraded delivery does not match the seeded bytes")
         return {"id": job, "sha256": digest, "sizeBytes": expected_size, "state": "completed"}
 
@@ -176,12 +184,13 @@ def _deliver(request, command, incoming: str, job: str, file_hash: str, expected
 
 def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: int, api_key: str,
                             report_dir: Path, peer: dict, adb: str, child: dict, rust_source: Path,
-                            start_service, stop_service, set_stage, baseline_schema: int, target_schema: int) -> dict:
+                            start_service, stop_service, set_stage, baseline_schema: int, target_schema: int,
+                            prefix=PREFIX, spawn_daemon=None, stop_client=None) -> dict:
     """Replace the installed APK and resume a verified partial on the unchanged profile."""
     from .android_emulator import _app_identity
 
     require_upgrade_pair(baseline, candidate)
-    guest = OwnedAndroidSnapshot(command)
+    guest = OwnedAndroidInstall(command, prefix)
     base = f"http://127.0.0.1:{port}"
     fixtures = report_dir / "upgrade"
     fixtures.mkdir(mode=0o700)
@@ -230,12 +239,13 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         peer_report.mkdir()
         with production_peer(command, peer, adb=adb, child=child, report_dir=peer_report, rust_source=rust_source,
                              bind_ip=bind_ip, bind_interface=interface, automatic_route=automatic_route,
+                             prefix=prefix, spawn_daemon=spawn_daemon, stop_client=stop_client,
                              **identity_options) as (home, peer_port):
             # Library roots must be non-overlapping, and each enqueue registers its root.
             shares = {history_name: home + "/history", partial_name: home + "/partial"}
             for filename, root in shares.items():
                 guest.shell("mkdir", "-m", "700", root)
-                command(*PREFIX, "push", str(fixtures / filename), f"{root}/{filename}", timeout=60)
+                command(*prefix, "push", str(fixtures / filename), f"{root}/{filename}", timeout=60)
             peer_url = f"http://127.0.0.1:{peer_port}"
             with local_listener(peer_url, PEER_KEY, role="peer"), local_listener(base, api_key):
                 yield peer_url, shares, home
@@ -264,7 +274,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     address = ipaddress.ip_address(bind_ip)
     if address.version != 4 or not address.is_private or address.is_loopback or address.is_unspecified:
         raise RuntimeError("Android upgrade fixture requires its private guest IPv4 binding")
-    automatic_route = _uses_automatic_peer_route(PREFIX, effective)
+    automatic_route = _uses_automatic_peer_route(prefix, effective)
     history_name, partial_name = "Android Upgrade History.bin", "Android Upgrade Partial.bin"
     history_size = 128 * 1024
     digests = {}
@@ -273,7 +283,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
         (fixtures / name).write_bytes(content)
         digests[name] = hashlib.sha256(content).hexdigest()
     set_stage("baseline-peer")
-    deliver = partial(_deliver, request, command, incoming)
+    deliver = partial(_deliver, request, command, incoming, prefix=prefix)
     seeder_identity = RetainedPeerIdentity()
     with connected_peer("baseline-peer", capture_identity=seeder_identity) as (peer_url, shares, _):
         set_stage("history-admission")

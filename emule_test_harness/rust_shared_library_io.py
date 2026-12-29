@@ -30,6 +30,7 @@ from typing import Callable, TypedDict
 from . import (
     armv7_resource_admission,
     diagnostic_logs,
+    ed2k_file_observer,
     ed2k_server as ed2k_harness,
     kad_nodes,
     native_slot_recycle,
@@ -1968,15 +1969,27 @@ def run_coupled_reload(
     return changed
 
 
+def kad_database_work_observed(work: dict) -> bool:
+    """Require successful work before shutdown and unambiguous evidence on both sides."""
+    return (
+        any(row["succeeded"] > 0 for row in work["steadyState"]["operations"].values())
+        and all(
+            phase["parseFailures"] == 0
+            and all(row["failed"] == 0 for row in phase["operations"].values())
+            for phase in work.values()
+        )
+    )
+
+
 def run_coupled_preflight(
     paths: HarnessPaths, run_root: Path, evidence: dict[str, object], *,
     poll_upload_lists: bool = False, prove_kad: bool = False,
 ) -> None:
     """Prove native wiring and strict overlap rejection before preparing the library.
 
-    The receiver has the full retained-job cohort but no populated library. A
-    verified transfer, removal and restored baseline must reach the explicit
-    missing-overlap failure; any earlier failure remains fatal.
+    The receiver has the full retained-job cohort but no populated library.
+    Only the negative control must reach the missing-overlap failure. The
+    host transfer instead checks upload polling and durable Kad writes.
     """
     run_root.mkdir(parents=True)
     profile = run_root / "receiver-profile"
@@ -1985,9 +1998,11 @@ def run_coupled_preflight(
     evidence.update(status="running", **{transfer_key: {}})
     kad_publications = CoupledKadPublications((COUPLED_P2P_IP, COUPLED_KAD_PORT)) if prove_kad else None
     kad_options = {"coupled_kad": True, "trace_source_preparation": True} if prove_kad else {}
+    receiver_log = run_root / "receiver.log"
+    shutdown_offset = None
     try:
         process, client, sampler = start_daemon(
-            paths, profile, run_root / "receiver.log", choose_loopback_port(),
+            paths, profile, receiver_log, choose_loopback_port(),
             retained_downloads=RETAINED_DOWNLOAD_EXPECTED["downloadJobs"], p2p_bind_ip=COUPLED_P2P_IP,
             **kad_options,
         )
@@ -1997,7 +2012,7 @@ def run_coupled_preflight(
                 client=client, process=process, sampler=sampler, evidence=evidence[transfer_key],
                 poll_upload_lists=poll_upload_lists, require_hashing_overlap=not poll_upload_lists,
                 kad_publications=kad_publications,
-                receiver_log_path=run_root / "receiver.log",
+                receiver_log_path=receiver_log,
                 reload_args={"label": "emptyLibraryPreflight", "disk_counter_key": None,
                              "expected_scanned": 0, "timeout_seconds": 600, "poll_seconds": 0.5},
             )
@@ -2008,7 +2023,9 @@ def run_coupled_preflight(
         else:
             if not poll_upload_lists:
                 raise RuntimeError("empty-library preflight unexpectedly qualified hashing overlap")
-        evidence["status"] = "passed"
+        if poll_upload_lists and prove_kad:
+            # Split measured writes from the final drain without a second reader on the live DB.
+            shutdown_offset = receiver_log.stat().st_size
     except BaseException:
         evidence["status"] = "failed"
         raise
@@ -2023,27 +2040,33 @@ def run_coupled_preflight(
                 )
             except (OSError, ValueError) as error:
                 evidence["sourcePreparation"] = {"errorType": type(error).__name__}
-    if evidence["receiverShutdown"].get("exitCode") != 0:
+    shutdown = evidence["receiverShutdown"]
+    if shutdown.get("exitCode") != 0 or (poll_upload_lists and shutdown.get("method") != "rest"):
         evidence["status"] = "failed"
         raise RuntimeError("coupled preflight receiver did not stop gracefully")
     if kad_publications is not None:
         try:
+            if shutdown_offset is not None:
+                work = evidence["kadDatabaseWork"] = summarize_database_work(receiver_log, shutdown_offset)
+                if not kad_database_work_observed(work):
+                    raise RuntimeError("Missing or unsuccessful steady-state Kad database work")
             evidence["kadPersisted"] = kad_publications.verify_persisted(
                 profile / rust_metadata.RUST_PROFILE_METADATA_FILE
             )
         except Exception:
             evidence["status"] = "failed"
             raise
+    evidence["status"] = "passed"
 
 
 def run_mixed_transfer(paths: HarnessPaths) -> Path:
-    """Retain host transfer and upload-polling evidence without a library scale claim."""
+    """Exercise transfer, queue polling and loopback Kad without a library scale claim."""
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     report_path = paths.reports_root / f"rust-mixed-transfer-{run_id}.json"
     evidence: dict[str, object] = {"schema": "emulebb.rust-mixed-transfer.v1", "runId": run_id}
     try:
         run_coupled_preflight(paths, paths.runs_root / f"mixed-transfer-{run_id}", evidence,
-                              poll_upload_lists=True)
+                              poll_upload_lists=True, prove_kad=True)
     finally:
         write_json(report_path, evidence)
     return report_path
@@ -2398,6 +2421,12 @@ def load_offerfiles_scale_resume(
     if not metadata_path.is_file():
         raise RuntimeError("retained OFFERFILES scale profile metadata is missing")
 
+    # Keep prior counters, logs and the server directory intact across retries.
+    # Only the accepted profile and the canonical report name are shared.
+    attempt = datetime.now(timezone.utc).strftime("repeat-%Y%m%dT%H%M%S%fZ") + f"-{os.getpid()}"
+    run_root = run_root / attempt
+    storage.make_directories(run_root)
+    write_json(run_root / "previous-report.json", report)
     attempts = report.get("attempts")
     if not isinstance(attempts, list):
         attempts = []
@@ -2409,6 +2438,7 @@ def load_offerfiles_scale_resume(
         }
     )
     report["attempts"] = attempts
+    report["attemptDirectory"] = attempt
     for key in (
         "cancellationEpoch",
         "completionEpoch",
@@ -2828,6 +2858,70 @@ def run_lan_startup_campaign(
     return report_path, report
 
 
+def offerfiles_scale_samples(
+    client: RestClient, expected_records: int, *, settled: bool = False,
+) -> list[dict]:
+    """Select fixed catalog positions before startup verification changes the shared view."""
+    # This isolated profile has only the accepted fixture. At startup the
+    # shared projection can still be just the first verified hash cohort.
+    view = "shared" if settled else "allKnown"
+
+    def fetch(path: str) -> dict:
+        page = client.request("GET", path)
+        if page["meta"].get("total") != expected_records:
+            raise RuntimeError(f"Unexpected {view} total for independent OFFERFILES samples")
+        return page
+
+    boundary = OFFERFILES_SCALE_BATCH_MAX
+    rows = rust_rest_contract.iter_library_files(
+        fetch, view=view, count_total=True, sort="displayName", limit=boundary,
+    )
+    positions = {1, boundary, boundary + 1}
+    samples = [
+        {"libraryPosition": position, "hash": row["hash"], "sizeBytes": row["sizeBytes"]}
+        for position, row in enumerate(islice(rows, boundary + 1), start=1)
+        if position in positions
+    ]
+    last = next(rust_rest_contract.iter_library_files(
+        fetch, view=view, count_total=True, sort="displayName", order="desc", limit=1,
+    ), None)
+    if last is None or len(samples) != len(positions):
+        raise RuntimeError("Missing library rows for independent OFFERFILES samples")
+    samples.append({"libraryPosition": expected_records, "hash": last["hash"], "sizeBytes": last["sizeBytes"]})
+    if len({row["hash"] for row in samples}) != len(samples):
+        raise RuntimeError("Independent OFFERFILES samples must have distinct hashes")
+    return samples
+
+
+def verify_offerfiles_scale_positions(samples: list[dict], settled: list[dict]) -> None:
+    """Require identical size and hash at all four positions after every share is visible."""
+    selected = [{key: row[key] for key in ("libraryPosition", "hash", "sizeBytes")} for row in samples]
+    if selected != settled:
+        raise RuntimeError("Final shared library positions differ from the retained OFFERFILES samples")
+
+
+def observe_offerfiles_scale_samples(
+    samples: list[dict], observer: ed2k_file_observer.Ed2kFileObserver, *,
+    started: float, published: int, final: bool,
+) -> None:
+    """Record sampled upper bounds from process launch and recheck every hash at rest."""
+    for sample in samples:
+        if not final and "firstIndexedSeconds" in sample:
+            continue
+        observed = observer.observe(sample["hash"], sample["sizeBytes"])
+        sample.update(
+            indexed=observed["indexed"],
+            sources=observed["sources"],
+            searchSources=observed["search_sources"],
+            observerIdKind=observed["observer_login"]["id_kind"],
+            publisherReference=(observed["search_source"] or {}).get("kind"),
+            attempts=sample.get("attempts", 0) + 1,
+        )
+        if observed["indexed"] is True and "firstIndexedSeconds" not in sample:
+            sample["firstIndexedSeconds"] = round(time.monotonic() - started, 3)
+            sample["publishedAtPoll"] = published
+
+
 def _offerfiles_scale_policy_acceptance(
     server_status: dict[str, object], *, expected_files: int
 ) -> dict[str, object]:
@@ -2940,12 +3034,17 @@ def _wait_for_offerfiles_completion(
     sampler: ProcessSampler,
     before: dict[str, int],
     expected_records: int,
+    observer: ed2k_file_observer.Ed2kFileObserver,
+    launched: float,
     timeout_seconds: float,
     poll_seconds: float,
 ) -> dict[str, object]:
     started = time.monotonic()
     deadline = started + timeout_seconds
     first_batch_at: float | None = None
+    samples = offerfiles_scale_samples(client, expected_records)
+    next_sample = 1
+    sample_interval = max(1, expected_records // 10)
     observations: list[dict[str, object]] = []
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -2966,6 +3065,14 @@ def _wait_for_offerfiles_completion(
                 "delta": delta,
             }
         )
+        # A bounded number of independent lookups during publication. The
+        # server's priority order need not match the REST display-name order.
+        published = delta.get("records", 0)
+        if next_sample <= published < expected_records:
+            observe_offerfiles_scale_samples(
+                samples, observer, started=launched, published=published, final=False,
+            )
+            next_sample = (published // sample_interval + 1) * sample_interval
         if delta.get("records", 0) >= expected_records:
             status = client.request(
                 "GET", "/status", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
@@ -2987,6 +3094,12 @@ def _wait_for_offerfiles_completion(
                 min(30.0, max(1.0, deadline - time.monotonic())),
             )
             client_evidence["serverSharedFiles"] = server_client.get("shared_files")
+            verify_offerfiles_scale_positions(
+                samples, offerfiles_scale_samples(client, expected_records, settled=True),
+            )
+            observe_offerfiles_scale_samples(
+                samples, observer, started=launched, published=published, final=True,
+            )
             sampler.maybe_sample(force=True)
             return {
                 "elapsedSeconds": round(
@@ -2996,6 +3109,9 @@ def _wait_for_offerfiles_completion(
                 "delta": delta,
                 "clientEvidence": client_evidence,
                 "process": sampler.summary(),
+                "verifiedReaderPositions": True,
+                "readerSamples": samples,
+                "reader": samples[2],  # Preserve the original second-page evidence.
                 "observations": observations[-30:],
             }
         time.sleep(poll_seconds)
@@ -3157,6 +3273,8 @@ def run_offerfiles_scale_campaign(
             server_endpoint=server_endpoint,
             client_nick=client_nick,
         )
+        process_env = dict(os.environ)
+        process_env["RUST_LOG"] = process_env.get("RUST_LOG", "info") + ",emulebb_ed2k::ed2k_server::startup=debug"
         cancellation_before = offer_v1_counters(initial_server_status)
         process, client, sampler = start_configured_daemon(
             paths,
@@ -3164,6 +3282,7 @@ def run_offerfiles_scale_campaign(
             run_root / "cancel-epoch.log",
             rest_address=lan_bind_addr,
             rest_port=ports["client1_rest"],
+            process_env=process_env,
         )
         cancellation_progress = _wait_for_offerfiles_batches(
             admin_base_url=server.admin_base_url,
@@ -3201,12 +3320,14 @@ def run_offerfiles_scale_campaign(
             raise RuntimeError("OFFERFILES cancellation epoch failed acceptance")
 
         completion_before = after_settle
+        launched = time.monotonic()
         process, client, sampler = start_configured_daemon(
             paths,
             profile_dir,
             run_root / "completion-epoch.log",
             rest_address=lan_bind_addr,
             rest_port=ports["client1_rest"],
+            process_env=process_env,
         )
         completion = _wait_for_offerfiles_completion(
             admin_base_url=server.admin_base_url,
@@ -3217,6 +3338,8 @@ def run_offerfiles_scale_campaign(
             sampler=sampler,
             before=completion_before,
             expected_records=PRODUCTION_SPEC.file_count,
+            observer=ed2k_file_observer.Ed2kFileObserver(server.ed2k_host, server.ed2k_port),
+            launched=launched,
             timeout_seconds=remaining_seconds(),
             poll_seconds=args.poll_seconds,
         )
@@ -3231,6 +3354,12 @@ def run_offerfiles_scale_campaign(
         report["completionEpoch"] = completion
         if not completion_acceptance["ok"]:
             raise RuntimeError("OFFERFILES completion epoch failed acceptance")
+        samples = completion["readerSamples"]
+        if not all(sample["indexed"] is True for sample in samples):
+            raise RuntimeError("Independent reader did not find every OFFERFILES sample")
+        times = [sample["firstIndexedSeconds"] for sample in samples]
+        completion["firstDiscoverableSampleSeconds"] = min(times)
+        completion["lastDiscoverableSampleSeconds"] = max(times)
         completion_shutdown = stop_daemon(process, client)
         process = None
         client = None
@@ -4637,7 +4766,6 @@ def run_campaign(
         if kad_publications is not None:
             coupled = report["coupledTransfer"]
             database_work = coupled["kadDatabaseWork"]
-            steady_operations = database_work["steadyState"]["operations"]
             global_checks.update(
                 kadPublicationWhileHashing=coupled["kadSamplesDuringHashing"] > 0,
                 libraryPagingWhileHashing=coupled["libraryPaging"]["duringHashing"] > 0,
@@ -4645,14 +4773,7 @@ def run_campaign(
                 kadPersistenceSurvivedRestart=(
                     coupled["kadPersisted"] == coupled["kadPersistedAfterRestart"]
                 ),
-                kadDatabaseWorkObserved=(
-                    any(row["succeeded"] > 0 for row in steady_operations.values())
-                    and all(
-                        phase["parseFailures"] == 0
-                        and all(row["failed"] == 0 for row in phase["operations"].values())
-                        for phase in database_work.values()
-                    )
-                ),
+                kadDatabaseWorkObserved=kad_database_work_observed(database_work),
             )
         report["acceptance"] = {
             "ok": all(phase_results)
@@ -5159,12 +5280,13 @@ def _validate_low_disk_post(openapi: dict, route: str, body: dict) -> None:
 def _low_disk_rest_requests(openapi: dict, incoming: Path) -> dict[str, dict]:
     """Check the exact wire shape before running the resource gate."""
     category = "Low-Resource-Disk-Probe"
-    # Only the published link and returned job ID are replaced during the run.
+    # Replace the sample link, job ID and exact generation with native response values.
     sample_link = f"ed2k://|file|Foundation.Low.Disk.Payload.bin|131072|{'a' * 32}|/"
     requests = {
         "/api/v1/categories": {"name": category, "destinationDir": str(incoming)},
         "/api/v1/downloads": {"source": {"type": "ed2k-link", "link": sample_link},
                               "intent": "stopped", "category": category},
+        "/api/v1/downloads/start": {"retryDelivery": {"id": "1", "generation": "1"}},
         "/api/v1/downloads/remove": {"ids": ["1"], "deleteData": True},
     }
     for route, body in requests.items():
@@ -5344,8 +5466,13 @@ def low_resource_disk_recovery(
                     or fault.get("code") != "DELIVERY_FAILED"
                     or "os error 28" not in fault.get("message", "").lower()):
                 raise RuntimeError("Daemon failure did not prove ENOSPC delivering the verified job")
+            retry = row.get("deliveryRetry")
+            if not isinstance(retry, dict) or retry.get("mode") != "manual":
+                raise RuntimeError("Verified ENOSPC must expose a manual delivery retry")
+            retry_schema = rust_openapi_responses.openapi_schema_component(openapi, "DownloadDeliveryRetry")
+            rust_openapi_responses.validate_openapi_schema(openapi, retry_schema, retry)
             return {"code": fault["code"], "errno": errno.ENOSPC, "payloadVerified": True,
-                    "jobId": job_id, "hash": file_hash}
+                    "jobId": job_id, "hash": file_hash, "generation": retry["generation"]}
 
         evidence["daemonFailure"] = rust_local_ed2k.wait_for(
             failed_delivery, timeout_seconds=max(0, failure_deadline - time.monotonic()), interval_seconds=0.5,
@@ -5355,7 +5482,21 @@ def low_resource_disk_recovery(
         for filler in filler_paths:
             filler.unlink()
         evidence["afterPressureRelease"] = low_disk_capacity(root)
-    native._start_parallel_job(receiver_url, job_id, start_attempts, api_key=API_KEY)
+    # Retry the exact observed failure once. A general start could obscure a retransfer.
+    route = "/api/v1/downloads/start"
+    retry_body = {"retryDelivery": {"id": job_id, "generation": evidence["daemonFailure"]["generation"]}}
+    _validate_low_disk_post(openapi, route, retry_body)
+    evidence["deliveryRetryRequest"] = retry_body
+    retried = native.request_document(
+        receiver_url, "POST", route, API_KEY, retry_body, expected_statuses=(207,),
+    )
+    response = rust_openapi_responses.openapi_operation_response(openapi, "POST", "/downloads/start", 207)
+    schema = rust_openapi_responses.response_json_schema(response, "POST /downloads/start 207")
+    rust_openapi_responses.validate_openapi_schema(openapi, schema, retried)
+    result = rust_local_ed2k.require_download_batch(retried, job_id)
+    if result.get("status") != "accepted":
+        raise RuntimeError("Verified ENOSPC delivery retry did not accept the observed generation")
+    evidence["deliveryRetry"] = result
     delivered_path = incoming / payload_path.name
     retry_deadline = time.monotonic() + 90
     delivered = rust_local_ed2k.wait_for_download_completed(
@@ -5406,6 +5547,7 @@ def low_resource_disk_recovery(
 def run_low_resource_campaign(
     paths: HarnessPaths, spec: FixtureSpec, profile: str, capacity: dict[str, int], result: dict,
     *, guest_fixture_target: dict[str, object] | None = None, catalog_overlap: bool = False,
+    workstream_contract: tuple[Path, str] | None = None,
 ) -> None:
     """Exercise the small fixture and a same-profile transfer restart inside one cap."""
     files, jobs, unfinished = (capacity[key] for key in ("libraryFiles", "retainedJobs", "incompleteJobs"))
@@ -5423,6 +5565,14 @@ def run_low_resource_campaign(
         toolchain = json.loads((paths.rust_repo / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
         if hashlib.sha256(contract.read_bytes()).hexdigest() != toolchain["openapi_sha256"]:
             raise RuntimeError("Low-disk proof requires the exact Rust source OpenAPI pin")
+        # A pre-merge ARMv7 run also pins the clean Tooling companion.
+        # Exercise its active wire contract without altering the source pin.
+        if workstream_contract is not None:
+            contract, provider_sha256 = workstream_contract
+            if (guest_fixture_target is None or not catalog_overlap
+                    or hashlib.sha256(contract.read_bytes()).hexdigest() != provider_sha256):
+                raise RuntimeError("The local ARMv7 overlap requires its exact workstream OpenAPI pin")
+            result["workstreamOpenApiSha256"] = provider_sha256
         openapi = rust_openapi_responses.load_openapi_document(contract)
         disk_contract = (openapi, _low_disk_rest_requests(openapi, low_disk_root / "incoming"))
 
@@ -5781,7 +5931,8 @@ def run_low_resource_campaign(
 
 
 def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = False,
-                           catalog_overlap: bool = False) -> dict[str, object]:
+                           catalog_overlap: bool = False,
+                           workstream_contract: tuple[Path, str] | None = None) -> dict[str, object]:
     """Admit a verified archive and reuse the full campaign inside a capped container."""
     from .build_provenance import require_clean_git_source
 
@@ -5795,6 +5946,8 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
         raise ValueError("The native ARMv7 guest only supports the local 256 MiB regression")
     if catalog_overlap and not armv7_guest:
         raise ValueError("Catalog overlap requires the sealed ARMv7 regression")
+    if workstream_contract is not None and not catalog_overlap:
+        raise ValueError("A workstream API contract requires the sealed ARMv7 overlap guest")
     arm64 = target == LIBRARY_CONTAINER_ARM64_TARGET
     if arm64 and profile != "regression-256":
         raise ValueError("ARM64 library campaigns require --resource-profile regression-256")
@@ -5880,6 +6033,10 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
         unpacked = native / "runtime"
         executable = extract_container_archive(archive, unpacked)
         if armv7_guest:
+            if workstream_contract is not None and (
+                manifest.get("channel") != "development" or manifest.get("origin") != "local-development"
+            ):
+                raise RuntimeError("A workstream contract cannot qualify a hosted package")
             package._verify_portable_port(executable.parent, manifest, package.PORTABLE_PORTS["linux", "armv7"])
         scenario = native / "scenario"
         paths = HarnessPaths(
@@ -5905,7 +6062,8 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
                 result["firstBlocker"] = "guest-profile-mount"
                 guest_fixture_target = _armv7_guest_fixture_target(native)
                 run_low_resource_campaign(paths, spec, profile, capacity, result,
-                                          guest_fixture_target=guest_fixture_target, catalog_overlap=catalog_overlap)
+                                          guest_fixture_target=guest_fixture_target, catalog_overlap=catalog_overlap,
+                                          workstream_contract=workstream_contract)
             else:
                 run_low_resource_campaign(paths, spec, profile, capacity, result)
             return result
@@ -6069,7 +6227,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-run-id",
         help="resume a retained run after its accepted cold-scan checkpoint",
     )
-    subparsers.add_parser("mixed-transfer", help="verify transfer progress and upload polling on the selected host")
+    subparsers.add_parser("mixed-transfer", help="verify transfer, upload polling and Kad persistence on the host")
     media_describe = subparsers.add_parser(
         "media-describe",
         help="resolve private existing media roots without scanning their contents",

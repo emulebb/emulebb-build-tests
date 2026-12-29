@@ -157,16 +157,23 @@ def test_publish_directory_snapshot_preserves_exact_trailing_dot_space_names(tmp
     destination = tmp_path / "destination"
     exact_dir = Path(str(source / "exact-dir") + ". ")
     exact_file = exact_dir / "payload. "
-    os.makedirs(module.to_windows_extended_path(exact_dir), exist_ok=True)
-    with open(module.to_windows_extended_path(exact_file), "wb") as handle:
-        handle.write(b"exact")
+    try:
+        os.makedirs(module.to_windows_extended_path(exact_dir), exist_ok=True)
+        with open(module.to_windows_extended_path(exact_file), "wb") as handle:
+            handle.write(b"exact")
 
-    module.publish_directory_snapshot(source, destination)
+        module.publish_directory_snapshot(source, destination)
 
-    copied_file = Path(str(destination / "exact-dir") + ". ") / "payload. "
-    assert os.path.exists(module.to_windows_extended_path(copied_file))
-    with open(module.to_windows_extended_path(copied_file), "rb") as handle:
-        assert handle.read() == b"exact"
+        copied_file = Path(str(destination / "exact-dir") + ". ") / "payload. "
+        assert os.path.exists(module.to_windows_extended_path(copied_file))
+        with open(module.to_windows_extended_path(copied_file), "rb") as handle:
+            assert handle.read() == b"exact"
+    finally:
+        # Generic pytest teardown normalizes these names on Windows.
+        for root in (destination, source):
+            if module.exact_path_exists(root):
+                module.exact_rmtree(root)
+    assert not source.exists() and not destination.exists()
 
 
 def test_cleanup_source_artifacts_leaves_locked_temp_payloads(monkeypatch, tmp_path: Path) -> None:

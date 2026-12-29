@@ -23,6 +23,59 @@ def load_suite_module():
     return module
 
 
+@pytest.mark.parametrize("probe", [False, True])
+def test_kad_fixture_server_preserves_the_login_after_optional_probe(probe) -> None:
+    from contextlib import ExitStack
+    import socket
+    from emule_test_harness.native_kad_admission import accept_plain_server_login
+
+    with ExitStack() as owned:
+        listener = owned.enter_context(socket.create_server(("127.0.0.1", 0)))
+        listener.settimeout(2)
+        if probe:
+            preferred = owned.enter_context(socket.create_connection(listener.getsockname()))
+            preferred.sendall(b"\x21\x01")
+        retry = owned.enter_context(socket.create_connection(listener.getsockname()))
+        retry.sendall(b"\xe3\x01\x00\x00\x00\x01")
+        stream, refused = accept_plain_server_login(owned, listener, expect_probe=probe)
+        assert refused is probe
+        assert stream.recv(1) == b"\xe3"
+
+
+@pytest.mark.parametrize("prefixes, expected", [([b"\x21"], False), ([b"\x21", b"\x24"], True), ([b"\xe3"], True)])
+def test_kad_fixture_server_rejects_missing_or_extra_attempts(prefixes, expected) -> None:
+    from contextlib import ExitStack
+    import socket
+    from emule_test_harness.native_kad_admission import accept_plain_server_login
+
+    with ExitStack() as owned:
+        listener = owned.enter_context(socket.create_server(("127.0.0.1", 0)))
+        listener.settimeout(2)
+        for prefix in prefixes:
+            peer = owned.enter_context(socket.create_connection(listener.getsockname()))
+            peer.sendall(prefix)
+        with pytest.raises(RuntimeError):
+            accept_plain_server_login(owned, listener, expect_probe=expected)
+
+
+def test_kad_ingress_measures_only_a_port_matched_pong(monkeypatch) -> None:
+    from unittest.mock import Mock
+    from emule_test_harness import native_kad_admission as admission
+
+    sock = Mock()
+    sock.getsockname.return_value = ("192.0.2.5", 0x1234)
+    sock.recv.side_effect = [b"\xe4\x61\x35\x12", b"\xe4\x61\x34\x12"]
+    clock = Mock(wraps=admission.time)
+    clock.monotonic_ns.side_effect = (4000, 5300, 6000)
+    monkeypatch.setattr(admission, "time", clock)
+    assert admission._measure_ping(sock) == 1300
+    assert sock.recv.call_count == 2
+    sock.send.assert_called_once_with(admission.PING)
+    sock.recv.side_effect = TimeoutError
+    with pytest.raises(RuntimeError, match="matching Kad fixture PONG"):
+        admission._measure_ping(sock)
+
+
 def test_mixed_kad_defaults_are_local_and_cross_client() -> None:
     module = load_suite_module()
     args = module.parse_args(["--lan-bind-addr", "192.0.2.10"])
@@ -49,6 +102,15 @@ def test_native_ingress_admission_is_an_explicit_exclusive_case() -> None:
     assert module.parse_args([*base, "--native-ingress-admission"]).native_ingress_admission
     with pytest.raises(SystemExit):
         module.parse_args([*base, "--native-ingress-admission", "--native-firewall-case", "buddy"])
+
+
+@pytest.mark.parametrize("case", ["translation", "buddy-serving"])
+def test_isolated_case_uses_the_native_firewall_lane_exclusively(case: str) -> None:
+    module = load_suite_module()
+    args = ["--lan-bind-addr", "192.0.2.10", "--native-firewall-case", case]
+    assert module.parse_args(args).native_firewall_case == case
+    with pytest.raises(SystemExit):
+        module.parse_args([*args, "--native-ingress-admission"])
 
 
 @pytest.mark.parametrize("client, operation", [("mfc", "eD2K connect"), ("rust", "Kad start")])
@@ -83,7 +145,8 @@ def test_ingress_transport_does_not_replace_protocol_errors() -> None:
     ("rust", "busy", "returned HTTP 503"),
     ("rust", "reset", "transport failed"),
 ])
-def test_ingress_connect_retries_only_an_undispatched_mfc_request(monkeypatch, client, failure, expected):
+@pytest.mark.parametrize("kad", [False, True])
+def test_ingress_retries_only_an_undispatched_mfc_request(monkeypatch, client, failure, expected, kad):
     module = load_suite_module()
     requests = []
     delays = []
@@ -110,14 +173,16 @@ def test_ingress_connect_retries_only_an_undispatched_mfc_request(monkeypatch, c
     monkeypatch.setattr(module.rest_smoke.urllib.request, "urlopen", urlopen)
     monkeypatch.setattr(module.time, "sleep", delays.append)
     args = (client, "http://192.0.2.10:4711", "private")
+    operation = "Kad start" if kad else "eD2K connect"
+    path = "/api/v1/kad/operations/start" if kad else "/api/v1/servers/operations/connect"
     if expected == "success":
-        module._connect_ingress_client(*args)
+        module._start_ingress_network(*args, kad=kad)
     else:
-        with pytest.raises(RuntimeError, match=rf"^{client} eD2K connect {expected}(?: \(OS error \d+\))?\Z"):
-            module._connect_ingress_client(*args)
+        with pytest.raises(RuntimeError, match=rf"^{client} {operation} {expected}(?: \(OS error \d+\))?\Z"):
+            module._start_ingress_network(*args, kad=kad)
     retry = client == "mfc" and failure in {"busy", "still-busy"}
-    assert delays == ([10] if retry else [])
-    assert requests == [("POST", "/api/v1/servers/operations/connect")] * (2 if retry else 1)
+    assert delays == (([0.25] if client == "mfc" else []) + ([10] if retry else []))
+    assert requests == [("POST", path)] * (2 if retry else 1)
 
 
 def test_build_participant_specs_uses_stable_client_names() -> None:

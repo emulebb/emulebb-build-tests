@@ -15,6 +15,25 @@ from emule_test_harness.workspace_layout import (
 )
 
 
+def test_contract_selection_keeps_pinned_ci_light_and_uses_registered_companions(tmp_path, monkeypatch):
+    calls = []
+    selected = tmp_path / "selected-rust"
+
+    def select(caller, repo):
+        calls.append((caller, repo))
+        return selected
+
+    monkeypatch.setattr(workspace_layout, "resolve_selected_workspace_repo", select)
+    canonical = tmp_path / "repos" / "emulebb-build-tests"
+    assert workspace_layout.contract_repository(tmp_path, canonical.resolve(), "emulebb-tooling") == (
+        tmp_path / "repos" / "emulebb-tooling"
+    )
+    assert calls == []
+    checkout = tmp_path / "workspaces" / "agents" / "test" / "emulebb-build-tests"
+    assert workspace_layout.contract_repository(tmp_path, checkout, "emulebb-rust") == selected
+    assert calls == [(checkout, "emulebb-rust")]
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_contract_selection_resolves_workspace_only_without_explicit_input(tmp_path, monkeypatch, explicit):
     calls = []

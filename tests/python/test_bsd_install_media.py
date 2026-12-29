@@ -23,6 +23,51 @@ from emule_test_harness.netbsd_guest_boot import (
 from emule_test_harness.openbsd_installer import Input, _RETURN_BYTES, _admit_toolchain_media, _read_native_return
 
 
+@pytest.mark.parametrize(("architecture", "revision", "version"), [
+    ("x64", "", "1.101.0"),
+    ("x64", "b" * 40, "1.101.0"),
+    ("x64", "1279550349faca5fbad70d7273a91a7de556f700", "1.98.1"),
+    ("arm64", "b" * 40, "1.98.1"),
+])
+def test_netbsd_rust_inputs_follow_the_selected_source(tmp_path, architecture, revision, version):
+    assert netbsd_guest_boot._rust_version(architecture, revision) == version
+    pins = netbsd_guest_boot._RUST_INPUTS[architecture, version]
+    assert len(pins) == (2 if architecture == "arm64" else 1)
+    for name, algorithm, digest in pins:
+        assert f"-{version}-" in name
+        assert len(bytes.fromhex(digest)) == hashlib.new(algorithm).digest_size
+        (tmp_path / name).write_bytes(b"wrong compiler")
+    with pytest.raises(ValueError, match="published digest"):
+        netbsd_guest_boot._rust_disc(tmp_path, tmp_path, architecture, version)
+
+
+@pytest.mark.parametrize(("expected", "rustc", "cargo", "accepted"), [
+    ("1.98.1", "1.98.1", "1.98.1", True),
+    ("1.101.0", "1.101.0", "1.101.0", True),
+    ("1.101.0", "1.98.1", "1.101.0", False),
+    ("1.101.0", "1.101.0", "1.101.01", False),
+    ("1.98.1", "1.98.1", "1.101.0", False),
+])
+def test_netbsd_guest_requires_matching_rust_and_cargo(expected, rustc, cargo, accepted):
+    guest = Path(__file__).resolve().parents[2] / "scripts/netbsd-toolchain-guest.sh"
+    script = guest.read_text()
+    segment = script[script.index("rust_version=$(rustc"):script.index("stage=link")]
+    setup = r"""
+set -eu
+# Git for Windows can start sh with only the inherited Windows PATH.
+PATH=/usr/bin:$PATH
+target=x86_64-unknown-netbsd
+expected_rust=$1
+compiler=$2
+tool=$3
+rustc() { printf 'release: %s\nhost: %s\n' "$compiler" "$target"; }
+cargo() { printf 'cargo %s (fixture)\n' "$tool"; }
+"""
+    shell = shutil.which("sh") or subprocess.check_output(["git", "var", "GIT_SHELL_PATH"], text=True).strip()
+    result = subprocess.run([shell, "-s", expected, rustc, cargo], input=setup + segment, text=True, capture_output=True)
+    assert (result.returncode == 0) == accepted, result.stderr
+
+
 def test_netbsd_arm64_stages_installer_and_only_required_compiler_components(tmp_path):
     root = "rust-1.98.1-aarch64-unknown-netbsd"
     original = tmp_path / (root + ".tar.xz")
@@ -321,7 +366,7 @@ def test_arm64_installer_bounds_prompts_and_shutdown_independently_of_disk_insta
 
 
 def test_netbsd_toolchain_only_reaches_boot_without_source_identity(tmp_path, monkeypatch):
-    disk = tmp_path / "bsd-release-media" / "netbsd-x64-boot" / "disk.img.gz"
+    disk = tmp_path / "emulebb-lab/media/bsd/netbsd-x64-boot/disk.img.gz"
     disk.parent.mkdir(parents=True)
     compressed = gzip.compress(bytes(512))
     disk.write_bytes(compressed)
@@ -345,7 +390,7 @@ def test_netbsd_toolchain_only_reaches_boot_without_source_identity(tmp_path, mo
 
 @pytest.mark.parametrize(("build_scratch", "with_toolchain"), [(True, False), (True, True), (False, True)])
 def test_netbsd_arm64_probe_selects_resources_without_release_source(tmp_path, monkeypatch, build_scratch, with_toolchain):
-    disk = tmp_path / "bsd-release-media" / "netbsd-arm64-boot" / "disk.img.gz"
+    disk = tmp_path / "emulebb-lab/media/bsd/netbsd-arm64-boot/disk.img.gz"
     disk.parent.mkdir(parents=True)
     compressed = gzip.compress(bytes(512))
     disk.write_bytes(compressed)
@@ -360,8 +405,8 @@ def test_netbsd_arm64_probe_selects_resources_without_release_source(tmp_path, m
     pkgsrc = Input(tmp_path / "pkgsrc.json", "c" * 64)
     media_requests = []
 
-    def stage_media(rust, scratch, architecture, selected_pkgsrc, source):
-        media_requests.append((rust, scratch, architecture, selected_pkgsrc, source))
+    def stage_media(rust, scratch, architecture, rust_version, selected_pkgsrc, source):
+        media_requests.append((rust, scratch, architecture, rust_version, selected_pkgsrc, source))
         return toolchain, "d" * 64
 
     monkeypatch.setattr(netbsd_guest_boot, "_rust_disc", stage_media)
@@ -387,7 +432,7 @@ def test_netbsd_arm64_probe_selects_resources_without_release_source(tmp_path, m
                            deadline_seconds=900)
     with pytest.raises(OSError, match="captured NetBSD build scratch boot"):
         netbsd_guest_boot._boot(args, tmp_path, tmp_path, tmp_path, {"sha256": hashlib.sha256(compressed).hexdigest()})
-    assert media_requests == ([(tmp_path, tmp_path, "arm64", pkgsrc, None)] if with_toolchain else [])
+    assert media_requests == ([(tmp_path, tmp_path, "arm64", "1.98.1", pkgsrc, None)] if with_toolchain else [])
 
 
 def test_netbsd_pkgsrc_readback_uses_selected_cpu_and_sha512(tmp_path):
@@ -1211,7 +1256,7 @@ def test_media_only_becomes_reusable_after_checksum_and_under_lease(tmp_path, mo
         with pytest.raises(RuntimeError, match="already leased"):
             media.admit_media(target, tmp_path)
 
-    stored = tmp_path / "bsd-release-media" / target / file
+    stored = tmp_path / "emulebb-lab/media/bsd" / target / file
     if matching:
         report = media.admit_media(target, tmp_path)
         assert report["sha256"] == expected and stored.read_bytes() == data

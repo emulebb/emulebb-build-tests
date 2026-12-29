@@ -1,0 +1,227 @@
+"""Run the existing native Buddy fixture in a closed WSL network namespace."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import runpy
+import subprocess
+import sys
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET_TRIPLE = "x86_64-unknown-linux-gnu"
+CASES = ("buddy-nat", "buddy-nat-restricted", "buddy-nat-quic", "buddy-nat-utp")
+ONLY = {"buddy-nat-quic": "quic", "buddy-nat-utp": "utp"}
+RECEIPT = "nat-observations.json"
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def observe(*, dtt, paths, args, rust_repo: Path) -> dict:
+    """Resolve every input through Builder on the host before starting the private run."""
+    from . import native_kad_network, rust_client, rust_ed2k
+    from .workspace_layout import resolve_rust_openapi_contract
+
+    if os.name != "nt" or args.native_firewall_case not in CASES or not args.amule_revision:
+        raise ValueError("Two independent NATs require the registered WSL Linux pair")
+    runtime = rust_client.verified_runtime_stage(
+        rust_repo, dtt.get_workspace_output_root(), diagnostics=True, target=TARGET_TRIPLE,
+    )
+    oracle = dtt.resolve_amule_client(
+        paths.workspace_root, expected_revision=args.amule_revision, linux_reader=True,
+        linux_only_transport=ONLY.get(args.native_firewall_case),
+    )
+    if not oracle.available or not oracle.build_receipt or not oracle.control_executable or not oracle.executable:
+        raise RuntimeError(f"Missing current Linux aMule and control: {oracle.reason}")
+    distribution = native_kad_network.READER_DISTRO
+    directory = paths.source_artifacts_dir
+    output = directory / RECEIPT
+    if output.exists():
+        raise RuntimeError("Require a new run directory")
+    binaries = [Path(runtime["executable"]), oracle.executable, oracle.control_executable]
+    digests = {binary.name: _sha256(binary) for binary in binaries}
+
+    def guest_path(path: Path) -> str:
+        return rust_ed2k.wsl_path(path, distribution)
+
+    config = {
+        "directory": guest_path(directory), "runner": dtt.git_head_revision(ROOT),
+        "rust": guest_path(rust_repo), "revision": runtime["source"]["revision"],
+        "openapi": guest_path(resolve_rust_openapi_contract()),
+        "amule": args.amule_revision, "case": args.native_firewall_case,
+        "executables": {binary.name: guest_path(binary) for binary in binaries}, "sha256": digests,
+        "ready": args.rest_ready_timeout_seconds, "kad": args.kad_running_timeout_seconds,
+        "swarm": args.swarm_ready_timeout_seconds,
+    }
+    process = rust_ed2k.start_wsl_managed_executable(
+        Path(__file__), [], directory / "nat-guest.log", directory / "nat-guest.pid",
+        distribution=distribution, stdin=subprocess.PIPE, python_script=True,
+    )
+    try:
+        with process.proxy.stdin as stream:
+            stream.write(json.dumps(config).encode("ascii"))
+        if process.wait() or not output.is_file():
+            raise RuntimeError("Isolated Buddy fixture failed, see the retained nat-guest.log")
+    finally:
+        rust_client.stop_process_tree(process)
+    result = json.loads(output.read_text(encoding="utf-8"))
+    if (result.get("runnerRevision") != config["runner"] or result.get("sourceRevision") != config["revision"]
+            or result.get("natCase") != config["case"] or result.get("executables") != digests
+            or result.get("executableSha256") != digests["emulebb-rust-diagnostics"]
+            or result.get("amuleRevision") != config["amule"]):
+        raise RuntimeError("Guest did not qualify the selected binary set")
+    return result
+
+
+@dataclass
+class Pair:
+    config: dict
+    native: object
+    lab: object
+    target: object
+    reader: object
+
+    @property
+    def profiles(self) -> Path:
+        return Path(self.config["directory"]) / "private-profiles"
+
+
+    @property
+    def restricted(self) -> bool:
+        return self.config["case"] == CASES[1]
+
+    def transport(self, requester: int, served: int) -> str | None:
+        """Require the two wire declarations independently of the build receipt."""
+        selected = ONLY.get(self.config["case"])
+        mask = {"quic": 0x40, "utp": 0x80, None: 0xC0}[selected]
+        if requester & 0xC0 != mask or served & 0xC0 != mask:
+            raise ValueError("Unexpected native aMule transport declarations")
+        return selected
+
+    def counters(self) -> list[dict]:
+        return [self.target.counters(), self.reader.counters()]
+
+    def report(self, before, size: int, *, delivered: bool) -> dict:
+        from emule_test_harness import native_kad_nat
+
+        return native_kad_nat.evidence(
+            before=before, after=self.counters(), restricted=self.restricted, size=size, delivered=delivered,
+        )
+
+    def start(self, rust_client, output, profile, child_env):
+        from emule_test_harness.native_kad_nat import CLIENT_COMMAND
+
+        with output.open("w", encoding="utf-8") as log:
+            child_env.update(HOME=str(profile), TMPDIR=str(profile))
+            return rust_client.spawn_rust_daemon(
+                Path(self.config["executables"]["emulebb-rust-diagnostics"]), profile,
+                output_handle=log, env=child_env, command_prefix=CLIENT_COMMAND,
+            )
+
+    def check_failure(self, target_stats, query, path: Path, timeout_seconds: float):
+        from emule_test_harness.native_kad_rendezvous import counter, rest
+
+        start = time.monotonic()
+
+        def outcome():
+            sender = query("statistics")
+            timed_out = counter(sender, "Requested Rendezvous Timed Out")
+            failed = counter(sender, "Requested Rendezvous Failed")
+            if path.exists() or counter(sender, "Requested Rendezvous Connected"):
+                raise ValueError("The restricted mapping unexpectedly produced a connection")
+            if not timed_out and not failed:
+                return None
+            target = target_stats()
+            sent = counter(sender, "Requested Rendezvous Sent")
+            accepted = counter(target, "Rendezvous Accepted")
+            if not 0 < accepted <= sent or counter(target, "Rendezvous Connected"):
+                raise ValueError("No accepted introduction or an unexpected direct session")
+            return {"sent": sent, "accepted": accepted, "timedOut": timed_out, "failed": failed,
+                    "targetConnected": 0, "readerConnected": 0, "seconds": round(time.monotonic() - start, 2)}
+
+        return rest.wait_for(
+            outcome, timeout_seconds=timeout_seconds, interval_seconds=2, retry_exceptions=(),
+            description="aMule reporting the unsuccessful direct rendezvous",
+        )
+
+
+def _clients(owned: ExitStack, config: dict, parent: tuple[str, ...]) -> Pair:
+    from emule_test_harness import multi_client, native_kad_nat, native_kad_network
+
+    names = {"emulebb-rust-diagnostics", "amuled", "amulecmd"}
+    if config["case"] not in CASES or set(config["executables"]) != names:
+        raise ValueError("Unexpected guest inputs")
+    binaries = {name: Path(path) for name, path in config["executables"].items()}
+    for name, binary in binaries.items():
+        if not binary.is_absolute() or binary.name != name or _sha256(binary) != config["sha256"][name]:
+            raise ValueError(f"Binary mismatch for {name}")
+    amule = binaries["amuled"].parent
+    receipt = json.loads((amule / "amule-build.json").read_text(encoding="utf-8"))
+    if (receipt["revision"] != config["amule"] or receipt["target"] != multi_client.AMULE_LINUX_TARGET
+            or receipt.get("singleTransport") != ONLY.get(config["case"])
+            or receipt["source_url"] != multi_client.AMULE_SOURCE_URL or binaries["amulecmd"].parent != amule
+            or any(receipt["binaries"][name] != config["sha256"][name] for name in ("amuled", "amulecmd"))):
+        raise ValueError("Linux profile and official build receipt disagree")
+    native = multi_client.ClientAvailability(
+        identity=multi_client.CLIENT_IDENTITIES["amule"], available=True, executable=binaries["amuled"],
+        reason="available", control_executable=binaries["amulecmd"], source_revision=config["amule"],
+        build_receipt=receipt, launch_adapter="amule-ec", deterministic_transfer_adapter=True,
+    )
+    lab = native_kad_network.NativeKadNetwork(
+        native_kad_nat.RELAY, [f"10.66.0.{n}" for n in range(2, 12)],
+        [f"198.51.100.{n}" for n in range(42, 48)], ["10.66.0.1", *(f"192.0.2.{n}" for n in range(91, 95))],
+    )
+    endpoints = native_kad_nat.open_lab(
+        owned, parent, (lab.daemon, *lab.reporters, *lab.reader_hosts, *lab.helpers),
+        profiles=Path(config["directory"]) / "private-profiles", restricted=config["case"] == CASES[1],
+    )
+    return Pair(config, native, lab, *endpoints)
+
+
+def _run() -> None:
+    """Re-enter with private mounts and a new unprivileged user, UTS and network namespace."""
+    if sys.platform != "linux":
+        raise RuntimeError("The fixture needs the registered Linux guest")
+    sys.path.insert(0, str(ROOT))
+    from emule_test_harness import native_kad_nat
+
+    if len(sys.argv) == 1:
+        if os.getuid() == 0:
+            raise RuntimeError("Refusing to create this fixture as host root")
+        os.execvp("unshare", [
+            "unshare", "--user", "--map-root-user", "--net", "--uts", "--mount",
+            "--propagation", "private", "--", sys.executable,
+            "-B", str(Path(__file__).resolve()), *native_kad_nat.isolation_parent(),
+        ])
+    if len(sys.argv) != 5:
+        raise ValueError("Missing parent isolation evidence")
+    config = json.load(sys.stdin)
+    directory = Path(config["directory"])
+    if not directory.is_dir() or (directory / RECEIPT).exists():
+        raise ValueError("Missing fresh test output")
+    with ExitStack() as owned:
+        pair = _clients(owned, config, tuple(sys.argv[1:]))
+        driver = runpy.run_path(str(ROOT / "scripts" / "local-kad-mixed-client-swarm.py"))
+        args = driver["parse_args"]([
+            "--lan-bind-addr", pair.lab.daemon, "--native-firewall-case", "buddy-rendezvous",
+            "--amule-revision", config["amule"], "--rest-ready-timeout-seconds", str(config["ready"]),
+            "--kad-running-timeout-seconds", str(config["kad"]), "--swarm-ready-timeout-seconds", str(config["swarm"]),
+        ])
+        paths = SimpleNamespace(source_artifacts_dir=directory)
+        result = driver["observe_native_firewall"](paths, args, pair=pair)
+        result.update(natCase=config["case"], executables=config["sha256"], amuleRevision=config["amule"])
+    with (directory / RECEIPT).open("x", encoding="utf-8") as stream:
+        json.dump(result, stream, sort_keys=True)
+
+
+if __name__ == "__main__":
+    _run()

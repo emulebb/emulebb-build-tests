@@ -53,7 +53,9 @@ def staged_executable(output_root: Path) -> Path:
     return output_root / "tools" / "emulebb-rust" / "bin" / f"emulebb-rust{suffix}"
 
 
-def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: bool = False) -> dict:
+def verified_runtime_stage(
+    rust_repo: Path, output_root: Path, *, diagnostics: bool = False, target: str | None = None,
+) -> dict:
     """Admit the registered executable flavor through its persisted owner."""
     workspace = get_required_emule_workspace_root()
     source = rust_repo.resolve()
@@ -64,12 +66,16 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
     if len(parts) != 2 or parts[1] != "emulebb-rust":
         raise RuntimeError("Registered runtime source must identify the Rust checkout root")
     command = [sys.executable, "-B"]
+    if target is not None and (not diagnostics or target != "x86_64-unknown-linux-gnu"):
+        raise ValueError("Only the isolated GNU diagnostics fixture selects a guest target")
     if diagnostics:
         owner = resolve_selected_workspace_repo(Path(__file__).resolve().parents[1], "emulebb-build")
         command.extend([
             "-m", "emule_workspace", "rust-runtime-stage", "verify",
             "--rust-repo", str(source), "--workstream", parts[0], "--flavor", "diagnostics",
         ])
+        if target:
+            command.extend(["--target", target])
     else:
         owner = source
         command.extend([str(source / "tools/fresh_rust_build.py"), "--verify-stage"])
@@ -79,12 +85,15 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
     data = json.loads(completed.stdout)
     if not isinstance(data, dict):
         raise RuntimeError("Registered runtime owner returned an invalid description")
+    selected_target = target
+    if target and data.get("target") != target:
+        raise RuntimeError("Registered runtime does not belong to the selected guest target")
     target = data.get("target", "")
     if not isinstance(target, str) or re.fullmatch(r"[A-Za-z0-9_-]+", target) is None:
         raise RuntimeError("Registered runtime owner returned an invalid target identity")
     root = output_root / "tools" / "workstreams" / parts[0] / "emulebb-rust" / target
     name = "emulebb-rust-diagnostics" if diagnostics else "emulebb-rust"
-    if os.name == "nt":
+    if os.name == "nt" and not selected_target:
         name += ".exe"
     expected = root / "bin" / name
     if (data.get("schema") != "emulebb.rust-runtime-stage/1" or data.get("workstream") != parts[0]
@@ -93,6 +102,23 @@ def verified_runtime_stage(rust_repo: Path, output_root: Path, *, diagnostics: b
             or data.get("receipt") != str(root / "stage.json") or not expected.is_file()):
         raise RuntimeError("Registered runtime identity does not match its source and owned stage")
     return data
+
+
+def resolve_diagnostics_executable(rust_repo: Path, output_root: Path) -> tuple[Path, dict | None]:
+    """Pair the selected source with its own executable before starting any test peer."""
+    from . import converged_live_wire
+    from .workspace_layout import WORKSPACE_NAME, resolve_workspace_repo
+
+    root = get_required_emule_workspace_root()
+    source = rust_repo.resolve()
+    if source.is_relative_to(root / "workspaces" / "agents"):
+        # A missing, stale or wrong-flavor registered build must stop the test.
+        identity = verified_runtime_stage(source, output_root, diagnostics=True)
+        return Path(identity["executable"]), identity
+    canonical = resolve_workspace_repo(root / "workspaces" / WORKSPACE_NAME, "emulebb_rust")
+    if source != canonical:
+        raise RuntimeError("Rust diagnostics require a selected workspace source")
+    return converged_live_wire.resolve_rust_diagnostics_exe(output_root), None
 
 
 def write_private_text(path: Path, contents: str) -> None:
@@ -136,6 +162,16 @@ def rust_cargo_env() -> dict[str, str]:
 
     env = os.environ.copy()
     get_required_cargo_target_dir()
+    return env
+
+
+def local_packet_diagnostics_env(directory: Path) -> dict[str, str]:
+    """Give an isolated fixture its own logs and no optional public STUN discovery."""
+    env = os.environ.copy()
+    if env.setdefault("EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN", "1") != "1":
+        raise ValueError("Local packet fixtures require optional public STUN to be disabled")
+    directory.mkdir(parents=True, exist_ok=True)
+    env["EMULEBB_RUST_LOG_DIR"] = str(directory.resolve())
     return env
 
 
@@ -281,6 +317,8 @@ def start_rust_client_executable_append(
     executable: Path,
     profile_dir: Path,
     output_path: Path,
+    *,
+    env: dict[str, str] | None = None,
 ) -> subprocess.Popen[str]:
     """Restarts a staged `emulebb-rust` executable while preserving its harness log."""
 
@@ -288,7 +326,7 @@ def start_rust_client_executable_append(
         raise RuntimeError(f"eMuleBB Rust executable was not found at '{executable}'.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_handle = output_path.open("a", encoding="utf-8")
-    return start_rust_client_executable_with_output(executable, profile_dir, output_handle)
+    return start_rust_client_executable_with_output(executable, profile_dir, output_handle, env=env)
 
 
 def spawn_rust_daemon(
@@ -387,6 +425,27 @@ def start_rust_client_with_output(
         stderr=subprocess.STDOUT,
         text=True,
     )
+
+
+def shutdown_via_rest(
+    process: subprocess.Popen[str], base_url: str, api_key: str, *, request_json,
+) -> tuple[dict[str, object], int]:
+    """Require the daemon to flush and exit before reading the last log segment."""
+    shutdown_request = request_json(
+        base_url,
+        "POST",
+        "/api/v1/app/shutdown",
+        api_key,
+        {"confirmShutdown": True},
+    )
+    try:
+        shutdown_return_code = process.wait(timeout=30.0)
+    except subprocess.TimeoutExpired as exc:
+        stop_process_tree(process)
+        raise RuntimeError("eMuleBB Rust did not exit after REST shutdown.") from exc
+    if shutdown_return_code != 0:
+        raise RuntimeError(f"eMuleBB Rust exited {shutdown_return_code} after REST shutdown.")
+    return shutdown_request, shutdown_return_code
 
 
 def stop_process_tree(process: subprocess.Popen | None, *, timeout_seconds: float = 10.0) -> None:

@@ -21,6 +21,7 @@ from threading import Thread
 from time import monotonic, sleep
 
 from .mechanical_guest_volume import LEASE_NAME, configured_volume, mechanical_volume_lease
+from .vm_lab_inventory import BSD_BASES, BSD_MEDIA
 from .paths import get_workspace_output_root
 from .portable_guest_replay import Input, _pinned_document, _qemu_path
 from .portable_guest_receipt import _clean_console, _object
@@ -651,7 +652,7 @@ def boot_installed_disk(qemu: Input, image: Input, base: Input, directory: Path,
         if (os.environ.get("GITHUB_ACTIONS") == "true" or architecture != "arm64"
                 or not source_digest or compile_probe is not None):
             raise ValueError("Local compile progress requires a local full OpenBSD ARM64 source build")
-        if scratch != configured_volume(required=True) / LEASE_NAME or not scratch.is_dir():
+        if scratch != configured_volume(required=True, workload="openbsd") / LEASE_NAME or not scratch.is_dir():
             raise ValueError("Local compile progress requires the selected mechanical volume lease")
     if compile_probe is not None and (compile_probe not in {3, 4} or architecture != "arm64" or not source_digest):
         raise ValueError("The OpenBSD compile probe requires ARM64 and admitted package source inputs")
@@ -959,7 +960,7 @@ def main() -> None:
         directory = args.report_dir.resolve()
         if directory == root or not directory.is_relative_to(root) or directory.exists():
             raise ValueError("Select a fresh OpenBSD report directory below the workspace output root")
-        volume = configured_volume(required=True)
+        volume = configured_volume(required=True, workload="openbsd")
         qemu = Input.read(args.qemu)
         architecture = args.architecture
         if qemu.path.stem.lower() != "qemu-system-" + _QEMU_ARCHES[architecture]:
@@ -1018,7 +1019,7 @@ def main() -> None:
                     firmware = (firmware_pins[0], variables)
                     shutil.copyfile(firmware_pins[1].path, variables)
                 directory.mkdir(parents=True)
-                disk = volume / "bsd-installed" / disk_name if image else None
+                disk = volume / BSD_BASES / disk_name if image else None
                 if disk is not None and disk.resolve() != disk:
                     raise ValueError("OpenBSD disk escaped its managed volume path")
                 if args.installed:
@@ -1030,14 +1031,14 @@ def main() -> None:
                                                  local_compile_progress=args.local_compile_progress,
                                                  trusted_release_budget=args.trusted_release_budget)
                 else:
-                    path = volume / f"bsd-release-media/openbsd-{architecture}/install80.iso"
+                    path = volume / BSD_MEDIA / f"openbsd-{architecture}/install80.iso"
                     if path.resolve() != path:
                         raise ValueError("OpenBSD installer escaped its admitted media path")
                     iso = Input.read([str(path), receipt["sha256"]])
                     if disk is not None:
                         if disk.exists():
                             raise ValueError("OpenBSD requires a fresh disk on the selected volume")
-                        disk.parent.mkdir(exist_ok=True)
+                        disk.parent.mkdir(parents=True, exist_ok=True)
                         subprocess.run([str(image.path), "create", "-f", "qcow2", str(disk), f"{args.install_capacity_gib}G"],
                                        check=True, timeout=20, capture_output=True)
                     result = boot_installer(qemu, iso, directory, deadline_seconds=args.deadline_seconds, disk=disk,

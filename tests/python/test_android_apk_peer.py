@@ -74,6 +74,9 @@ def test_automatic_peer_seeds_no_explicit_bind_or_server(tmp_path, monkeypatch):
         assert options["replace_servers"] and options["local_only_discovery"]
         assert options["settings"]["network.p2p.bindIp"] is None
         assert options["settings"]["network.p2p.bindInterface"] is None
+        incoming = options["settings"]["storage.incomingDirectory"]
+        assert incoming.startswith("/data/local/tmp/emulebb-apk-peer-")
+        assert incoming.endswith("/incoming") and "\\" not in incoming
         raise ProfileSeeded
 
     def command(*_args, **_kwargs):

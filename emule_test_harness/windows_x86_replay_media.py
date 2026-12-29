@@ -15,6 +15,7 @@ from zipfile import ZipFile
 from .mechanical_guest_volume import LEASE_NAME, configured_volume
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .rust_local_ed2k import file_sha256
+from .vm_lab_inventory import load_inventory, workload_volume
 
 
 GUEST_TOOLS = ("python.zip", "git.zip", "deps.zip", "psutil.zip")
@@ -115,6 +116,8 @@ def main() -> None:
                         help="Use retained guest scripts from the kit for a historical local replay.")
     parser.add_argument("--leased-guest-kit", action="store_true",
                         help="Use the qualification kit inside the held mechanical guest volume lease.")
+    parser.add_argument("--registered-local-run", action="store_true",
+                        help="Resolve the leased Windows x86 run from the local inventory.")
     parser.add_argument("--provision-startup", action="store_true",
                         help="Include the startup installer for a separate local provisioning overlay.")
     args = parser.parse_args()
@@ -140,13 +143,21 @@ def main() -> None:
     output = args.output.resolve()
     if not all(path.is_relative_to(root) for path in (package, receipt)):
         parser.error("Package and receipt must be below the workspace output root")
+    if args.registered_local_run and (not args.leased_guest_kit or os.environ.get("GITHUB_ACTIONS") == "true"):
+        parser.error("Registered replay media requires a leased local run")
     if args.leased_guest_kit:
         try:
-            volume = configured_volume(required=True)
+            if args.registered_local_run:
+                workspace = get_required_emule_workspace_root().resolve(strict=True)
+                _, volume = workload_volume(workspace, load_inventory(workspace), "windows-x86")
+                if output.parent.parent != volume / "emulebb-lab/runs" or not output.parent.is_dir():
+                    raise ValueError("Use the registered Windows x86 run directory")
+            else:
+                volume = configured_volume(required=True)
         except ValueError as error:
             parser.error(str(error))
         lease = volume / LEASE_NAME
-        if (not lease.is_dir() or lease.is_symlink() or kit != lease / "guest-inputs"
+        if (not lease.is_dir() or lease.resolve() != lease or kit != lease / "guest-inputs"
                 or not output.is_relative_to(volume)):
             parser.error("Use the active mechanical volume lease for guest inputs and media")
     elif not kit.is_relative_to(root):

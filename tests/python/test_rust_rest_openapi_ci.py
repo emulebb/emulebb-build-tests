@@ -164,6 +164,7 @@ def retained_scale_subject(tmp_path, monkeypatch):
     monkeypatch.setattr(module.rust_metadata, "seed_retained_download_scale", lambda *args: {
         "jobs": 1000, "completed": 990, "stopped": 9, "queued": 1,
     })
+    monkeypatch.setattr(module.rust_metadata, "seed_legacy_peer_ratings", lambda db: "1")
     monkeypatch.setattr(module, "load_openapi_document", lambda path: {})
     monkeypatch.setattr(module, "openapi_operation_response", lambda *args: {})
     monkeypatch.setattr(module, "response_json_schema", lambda *args: {})
@@ -176,6 +177,15 @@ def retained_scale_subject(tmp_path, monkeypatch):
         if path == "/api/v1/status":
             return {"data": {"stats": {"downloadResources": {"active": 0, "preparing": 0, "waiting": 1}, "downloadCount": 1000}}}
         query = parse_qs(urlsplit(path).query)
+        if urlsplit(path).path == "/api/v1/downloads/1/comments":
+            assert query["limit"] == ["3"]
+            if "cursor" in query:
+                assert query["cursor"] == ["after-high"]
+                items, cursor = [("six", 0), ("last", 0)], None
+            else:
+                items, cursor = [("zero", 0), ("low", 1), ("high", 5)], "after-high"
+            return {"data": [{"comment": note, "rating": vote} for note, vote in items],
+                    "meta": {"nextCursor": cursor, "hasMore": bool(cursor)}}
         view = query["view"][0]
         identities = [value for value in range(1000, 0, -1)
                       if view == "all" or (value % 1000 >= 10) == (view == "completed")]
@@ -195,12 +205,27 @@ def test_retained_scale_proof_accepts_short_pages_and_reopens_the_profile(tmp_pa
                                                       root=root, openapi_contract=tmp_path / "openapi")
     assert report["status"] == "passed"
     assert report["dashboardCounts"] == {"waiting": 1, "downloadCount": 1000}
+    assert report["peerComments"] == {"comments": 5, "votes": 2}
     assert {view: (value["rows"], value["pages"]) for view, value in report["views"].items()} == {
         "all": (1000, 500), "completed": (990, 495), "unfinished": (10, 5),
     }
     assert report["restartCountsPreserved"] is True
     assert report["teardown"] == "graceful"
     assert len(shutdowns) == 2
+
+
+@pytest.mark.parametrize("wrong", [5, 255])
+def test_retained_peer_diagnostics_reject_invented_votes(tmp_path, monkeypatch, wrong):
+    module, _, _ = retained_scale_subject(tmp_path, monkeypatch)
+
+    def fetch(path):
+        response = module.http_json("unused", "/api/v1" + path, api_key="scale-test-key")
+        if "cursor" in path:
+            response["data"][-1]["rating"] = wrong
+        return response
+
+    with pytest.raises(RuntimeError, match="Peer comments or votes"):
+        module.retained_peer_ratings({}, fetch, "1")
 
 
 @pytest.mark.parametrize("rows,meta,error", [
@@ -671,6 +696,110 @@ def test_frontdoor_unexpected_response_still_removes_fixture_faults(friend_fixtu
         connection.execute("INSERT INTO friends(user_hash,name,first_seen_at_s) VALUES (zeroblob(16),'Peer',1)")
 
 
+@pytest.mark.parametrize("more", (True, False))
+def test_delayed_page_has_matching_terms_and_an_independent_identity(more):
+    module = load_module()
+    wire = module.ed2k_wire
+    raw = module._search_page("oldquery", "newquery", 42, more=more)
+    frame = wire.decode_frame_bytes(raw)
+    assert frame.opcode == wire.OP_SEARCHRESULT
+    assert frame.payload[-1] == int(more)
+    result, = wire.decode_search_results(frame.payload)
+    assert result["name"] == "oldquery newquery 42.bin"
+    assert result["hash"] == "2A" * 16
+    assert result["result_source_id"] == result["result_source_port"] == 0
+    snapshot = {"status": "completed", "statusReason": None, "items": [result], "resultCount": 1}
+    module._check_search_snapshot(snapshot, status="completed", digests=("2a"*16,))
+    with pytest.raises(RuntimeError, match="own result"):
+        module._check_search_snapshot(snapshot, status="completed", digests=("2b"*16,))
+
+
+def test_automatic_search_requests_and_observes_complete_copies_independently(monkeypatch):
+    module = load_module()
+    wire = module.ed2k_wire
+    answer = wire.decode_frame_bytes(module._search_page("sample", "complete", 16, more=False, complete=True))
+    item, = wire.decode_search_results(answer.payload)
+    assert item["complete_sources"] == 1
+    keyword = wire.encode_search_request("sample")
+    payload = b"\x00\x00" + keyword + bytes.fromhex("03 01000000 03 0100 30")
+    request = SimpleNamespace(opcode=wire.OP_SEARCHREQUEST, payload=payload)
+    monkeypatch.setattr(module.native_server_login, "receive_frame", lambda *_: (None, request))
+    module._expect_search_command(None, 1, "sample", minimum_complete=1)
+    request.payload = keyword
+    with pytest.raises(RuntimeError, match="Unexpected command"):
+        module._expect_search_command(None, 1, "sample", minimum_complete=1)
+
+
+@pytest.mark.parametrize("reason, count", [(None, 1), ("global-udp-no-destinations", 1), ("server-continuation-timeout", 1), ("server-page-limit", 6)])
+def test_completed_search_requires_the_exact_reason_and_all_results(reason, count):
+    module = load_module()
+    digests = tuple(f"{marker:02x}" * 16 for marker in range(1, count + 1))
+    snapshot = {"status": "completed", "statusReason": reason, "resultCount": count,
+                "items": [{"hash": digest} for digest in reversed(digests)]}
+    module._check_search_snapshot(snapshot, status="completed", digests=digests, reason=reason)
+    for wrong in {None, "server-timeout", "server-continuation-timeout", "server-page-limit"} - {reason}:
+        with pytest.raises(RuntimeError, match="statusReason"):
+            module._check_search_snapshot(dict(snapshot, statusReason=wrong), status="completed",
+                                          digests=digests, reason=reason)
+    with pytest.raises(RuntimeError, match="own result"):
+        module._check_search_snapshot(dict(snapshot, items=snapshot["items"][1:]), status="completed",
+                                      digests=digests, reason=reason)
+    del snapshot["statusReason"]
+    with pytest.raises(RuntimeError, match="statusReason"):
+        module._check_search_snapshot(snapshot, status="completed", digests=digests, reason=reason)
+
+
+def test_empty_final_search_page_is_a_valid_zero_result_reply():
+    module = load_module()
+    wire = module.ed2k_wire
+    frame = wire.decode_frame_bytes(module._empty_final_search_page())
+    assert frame.opcode == wire.OP_SEARCHRESULT
+    assert frame.payload == bytes(5)
+    assert wire.decode_search_results(frame.payload) == []
+
+
+def test_reopened_searches_reject_missing_extra_and_cross_session_observations():
+    module = load_module()
+    expected = {5: ("stopped", None, ("11"*16,)), 6: ("completed", None, ("33"*16,)), 7: ("stopped", None, ()),
+                8: ("completed", "server-continuation-timeout", ("44"*16,)),
+                9: ("completed", "server-page-limit", tuple(f"{i:02x}" * 16 for i in range(1, 7)))}
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript("""
+            CREATE TABLE search_sessions (id, status, status_reason, result_count);
+            CREATE TABLE search_results (session_id, claim_id, ed2k_hash);
+            CREATE TABLE search_result_observations (session_id, claim_id, observation_count);
+            INSERT INTO search_sessions VALUES (5, 'stopped', NULL, 1), (6, 'completed', NULL, 1),
+                (7, 'stopped', NULL, 0), (8, 'completed', 'server-continuation-timeout', 1),
+                (9, 'completed', 'server-page-limit', 6);
+            INSERT INTO search_results VALUES (5, 1, X'11111111111111111111111111111111'),
+                                              (6, 2, X'33333333333333333333333333333333'),
+                                              (8, 3, X'44444444444444444444444444444444');
+            INSERT INTO search_result_observations VALUES (5, 1, 1), (6, 2, 1), (8, 3, 1);
+        """)
+        with connection:
+            for i in range(6, 0, -1):
+                connection.execute("INSERT INTO search_results VALUES (9, ?, ?)", (i+3, bytes([i]) * 16))
+                connection.execute("INSERT INTO search_result_observations VALUES (9, ?, 1)", (i+3,))
+        module.check_reopened_searches(connection, expected)
+        for change in (
+            "UPDATE search_sessions SET result_count=1 WHERE id=7",
+            "UPDATE search_sessions SET status_reason='server-page-limit' WHERE id=6",
+            "UPDATE search_sessions SET status_reason=NULL WHERE id=8",
+            "UPDATE search_sessions SET status_reason='server-continuation-timeout' WHERE id=9",
+            "UPDATE search_result_observations SET observation_count=2 WHERE session_id=8",
+            "DELETE FROM search_results WHERE session_id=9 AND claim_id=9",
+            "UPDATE search_result_observations SET observation_count=2 WHERE session_id=5",
+            "UPDATE search_result_observations SET session_id=5 WHERE session_id=6",
+            "DELETE FROM search_result_observations WHERE session_id=5",
+            "INSERT INTO search_result_observations VALUES (6, 2, 1)",
+            "UPDATE search_results SET ed2k_hash=zeroblob(16) WHERE session_id=6",
+        ):
+            connection.execute(change)
+            with pytest.raises(RuntimeError, match="ownership on disk"):
+                module.check_reopened_searches(connection, expected)
+            connection.rollback()
+
+
 def test_friend_fault_refuses_missing_database(tmp_path):
     module = load_module()
     database = tmp_path / "missing.db"
@@ -687,7 +816,8 @@ def peer_phase(friend_fixture, tmp_path, monkeypatch):
     ports = iter(range(24001, 24020))
 
     def write_profile(profile, *, runtime_server_endpoint, p2p_ip, **kwargs):
-        assert runtime_server_endpoint == f"{p2p_ip}:24001"
+        port = 24011 if profile.name == "leecher-two" else 24001
+        assert runtime_server_endpoint == f"{p2p_ip}:{port}"
         profile.mkdir(parents=True)
         with closing(sqlite3.connect(database)) as source:
             with closing(sqlite3.connect(profile / module.rust_metadata.RUST_PROFILE_METADATA_FILE)) as target:
@@ -764,6 +894,12 @@ def test_campaign_retains_safe_friend_failure(peer_phase, tmp_path, monkeypatch)
 def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monkeypatch, outcome):
     module, package = peer_phase.module, peer_phase.package
     package.API_KEY = "synthetic-private"
+    listener = Mock()
+    monkeypatch.setattr(module.socket, "create_server", Mock(return_value=closing(listener)))
+    handoff = Mock(return_value=({1: ("stopped", None, ())}, True))
+    reopened = Mock()
+    monkeypatch.setattr(module, "prove_search_replacement", handoff)
+    monkeypatch.setattr(module, "check_reopened_searches", reopened)
     package._start_daemon = lambda *_: (Mock(poll=Mock(side_effect=[None, 0, 0])), io.StringIO())
     package._write_transfer_payload = lambda path: {"path": path, "name": path.name}
     shared = {"hash": "synthetic-private", "ed2kLink": "synthetic-private"}
@@ -851,6 +987,16 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
         report = peer_phase.run()
         assert report["status"] == "passed" and report["provenRoutes"] == 6
         assert report["sourcePreparationStorage"]["persistedAcrossReopen"]
+        assert report["lateSearchPhase"]["persistedAcrossReopen"]
+        assert report["lateSearchPhase"]["completed"] == report["lateSearchPhase"]["stopped"] == 4
+        assert report["completeSourceSearch"]["persistedAcrossReopen"]
+        assert report["completeSourceSearch"]["statusReason"] == "global-udp-no-destinations"
+        assert report["partialSearchPhase"]["persistedAcrossReopen"]
+        assert report["partialSearchPhase"]["server-continuation-timeout"] == {"results": 1, "moreRequests": 1}
+        assert report["partialSearchPhase"]["server-page-limit"] == {"results": 6, "moreRequests": 5}
+        assert handoff.call_args.kwargs["listener"] is listener
+        assert reopened.call_args.args[1] == handoff.return_value[0]
+        listener.close.assert_called_once_with()
     else:
         with pytest.raises(module.FriendPeerError) as failure:
             peer_phase.run()

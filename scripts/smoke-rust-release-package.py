@@ -39,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from emule_test_harness import rust_client, rust_metadata  # noqa: E402
+from emule_test_harness import release_imports, rust_client, rust_metadata  # noqa: E402
 from emule_test_harness.rust_rest_contract import verified_partial_snapshot as _partial_snapshot
 from emule_test_harness.rust_rest_contract import iter_library_locations, iter_library_roots, settings_patch
 from emule_test_harness.build_provenance import require_clean_git_source  # noqa: E402
@@ -142,11 +142,17 @@ def _temporary_root(*, directory: Path | None = None):
     try:
         yield path
     finally:
+        # The direct transfer intentionally crosses MAX_PATH on Windows.
+        cleanup_path = path
+        if os.name == "nt":
+            from emule_test_harness.rust_shared_library_storage import filesystem_path
+
+            cleanup_path = Path(filesystem_path(path))
         last_error = None
         for _ in range(10):
             try:
                 gc.collect()
-                shutil.rmtree(path)
+                shutil.rmtree(cleanup_path)
                 break
             except FileNotFoundError:
                 break
@@ -364,6 +370,21 @@ def _write_transfer_payload(path: Path, size_bytes: int = TRANSFER_SIZE_BYTES, *
         "sizeBytes": path.stat().st_size,
         "sha256": file_sha256(path),
     }
+
+
+def _primary_transfer(root: Path, size_bytes: int = TRANSFER_SIZE_BYTES) -> tuple[dict, Path]:
+    """Seed from a long Unicode Windows content path while keeping both profiles short."""
+    shared = root / "shared"
+    if os.name == "nt":
+        from emule_test_harness.rust_shared_library_storage import filesystem_path, logical_path
+
+        # Only the fixture writer needs a verbatim spelling. Give REST the normal operator path.
+        segment = "\u8cc7\u6599-\u00dc-" + "d" * 62
+        shared = logical_path(shared).joinpath(*([segment] * 4))
+        path = Path(filesystem_path(shared / TRANSFER_FILE_NAME))
+    else:
+        path = shared / TRANSFER_FILE_NAME
+    return _write_transfer_payload(path, size_bytes), shared
 
 
 def _read_partial_snapshot(base_url: str, download_id: str, expected_hash: str, expected_size: int,
@@ -1410,11 +1431,11 @@ def _smoke_binary(
 
         print("packageLifecycle: authenticated REST and WebUI verified, starting direct transfer",
               file=sys.stderr, flush=True)
-        payload = _write_transfer_payload(temp_root / "shared" / TRANSFER_FILE_NAME)
+        payload, shared_root = _primary_transfer(temp_root)
         shared_tree = publish_shared_tree(
             seeder_base_url,
             API_KEY,
-            root=Path(str(payload["path"])).parent,
+            root=shared_root,
             file_name=TRANSFER_FILE_NAME,
             timeout_seconds=60.0,
         )
@@ -1499,6 +1520,11 @@ def _smoke_binary(
             "partialRestart": {"before": before, "after": after, "sameProfile": True, "sameBinary": True,
                                "startRequested": True, "downloadLimitRestored": True},
         }
+        if os.name == "nt":
+            units = len(str(shared_root).encode("utf-16-le")) // 2
+            if units <= 260:
+                raise RuntimeError("Windows package transfer did not exercise a long shared root")
+            local_download["sourceRootUtf16Units"] = units
         if transfer_checkpoint is not None:
             transfer_checkpoint(local_download)
 
@@ -1680,7 +1706,7 @@ def _windows_host_identity() -> dict[str, int]:
     get_process.restype = wintypes.HANDLE
     get_process_machines = getattr(kernel32, "IsWow64Process2", None)
     if get_process_machines is None:
-        raise RuntimeError("Windows x86 host evidence requires Windows 10 version 1709 or later")
+        raise RuntimeError("Windows host evidence requires Windows 10 version 1709 or later")
     get_process_machines.argtypes = (
         wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT),
     )
@@ -1726,6 +1752,12 @@ def _verify_windows_x86_payload(archive: zipfile.ZipFile) -> None:
                             error="Windows x86 package requires an i386 PE32 executable")
 
 
+def _verify_windows_64_payload(archive: zipfile.ZipFile, arch: str) -> None:
+    machine, label = {"x64": (0x8664, "AMD64"), "arm64": (0xAA64, "ARM64")}[arch]
+    _verify_windows_payload(archive, machine=machine, magic=0x020B, minimum=112,
+                            error=f"Windows {arch} package requires an {label} PE32+ executable")
+
+
 def _smoke_windows(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
@@ -1736,10 +1768,15 @@ def _smoke_windows(
     with zipfile.ZipFile(asset) as archive:
         if verify_x86:
             _verify_windows_x86_payload(archive)
+        else:
+            arch = (expected_identity or {}).get("platform") or asset.stem.rsplit("-", 1)[-1]
+            _verify_windows_64_payload(archive, arch)
         archive.extractall(temp_root / "unpacked")
     root = temp_root / "unpacked" / "emulebb-rust"
-    return _smoke_binary(
-        root / "emulebb-rust.exe",
+    binary = root / "emulebb-rust.exe"
+    imports = release_imports.windows_runtime_imports(binary)
+    result = _smoke_binary(
+        binary,
         root / "webui",
         temp_root,
         rust_repo=rust_repo,
@@ -1748,6 +1785,7 @@ def _smoke_windows(
         expected_identity=expected_identity,
         public_capture_path=public_capture_path,
     )
+    return {**result, "runtimeImports": imports}
 
 
 def _replace_program_files(stage: Path, root: Path, names: tuple[str, ...], previous: Path) -> None:
@@ -2193,8 +2231,7 @@ def _verify_package_manifest(asset: Path, expected_source_sha: str, expected_ver
         raise RuntimeError("Package checksum or source provenance mismatch")
     if expected_target == "x86_64-pc-windows-msvc":
         with zipfile.ZipFile(asset) as archive:
-            _verify_windows_payload(archive, machine=0x8664, magic=0x020B, minimum=112,
-                                    error="Windows x64 package requires an AMD64 PE32+ executable")
+            _verify_windows_64_payload(archive, "x64")
     sbom_name = manifest.get("sbom")
     if (not isinstance(sbom_name, str) or not sbom_name or Path(sbom_name).name != sbom_name
             or "/" in sbom_name or "\\" in sbom_name
@@ -2572,24 +2609,48 @@ def _mounted_macos_app(asset: Path, temp_root: Path):
                        stdout=subprocess.DEVNULL)
 
 
+def _install_macos_app(asset: Path, temp_root: Path, arch: str) -> tuple[Path, str, list[str]]:
+    """Detach the image before inspecting and exercising the installed daemon and WebUI."""
+    expected_machine = {"x64": "x86_64", "arm64": "arm64"}[arch]
+    if platform.system() != "Darwin" or platform.machine() != expected_machine:
+        raise RuntimeError("DMG lifecycle requires native macOS on the selected CPU.")
+    # Darwin may report x86_64 to a translated Python process on Apple Silicon.
+    translated = subprocess.check_output(["sysctl", "-in", "sysctl.proc_translated"], text=True, timeout=10).strip()
+    if translated not in ("", "0"):
+        raise RuntimeError("DMG lifecycle requires native execution outside Rosetta.")
+    with _mounted_macos_app(asset, temp_root) as mounted:
+        installed = temp_root / mounted.name
+        subprocess.run(["ditto", str(mounted), str(installed)], check=True)
+    root = installed / "Contents" / "MacOS"
+    binary = root / "emulebb-rust"
+    slices = sorted(subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).split())
+    return root, expected_machine, slices
+
+
 def _smoke_macos(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
 ) -> dict[str, object]:
-    with _mounted_macos_app(asset, temp_root) as app:
-        root = app / "Contents" / "MacOS"
-        return _smoke_binary(
-            root / "emulebb-rust",
-            root / "webui",
-            temp_root,
-            rust_repo=rust_repo,
-            render_webui=render_webui,
-            verify_profile_ownership=verify_profile_ownership,
-            expected_identity=expected_identity,
-            public_capture_path=public_capture_path,
-        )
+    arch = (expected_identity or {}).get("platform") or asset.stem.rsplit("-", 1)[-1]
+    root, expected_machine, slices = _install_macos_app(asset, temp_root, arch)
+    if slices != [expected_machine]:
+        raise RuntimeError(f"Thin macOS daemon must contain only the {expected_machine} Mach-O slice.")
+    binary = root / "emulebb-rust"
+    imports = release_imports.macos_runtime_imports(binary, slices)
+    result = _smoke_binary(
+        binary,
+        root / "webui",
+        temp_root,
+        rust_repo=rust_repo,
+        render_webui=render_webui,
+        verify_profile_ownership=verify_profile_ownership,
+        expected_identity=expected_identity,
+        public_capture_path=public_capture_path,
+    )
+    return {**result, "installedApp": True, "machOSlices": slices, "executedSlice": expected_machine,
+            "macOSVersion": platform.mac_ver()[0], "runtimeImports": imports}
 
 
 def _verify_universal2_candidate(asset: Path, expected_source: str, expected_version: str,
@@ -2610,25 +2671,15 @@ def _verify_universal2_candidate(asset: Path, expected_source: str, expected_ver
 
 def _smoke_macos_universal2(asset: Path, temp_root: Path, *, expected_identity: dict[str, str]) -> dict[str, object]:
     """Install one Universal2 app copy and run the native slice on the selected macOS CPU."""
-    expected_machine = {"x64": "x86_64", "arm64": "arm64"}[expected_identity["platform"]]
-    if platform.system() != "Darwin" or platform.machine() != expected_machine:
-        raise RuntimeError("Universal2 lifecycle requires native macOS on the selected CPU.")
-    # Darwin may report x86_64 to a translated Python process on Apple Silicon.
-    translated = subprocess.check_output(["sysctl", "-in", "sysctl.proc_translated"], text=True, timeout=10).strip()
-    if translated not in ("", "0"):
-        raise RuntimeError("Universal2 lifecycle requires native execution outside Rosetta.")
-    with _mounted_macos_app(asset, temp_root) as mounted:
-        installed = temp_root / mounted.name
-        subprocess.run(["ditto", str(mounted), str(installed)], check=True)
-    root = installed / "Contents" / "MacOS"
+    root, expected_machine, slices = _install_macos_app(asset, temp_root, expected_identity["platform"])
     binary = root / "emulebb-rust"
-    slices = sorted(subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).split())
     if slices != ["arm64", "x86_64"]:
         raise RuntimeError("Universal2 daemon must contain exactly arm64 and x86_64 Mach-O slices.")
     subprocess.run(["codesign", "--verify", "--all-architectures", str(binary)], check=True, timeout=60)
+    imports = release_imports.macos_runtime_imports(binary, slices)
     result = _smoke_basic_startup(binary, root / "webui", temp_root, expected_identity)
     return {**result, "installedApp": True, "machOSlices": slices, "executedSlice": expected_machine,
-            "macOSVersion": platform.mac_ver()[0]}
+            "macOSVersion": platform.mac_ver()[0], "runtimeImports": imports}
 
 
 def _write_smoke_failure(path: Path, *, error: Exception, asset: str, digest: str,
@@ -2840,9 +2891,12 @@ def main() -> int:
         retained = args.release_dir / (portable_asset or f"{stem}-windows-{arch}.zip")
         if not retained.is_file() or file_sha256(retained) != args.retained_package_sha256:
             parser.error("Retained package differs from its expected SHA-256")
-    windows_host = _windows_host_identity() if windows_x86 or windows_upgrade else None
+    windows_host = _windows_host_identity() if args.target_os == "windows" else None
     if windows_upgrade and windows_host["nativeMachine"] != 0x8664:
         parser.error("The Windows ZIP upgrade witness requires a native x64 host")
+    if windows_host is not None and not windows_x86:
+        if windows_host["nativeMachine"] != {"x64": 0x8664, "arm64": 0xAA64}[arch]:
+            raise RuntimeError("Windows ZIP requires the matching native host CPU")
     if windows_host is not None and windows_host["nativeMachine"] == 0x014C and not _native_windows_10_x86(windows_host):
         parser.error("Windows x86 native proof requires 32-bit Windows 10 client")
     if guest_timeout is not None and not _native_windows_10_x86(windows_host):

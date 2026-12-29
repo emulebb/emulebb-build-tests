@@ -28,7 +28,9 @@ if str(ROOT) not in sys.path:
 
 from emule_test_harness.rust_local_ed2k import wait_for
 from emule_test_harness.rust_client import container_profile_setup_script
-from emule_test_harness.gluetun_recovery_peer import KAD_ADDRESSES, NODES_PORT, SERVER_NAME
+from emule_test_harness.gluetun_recovery_peer import (
+    GATEWAY_LOCAL_PORT, GATEWAY_TARGETS, KAD_ADDRESSES, LEASE_PORTS, NODES_PORT, SERVER_NAME,
+)
 from emule_test_harness.preloaded_compose_helpers import GLUETUN, read_preloaded_helpers, verify_preloaded_helpers
 from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
 from emule_test_harness.script_modules import load_script_module
@@ -184,25 +186,38 @@ def daemon_pid(container: str) -> int:
 
 
 @contextmanager
-def peer_observer(server: str, root: Path):
-    """Run existing wire and lease fixture logic inside the owned VPN server namespace."""
-    pid = int(docker("inspect", "--format", "{{.State.Pid}}", server).stdout.strip())
-    if pid <= 1:
-        raise RuntimeError("The private OpenVPN server namespace is unavailable")
+def peer_observer(server: str, root: Path, *, image: str | None = None, translated: bool = False):
+    """Run the same peer fixture in the server namespace, isolated from all client secrets."""
     evidence = root / "peer-events.jsonl"
     evidence.touch(mode=0o600)
     stopped = root / "peer-stop"
+    if image is None:
+        pid = int(docker("inspect", "--format", "{{.State.Pid}}", server).stdout.strip())
+        if pid <= 1:
+            raise RuntimeError("The private OpenVPN server namespace is unavailable")
+        command = ["sudo", "-n", "nsenter", "--target", str(pid), "--net", "--", sys.executable]
+        work = root
+    else:
+        if os.getuid() == 0:
+            raise RuntimeError("The local controlled peer expects an unprivileged Linux user")
+        work = Path("/witness")
+        name = "emulebb-gluetun-witness-" + uuid4().hex
+        command = ["docker", "run", "--rm", "--pull", "never", "--name", name,
+                   "--network", f"container:{server}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                   "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--workdir", "/src",
+                   "--volume", f"{ROOT / 'emule_test_harness'}:/src/emule_test_harness:ro",
+                   "--volume", f"{root}:{work}", image, "python3"]
+    command.extend(["-B", "-m", "emule_test_harness.gluetun_recovery_peer", "--address", VPN_IP,
+                    "--evidence", str(work / evidence.name), "--stop", str(work / stopped.name)])
+    if image:
+        command.append("--translated" if translated else "--external")
     with (root / "peer-fixture.log").open("wb") as log:
-        process = subprocess.Popen(
-            ["sudo", "-n", "nsenter", "--target", str(pid), "--net", "--", sys.executable,
-             "-B", "-m", "emule_test_harness.gluetun_recovery_peer", "--address", VPN_IP,
-             "--evidence", str(evidence), "--stop", str(stopped)],
-            cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-        )
+        process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
 
         def events() -> list[dict]:
             if process.poll() is not None:
-                raise RuntimeError("The controlled eD2K/NAT-PMP fixture stopped")
+                tail = (root / "peer-fixture.log").read_text(encoding="utf-8", errors="replace")[-350:]
+                raise RuntimeError(f"The controlled eD2K/NAT-PMP fixture stopped: {tail}")
             lines = evidence.read_text(encoding="ascii").splitlines(keepends=True)
             return [json.loads(line) for line in lines if line.endswith("\n")]
 
@@ -215,6 +230,8 @@ def peer_observer(server: str, root: Path):
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
+                if image:
+                    docker("stop", "--time", "2", name, check=False)
                 process.terminate()
                 process.wait(timeout=10)
 
@@ -294,6 +311,185 @@ def fixture_config(config: dict, image: str, test_image: str, private: Path) -> 
     return config
 
 
+def configure_translations(server: str, project: str) -> None:
+    """Translate only packets from our witness to fixed TEST-NET targets in the disposable server."""
+    instance, = json.loads(docker("inspect", server).stdout)
+    if (instance["Config"]["Labels"].get("com.docker.compose.service") != SERVER
+            or instance["Config"]["Labels"].get("com.docker.compose.project") != project
+            or instance["HostConfig"]["NetworkMode"] != project + "_default"):
+        raise RuntimeError("Cannot establish private gateway ownership")
+    for client, (public, port) in GATEWAY_TARGETS.items():
+        docker("exec", server, "ip", "-4", "route", "add", public + "/32", "dev", "tun0", "src", VPN_IP)
+        for protocol in ("tcp", "udp"):
+            docker("exec", server, "iptables", "-t", "nat", "-A", "OUTPUT", "-o", "tun0",
+                   "-s", VPN_IP, "-d", public, "-p", protocol, "--dport", str(port),
+                   "-j", "DNAT", "--to-destination", f"{client}:{GATEWAY_LOCAL_PORT}")
+
+
+def gateway_ready(address: str, status: dict, events: list[dict], report: dict) -> bool:
+    """Require independent finite grants and renewals plus TCP and UDP through actual port translation."""
+    public, port = GATEWAY_TARGETS[address]
+    if any(row["kind"] == "unexpectedPort" for row in events):
+        raise RuntimeError("The server saw an obsolete or internal port")
+    current = [row for row in events if row.get("source") == address]
+    network = status["network"]
+    endpoints = {row["role"]: row for row in network["diagnostics"]["endpoints"]}
+    grants = []
+    for kind in ("tcpGrant", "udpGrant"):
+        grants.append([row["action"] for row in current if row["kind"] == kind and row["port"] == port
+                       and row["internal"] == GATEWAY_LOCAL_PORT and 0 < row["lifetime"] <= 30])
+    bound = (network["binding"]["activeConfiguredAddress"] == address
+             and network["binding"]["activeInterfaceId"] == "tun0"
+             and set(endpoints) == {"ed2k_peer_tcp", "kad_udp"} and all(
+                 row["localAddress"] == f"{address}:{GATEWAY_LOCAL_PORT}" and row["advertisedPort"] == port
+                 and (row.get("gatewayGrant") or {}).get("externalAddress") == f"{public}:{port}"
+                 and row["gatewayGrant"]["leaseKind"] == "finite"
+                 for row in endpoints.values()))
+    matched = {row["kind"] for row in current if row.get("port") == port
+               and (row["kind"] != "helloAnswer" or row.get("udp") == port)
+               and (row["kind"] != "inboundPong" or row.get("witness", 0) > 0)}
+    if {row["reply"] for row in current if row["kind"] == "kadExchange"
+            and row["port"] == GATEWAY_LOCAL_PORT} == {0x09, 0x29}:
+        matched.add("kadExchange")
+    observation = report["latestPeerServices"] = {
+        "address": address, "public": public, "port": port, "listener": GATEWAY_LOCAL_PORT, "matchingListeners": bound,
+        "matchedPort": sorted(matched), "ed2kHighId": status["stats"]["ed2kHighId"],
+        "kadConnected": status["kad"]["connected"], "kadContacts": status["kad"]["contactCount"],
+        "tcpRenewals": grants[0].count("renew"), "udpRenewals": grants[1].count("renew"),
+    }
+    if not (bound and {"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= matched
+            and all(actions[:1] == ["grant"] and "renew" in actions for actions in grants)
+            and observation["ed2kHighId"] is True and observation["kadConnected"] is True
+            and observation["kadContacts"] >= len(KAD_ADDRESSES)):
+        return False
+    report["assignments"].append(observation)
+    return True
+
+
+class LeaseTrial:
+    """Own external assignments and require fresh evidence for each route and port."""
+
+    def __init__(self, root: Path, request, events, report):
+        self.root, self.request, self.events, self.report = root, request, events, report
+        self.cursor = 0
+        self.port = None
+
+    def inactive(self, expected: str) -> bool:
+        network = self.request()
+        state = network["diagnostics"]
+        grant = state["forwardedPort"]
+        self.report["lastGrant"] = grant
+        return (grant["source"] == "leaseFile" and grant["status"] == expected and grant["port"] is None
+                and not state["endpoints"] and network["binding"]["resolveResult"] == "waiting")
+
+    def withdrawn(self) -> bool:
+        return self.inactive("route_unavailable")
+
+    def assign(self, address: str, port: int, *, prior: str | None = None):
+        from emule_test_harness.external_port_lease import admitted_assignment
+
+        if prior:
+            wait_until(lambda: self.inactive(prior), 30, "withheld P2P before a fresh assignment")
+        self.cursor, self.port = len(self.events()), port
+        self.renew()
+
+        def active():
+            network = self.request()
+            self.report["lastGrant"] = network["diagnostics"]["forwardedPort"]
+            binding = network["binding"]
+            self.report["lastBinding"] = {
+                "result": binding["resolveResult"], "index": binding["activeInterfaceIndex"],
+                "readiness": network["diagnostics"]["readiness"],
+            }
+            return admitted_assignment(network, port, "tun0", address)
+
+        # The empty fresh profile needs a server before listeners start. A
+        # manual disconnect must likewise allow admission without reconnecting.
+        wait_until(active, 45, f"admission of port {port} on the current tunnel")
+
+    def renew(self):
+        from emule_test_harness.external_port_lease import write_assignment
+
+        write_assignment(self.root, self.port, validity_ms=300_000, readable_in_container=True)
+        self.renew_at = time.monotonic() + 150
+
+    def await_delivery(self, address, download):
+        from emule_test_harness.external_port_lease import observed_external_port
+
+        # A direct source we have really asked keeps its 20-minute per-file
+        # cooldown across disconnect. Observe real elapsed time and maintain
+        # the external lease without touching the job or the daemon clock.
+        changed = self.report["lastGrant"]["lastChangedAtUnixSecs"]
+        self.report["samePortRenewals"] = 0
+
+        def delivered():
+            network = self.request()
+            grant = network["diagnostics"]["forwardedPort"]
+            if (not observed_external_port(network, self.port, "tun0", address)
+                    or grant["lastChangedAtUnixSecs"] != changed):
+                raise RuntimeError("The replacement assignment changed during an identical renewal")
+            if time.monotonic() >= self.renew_at:
+                self.renew()
+                self.report["samePortRenewals"] += 1
+            return download.finished() or None
+
+        wait_for(delivered, timeout_seconds=20 * 60 + 155, interval_seconds=8,
+                 description="automatic tail after the direct peer cooldown", retry_exceptions=())
+
+    def verified(self, address, status):
+        from emule_test_harness.external_port_lease import observed_external_port
+
+        rows = self.events()
+        if any(event["kind"] in ("competingMapping", "unexpectedPort") for event in rows):
+            raise RuntimeError("External port ownership violated")
+        current = [row for row in rows[self.cursor:] if row.get("source") == address]
+        by_kind = {row["kind"]: row for row in current if row.get("port") == self.port}
+        listeners = observed_external_port(status["network"], self.port, "tun0", address)
+        exchanges = [row for row in current if row["kind"] == "kadExchange" and row.get("port") == self.port]
+        self.report["latestPeerServices"] = {
+            "matchingListeners": listeners, "readiness": status["network"]["diagnostics"]["readiness"],
+            "address": address, "port": self.port, "witnesses": sorted({row["kind"] for row in current}),
+            "matchedPort": sorted(by_kind), "ed2kHighId": status["stats"]["ed2kHighId"],
+            "kadConnected": status["kad"]["connected"], "kadRunning": status["kad"]["running"],
+            "kadContacts": status["kad"]["contactCount"],
+            "bootstrapResponders": len({e["responder"] for e in exchanges if e["reply"] == 0x09}),
+            "lookupResponders": len({e["responder"] for e in exchanges if e["reply"] == 0x29}),
+        }
+        if not (listeners and {"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= by_kind.keys()
+                and by_kind["helloAnswer"]["udp"] == self.port and by_kind["inboundPong"]["witness"] > 0
+                and status["stats"]["ed2kHighId"] is True and status["kad"]["connected"] is True
+                and self.report["latestPeerServices"]["kadContacts"] >= len(KAD_ADDRESSES)
+                and self.report["latestPeerServices"]["bootstrapResponders"]
+                and self.report["latestPeerServices"]["lookupResponders"]):
+            return False
+        self.report["assignments"].append(self.report["latestPeerServices"])
+        return True
+
+
+def local_lease_identity(args) -> dict:
+    """Resolve only the tested local archive. This path never produces distribution evidence."""
+    archive, witness = args.local_lease or args.local_nat_pmp
+    if (args.vpn_guard_mode != "block" or args.expected_channel != "development" or args.preloaded_helpers
+            or args.compat_prior_nightly or args.image != args.test_image
+            or args.image != f"local/emulebb-rust:{args.release_version}-debian"
+            or not re.fullmatch(r"docker.io/library/python:[0-9.]+-slim-[a-z]+@sha256:[0-9a-f]{64}", witness)):
+        raise ValueError("A local assignment fixture needs a local development image, Block and a pinned peer")
+    with Path(archive).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    identity = image_smoke.oci_platform_identities(Path(archive))[args.platform]
+    # containerd identifies the selected platform by its manifest, not its config.
+    # Use the same verified OCI descriptor as the in-namespace runtime check.
+    descriptor = json.loads(docker("image", "inspect", "--platform", args.platform, "--format",
+                                   "{{json .Descriptor}}", args.test_image).stdout)
+    if not isinstance(descriptor, dict) or descriptor.get("digest") != identity["manifestDigest"]:
+        raise RuntimeError("The loaded local image differs from the verified archive")
+    docker("pull", "--platform", args.platform, witness)
+    schema = "emulebb.rust.local-gluetun-lease/2" if args.local_lease else "emulebb.rust.local-gluetun-nat-pmp/1"
+    return {"schema": schema, "publicationEligible": False,
+            "imageManifestDigest": identity["manifestDigest"], "imageConfigDigest": identity["configDigest"],
+            "archiveSha256": digest, "peerImage": witness, "assignments": []}
+
+
 def prepare_helpers(args: argparse.Namespace, report: dict) -> tuple[str, tuple[str, ...]]:
     if not args.preloaded_helpers:
         image_smoke._pull_nas_image(GLUETUN, args.platform)
@@ -318,8 +514,11 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
         raise RuntimeError("Controlled Gluetun requires native Linux Docker")
     if not Path("/dev/net/tun").is_char_device():
         raise RuntimeError("Controlled Gluetun requires an existing /dev/net/tun character device")
-    report.update(image_smoke._nas_image_identity(args.image, args.platform, mirror=args.test_image))
-    image_smoke._pull_nas_image(args.test_image, args.platform)
+    if args.local_lease or args.local_nat_pmp:
+        report.update(local_lease_identity(args))
+    else:
+        report.update(image_smoke._nas_image_identity(args.image, args.platform, mirror=args.test_image))
+        image_smoke._pull_nas_image(args.test_image, args.platform)
     capture_image, helper_options = prepare_helpers(args, report)
     with tempfile.TemporaryDirectory(prefix="controlled-gluetun-", dir=args.scratch_root.resolve(strict=True)) as tmp:
         root = Path(tmp)
@@ -338,6 +537,10 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
         path = root / "controlled.json"
         fixture = fixture_config(config, args.image, args.test_image, private)
         fixture["services"][RUST]["environment"]["EMULEBB_GLUETUN_VPN_GUARD"] = args.vpn_guard_mode
+        if args.local_lease:
+            fixture["services"]["gluetun"]["environment"]["FIREWALL_VPN_INPUT_PORTS"] = ",".join(map(str, LEASE_PORTS))
+        if args.local_nat_pmp:
+            fixture["services"]["gluetun"]["environment"]["FIREWALL_VPN_INPUT_PORTS"] = str(GATEWAY_LOCAL_PORT)
         path.write_text(json.dumps(fixture), encoding="utf-8")
 
         def compose(*command: str, timeout: int = 60) -> str:
@@ -365,7 +568,12 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                        20, "private OpenVPN server-side tun0")
             for address in KAD_ADDRESSES:
                 docker("exec", server, "ip", "-4", "address", "add", f"{address}/32", "dev", "tun0")
-            events = witnesses.enter_context(peer_observer(server, root))
+            peer_root = root / "witness"
+            peer_root.mkdir()
+            if args.local_nat_pmp:
+                configure_translations(server, project)
+            events = witnesses.enter_context(peer_observer(server, peer_root, image=report.get("peerImage"),
+                                                          translated=bool(args.local_nat_pmp)))
             configure_client(private, endpoint)
             # Gluetun requires a default gateway to initialize its firewall.
             # This gateway stays inside the isolated bridge with no upstream route.
@@ -374,11 +582,27 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             ]
             path.write_text(json.dumps(fixture), encoding="utf-8")
             compose("up", "--detach", "--pull", "never", "gluetun", timeout=110)
+            settings = {"security.vpnGuard.mode": args.vpn_guard_mode, "security.obfuscationEnabled": "false"}
+            if args.local_lease:
+                settings.update({"network.nat.enabled": "false", "network.nat.requireInitialMapping": "false",
+                                 "network.p2p.forwardedPortSource": "leaseFile"})
+            else:
+                settings.update({"network.nat.enabled": "true", "network.nat.requireInitialMapping": "true",
+                                 "network.nat.backendOrder": '["pcp-natpmp"]', "network.nat.pcpServerIp": VPN_IP})
+                if args.local_nat_pmp:
+                    settings.update({"network.p2p.tcpPort": str(GATEWAY_LOCAL_PORT),
+                                     "network.p2p.udpPort": str(GATEWAY_LOCAL_PORT)})
             compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", RUST, "-ec",
-                    container_profile_setup_script({"security.vpnGuard.mode": args.vpn_guard_mode,
-                                                    "security.obfuscationEnabled": "false",
-                                                    "network.nat.enabled": "true", "network.nat.requireInitialMapping": "true",
-                                                    "network.nat.backendOrder": '["pcp-natpmp"]', "network.nat.pcpServerIp": VPN_IP}))
+                    container_profile_setup_script(settings))
+            if args.local_lease:
+                # The initializer deliberately refuses a pre-existing profile. Mount the assignment after init.
+                owner = root / "forwarding"
+                owner.mkdir()
+                owner.chmod(0o755)
+                fixture["services"][RUST]["volumes"].append({
+                    "type": "bind", "source": str(owner), "target": "/config/emulebb-rust/forwarding", "read_only": True,
+                })
+                path.write_text(json.dumps(fixture), encoding="utf-8")
             try:
                 compose("up", "--detach", "--pull", "never", RUST, timeout=110)
             except (RuntimeError, subprocess.TimeoutExpired):
@@ -440,6 +664,10 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 report["freshProfileSettings"] = True
             wait_until(tunnel_ready, 30, "authenticated TLS through tun0")
             report["tunnelTraffic"] = True
+            trial = None
+            if args.local_lease:
+                trial = LeaseTrial(owner, lambda: request_app(app, secret, "/network"), events, report)
+                trial.assign("10.77.0.240", LEASE_PORTS[0], prior="missing")
             request_app(app, secret, "/servers", {"address": SERVER_NAME, "port": 4661})
             request_app(app, secret, "/servers/operations/connect", {})
             request_app(app, secret, "/kad/operations/start", {})
@@ -447,8 +675,12 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             request_app(app, secret, "/kad/operations/import-nodes-url", {"url": node_source})
 
             def peer_services(address: str) -> bool:
-                kinds = {event["kind"] for event in events() if event.get("source") == address}
                 status = request_app(app, secret, "/status")
+                if trial:
+                    return trial.verified(address, status)
+                if args.local_nat_pmp:
+                    return gateway_ready(address, status, events(), report)
+                kinds = {event["kind"] for event in events() if event.get("source") == address}
                 endpoints = {row["role"]: row for row in status["network"]["diagnostics"]["endpoints"]}
                 grants = all((endpoints.get(role, {}).get("gatewayGrant") or {}).get("leaseKind") == "finite"
                              for role in ("ed2k_peer_tcp", "kad_udp"))
@@ -461,8 +693,18 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 return (grants and {"ed2kLogin", "discoveryDns", "tcpGrant", "udpGrant", "kadExchange"} <= kinds
                         and status["stats"]["ed2kHighId"] is True and status["kad"]["connected"] is True)
 
-            wait_until(lambda: peer_services("10.77.0.240"), 90, "initial eD2K, Kad and both NAT-PMP mappings")
-            nodes_path = root / "nodes.dat"
+            wait_until(lambda: peer_services("10.77.0.240"), 90, "initial eD2K, Kad and TCP/UDP evidence")
+            if trial:
+                trial.assign("10.77.0.240", LEASE_PORTS[1])
+                wait_until(lambda: peer_services("10.77.0.240"), 120, "new TCP and UDP on the same tunnel")
+                from emule_test_harness.gluetun_recovery_peer import TransferTrial
+
+                download = TransferTrial(
+                    lambda path, body=None: request_app(app, secret, path, body), events,
+                    lambda path: docker("exec", app, "sha256sum", path).stdout.split()[0], report,
+                )
+                wait_until(download.held, 105, "one verified part with an outstanding tail request")
+            nodes_path = peer_root / "nodes.dat"
             initial_tunnel = tunnel_identity(client)
             if initial_tunnel is None or initial_tunnel[1] != "10.77.0.240":
                 raise RuntimeError("The controlled tunnel did not start with the assigned IPv4")
@@ -482,6 +724,18 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                                     and tunnel_identity(client) is None and not probe())
 
                         wait_until(outage, 30, "loss of the controlled tun0 address")
+                        if args.local_nat_pmp:
+                            network = request_app(app, secret, "/network")
+                            if network["diagnostics"]["endpoints"]:
+                                raise RuntimeError("Retired listener or gateway grant on a lost tunnel")
+                            report.setdefault("withdrawals", []).append({"index": prior[0], "address": prior[1]})
+                        if trial:
+                            wait_until(trial.withdrawn, 20, "assignment withdrawal with the tunnel")
+                            report.setdefault("withdrawals", []).append({
+                                "index": prior[0], "port": trial.port, "status": report["lastGrant"]["status"],
+                            })
+                            if suffix == 241 and not download.held(offline=True):
+                                raise RuntimeError("The outage lost the verified part")
                         if "-P OUTPUT DROP" not in docker("exec", client, "iptables", "-S", "OUTPUT").stdout:
                             raise RuntimeError("The namespace lost its deny-by-default egress firewall")
                         if suffix == 243:
@@ -498,10 +752,26 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                                 and binding["activeConfiguredAddress"] == expected_ip
                                 and binding["activeInterfaceIndex"] == observed[0] and tunnel_ready())
 
+                    if trial:
+                        def replacement_ready():
+                            current = tunnel_identity(client)
+                            return (current is not None and current[1] == expected_ip and current[0] != prior[0]
+                                    and tunnel_ready())
+
+                        wait_until(replacement_ready, 90, "new TLS path with the obsolete lease withheld")
+                        # Exercise both a changed port and the same number on a different tun0.
+                        trial.assign(expected_ip, LEASE_PORTS[2], prior="expired")
                     wait_until(recovered, 90, "recreated controlled tun0 with a new address and index")
                     if suffix != 243:
-                        wait_until(lambda: peer_services(expected_ip), 120,
-                                   "same-daemon eD2K, Kad and both lease recoveries")
+                        def recovered_services():
+                            ready = peer_services(expected_ip)
+                            if trial and suffix == 241:
+                                download.progress()
+                            return ready
+
+                        wait_until(recovered_services, 120, "same-daemon eD2K, Kad and TCP/UDP recovery")
+                        if trial and suffix == 241:
+                            trial.await_delivery(expected_ip, download)
                     else:
                         deadline = time.monotonic() + 25
                         while time.monotonic() < deadline:
@@ -521,7 +791,7 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                     resets.append({"beforeIfindex": prior[0], "afterIfindex": current[0],
                                    "beforeIpv4": prior[1], "afterIpv4": current[1], "ipv4Changed": True,
                                    "authenticatedRestContinuous": True, "sameDaemon": True, "ed2kHighId": True,
-                                   "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True,
+                                   "kadExchange": True, "tcpNatPmp": not trial, "udpNatPmp": not trial,
                                    "offTunnelPeerDnsPackets": 0})
                 prior = current
             report["tunnelIsolation"] = True
@@ -538,6 +808,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             check_snapshot(snapshot)
             compose("start", RUST)
             wait_until(webui_ready, 75, "REST after the initialized cold restart")
+            if trial:
+                trial.assign("10.77.0.243", LEASE_PORTS[2], prior="expired")
             restored_pid = daemon_pid(app)
             if restored_pid == initial_pid:
                 raise RuntimeError("Cold restore did not restart the daemon")
@@ -548,9 +820,11 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                                for event in events()), 120,
                        "Kad cold restore from SQLite with nodes.dat unavailable")
             report["kadColdRestoreFromSqlite"] = True
+            if trial and not download.finished(cold=True):
+                raise RuntimeError("The completed transfer did not survive the cold restart")
 
             compose("stop", "--timeout", "25", RUST)
-            (root / "stop-kad").touch()
+            (peer_root / "stop-kad").touch()
             wait_until(lambda: any(event["kind"] == "kadStopped" for event in events()), 15,
                        "the Kad witnesses to close")
             copy_stopped_snapshot(app, db, snapshot)
@@ -560,6 +834,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                     f"rm -f {db}-wal {db}-shm; chown 1000:1000 {db}; chmod 600 {db}")
             compose("start", RUST)
             wait_until(webui_ready, 75, "REST after the cleared Kad cold restart")
+            if trial:
+                trial.assign("10.77.0.243", LEASE_PORTS[2], prior="expired")
             if args.expected_channel is not None:
                 report["clearedRestartApp"] = verify_runtime()
             deadline = time.monotonic() + 25
@@ -569,6 +845,8 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                     raise RuntimeError("The cleared Kad profile reloaded an old routing contact")
                 time.sleep(0.5)
             report["kadClearedContactsPreserved"] = True
+            if trial and any(row["kind"] in ("competingMapping", "unexpectedPort", "transferError") for row in events()):
+                raise RuntimeError("Unexpected wire activity for the external assignment")
         finally:
             original_error = sys.exception()
             try:
@@ -607,6 +885,11 @@ def main() -> int:
     parser.add_argument("--vpn-guard-mode", choices=("off", "block"), default="off")
     parser.add_argument("--preloaded-helpers", nargs=2, metavar=("PATH", "SHA256"),
                         help="Use separately pinned local ARM64 helper images for a guest replay.")
+    local = parser.add_mutually_exclusive_group()
+    local.add_argument("--local-lease", nargs=2, metavar=("ARCHIVE", "PEER_IMAGE"),
+                       help="Use the local development smoke's exact image to test external port changes only.")
+    local.add_argument("--local-nat-pmp", nargs=2, metavar=("ARCHIVE", "PEER_IMAGE"),
+                       help="Use a private NAT-PMP gateway with shared listeners and translated ports.")
     args = parser.parse_args()
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha requires a full source revision")
