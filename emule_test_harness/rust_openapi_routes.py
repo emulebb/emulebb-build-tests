@@ -16,7 +16,7 @@ from .rust_rest_contract import (
     REST_CONTRACT_VERSION_HEADER,
     RUST_PRIVATE_DIAGNOSTICS_ROUTES,
 )
-from .workspace_layout import resolve_selected_workspace_repo
+from .workspace_layout import contract_repository
 
 HTTP_METHODS = ("delete", "get", "patch", "post", "put")
 API_KEY_SECURITY_SCHEME = "ApiKeyAuth"
@@ -4219,15 +4219,6 @@ def compare_route_contract(
         section_resource_openapi_drift=section_resource_drift,
         section_resource_response_drift=section_resource_response_drift,
     )
-
-
-def contract_repository(workspace_root: Path, caller: Path, repository: str) -> Path:
-    """Use registered companions when the harness is running in a workstream."""
-    # The fast CI preflight checks out only three pinned repositories. It
-    # deliberately has neither Builder nor a local workstream registry.
-    if caller == (workspace_root / "repos" / "emulebb-build-tests").resolve():
-        return workspace_root / "repos" / repository
-    return resolve_selected_workspace_repo(caller, repository)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -32,6 +32,41 @@ RUST_PROFILE_METADATA_FILE = "emulebb-rust-metadata.db"
 _FULL_SETTINGS_SCHEMA = ("emulebb.metadata", 122)
 
 
+# Both the offline importer and Android debug smoke use freshly initialized,
+# disposable profiles. Review these reverse steps with every schema change.
+UPGRADE_FIXTURE_SCHEMA = 154
+UPGRADE_FIXTURE_SOURCES = (153, 152, 151, 150, 149)
+
+
+def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) -> None:
+    """Recreate one earlier schema in a fresh, inactive test profile."""
+    if source_schema not in UPGRADE_FIXTURE_SOURCES:
+        raise ValueError("unsupported source schema in profile upgrade fixture")
+    if database.in_transaction:
+        raise RuntimeError("The fixture requires an idle, disposable profile")
+    # Include all DDL and the two version markers in one transaction. Remove
+    # the cross-column CHECK before removing the columns it references.
+    with database:
+        database.execute("BEGIN IMMEDIATE")
+        marker = database.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall()
+        if marker != [("emulebb.metadata", UPGRADE_FIXTURE_SCHEMA)]:
+            raise RuntimeError("Refresh the upgrade fixture for the selected Rust schema")
+        for column in ("source_route", "buddy_kad_port", "buddy_ip", "source_udp_port",
+                       "source_tcp_port", "source_ip"):
+            database.execute(f"ALTER TABLE kad_outbound_publish_schedule DROP COLUMN {column}")
+        if source_schema < 153:
+            database.execute("DROP INDEX download_job_sources_kad_idx")
+            database.execute("DROP INDEX download_job_sources_identity_idx")
+            database.execute("ALTER TABLE download_job_sources DROP COLUMN kad_low_id")
+            database.execute("CREATE UNIQUE INDEX download_job_sources_identity_idx "
+                             "ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL")
+        if source_schema == 149:
+            database.execute("DROP TABLE profile_compatibility")
+        else:
+            database.execute("UPDATE profile_compatibility SET stable_schema = ?", (source_schema,))
+        database.execute("UPDATE metadata_schema SET schema_version = ?", (source_schema,))
+
+
 def _metadata_src_dir(rust_repo: Path) -> Path:
     return rust_repo / "crates" / "emulebb-metadata" / "src"
 

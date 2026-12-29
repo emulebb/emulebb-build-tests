@@ -3578,27 +3578,6 @@ components:
     }
 
 
-def test_contract_selection_keeps_pinned_ci_light_and_uses_registered_companions(tmp_path, monkeypatch):
-    from emule_test_harness import rust_openapi_routes as routes
-
-    calls = []
-    selected = tmp_path / "selected-rust"
-
-    def select(caller, repo):
-        calls.append((caller, repo))
-        return selected
-
-    monkeypatch.setattr(routes, "resolve_selected_workspace_repo", select)
-    canonical = tmp_path / "repos" / "emulebb-build-tests"
-    assert routes.contract_repository(tmp_path, canonical.resolve(), "emulebb-tooling") == (
-        tmp_path / "repos" / "emulebb-tooling"
-    )
-    assert calls == []
-    checkout = tmp_path / "workspaces" / "agents" / "test" / "emulebb-build-tests"
-    assert routes.contract_repository(tmp_path, checkout, "emulebb-rust") == selected
-    assert calls == [(checkout, "emulebb-rust")]
-
-
 def test_rust_query_parameter_inventory_reads_exact_and_parameterized_allowlists(tmp_path: Path) -> None:
     routes_rs = write(
         tmp_path / "routes.rs",

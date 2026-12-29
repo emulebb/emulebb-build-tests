@@ -14,7 +14,7 @@ from zipfile import ZipFile
 import pytest
 
 from emule_test_harness import profile_import_job as module
-from emule_test_harness import rust_client, rust_shared_library_io
+from emule_test_harness import rust_client, rust_metadata, rust_shared_library_io
 
 
 @pytest.fixture
@@ -55,7 +55,11 @@ def quiet_roots(monkeypatch):
 @pytest.mark.native
 @pytest.mark.skipif(os.name != "nt", reason="packaged Windows profile import")
 @pytest.mark.parametrize("flavor", ["stock", "mfc"])
-@pytest.mark.parametrize("source_schema", [None, 152, 151, 150, 149, 147], ids=["current", "schema-152", "schema-151", "schema-150", "schema-149", "published-nightly"])
+@pytest.mark.parametrize(
+    "source_schema",
+    [None, *rust_metadata.UPGRADE_FIXTURE_SOURCES, 147],
+    ids=["current", *(f"schema-{s}" for s in rust_metadata.UPGRADE_FIXTURE_SOURCES), "published-nightly"],
+)
 def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path, flavor, source_schema):
     if package := os.environ.get("EMULEBB_IMPORT_TEST_WINDOWS_ZIP"):
         binary = tmp_path / "emulebb-rust.exe"
@@ -112,24 +116,8 @@ def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path,
                 db.execute("""INSERT INTO download_job_outcomes
                               (job_id, ed2k_hash, expected_size_bytes, outcome, outcome_at_s)
                               VALUES (1, zeroblob(16), 1024, 'cancelled', 1)""")
-        if source_schema in (149, 150, 151, 152):
-            # Restore the pre-153 source table before selecting the earlier
-            # profile version. This fresh fixture has no cached keywords or
-            # external listener overrides.
-            assert initial_schema == 153, "review the fixture against each new profile schema"
-            db.executescript("""
-                DROP INDEX download_job_sources_kad_idx;
-                DROP INDEX download_job_sources_identity_idx;
-                ALTER TABLE download_job_sources DROP COLUMN kad_low_id;
-                CREATE UNIQUE INDEX download_job_sources_identity_idx
-                ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL;
-            """)
-            if source_schema == 149:
-                db.execute("DROP TABLE profile_compatibility")
-            else:
-                db.execute("UPDATE profile_compatibility SET stable_schema = ?", (source_schema,))
-            db.execute("UPDATE metadata_schema SET schema_version = ?", (source_schema,))
-            db.commit()
+        if source_schema in rust_metadata.UPGRADE_FIXTURE_SOURCES:
+            rust_metadata.prepare_upgrade_fixture(db, source_schema)
 
     repair_profile = None
     if previous and flavor == "stock":
@@ -168,7 +156,7 @@ target = {json.dumps(str(media))}
     assert (destination / settings).read_bytes() == original_settings
     with closing(module.audit.open_profile_snapshot(destination)) as db:
         schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
-        assert schema == 153
+        assert schema == rust_metadata.UPGRADE_FIXTURE_SCHEMA
         assert db.execute("SELECT stable_schema, nightly_backup_id FROM profile_compatibility").fetchone() == (
             schema, None,
         )

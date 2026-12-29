@@ -26,7 +26,7 @@ from emule_test_harness.android_apk_lifecycle import (
 )
 from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
-from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
+from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE, UPGRADE_FIXTURE_SCHEMA, prepare_upgrade_fixture
 
 
 PROFILE = "files/profile"
@@ -245,18 +245,8 @@ def smoke_schema_149_upgrade(adb, identity, output):
         candidate = Path(directory) / RUST_PROFILE_METADATA_FILE
         _snapshot_profile_database(adb, PROFILE_DATABASE, candidate)
         with closing(sqlite3.connect(candidate)) as database:
-            if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (153,):
-                raise RuntimeError("Refresh the Android schema fixture for the selected build")
             database.execute("PRAGMA journal_mode=DELETE")
-            database.executescript(
-                "DROP INDEX download_job_sources_kad_idx;"
-                "DROP INDEX download_job_sources_identity_idx;"
-                "ALTER TABLE download_job_sources DROP COLUMN kad_low_id;"
-                "CREATE UNIQUE INDEX download_job_sources_identity_idx "
-                "ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL;"
-                "DROP TABLE profile_compatibility;"
-                "UPDATE metadata_schema SET schema_version=149;"
-            )
+            prepare_upgrade_fixture(database, 149)
         adb("shell", "run-as", APPLICATION_ID, "rm", "-f",
             f"{PROFILE_DATABASE}-wal", f"{PROFILE_DATABASE}-shm")
         _replace_profile_fixture(adb, PROFILE_DATABASE, candidate.read_bytes())
@@ -275,13 +265,13 @@ def smoke_schema_149_upgrade(adb, identity, output):
         raise RuntimeError("Android Start did not apply the requested listener after upgrading")
     with tempfile.TemporaryDirectory(prefix="android-upgrade-proof-", dir=output) as directory:
         for filename, expected in ((f"{backups[0]}/{RUST_PROFILE_METADATA_FILE}", 149),
-                                   (PROFILE_DATABASE, 153)):
+                                   (PROFILE_DATABASE, UPGRADE_FIXTURE_SCHEMA)):
             snapshot = Path(directory) / f"schema-{expected}.sqlite"
             _snapshot_profile_database(adb, filename, snapshot)
             with closing(sqlite3.connect(snapshot)) as database:
                 if database.execute("SELECT schema_version FROM metadata_schema").fetchone() != (expected,):
                     raise RuntimeError("Android source backup or destination had the wrong schema")
-    return {"sourceSchema": 149, "targetSchema": 153,
+    return {"sourceSchema": 149, "targetSchema": UPGRADE_FIXTURE_SCHEMA,
             "sourceBootstrapPreserved": True, "newBootstrapApplied": True}
 
 

@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-rust
-          ref: 2ab617b26f6d260a244d352e212775c647590957
+          ref: d187df17f1cb8e4d718d2f06187b5b4fe2329061
           path: repos/emulebb-rust
 
       - &setup-python
@@ -51,6 +51,13 @@ jobs:
       - name: Check Rust OpenAPI metadata drift
         working-directory: repos/emulebb-build-tests
         run: python -B scripts/check-rust-openapi-routes.py
+
+      - name: Verify upgrade fixtures against the selected Rust schema
+        working-directory: repos/emulebb-build-tests
+        run: >-
+          python -B -m pytest -q -p no:cacheprovider
+          tests/python/test_rust_metadata.py::test_upgrade_fixture_tracks_selected_rust_schema
+          tests/python/test_rust_metadata.py::test_upgrade_fixture_rolls_back_an_unexpected_schema_shape
 
       - name: Check stock oracle and Harness log artifact names
         working-directory: repos/emulebb-build-tests
