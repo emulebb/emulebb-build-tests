@@ -12,7 +12,15 @@ Copy a `manifests/profile-import-*.example.toml` job and edit its paths first.
 It never starts networking or executes payload hashing.
 
 Development and live-test workflows assume the canonical workspace created by
-`python -m emule_workspace materialize` from `repos\emulebb-build`.
+`python -B -m emule_workspace materialize` from `repos\emulebb-build`.
+
+For local BSD work, use the Builder-managed Python environment and the
+registered workload volume in the private VM lab inventory. Put admitted
+media under `emulebb-lab/media/bsd/<target>` and installed bases under
+`emulebb-lab/bases/bsd` on that disk. Hosted runners without the inventory
+use `EMULEBB_MECHANICAL_VOLUME_ROOT`. Never redirect a busy workload by
+changing the environment. Follow the local VM lab placement rules in
+`repos/emulebb-tooling/docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
 
 Minimum expected roots:
 
