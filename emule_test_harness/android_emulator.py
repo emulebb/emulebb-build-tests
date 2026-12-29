@@ -615,11 +615,13 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
                                     source_sha=apk_source_sha, manifest_sha256=apk_manifest_sha256,
                                     expected_cert_sha256=expected_cert_sha256, universal_api28=universal_api28)
         if upgrade:
+            from .android_apk_lifecycle import admit_upgrade_baseline
             from .android_apk_upgrade import require_upgrade_pair
 
-            upgrade_baseline = admit_payload(Path("/apk-baseline"), upgrade_baseline_manifest_name,
-                source_sha=upgrade_baseline_source_sha, manifest_sha256=upgrade_baseline_manifest_sha256,
-                expected_cert_sha256=expected_cert_sha256, universal_api28=True)
+            upgrade_baseline = admit_upgrade_baseline(
+                Path("/apk-baseline"), upgrade_baseline_manifest_name, source_sha=upgrade_baseline_source_sha,
+                manifest_sha256=upgrade_baseline_manifest_sha256, expected_cert_sha256=expected_cert_sha256,
+            )
             require_upgrade_pair(upgrade_baseline, apk_payload)
         if not older_apk:
             from .android_apk_peer import admit_peer

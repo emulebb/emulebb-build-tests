@@ -567,8 +567,8 @@ def universal_payload(tmp_path, **changes):
     return payload(tmp_path, lambda value: value.update({"minSdk": 28, "abis": list(subject.TV_DEVELOPMENT_ABIS), **changes}))
 
 
-def standalone_payload(root, *, changed=None, swapped=False):
-    version = "0.1.2-nightly.20261225.abcdef1"
+def standalone_payload(root, *, changed=None, swapped=False, version="0.1.2-nightly.20261225.abcdef1",
+                       channel="nightly"):
     stem = f"emulebb-rust-v{version}-android-"
     records = {}
     for abi in subject.TV_DEVELOPMENT_ABIS:
@@ -581,11 +581,52 @@ def standalone_payload(root, *, changed=None, swapped=False):
 
     def update(value):
         value.update(minSdk=28, abis=list(subject.TV_DEVELOPMENT_ABIS), standaloneApks=records)
-        value["buildIdentity"].update(version=version, channel="nightly")
+        value["buildIdentity"].update(version=version, channel=channel)
         if changed:
             changed(value)
 
     return payload(root, update, apk_basename=stem + "universal.apk")
+
+
+@pytest.mark.parametrize(("version", "channel"), [
+    ("0.1.0-beta.2.nightly.20261210.g808e0c01", "nightly"), ("0.1.1", "stable"), ("0.1.2", "stable"),
+])
+def test_upgrade_baseline_binds_only_its_pinned_universal_pair(tmp_path, version, channel):
+    name = f"emulebb-rust-v{version}-android-universal.apk"
+    if version == "0.1.2":
+        # A new release carries all four APKs. Builder fetches only the old
+        # universal one and its receipt, even when the receipt lists siblings.
+        complete = tmp_path / "published"
+        complete.mkdir()
+        digest = standalone_payload(complete, version=version, channel=channel)
+        for item in (name, "manifest.json"):
+            (tmp_path / item).write_bytes((complete / item).read_bytes())
+    else:
+        def configure(value):
+            value.update(minSdk=28, abis=list(subject.TV_DEVELOPMENT_ABIS))
+            value["buildIdentity"].update(version=version, channel=channel)
+
+        digest = payload(tmp_path, configure, apk_basename=name)
+    options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
+    if version == "0.1.2":
+        with pytest.raises(RuntimeError, match="Standalone APK is missing"):
+            subject.admit_payload(tmp_path, "manifest.json", universal_api28=True, **options)
+    admitted = subject.admit_upgrade_baseline(tmp_path, "manifest.json", **options)
+    assert admitted["payloadPath"] == str(tmp_path / name)
+    for key, wrong in (("source_sha", "c" * 40), ("manifest_sha256", "d" * 64), ("expected_cert_sha256", "e" * 64)):
+        with pytest.raises(RuntimeError):
+            subject.admit_upgrade_baseline(tmp_path, "manifest.json", **{**options, key: wrong})
+    apk = tmp_path / name
+    apk.write_bytes(bytes(apk.stat().st_size))
+    with pytest.raises(RuntimeError, match="hash differs"):
+        subject.admit_upgrade_baseline(tmp_path, "manifest.json", **options)
+
+
+def test_upgrade_baseline_rejects_other_apk_names(tmp_path):
+    digest = universal_payload(tmp_path, buildIdentity=dict(sourceRevision=SOURCE, version="0.1.2", channel="stable"))
+    with pytest.raises(RuntimeError, match="published universal"):
+        subject.admit_upgrade_baseline(tmp_path, "manifest.json", source_sha=SOURCE,
+                                       manifest_sha256=digest, expected_cert_sha256="b" * 64)
 
 
 @pytest.mark.parametrize("abi", subject.TV_DEVELOPMENT_ABIS)
