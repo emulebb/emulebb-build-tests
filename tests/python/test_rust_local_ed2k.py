@@ -10,6 +10,29 @@ import pytest
 from emule_test_harness import ed2k_wire, rust_local_ed2k
 
 
+def test_dead_daemon_is_terminal_but_a_starting_listener_can_retry(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    log = tmp_path / "daemon.log"
+    log.write_text("schema mismatch", encoding="utf-8")
+    proc = SimpleNamespace(poll=lambda: 1, returncode=1)
+    sleeps = []
+    monkeypatch.setattr(rust_local_ed2k.time, "sleep", lambda delay: pytest.fail("retried a dead daemon"))
+    with pytest.raises(RuntimeError, match="exited early with code 1: schema mismatch"):
+        rust_local_ed2k.wait_for_rest_ready("unused", proc, log, "key", 60)
+
+    def request(*args):
+        if not sleeps:
+            raise ConnectionRefusedError()
+        return {"ready": True}
+
+    proc.poll = lambda: None
+    monkeypatch.setattr(rust_local_ed2k.time, "sleep", sleeps.append)
+    monkeypatch.setattr(rust_local_ed2k, "request_json", request)
+    assert rust_local_ed2k.wait_for_rest_ready("unused", proc, log, "key", 60) == {"ready": True}
+    assert sleeps == [0.5]
+
+
 @pytest.mark.parametrize("retry_exceptions", [(), (ValueError,)])
 def test_wait_probe_does_not_hide_an_undeclared_failure(monkeypatch, retry_exceptions):
     calls, sleeps = [], []

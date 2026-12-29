@@ -404,7 +404,7 @@ def production_peer(command, peer: dict, *, adb: str, child: dict, report_dir: P
             replace_servers=True,
             local_only_discovery=True,
             settings={
-                'storage.incomingDirectory': str(Path(home) / 'incoming'),
+                'storage.incomingDirectory': str(PurePosixPath(home) / 'incoming'),
                 'network.autoConnect': False,
                 'network.kadEnabled': False,
                 # Physical peers inherit the test app's automatic route. An explicit

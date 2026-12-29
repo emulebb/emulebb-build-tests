@@ -290,6 +290,11 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         lambda _root, key: repos[key],
     )
     monkeypatch.setattr(
+        module,
+        "resolve_selected_workspace_repo",
+        lambda _root, name: {"emulebb-build": repos["build"], "emulebb-rust": repos["emulebb_rust"]}[name],
+    )
+    monkeypatch.setattr(
         module.build_provenance,
         "require_clean_git_source",
         lambda *_args, **_kwargs: SimpleNamespace(revision="5" * 40, clean=True),
@@ -300,17 +305,16 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         build,
     )
     monkeypatch.setattr(module, "get_workspace_output_root", lambda: output_root)
-    monkeypatch.setattr(
-        module.converged_live_wire,
-        "resolve_rust_diagnostics_exe",
-        lambda _root: rust_exe,
-    )
+    runtime = {"source": {"revision": "1" * 40}, "receipt": "verified stage"}
+    monkeypatch.setattr(module.rust_client, "resolve_diagnostics_executable", lambda repo, root: (rust_exe, runtime))
     monkeypatch.setattr(
         module.rust_ed2k, "resolve_server_exe", lambda _override: server_exe
     )
     server_receipt = {
         "schema": module.rust_ed2k.MANAGED_SERVER_BUILD_SCHEMA,
-        "sourceRevision": "3" * 40,
+        "sourceUrl": module.rust_ed2k.SERVER_UPSTREAM_URL,
+        "upstreamUrl": module.rust_ed2k.SERVER_UPSTREAM_URL,
+        "sourceRevision": "6" * 40,
         "upstreamTip": "6" * 40,
         "builderRevision": "4" * 40,
         "sha256": module.dtt.file_sha256(server_exe),
@@ -331,7 +335,7 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         mfc_repo,
         repos["ed2k_server"],
     ]
-    assert calls[2]["timeout_seconds"] == 900.0
+    assert "timeout_seconds" not in calls[2]
     assert result.rust_repo == repos["emulebb_rust"]
     assert result.server_exe == server_exe
     assert result.report["runner"] == {
@@ -339,14 +343,93 @@ def test_authoritative_builds_clean_build_and_hash_every_campaign_binary(
         "sourceClean": True,
     }
     assert result.report["rustDiagnostics"]["build"]["sourceRevision"] == "1" * 40
+    assert result.report["rustDiagnostics"]["receipt"] == runtime["receipt"]
     assert result.report["mfcDiagnostics"]["build"]["sourceRevision"] == "2" * 40
     assert result.report["ed2kServer"]["build"]["sourceRevision"] == "3" * 40
     assert result.report["ed2kServer"]["sourceBuild"] == server_receipt
 
     calls.clear()
-    server_receipt["sourceRevision"] = "7" * 40
-    with pytest.raises(RuntimeError, match="receipt differs from the campaign source checkout"):
+    runtime["source"]["revision"] = "2" * 40
+    with pytest.raises(RuntimeError, match="must match the campaign build"):
         module.prepare_authoritative_builds(paths)
+    calls.clear()
+    runtime["source"]["revision"] = "1" * 40
+    server_receipt["sourceRevision"] = "7" * 40
+    with pytest.raises(RuntimeError, match="official upstream tip and campaign Builder"):
+        module.prepare_authoritative_builds(paths)
+
+
+def test_reask_launch_uses_the_shared_windows_high_id_allocator():
+    module = _load_module()
+    assert callable(module.dtt.provision_windows_high_id_address)
+    assert "dtt.provision_windows_high_id_address()" in inspect.getsource(module.main)
+
+
+@pytest.mark.parametrize("limit", [None, 4])
+def test_reask_rust_profile_limits_only_the_responder(tmp_path, monkeypatch, limit):
+    module = _load_module()
+    profiles = []
+
+    class ProfileCaptured(Exception):
+        pass
+
+    def capture(_path, **values):
+        profiles.append(values)
+        raise ProfileCaptured
+
+    monkeypatch.setattr(module.cc, "choose_extra_port", lambda *a, **kw: 41023)
+    monkeypatch.setattr(module.rust_client, "write_rust_profile", capture)
+    options = {} if limit is None else {
+        "upload_limit_kibps": limit, "base_upload_slots": 1, "upload_slot_elastic_percent": 0,
+    }
+    with pytest.raises(ProfileCaptured):
+        module.start_rust(
+            repo=tmp_path, paths=SimpleNamespace(source_artifacts_dir=tmp_path),
+            lan_bind_addr="192.0.2.5", p2p_address="192.0.2.6", api_key="test",
+            server_endpoint="192.0.2.7:4661", used_ports=set(), label="reask",
+            client_udp_version=4, obfuscation_enabled=False, **options,
+        )
+    [profile] = profiles
+    assert profile["local_only_discovery"] is True
+    assert profile["settings"]["network.p2p.bindIp"] == "192.0.2.6"
+    assert {k: v for k, v in profile["settings"].items() if k.startswith("transfers.")} == (
+        {} if limit is None else {
+            "transfers.uploadLimitBytesPerSecond": 4096,
+            "transfers.upload.baseSlots": 1, "transfers.upload.elasticPercent": 0,
+        }
+    )
+
+
+def test_reask_stops_the_first_occupier_if_the_second_cannot_start(tmp_path, monkeypatch):
+    module = _load_module()
+    stopped = []
+    first = SimpleNamespace(process=object())
+    attempts = iter([first, None])
+
+    def start(**kwargs):
+        if (client := next(attempts)) is None:
+            raise RuntimeError("second occupier failed")
+        return client
+
+    monkeypatch.setattr(module, "start_mfc", lambda **kwargs: {"baseUrl": "local"})
+    monkeypatch.setattr(module, "stop_mfc", lambda _: None)
+    monkeypatch.setattr(module, "start_rust", start)
+    monkeypatch.setattr(module.rust_client, "stop_process_tree", stopped.append)
+    monkeypatch.setattr(module.dtt, "add_emule_shared_file", lambda *a: None)
+    monkeypatch.setattr(module.dtt, "reload_emule_shared_files", lambda *a: None)
+    monkeypatch.setattr(module.dtt, "wait_for_emule_shared_file_link", lambda *a, **kw: {"link": "local"})
+    monkeypatch.setattr(module.dtt, "parse_ed2k_file_link", lambda _: {"hash": FILE_HASH})
+    monkeypatch.setattr(module, "wait_for_server_client_publication", lambda *a: {})
+    args = SimpleNamespace(lan_bind_addr="192.0.2.5", api_key="test",
+                           link_export_timeout_seconds=1, server_publish_timeout_seconds=1)
+    with pytest.raises(RuntimeError, match="second occupier"):
+        module.run_rust_requester_phase(
+            args=args, scenario="v4", paths=None, profile_seed_dir=tmp_path, rust_repo=tmp_path,
+            mfc_responder_ip="192.0.2.6", server_address="192.0.2.7",
+            peer_ips=["192.0.2.8", "192.0.2.9"], ports={}, used_ports=set(),
+            server_endpoint="192.0.2.7:4661", admin_base_url="local", fixture_path=tmp_path / "sample",
+        )
+    assert stopped == [first.process]
 
 
 def test_every_campaign_rust_process_uses_the_authoritative_diagnostics_binary() -> (
@@ -355,9 +438,11 @@ def test_every_campaign_rust_process_uses_the_authoritative_diagnostics_binary()
     module = _load_module()
     source = inspect.getsource(module.start_rust)
 
-    assert "resolve_rust_diagnostics_exe" in source
+    assert "rust_client.resolve_diagnostics_executable(repo," in source
     assert "resolve_rust_regular_exe" not in source
-    assert "EMULEBB_RUST_LOG_DIR" in source
+    assert "rust_client.local_packet_diagnostics_env(packet_dir)" in source
+    assert "env=env" in source
+    assert "os.environ" not in source
     assert "DIAGNOSTIC_CLIENT_UDP_VERSION_ENV" in source
 
 
@@ -720,19 +805,56 @@ def test_mfc_queue_identity_requires_exact_onqueue_highid_source() -> None:
     )
 
 
+@pytest.mark.parametrize("mfc", [False, True])
+def test_upload_waiter_absence_checks_later_pages(monkeypatch, mfc):
+    module = _load_module()
+    calls = []
+    exact = {("clientId" if mfc else "id"): "waiter", "requestedFileHash": FILE_HASH, "address": "127.0.0.20", "port": 4662}
+    unrelated = dict(exact, port=4663)
+    if mfc:
+        exact["waitingQueue"] = True
+        pages = iter([
+            {"data": {"items": [unrelated], "offset": 0, "total": 2}},
+            {"data": {"items": [exact], "offset": 1, "total": 2}},
+            {"data": {"items": [], "offset": 0, "total": 0}},
+        ])
+    else:
+        exact["uploadState"] = "queued"
+        pages = iter([
+            {"data": [unrelated], "meta": {"hasMore": True, "nextCursor": "x+/="}},
+            {"data": [exact], "meta": {"hasMore": False, "nextCursor": None}},
+            {"data": [], "meta": {"hasMore": False, "nextCursor": None}},
+        ])
+
+    def request(_base, method, path, _key, *, include_meta):
+        assert method == "GET" and include_meta
+        calls.append(path)
+        return next(pages)
+
+    monkeypatch.setattr(module.cc, "request_json", request)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    module.wait_for_upload_waiter_absent(
+        "http://responder.test", "key", file_hash=FILE_HASH,
+        requester_tcp_endpoint="127.0.0.20:4662", timeout=1,
+    )
+    path = "/api/v1/upload-queue?limit=200"
+    assert calls == [path, path + ("&offset=1" if mfc else "&cursor=x%2B%2F%3D"), path]
+
+
+
 def test_upload_waiter_identity_requires_exact_requester_and_file() -> None:
     module = _load_module()
     rows = {
         "data": [
                 {
-                    "id": "wrong-port",
+                    "clientId": "wrong-port",
                     "address": "127.0.0.20",
                     "port": 4663,
                     "requestedFileHash": FILE_HASH,
                     "waitingQueue": True,
                 },
                 {
-                    "id": "exact-waiter",
+                    "clientId": "exact-waiter",
                     "address": "127.0.0.20",
                     "port": 4662,
                     "requestedFileHash": FILE_HASH.upper(),
@@ -746,11 +868,44 @@ def test_upload_waiter_identity_requires_exact_requester_and_file() -> None:
         file_hash=FILE_HASH,
         requester_tcp_endpoint="127.0.0.20:4662",
     ) == {
-        "id": "exact-waiter",
+        "clientId": "exact-waiter",
         "address": "127.0.0.20",
         "requestedFileHash": FILE_HASH,
         "waitingQueue": True,
     }
+
+
+@pytest.mark.parametrize("state", ["queued", "connecting", "uploading", None])
+def test_upload_waiter_recognizes_the_current_rust_page_contract(state) -> None:
+    module = _load_module()
+    row = {
+        "id": "exact-waiter", "address": "198.51.100.20", "port": 4662,
+        "requestedFileHash": FILE_HASH, "uploadState": state, "connected": False,
+    }
+    args = dict(file_hash=FILE_HASH, requester_tcp_endpoint="198.51.100.20:4662")
+    page = {"data": [row], "meta": {"nextCursor": None, "hasMore": False}}
+    result = module.find_upload_waiter(page, **args)
+    if state == "queued":
+        assert result is not None and result["clientId"] == row["id"]
+    else:
+        assert result is None
+    row["waitingQueue"] = False
+    assert not module.find_upload_waiter(page, **args)
+
+
+@pytest.mark.parametrize("mfc", [True, False])
+def test_upload_waiter_missing_contract_identity_is_not_absence(mfc) -> None:
+    module = _load_module()
+    row = {"address": "198.51.100.20", "port": 4662, "requestedFileHash": FILE_HASH}
+    if mfc:
+        row.update(waitingQueue=True, id="wrong-resource")
+    else:
+        row.update(uploadState="queued", clientId="wrong-resource")
+    with pytest.raises(RuntimeError, match="waiter identity"):
+        module.find_upload_waiter(
+            [row], file_hash=FILE_HASH, requester_tcp_endpoint="198.51.100.20:4662"
+        )
+
 
 
 def test_upload_waiter_removal_requires_confirmed_absence(monkeypatch) -> None:
@@ -768,10 +923,10 @@ def test_upload_waiter_removal_requires_confirmed_absence(monkeypatch) -> None:
     monkeypatch.setattr(
         module.cc,
         "request_json",
-        lambda *_args, **_kwargs: {"data": {"items": []}},
+        lambda *_args, **_kwargs: {"data": {"items": [], "total": 0, "offset": 0}},
     )
     waiter = {
-        "id": "12345678-1234-4234-8234-123456789abc",
+        "clientId": "12345678-1234-4234-8234-123456789abc",
         "address": "127.0.0.20",
         "requestedFileHash": FILE_HASH,
         "waitingQueue": True,
@@ -943,11 +1098,7 @@ def test_rust_shared_root_withdrawal_uses_production_configuration(
         "clear_explicit_library_roots",
         lambda *_args, **_kwargs: {"removed": ["1"]},
     )
-    monkeypatch.setattr(
-        module,
-        "reload_shared_catalog",
-        lambda *_args, **_kwargs: {"status": 200, "json": {"ok": True}},
-    )
+    monkeypatch.setattr(module.cc, "request_rust_scan", lambda *_args: {"ok": True})
 
     assert module.withdraw_rust_shared_root(
         "http://responder.test",
@@ -961,7 +1112,7 @@ def test_rust_shared_root_withdrawal_uses_production_configuration(
         "fixturePath": str(fixture.resolve()),
         "libraryRoots": {"removed": ["1"]},
         "presentBefore": True,
-        "reloadResponse": {"status": 200, "json": {"ok": True}},
+        "reloadResponse": {"status": 202, "json": {"ok": True}},
         "absentAfter": True,
     }
     assert fixture.read_bytes() == b"fixture"
@@ -1162,16 +1313,74 @@ def test_runner_loads_the_accepted_stock_client_udp_record() -> None:
     )
 
 
-def test_rust_download_creation_captures_native_job_id(monkeypatch):
+def test_rust_download_creation_retries_refused_admission_and_captures_native_id(monkeypatch):
+    module = _load_module()
+    calls, delays = [], []
+    smoke = module.dtt.rest_smoke
+
+    def request(_base, path, **kwargs):
+        calls.append((path, kwargs["method"], kwargs["json_body"]))
+        if len(calls) == 1:
+            return {"status": 503, "raw_json": {"error": {"code": "PERSISTENCE_BUSY", "details": {}}}}
+        item = {"id": "7", "hash": FILE_HASH}
+        return {
+            "status": 201, "json": item,
+            "headers": {smoke.REST_CONTRACT_VERSION_HEADER: smoke.REST_CONTRACT_VERSION},
+            "raw_json": {"data": item, "meta": {"apiVersion": "v1"}},
+        }
+
+    monkeypatch.setattr(smoke, "http_request", request)
+    monkeypatch.setattr(module.dtt.time, "sleep", delays.append)
+    assert module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH) == "7"
+    assert delays == [0.25]
+    assert calls == [("/api/v1/downloads", "POST", {
+        "source": {"type": "ed2k-link", "link": "fixture-link"}, "intent": "started",
+    })] * 2
+
+
+@pytest.mark.parametrize("case", ["duplicate", "lost", "ambiguous", "wrong-hash", "missing-meta"])
+def test_rust_download_creation_never_replays_ambiguous_post(monkeypatch, case):
     module = _load_module()
     calls = []
-    def request(*args):
-        calls.append(args)
-        return {"data": {"id": "7", "hash": FILE_HASH}}
-    monkeypatch.setattr(module.cc, "request_json", request)
-    assert module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH) == "7"
-    assert calls[0][2] == "/api/v1/downloads"
-    assert calls[0][4] == {"source": {"type": "ed2k-link", "link": "fixture-link"}, "intent": "started"}
+
+    def request(_base, path, **kwargs):
+        calls.append(path)
+        if case == "lost":
+            if len(calls) == 1:
+                raise TimeoutError("response lost")
+            pytest.fail("a lost response is not a refusal")
+        if case == "ambiguous":
+            error = {"code": "PERSISTENCE_BUSY", "details": {"committed": True}}
+            return {"status": 503, "raw_json": {"error": error}}
+        item = {"id": "7", "hash": "0" * 32 if case == "wrong-hash" else FILE_HASH}
+        raw = {"data": item}
+        if case != "missing-meta":
+            raw["meta"] = {"apiVersion": "v1"}
+        return {"status": 200 if case == "duplicate" else 201, "json": item, "raw_json": raw}
+
+    monkeypatch.setattr(module.dtt.rest_smoke, "http_request", request)
+    with pytest.raises((AssertionError, RuntimeError, TimeoutError)):
+        module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH)
+    assert calls == ["/api/v1/downloads"]
+
+
+def test_download_creation_does_not_retry_reset_in_http_transport(monkeypatch):
+    module = _load_module()
+    attempts, sleeps = [], []
+
+    def reset(request, **_kwargs):
+        attempts.append((request.get_method(), request.selector))
+        error = ConnectionResetError("response lost")
+        error.winerror = 10054  # The transport retries this error on safe reads.
+        raise error
+
+    monkeypatch.setattr(module.dtt.rest_smoke.urllib.request, "urlopen", reset)
+    monkeypatch.setattr(module.dtt.time, "sleep", sleeps.append)
+    with pytest.raises(ConnectionResetError):
+        module.create_rust_download("http://requester.test", "secret", "fixture-link", FILE_HASH)
+    assert attempts == [("POST", "/api/v1/downloads")]
+    assert sleeps == []
+
 
 
 def test_rust_source_absence_requires_all_pages(monkeypatch):
@@ -1185,7 +1394,8 @@ def test_rust_source_absence_requires_all_pages(monkeypatch):
         {"data": [exact], "meta": {"hasMore": False, "nextCursor": None}},
         {"data": [], "meta": {"hasMore": False, "nextCursor": None}},
     ])
-    def request(*args):
+    def request(*args, include_meta):
+        assert include_meta
         calls.append(args[2])
         return next(pages)
     monkeypatch.setattr(module.cc, "request_json", request)
@@ -1202,7 +1412,7 @@ def test_rust_source_absence_requires_all_pages(monkeypatch):
 def test_rust_source_absence_refuses_nonadvancing_cursor(monkeypatch):
     module = _load_module()
     monkeypatch.setattr(module, "download_detail", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(module.cc, "request_json", lambda *_args: {
+    monkeypatch.setattr(module.cc, "request_json", lambda *_args, **_kwargs: {
         "data": [{"address": "127.0.0.11"}], "meta": {"hasMore": True, "nextCursor": "same"}})
     with pytest.raises(RuntimeError, match="did not advance"):
         module.wait_for_rust_source_absent("http://requester.test", "secret", download_id="7",

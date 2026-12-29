@@ -56,6 +56,7 @@ CT_EMULE_MISCOPTIONS2 = 0xFE
 CT_EMULE_UDPPORTS = 0xF9
 FT_FILENAME = 0x01
 FT_FILESIZE = 0x02
+FT_FILETYPE = 0x03
 FT_SOURCES = 0x15
 FT_COMPLETE_SOURCES = 0x30
 FT_FILESIZE_HI = 0x3A
@@ -118,6 +119,10 @@ SEARCH_OP_LESS_EQUAL = 0x04
 
 class Ed2kWireError(RuntimeError):
     """Raised for malformed, truncated, or unexpected eD2K traffic."""
+
+
+class Ed2kConnectionClosed(Ed2kWireError):
+    """The peer ended the connection between two complete frames."""
 
 
 @dataclass(frozen=True)
@@ -298,6 +303,24 @@ def peer_hello_payload(
         raise ValueError("Peer HELLO requires a 16-byte user hash")
     tags = b"".join(struct.pack("<BHBI", TAGTYPE_UINT32, 1, tag_id, value) for tag_id, value in numeric_tags)
     return b"\x10" + user_hash + struct.pack("<IHI", client_id, tcp_port, len(numeric_tags)) + tags + bytes(6)
+
+
+def peer_advertisement(endpoint: tuple[str, int], peer_hash: bytes) -> tuple[int, int]:
+    """Open a fresh fixture peer session and read its actual HELLOANSWER ports."""
+    with socket.create_connection(endpoint, timeout=2) as stream, stream.makefile("rb") as incoming:
+        hello = peer_hello_payload(peer_hash, 0, 4670)
+        stream.sendall(encode_frame(OP_HELLO, hello))
+        for _ in range(3):
+            header = incoming.read(5)
+            length = int.from_bytes(header[1:5], "little")
+            if len(header) != 5 or not 1 <= length <= 4096:
+                raise RuntimeError("Peer did not send a bounded HELLOANSWER")
+            frame = decode_frame_bytes(header + incoming.read(length), peer_protocol=True)
+            if (frame.marker == PROTO_EMULE
+                    and frame.opcode in (OP_EMULEINFO, OP_EMULEINFOANSWER)):
+                continue
+            return decode_hello_answer_ports(frame)
+        raise RuntimeError("Peer did not send HELLOANSWER after the eMule capability frames")
 
 
 def decode_hello_answer_ports(frame: Ed2kFrame) -> tuple[int, int]:
@@ -1025,7 +1048,7 @@ def _server_file_rows(reader: _Reader) -> Iterable[tuple[bytes, int, int, dict[i
         yield digest, source_id, source_port, tags
 
 
-def decode_offer_files(payload: bytes) -> list[dict[str, object]]:
+def decode_offer_files(payload: bytes, *, include_types: bool = False) -> list[dict[str, object]]:
     """Decodes OFFERFILES while preserving the original size-tag presence."""
     reader = _Reader(payload)
     rows = [
@@ -1035,6 +1058,7 @@ def decode_offer_files(payload: bytes) -> list[dict[str, object]]:
             "sourcePort": source_port,
             "sizeLow": tags.get(FT_FILESIZE),
             "sizeHigh": tags.get(FT_FILESIZE_HI),
+            **({"name": tags.get(FT_FILENAME), "fileType": tags.get(FT_FILETYPE)} if include_types else {}),
         }
         for digest, source_id, source_port, tags in _server_file_rows(reader)
     ]
@@ -1043,7 +1067,7 @@ def decode_offer_files(payload: bytes) -> list[dict[str, object]]:
     return rows
 
 
-def decode_search_results(payload: bytes) -> list[dict[str, object]]:
+def decode_search_results(payload: bytes, *, include_types: bool = False) -> list[dict[str, object]]:
     """Decodes one SEARCHRESULT page into normalized file rows."""
 
     reader = _Reader(payload)
@@ -1059,6 +1083,7 @@ def decode_search_results(payload: bytes) -> list[dict[str, object]]:
                 "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
                 "result_source_id": source_id,
                 "result_source_port": source_port,
+                **({"fileType": tags.get(FT_FILETYPE)} if include_types else {}),
             }
         )
     if reader.remaining == 1:
@@ -1117,6 +1142,7 @@ class Ed2kWireClient:
     timeout_seconds: float = 5.0
     transcript: list[dict[str, object]] = field(default_factory=list)
     peer_protocol: bool = field(default=False, kw_only=True)
+    source_address: tuple[str, int] | None = field(default=None, kw_only=True)
     _socket: socket.socket | None = field(default=None, init=False, repr=False)
 
     def __enter__(self) -> "Ed2kWireClient":
@@ -1132,7 +1158,7 @@ class Ed2kWireClient:
         if self._socket is not None:
             raise Ed2kWireError("eD2K wire client is already connected.")
         self._socket = socket.create_connection(
-            (self.host, self.port), timeout=self.timeout_seconds
+            (self.host, self.port), timeout=self.timeout_seconds, source_address=self.source_address
         )
         self._socket.settimeout(self.timeout_seconds)
 
@@ -1148,11 +1174,16 @@ class Ed2kWireClient:
             raise Ed2kWireError("eD2K wire client is not connected.")
         return self._socket
 
-    def send(self, opcode: int, payload: bytes = b"") -> None:
-        """Sends and records one clear frame."""
+    def send(self, opcode: int, payload: bytes = b"", *, marker: int = PROTO_EDONKEY) -> None:
+        """Send a clear frame. Only peer sessions admit the extended marker."""
 
-        frame = Ed2kFrame(PROTO_EDONKEY, opcode, payload)
-        self._require_socket().sendall(encode_frame(opcode, payload))
+        if marker != PROTO_EDONKEY and not (self.peer_protocol and marker == PROTO_EMULE):
+            raise ValueError("Unexpected protocol for this eD2K connection")
+        frame = Ed2kFrame(marker, opcode, payload)
+        packet = encode_frame(opcode, payload)
+        if marker != PROTO_EDONKEY:
+            packet = bytes([marker]) + packet[1:]
+        self._require_socket().sendall(packet)
         self.transcript.append(frame.evidence("send"))
 
     def receive(self, *, timeout_seconds: float | None = None) -> Ed2kFrame:
@@ -1163,7 +1194,7 @@ class Ed2kWireClient:
         if timeout_seconds is not None:
             stream.settimeout(timeout_seconds)
         try:
-            header = _recv_exact(stream, 6)
+            header = _recv_exact(stream, 6, frame_start=True)
             declared = int.from_bytes(header[1:5], "little")
             if declared < 1 or declared > MAX_FRAME_BYTES:
                 raise Ed2kWireError(f"Invalid eD2K frame length {declared}.")
@@ -1274,11 +1305,13 @@ class Ed2kWireClient:
         return result
 
 
-def _recv_exact(stream: socket.socket, size: int) -> bytes:
+def _recv_exact(stream: socket.socket, size: int, *, frame_start: bool = False) -> bytes:
     data = bytearray()
     while len(data) < size:
         chunk = stream.recv(size - len(data))
         if not chunk:
+            if frame_start and not data:
+                raise Ed2kConnectionClosed("eD2K connection closed between frames.")
             raise Ed2kWireError(
                 f"eD2K connection closed with {size - len(data)} frame bytes outstanding."
             )

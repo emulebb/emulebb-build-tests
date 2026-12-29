@@ -270,6 +270,19 @@ def test_live_server_endpoint_validation_accepts_explicit_fallback() -> None:
         soak_launch.require_live_server_endpoint("176.123.5.89:70000")
 
 
+def test_soak_peer_numbers_may_match_only_across_transports() -> None:
+    ports = dict(rust_ed2k_port=45678, rust_kad_port=45678, mfc_ed2k_port=4662,
+                 mfc_kad_port=4672, mfc_server_udp_port=4673)
+    configured = soak_launch.require_distinct_endpoint_ports(**ports)
+    assert configured["rust"] == {"ed2kTcpPort": 45678, "kadUdpPort": 45678}
+    for key, protocol in (("mfc_ed2k_port", "TCP"), ("mfc_kad_port", "UDP"), ("mfc_server_udp_port", "UDP")):
+        with pytest.raises(ValueError, match=f"{protocol} 45678"):
+            soak_launch.require_distinct_endpoint_ports(**{**ports, key: 45678})
+    for invalid in (0, 65536):
+        with pytest.raises(ValueError, match="1..65535"):
+            soak_launch.require_distinct_endpoint_ports(**{**ports, "rust_kad_port": invalid})
+
+
 def test_require_bindable_ports_rejects_occupied_rest_port() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

@@ -73,6 +73,21 @@ def test_signed_universal_api28_variant_requires_all_three_exact_jni_members(tmp
         apk.audit_native_payloads(fixture(tmp_path), scratch=tmp_path, elf_auditor=auditor, universal_api28=True)
 
 
+@pytest.mark.parametrize("abi", apk.UNIVERSAL_API28_ABIS)
+def test_standalone_audit_enforces_exact_single_abi(tmp_path, abi):
+    options = dict(scratch=tmp_path, elf_auditor=auditor, standalone_abi=abi)
+    path = fixture(tmp_path, abis=(abi,))
+    result = apk.audit_native_payloads(path, universal_api28=True, runtime_libraries={abi: {}}, **options)
+    assert list(result["native"]) == list(result["runtime"]) == [abi]
+    assert result["native"][abi]["zipAlignment"] == 16384
+    with pytest.raises(ValueError, match="API 28"):
+        apk.audit_native_payloads(path, **options)
+    with pytest.raises(ValueError, match="exact map"):
+        apk.audit_native_payloads(path, universal_api28=True, runtime_libraries={}, **options)
+    with pytest.raises(RuntimeError, match="exactly"):
+        apk.audit_native_payloads(fixture(tmp_path, abis=apk.UNIVERSAL_API28_ABIS), universal_api28=True, **options)
+
+
 def test_universal_api28_runtime_map_includes_armv7_and_uses_the_exact_elf_contract(tmp_path):
     digest = hashlib.sha256(b"synthetic pinned NDK runtime").hexdigest()
     path = fixture(tmp_path, abis=apk.UNIVERSAL_API28_ABIS, runtime=True)

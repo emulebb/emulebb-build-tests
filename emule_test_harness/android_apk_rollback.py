@@ -9,14 +9,44 @@ from subprocess import TimeoutExpired
 from .android_apk_lifecycle import APPLICATION_ID, PREFIX
 
 
-class OwnedAndroidSnapshot:
+class OwnedAndroidInstall:
+    """Share installation and byte checks between the two owned emulator transports."""
+
+    def __init__(self, command, prefix):
+        if prefix not in (PREFIX, ("-s", "emulator-5580")):
+            raise ValueError("The upgrade requires an owned emulator")
+        self.command = command
+        self.prefix = prefix
+
+    def shell(self, *arguments: str) -> str:
+        return self.command(*self.prefix, "shell", *arguments)
+
+    def verify_apk(self, payload: dict) -> None:
+        paths = self.shell("pm", "path", APPLICATION_ID).splitlines()
+        if len(paths) != 1 or re.fullmatch(r"package:/data/app/[A-Za-z0-9_~=./-]+/base\.apk", paths[0]) is None:
+            raise RuntimeError("Owned Android guest requires one installed APK")
+        digest = self.shell("sha256sum", paths[0].removeprefix("package:")).split()
+        if not digest or digest[0] != payload["apk"]["sha256"]:
+            raise RuntimeError("Owned Android installed APK differs from the signed fixture")
+
+    def install(self, payload: dict, *, replace: bool = False) -> None:
+        options = ("-r",) if replace else ()
+        result = self.command(*self.prefix, "install", *options, "--no-streaming", payload["payloadPath"], timeout=120)
+        if result.splitlines()[-1:] != ["Success"]:
+            from .android_adb_failure import AdbOperationFailure
+
+            if "Failure [" in result:
+                raise AdbOperationFailure(("install",), stderr=result, message="Owned Android ADB command failed")
+            raise RuntimeError("Owned Android APK replacement did not report success" if replace else
+                               "Owned Android baseline APK could not be installed for snapshot restore")
+        self.verify_apk(payload)
+
+
+class OwnedAndroidSnapshot(OwnedAndroidInstall):
     """Operate on the one disposable API 34 emulator owned by the guest probe."""
 
     def __init__(self, command):
-        self.command = command
-
-    def shell(self, *arguments: str) -> str:
-        return self.command(*PREFIX, "shell", *arguments)
+        super().__init__(command, PREFIX)
 
     def snapshot(self, operation: str) -> None:
         result = self.command(*PREFIX, "emu", "avd", "snapshot", operation, "emulebb-pre-update", timeout=120)
@@ -64,26 +94,6 @@ class OwnedAndroidSnapshot:
         self.wait_for_adbd()
         if self.shell("id", "-u") != "0":
             raise RuntimeError("Owned Android adbd did not grant private app-data access")
-
-    def verify_apk(self, payload: dict) -> None:
-        paths = self.shell("pm", "path", APPLICATION_ID).splitlines()
-        if len(paths) != 1 or re.fullmatch(r"package:/data/app/[A-Za-z0-9_~=./-]+/base\.apk", paths[0]) is None:
-            raise RuntimeError("Owned Android snapshot requires one installed APK")
-        digest = self.shell("sha256sum", paths[0].removeprefix("package:")).split()
-        if not digest or digest[0] != payload["apk"]["sha256"]:
-            raise RuntimeError("Owned Android installed APK differs from the signed fixture")
-
-    def install(self, payload: dict, *, replace: bool = False) -> None:
-        options = ("-r",) if replace else ()
-        result = self.command(*PREFIX, "install", *options, "--no-streaming", payload["payloadPath"], timeout=120)
-        if result.splitlines()[-1:] != ["Success"]:
-            from .android_adb_failure import AdbOperationFailure
-
-            if "Failure [" in result:
-                raise AdbOperationFailure(("install",), stderr=result, message="Owned Android ADB command failed")
-            raise RuntimeError("Owned Android APK replacement did not report success" if replace else
-                               "Owned Android baseline APK could not be installed for snapshot restore")
-        self.verify_apk(payload)
 
 
 def probe_rollback_snapshot(command, payload: dict, set_stage) -> dict:

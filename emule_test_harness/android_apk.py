@@ -1,4 +1,4 @@
-"""Verify universal Android APK native payloads before device qualification.
+"""Verify universal and standalone Android APK native payloads before device qualification.
 
 WHY: native archive and OCI smoke owners do not understand APK ZIP alignment.
 The packaging owner supplies its canonical ELF auditor; this module owns only
@@ -27,7 +27,7 @@ MAX_NATIVE_SIZE = 256 * 1024 * 1024
 def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[..., dict],
                           library_name: str = "libemulebb_android.so",
                           runtime_libraries: dict[str, dict[str, str]] | None = None,
-                          universal_api28: bool = False) -> dict:
+                          universal_api28: bool = False, standalone_abi: str | None = None) -> dict:
     """Bind the selected JNI ABI inventory to stored, 16KB-aligned APK entries.
 
     Signature, package identity and source provenance require separate checks;
@@ -41,6 +41,10 @@ def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[...
     if not scratch.is_absolute() or not scratch.is_dir() or scratch.is_symlink():
         raise RuntimeError("APK auditing requires an existing absolute owned scratch directory")
     abis = UNIVERSAL_API28_ABIS if universal_api28 else ABIS
+    if standalone_abi is not None:
+        if not universal_api28 or standalone_abi not in UNIVERSAL_API28_ABIS:
+            raise ValueError("Standalone APK audit requires one supported API 28 ABI")
+        abis = (standalone_abi,)
     expected = {f"lib/{abi}/{library_name}": abi for abi in abis}
     runtime_expected = {}
     if runtime_libraries is not None:
@@ -73,7 +77,7 @@ def audit_native_payloads(apk: Path, *, scratch: Path, elf_auditor: Callable[...
                 raise RuntimeError("APK ZIP inventory contains an unsafe path or symlink")
         native = {entry.filename: entry for entry in entries if entry.filename.startswith("lib/") and not entry.is_dir()}
         if set(native) != set(expected):
-            raise RuntimeError(f"Universal APK must contain exactly the selected native inventory for {', '.join(abis)}")
+            raise RuntimeError(f"APK must contain exactly the selected native inventory for {', '.join(abis)}")
         with tempfile.TemporaryDirectory(prefix="apk-native-", dir=scratch) as temporary:
             for name, abi in expected.items():
                 entry = native[name]

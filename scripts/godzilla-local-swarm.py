@@ -1272,7 +1272,7 @@ def restart_mfc_peer_client(
     base_url: str,
     admin_base_url: str,
     api_key: str,
-    p2p_address: str,
+    server_address: str,
     ed2k_port: int,
     timeout_seconds: float,
     visible_ui: bool,
@@ -1289,7 +1289,7 @@ def restart_mfc_peer_client(
     event["server_connect"] = dtt.add_and_connect_server(
         base_url,
         api_key,
-        address=p2p_address,
+        address=server_address,
         port=ed2k_port,
         timeout_seconds=timeout_seconds,
     )
@@ -1330,7 +1330,7 @@ def restart_extra_emulebb_client(
     event["server_connect"] = dtt.add_and_connect_server(
         str(client["base_url"]),
         api_key,
-        address=str(client["p2p_address"]),
+        address=str(client["server_address"]),
         port=int(client["server_port"]),
         timeout_seconds=timeout_seconds,
     )
@@ -1347,7 +1347,7 @@ def restart_primary_emulebb_client(
     base_url: str,
     admin_base_url: str,
     api_key: str,
-    p2p_address: str,
+    server_address: str,
     ed2k_port: int,
     timeout_seconds: float,
     visible_ui: bool,
@@ -1368,7 +1368,7 @@ def restart_primary_emulebb_client(
     event["server_connect"] = dtt.add_and_connect_server(
         base_url,
         api_key,
-        address=p2p_address,
+        address=server_address,
         port=ed2k_port,
         timeout_seconds=timeout_seconds,
     )
@@ -1503,7 +1503,7 @@ def rotate_source_clients(
     extra_emulebb_clients: list[dict[str, object]],
     admin_base_url: str,
     api_key: str,
-    p2p_address: str,
+    server_address: str,
     ed2k_port: int,
     primary_base_url: str,
     primary_source_links: list[str],
@@ -1527,7 +1527,7 @@ def rotate_source_clients(
                 base_url=client2_base_url,
                 admin_base_url=admin_base_url,
                 api_key=api_key,
-                p2p_address=p2p_address,
+                server_address=server_address,
                 ed2k_port=ed2k_port,
                 timeout_seconds=args.server_connect_timeout_seconds,
                 visible_ui=args.visible_ui,
@@ -1570,7 +1570,7 @@ def run_adverse_kill_recovery(
     base_url: str,
     admin_base_url: str,
     api_key: str,
-    p2p_address: str,
+    server_address: str,
     ed2k_port: int,
     procdump_path: Path | None,
     procdump_dump_dir: Path,
@@ -1621,7 +1621,7 @@ def run_adverse_kill_recovery(
             base_url=base_url,
             admin_base_url=admin_base_url,
             api_key=api_key,
-            p2p_address=p2p_address,
+            server_address=server_address,
             ed2k_port=ed2k_port,
             timeout_seconds=args.adverse_recovery_timeout_seconds,
             visible_ui=args.visible_ui,
@@ -1638,7 +1638,7 @@ def run_adverse_kill_recovery(
             base_url=client2_base_url,
             admin_base_url=admin_base_url,
             api_key=api_key,
-            p2p_address=p2p_address,
+            server_address=server_address,
             ed2k_port=ed2k_port,
             timeout_seconds=args.adverse_recovery_timeout_seconds,
             visible_ui=args.visible_ui,
@@ -1881,7 +1881,6 @@ def main(argv: list[str] | None = None) -> int:
         ports = choose_ports(args.extra_emulebb_clients, args.lan_bind_addr)
         base_url = f"http://{args.lan_bind_addr}:{ports['client1_rest']}"
         ed2k_admin_address = p2p_address if bool(args.lan_mode) else args.lan_bind_addr
-        admin_base_url = f"http://{ed2k_admin_address}:{ports['ed2k_admin']}"
         for index in range(args.extra_emulebb_clients):
             identity = extra_emulebb_identity(index)
             extra_emulebb_clients.append(
@@ -1892,8 +1891,6 @@ def main(argv: list[str] | None = None) -> int:
                     "udp_port": ports[f"extra_emulebb_{index}_udp"],
                     "rest_port": ports[f"extra_emulebb_{index}_rest"],
                     "base_url": f"http://{args.lan_bind_addr}:{ports[f'extra_emulebb_{index}_rest']}",
-                    "p2p_address": p2p_address,
-                    "server_port": ports["ed2k_tcp"],
                 }
             )
         report["client_inventory"] = {
@@ -1944,6 +1941,10 @@ def main(argv: list[str] | None = None) -> int:
             server_udp=protocol_case.server_udp,
         )
         server_process = ed2k_server.process
+        admin_base_url = ed2k_server.admin_base_url
+        for client in extra_emulebb_clients:
+            client["server_address"] = ed2k_server.ed2k_host
+            client["server_port"] = ed2k_server.ed2k_port
         server_log_path = ed2k_server.log_path
         report["checks"]["server_build"] = ed2k_server.build
         report["checks"]["ed2k_server_health"] = ed2k_server.health
@@ -2067,7 +2068,10 @@ def main(argv: list[str] | None = None) -> int:
             Path(client2["config_dir"]),
             *(Path(str(client["config_dir"])) for client in extra_emulebb_clients),
         ):
-            dtt.write_server_met(config_dir / "server.met", address=p2p_address, port=ports["ed2k_tcp"], name="emulebb-local-godzilla")
+            dtt.write_server_met(
+                config_dir / "server.met", address=ed2k_server.ed2k_host,
+                port=ed2k_server.ed2k_port, name="emulebb-local-godzilla",
+            )
 
         current_phase = "launch_extra_emulebb_sources"
         report["checks"]["extra_emulebb_sources"] = {}
@@ -2081,8 +2085,8 @@ def main(argv: list[str] | None = None) -> int:
                 "server_connect": dtt.add_and_connect_server(
                     str(client["base_url"]),
                     args.api_key,
-                    address=p2p_address,
-                    port=ports["ed2k_tcp"],
+                    address=ed2k_server.ed2k_host,
+                    port=ed2k_server.ed2k_port,
                     timeout_seconds=args.server_connect_timeout_seconds,
                 ),
             }
@@ -2113,8 +2117,8 @@ def main(argv: list[str] | None = None) -> int:
         report["checks"]["mfc_peer_server_connect"] = dtt.add_and_connect_server(
             client2_base_url,
             args.api_key,
-            address=p2p_address,
-            port=ports["ed2k_tcp"],
+            address=ed2k_server.ed2k_host,
+            port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
         )
 
@@ -2126,8 +2130,8 @@ def main(argv: list[str] | None = None) -> int:
         report["checks"]["emulebb_server_connect"] = dtt.add_and_connect_server(
             base_url,
             args.api_key,
-            address=p2p_address,
-            port=ports["ed2k_tcp"],
+            address=ed2k_server.ed2k_host,
+            port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
         )
         diagnostics = report.get("diagnostics")
@@ -2172,8 +2176,8 @@ def main(argv: list[str] | None = None) -> int:
                 base_url=base_url,
                 admin_base_url=admin_base_url,
                 api_key=args.api_key,
-                p2p_address=p2p_address,
-                ed2k_port=ports["ed2k_tcp"],
+                server_address=ed2k_server.ed2k_host,
+                ed2k_port=ed2k_server.ed2k_port,
                 timeout_seconds=args.server_connect_timeout_seconds,
                 visible_ui=args.visible_ui,
             )
@@ -2222,8 +2226,8 @@ def main(argv: list[str] | None = None) -> int:
             base_url=client2_base_url,
             admin_base_url=admin_base_url,
             api_key=args.api_key,
-            p2p_address=p2p_address,
-            ed2k_port=ports["ed2k_tcp"],
+            server_address=ed2k_server.ed2k_host,
+            ed2k_port=ed2k_server.ed2k_port,
             timeout_seconds=args.server_connect_timeout_seconds,
             visible_ui=args.visible_ui,
         )
@@ -2340,8 +2344,8 @@ def main(argv: list[str] | None = None) -> int:
             base_url=base_url,
             admin_base_url=admin_base_url,
             api_key=args.api_key,
-            p2p_address=p2p_address,
-            ed2k_port=ports["ed2k_tcp"],
+            server_address=ed2k_server.ed2k_host,
+            ed2k_port=ed2k_server.ed2k_port,
             procdump_path=procdump_path if args.crash_monitor else None,
             procdump_dump_dir=procdump_crash_dump_dir,
             procdump_process=procdump_crash_monitor_process,
@@ -2403,8 +2407,8 @@ def main(argv: list[str] | None = None) -> int:
             extra_emulebb_clients=extra_emulebb_clients,
             admin_base_url=admin_base_url,
             api_key=args.api_key,
-            p2p_address=p2p_address,
-            ed2k_port=ports["ed2k_tcp"],
+            server_address=ed2k_server.ed2k_host,
+            ed2k_port=ed2k_server.ed2k_port,
             primary_base_url=base_url,
             primary_source_links=emulebb_links,
         )

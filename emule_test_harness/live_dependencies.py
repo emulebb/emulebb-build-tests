@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import ssl
+import stat
+import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -80,10 +82,30 @@ class PortableDependency:
         }
 
 
-def default_dependency_cache_root(workspace_root: Path) -> Path:
-    """Returns the output-root cache used by reusable live dependencies."""
+def _cache_path(root: Path, path: Path) -> Path:
+    """Keep cache reads, writes and removals on direct, independently owned paths."""
+    if not path.is_relative_to(root) or ".." in path.parts:
+        raise ValueError(f"Path outside the dependency cache: {path}")
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or (not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
+            raise ValueError(f"Redirected or shared dependency cache path: {current}")
+    return path
 
-    return get_workspace_output_root() / "cache" / DEFAULT_CACHE_DIRNAME
+
+def dependency_cache_root(requested: Path | None = None) -> Path:
+    """An explicit argument may confirm the managed location, never relocate it."""
+    output = get_workspace_output_root()
+    root = output / "cache" / DEFAULT_CACHE_DIRNAME
+    if requested is not None and requested != root:
+        raise ValueError("--dependency-cache-root must match EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache")
+    return _cache_path(output, root)
 
 
 def sha256_file(path: Path) -> str:
@@ -180,21 +202,39 @@ def download_file(url: str, destination: Path, *, opener=urllib.request.urlopen)
     """Downloads one dependency archive to a temporary file and promotes it atomically."""
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    handle = tempfile.NamedTemporaryFile(dir=destination.parent, delete=False)
+    temporary = Path(handle.name)
     try:
-        with open_https_url(url, timeout=180, opener=opener) as response, temporary.open("wb") as handle:
+        with handle, open_https_url(url, timeout=180, opener=opener) as response:
             shutil.copyfileobj(response, handle)
         # Promote only a completed archive so cache-only follow-up runs never
         # observe a partially downloaded ZIP after interruption or timeout.
         temporary.replace(destination)
-    except Exception:
+    finally:
         temporary.unlink(missing_ok=True)
-        raise
 
 
 def _cache_key(name: str, version: str) -> str:
     safe_version = re.sub(r"[^A-Za-z0-9._-]+", "_", version)
     return f"{name}-{safe_version}"
+
+
+def _refresh_cache(directory: Path, archive: Path, metadata: dict) -> None:
+    """Only retire a recorded release whose contents still belong to its archive."""
+    if (metadata.get("archive_path") != str(archive) or not archive.is_file()
+            or metadata.get("archive_sha256") != sha256_file(archive)):
+        raise ValueError("Cannot refresh a dependency cache without its matching archive receipt")
+    with zipfile.ZipFile(archive) as source:
+        expected = {directory / "extract" / member for member in source.namelist()} | {archive}
+    expected.update(parent for path in list(expected) for parent in path.parents if parent.is_relative_to(directory))
+    pending = [directory]
+    while pending:
+        for child in pending.pop().iterdir():
+            if child not in expected:
+                raise ValueError(f"Unknown dependency cache entry: {child}")
+            if _cache_path(directory, child).is_dir():
+                pending.append(child)
+    shutil.rmtree(directory)
 
 
 def resolve_portable_dependency(
@@ -218,7 +258,7 @@ def resolve_portable_dependency(
     if manifest is None:
         raise ValueError(f"unknown portable dependency: {name}")
 
-    root = (cache_root or default_dependency_cache_root(workspace_root)).resolve()
+    root = dependency_cache_root(cache_root)
     if override_exe:
         exe_path = Path(override_exe).resolve()
         if not exe_path.is_file():
@@ -230,10 +270,10 @@ def resolve_portable_dependency(
 
     requested_tag = manifest["tag"] if channel == "pinned" else "latest"
     metadata_root = root / name
-    metadata_path = metadata_root / "resolved.json"
-    if metadata_path.is_file() and not refresh:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        exe_path = Path(str(metadata.get("exe_path") or ""))
+    metadata_path = _cache_path(root, metadata_root / "resolved.json")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.is_file() else {}
+    if metadata and not refresh:
+        exe_path = _cache_path(root, Path(str(metadata.get("exe_path") or "")))
         if exe_path.is_file():
             return PortableDependency(
                 name=name,
@@ -254,12 +294,14 @@ def resolve_portable_dependency(
     version = str(release.get("tag_name") or requested_tag)
     asset = select_release_asset(release, manifest["asset_pattern"])
     asset_name = str(asset.get("name") or f"{name}.zip")
+    if re.fullmatch(r"[A-Za-z0-9_+.-]+", asset_name) is None:
+        raise ValueError("Expected a dependency archive filename without directories")
     asset_url = str(asset["browser_download_url"])
     cache_dir = root / _cache_key(name, version)
-    archive_path = cache_dir / "archive" / asset_name
-    extract_root = cache_dir / "extract"
+    archive_path = _cache_path(root, cache_dir / "archive" / asset_name)
+    extract_root = _cache_path(root, cache_dir / "extract")
     if refresh and cache_dir.exists():
-        shutil.rmtree(cache_dir)
+        _refresh_cache(cache_dir, archive_path, metadata)
     if not archive_path.is_file():
         download_file(asset_url, archive_path, opener=opener)
     if not extract_root.exists():
@@ -267,6 +309,7 @@ def resolve_portable_dependency(
     exe_path = find_executable(extract_root, manifest["exe_name"])
     if exe_path is None:
         raise DependencyUnavailableError(f"{name} archive did not contain {manifest['exe_name']}")
+    _cache_path(root, exe_path)
     archive_sha256 = sha256_file(archive_path)
     metadata = {
         "name": name,

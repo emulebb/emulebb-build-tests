@@ -119,6 +119,37 @@ def test_container_delivery_reads_only_the_recorded_path():
                      ("exec", "rust", "sha256sum", "--", path)]
 
 
+def test_live_digest_requires_a_real_container_hash_and_the_right_size():
+    from types import SimpleNamespace
+
+    def docker(*args, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="123\n" if "stat" in args else "truncated  file.pdf")
+
+    assert vpn_transfer_completion.container_delivery_digest(docker, "rust", "file.pdf", 123) is None
+    assert vpn_transfer_completion.container_delivery_digest(docker, "rust", "file.pdf", 124) is None
+
+
+
+def test_delivery_timeout_measures_checkpoint_inactivity(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [0]
+    monkeypatch.setattr(vpn_transfer_completion, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+    ))
+    progress = iter([0.0, 0.1, 0.3, 0.2, 0.3])
+
+    def read(_job_id):
+        return completed_row() | {"state": "active", "progress": next(progress)}
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        vpn_transfer_completion.wait_for_delivery(
+            row=transfer_row(), create_download=lambda _: completed_row(),
+            read_download=read, timeout_seconds=11,
+        )
+    assert clock[0] == 21
+
+
 def test_missing_recorded_output_does_not_search_for_another_copy():
     from types import SimpleNamespace
     calls = []

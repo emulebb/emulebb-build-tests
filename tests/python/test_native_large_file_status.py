@@ -18,6 +18,62 @@ SMALL_REQUEST = SMALL_HASH + struct.pack("<I", 4_290_048_000)
 LARGE_REQUEST = LARGE_HASH + struct.pack("<IQ", 0, 4_290_048_001)
 
 
+@pytest.mark.parametrize("modern", [False, True])
+@pytest.mark.parametrize("result", ["hashset", "noFile", "silent", "closed"])
+def test_hashset_observation_requires_a_positive_status_barrier(modern, result):
+    size = probe.PART_SIZE
+    parts = bytes(range(32))
+    digest = _md4_digest(parts)
+    left, right = socket.socketpair()
+    peer = wire.Ed2kWireClient("127.0.0.1", 1, peer_protocol=True)
+    peer._socket = left
+    with left, right:
+        left.settimeout(2)
+        right.settimeout(2)
+        if result == "hashset":
+            body = digest + struct.pack("<H", 2) + parts
+            if modern:
+                body = b"\x07" + digest + struct.pack("<Q", size) + bytes(20) + b"\x01" + body
+                right.sendall(bytes([wire.PROTO_EMULE]) + wire.encode_frame(0xB2, body)[1:])
+            else:
+                right.sendall(wire.encode_frame(0x52, body))
+        if result == "noFile":
+            right.sendall(wire.encode_frame(probe.NOFILE, digest))
+        if result == "closed":
+            right.shutdown(socket.SHUT_WR)
+        else:
+            right.sendall(wire.encode_frame(probe.FILESTATUS, digest + bytes(2)))
+        outcome = probe._observe_hashset_request(
+            peer, digest=digest, size=size, modern=modern, case="known",
+        )
+        assert outcome["response"] == result
+        assert outcome["usable"] is (result != "closed")
+        assert outcome.get("count") == (2 if result == "hashset" else None)
+        request = right.recv(1)
+        assert request == bytes([wire.PROTO_EMULE if modern else wire.PROTO_EDONKEY])
+
+
+def test_incomplete_hashset_frame_does_not_count_as_peer_close():
+    left, right = socket.socketpair()
+    peer = wire.Ed2kWireClient("127.0.0.1", 1, peer_protocol=True)
+    peer._socket = left
+    with left, right:
+        right.sendall(wire.encode_frame(0x52, SMALL_HASH)[:10])
+        right.shutdown(socket.SHUT_WR)
+        with pytest.raises(wire.Ed2kWireError, match="outstanding"):
+            probe._observe_hashset_request(
+                peer, digest=SMALL_HASH, size=probe.PART_SIZE, modern=False, case="known",
+            )
+
+
+def test_hashset_count_and_identity_are_checked_before_accepting_status():
+    body = SMALL_HASH + struct.pack("<H", 2) + bytes(32)
+    for data in (body, body[:-1], LARGE_HASH + body[16:]):
+        frame = wire.Ed2kFrame(wire.PROTO_EDONKEY, 0x52, data)
+        with pytest.raises(ValueError):
+            probe._validate_hashset_answer(frame, digest=SMALL_HASH, size=probe.PART_SIZE, modern=False)
+
+
 def test_seed_offer_partials_writes_only_the_first_part_with_valid_native_metadata(tmp_path):
     receipts = probe.seed_offer_partials(tmp_path)
     assert sorted(path.name for path in tmp_path.iterdir()) == [

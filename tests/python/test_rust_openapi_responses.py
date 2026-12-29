@@ -196,6 +196,16 @@ def test_download_delivery_requires_distinct_exact_and_display_path_fields(field
             validate_openapi_schema_component_payload("DownloadDelivery", payload)
 
 
+@pytest.mark.parametrize("rating", [0, 1, 5, -1, 6, 255])
+def test_download_comment_distinguishes_no_vote_and_valid_votes(rating):
+    payload = {"source": "peer", "comment": "note", "rating": rating}
+    if 0 <= rating <= 5:
+        validate_openapi_schema_component_payload("DownloadComment", payload)
+    else:
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema_component_payload("DownloadComment", payload)
+
+
 @pytest.mark.parametrize("component", ["DownloadSummary", "Download"])
 def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
     document = load_openapi_document()
@@ -206,17 +216,37 @@ def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
                "observedSourceCounts": None,
                "createdAt": 1, "updatedAt": 1, "completedAt": None}
     if component == "Download":
-        payload.update(payloadVerified=False, delivery=None, failure=None)
+        payload.update(payloadVerified=False, delivery=None, failure=None, deliveryRetry=None,
+                       waitingDetail={"code": "awaiting-sources", "nextEligibleAt": None})
         with pytest.raises(jsonschema.ValidationError):
             validate_openapi_schema(document, schema, payload)
         payload["delivery"] = {"path": None, "displayPath": None, "state": "pending", "ownership": "none"}
-    for reason in ("network", "sources", "resources"):
+    for reason, code, retry_at in (
+        ("network", "network-unavailable", None), ("sources", "awaiting-sources", None),
+        ("resources", "scheduler-capacity", None), ("resources", "storage-unavailable", None),
+        ("resources", "storage-unavailable", 1_800_000_000),
+    ):
         payload["waitingReason"] = reason
+        if component == "Download":
+            payload["waitingDetail"] = {"code": code, "nextEligibleAt": retry_at}
         validate_openapi_schema(document, schema, payload)
+    if component == "Download":
+        for invalid in (
+            None, {"code": "other", "nextEligibleAt": None}, {"code": "awaiting-sources", "nextEligibleAt": None},
+            {"code": "scheduler-capacity", "nextEligibleAt": 1}, {"code": "storage-unavailable"},
+            {"code": "storage-unavailable", "nextEligibleAt": -1},
+            {"code": "storage-unavailable", "nextEligibleAt": 1, "path": "private"},
+        ):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, schema, {**payload, "waitingDetail": invalid})
     for reason in (None, "unknown"):
         payload["waitingReason"] = reason
         with pytest.raises(jsonschema.ValidationError):
             validate_openapi_schema(document, schema, payload)
+    if component == "Download":
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**payload, "state": "stopped", "waitingReason": None})
+        payload["waitingDetail"] = None
     for state in document["components"]["schemas"]["DownloadState"]["enum"]:
         if state == "queued":
             continue

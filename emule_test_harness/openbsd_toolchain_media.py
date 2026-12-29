@@ -220,7 +220,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         root = get_workspace_output_root().resolve(strict=True)
-        volume = configured_volume(required=True)
+        volume = configured_volume(required=True, workload="openbsd")
         output, receipt = args.output.resolve(), args.receipt.resolve()
         if (not output.is_relative_to(volume) or not receipt.is_relative_to(root)
                 or output.exists() or receipt.exists() or output == receipt):

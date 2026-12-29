@@ -20,6 +20,10 @@ MAX_CONSOLE_BYTES = 64 * 1024**2
 MAX_CHUNKS = 10_000
 FREEBSD_NATIVE_TARGET = "freebsd-arm64-native"
 FREEBSD_NATIVE_TARGETS = {FREEBSD_NATIVE_TARGET: ("arm64", "aarch64"), "freebsd-x64-native": ("x64", "amd64")}
+FREEBSD_GUEST_STAGES = (
+    b"integrity", b"disks", b"materialize", b"toolchain", b"package", b"network", b"transfer",
+    b"upgrade", b"remove", b"return", b"receipt", b"drain", b"complete",
+)
 FREEBSD_UPGRADE_BASELINE_SOURCE = "808e0c0191e73ca32bcb9abedbdd37c747152968"
 FREEBSD_UPGRADE_BASELINE_VERSION = "0.1.0-beta.2.nightly.20261210.g808e0c01"
 # A new OSC can interrupt the previous one on the guest console. Stop at its
@@ -140,8 +144,7 @@ def _terminal_marker(console: bytes, marker: bytes, prefix: bytes = b"") -> int 
 
 def _freebsd_native_progress(console: bytes, marker: bytes) -> str | None:
     """Expose only the last allowlisted phase in an ordered native replay."""
-    phases = (b"cidata", b"integrity", b"disks", b"materialize", b"toolchain", b"package",
-              b"network", b"transfer", b"upgrade", b"remove", b"return", b"complete")
+    phases = (b"cidata", *FREEBSD_GUEST_STAGES)
     previous = -1
     for match in re.finditer(rb"^" + marker + rb"PROGRESS ([a-z]{1,16})\r?$", console, re.M):
         phase = match[1]
@@ -197,10 +200,7 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
                 if milestone is not None:
                     details["guestTransferMilestone"] = milestone
         stage = re.findall(rb"^" + marker + rb"STAGE ([a-z]+)\r?$", clean, re.M)
-        if len(stage) == 1 and stage[0] in {
-            b"integrity", b"disks", b"materialize", b"toolchain", b"package", b"network", b"transfer",
-            b"upgrade", b"remove", b"return", b"complete",
-        }:
+        if len(stage) == 1 and stage[0] in FREEBSD_GUEST_STAGES:
             details["guestStage"] = stage[0].decode("ascii")
             if stage[0] == b"upgrade":
                 steps = re.findall(rb"^" + marker + rb"UPGRADE_STEP ([a-z-]{1,24})\r?$", clean, re.M)

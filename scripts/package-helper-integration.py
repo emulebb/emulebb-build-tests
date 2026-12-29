@@ -99,7 +99,7 @@ def write_arr_config(data_dir: Path, *, port: int, api_key: str, instance_name: 
         "\n".join(
             [
                 "<Config>",
-                f"  <LogLevel>info</LogLevel>",
+                "  <LogLevel>info</LogLevel>",
                 f"  <Port>{port}</Port>",
                 "  <UrlBase></UrlBase>",
                 f"  <BindAddress>{lan_bind_addr}</BindAddress>",
@@ -194,7 +194,7 @@ def helper_scripts_root(build_repo_root: Path) -> Path:
 
 
 def resolve_arr_dependencies(args: argparse.Namespace, paths) -> dict[str, live_dependencies.PortableDependency]:
-    cache_root = Path(args.dependency_cache_root).resolve() if args.dependency_cache_root else None
+    cache_root = Path(args.dependency_cache_root) if args.dependency_cache_root is not None else None
     overrides = {
         "prowlarr": args.prowlarr_exe,
         "radarr": args.radarr_exe,
@@ -416,7 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ready-timeout-seconds", type=float, default=120.0)
     parser.add_argument("--dependency-mode", choices=live_dependencies.DEPENDENCY_MODES, default="cache-only")
     parser.add_argument("--dependency-channel", choices=live_dependencies.DEPENDENCY_CHANNELS, default="pinned")
-    parser.add_argument("--dependency-cache-root")
+    parser.add_argument("--dependency-cache-root", help="Confirm EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache")
     parser.add_argument("--refresh-dependencies", action="store_true")
     parser.add_argument("--prowlarr-exe")
     parser.add_argument("--radarr-exe")

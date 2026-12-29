@@ -1,8 +1,39 @@
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from emule_test_harness import ed2k_server_state_campaign as campaign
+
+
+@pytest.mark.unit
+def test_default_campaign_uses_builder_and_records_launched_archive(monkeypatch, tmp_path: Path) -> None:
+    exe = tmp_path / "bin" / "ed2k-server"
+    exe.parent.mkdir()
+    exe.write_bytes(b"upstream server")
+    source = {"sourceRevision": "1" * 40, "sha256": campaign.sha256_file(exe)}
+    monkeypatch.setattr(campaign, "get_required_emule_workspace_root", lambda: tmp_path / "root")
+    monkeypatch.setattr(campaign, "get_workspace_output_root", lambda: tmp_path / "output")
+    monkeypatch.setattr(campaign, "choose_server_ports", lambda: (40001, 40002))
+    monkeypatch.setattr(campaign, "git_revision", lambda _tests: "2" * 40)
+    monkeypatch.setattr(campaign, "execute_state_machine", lambda **_kwargs: {})
+    monkeypatch.setattr(campaign.ed2k_server, "stop_process", lambda _: None)
+
+    def launch(**kwargs):
+        assert kwargs["workspace_root"] == tmp_path / "root" / "workspaces" / "workspace"
+        assert kwargs["repo_override"] is None and kwargs["exe_override"] is None
+        return SimpleNamespace(
+            server_exe=exe, build={"source_build": source}, health={},
+            ed2k_host="127.0.0.1", ed2k_port=40001, process=SimpleNamespace(poll=lambda: 0),
+        )
+
+    monkeypatch.setattr(campaign.ed2k_server, "launch_ed2k_server", launch)
+    report, _ = campaign.run_campaign(campaign.parse_args([]))
+    assert report["serverUpstreamRevision"] == source["sourceRevision"]
+    assert report["serverExecutableSha256"] == source["sha256"]
+    assert "serverForkRevision" not in report
 
 
 @pytest.mark.unit
@@ -91,3 +122,66 @@ def test_state_machine_failure_keeps_partial_transcript(
         {"direction": "connect"},
         {"direction": "send", "opcode": "login"},
     ]
+
+
+@pytest.mark.unit
+def test_login_comparison_is_explicit_and_structured_records_are_bounded():
+    assert not campaign.parse_args([]).login_preferences
+    assert campaign.parse_args(["--login-preferences"]).login_preferences
+    report = {}
+    campaign._preference_records('build progress\nLOGIN_CONTROLS={}\nLOGIN_TRIAL={"marker": 1}\n', report)
+    assert report == {"controls": {}, "trials": [{"marker": 1}]}
+    with pytest.raises(RuntimeError, match="Multiple login controls"):
+        campaign._preference_records("LOGIN_CONTROLS={}\nLOGIN_CONTROLS={}\n", {})
+    with pytest.raises(RuntimeError, match="extra login trial"):
+        campaign._preference_records("LOGIN_TRIAL={}\n" * 11, {})
+
+
+@pytest.mark.unit
+def test_login_comparison_retires_owned_aliases_and_preserves_failed_trial(monkeypatch):
+    from emule_test_harness import lan_ip_pool
+
+    class Aliases:
+        released = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.released = True
+
+        def acquire(self, count, *, probe_lan):
+            assert count == 2 and not probe_lan
+            return ["192.0.2.241", "192.0.2.242"]
+
+    aliases = Aliases()
+    monkeypatch.setattr(lan_ip_pool, "LanIpPool", lambda *_args, **_kwargs: aliases)
+    monkeypatch.setattr(campaign, "_preference_command", lambda _: (["builder"], {"builder": Path("builder")}))
+    monkeypatch.setattr(campaign, "_clean_revision", lambda _: "3" * 40)
+    monkeypatch.setattr(campaign.ed2k_server, "resolve_managed_server_windows_route", lambda: ("10.0.0.2", "10.0.0.1"))
+
+    def run(command, **kwargs):
+        assert command == ["builder"]
+        plan = campaign.json.loads(kwargs["env"]["EMULEBB_TEST_LOGIN_WITNESS"])
+        assert plan["server"] == "10.0.0.2:24567"
+        assert plan["observer"] != plan["subject"]
+        return SimpleNamespace(returncode=1, stdout='LOGIN_TRIAL={"marker":1}\n')
+
+    monkeypatch.setattr(campaign.subprocess, "run", run)
+    with pytest.raises(campaign.StateCampaignFailure, match="Managed Rust login witness") as failure:
+        campaign.execute_login_preferences("10.0.0.2", 24567)
+    assert aliases.released
+    assert failure.value.evidence["trials"] == [{"marker": 1}]
+    assert failure.value.evidence["catalogClaims"] == []
+
+
+@pytest.mark.unit
+def test_login_comparison_rejects_invalid_bridge_before_leasing_addresses(monkeypatch):
+    from emule_test_harness import lan_ip_pool
+
+    monkeypatch.setattr(lan_ip_pool, "LanIpPool", lambda *_args, **_kwargs: pytest.fail("unexpected lease"))
+    monkeypatch.setattr(campaign, "_preference_command", lambda _: (["builder"], {}))
+    monkeypatch.setattr(campaign.ed2k_server, "resolve_managed_server_windows_route",
+                        lambda: ("10.0.0.2", "192.0.2.1"))
+    with pytest.raises(campaign.StateCampaignFailure, match="private fixture route"):
+        campaign.execute_login_preferences("10.0.0.2", 24567)

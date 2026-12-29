@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from dataclasses import dataclass
@@ -54,6 +53,7 @@ from emule_test_harness import rust_ed2k  # noqa: E402
 from emule_test_harness import soak_build_refresh  # noqa: E402
 from emule_test_harness.paths import get_workspace_output_root  # noqa: E402
 from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_manifest_repo  # noqa: E402
+from emule_test_harness.workspace_layout import resolve_selected_workspace_repo  # noqa: E402
 from emule_test_harness.script_modules import load_script_module  # noqa: E402
 from emule_test_harness.rust_local_ed2k import download_detail, require_download_id  # noqa: E402
 
@@ -71,7 +71,6 @@ QUEUED_SOURCE_REASK_PATH = "/api/v1/diagnostics/protocol-controls/queued-source-
 QUEUE_PRESSURE_PATH = "/api/v1/diagnostics/protocol-fixtures/client-udp-queue-pressure"
 MFC_SHARED_FILES_PATH = "/api/v1/shared-files?offset=0&limit=100"
 MFC_SHARED_RELOAD_PATH = "/api/v1/shared-files/operations/reload"
-RUST_SHARED_RELOAD_PATH = "/api/v1/library/scan"
 STOCK_CLIENT_UDP_RECORD_ID = "stock.client-udp.corpus"
 PROTOCOL_CATALOG_PATH = REPO_ROOT / "manifests" / "protocol-parity-catalog.json"
 CLIENT_EMULEBB = CLIENT_IDENTITIES["emulebb"]
@@ -103,7 +102,7 @@ SCENARIO_CAMPAIGN_SCHEMAS = {
     "clear": "emulebb-build-tests.client-udp-clear-campaign.v1",
     "encrypted": "emulebb-build-tests.client-udp-encrypted-campaign.v1",
     "queue-full": "emulebb-build-tests.client-udp-queue-full-campaign.v1",
-    "file-not-found": ("emulebb-build-tests.client-udp-file-not-found-campaign.v1"),
+    "file-not-found": udp_evidence.FILE_NOT_FOUND_CAMPAIGN_SCHEMA,
 }
 SCENARIO_REPLY_OPCODES = {
     "v1": udp_evidence.OP_REASKACK,
@@ -424,21 +423,85 @@ def find_upload_waiter(
         if str(row.get("address") or "").casefold() == requester_host.casefold()
         and row.get("port") == requester_port
         and str(row.get("requestedFileHash") or "").casefold() == normalized_hash
-        and row.get("waitingQueue") is True
-        and isinstance(row.get("id"), str)
-        and bool(str(row["id"]).strip())
+        # MFC exposes a membership flag. The paginated Rust endpoint
+        # uses the transfer state and never emits that MFC field.
+        and (
+            row["waitingQueue"] is True
+            if "waitingQueue" in row else row.get("uploadState") == "queued"
+        )
     ]
     if len(matches) > 1:
         raise RuntimeError("multiple exact upload waiters matched the requester")
     if not matches:
         return None
     waiter = matches[0]
+    # Preserve the evidence contract while using the responder's own REST key.
+    # A malformed matching row must never be accepted as proof of absence.
+    client_id = waiter.get("clientId" if "waitingQueue" in waiter else "id")
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise RuntimeError("matching upload waiter identity is missing")
     return {
-        "id": waiter["id"],
+        "clientId": client_id,
         "address": requester_host,
         "requestedFileHash": normalized_hash,
         "waitingQueue": True,
     }
+
+
+def reask_pages(base_url: str, api_key: str, path: str, *, deadline: float):
+    """Stream the Rust cursor or MFC queue offset pages before proving absence."""
+    offset = 0
+    cursor = None
+    while True:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("reask collection traversal did not finish")
+        query = "?limit=200"
+        if cursor is not None:
+            query += "&cursor=" + quote(cursor, safe="")
+        elif offset:
+            query += f"&offset={offset}"
+        page = cc.request_json(base_url, "GET", path + query, api_key, include_meta=True)
+        data = page.get("data")
+        if isinstance(data, dict) and path == "/api/v1/upload-queue" and cursor is None:
+            rows = data.get("items")
+            total = data.get("total")
+            if (data.get("offset") != offset or type(total) is not int or total < 0
+                    or not isinstance(rows, list) or len(rows) > 200
+                    or not all(isinstance(row, dict) for row in rows)):
+                raise RuntimeError("invalid MFC upload queue page")
+            yield rows
+            offset += len(rows)
+            if offset >= total:
+                return
+            if not rows:
+                raise RuntimeError("upload queue offset did not advance")
+            continue
+        meta = page.get("meta")
+        if (offset or not isinstance(data, list) or len(data) > 200
+                or not all(isinstance(row, dict) for row in data)
+                or not isinstance(meta, dict) or "nextCursor" not in meta):
+            raise RuntimeError("Rust reask evidence requires a cursor page")
+        yield data
+        more, next_cursor = meta.get("hasMore"), meta["nextCursor"]
+        if more is False and next_cursor is None:
+            return
+        if (more is not True or not data or not isinstance(next_cursor, str)
+                or not 0 < len(next_cursor) <= 512 or next_cursor == cursor):
+            raise RuntimeError("Rust reask evidence cursor did not advance")
+        cursor = next_cursor
+
+
+def read_upload_waiter(base_url: str, api_key: str, *, file_hash: str,
+                       requester_tcp_endpoint: str, deadline: float) -> dict[str, object] | None:
+    """Inspect the complete queue when the waiter is absent from the first page."""
+    for rows in reask_pages(base_url, api_key, "/api/v1/upload-queue", deadline=deadline):
+        waiter = find_upload_waiter(
+            rows, file_hash=file_hash, requester_tcp_endpoint=requester_tcp_endpoint,
+        )
+        if waiter is not None:
+            return waiter
+    return None
+
 
 
 def wait_for_upload_waiter(
@@ -451,16 +514,9 @@ def wait_for_upload_waiter(
 ) -> dict[str, object]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        payload = cc.request_json(
-            base_url,
-            "GET",
-            "/api/v1/upload-queue",
-            api_key,
-        )
-        waiter = find_upload_waiter(
-            payload,
-            file_hash=file_hash,
-            requester_tcp_endpoint=requester_tcp_endpoint,
+        waiter = read_upload_waiter(
+            base_url, api_key, file_hash=file_hash, requester_tcp_endpoint=requester_tcp_endpoint,
+            deadline=deadline,
         )
         if waiter is not None:
             return waiter
@@ -478,16 +534,9 @@ def wait_for_upload_waiter_absent(
 ) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        payload = cc.request_json(
-            base_url,
-            "GET",
-            "/api/v1/upload-queue",
-            api_key,
-        )
-        waiter = find_upload_waiter(
-            payload,
-            file_hash=file_hash,
-            requester_tcp_endpoint=requester_tcp_endpoint,
+        waiter = read_upload_waiter(
+            base_url, api_key, file_hash=file_hash, requester_tcp_endpoint=requester_tcp_endpoint,
+            deadline=deadline,
         )
         if waiter is None:
             return
@@ -504,7 +553,7 @@ def remove_upload_waiter(
     requester_tcp_endpoint: str,
     timeout: float,
 ) -> dict[str, object]:
-    client_id = str(waiter.get("id") or "")
+    client_id = str(waiter.get("clientId") or "")
     if not client_id:
         raise RuntimeError("upload waiter id is missing")
     response = dtt.retry_rest_request(
@@ -793,8 +842,8 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
     """Clean-build every campaign executable from clean, unchanged sources."""
 
     workspace_root = paths.workspace_root
-    build_repo = resolve_manifest_repo(workspace_root, "build")
-    rust_repo = resolve_manifest_repo(workspace_root, "emulebb_rust")
+    build_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-build")
+    rust_repo = resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust")
     server_repo = resolve_manifest_repo(workspace_root, "ed2k_server")
     runner_state = build_provenance.require_clean_git_source(
         REPO_ROOT,
@@ -817,12 +866,11 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
         build_repo=build_repo,
         source_repo=server_repo,
         label="ed2k-server dependency",
-        timeout_seconds=900.0,
     )
 
-    rust_exe = converged_live_wire.resolve_rust_diagnostics_exe(
-        get_workspace_output_root()
-    )
+    rust_exe, runtime = rust_client.resolve_diagnostics_executable(rust_repo, get_workspace_output_root())
+    if runtime and runtime["source"]["revision"] != rust_build["sourceRevision"]:
+        raise RuntimeError("The Rust diagnostics stage must match the campaign build")
     mfc_exe = paths.app_exe.resolve()
     server_exe = rust_ed2k.resolve_server_exe(None)
     for label, executable in (
@@ -836,14 +884,13 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
     server_receipt = rust_ed2k.verify_server_stage(
         server_exe, server_exe.parent.parent / "build-receipt.json",
     )
-    # WHY: Builder archives published sources, so the checkout used by the
-    # campaign's canonical build recorder may differ from the built revision.
+    # WHY: Builder archives the official tip independently of local HEAD. Keep the
+    # checkout's cleanliness evidence and use sourceBuild for the compiled revision.
     if (
-        server_receipt["schema"] != rust_ed2k.MANAGED_SERVER_BUILD_SCHEMA
-        or server_receipt["sourceRevision"] != server_build["sourceRevision"]
+        not rust_ed2k.is_current_server_source(server_receipt)
         or server_receipt["builderRevision"] != server_build["orchestratorRevision"]
     ):
-        raise RuntimeError("The managed ed2k-server receipt differs from the campaign source checkout. Sync and retry.")
+        raise RuntimeError("The ed2k-server receipt must identify the official upstream tip and campaign Builder.")
 
     return AuthoritativeBuilds(
         rust_repo=rust_repo,
@@ -858,6 +905,7 @@ def prepare_authoritative_builds(paths) -> AuthoritativeBuilds:
                 "path": str(rust_exe),
                 "sha256": dtt.file_sha256(rust_exe),
                 "build": rust_build,
+                **({"receipt": runtime["receipt"]} if runtime else {}),
             },
             "mfcDiagnostics": {
                 "path": str(mfc_exe),
@@ -885,7 +933,6 @@ def start_rust(
     used_ports,
     label,
     client_udp_version,
-    enable_reask,
     obfuscation_enabled,
     upload_limit_kibps=None,
     base_upload_slots=None,
@@ -914,7 +961,8 @@ def start_rust(
             'network.nickname': nickname,
             'network.p2p.udpPort': kad_port,
             'security.obfuscationEnabled': obfuscation_enabled,
-            'transfers.uploadLimitBytesPerSecond': (upload_limit_kibps) * 1024,
+            **({'transfers.uploadLimitBytesPerSecond': upload_limit_kibps * 1024}
+               if upload_limit_kibps is not None else {}),
             **({'transfers.upload.baseSlots': base_upload_slots} if base_upload_slots is not None else {}),
             **({'transfers.upload.elasticPercent': upload_slot_elastic_percent}
                if upload_slot_elastic_percent is not None else {}),
@@ -923,49 +971,18 @@ def start_rust(
         },
     )
     out_path = paths.source_artifacts_dir / f"rust-{label}.out"
-    executable = converged_live_wire.resolve_rust_diagnostics_exe(
-        get_workspace_output_root()
-    )
+    executable, _ = rust_client.resolve_diagnostics_executable(repo, get_workspace_output_root())
     packet_dir = paths.source_artifacts_dir / f"rust-{label}-packet-dump"
-    packet_dir.mkdir(parents=True, exist_ok=True)
-    previous_rust_log = os.environ.get("RUST_LOG")
-    previous_diagnostic_dir = os.environ.get("EMULEBB_RUST_LOG_DIR")
-    previous_udp_version = os.environ.get(DIAGNOSTIC_CLIENT_UDP_VERSION_ENV)
-    try:
-        os.environ["RUST_LOG"] = RUST_LOG
-        os.environ["EMULEBB_RUST_LOG_DIR"] = str(packet_dir)
-        os.environ[DIAGNOSTIC_CLIENT_UDP_VERSION_ENV] = str(selected_udp_version)
-        process = rust_client.start_rust_client_executable(
-            executable, profile, out_path
-        )
-    finally:
-        if previous_rust_log is None:
-            os.environ.pop("RUST_LOG", None)
-        else:
-            os.environ["RUST_LOG"] = previous_rust_log
-        if previous_diagnostic_dir is None:
-            os.environ.pop("EMULEBB_RUST_LOG_DIR", None)
-        else:
-            os.environ["EMULEBB_RUST_LOG_DIR"] = previous_diagnostic_dir
-        if previous_udp_version is None:
-            os.environ.pop(DIAGNOSTIC_CLIENT_UDP_VERSION_ENV, None)
-        else:
-            os.environ[DIAGNOSTIC_CLIENT_UDP_VERSION_ENV] = previous_udp_version
+    env = rust_client.local_packet_diagnostics_env(packet_dir)
+    env["RUST_LOG"] = RUST_LOG
+    env[DIAGNOSTIC_CLIENT_UDP_VERSION_ENV] = str(selected_udp_version)
+    process = rust_client.start_rust_client_executable(executable, profile, out_path, env=env)
     base_url = f"http://{lan_bind_addr}:{rest_port}"
     try:
         cc.wait_for_rust_rest(base_url, process, out_path, api_key, 60.0)
         if shared_dir is not None:
-            cc.request_json(
-                base_url,
-                "POST", "/api/v1/library/roots", api_key,
-                {"path": str(Path(shared_dir).resolve()), "watchEnabled": False},
-            )
-            cc.request_json(
-                base_url,
-                "POST",
-                "/api/v1/library/scan",
-                api_key,
-            )
+            cc.register_rust_shared_root(base_url, api_key, Path(shared_dir).resolve())
+            cc.request_rust_scan(base_url, api_key)
         cc.request_json(base_url, "POST", "/api/v1/servers/operations/connect", api_key)
         cc.wait_for_rust_ed2k_connected(base_url, api_key, 120.0)
     except Exception:
@@ -1058,7 +1075,7 @@ def reload_shared_catalog(
     *,
     reload_path: str,
 ) -> dict[str, object]:
-    """Invoke one client's production shared-catalog reload operation."""
+    """Invoke the MFC client's production shared-catalog reload operation."""
 
     response = dtt.retry_rest_request(
         base_url,
@@ -1176,11 +1193,7 @@ def withdraw_rust_shared_root(
         timeout=timeout,
     )
     library_roots = cc.rust_local_ed2k.clear_explicit_library_roots(base_url, api_key)
-    reload_response = reload_shared_catalog(
-        base_url,
-        api_key,
-        reload_path=RUST_SHARED_RELOAD_PATH,
-    )
+    reload_response = {"status": 202, "json": cc.request_rust_scan(base_url, api_key)}
     wait_for_rust_library_presence(
         base_url,
         api_key,
@@ -1229,9 +1242,9 @@ def find_transfer_source(
 
 def create_rust_download(base_url: str, api_key: str, link: str, file_hash: str) -> str:
     """Capture the exact Rust job while retaining protocol hash evidence separately."""
-    payload = cc.request_json(base_url, "POST", "/api/v1/downloads", api_key,
-                              {"source": {"type": "ed2k-link", "link": link}, "intent": "started"})
-    return require_download_id(_api_data(payload), expected_hash=file_hash)
+    result, _ = dtt.post_rust_download(base_url, api_key, link, intent="started")
+    payload = dtt.rest_smoke.require_json_object(result, 201)
+    return require_download_id(payload, expected_hash=file_hash)
 
 
 def wait_for_rust_source_absent(base_url: str, api_key: str, *, download_id: str,
@@ -1241,30 +1254,12 @@ def wait_for_rust_source_absent(base_url: str, api_key: str, *, download_id: str
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         download_detail(base_url, api_key, download_id, expected_hash=file_hash)
-        cursor = None
-        found = False
-        while True:
-            path = f"/api/v1/downloads/{download_id}/sources?limit=200"
-            if cursor is not None:
-                path += "&cursor=" + quote(cursor, safe="")
-            payload = cc.request_json(base_url, "GET", path, api_key)
-            if (not isinstance(payload, dict) or not isinstance(payload.get("data"), list)
-                    or not isinstance(payload.get("meta"), dict)):
-                raise RuntimeError("Rust source evidence requires a cursor page")
-            if find_transfer_source(payload, source_tcp_endpoint=source_tcp_endpoint,
+        path = f"/api/v1/downloads/{download_id}/sources"
+        for rows in reask_pages(base_url, api_key, path, deadline=deadline):
+            if find_transfer_source(rows, source_tcp_endpoint=source_tcp_endpoint,
                                     source_user_hash=source_user_hash) is not None:
-                found = True
                 break
-            meta = payload["meta"]
-            if meta.get("hasMore") is False:
-                break
-            next_cursor = meta.get("nextCursor")
-            if (meta.get("hasMore") is not True or not payload["data"]
-                    or not isinstance(next_cursor, str) or not 0 < len(next_cursor) <= 512
-                    or next_cursor == cursor):
-                raise RuntimeError("Rust source evidence cursor did not advance")
-            cursor = next_cursor
-        if not found:
+        else:
             return {"downloadId": download_id, "fileHash": file_hash,
                     "sourceTcpEndpoint": source_tcp_endpoint,
                     "sourceUserHash": source_user_hash, "verifiedAbsent": True}
@@ -1736,8 +1731,8 @@ def run_rust_requester_phase(
             args.server_publish_timeout_seconds,
         )
 
-        occupiers = [
-            start_rust(
+        for index in range(2):
+            occupier = start_rust(
                 repo=rust_repo,
                 paths=paths,
                 lan_bind_addr=args.lan_bind_addr,
@@ -1747,12 +1742,10 @@ def run_rust_requester_phase(
                 used_ports=used_ports,
                 label=f"{scenario}-occupier-{index + 1}",
                 client_udp_version=client_udp_version,
-                enable_reask=False,
                 obfuscation_enabled=obfuscation_enabled,
             )
-            for index in range(2)
-        ]
-        rust_clients.extend(occupiers)
+            rust_clients.append(occupier)
+        occupiers = tuple(rust_clients)
         requester = start_rust(
             repo=rust_repo,
             paths=paths,
@@ -1763,7 +1756,6 @@ def run_rust_requester_phase(
             used_ports=used_ports,
             label=f"{scenario}-rust-requester",
             client_udp_version=client_udp_version,
-            enable_reask=True,
             obfuscation_enabled=obfuscation_enabled,
         )
         rust_clients.append(requester)
@@ -1976,7 +1968,6 @@ def run_mfc_requester_phase(
             used_ports=used_ports,
             label=f"{scenario}-rust-responder",
             client_udp_version=client_udp_version,
-            enable_reask=True,
             obfuscation_enabled=obfuscation_enabled,
             upload_limit_kibps=4,
             base_upload_slots=1,
@@ -2014,7 +2005,6 @@ def run_mfc_requester_phase(
             used_ports=used_ports,
             label=f"{scenario}-responder-occupier",
             client_udp_version=client_udp_version,
-            enable_reask=False,
             obfuscation_enabled=obfuscation_enabled,
         )
         occupier_high_id_client = wait_for_server_high_id_client(
@@ -2250,7 +2240,7 @@ def main(argv: list[str] | None = None) -> int:
             high_id_pool,
             high_id_address,
             _windows_route_address,
-        ) = dtt.provision_relayed_reask_high_id_address()
+        ) = dtt.provision_windows_high_id_address()
         peer_ips = high_id_pool.acquire(3)
         ports = dtt.choose_distinct_ports(args.lan_bind_addr)
         used_ports = set(ports.values())

@@ -3,10 +3,15 @@
 import json
 from pathlib import Path
 import re
+import shutil
+
+from .rust_shared_library_storage import _windows_volume_identity
 
 
 INVENTORY = Path("workspaces/.local/vm-lab/vm-io-volumes.local.json")
 SCHEMA = "emulebb.vm-io-volume-inventory/2"
+BSD_MEDIA = Path("emulebb-lab/media/bsd")
+BSD_BASES = Path("emulebb-lab/bases/bsd")
 
 
 def load_inventory(workspace: Path) -> dict:
@@ -26,8 +31,28 @@ def load_inventory(workspace: Path) -> dict:
 def workload_volume(workspace: Path, inventory: dict, workload: str) -> tuple[str, Path]:
     """Resolve the single registered volume assigned to a workload."""
     assignments = inventory.get("workloads")
-    volumes = inventory.get("volumes")
     volume_id = assignments.get(workload) if isinstance(assignments, dict) else None
+    return _registered_volume(workspace, inventory, volume_id, workload)
+
+
+def default_volume(workspace: Path, inventory: dict, inherited: Path) -> Path:
+    """Check the default disk without borrowing an unrelated workload assignment."""
+    volumes = inventory.get("volumes")
+    if not isinstance(volumes, dict):
+        raise ValueError("Register the default mechanical volume in the VM lab inventory")
+    matches = [key for key, row in volumes.items() if isinstance(row, dict)
+               and isinstance(row.get("root"), str) and Path(row["root"]) == inherited]
+    if len(matches) != 1:
+        raise ValueError("Select exactly one registered default mechanical volume")
+    if "storage" in inventory:
+        default = inventory["storage"].get("environment", {}).get("EMULEBB_MECHANICAL_VOLUME_ROOT")
+        if not default or Path(default) != inherited:
+            raise ValueError("The inherited mechanical volume disagrees with the registered default")
+    return _registered_volume(workspace, inventory, matches[0], "default mechanical volume")[1]
+
+
+def _registered_volume(workspace: Path, inventory: dict, volume_id: str | None, workload: str) -> tuple[str, Path]:
+    volumes = inventory.get("volumes")
     row = volumes.get(volume_id) if isinstance(volumes, dict) and isinstance(volume_id, str) else None
     if not isinstance(row, dict) or not isinstance(row.get("root"), str) or not row.get("owner"):
         raise ValueError(f"Assign {workload} to a registered, owned VM lab volume")
@@ -38,8 +63,20 @@ def workload_volume(workspace: Path, inventory: dict, workload: str) -> tuple[st
         root = path.resolve(strict=True)
     except OSError as error:
         raise ValueError(f"VM lab volume {volume_id} is unavailable") from error
-    if not root.is_dir() or root.is_relative_to(workspace) or workspace.is_relative_to(root):
+    if root != path or not root.is_dir() or root.is_relative_to(workspace) or workspace.is_relative_to(root):
         raise ValueError(f"VM lab volume {volume_id} requires an existing directory outside the workspace")
+    # WHY: replay and package launchers also call this resolver directly.
+    # Verify the assigned disk after remounts before planning any new run.
+    if "storage" in inventory:
+        storage = inventory["storage"]
+        pin = storage.get("identities", {}).get(volume_id, {})
+        mount, uid, number = _windows_volume_identity(root, require_single_disk=True)
+        if not uid or number is None or uid != pin.get("volumeId") or str(mount) != pin.get("mount"):
+            raise ValueError(f"Unexpected physical disk for {workload}")
+        usage = shutil.disk_usage(root)
+        reserve = storage.get("reservePercent", 0)
+        if not 10 <= reserve < 100 or usage.free * 100 <= usage.total * reserve:
+            raise ValueError(f"Insufficient free space reserve for {workload}")
     return volume_id, root
 
 

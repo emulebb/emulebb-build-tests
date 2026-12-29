@@ -43,16 +43,61 @@ def ed2k_link(row: dict[str, object]) -> str:
     )
 
 
+def container_delivery_digest(
+    run_docker: Callable[..., Any], container: str, delivered_path: str, expected_size: int,
+) -> str | None:
+    """Hash only the delivered file of the recorded size, without opening it on the host."""
+    stat = run_docker("exec", container, "stat", "-c", "%s", "--", delivered_path, check=False)
+    if stat.returncode != 0 or stat.stdout.strip() != str(expected_size):
+        return None
+    digest = run_docker("exec", container, "sha256sum", "--", delivered_path, check=False)
+    fields = digest.stdout.split(maxsplit=1)
+    value = fields[0].removeprefix("\\").lower() if fields else ""
+    return value if digest.returncode == 0 and re.fullmatch(r"[a-f0-9]{64}", value) else None
+
+
 def container_delivery_matches(run_docker: Callable[..., Any], container: str, delivered_path: str,
                                expected_size: int, expected_sha256: str) -> bool:
     """Verify the exact job output; another matching copy cannot satisfy this proof."""
-    stat = run_docker("exec", container, "stat", "-c", "%s", "--", delivered_path, check=False)
-    if stat.returncode != 0 or stat.stdout.strip() != str(expected_size):
-        return False
-    digest = run_docker("exec", container, "sha256sum", "--", delivered_path, check=False)
-    fields = digest.stdout.split(maxsplit=1)
-    return (digest.returncode == 0 and bool(fields)
-            and fields[0].removeprefix("\\").lower() == expected_sha256)
+    actual = container_delivery_digest(run_docker, container, delivered_path, expected_size)
+    return actual is not None and actual == expected_sha256
+
+
+def wait_for_delivery(
+    *,
+    row: dict[str, object],
+    create_download: Callable[[dict[str, object]], dict[str, Any]],
+    read_download: Callable[[str], dict[str, Any]],
+    timeout_seconds: float,
+) -> tuple[str, dict[str, Any]]:
+    """Follow one captured job through full eD2K verification and durable delivery."""
+    admission = create_download({"source": {"type": "ed2k-link", "link": ed2k_link(row)}, "intent": "started"})
+    download_id = require_download_id(admission, expected_hash=str(row["hash"]))
+    deadline = time.monotonic() + timeout_seconds
+    snapshot: dict[str, Any] = {}
+    best_progress = 0.0
+    while time.monotonic() < deadline:
+        snapshot = read_download(download_id)
+        if require_download_id(snapshot, expected_hash=str(row["hash"])) != download_id:
+            raise RuntimeError("VPN completion reader substituted a different download job")
+        if snapshot.get("state") == "failed":
+            raise RuntimeError("VPN download failed before completion; explicit operator action is required")
+        # Use the daemon's checkpointed fraction, never instantaneous rate or source count.
+        progress = snapshot.get("progress")
+        if type(progress) in (int, float) and best_progress < progress <= 1:
+            best_progress = progress
+            deadline = time.monotonic() + timeout_seconds
+        delivery = snapshot.get("delivery")
+        if (snapshot.get("state") == "completed" and snapshot.get("payloadVerified") is True
+                and type(snapshot.get("sizeBytes")) is int and snapshot["sizeBytes"] == row["size"]
+                and type(snapshot.get("completedAt")) is int and snapshot["completedAt"] >= 0
+                and isinstance(delivery, dict) and delivery.get("state") == "delivered"
+                and isinstance(delivery.get("path"), str) and delivery["path"]):
+            break
+        time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
+    else:
+        raise RuntimeError("timed out waiting for the exact VPN download to complete")
+    return download_id, snapshot
 
 
 def wait_for_completion(
@@ -64,27 +109,10 @@ def wait_for_completion(
     read_daemon_logs: Callable[[], str],
     timeout_seconds: float,
 ) -> dict[str, object]:
-    admission = create_download({"source": {"type": "ed2k-link", "link": ed2k_link(row)}, "intent": "started"})
-    download_id = require_download_id(admission, expected_hash=str(row["hash"]))
-    deadline = time.monotonic() + timeout_seconds
-    snapshot: dict[str, Any] = {}
-    while time.monotonic() < deadline:
-        snapshot = read_download(download_id)
-        if require_download_id(snapshot, expected_hash=str(row["hash"])) != download_id:
-            raise RuntimeError("VPN completion reader substituted a different download job")
-        if snapshot.get("state") == "failed":
-            raise RuntimeError("VPN download failed before completion; explicit operator action is required")
-        delivery = snapshot.get("delivery")
-        if (snapshot.get("state") == "completed" and snapshot.get("payloadVerified") is True
-                and type(snapshot.get("sizeBytes")) is int and snapshot["sizeBytes"] == row["size"]
-                and type(snapshot.get("completedAt")) is int and snapshot["completedAt"] >= 0
-                and isinstance(delivery, dict) and delivery.get("state") == "delivered"
-                and isinstance(delivery.get("path"), str) and delivery["path"]):
-            break
-        time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
-    else:
-        raise RuntimeError("timed out waiting for the exact VPN download to complete")
-
+    download_id, snapshot = wait_for_delivery(
+        row=row, create_download=create_download, read_download=read_download, timeout_seconds=timeout_seconds,
+    )
+    delivery = snapshot["delivery"]
     if not verify_delivered_sha256(delivery["path"], int(row["size"]), str(row["sha256"])):
         raise RuntimeError("completed VPN download failed delivered SHA-256 verification")
     logs = read_daemon_logs()

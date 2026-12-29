@@ -19,6 +19,7 @@ from time import monotonic
 
 from .bsd_source_media import SOURCE_MEDIA_NAMES, admit_bsd_source, admit_bsd_upgrade, archive_bsd_runtime_harness
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
+from .vm_lab_inventory import BSD_MEDIA
 from .openbsd_installer import (
     InstallerCleanupError, _BUILD_DIAGNOSTIC, _BUILD_STAGE, _RETURN_BYTES, _cargo_progress, _clean_console, _read_native_return,
     _last_upgrade_failure, _last_upgrade_stage, _native_stage_observer, _start_guest,
@@ -65,9 +66,15 @@ _BUILD_RESULT = re.compile(
     rb"^\r?EMULEBB_NETBSD_BUILD_OK ([a-f0-9]{64}) ([a-f0-9]{64}) ([0-9]{1,9}) ([a-f0-9]{64})\r?\n", re.M,
 )
 _RUST_INPUTS = {
-    "x64": (("rust-1.98.1-x86_64-unknown-netbsd.tar.xz", "sha256",
-             "d74092cb1b47805088569c4255d8efc475930a7d200aba2639ad404b7aeea34b"),),
-    "arm64": (
+    ("x64", "1.101.0"): (
+        ("rust-1.101.0-x86_64-unknown-netbsd.tar.xz", "sha256",
+         "07e1a5eae1b2a59f9d2a3b918e966df21644a956d02797b2d8bd3822f115ccbd"),
+    ),
+    ("x64", "1.98.1"): (
+        ("rust-1.98.1-x86_64-unknown-netbsd.tar.xz", "sha256",
+         "d74092cb1b47805088569c4255d8efc475930a7d200aba2639ad404b7aeea34b"),
+    ),
+    ("arm64", "1.98.1"): (
         ("rust-1.98.1-aarch64-unknown-netbsd.tar.xz", "sha512",
          "5e9ebe633a2d2273e5344873acfb6a98427bcb05c3fcab29e89d724b8a8d3cb243"
          "e0f5a28ae37d74895078ac7f7d26307464b23a66630d61518d249273baac23"),
@@ -114,10 +121,17 @@ def _pkgsrc_files(authority: Input, architecture: str) -> dict[str, Path]:
     return files
 
 
-def _rust_disc(source: Path, scratch: Path, architecture: str, pkgsrc: Input | None = None,
+def _rust_version(architecture: str, source_revision: str) -> str:
+    """Keep pkgsrc ARM64 and the archived schema-147 source on their admitted compiler."""
+    if architecture == "arm64" or source_revision == "1279550349faca5fbad70d7273a91a7de556f700":
+        return "1.98.1"
+    return "1.101.0"
+
+
+def _rust_disc(source: Path, scratch: Path, architecture: str, rust_version: str, pkgsrc: Input | None = None,
                source_inputs: dict[str, Input] | None = None) -> tuple[Input, str]:
     files = {}
-    for name, algorithm, expected in _RUST_INPUTS[architecture]:
+    for name, algorithm, expected in _RUST_INPUTS[architecture, rust_version]:
         path = source / name
         if path.resolve(strict=True) != path or not path.is_file() or not 0 < path.stat().st_size <= 400 * 1024**2:
             raise ValueError("NetBSD toolchain expects regular pinned Rust packages")
@@ -357,7 +371,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
     progress = {} if progress is None else progress
     name, sectors, machine, kernel, sha512 = _IMAGES[args.architecture]
     image_bytes = sectors * 512
-    image = volume / "bsd-release-media" / f"netbsd-{args.architecture}-boot" / name
+    image = volume / BSD_MEDIA / f"netbsd-{args.architecture}-boot" / name
     if image.resolve() != image:
         raise ValueError("NetBSD image escaped the managed media path")
     selected = Input.read([str(image), media["sha256"]])
@@ -385,8 +399,10 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
         return_disk = scratch / "netbsd-package-return.raw"
         with return_disk.open("xb") as stream:
             stream.truncate(_RETURN_BYTES)
+    revision = args.source_identity["sourceRevision"] if args.source_inputs else ""
+    rust_version = _rust_version(args.architecture, revision)
     media_input, checksums = (
-        _rust_disc(args.rust_input_dir, scratch, args.architecture, args.pkgsrc, args.source_inputs)
+        _rust_disc(args.rust_input_dir, scratch, args.architecture, rust_version, args.pkgsrc, args.source_inputs)
         if args.rust_input_dir else (None, None)
     )
     firmware = None
@@ -441,7 +457,8 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                     raise RuntimeError("NetBSD did not mount the selected toolchain media")
                 native_after = len(console.raw)
                 return_arg = " " + _scratch_device(trace, _RETURN_BYTES) if return_disk is not None else ""
-                console.serial.sendall(f"/bin/sh /mnt/input/guest.sh {checksums}{return_arg}\r".encode("ascii"))
+                command = f"/bin/sh /mnt/input/guest.sh {checksums} {rust_version}{return_arg}\r"
+                console.serial.sendall(command.encode("ascii"))
                 _wait_for_guest_stage(
                     console, _RUST_RESULT, None if args.source_inputs else deadline, "native-result", after=native_after,
                     observe=_native_stage_observer(
@@ -452,7 +469,7 @@ def _boot(args, volume: Path, scratch: Path, directory: Path, media: dict, progr
                 result = _RUST_RESULT.search(trace)
                 if result[1] != f"{machine}-unknown-netbsd".encode("ascii"):
                     raise RuntimeError(f"NetBSD Rust toolchain did not pass: {(result[2] or b'identity').decode('ascii')}")
-                rust = {"version": "1.98.1", "host": result[1].decode("ascii"), "nativeLinkAndExecution": True,
+                rust = {"version": rust_version, "host": result[1].decode("ascii"), "nativeLinkAndExecution": True,
                         "isoSha256": media_input.digest, "checksumsSha256": checksums}
                 if args.pkgsrc is not None:
                     rust["pkgsrc"] = {"inputsSha256": args.pkgsrc.digest, "pythonVersion": "3.14.7",
@@ -647,7 +664,7 @@ def main() -> None:
             args.pkgsrc = Input.read(args.pkgsrc)
             if args.rust_input_dir is None or not args.pkgsrc.path.is_relative_to(output):
                 raise ValueError("Select NetBSD Rust inputs and the pkgsrc manifest below workspace output")
-        volume = configured_volume(required=True)
+        volume = configured_volume(required=True, workload="netbsd")
         directory = args.report_dir.resolve()
         if (directory == output or not directory.is_relative_to(output)
                 or volume.is_relative_to(workspace) or workspace.is_relative_to(volume)):

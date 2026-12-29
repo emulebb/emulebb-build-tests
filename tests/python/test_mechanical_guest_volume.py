@@ -7,11 +7,65 @@ from types import SimpleNamespace
 import pytest
 
 from emule_test_harness import mechanical_guest_volume as guest_volume
+from emule_test_harness import vm_lab_inventory as lab
 from emule_test_harness.mechanical_guest_volume import LEASE_NAME, VOLUME_ROOT_ENV, configured_volume
 from emule_test_harness.mechanical_guest_volume import local_or_hosted_disk_lease, mechanical_volume_lease
 
 
+def test_named_bsd_workload_requires_inventory_identity(tmp_path, monkeypatch):
+    from emule_test_harness.vm_lab_inventory import INVENTORY, SCHEMA
+    workspace = tmp_path / "source"
+    destination = tmp_path / "disk"
+    destination.mkdir()
+    inventory = workspace / INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps({
+        "schema": SCHEMA, "volumes": {"a": {"root": str(destination), "owner": "test"}},
+        "workloads": {"openbsd": "a"},
+        "storage": {"identities": {"a": {"mount": "test", "volumeId": "uid"}}, "reservePercent": 10,
+                    "environment": {VOLUME_ROOT_ENV: str(destination)}},
+    }))
+    monkeypatch.setenv("EMULEBB_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv(VOLUME_ROOT_ENV, str(tmp_path))
+    monkeypatch.setattr(lab, "_windows_volume_identity", lambda *a, **kw: ("test", "uid", 1))
+    monkeypatch.setattr(lab.shutil, "disk_usage", lambda _: SimpleNamespace(total=100, free=25))
+    assert configured_volume(required=True, workload="openbsd") == destination
+    with pytest.raises(ValueError, match="registered default"):
+        configured_volume(required=True)
+    monkeypatch.setenv(VOLUME_ROOT_ENV, str(destination))
+    assert configured_volume() == destination
+    with pytest.raises(ValueError, match="Assign"):
+        configured_volume(required=True, workload="netbsd")
+    monkeypatch.setattr(lab.shutil, "disk_usage", lambda _: SimpleNamespace(total=100, free=9))
+    with pytest.raises(ValueError, match="reserve"):
+        configured_volume(required=True, workload="openbsd")
+    with pytest.raises(ValueError, match="reserve"):
+        configured_volume()
+    monkeypatch.setattr(lab, "_windows_volume_identity", lambda *a, **kw: ("test", "other", 2))
+    with pytest.raises(ValueError, match="physical disk"):
+        configured_volume(required=True, workload="openbsd")
+    with pytest.raises(ValueError, match="physical disk"):
+        configured_volume()
+
+
+@pytest.mark.parametrize("workload", ["windows-x86", "linux-package"])
+def test_direct_lab_consumer_checks_reserve_and_mount(tmp_path, monkeypatch, workload):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    doc = {"volumes": {"a": {"root": str(disk), "owner": "lab"}}, "workloads": {workload: "a"},
+           "storage": {"identities": {"a": {"mount": "test", "volumeId": "uid"}}, "reservePercent": 10}}
+    monkeypatch.setattr(lab, "_windows_volume_identity", lambda *a, **kw: ("test", "uid", 1))
+    monkeypatch.setattr(lab.shutil, "disk_usage", lambda _: SimpleNamespace(total=100, free=10))
+    with pytest.raises(ValueError, match="reserve"):
+        lab.workload_volume(tmp_path / "source", doc, workload)
+    monkeypatch.setattr(lab, "_windows_volume_identity", lambda *a, **kw: ("wrong", "uid", 1))
+    with pytest.raises(ValueError, match="physical disk"):
+        lab.workload_volume(tmp_path / "source", doc, workload)
+    assert not list(disk.iterdir())
+
+
 def test_requires_an_explicit_existing_volume_when_requested(monkeypatch, tmp_path):
+    monkeypatch.delenv("EMULEBB_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv(VOLUME_ROOT_ENV, raising=False)
     assert configured_volume() is None
     for bad_path in ("relative", str(tmp_path / "absent")):
@@ -48,17 +102,49 @@ def test_local_loongarch_contends_with_windows_across_output_roots(monkeypatch, 
     volume, workspace, output = (tmp_path / name for name in ("volume", "workspace", "output"))
     for directory in (volume, workspace, output):
         directory.mkdir()
+    inventory = workspace / lab.INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps({
+        "schema": lab.SCHEMA, "volumes": {"disk": {"root": str(volume), "owner": "test"}},
+    }))
     monkeypatch.setenv(VOLUME_ROOT_ENV, str(volume))
+    run = lab.run_directory(volume, "loongarch-test")
     with mechanical_volume_lease(volume):
         with pytest.raises(RuntimeError, match="already leased"):
-            with local_or_hosted_disk_lease(output, workspace, volume / "vm"):
+            with local_or_hosted_disk_lease(output, workspace, run):
                 pytest.fail("Linux guest used the Windows guest's volume")
-    with local_or_hosted_disk_lease(output, workspace, volume / "vm") as local:
+    with local_or_hosted_disk_lease(output, workspace, run) as local:
         assert local and (volume / LEASE_NAME).exists()
     assert not (volume / LEASE_NAME).exists()
-    with pytest.raises(ValueError, match="selected mechanical volume"):
+    for misplaced in (volume / "vm", output / "vm", volume / "emulebb-lab/bases/vm"):
+        with pytest.raises(ValueError, match="selected mechanical volume"):
+            with local_or_hosted_disk_lease(output, workspace, misplaced):
+                pytest.fail("Local guest bypassed the mechanical volume")
+    monkeypatch.delenv(VOLUME_ROOT_ENV)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(ValueError, match=VOLUME_ROOT_ENV):
         with local_or_hosted_disk_lease(output, workspace, output / "vm"):
-            pytest.fail("Local guest bypassed the mechanical volume")
+            pytest.fail("An inventoried host fell back to hosted scratch")
+    assert not list(volume.iterdir()) and not list(output.iterdir())
+
+
+def test_loongarch_hosted_lease_needs_actions_and_confined_output(monkeypatch, tmp_path):
+    workspace, output = tmp_path / "source", tmp_path / "output"
+    workspace.mkdir()
+    output.mkdir()
+    monkeypatch.delenv(VOLUME_ROOT_ENV, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    with pytest.raises(ValueError, match="registered local VM lab"):
+        with local_or_hosted_disk_lease(output, workspace, output / "guest"):
+            pytest.fail("Unconfigured local guest reached hosted disk leasing")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(ValueError, match="runner output"):
+        with local_or_hosted_disk_lease(output, workspace, tmp_path / "guest"):
+            pytest.fail("Hosted guest bypassed runner output")
+    assert not list(output.iterdir())
+    for name in ("guest", "replay"):
+        with local_or_hosted_disk_lease(output, workspace, output / name) as local:
+            assert not local
 
 
 @pytest.mark.parametrize("fault", (None, "foreign-root", "foreign-disk", "unknown-process"))

@@ -21,6 +21,7 @@ again:
 
 from __future__ import annotations
 
+import re
 import struct
 from typing import Any
 
@@ -220,3 +221,163 @@ def audit_client_secident(
         "clientChannelPackets": client_packets,
         "minPeerPackets": min_peer_packets,
     }
+
+
+def verified_native_transfer(
+    events, *, peer_hash: bytes, peer_port: int, file_hash: str, upload: bool, expected_ip: str,
+) -> dict[str, Any]:
+    """Match one native exchange and its file grant, retaining no raw identity packets."""
+    request_direction, reply_direction = ("recv", "send") if upload else ("send", "recv")
+    flows = {"listener"} if upload else {"native_download", "source_probe"}
+    session, endpoint = [], None
+    for event in events:
+        if event.get("family") != "ed2k_tcp" or event.get("event") not in {"packet", "state"}:
+            continue
+        body = event["body"]
+        if body.get("flow") not in flows:
+            continue
+        address = event["keys"].get("peer", "")
+        if address.rpartition(":")[0] != expected_ip or (not upload and address != f"{expected_ip}:{peer_port}"):
+            continue
+        direction, operation = body.get("direction"), body.get("opcodeName")
+        if event["event"] == "packet":
+            if direction not in _PACKET_DIRECTIONS:
+                continue
+            if body.get("outcome") != ("send_succeeded" if direction == "send" else "accepted"):
+                continue
+        if operation == "OP_HELLO" and direction == request_direction:
+            if endpoint is not None:
+                raise ValueError("Ambiguous second HELLO during the identity exchange")
+            endpoint = address
+        if endpoint is None or address != endpoint:
+            continue
+        if operation == "OP_REQUESTPARTS" and direction == request_direction:
+            if event["keys"].get("fileHash", "").lower() != file_hash.lower():
+                raise ValueError("Native peer requested a different file after the grant")
+            session.append(event)
+            break
+        if operation in {"OP_HELLO", "OP_HELLOANSWER", "OP_SECIDENTSTATE", "OP_PUBLICKEY", "OP_SIGNATURE",
+                         "OP_STARTUPLOADREQ", "OP_ACCEPTUPLOADREQ"} or (
+            event["event"] == "state" and body.get("phase", "").startswith("secure_ident_signature_")
+        ):
+            session.append(event)
+            if len(session) > 24:
+                raise ValueError("Too many identity events before the first grant")
+
+    def packets(name: str, direction: str):
+        return [e for e in session if e["body"].get("opcodeName") == name and e["body"]["direction"] == direction]
+
+    def one(name: str, direction: str):
+        matches = packets(name, direction)
+        if len(matches) != 1:
+            raise ValueError(f"Expected exactly one {direction} {name}, got {len(matches)}")
+        return matches[0]
+
+    hello = one("OP_HELLO", request_direction)
+    answer = one("OP_HELLOANSWER", reply_direction)
+    obfuscated = hello["body"].get("obfuscated")
+    if not isinstance(obfuscated, bool) or answer["body"].get("obfuscated") is not obfuscated:
+        raise ValueError("Missing or inconsistent peer transport on HELLO and reply")
+    native = hello if upload else answer
+    remote = bytes.fromhex(native["body"]["payloadHex"])
+    if upload:
+        if remote[:1] != b"\x10":
+            raise ValueError("Invalid native HELLO identity length")
+        remote = remote[1:]
+    if remote[:16] != peer_hash or int.from_bytes(remote[20:22], "little") != peer_port:
+        raise ValueError("Native HELLO identity or TCP port changed")
+    capabilities = parse_hello_miscoptions1(native["body"]["payloadHex"], native["body"]["opcode"])
+    if capabilities is None or not secident_bits(capabilities):
+        raise ValueError("Expected a native peer advertising SecureIdent")
+    challenge = one("OP_SECIDENTSTATE", "send")
+    challenge_payload = bytes.fromhex(challenge["body"]["payloadHex"])
+    if len(challenge_payload) != 5 or challenge_payload[1:] == bytes(4):
+        raise ValueError("Invalid verification request")
+    mode = challenge_payload[:1].hex()
+    keys = packets("OP_PUBLICKEY", "recv")
+    incoming = one("OP_SIGNATURE", "recv")
+    if mode == "02":
+        if len(keys) != 1 or not challenge["seq"] < keys[0]["seq"] < incoming["seq"]:
+            raise ValueError("Expected one native public key before first verification")
+    elif mode != "01" or keys:
+        raise ValueError("Unexpected signature-only exchange")
+    verdicts = [e for e in session if e["event"] == "state"]
+    if len(verdicts) != 1 or verdicts[0]["body"]["phase"] != "secure_ident_signature_verified":
+        raise ValueError("Expected exactly one verified identity verdict before file traffic")
+    verdict = verdicts[0]
+    start = one("OP_STARTUPLOADREQ", request_direction)
+    grant = one("OP_ACCEPTUPLOADREQ", reply_direction)
+    parts = one("OP_REQUESTPARTS", request_direction)
+    if not (
+        hello["seq"] < answer["seq"] < challenge["seq"] < incoming["seq"] < verdict["seq"] < parts["seq"]
+        and start["seq"] < grant["seq"] < parts["seq"]
+        and start["keys"].get("fileHash", "").lower() == file_hash.lower()
+    ):
+        raise ValueError("Unrelated or out-of-order native identity and grant")
+    matched = re.fullmatch(
+        r"signature_len=\d+ challenge_ip_kind=(none|\d+) verified=true", verdict["body"].get("note", ""),
+    )
+    if not matched:
+        raise ValueError("Missing signed address kind in native verdict")
+    kind = matched[1]
+    return {
+        "role": "upload" if upload else "download", "peerSupport": secident_bits(capabilities),
+        "tcpObfuscated": obfuscated, "helloAnswer": answer["seq"],
+        "hello": hello["seq"], "request": challenge["seq"], "publicKeyReceived": bool(keys),
+        "requestMode": "key-and-signature" if mode == "02" else "signature-only",
+        "variant": "v1" if kind == "none" else "v2", "addressKind": kind,
+        "verified": verdict["seq"], "grant": grant["seq"], "partRequest": parts["seq"],
+        "verifiedBeforeGrant": verdict["seq"] < grant["seq"], "fileHash": file_hash.lower(),
+    }
+
+
+def verified_upload_score(
+    detail: dict[str, Any], *, file_hash: str, peer_hash: bytes, peer_port: int, expected_ip: str,
+) -> dict[str, Any]:
+    """Join the live listener verdict to an active upload by peer identity, address and file."""
+    if (
+        detail.get("address") != expected_ip or detail.get("port") != peer_port
+        or detail.get("userHash") != peer_hash.hex() or detail.get("requestedFileHash", "").lower() != file_hash.lower()
+        or detail.get("uploadState") != "uploading" or detail.get("connected") is not True
+        or detail.get("sessionUploadedBytes", 0) <= 0
+    ):
+        raise ValueError("Missing or unrelated native upload snapshot")
+    score = detail.get("scoreBreakdown")
+    if not score or not 1 <= score.get("creditRatio", 0) <= 10:
+        raise ValueError("Missing or penalized verified credit")
+    return {k: detail[k] for k in (
+        "uploadState", "queueRank", "sessionUploadedBytes", "lowId", "scoreBreakdown", "requestedFileHash",
+    )}
+
+
+def verify_identity_result(witness: dict, checks: dict) -> str:
+    """Verify that first and returning authentication belong to the two delivered files."""
+    outbound, inbound = witness["download"], witness["upload"]
+    if (
+        outbound.get("role") != "download" or inbound.get("role") != "upload"
+        or outbound.get("requestMode") != "key-and-signature" or inbound.get("requestMode") != "signature-only"
+        or outbound.get("publicKeyReceived") is not True or inbound.get("publicKeyReceived") is not False
+        or inbound["hello"] <= outbound["partRequest"] or inbound["fileHash"] == outbound["fileHash"]
+        or outbound.get("variant") not in {"v1", "v2"} or inbound.get("variant") != outbound["variant"]
+    ):
+        raise ValueError("Expected two distinct grants, one first contact and one returning identity")
+    first = checks["client1_transfer_completed_file"]
+    active, delivery = witness["active"], witness["delivery"]
+    if (
+        first.get("state") != "completed" or first.get("payloadVerified") is not True
+        or first.get("hash", "").lower() != outbound["fileHash"] or first.get("sizeBytes") != 2 * 1024 * 1024
+        or first.get("delivery", {}).get("state") != "delivered"
+        or active.get("requestedFileHash", "").lower() != inbound["fileHash"]
+        or active.get("uploadState") != "uploading" or not 0 < active.get("sessionUploadedBytes", 0) <= 10 * 1024 * 1024
+        or not 1 < active.get("scoreBreakdown", {}).get("creditRatio", 0) <= 10
+        or delivery.get("size") != 10 * 1024 * 1024 or delivery.get("sha256") != witness.get("expectedUploadSha256")
+        or not re.fullmatch(r"[0-9a-f]{64}", delivery.get("sha256", ""))
+    ):
+        raise ValueError("Expected matching delivered files and verified active credit")
+    assigned = checks["client_id_classes"]["clients"]
+    if (
+        witness.get("rustHighId") is not assigned["client1"]["high_id"]
+        or witness.get("nativeHighId") is not assigned["client2"]["high_id"]
+    ):
+        raise ValueError("Unexpected server assignment")
+    return outbound["variant"]

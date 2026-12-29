@@ -84,6 +84,27 @@ def test_configure_profile_writes_isolated_daemon_settings(tmp_path: Path, allow
     assert (config_dir / "shareddir-recursive.dat").read_text(encoding="utf-8") == ""
 
 
+def test_required_kad_target_has_no_plain_server_or_public_seed(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    options = dict(
+        config_dir=config, incoming_dir=tmp_path / "incoming", temp_dir=tmp_path / "temp",
+        shared_dir=tmp_path / "shared", nick="private", tcp_port=4662, udp_port=4672,
+        ec_port=4712, ec_password="test", required_kad_only=True,
+    )
+    with pytest.raises(ValueError, match="separate isolated profile"):
+        amule_client.configure_profile(**options)
+    config.mkdir()
+    (config / "nodes.dat").write_bytes(bytes(12))
+    amule_client.configure_profile(**options, local_kad_seed=("198.51.100.10", 8080))
+    settings = (config / "amule.conf").read_text(encoding="utf-8").splitlines()
+    for line in (
+        "ConnectToED2K=0", "ConnectToKad=1", "KadNodesUrl=http://198.51.100.10:8080/nodes.dat",
+        "IsClientCryptLayerSupported=1", "IsCryptLayerRequested=1", "IsClientCryptLayerRequired=1",
+    ):
+        assert settings.count(line) == 1
+
+
+
 def test_profile_snapshot_omits_ec_password(tmp_path: Path) -> None:
     amule_client.configure_profile(
         config_dir=tmp_path / "config",
@@ -140,6 +161,39 @@ def test_run_command_sends_ec_password_through_stdin(monkeypatch, tmp_path: Path
     args, options = run.call_args
     assert args[0] == [str(executable), "--host=127.0.0.1", "--port=4712", "--password-stdin", "--command=status"]
     assert options["input"] == "fixture\n"
+
+
+def test_linux_command_and_profile_stay_in_the_same_guest(monkeypatch, tmp_path):
+    config = tmp_path / "cfg"
+
+    def translate(path, distro):
+        assert distro == "Ubuntu"
+        return "/guest/" + path.relative_to(tmp_path).as_posix()
+
+    monkeypatch.setattr(amule_client.rust_ed2k, "wsl_path", translate)
+    amule_client.configure_profile(
+        config_dir=config, incoming_dir=tmp_path / "incoming", temp_dir=tmp_path / "temp",
+        shared_dir=tmp_path / "shared", nick="reader", bind_address="172.16.0.2",
+        tcp_port=44001, udp_port=44002, ec_port=44003, ec_password="secret", wsl_distribution="Ubuntu",
+    )
+    settings = (config / "amule.conf").read_text()
+    for row in ("IncomingDir=/guest/incoming", "TempDir=/guest/temp", "ECAddress=127.0.0.1", "UPnPEnabled=0"):
+        assert row in settings
+    assert (config / "shareddir.dat").read_text().strip() == "/guest/shared"
+    launch = Mock()
+    monkeypatch.setattr(amule_client.rust_ed2k, "start_wsl_managed_executable", launch)
+    amule_client.launch_daemon(tmp_path / "amuled", config, wsl_distribution="Ubuntu")
+    assert launch.call_args.args[1] == ["--config-dir=/guest/cfg"]
+    assert launch.call_args.kwargs["distribution"] == "Ubuntu"
+    control = amule_client.WslControl(tmp_path / "amulecmd", config, "Ubuntu")
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="ready", stderr=""))
+    monkeypatch.setattr(amule_client.subprocess, "run", run)
+    assert amule_client.run_command(control, ec_port=44003, ec_password="secret", command="status") == "ready"
+    assert run.call_args.args[0] == [
+        "wsl.exe", "--distribution", "Ubuntu", "--", "/guest/amulecmd", "--config-file=/guest/cfg/remote.conf",
+        "--host=127.0.0.1", "--port=44003", "--password-stdin", "--command=status",
+    ]
+    assert run.call_args.kwargs["input"] == "secret\n"
 
 
 def test_shared_file_count_accepts_prefixed_amulecmd_statistics_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

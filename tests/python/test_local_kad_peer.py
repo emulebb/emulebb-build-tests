@@ -77,6 +77,18 @@ def test_routing_replies_to_node_id_and_receiver_key_envelopes(witness: LocalKad
     assert evidence["routingReplies"] == evidence["keyedRequests"] == 2
 
 
+def test_default_keyed_probe_retains_its_tester_and_targets_the_bound_socket(witness: LocalKadPeer) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(2)
+        host, internal = udp.getsockname()
+        external = 51000 if internal != 51000 else 51001
+        assert witness._keyed_probe_ports(internal, external) == (external, internal)
+        witness._send_keyed_probe(b"keyed", host, internal, external)
+        assert udp.recvfrom(32) == (b"keyed", (witness.bind_ip, witness.udp_port))
+
+
+
 @pytest.mark.parametrize("prior_udp", [False, True])
 def test_firewall_verdict_disqualifies_prior_udp_contact(
     witness: LocalKadPeer,

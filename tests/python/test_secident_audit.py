@@ -139,3 +139,111 @@ def test_audit_accepts_canonical_packet_view() -> None:
 
     assert audit["verdict"] == "ok"
     assert audit["secIdentPackets"]["total"] == 1
+
+
+@pytest.mark.parametrize("upload", [False, True])
+@pytest.mark.parametrize("known", [False, True])
+def test_verified_transfer_requires_a_peer_bound_signature_and_grant(upload, known) -> None:
+    file_hash = "ab" * 16
+    args = dict(upload=upload, expected_ip="198.51.100.1", peer_hash=b"\x11" * 16, peer_port=4662, file_hash=file_hash)
+    events = []
+
+    def append(operation, direction, **overrides):
+        packet = {
+            "obfuscated": upload, "flow": "listener" if upload else "native_download", "opcodeName": operation,
+            "direction": direction, "outcome": "send_succeeded" if direction == "send" else "accepted", **overrides,
+        }
+        event = {
+            "seq": len(events) + 1, "family": "ed2k_tcp", "event": "packet", "body": packet,
+            "keys": {"peer": "198.51.100.1:4662", "fileHash": file_hash},
+        }
+        events.append(event)
+        return event
+
+    request, reply = ("recv", "send") if upload else ("send", "recv")
+    append("OP_HELLO", request, opcode=1, payloadHex=_hello_payload(3 << 16))
+    answer = append("OP_HELLOANSWER", reply, opcode=76, payloadHex=_hello_payload(3 << 16, answer=True))
+    challenge = append("OP_SECIDENTSTATE", "send", payloadHex="0101000000" if known else "0201000000")
+    if not known:
+        append("OP_PUBLICKEY", "recv")
+    append("OP_SIGNATURE", "recv")
+    verdict = append(None, "meta", phase="secure_ident_signature_verified",
+                     note="signature_len=48 challenge_ip_kind=none verified=true")
+    verdict["event"] = "state"
+    append("OP_STARTUPLOADREQ", request)
+    grant = append("OP_ACCEPTUPLOADREQ", reply)
+    parts = append("OP_REQUESTPARTS", request)
+    result = sia.verified_native_transfer(events, **args)
+    assert result["tcpObfuscated"] is upload and result["helloAnswer"] == 2
+    assert result["publicKeyReceived"] is not known
+    assert result["peerSupport"] == 3 and result["variant"] == "v1"
+    assert result["verifiedBeforeGrant"] and "payloadHex" not in str(result)
+    with pytest.raises(ValueError, match="identity"):
+        sia.verified_native_transfer(events, **{**args, "peer_hash": b"Q" * 16})
+    for missing in ("OP_SECIDENTSTATE", "OP_SIGNATURE", "OP_ACCEPTUPLOADREQ", "OP_REQUESTPARTS"):
+        with pytest.raises(ValueError):
+            sia.verified_native_transfer([e for e in events if e["body"]["opcodeName"] != missing], **args)
+    with pytest.raises(ValueError):
+        sia.verified_native_transfer([events[0], *events], **args)
+    with pytest.raises(ValueError):
+        sia.verified_native_transfer([*events[:-1], {**parts, "keys": {**parts["keys"], "fileHash": "cd" * 16}}], **args)
+    for section, name, value in (
+        (answer["body"], "obfuscated", not upload), (challenge["body"], "payloadHex", "0100000000"),
+        (grant["body"], "outcome", "rejected"), (verdict["body"], "phase", "secure_ident_signature_unverified"),
+        (verdict["keys"], "peer", "198.51.100.1:4663"), (verdict, "seq", parts["seq"] + 1),
+    ):
+        previous = section[name]
+        section[name] = value
+        with pytest.raises(ValueError):
+            sia.verified_native_transfer(events, **args)
+        section[name] = previous
+
+
+def test_verified_score_uses_detail_for_one_active_native_peer() -> None:
+    detail = {
+        "address": "198.51.100.1", "port": 4662, "userHash": "11" * 16, "requestedFileHash": "ab" * 16,
+        "connected": True, "uploadState": "uploading", "sessionUploadedBytes": 1000,
+        "scoreBreakdown": {"creditRatio": 1.0}, "lowId": False, "queueRank": None,
+    }
+    args = dict(peer_hash=b"\x11" * 16, file_hash="AB" * 16, expected_ip=detail["address"], peer_port=4662)
+    score = sia.verified_upload_score(detail, **args)
+    assert score["scoreBreakdown"]["creditRatio"] == 1.0 and "address" not in score
+    for field, wrong in (
+        ("address", "198.51.100.2"), ("port", 4661), ("requestedFileHash", "cd" * 16), ("userHash", "12" * 16),
+        ("connected", False), ("scoreBreakdown", None), ("scoreBreakdown", {"creditRatio": 0}),
+        ("sessionUploadedBytes", 0), ("uploadState", "waiting"),
+    ):
+        with pytest.raises(ValueError):
+            sia.verified_upload_score({**detail, field: wrong}, **args)
+
+
+def test_identity_summary_connects_both_deliveries_to_the_same_credit():
+    outbound = {"role": "download", "requestMode": "key-and-signature", "publicKeyReceived": True,
+                "partRequest": 10, "variant": "v1", "fileHash": "01" * 16}
+    inbound = {"role": "upload", "requestMode": "signature-only", "publicKeyReceived": False,
+               "hello": 31, "variant": "v1", "fileHash": "02" * 16}
+    delivery = {"size": 10 * 1024 * 1024, "sha256": "a" * 64}
+    active = {"requestedFileHash": inbound["fileHash"], "uploadState": "uploading",
+              "sessionUploadedBytes": 180000, "scoreBreakdown": {"creditRatio": 1.285}}
+    report = {
+        "download": outbound, "upload": inbound, "active": active, "delivery": delivery,
+        "nativeHighId": False, "rustHighId": True, "expectedUploadSha256": delivery["sha256"],
+    }
+    completed = {"state": "completed", "payloadVerified": True, "delivery": {"state": "delivered"},
+                 "hash": outbound["fileHash"], "sizeBytes": 2 * 1024 * 1024}
+    checks = {
+        "client_id_classes": {"clients": {"client1": {"high_id": True}, "client2": {"high_id": False}}},
+        "client1_transfer_completed_file": completed,
+    }
+    assert sia.verify_identity_result(report, checks) == "v1"
+    for section, key, value in (
+        (active, "requestedFileHash", outbound["fileHash"]), (active, "scoreBreakdown", {"creditRatio": 1}),
+        (delivery, "sha256", "b" * 64), (inbound, "hello", 10), (inbound, "variant", "v2"),
+        (inbound, "requestMode", "key-and-signature"), (outbound, "publicKeyReceived", False),
+        (completed, "payloadVerified", False), (report, "nativeHighId", True),
+    ):
+        old = section[key]
+        section[key] = value
+        with pytest.raises(ValueError):
+            sia.verify_identity_result(report, checks)
+        section[key] = old

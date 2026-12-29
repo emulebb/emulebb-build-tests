@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness import ed2k_server as ed2k_harness  # noqa: E402
+from emule_test_harness.multi_client import CLIENT_IDENTITIES  # noqa: E402
 from emule_test_harness import live_env
 from emule_test_harness.admin_volume_fixtures import (  # noqa: E402
     AdminVolumeFixture,
@@ -4802,13 +4803,13 @@ def main() -> int:
                 seed_config_dir,
                 artifacts_dir,
                 [],
-                dtt.CLIENT02.profile_id,
+                CLIENT_IDENTITIES["mfc_oracle"].profile_id,
             )
             client2_app_exe = dtt.resolve_client2_app_exe(paths.workspace_root, args.configuration, args.client2_app_exe)
             dtt.configure_client_profile(
                 config_dir=Path(profile["config_dir"]),
                 app_exe=paths.app_exe,
-                nick=dtt.CLIENT01.nick,
+                nick=CLIENT_IDENTITIES["emulebb"].nick,
                 tcp_port=local_ports["client1_tcp"],
                 udp_port=local_ports["client1_udp"],
                 ed2k_enabled=True,
@@ -4821,7 +4822,7 @@ def main() -> int:
             dtt.configure_client_profile(
                 config_dir=Path(seed_profile["config_dir"]),
                 app_exe=client2_app_exe,
-                nick=dtt.CLIENT02.nick,
+                nick=CLIENT_IDENTITIES["mfc_oracle"].nick,
                 tcp_port=local_ports["client2_tcp"],
                 udp_port=local_ports["client2_udp"],
                 ed2k_enabled=True,
@@ -4834,8 +4835,8 @@ def main() -> int:
             for config_dir in (Path(profile["config_dir"]), Path(seed_profile["config_dir"])):
                 dtt.write_server_met(
                     config_dir / "server.met",
-                    address=p2p_address,
-                    port=local_ports["ed2k_tcp"],
+                    address=local_ed2k_server.ed2k_host,
+                    port=local_ed2k_server.ed2k_port,
                     name="emulebb-local-e2e",
                 )
             local_ed2k_seed_app = live_common.launch_app(
@@ -4886,14 +4887,12 @@ def main() -> int:
             report["checks"]["local_ed2k_seed_client"] = ed2k_harness.wait_for_server_client(
                 local_admin_base_url,
                 args.emule_api_key,
-                dtt.CLIENT02.nick,
+                CLIENT_IDENTITIES["mfc_oracle"].nick,
                 args.emule_connection_timeout_seconds,
             )
             report["checks"]["local_ed2k_seed_file"] = ed2k_harness.wait_for_server_file(
-                local_admin_base_url,
-                args.emule_api_key,
-                str(link_info["hash"]),
-                args.result_timeout_seconds,
+                local_ed2k_server, str(link_info["hash"]), file_size=int(link_info["size"]),
+                timeout_seconds=args.result_timeout_seconds,
             )
 
         record_phase("launch_emule")
@@ -4923,13 +4922,11 @@ def main() -> int:
             args.emule_api_key,
         )
         if args.deterministic_local_ed2k:
-            local_ed2k = report["deterministic_local_ed2k"]
-            local_ports = local_ed2k["ports"]  # type: ignore[index]
             report["checks"]["servers_connect"] = dtt.add_and_connect_server(
                 emule_base_url,
                 args.emule_api_key,
-                address=str(local_ed2k["p2p_address"]),  # type: ignore[index]
-                port=int(local_ports["ed2k_tcp"]),  # type: ignore[index]
+                address=local_ed2k_server.ed2k_host,
+                port=local_ed2k_server.ed2k_port,
                 timeout_seconds=args.emule_connection_timeout_seconds,
             )
         else:

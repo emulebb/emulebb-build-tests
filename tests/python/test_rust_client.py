@@ -18,6 +18,68 @@ from emule_test_harness.kad_nodes import BootstrapContact
 from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
 
 
+@pytest.mark.parametrize("outcome", [0, 1, "stuck"])
+def test_rest_shutdown_requires_success_and_reaps_a_stuck_child(monkeypatch, outcome):
+    from unittest.mock import Mock
+
+    child = Mock()
+    request = Mock(return_value={"ok": True})
+    fallback = Mock()
+    monkeypatch.setattr(rust_client, "stop_process_tree", fallback)
+    if outcome == "stuck":
+        child.wait.side_effect = subprocess.TimeoutExpired("emulebb-rust", 30)
+    else:
+        child.wait.return_value = outcome
+    args = (child, "http://127.0.0.1:4711", "key")
+    if outcome == 0:
+        assert rust_client.shutdown_via_rest(*args, request_json=request) == ({"ok": True}, 0)
+    else:
+        with pytest.raises(RuntimeError, match="did not exit" if outcome == "stuck" else "exited 1"):
+            rust_client.shutdown_via_rest(*args, request_json=request)
+    request.assert_called_once_with(args[1], "POST", "/api/v1/app/shutdown", "key", {"confirmShutdown": True})
+    child.wait.assert_called_once_with(timeout=30.0)
+    if outcome == "stuck":
+        fallback.assert_called_once_with(child)
+    else:
+        fallback.assert_not_called()
+
+
+
+def test_diagnostics_selection_cannot_fall_back_to_an_existing_shared_stage(tmp_path, monkeypatch):
+    from emule_test_harness import converged_live_wire
+
+    canonical = tmp_path / "repos" / "emulebb-rust"
+    source = tmp_path / "workspaces" / "agents" / "test" / "emulebb-rust"
+    output = tmp_path / "output"
+    shared = output.joinpath(*converged_live_wire.RUST_DIAGNOSTICS_EXE_STAGED_PARTS)
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(b"old build")
+    identity = {"executable": str(output / "owned" / "diagnostics.exe")}
+    monkeypatch.setattr(rust_client, "get_required_emule_workspace_root", lambda: tmp_path)
+    def verify(repo, root, *, diagnostics):
+        assert (repo, root, diagnostics) == (source, output, True)
+        return identity
+
+    monkeypatch.setattr(rust_client, "verified_runtime_stage", verify)
+    assert rust_client.resolve_diagnostics_executable(source, output) == (Path(identity["executable"]), identity)
+
+    def stale(*args, **kwargs):
+        raise RuntimeError("stale stage")
+
+    monkeypatch.setattr(rust_client, "verified_runtime_stage", stale)
+    with pytest.raises(RuntimeError, match="stale stage"):
+        rust_client.resolve_diagnostics_executable(source, output)
+
+    workspace = tmp_path / "workspaces" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "deps.json").write_text(
+        json.dumps({"workspace": {"repos": {"emulebb_rust": "../../repos/emulebb-rust"}}}), encoding="utf-8",
+    )
+    assert rust_client.resolve_diagnostics_executable(canonical, output) == (shared, None)
+    with pytest.raises(RuntimeError, match="selected workspace source"):
+        rust_client.resolve_diagnostics_executable(tmp_path / "other", output)
+
+
 def test_container_setup_uses_offline_settings_before_publishing_fixture_ownership() -> None:
     value = "sample name; $(sample) 'quoted'"
     script = rust_client.container_profile_setup_script({"network.nickname": value}, uid=1234, gid=1235)
@@ -1065,7 +1127,9 @@ def test_start_rust_client_executable_append_keeps_restart_log(
     output_path.write_text("first run\n", encoding="utf-8")
     monkeypatch.setattr(rust_client.subprocess, "Popen", fake_popen)
 
-    rust_client.start_rust_client_executable_append(executable, tmp_path / "profile", output_path)
+    env = rust_client.local_packet_diagnostics_env(tmp_path / "diagnostics")
+    rust_client.start_rust_client_executable_append(executable, tmp_path / "profile", output_path, env=env)
+    assert calls[0]["env"]["EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN"] == "1"
 
     assert calls[0]["command"] == [str(executable), "--profile", str(tmp_path / "profile")]
     assert calls[0]["stdout"].mode == "a"

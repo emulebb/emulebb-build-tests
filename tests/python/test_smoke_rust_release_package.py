@@ -2248,7 +2248,7 @@ def test_parallel_resources_preserve_budget_and_fixed_burst_contract(fault):
 
 @pytest.mark.parametrize(("channel", "fault"), [
     *[("nightly", fault) for fault in (
-        None, "wrong-source", "corrupt-sbom", "stem-manifest", "wrong-cpu", "changed-during-smoke",
+        None, "wrong-source", "corrupt-sbom", "stem-manifest", "wrong-host", "wrong-cpu", "changed-during-smoke",
         "dirty-harness-before", "dirty-harness-during", "harness-head-change", "wrong-runtime-source",
         "wrong-runtime-channel", "capture-ok", "capture-tampered", "capture-not-created")],
     ("stable", None), ("stable", "wrong-runtime-channel"),
@@ -2309,6 +2309,8 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
             raise RuntimeError("Package smoke harness worktree must be clean")
         return SimpleNamespace(revision=("d" if fault == "harness-head-change" and len(harness_checks) == 2 else "c") * 40)
     monkeypatch.setattr(smoke, "require_clean_git_source", harness_source)
+    host = {"nativeMachine": 0xAA64 if fault == "wrong-host" else 0x8664, "build": 26100}
+    monkeypatch.setattr(smoke, "_windows_host_identity", lambda: host)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setattr(smoke, "_temporary_root", temporary)
     monkeypatch.setattr(smoke, "_smoke_windows", probe)
@@ -2335,6 +2337,7 @@ def test_main_binds_every_native_package_before_launch_and_retains_exact_source_
         assert result["origin"] == "local-development" and result["workflow"] is None
         assert result["sourceSha"] == "a" * 40
         assert result["harnessSha"] == "c" * 40 and len(harness_checks) == 2
+        assert result["windowsHost"] == host
         assert result["results"][0]["assetSha256"] == smoke.file_sha256(asset)
         assert result["results"][0]["packageManifestSha256"] == smoke.file_sha256(manifest_path)
         assert result["results"][0]["appChannel"] == channel
@@ -2391,16 +2394,54 @@ def test_musl_archive_verifies_release_identity_without_channel_argument(monkeyp
         assert result["appChannel"] == channel and result["appSourceRevision"] == source
 
 
-@pytest.mark.parametrize(("machine", "magic", "valid"), [
-    (0x014C, 0x10B, True), (0x8664, 0x20B, False), (0x014C, 0x20B, False),
-])
-def test_windows_x86_payload_checks_i386_and_pe32(machine, magic, valid):
+def _windows_executable_header(machine, magic):
     executable = bytearray(0x58 + 224)
     executable[:2] = b"MZ"
     struct.pack_into("<I", executable, 0x3C, 0x40)
     struct.pack_into("<4sH", executable, 0x40, b"PE\0\0", machine)
     struct.pack_into("<H", executable, 0x54, 224)
     struct.pack_into("<H", executable, 0x58, magic)
+    return executable
+
+
+@pytest.mark.parametrize(("arch", "machine", "magic", "valid"), [
+    ("x86", 0x014C, 0x10B, True), ("x64", 0x8664, 0x20B, True), ("arm64", 0xAA64, 0x20B, True),
+    ("arm64", 0x8664, 0x20B, False), ("x64", 0xAA64, 0x20B, False), ("arm64", 0xAA64, 0x10B, False),
+])
+def test_windows_zip_checks_machine_and_imports_before_launch(monkeypatch, tmp_path, arch, machine, magic, valid):
+    executable = _windows_executable_header(machine, magic)
+    asset = tmp_path / f"release-windows-{arch}.zip"
+    with zipfile.ZipFile(asset, "w") as archive:
+        archive.writestr("emulebb-rust/emulebb-rust.exe", executable)
+    events = []
+
+    def inspect(binary):
+        assert binary.read_bytes() == executable
+        events.append("imports")
+        return ["kernel32.dll"]
+
+    def startup(binary, webui, scratch, **kwargs):
+        events.append("startup")
+        return {"status": "passed"}
+
+    monkeypatch.setattr(smoke.release_imports, "windows_runtime_imports", inspect)
+    monkeypatch.setattr(smoke, "_smoke_binary", startup)
+    options = dict(rust_repo=tmp_path, render_webui=False, verify_x86=arch == "x86")
+    if valid:
+        result = smoke._smoke_windows(asset, tmp_path, **options)
+        assert events == ["imports", "startup"]
+        assert result == {"status": "passed", "runtimeImports": ["kernel32.dll"]}
+    else:
+        with pytest.raises(RuntimeError, match="PE32"):
+            smoke._smoke_windows(asset, tmp_path, **options)
+        assert not events
+
+
+@pytest.mark.parametrize(("machine", "magic", "valid"), [
+    (0x014C, 0x10B, True), (0x8664, 0x20B, False), (0x014C, 0x20B, False),
+])
+def test_windows_x86_payload_checks_i386_and_pe32(machine, magic, valid):
+    executable = _windows_executable_header(machine, magic)
     archive_bytes = io.BytesIO()
     with zipfile.ZipFile(archive_bytes, "w") as archive:
         archive.writestr("emulebb-rust/emulebb-rust.exe", executable)
@@ -2422,12 +2463,7 @@ def test_windows_x64_upgrade_admits_standard_release_zip(tmp_path, platform, mac
     version = "0.1.0"
     asset = tmp_path / f"emulebb-rust-v{version}-windows-x64.zip"
     program = "emulebb-rust/emulebb-rust.exe"
-    executable = bytearray(0x58 + 224)
-    executable[:2] = b"MZ"
-    struct.pack_into("<I", executable, 0x3C, 0x40)
-    struct.pack_into("<4sH", executable, 0x40, b"PE\0\0", machine)
-    struct.pack_into("<H", executable, 0x54, 224)
-    struct.pack_into("<H", executable, 0x58, magic)
+    executable = _windows_executable_header(machine, magic)
     with zipfile.ZipFile(asset, "w") as archive:
         archive.writestr(program, executable)
     sbom = tmp_path / "package.spdx.json"
@@ -2543,12 +2579,14 @@ def test_basic_deb_cli_binds_published_sidecars_without_rust_source(monkeypatch,
         assert result["sbomSha256"] == manifest["sbomSha256"]
 
 
+@pytest.mark.parametrize("universal", [True, False], ids=["universal2", "thin"])
 @pytest.mark.parametrize(("arch", "machine", "fault"), [
     ("x64", "x86_64", None), ("arm64", "arm64", None),
     ("arm64", "x86_64", "selected CPU"), ("x64", "x86_64", "native macOS"),
-    ("x64", "x86_64", "Rosetta"), ("arm64", "arm64", "Mach-O slices"),
+    ("x64", "x86_64", "Rosetta"), ("arm64", "arm64", "Mach-O slice"),
 ])
-def test_universal2_smoke_requires_native_cpu_and_both_slices(monkeypatch, tmp_path, arch, machine, fault):
+def test_dmg_smoke_requires_native_cpu_and_installed_slices(monkeypatch, tmp_path, arch, machine, fault, universal):
+    slices = ["arm64", "x86_64"] if universal else [machine]
     asset = tmp_path / "candidate.dmg"
     mounted_app = tmp_path / "mounted" / "eMuleBB Rust.app"
     installed = tmp_path / mounted_app.name / "Contents" / "MacOS"
@@ -2576,8 +2614,12 @@ def test_universal2_smoke_requires_native_cpu_and_both_slices(monkeypatch, tmp_p
         if command[0] == "sysctl":
             assert command[1:] == ["-in", "sysctl.proc_translated"]
             return "1\n" if fault == "Rosetta" else "\n"
+        if command[0] == "otool":
+            cpu = slices[events.count("otool") - 1]
+            assert command == ["otool", "-arch", cpu, "-L", str(installed / "emulebb-rust")]
+            return "daemon:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n"
         assert command == ["lipo", "-archs", str(installed / "emulebb-rust")]
-        return "arm64\n" if fault == "Mach-O slices" else "x86_64 arm64\n"
+        return "x86_64\n" if fault == "Mach-O slice" else " ".join(reversed(slices))
 
     def startup(binary, webui, scratch, identity):
         events.append("startup")
@@ -2585,6 +2627,18 @@ def test_universal2_smoke_requires_native_cpu_and_both_slices(monkeypatch, tmp_p
             installed / "emulebb-rust", installed / "webui", tmp_path, {"platform": arch})
         return {"status": "passed"}
 
+    def full_startup(binary, webui, scratch, **kwargs):
+        assert kwargs == {"rust_repo": tmp_path, "render_webui": True, "verify_profile_ownership": True,
+                          "expected_identity": {"platform": arch}, "public_capture_path": None}
+        return startup(binary, webui, scratch, kwargs["expected_identity"])
+
+    def qualify():
+        if universal:
+            return smoke._smoke_macos_universal2(asset, tmp_path, expected_identity={"platform": arch})
+        return smoke._smoke_macos(asset, tmp_path, rust_repo=tmp_path, render_webui=True,
+                                  verify_profile_ownership=True, expected_identity={"platform": arch})
+
+    monkeypatch.setattr(smoke, "_smoke_binary", full_startup)
     monkeypatch.setattr(smoke.platform, "system", lambda: "Linux" if fault == "native macOS" else "Darwin")
     monkeypatch.setattr(smoke.platform, "machine", lambda: machine)
     monkeypatch.setattr(smoke.platform, "mac_ver", lambda: ("15.7", (), machine))
@@ -2594,14 +2648,16 @@ def test_universal2_smoke_requires_native_cpu_and_both_slices(monkeypatch, tmp_p
     monkeypatch.setattr(smoke.subprocess, "check_output", check_output)
     if fault:
         with pytest.raises(RuntimeError, match=fault):
-            smoke._smoke_macos_universal2(asset, tmp_path, expected_identity={"platform": arch})
+            qualify()
         assert "startup" not in events
-        assert ("mount" in events) == (fault == "Mach-O slices")
+        assert ("mount" in events) == (fault == "Mach-O slice")
     else:
-        result = smoke._smoke_macos_universal2(asset, tmp_path, expected_identity={"platform": arch})
-        assert events == ["sysctl", "mount", "ditto", "detach", "lipo", "codesign", "startup"]
-        assert result == {"status": "passed", "installedApp": True, "machOSlices": ["arm64", "x86_64"],
-                          "executedSlice": machine, "macOSVersion": "15.7"}
+        result = qualify()
+        checks = ["codesign", "otool", "otool"] if universal else ["otool"]
+        assert events == ["sysctl", "mount", "ditto", "detach", "lipo", *checks, "startup"]
+        assert result == {"status": "passed", "installedApp": True, "machOSlices": slices,
+                          "executedSlice": machine, "macOSVersion": "15.7",
+                          "runtimeImports": {cpu: ["/usr/lib/libSystem.B.dylib"] for cpu in slices}}
 
 
 @pytest.mark.parametrize("fault", [None, "wrong-source", "wrong-digest", "changed-dmg", "changed-receipt"])

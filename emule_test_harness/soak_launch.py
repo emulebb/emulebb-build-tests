@@ -469,7 +469,7 @@ def require_distinct_endpoint_ports(
     mfc_kad_port: int,
     mfc_server_udp_port: int,
 ) -> dict[str, dict[str, int]]:
-    """Validates and reports the public P2P endpoint ports used by both clients."""
+    """Reject conflicting sockets within each transport, including MFC's auxiliary UDP port."""
 
     ports = {
         "rust": {
@@ -490,13 +490,14 @@ def require_distinct_endpoint_ports(
     for name, port in flattened:
         if port < 1 or port > 65535:
             raise ValueError(f"{name} must be in the range 1..65535, got {port}.")
-    seen: dict[int, str] = {}
+    seen: dict[tuple[str, int], str] = {}
     duplicates: list[str] = []
     for name, port in flattened:
-        existing = seen.get(port)
+        protocol = "tcp" if name.endswith(".ed2kTcpPort") else "udp"
+        existing = seen.get((protocol, port))
         if existing is not None:
-            duplicates.append(f"{existing} and {name} both use {port}")
-        seen[port] = name
+            duplicates.append(f"{existing} and {name} both use {protocol.upper()} {port}")
+        seen[(protocol, port)] = name
     if duplicates:
         raise ValueError("Soak client P2P ports must be distinct: " + "; ".join(duplicates))
     return ports

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import zipfile
 from pathlib import Path
 
@@ -83,6 +84,41 @@ def test_resolve_portable_dependency_accepts_override(tmp_path: Path) -> None:
     assert resolved.source == "override"
 
 
+def test_dependency_cache_rejects_external_and_source_paths_before_download(tmp_path):
+    for root in (tmp_path / "workspace-root/cache", tmp_path / "external", Path("cache")):
+        with pytest.raises(ValueError, match="--dependency-cache-root"):
+            live_dependencies.resolve_portable_dependency(
+                "radarr", workspace_root=tmp_path, cache_root=root, mode="auto-download", refresh=True,
+                opener=lambda *a, **kw: pytest.fail("unexpected download"),
+            )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("component", ["cache", "cache/test-tools-cache", "cache/test-tools-cache/radarr"])
+def test_dependency_cache_rejects_redirect_before_refresh(tmp_path, component):
+    link = tmp_path / "workspace-output" / component
+    link.parent.mkdir(parents=True)
+    outside = tmp_path / "external"
+    outside.mkdir()
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    try:
+        with pytest.raises(ValueError, match="Redirected"):
+            live_dependencies.resolve_portable_dependency(
+                "radarr", workspace_root=tmp_path, mode="auto-download", refresh=True,
+                opener=lambda *a, **kw: pytest.fail("unexpected download"),
+            )
+        assert not list(outside.iterdir())
+    finally:
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
+
+
 def test_resolve_portable_dependency_downloads_and_caches(tmp_path: Path) -> None:
     release = {
         "tag_name": "v1.2.3",
@@ -123,6 +159,24 @@ def test_resolve_portable_dependency_downloads_and_caches(tmp_path: Path) -> Non
 
     cached = live_dependencies.resolve_portable_dependency("radarr", workspace_root=tmp_path, mode="cache-only")
     assert cached.exe_path == resolved.exe_path
+
+    def refresh():
+        return live_dependencies.resolve_portable_dependency(
+            "radarr", workspace_root=tmp_path, cache_root=resolved.cache_dir,
+            mode="auto-download", channel="latest", refresh=True, opener=opener,
+        )
+
+    unknown = resolved.exe_path.parent / "operator-input"
+    unknown.touch()
+    with pytest.raises(ValueError, match="Unknown dependency"):
+        refresh()
+    assert unknown.is_file() and resolved.exe_path.is_file()
+    unknown.unlink()
+    assert refresh().exe_path == resolved.exe_path
+    release["assets"][0]["name"] = "../Radarr.master.windows-core-x64.zip"
+    with pytest.raises(ValueError, match="filename without directories"):
+        refresh()
+    assert resolved.exe_path.is_file()
 
 
 def test_default_urlopen_receives_trusted_https_context(monkeypatch: pytest.MonkeyPatch) -> None:

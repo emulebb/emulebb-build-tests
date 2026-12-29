@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 from runpy import run_path
+import zipfile
 
 import pytest
 
@@ -217,7 +218,7 @@ def test_wait_state_failed_service_remains_immediate(monkeypatch):
 @pytest.mark.parametrize("returns", [True, False])
 def test_initial_controls_relaunch_only_once_for_an_owned_invisible_activity(monkeypatch, returns):
     facts = {"resumed": "owned", "window": "present", "process": "present", "keyguard": "unavailable"}
-    monkeypatch.setattr(subject, "_initial_visibility_facts", lambda shell: facts)
+    monkeypatch.setattr(subject, "_initial_visibility_facts", lambda shell, *, hosted_api33: facts)
     waits, relaunches, recovery = [], [], {}
 
     def wait(state):
@@ -566,6 +567,66 @@ def universal_payload(tmp_path, **changes):
     return payload(tmp_path, lambda value: value.update({"minSdk": 28, "abis": list(subject.TV_DEVELOPMENT_ABIS), **changes}))
 
 
+def standalone_payload(root, *, changed=None, swapped=False):
+    version = "0.1.2-nightly.20261225.abcdef1"
+    stem = f"emulebb-rust-v{version}-android-"
+    records = {}
+    for abi in subject.TV_DEVELOPMENT_ABIS:
+        apk = root / (stem + abi + ".apk")
+        with zipfile.ZipFile(apk, "w") as archive:
+            target = "arm64-v8a" if swapped else abi
+            archive.writestr(f"lib/{target}/libemulebb_android.so", b"fixture")
+        records[abi] = {"path": apk.name, "sizeBytes": apk.stat().st_size,
+                        "sha256": hashlib.sha256(apk.read_bytes()).hexdigest()}
+
+    def update(value):
+        value.update(minSdk=28, abis=list(subject.TV_DEVELOPMENT_ABIS), standaloneApks=records)
+        value["buildIdentity"].update(version=version, channel="nightly")
+        if changed:
+            changed(value)
+
+    return payload(root, update, apk_basename=stem + "universal.apk")
+
+
+@pytest.mark.parametrize("abi", subject.TV_DEVELOPMENT_ABIS)
+def test_signed_standalone_admission_checks_all_siblings_even_for_universal(tmp_path, abi):
+    options = dict(source_sha=SOURCE, manifest_sha256=standalone_payload(tmp_path),
+                   expected_cert_sha256="b" * 64, universal_api28=True)
+    universal = subject.admit_payload(tmp_path, "manifest.json", **options)
+    selected = subject.admit_payload(tmp_path, "manifest.json", standalone_abi=abi, **options)
+    assert selected["abis"] == [abi]
+    assert selected["apk"] == universal["standaloneApks"][abi]
+    assert selected["payloadPath"] == str(tmp_path / selected["apk"]["path"])
+    assert selected["versionCode"] == universal["versionCode"]
+    sibling = next(item for other, item in universal["standaloneApks"].items() if other != abi)
+    path = tmp_path / sibling["path"]
+    path.write_bytes(bytes(path.stat().st_size))
+    for selection in [None, abi]:
+        with pytest.raises(RuntimeError, match="hash differs"):
+            subject.admit_payload(tmp_path, "manifest.json", standalone_abi=selection, **options)
+
+
+@pytest.mark.parametrize("changed", [
+    lambda value: value.pop("standaloneApks"),
+    lambda value: value["standaloneApks"].pop("armeabi-v7a"),
+    lambda value: value["standaloneApks"]["x86_64"].update(path="../bad.apk"),
+    lambda value: value["standaloneApks"]["x86_64"].update(sizeBytes=True),
+])
+def test_signed_new_receipts_reject_missing_or_unsafe_standalones(tmp_path, changed):
+    with pytest.raises(RuntimeError, match="[Ss]tandalone"):
+        subject.admit_payload(tmp_path, "manifest.json", source_sha=SOURCE, expected_cert_sha256="b" * 64,
+                              universal_api28=True, manifest_sha256=standalone_payload(tmp_path, changed=changed))
+
+
+def test_standalone_admission_rejects_swapped_abi_and_legacy_selection(tmp_path):
+    options = dict(source_sha=SOURCE, expected_cert_sha256="b" * 64, standalone_abi="x86_64", universal_api28=True)
+    with pytest.raises(RuntimeError, match="selected native ABI"):
+        subject.admit_payload(tmp_path, "manifest.json", manifest_sha256=standalone_payload(tmp_path, swapped=True),
+                              **options)
+    with pytest.raises(RuntimeError, match="inventory"):
+        subject.admit_payload(tmp_path, "manifest.json", manifest_sha256=universal_payload(tmp_path), **options)
+
+
 def test_signed_universal_api28_admission_requires_trusted_opt_in(tmp_path):
     digest = universal_payload(tmp_path)
     options = dict(source_sha=SOURCE, manifest_sha256=digest, expected_cert_sha256="b" * 64)
@@ -713,6 +774,7 @@ class Guest:
         self.allow_unauthenticated = False
         self.files_allowed = True
         self.local_allowed = True
+        self.notifications_allowed = False
         self.desired = False
         self.api = 37
         self.guest_abi = self.installed_abi = "x86_64"
@@ -756,10 +818,13 @@ class Guest:
             self.files_allowed = args[-1] == "allow"
             if not self.files_allowed:
                 self.running = self.desired = False
-        if args[:3] in (("shell", "pm", "grant"), ("shell", "pm", "revoke")) and args[-1] == "android.permission.ACCESS_LOCAL_NETWORK":
-            self.local_allowed = args[2] == "grant"
-            if not self.local_allowed:
-                self.running = self.desired = False
+        if args[:3] in (("shell", "pm", "grant"), ("shell", "pm", "revoke")):
+            if args[-1] == "android.permission.POST_NOTIFICATIONS":
+                self.notifications_allowed = args[2] == "grant"
+            if args[-1] == "android.permission.ACCESS_LOCAL_NETWORK":
+                self.local_allowed = args[2] == "grant"
+                if not self.local_allowed:
+                    self.running = self.desired = False
         if args[:1] == ("forward",) and "--remove" not in args:
             return "12345"
         if args[:3] == ("shell", "pm", "path"):
@@ -767,9 +832,11 @@ class Guest:
         if args == ("shell", "dumpsys", "package", subject.APPLICATION_ID):
             identity = (f"Package [org.emulebb.android]\n  versionCode={self.payload['versionCode']} "
                         f"minSdk={self.payload['minSdk']} targetSdk=37\n  primaryCpuAbi={self.installed_abi}\n")
-            if self.api >= 37:
+            if self.api >= 33:
                 identity += ("    User 0: installed=true\n      runtime permissions:\n"
-                             f"        android.permission.ACCESS_LOCAL_NETWORK: granted={str(self.local_allowed).lower()}\n")
+                             f"        android.permission.POST_NOTIFICATIONS: granted={str(self.notifications_allowed).lower()}\n")
+            if self.api >= 37:
+                identity += f"        android.permission.ACCESS_LOCAL_NETWORK: granted={str(self.local_allowed).lower()}\n"
             return identity
         if args[:2] == ("shell", "sha256sum"):
             return self.payload["apk"]["sha256"] + " /data/app/synthetic/base.apk"
@@ -924,6 +991,35 @@ def test_home_must_leave_app_foreground_before_screen_off(tmp_path, monkeypatch)
     result = json.loads((tmp_path / 'apk-lifecycle.json').read_text())
     assert result['failure']['stage'] == 'screen-off-doze' and 'endurance' not in result
     assert not any(call[2:] == ('shell', 'input', 'keyevent', 'KEYCODE_SLEEP') for call in peer.calls)
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_held_guest_display_released_before_sleep_and_doze(tmp_path, monkeypatch, release_fails):
+    peer, admitted = guest(tmp_path, monkeypatch)
+    events = []
+
+    def release_display():
+        events.append("release")
+        if release_fails:
+            raise RuntimeError("Display power setting did not change")
+
+    def command(*args, **kwargs):
+        for event in ("KEYCODE_HOME", "KEYCODE_SLEEP", "unplug", "force-idle"):
+            if args[-1] == event:
+                events.append(event)
+        return peer.command(*args, **kwargs)
+
+    if release_fails:
+        with pytest.raises(RuntimeError, match="Display power"):
+            subject.exercise(command, admitted, report_dir=tmp_path, release_display=release_display)
+        report = json.loads((tmp_path / "apk-lifecycle.json").read_text())
+        assert report["failure"]["stage"] == "screen-off-doze"
+        assert events[-2:] == ["KEYCODE_HOME", "release"] and "KEYCODE_SLEEP" not in events
+    else:
+        result = subject.exercise(command, admitted, report_dir=tmp_path, release_display=release_display)
+        assert result["status"] == "passed"
+        assert events[-5:] == ["KEYCODE_HOME", "release", "KEYCODE_SLEEP", "unplug", "force-idle"]
+    assert events.count("release") == 1
 
 
 def test_screen_off_failure_retains_exact_substage_and_closed_adb_category(tmp_path, monkeypatch):
@@ -1100,21 +1196,41 @@ def test_lifecycle_uses_production_controls_and_persists_no_credentials(tmp_path
         assert peer.key not in path.read_text()
 
 
+API33_POLICY = """WINDOW MANAGER POLICY STATE
+  KeyguardServiceDelegate
+    showing=false
+    showingAndNotOccluded=true
+    inputRestricted=false
+    KeyguardStateMonitor
+      mIsShowing=false
+      mSimSecure=false
+      mInputRestricted=false
+      mTrusted=false
+      mCurrentUserId=0
+"""
+
+
+@pytest.mark.parametrize("api", [33, 34, 35, 36, 37])
 @pytest.mark.parametrize(("visibility", "permission", "expected_start"), [
     ("owned", "denied", True), ("delayed", "denied", True), ("recoverable", "denied", True),
+    ("relocked", "denied", True), ("locked-policy", "denied", False), ("lost-owner", "denied", False),
     ("foreign", "denied", False), ("foreign-focus", "denied", False), ("mixed", "denied", False),
     ("locked", "denied", False), ("unconfirmed-launch", "denied", False),
     ("unknown-keyguard", "denied", False),
+    ("restricted", "denied", False), ("ambiguous-monitor", "denied", False),
     ("owned", "granted", False), ("owned", "missing", False),
     ("owned", "granted-after-start", True),
 ])
-def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_controls_and_denial(
-        tmp_path, monkeypatch, visibility, permission, expected_start):
+def test_hosted_starts_after_notification_revoke_only_with_owned_ready_controls_and_denial(
+        tmp_path, monkeypatch, api, visibility, permission, expected_start):
     peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True, channel="stable")
     stub_modern_qualification(monkeypatch)
-    peer.api = 36
+    peer.api = api
     admitted["origin"] = "github-actions"
     notification = "android.permission.POST_NOTIFICATIONS"
+    if visibility == "recoverable":
+        expected_start = api == 36
+    display_steps = []
     after_revoke = False
     primary_reads = 0
     all_windows = False
@@ -1125,6 +1241,8 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
     def command(*arguments, **kwargs):
         nonlocal after_revoke, primary_reads, all_windows, recovery_count, start_count
         args = arguments[2:]
+        if after_revoke and args == ("shell", "sh", "-c", subject.shlex.quote(subject.NOTIFICATION_POWER_SCRIPT)):
+            return "mWakefulness=Awake\nmIsPowered=true\nmStayOn=false\nprivate-power-data"
         result = peer.command(*arguments, **kwargs)
         if args == ("shell", "pm", "revoke", subject.APPLICATION_ID, notification):
             assert not after_revoke
@@ -1133,7 +1251,12 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
             after_revoke = False
         if not after_revoke:
             return result
+        if args == ("shell", "input", "keyevent", "KEYCODE_WAKEUP"):
+            display_steps.append("wake")
+        if args == ("shell", "wm", "dismiss-keyguard"):
+            display_steps.append("dismiss")
         if args[:3] == ("shell", "am", "start"):
+            display_steps.append("reopen")
             assert "-S" not in args
             return "Status: timeout\n" if visibility == "unconfirmed-launch" else "Status: ok\nprivate-launch-data"
         if args[:3] == ("shell", "uiautomator", "dump"):
@@ -1141,7 +1264,7 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
             if all_windows:
                 recovery_count += 1
         if args[:2] == ("shell", "cat"):
-            owned = result.replace("<node ", '<node package="org.emulebb.android" ')
+            owned = result if api >= 37 else result.replace("<node ", '<node package="org.emulebb.android" ')
             if all_windows:
                 if visibility == "foreign-focus":
                     return ('<displays><display id="0"><window focused="true" type="TYPE_APPLICATION">'
@@ -1152,11 +1275,16 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
                                .replace("</hierarchy>", "</node></hierarchy>")
                         + "</window></display></displays>")
             primary_reads += 1
-            if visibility == "owned" or (visibility == "delayed" and primary_reads >= 3):
+            if (visibility in {"owned", "locked-policy", "restricted", "ambiguous-monitor"}
+                    or (visibility == "delayed" and primary_reads >= 3)):
+                return owned
+            if visibility == "lost-owner" and not permission_checks:
+                return owned
+            if visibility == "relocked" and display_steps == ["wake", "dismiss", "reopen"]:
                 return owned
             if visibility == "mixed":
                 return owned.replace("</hierarchy>", '<node package="synthetic.foreign"/></hierarchy>')
-            if visibility == "locked":
+            if visibility in {"locked", "relocked"}:
                 return ('<hierarchy><node package="com.android.systemui" '
                         'resource-id="com.android.systemui:id/keyguard_root_view"/></hierarchy>')
             return '<hierarchy><node package="synthetic.foreign" text="private-overlay"/></hierarchy>'
@@ -1166,6 +1294,14 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
         if args == ("shell", "dumpsys", "window", "windows"):
             return f"Window #0 Window{{a u0 {subject.APPLICATION_ID}/{subject.APPLICATION_ID}.MainActivity}}:\n"
         if args == ("shell", "dumpsys", "window", "policy"):
+            if visibility == "restricted":
+                return API33_POLICY.replace("mInputRestricted=false", "mInputRestricted=true")
+            if visibility == "ambiguous-monitor":
+                return API33_POLICY + API33_POLICY
+            if visibility == "locked-policy":
+                return "mKeyguardShowing=true\n"
+            if api == 33 and visibility != "unknown-keyguard":
+                return API33_POLICY
             return "" if visibility == "unknown-keyguard" else "mKeyguardShowing=false\n"
         if args == ("shell", "pidof", subject.APPLICATION_ID):
             return "1234\n"
@@ -1173,7 +1309,7 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
             permission_checks.append(start_count)
             granted = permission == "granted" or (permission == "granted-after-start" and start_count)
             record = "" if permission == "missing" else f"        {notification}: granted={str(bool(granted)).lower()}\n"
-            return result + "    User 0: installed=true\n      runtime permissions:\n" + record
+            return result.replace(f"        {notification}: granted=false\n", record)
         if args[:4] == ("shell", "input", "tap", "50"):
             start_count += 1
         return result
@@ -1190,11 +1326,98 @@ def test_hosted_api36_starts_after_notification_revoke_only_with_owned_ready_con
             subject.exercise(command, admitted, **options)
         result = json.loads((tmp_path / "apk-lifecycle.json").read_text())
         assert result["failure"]["stage"] == "notification-denial"
+        if api == 33 and visibility in {"restricted", "ambiguous-monitor"}:
+            facts = result["failure"]["notificationVisibility"]
+            assert facts["guard"] == "before-start" and facts["hierarchyOwner"] == "owned"
+            if visibility == "restricted":
+                assert facts["policySignal"] == "mInputRestricted" and facts["keyguard"] == "showing"
+            else:
+                assert facts["policySignal"] == "monitor-unavailable" and facts["keyguard"] == "unavailable"
+                assert result["failure"]["code"] == "app-not-visible"
+        if visibility in {"locked-policy", "locked", "lost-owner"}:
+            facts = result["failure"]["notificationVisibility"]
+            assert facts["wakefulness"] == "Awake" and facts["isPowered"] == "true" and facts["stayOn"] == "false"
+            assert facts["resumed"] == "owned"
+            if visibility == "locked-policy":
+                assert facts["source"] == "window-policy" and facts["guard"] == "before-start"
+                assert facts["policySignal"] == "mKeyguardShowing" and facts["hierarchyOwner"] == "owned"
+            elif visibility == "locked":
+                assert facts["source"] == "system-ui" and facts["guard"] == "wait-stopped"
+                assert facts["hierarchyOwner"] == "other" and "policySignal" not in facts
+            else:
+                assert facts["source"] == "hierarchy" and facts["guard"] == "recheck-start"
+        if permission != "denied":
+            assert "notificationVisibility" not in result["failure"]
+        assert "private-power-data" not in json.dumps(result)
     assert result["runtimeExecution"] == "executed"
     assert any(case["name"] == "notification-denied-service-start" for case in result["cases"]) is passed
     assert start_count == int(expected_start)
-    assert bool(recovery_count) is (visibility in {"recoverable", "foreign-focus"})
+    assert display_steps == ["wake", "dismiss", "reopen"]
+    assert bool(recovery_count) is (api == 36 and visibility in {"recoverable", "foreign-focus"})
     assert "private-launch-data" not in json.dumps(result) and "private-overlay" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("policy, signal", [
+    ("  mShowingLockscreen=true\n  showingAndNotOccluded=false", "mShowingLockscreen"),
+    ("mKeyguardShowing: true\nmKeyguardShowing=false", "mKeyguardShowing"),
+    ("showingAndNotOccluded=true\nmKeyguardShowing=true", "multiple"),
+    ("mKeyguardShowing=false\nunrelated=true", None),
+])
+def test_notification_keyguard_signal_preserves_every_positive_guard(policy, signal):
+    ui = subject.ProductionUi(lambda *args: policy)
+    assert ui._keyguard_signal() == signal
+
+
+@pytest.mark.parametrize("policy, signal", [
+    (API33_POLICY, None),
+    (API33_POLICY + "  mKeyguardShowing=true\n", "mKeyguardShowing"),
+    (API33_POLICY + "  mShowingLockscreen=true\n", "mShowingLockscreen"),
+    (API33_POLICY.replace("mIsShowing=false", "mIsShowing=true"), "mIsShowing"),
+    (API33_POLICY.replace("mInputRestricted=false", "mInputRestricted=true"), "mInputRestricted"),
+    (API33_POLICY.replace("mCurrentUserId=0", "mCurrentUserId=1"), "monitor-unavailable"),
+    (API33_POLICY.replace("mIsShowing=false", "mIsShowing=false\n      mIsShowing=true"), "monitor-unavailable"),
+    (API33_POLICY.replace("mInputRestricted=false", "mInputRestricted=unknown"), "monitor-unavailable"),
+    (API33_POLICY.replace("mIsShowing=false", "mIsShowing=false-extra"), "monitor-unavailable"),
+    (API33_POLICY.replace("KeyguardStateMonitor", "another-service"), "monitor-unavailable"),
+    (API33_POLICY.replace("KeyguardStateMonitor", "  KeyguardStateMonitor"), "monitor-unavailable"),
+    (API33_POLICY.replace("mIsShowing", "  mIsShowing"), "monitor-unavailable"),
+    (API33_POLICY.replace("KeyguardServiceDelegate", "another-service"), "monitor-unavailable"),
+    (API33_POLICY + API33_POLICY, "monitor-unavailable"),
+    (API33_POLICY.replace("      mCurrentUserId", "    unrelated\n      mCurrentUserId"), "monitor-unavailable"),
+    ("showingAndNotOccluded=true\n", "monitor-unavailable"),
+    ("", "monitor-unavailable"),
+])
+def test_hosted_api33_uses_live_user_zero_keyguard_and_input_callbacks(policy, signal):
+    ui = subject.ProductionUi(lambda *args: policy)
+    ui.hosted_api33 = True
+    assert ui._keyguard_signal() == signal
+    assert subject.ProductionUi(lambda *args: API33_POLICY)._keyguard_signal() == "showingAndNotOccluded"
+
+
+def test_notification_power_filter_uses_only_global_fields_and_fixed_values():
+    import subprocess
+    shell = _power_test_shell()
+    if shell is None:
+        pytest.skip("POSIX shell unavailable")
+    power = ("  mWakefulness=Awake\n  mIsPowered=true\n  mStayOn=false\n  mPrivate=private\n"
+             "mWakefulness=0\n  mStayOn=private\n  mWakefulness=Asleep-private")
+    script = ("dumpsys() { printf '%070000d\\n' 0; printf '%s\\n' " + subject.shlex.quote(power) +
+              "; }; " + subject.NOTIFICATION_POWER_SCRIPT)
+    raw = subprocess.run([shell, "-c", script], capture_output=True, text=True, check=True).stdout
+    assert "private" not in raw and len(raw) < 128
+    error = subject.DeviceUiUnavailable("device-locked", policy_signal="multiple")
+    facts = subject._notification_visibility(error, lambda *args: raw)
+    assert facts["isPowered"] == "true" and facts["policySignal"] == "multiple"
+    assert "wakefulness" not in facts and "stayOn" not in facts
+
+
+def test_notification_visibility_unavailable_diagnostics_do_not_replace_primary_failure():
+    def unavailable(*args):
+        raise RuntimeError("private-diagnostic")
+    error = subject.DeviceUiUnavailable("device-locked", policy_signal="mShowingLockscreen")
+    facts = subject._notification_visibility(error, unavailable)
+    assert facts["source"] == "window-policy" and facts["keyguard"] == "unavailable"
+    assert "wakefulness" not in facts and "private-diagnostic" not in json.dumps(facts)
 
 
 @pytest.mark.parametrize(("visibility", "permission", "expected_taps"), [

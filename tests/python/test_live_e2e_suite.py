@@ -748,7 +748,7 @@ def test_lan_network_context_reaches_local_child_suites(tmp_path: Path, monkeypa
     assert summary["network_context"]["lan_bind_address"] == "192.0.2.11"
     assert [suite["network_scope"] for suite in summary["suites"]] == ["lan", "lan"]
     assert option_values(commands[0], "--p2p-bind-interface-name") == []
-    assert option_values(commands[0], "--p2p-bind-interface-address") == ["192.0.2.11"]
+    assert option_values(commands[0], "--p2p-bind-interface-address") == []
     assert option_values(commands[0], "--lan-bind-addr") == ["192.0.2.11"]
     assert option_values(commands[1], "--lan-bind-addr") == ["192.0.2.11"]
     assert option_values(commands[1], "--p2p-bind-interface-address") == ["192.0.2.11"]
@@ -1118,6 +1118,31 @@ def test_native_ed2k_legacy_offers_runs_existing_server_session(tmp_path: Path) 
     assert option_values(command, "--client2-identity") == ["stock_emule"]
     assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
     assert "--verify-legacy-offer-budget" in command
+    assert "--verify-unlimited-offers" not in command
+    assert "--verify-offerfiles-v1-stock-fallback" not in command
+
+
+@pytest.mark.parametrize(("suite", "flag", "excluded"), [
+    ("native-ed2k-unlimited-offers", "--verify-unlimited-offers", "--verify-search-phrases"),
+    ("native-ed2k-delayed-offers", "--verify-delayed-offers", "--verify-unlimited-offers"),
+    ("native-ed2k-phrase-search", "--verify-search-phrases", "--verify-unlimited-offers"),
+])
+def test_opt_in_stock_lan_sessions_are_independent(tmp_path: Path, suite: str, flag: str, excluded: str) -> None:
+    spec = suite_spec(suite)
+    assert spec.network_scope == "lan" and not spec.default_enabled
+    server = tmp_path / "server.exe"
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.5", ed2k_server_exe=server,
+    )
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert option_values(command, "--client2-identity") == ["stock_emule"]
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert flag in command
+    assert excluded not in command
+    assert "--verify-legacy-offer-budget" not in command
     assert "--verify-offerfiles-v1-stock-fallback" not in command
 
 
@@ -1138,6 +1163,66 @@ def test_native_ed2k_buddy_callback_runs_existing_bilateral_case(tmp_path: Path)
     assert option_values(command, "--ed2k-server-exe") == [str(server)]
     assert option_values(command, "--protocol-case") == ["plain-server-plain-clients"]
     assert option_values(command, "--transfer-scenario") == ["buddy-callback"]
+
+
+@pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
+def test_native_secure_ident_selected_without_overrides(tmp_path, peer, identity):
+    selected = suite_spec("native-ed2k-secure-ident-" + peer)
+    server = tmp_path / "ed2k-server"
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", client2_app_exe=tmp_path / "mfc.exe", ed2k_server_exe=server,
+        amule_revision="b" * 40,
+    )
+    assert not selected.default_enabled
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert "--verify-native-identity" in command
+    assert option_values(command, "--client2-identity") == [identity]
+    assert option_values(command, "--client2-app-exe") == []
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert option_values(command, "--fixture-size-bytes") == ["2097152"]
+    assert option_values(command, "--amule-revision") == (["b" * 40] if peer == "amule" else [])
+
+
+def test_duplicate_blocks_use_explicit_plain_mfc_diagnostics(tmp_path):
+    selected = suite_spec("native-ed2k-duplicate-blocks")
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", ed2k_server_exe=tmp_path / "server", client2_app_exe=tmp_path / "client",
+        p2p_bind_interface_address="192.0.2.5", p2p_bind_interface_name="Ethernet",
+    )
+    assert not selected.default_enabled
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert "--verify-duplicate-blocks" in command
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert "--p2p-bind-interface-name" not in command
+    assert "--p2p-bind-interface-address" not in command
+    assert option_values(command, "--protocol-case") == ["plain-server-plain-clients"]
+    assert option_values(command, "--fixture-size-bytes") == ["12582912"]
+    assert option_values(command, "--ed2k-server-exe") == [str(tmp_path / "server")]
+    assert option_values(command, "--client2-app-exe") == [str(tmp_path / "client")]
+
+
+@pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
+def test_native_queued_grant_selected_without_overrides(tmp_path, peer, identity):
+    selected = suite_spec("native-ed2k-queued-grant-" + peer)
+    server = tmp_path / "ed2k-server"
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", client2_app_exe=tmp_path / "mfc.exe", ed2k_server_exe=server,
+        amule_revision="b" * 40,
+    )
+    assert not selected.default_enabled
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert "--verify-queued-grant" in command
+    assert option_values(command, "--client2-identity") == [identity]
+    assert option_values(command, "--client2-app-exe") == []
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert option_values(command, "--fixture-size-bytes") == ["262144"]
+    assert option_values(command, "--amule-revision") == (["b" * 40] if peer == "amule" else [])
 
 
 def test_native_slot_recycle_uses_frozen_stock_and_owns_peer_binding(tmp_path: Path) -> None:
@@ -1349,6 +1434,26 @@ def test_installer_controller_surface_allows_public_search_availability_gap(tmp_
     assert option_values(sonarr_commands[0], "--download-proof-mode") == ["handoff"]
 
 
+def test_parity_swarm_is_opt_in_and_requires_mixed_transfers_and_contention(tmp_path):
+    selected = suite_spec("local-parity-swarm-matrix")
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", ed2k_server_exe=tmp_path / "server", app_exe=tmp_path / "standard",
+        client2_app_exe=tmp_path / "diagnostics",
+    )
+    assert option_values(command, "--app-exe") == [str((tmp_path / "diagnostics").resolve())]
+    assert "--client2-app-exe" not in command
+    assert not selected.default_enabled and selected.network_scope == "lan"
+    assert script_name(command) == "local-parity-swarm-matrix.py"
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--ed2k-server-exe") == [str((tmp_path / "server").resolve())]
+    assert option_values(command, "--cell") == ["transfer", "queuing"]
+    assert option_values(command, "--mfc-count") == ["1"]
+    assert option_values(command, "--rust-count") == ["2"]
+    assert option_values(command, "--queue-slot-cap") == ["1"]
+
+
 def test_godzilla_local_swarm_is_explicit_local_protocol_suite(tmp_path: Path, monkeypatch) -> None:
     commands: list[list[str]] = []
     monkeypatch.setattr(
@@ -1534,6 +1639,159 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--bootstrap-mode") == ["preseed"]
     assert option_values(command, "--nodes-dat-fixture-mode") == ["truncated"]
     assert option_values(command, "--min-contacts-per-client") == ["0"]
+
+
+@pytest.mark.parametrize("case", ["buddy-serving", "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback",
+                                  "tcp-check-stock"])
+def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) -> None:
+    spec = suite_spec("native-kad-" + case)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.10", amule_revision="b" * 40,
+    )
+    assert not spec.default_enabled and spec.network_scope == "lan"
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert option_values(command, "--native-firewall-case") == [case]
+    assert "--amule-revision" not in command
+
+
+@pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous", "buddy-nat", "buddy-nat-restricted",
+                                  "buddy-nat-quic", "buddy-nat-utp", "buddy-promotion", "buddy-fallback",
+                                  "tcp-check-amule", "buddy-crypt-stock", "buddy-crypt-amule"])
+def test_native_buddy_uses_fresh_amule_in_isolation(tmp_path: Path, case: str) -> None:
+    spec = suite_spec("native-kad-" + case)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.10", amule_revision="b" * 40,
+    )
+    assert not spec.default_enabled and spec.network_scope == "lan"
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert option_values(command, "--native-firewall-case") == [case]
+    assert option_values(command, "--amule-revision") == ["b" * 40]
+
+
+
+@pytest.mark.parametrize("case", ["recovery", "translation"])
+def test_native_kad_firewall_changes_are_explicit_local_cases(tmp_path: Path, case: str) -> None:
+    spec = suite_spec("native-kad-firewall-" + case)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.10",
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert option_values(command, "--native-firewall-case") == [case]
+    assert "--amule-revision" not in command
+
+
+@pytest.mark.parametrize("peer", ["stock", "amule"])
+@pytest.mark.parametrize("setting", ["enabled", "disabled"])
+def test_native_kad_pairs_cover_both_ed2k_preferences(tmp_path: Path, peer: str, setting: str) -> None:
+    case = f"verify-{peer}-{setting}"
+    spec = suite_spec("native-kad-" + case)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10",
+        amule_revision="b" * 40,
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert command[command.index("--native-firewall-case") + 1] == case
+    if peer == "amule":
+        assert command[command.index("--amule-revision") + 1] == "b" * 40
+    else:
+        assert "--amule-revision" not in command
+
+
+@pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
+@pytest.mark.parametrize(("case", "scenario"), [("listener", "native-peer-listener"), ("smart-id", "native-smart-id")])
+def test_native_owned_listener_uses_only_the_selected_client(tmp_path: Path, peer, identity, case, scenario):
+    spec = suite_spec(f"native-ed2k-{case}-{peer}")
+    command = live_e2e_suite.build_suite_command(
+        spec=spec, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release",
+        artifacts_dir=tmp_path / "artifacts", lan_bind_addr="192.0.2.10", amule_revision="c" * 40,
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert option_values(command, "--client2-identity") == [identity]
+    assert option_values(command, "--transfer-scenario") == [scenario]
+    assert option_values(command, "--amule-revision") == (["c" * 40] if peer == "amule" else [])
+    assert "--ed2k-server-exe" not in command
+
+
+@pytest.mark.parametrize("kind", [
+    "disabled", "optional", "required", "disabled-required", "missing-address", "required-missing-address",
+    "disabled-missing-address", "disabled-required-missing-address", "peer-disabled", "peer-disabled-missing-address",
+])
+def test_native_callback_discovery_selects_the_requested_policy(tmp_path: Path, kind: str) -> None:
+    spec = suite_spec("native-kad-direct-callback-" + kind)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10",
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert command[command.index("--native-direct-callback") + 1] == kind
+    assert "--amule-revision" not in command
+
+
+@pytest.mark.parametrize("kind", [
+    "disabled", "optional", "required", "missing-address", "required-missing-address", "disabled-missing-address", "peer-disabled", "peer-disabled-missing-address",
+])
+def test_native_callback_queue_selects_the_requested_policy(tmp_path: Path, kind: str) -> None:
+    spec = suite_spec("native-kad-queued-callback-" + kind)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10",
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert command[command.index("--native-queued-callback") + 1] == kind
+    assert "--amule-revision" not in command
+
+
+@pytest.mark.parametrize(("kind", "suite_name"), [
+    ("direct", "source-replay-direct"), ("buddy", "source-replay-buddy"),
+    ("stock-direct", "stock-replay-direct"), ("stock-buddy", "stock-replay-buddy"),
+    ("translated", "source-replay-translated"), ("stock-translated", "stock-replay-translated"),
+])
+def test_native_replay_selects_the_requested_source_type(tmp_path: Path, kind: str, suite_name: str) -> None:
+    spec = suite_spec("native-kad-" + suite_name)
+    command = live_e2e_suite.build_suite_command(
+        spec=spec,
+        scripts_dir=tmp_path / "scripts",
+        python_executable="python",
+        workspace_root=tmp_path / "workspace",
+        configuration="Release",
+        artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.10", amule_revision="b" * 40,
+    )
+    assert not spec.default_enabled
+    assert script_name(command) == "local-kad-mixed-client-swarm.py"
+    assert command[command.index("--native-source-replay") + 1] == kind
+    if kind.startswith("stock-"):
+        assert "--amule-revision" not in command
+    else:
+        assert command[command.index("--amule-revision") + 1] == "b" * 40
 
 
 def test_native_kad_ingress_selects_the_mixed_client_witness(tmp_path: Path) -> None:
@@ -3020,7 +3278,9 @@ def test_live_process_monitor_profile_dir_is_separate_from_synthetic_seed(tmp_pa
 
 def test_package_helper_profile_forwards_dependency_options(tmp_path: Path, monkeypatch) -> None:
     commands: list[list[str]] = []
-    cache_root = tmp_path / "arr-cache"
+    output = tmp_path / "output"
+    monkeypatch.setattr(live_e2e_suite.live_dependencies, "get_workspace_output_root", lambda: output)
+    cache_root = output / "cache/test-tools-cache"
     prowlarr_exe = tmp_path / "tools" / "Prowlarr.exe"
     radarr_exe = tmp_path / "tools" / "Radarr.exe"
     sonarr_exe = tmp_path / "tools" / "Sonarr.exe"

@@ -68,6 +68,50 @@ def use_fixture_socket(monkeypatch: pytest.MonkeyPatch, udp: PublicationSocket) 
     monkeypatch.setattr(inbound_kad_publish, "time", SimpleNamespace(monotonic=lambda: udp.now))
 
 
+@pytest.mark.parametrize(
+    ("expected", "encoded"),
+    [
+        (
+            1,
+            "e44322222222222222222222222222222222010007070707070707070707070707070707"
+            "040201000111005562756e74752053616d706c652e69736f080100020010090100150102"
+            "010003030050726f",
+        ),
+        (
+            2,
+            "e44322222222222222222222222222222222010007070707070707070707070707070707"
+            "040201000111005562756e74752053616d706c652e69736f080100020010090100150202"
+            "010003030050726f",
+        ),
+        (
+            4,
+            "e44322222222222222222222222222222222010007070707070707070707070707070707"
+            "040201000111005562756e74752053616d706c652e69736f080100020010090100150402"
+            "010003030050726f",
+        ),
+        (
+            65500,
+            "e44322222222222222222222222222222222010007070707070707070707070707070707"
+            "040201000111005562756e74752053616d706c652e69736f08010002001008010015dcff"
+            "02010003030050726f",
+        ),
+    ],
+)
+def test_read_kad_keyword_complete_sources(expected: int, encoded: str) -> None:
+    """Read the actual single-result Rust keyword packets with the independent tag codec."""
+    packet = bytes.fromhex(encoded)
+    assert packet[:2] == b"\xe4\x43"
+    assert packet[2:18] == bytes([0x22]) * 16
+    assert int.from_bytes(packet[18:20], "little") == 1
+    assert packet[20:36] == bytes([7]) * 16
+    tags = ed2k_wire.decode_tag_sequence(packet[37:], packet[36])
+    assert all(raw[0] & 0x80 == 0 for _name, _value, raw in tags)
+    assert [count for name, count, _raw in tags if name == ed2k_wire.FT_SOURCES] == [expected]
+    values = {name: value for name, value, _raw in tags}
+    assert values[ed2k_wire.FT_FILENAME] == "Ubuntu Sample.iso"
+    assert values[ed2k_wire.FT_FILESIZE] == 4096
+
+
 def test_publish_layouts_and_ack_correlation(monkeypatch: pytest.MonkeyPatch) -> None:
     udp = PublicationSocket()
     use_fixture_socket(monkeypatch, udp)

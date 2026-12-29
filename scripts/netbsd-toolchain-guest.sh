@@ -7,6 +7,7 @@ echo 'EMULEBB_NETBSD_RUST_STAGE identity'
 trap 'status=$?; if [ "$status" -ne 0 ]; then echo "EMULEBB_NETBSD_RUST_FAILED $stage"; fi' EXIT
 test "$(uname -sr)" = 'NetBSD 11.1'
 target="$(uname -p)-unknown-netbsd"
+expected_rust=$2
 media=/mnt/input
 test "$(sha256 -q "$media/checksums.txt")" = "$1"
 mkdir /mnt/dist /mnt/rust /mnt/proof
@@ -16,8 +17,10 @@ stage=install
 while read -r digest name; do
     test "$(sha256 -q "$media/$name")" = "$digest"
     case "$name" in
-        rust-1.98.1-*.tar.xz|rust-std-1.98.1-*.tar.xz) (cd /mnt/dist && tar -xJf "$media/$name") ;;
-        rust-1.98.1-*.tar|rust-std-1.98.1-*.tar) (cd /mnt/dist && tar -xf "$media/$name") ;;
+        "rust-$expected_rust-$target.tar.xz"|"rust-std-$expected_rust-$target.tar.xz")
+            (cd /mnt/dist && tar -xJf "$media/$name") ;;
+        "rust-$expected_rust-$target.tar"|"rust-std-$expected_rust-$target.tar")
+            (cd /mnt/dist && tar -xf "$media/$name") ;;
         *) continue ;;
     esac
     (
@@ -25,7 +28,7 @@ while read -r digest name; do
         cd "/mnt/dist/${archive%.tar}"
         case "$name" in
             rust-std-*) components="rust-std-$target" ;;
-            rust-1.98.1-aarch64-*) components=rustc,cargo ;;
+            rust-*-aarch64-*) components=rustc,cargo ;;
             *) components="rustc,cargo,rust-std-$target" ;;
         esac
         /bin/sh ./install.sh --prefix=/mnt/rust --disable-ldconfig --components="$components"
@@ -42,9 +45,13 @@ if [ "$target" = aarch64-unknown-netbsd ]; then
     export LD_LIBRARY_PATH
 fi
 rust_version=$(rustc --version --verbose)
-test "$(printf '%s\n' "$rust_version" | sed -n 's/^release: //p')" = 1.98.1
+test "$(printf '%s\n' "$rust_version" | sed -n 's/^release: //p')" = "$expected_rust"
 test "$(printf '%s\n' "$rust_version" | sed -n 's/^host: //p')" = "$target"
-cargo --version | grep -Eq '^cargo 1\.98\.1( |$)'
+cargo_version=$(cargo --version)
+case "$cargo_version" in
+    "cargo $expected_rust"|"cargo $expected_rust "*) ;;
+    *) exit 1 ;;
+esac
 
 stage=link
 echo 'EMULEBB_NETBSD_RUST_STAGE link'
@@ -86,7 +93,7 @@ PY
     if test -f "$media/build.sh"; then
         stage=source
         echo 'EMULEBB_NETBSD_RUST_STAGE source'
-        /bin/sh "$media/build.sh" "$1" "$2"
+        /bin/sh "$media/build.sh" "$1" "$3" "$expected_rust"
     fi
     umount /usr/pkg
 fi

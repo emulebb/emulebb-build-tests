@@ -4,8 +4,10 @@ import math
 import socket
 import struct
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from ipaddress import IPv4Address
+from pathlib import Path
 from select import select
 
 from emule_test_harness import ed2k_wire as wire
@@ -13,6 +15,7 @@ from emule_test_harness import ed2k_wire as wire
 
 def receive_frame(
     stream: socket.socket, deadline: float, *, allow_eof: bool = False,
+    on_reset: Callable[[], None] | None = None,
 ) -> tuple[bytes, wire.Ed2kFrame] | None:
     """Read a bounded frame under one deadline, distinguishing clean EOF from truncation."""
     data = bytearray()
@@ -23,7 +26,13 @@ def receive_frame(
             if remaining <= 0:
                 raise TimeoutError("Native TCP witness exceeded its frame deadline")
             stream.settimeout(remaining)
-            chunk = stream.recv(size - len(data))
+            try:
+                chunk = stream.recv(size - len(data))
+            except ConnectionResetError:
+                if data or not allow_eof or on_reset is None:
+                    raise
+                on_reset()
+                return False
             if not chunk:
                 if allow_eof and not data:
                     return False
@@ -68,28 +77,106 @@ def send_assignment(
     return identity, frame
 
 
-def smart_id_assignments(identity: str) -> tuple[int | None, ...]:
-    """Return the seeded HighID, zero, and expected LowID attempts for an oracle."""
+def smart_id_assignments(identity: str, *, pending_zero: bool = True) -> tuple[int | None, ...]:
+    """Start with a HighID, then consume the client's full armed budget before its final LowID."""
     if identity not in ("stock_emule", "amule"):
         raise ValueError("Smart ID witness requires stock eMule or official aMule")
     # Stock and aMule exhaust different armed budgets. Zero consumes one slot.
-    return (None, 0, 1, 2) if identity == "stock_emule" else (None, 0, 1, 2, 3)
+    count = 3 if identity == "stock_emule" else 4
+    first = 0 if pending_zero else 1
+    return (None, *range(first, first + count))
+
+
+def confirm_amule_resets(log: Path, resets: list[tuple[str, int]]) -> None:
+    """After clean shutdown, corroborate a frame-boundary RST on each distinct server."""
+    if not resets:
+        return
+    with log.open("rb") as stream:
+        content = stream.read(1024 * 1024 + 1)
+    if len(content) > 1024 * 1024:
+        raise wire.Ed2kWireError("The disposable aMule log exceeded its witness budget")
+    lines = content.decode("utf-8", errors="replace").splitlines()
+    for endpoint, assigned_id in resets:
+        reason = "rejected our login (no client ID assigned). Disconnecting." if assigned_id == 0 else "timed out."
+        suffix = f"({endpoint}) {reason}"
+        if sum(line.endswith(suffix) for line in lines) != 1:
+            raise wire.Ed2kWireError(f"Unconfirmed aMule disconnect from {endpoint} after ID {assigned_id}")
+
+
+def observe_established_zero(
+    stream: socket.socket, *, identity: str, login_ip: str, endpoint: tuple[str, int],
+    expected_user_hash: bytes, accepted_id: int, tcp_port: int, deadline: float,
+    amule_resets: list[tuple[str, int]] | None = None,
+) -> dict:
+    """Issue an ordered follow-up after the final LowID published its expected share."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Smart ID witness exceeded its established session deadline")
+    stream.settimeout(remaining)
+    zero = wire.encode_frame(wire.OP_IDCHANGE, bytes(8))
+    if identity == "amule":
+        # On Windows the ASIO close can reset even a fully consumed stream.
+        # Only the native driver can confirm that close after clean shutdown.
+        stream.sendall(zero)
+        on_reset = None
+        if amule_resets is not None:
+            on_reset = partial(amule_resets.append, (f"{endpoint[0]}:{endpoint[1]}", 0))
+        while receive_frame(stream, deadline, allow_eof=True, on_reset=on_reset) is not None:
+            pass
+        return {"zeroFrameHex": zero.hex(), "closedByClient": True}
+    if identity != "stock_emule":
+        raise ValueError("Unknown established session fixture")
+
+    # TCP ordering proves that stock processed the zero before the callback.
+    # A new listener proves that a previous connection cannot satisfy it.
+    host, port = endpoint
+    bound = IPv4Address(host)
+    if not bound.is_private or bound.is_unspecified:
+        raise ValueError("The callback listener must use the isolated server address")
+    with socket.create_server((host, 0)) as listener:
+        target = socket.inet_aton(host) + struct.pack("<H", listener.getsockname()[1])
+        callback = wire.encode_frame(wire.OP_CALLBACKREQUESTED, target)
+        stream.sendall(zero + callback)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("No remaining time for a post-zero callback")
+        listener.settimeout(remaining)
+        peer, address = listener.accept()
+        with peer:
+            raw, frame = receive_frame(peer, deadline)
+    wanted = b"\x10" + expected_user_hash + struct.pack("<IH", accepted_id, tcp_port)
+    server = socket.inet_aton(host) + struct.pack("<H", port)
+    if (address[0] != login_ip or (frame.marker, frame.opcode) != (wire.PROTO_EDONKEY, wire.OP_HELLO)
+            or not frame.payload.startswith(wanted) or not frame.payload.endswith(server)
+            or len(frame.payload) < 33):
+        raise wire.Ed2kWireError("The post-zero HELLO lost the accepted LowID, peer or server")
+    # Make sure the server endpoint really follows the full HELLO tag vector.
+    count = struct.unpack_from("<I", frame.payload, 23)[0]
+    wire.decode_tag_sequence(frame.payload[27:-6], count)
+    return {
+        "zeroFrameHex": zero.hex(), "closedByClient": False, "acceptedId": accepted_id,
+        "callbackFrameHex": callback.hex(), "helloFrameHex": raw.hex(),
+    }
 
 
 def observe_smart_id_assignments(
     listeners: Sequence[socket.socket], *, identity: str, expected_user_hash: bytes,
     expected_shared_hash: bytes, timeout_seconds: float, expected_shared_size: int | None = None,
     transcript: list[dict[str, object]] | None = None,
+    pending_zero: bool = True, check_established: bool = False, follow_native_order: bool = False,
+    amule_resets: list[tuple[str, int]] | None = None,
 ) -> list[dict[str, object]]:
     """Drive an expected Smart ID sequence over prebound fixture listeners.
 
     The caller owns one disposable process, its Smart ID, Safe Connect and
-    reconnect settings, and cleanup of all supplied listeners. The supplied
-    order is a fixture expectation. The transcript records matching offers or
-    clean EOF on each socket. A deadline expiry fails the fixture and cannot
-    count as a refused login. Native qualification requires a separate run.
+    reconnect settings, and cleanup of all supplied listeners. By default
+    require server-list order. Native clients may shuffle their list, so
+    optionally assign by observed serial login instead. Each listener can
+    only be used once. Require matching offers or clean EOF within one
+    deadline. The native aMule runner also checks any frame-boundary
+    resets against its private log. A fixture timeout always fails.
     """
-    assignments = smart_id_assignments(identity)
+    assignments = smart_id_assignments(identity, pending_zero=pending_zero)
     if len(expected_user_hash) != 16 or len(expected_shared_hash) != 16:
         raise ValueError("Smart ID witness requires 16-byte login and shared file hashes")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -101,22 +188,27 @@ def observe_smart_id_assignments(
         or len(addresses) != 1
         or any(not address.is_private or address.is_unspecified for address in addresses)
     ):
-        raise ValueError("Smart ID witness needs distinct listeners on one private IPv4 address in server-list order")
-    deadline = time.monotonic() + timeout_seconds
+        raise ValueError("Smart ID witness needs distinct listeners on one private IPv4 address")
+    started = time.monotonic()
+    deadline = started + timeout_seconds
     transcript = [] if transcript is None else transcript
     share_hex = expected_shared_hash.hex()
-    for index, (listener, endpoint, assigned_id) in enumerate(zip(listeners, endpoints, assignments, strict=True)):
+    pending = list(listeners)
+    for index, assigned_id in enumerate(assignments):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Smart ID witness exceeded its login deadline")
-        ready, _, _ = select(listeners[index:], [], [], remaining)
+        ready, _, _ = select(pending, [], [], remaining)
         if not ready:
             raise TimeoutError(f"Smart ID witness did not reach server attempt {index + 1}")
-        if ready != [listener]:
+        if len(ready) != 1 or ready[0] not in pending or (not follow_native_order and ready[0] != pending[0]):
             raise wire.Ed2kWireError(
                 f"Unexpected server connection order at Smart ID attempt {index + 1}: "
                 f"{[candidate.getsockname() for candidate in ready]!r}"
             )
+        listener = ready[0]
+        pending.remove(listener)
+        endpoint = listener.getsockname()[:2]
         stream, peer = listener.accept()
         # No new login can linger queued on an endpoint this scenario has used.
         listener.close()
@@ -132,11 +224,17 @@ def observe_smart_id_assignments(
                 "loginUserHash": login["user_hash"],
                 "assignedId": struct.unpack_from("<I", assignment, 6)[0],
                 "assignmentFrameHex": assignment.hex(),
+                # Time to the next assignment includes the next validated
+                # LOGINREQUEST, unlike the time to EOF on this socket.
+                "assignmentOffsetSeconds": sent_at - started,
                 "expectedAcceptance": should_accept,
             }
             transcript.append(receipt)
             offer_frame = None
-            while (received := receive_frame(stream, deadline, allow_eof=True)) is not None:
+            on_reset = None
+            if identity == "amule" and not should_accept and amule_resets is not None:
+                on_reset = partial(amule_resets.append, (receipt["serverEndpoint"], receipt["assignedId"]))
+            while (received := receive_frame(stream, deadline, allow_eof=True, on_reset=on_reset)) is not None:
                 raw, frame = received
                 if frame.opcode == wire.OP_OFFERFILES and any(
                     offer["fileHash"] == share_hex
@@ -154,4 +252,136 @@ def observe_smart_id_assignments(
             })
             if should_accept != (offer_frame is not None):
                 raise wire.Ed2kWireError(f"Unexpected acceptance at Smart ID server attempt {index + 1}")
+            if check_established and index == len(assignments) - 1:
+                receipt["established"] = observe_established_zero(
+                    stream, identity=identity, login_ip=peer[0], endpoint=endpoint,
+                    expected_user_hash=expected_user_hash, accepted_id=assigned_id,
+                    tcp_port=login["tcp_port"], deadline=deadline,
+                    amule_resets=amule_resets,
+                )
     return transcript
+
+
+def _login_record(
+    row: dict, network: dict, name: str, transport: str, options: int, *, masked: bool,
+) -> tuple[dict, bytes]:
+    """Check a decoded login and normalize only the four CT_SERVER_FLAGS value bytes."""
+    raw = bytes.fromhex(row["login"])
+    login = wire.decode_login_request(raw)
+    tags = wire.decode_tag_sequence(raw[26:], login["tag_count"])
+    expected = {"subject": "51", "observer": "52", "callback": "53"}[name] * 16
+    assigned = row["assignedId"]
+    if (row["server"] != network["server"] or row["transport"] != transport
+            or login["user_hash"] != expected or login["client_id"] != 0 or not login["tcp_port"]
+            or type(assigned) is not int or assigned <= 0
+            or [key for key, _, _ in tags] != [wire.CT_NAME, 0x11, wire.CT_SERVER_FLAGS, 0xFB]
+            or tags[0][1] != "Sample Login"):
+        raise wire.Ed2kWireError(f"Changed {name} login authority, transport or tag sequence")
+    if name == "callback":
+        if assigned >= wire.LOW_ID_CEILING:
+            raise wire.Ed2kWireError("The independent callback witness must receive a LowID")
+    elif assigned != int.from_bytes(IPv4Address(network[name]).packed, "little"):
+        raise wire.Ed2kWireError(f"Wrong {name} HighID")
+    advertised = 1 if masked else options
+    flags = 0x0119 | (advertised << 9)
+    if tags[2][1] != flags or tags[2][2][-4:] != struct.pack("<I", flags):
+        raise wire.Ed2kWireError("Unexpected CT_SERVER_FLAGS in the managed login")
+    normalized = raw[:26] + b"".join(
+        tag[:-4] if key == wire.CT_SERVER_FLAGS else tag for key, _, tag in tags
+    )
+    return {
+        "hash": expected, "id": assigned, "port": login["tcp_port"],
+        "options": options, "advertised": advertised, "flags": flags,
+    }, normalized
+
+
+def _peer_transfer(record: dict, sender: dict, target: dict, server: bytes, mode: str) -> None:
+    """Join the two peer messages to the accepted logins, including the HELLO server trailer."""
+    if record.get("mode") != mode:
+        raise wire.Ed2kWireError("Unexpected peer transport selected from server metadata")
+    if mode == "clear-suppressed-by-fixture":
+        if set(record) != {"mode"}:
+            raise wire.Ed2kWireError("A required connection must not send a clear HELLO")
+        return
+    for key, identity in (("hello", sender), ("answer", target)):
+        payload = bytes.fromhex(record[key])
+        if key == "hello" and payload[:1] != b"\x10":
+            raise wire.Ed2kWireError("Invalid HELLO hash length")
+        peer = wire.decode_login_request(payload[int(key == "hello"):-6])
+        misc = [tag["value"] for tag in peer["tags"] if tag["name"] == 0xFE]
+        # Test the request/support preferences independently of the synthetic
+        # required-policy control, which is not an exposed client setting.
+        if (payload[-6:] != server or peer["user_hash"] != identity["hash"]
+                or peer["client_id"] != identity["id"] or peer["tcp_port"] != identity["port"]
+                or len(misc) != 1 or (misc[0] >> 7) & 3 != identity["options"] & 3):
+            raise wire.Ed2kWireError(f"Peer {key} did not match the accepted login and preferences")
+
+
+def _source_reply(record: dict, file: int, target: dict, host: str) -> int:
+    """Require the single HighID, complete hash-bearing options byte and requested file."""
+    reply = wire.decode_found_sources(bytes.fromhex(record["reply"]), obfuscated=True)
+    options = target["advertised"] | 0x80
+    expected = {
+        "client_id": target["id"], "port": target["port"], "kind": "high-id", "host": host,
+        "crypt_options": options, "user_hash": target["hash"],
+    }
+    if reply["hash"] != f"{file:02X}" * 16 or reply["sources"] != [expected]:
+        raise wire.Ed2kWireError("FOUNDSOURCES_OBFU changed file, source identity, hash bit or preferences")
+    return options
+
+
+def verify_login_preferences(network: dict, controls: dict, trials: list[dict]) -> list[dict]:
+    """Check both A/B directions against one endpoint with a stable pair of observers.
+
+    This controlled eD2K server comparison cannot grant a cross-client catalog verdict.
+    """
+    host, port = network["server"].split(":")
+    trailer = IPv4Address(host).packed + struct.pack("<H", int(port))
+    observer, _ = _login_record(controls["observer"], network, "observer", "obfuscated", 1, masked=False)
+    callback, _ = _login_record(controls["callback"], network, "callback", "obfuscated", 3, masked=False)
+    plans = [
+        (entry, options, masked)
+        for options in (3, 7)
+        for entry in ("known", "endpoint-only", "plaintext-control")
+        if not (options == 7 and entry == "plaintext-control")
+        for masked in (True, False)
+    ]
+    if len(trials) != len(plans):
+        raise wire.Ed2kWireError("Incomplete login A/B matrix")
+    normalized = None
+    checked = []
+    for index, (entry, options, masked) in enumerate(plans):
+        trial = trials[index]
+        if (trial["entry"] != entry or trial["options"] != options or trial["masked"] is not masked):
+            raise wire.Ed2kWireError("Wrong or repeated login control")
+        transport = "plaintext" if entry == "plaintext-control" else "obfuscated"
+        subject, identity = _login_record(trial["subject"], network, "subject", transport, options, masked=masked)
+        if normalized is None:
+            normalized = identity
+        if normalized != identity:
+            raise wire.Ed2kWireError("The trials changed login bytes outside CT_SERVER_FLAGS")
+        production = trial["subject"]["matchesProduction"]
+        if production is not (masked == (transport == "obfuscated")):
+            raise wire.Ed2kWireError("The production transport mask changed. Review the interoperability decision.")
+        outgoing, incoming, reverse = trial["outgoing"], trial["incoming"], trial["callback"]
+        _source_reply(outgoing, 0x71, observer, network["observer"])
+        advertised = _source_reply(incoming, 0x31 + index, subject, network["subject"])
+        request = wire.decode_callback_requested(bytes.fromhex(reverse["reply"]))
+        if (reverse["lowId"] != callback["id"] or request["payload_length"] != 23
+                or request["peer_host"] != network["subject"] or request["peer_port"] != subject["port"]
+                or request["user_hash"] != subject["hash"] or request["connect_options"] != subject["advertised"]):
+            raise wire.Ed2kWireError("CALLBACKREQUESTED changed peer attribution, extension or preferences")
+        inbound = "obfuscated"
+        if masked:
+            inbound = "plaintext" if options == 3 else "clear-suppressed-by-fixture"
+        _peer_transfer(outgoing["peer"], subject, observer, trailer, "obfuscated")
+        _peer_transfer(incoming["peer"], observer, subject, trailer, inbound)
+        _peer_transfer(reverse["peer"], callback, subject, trailer, "obfuscated")
+        checked.append({
+            "entry": entry, "serverTransport": transport, "localOptions": options, "masked": masked,
+            "matchesProduction": production, "loginFlags": subject["flags"], "acceptedId": subject["id"],
+            "sourceOptionsWithHash": advertised, "callbackOptions": request["connect_options"],
+            "fromSubject": outgoing["peer"]["mode"], "fromSupportOnlyPeer": incoming["peer"]["mode"],
+            "fromRequestingCallbackPeer": reverse["peer"]["mode"],
+        })
+    return checked

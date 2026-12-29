@@ -52,12 +52,16 @@ def _receive(stream: socket.socket, deadline: float) -> wire.Ed2kFrame:
     return wire.decode_frame_bytes(header + wire._recv_exact(stream, size - 1), peer_protocol=True)
 
 
+def _fixture_user_hash(host: str) -> bytes:
+    return b"recycle-peer" + socket.inet_aton(host)
+
+
 def _greet(stream: socket.socket, hello: wire.Ed2kFrame, bind_address: str, port: int) -> None:
     if (hello.marker, hello.opcode) != (wire.PROTO_EDONKEY, OP_HELLO) or hello.payload[:1] != b"\x10":
         raise wire.Ed2kWireError("Native fixture peer expected HELLO")
     address = socket.inet_aton(bind_address)
     stream.sendall(encode_hello_answer(
-        user_hash=b"recycle-peer" + address,
+        user_hash=_fixture_user_hash(bind_address),
         client_id=int.from_bytes(address, "little"), tcp_port=port,
     ))
 
@@ -191,18 +195,25 @@ class HeldHashsetPeer(ExitStack):
         return covered
 
 
-def observe(bind_address: str, variant: int, submit_link: Callable[[str, str], None]) -> dict[str, object]:
+def observe(
+    bind_address: str, variant: int, submit_link: Callable[[str, str], None], *,
+    file_name: str = FILE_NAME,
+    before_accept: Callable[[socket.socket, bytes], None] | None = None,
+    between_grants: Callable[[int, bytes], None] | None = None,
+) -> dict[str, object]:
     """Grant, recycle, and regrant a partial transfer after an ordered socket barrier."""
     payload = bytes([variant]) + PAYLOAD[1:]
     file_hash = _md4_digest(payload)
     with socket.create_server((bind_address, 0)) as listener:
         listener.settimeout(55)
         port = listener.getsockname()[1]
-        link = f"ed2k://|file|{FILE_NAME}|{len(payload)}|{file_hash.hex()}|/|sources,{bind_address}:{port}|/"
+        link = f"ed2k://|file|{file_name}|{len(payload)}|{file_hash.hex()}|/|sources,{bind_address}:{port}|/"
         submit_link(link, file_hash.hex())
+        if before_accept is not None:
+            before_accept(listener, file_hash)
         stream, _ = listener.accept()
         with stream:
-            witness = _exchange(stream, bind_address, port, payload, file_hash)
+            witness = _exchange(stream, bind_address, port, payload, file_hash, file_name, between_grants)
     return {**witness, "sha256": hashlib.sha256(payload).hexdigest()}
 
 
@@ -212,8 +223,48 @@ def fixture_identity(variant: int) -> tuple[str, str]:
     return _md4_digest(payload).hex(), hashlib.sha256(payload).hexdigest()
 
 
+def first_payload_request(*, stream: socket.socket, receive, send, trace: list, file_hash: bytes,
+                          file_name: str, part_hashes: bytes = b"") -> wire.Ed2kFrame:
+    """Serve a complete scripted file's metadata and wait for the first request after the grant."""
+    if len(part_hashes) % 16:
+        raise ValueError("Expected whole part hashes")
+    granted = False
+    name = file_name.encode("ascii")
+    while True:
+        frame = receive()
+        if _answer_public_ip(stream, frame):
+            continue
+        if frame.marker != wire.PROTO_EDONKEY or frame.payload[:16] != file_hash:
+            raise wire.Ed2kWireError(f"Unexpected startup frame 0x{frame.opcode:02x}")
+        if frame.opcode == OP_REQUESTFILENAME:
+            send(OP_REQFILENAMEANSWER, file_hash + struct.pack("<H", len(name)) + name)
+        elif frame.opcode == OP_SETREQFILEID:
+            send(OP_FILESTATUS, file_hash + struct.pack("<H", 0))
+        elif frame.opcode == OP_HASHSETREQUEST:
+            send(OP_HASHSETANSWER, file_hash + struct.pack("<H", len(part_hashes) // 16) + part_hashes)
+        elif frame.opcode == OP_STARTUPLOADREQ and not granted:
+            send(OP_ACCEPTUPLOADREQ)
+            trace.append({"direction": "to-downloader", "opcode": OP_ACCEPTUPLOADREQ})
+            granted = True
+        elif frame.opcode == wire.OP_REQUESTPARTS and granted:
+            return frame
+        else:
+            raise wire.Ed2kWireError(f"Unexpected startup opcode 0x{frame.opcode:02x}")
+
+
+def first_grant(*, stream: socket.socket, receive, send, trace: list, file_hash: bytes, file_size: int, file_name: str):
+    """Complete the classic one-part startup and require one exact grant."""
+    frame = first_payload_request(stream=stream, receive=receive, send=send, trace=trace,
+                                  file_hash=file_hash, file_name=file_name)
+    first = wire.decode_requested_parts(frame, file_hash=file_hash, file_size=file_size)
+    if len(first) != 1 or (first[0].start, first[0].end) != (0, file_size):
+        raise wire.Ed2kWireError("Initial grant did not reserve the complete fixture range")
+    return first
+
+
 def _exchange(
     stream: socket.socket, bind_address: str, port: int, payload: bytes, file_hash: bytes,
+    file_name: str, between_grants: Callable[[int, bytes], None] | None,
 ) -> dict[str, object]:
     deadline = time.monotonic() + 30
     trace: list[dict[str, object]] = []
@@ -228,32 +279,9 @@ def _exchange(
 
     _greet(stream, receive(), bind_address, port)
 
-    granted = False
-    name = FILE_NAME.encode("ascii")
-    while True:
-        frame = receive()
-        if _answer_public_ip(stream, frame):
-            continue
-        if frame.marker != wire.PROTO_EDONKEY or frame.payload[:16] != file_hash:
-            raise wire.Ed2kWireError(f"Unexpected slot recycle startup frame 0x{frame.opcode:02x}")
-        if frame.opcode == OP_REQUESTFILENAME:
-            send(OP_REQFILENAMEANSWER, file_hash + struct.pack("<H", len(name)) + name)
-        elif frame.opcode == OP_SETREQFILEID:
-            send(OP_FILESTATUS, file_hash + struct.pack("<H", 0))
-        elif frame.opcode == OP_HASHSETREQUEST:
-            send(OP_HASHSETANSWER, file_hash + struct.pack("<H", 0))
-        elif frame.opcode == OP_STARTUPLOADREQ and not granted:
-            send(OP_ACCEPTUPLOADREQ)
-            trace.append({"direction": "to-downloader", "opcode": OP_ACCEPTUPLOADREQ})
-            granted = True
-        elif frame.opcode == wire.OP_REQUESTPARTS and granted:
-            break
-        else:
-            raise wire.Ed2kWireError(f"Unexpected slot recycle startup opcode 0x{frame.opcode:02x}")
-
-    first = wire.decode_requested_parts(frame, file_hash=file_hash, file_size=len(payload))
-    if len(first) != 1 or (first[0].start, first[0].end) != (0, len(payload)):
-        raise wire.Ed2kWireError("Initial grant did not reserve the complete fixture range")
+    first = first_grant(
+        stream=stream, receive=receive, send=send, trace=trace, file_hash=file_hash, file_size=len(payload), file_name=file_name,
+    )
     stream.sendall(first[0].sending_part(0, payload[:PREFIX_LENGTH]))
     trace.append({"direction": "to-downloader", "sentRange": [0, PREFIX_LENGTH]})
     send(OP_OUTOFPARTREQS)
@@ -265,6 +293,8 @@ def _exchange(
     barrier = receive()
     if (barrier.marker, barrier.opcode, len(barrier.payload)) != (wire.PROTO_EMULE, OP_PUBLICIP_ANSWER, 4):
         raise wire.Ed2kWireError(f"Recycle barrier expected public IP reply, got 0x{barrier.opcode:02x}")
+    if between_grants is not None:
+        between_grants(port, _fixture_user_hash(bind_address))
 
     send(OP_ACCEPTUPLOADREQ)
     trace.append({"direction": "to-downloader", "opcode": OP_ACCEPTUPLOADREQ})

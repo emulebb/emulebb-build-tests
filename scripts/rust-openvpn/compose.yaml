@@ -6,10 +6,13 @@ services:
     cap_add: [NET_ADMIN]
     devices: [/dev/net/tun:/dev/net/tun]
     volumes:
-      # The supplied custom.conf contains absolute /gluetun certificate paths.
-      # This is only a read-only compatibility mount; no Gluetun process runs.
-      - ${EMULEBB_TEST_VPN_PRIVATE_ROOT:?provide an existing read-only VPN private path}:/gluetun:ro
+      # Mount only the client profile and its certificates. Credentials use secrets below.
+      - ${EMULEBB_TEST_VPN_PRIVATE_ROOT:?provide an existing read-only VPN private path}/custom.conf:/gluetun/custom.conf:ro
+      - ${EMULEBB_TEST_VPN_PRIVATE_ROOT:?provide an existing read-only VPN private path}/ca.pem:/gluetun/ca.pem:ro
+      - ${EMULEBB_TEST_VPN_PRIVATE_ROOT:?provide an existing read-only VPN private path}/StaticKey.pem:/gluetun/StaticKey.pem:ro
     secrets: [openvpn_user, openvpn_password]
+    environment:
+      EMULEBB_TEST_HIDEME_FORWARDING: "${EMULEBB_TEST_HIDEME_FORWARDING:-0}"
     tmpfs:
       - /run/openvpn:mode=0700
     ports:

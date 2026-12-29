@@ -50,7 +50,8 @@ def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(mo
     authenticated = []
     base = [(tmp_path / "base.deb", "a" * 64, 1)]
     dependencies = [(tmp_path / "dependency.deb", "b" * 64, 1)]
-    monkeypatch.setattr(media, "_hosted_workflow", lambda: authenticated.append(True) or WORKFLOW)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(media, "_gnu_guest_workflow", lambda *args: authenticated.append(args) or (WORKFLOW, "nightly"))
     monkeypatch.setattr(media, "_package_pins", lambda *_: base)
     monkeypatch.setattr(media, "_smoke_dependency_pins", lambda *_: dependencies)
     monkeypatch.setattr(media, "_storage_modules", lambda *_: {"ext4": b"module"})
@@ -82,7 +83,7 @@ def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(mo
         manifest_sha=manifest.digest, source=SOURCE, harness=HARNESS, rust_git=source, harness_git=harness,
         contract=contract, authority=authority, hosted=hosted, local_profile_base=base_image,
     )
-    assert bool(authenticated) is hosted
+    assert authenticated == ([("armv7", SOURCE)] if hosted else [])
     assert receipt["initramfsSha256"] == hashlib.sha256(b"sealed").hexdigest()
     assert receipt["packageWorkflow"] == WORKFLOW and receipt["packageOrigin"] == "github-actions"
     assert receipt["runtimeExecuted"] is receipt["packageSmokeExecuted"] is receipt["publicationEligible"] is False
@@ -93,16 +94,49 @@ def test_capsule_seals_exact_original_hosted_bytes_in_local_or_same_run_modes(mo
         assert "budget/emule_test_harness/rust_cgroup_budget.py" in receipt["members"]
 
 
+@pytest.mark.parametrize("fault", ["smoke", "hosted", "artifact"])
+def test_separate_workstream_contract_cannot_substitute_in_distribution_media(tmp_path, selections, fault):
+    package, manifest, _, authority = selections
+    pin = _pin(tmp_path / "authority.json", json.dumps(authority).encode())
+    with pytest.raises(ValueError, match="local development overlap regression"):
+        media.seal_capsule(
+            mode="full-smoke" if fault != "artifact" else "regression-256-overlap",
+            output=tmp_path / "sealed.cpio", staged_packages=pin, lock=pin, signed_boot=pin, kernel=pin,
+            storage_kernel=pin, smoke_dependencies=pin, smoke_dependency_lock=pin, package=package,
+            manifest_sha=manifest.digest, source=SOURCE, harness=HARNESS, rust_git=pin, harness_git=pin,
+            contract=pin, authority=pin if fault != "smoke" else None, hosted=fault == "hosted",
+            local_profile_base=pin, workstream_contract=pin,
+        )
+
+
+def test_armv7_stable_rejects_diagnostic_or_retained_authority(monkeypatch, tmp_path, selections):
+    package, manifest, _, diagnostic = selections
+    workflow = {**WORKFLOW, "repository": "emulebb/emulebb-rust", "workflowSha": SOURCE}
+    monkeypatch.setattr(media, "_gnu_guest_workflow", lambda *_: (workflow, "stable"))
+
+    def authority(document, hosted=True):
+        pin = _pin(tmp_path / "authority.json", json.dumps(document).encode())
+        return media._authority(pin, SOURCE, package, manifest.digest, hosted=hosted)
+
+    stable = {**diagnostic, "channel": "stable", "workflow": workflow, "version": "0.1.2"}
+    assert authority(stable) == stable
+    for changed in (diagnostic, {**stable, "channel": "nightly"}, {**stable, "workflow": {**workflow, "runAttempt": "1"}}):
+        with pytest.raises(ValueError, match="exact hosted"):
+            authority(changed)
+    with pytest.raises(ValueError, match="exact hosted"):
+        authority(stable, hosted=False)
+
+
 @pytest.mark.parametrize(("change", "error"), [
     ({"runAttempt": "3"}, "exact hosted workflow attempt"),
-    ({"repository": "emulebb/emulebb-rust"}, "exact Builder diagnostic artifact"),
-    ({"workflowSha": "arbitrary"}, "exact Builder diagnostic artifact"),
+    ({"repository": "emulebb/emulebb-rust"}, "exact hosted artifact"),
+    ({"workflowSha": "arbitrary"}, "exact hosted artifact"),
 ])
 def test_rejects_fabricated_or_cross_attempt_hosted_authority(monkeypatch, tmp_path, selections, change, error):
     package, manifest, _, authority = selections
     authority["workflow"] = {**WORKFLOW, **change}
     authority = _pin(tmp_path / "authority.json", json.dumps(authority).encode())
-    monkeypatch.setattr(media, "_hosted_workflow", lambda: WORKFLOW)
+    monkeypatch.setattr(media, "_gnu_guest_workflow", lambda *_: (WORKFLOW, "nightly"))
     with pytest.raises(ValueError, match=error):
         media._authority(authority, SOURCE, package, manifest.digest, hosted=True)
 

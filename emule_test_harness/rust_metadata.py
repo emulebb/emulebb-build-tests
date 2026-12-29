@@ -32,6 +32,41 @@ RUST_PROFILE_METADATA_FILE = "emulebb-rust-metadata.db"
 _FULL_SETTINGS_SCHEMA = ("emulebb.metadata", 122)
 
 
+# Both the offline importer and Android debug smoke use freshly initialized,
+# disposable profiles. Review these reverse steps with every schema change.
+UPGRADE_FIXTURE_SCHEMA = 154
+UPGRADE_FIXTURE_SOURCES = (153, 152, 151, 150, 149)
+
+
+def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) -> None:
+    """Recreate one earlier schema in a fresh, inactive test profile."""
+    if source_schema not in UPGRADE_FIXTURE_SOURCES:
+        raise ValueError("unsupported source schema in profile upgrade fixture")
+    if database.in_transaction:
+        raise RuntimeError("The fixture requires an idle, disposable profile")
+    # Include all DDL and the two version markers in one transaction. Remove
+    # the cross-column CHECK before removing the columns it references.
+    with database:
+        database.execute("BEGIN IMMEDIATE")
+        marker = database.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall()
+        if marker != [("emulebb.metadata", UPGRADE_FIXTURE_SCHEMA)]:
+            raise RuntimeError("Refresh the upgrade fixture for the selected Rust schema")
+        for column in ("source_route", "buddy_kad_port", "buddy_ip", "source_udp_port",
+                       "source_tcp_port", "source_ip"):
+            database.execute(f"ALTER TABLE kad_outbound_publish_schedule DROP COLUMN {column}")
+        if source_schema < 153:
+            database.execute("DROP INDEX download_job_sources_kad_idx")
+            database.execute("DROP INDEX download_job_sources_identity_idx")
+            database.execute("ALTER TABLE download_job_sources DROP COLUMN kad_low_id")
+            database.execute("CREATE UNIQUE INDEX download_job_sources_identity_idx "
+                             "ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL")
+        if source_schema == 149:
+            database.execute("DROP TABLE profile_compatibility")
+        else:
+            database.execute("UPDATE profile_compatibility SET stable_schema = ?", (source_schema,))
+        database.execute("UPDATE metadata_schema SET schema_version = ?", (source_schema,))
+
+
 def _metadata_src_dir(rust_repo: Path) -> Path:
     return rust_repo / "crates" / "emulebb-metadata" / "src"
 
@@ -689,6 +724,32 @@ def seed_retained_download_scale(
             raise RuntimeError("retained scale fixture violates metadata references")
         conn.commit()
     return result
+
+
+def seed_legacy_peer_ratings(db_path: Path) -> str:
+    """Exercise raw OP_FILEDESC bytes saved by earlier clients on one stopped scale job."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute(
+            """SELECT j.id FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
+               WHERE j.display_name='retained-000000001.bin' AND j.intent='stopped'
+                 AND k.ed2k_hash=? AND NOT EXISTS(SELECT 1 FROM download_job_sources WHERE job_id=j.id)""",
+            ((1).to_bytes(16, "big"),),
+        ).fetchone()
+        if job is None:
+            raise ValueError("expected a fresh stopped scale job without sources")
+        now = int(time.time())
+        rows = [(0, "zero"), (1, "low"), (6, ""), (5, "high"), (6, "six"), (255, "last")]
+        conn.executemany(
+            """INSERT INTO download_job_sources(
+               job_id,ip,tcp_port,file_rating,file_comment,first_seen_at_s,last_seen_at_s)
+               VALUES(?,?,4662,?,?,?,?)""",
+            ((job[0], f"192.0.2.{index}", rating, note, now, now)
+             for index, (rating, note) in enumerate(rows, 1)),
+        )
+        conn.commit()
+        return str(job[0])
 
 
 def seed_shared_directory_roots(db_path: Path, roots: list[dict[str, Any]]) -> None:

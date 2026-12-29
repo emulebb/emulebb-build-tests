@@ -1,11 +1,25 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
 
+import emule_test_harness
 from emule_test_harness import rust_upload_soak
+
+
+def test_shared_port_helpers_load_without_a_windows_monitor(monkeypatch):
+    monkeypatch.delattr(emule_test_harness, "live_process_monitor", raising=False)
+    monkeypatch.setitem(sys.modules, "emule_test_harness.live_process_monitor", None)
+    spec = importlib.util.spec_from_file_location("emule_test_harness.guest_soak", rust_upload_soak.__file__)
+    guest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guest)
+    assert callable(guest.free_lan_port_with_udp_offset)
+    assert guest.sample_process_metrics(None, 1.0) is None
+    assert guest.close_process_metrics(None) is None
 
 
 def configure_workspace_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:

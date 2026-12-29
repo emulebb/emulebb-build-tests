@@ -21,6 +21,7 @@ from emule_test_harness import docker_ed2k_source_publisher
 from emule_test_harness import ed2k_protocol_cases
 from emule_test_harness import ed2k_wire
 from emule_test_harness import kad_nodes
+from emule_test_harness import legacy_offer_evidence
 from emule_test_harness import native_slot_recycle
 from emule_test_harness import relayed_reask_diagnostic_evidence
 from emule_test_harness import rust_ed2k
@@ -5195,6 +5196,7 @@ def _validate_client_udp_file_not_found_client(
     client_id: str,
     value: Any,
     *,
+    current: bool,
     file_hash: str,
     part_count: int,
 ) -> dict[str, Any]:
@@ -5284,6 +5286,16 @@ def _validate_client_udp_file_not_found_client(
                 f"evidence.clients.{client_id} shared withdrawal paths are invalid"
             )
         method_receipt = {"movedToPath": moved_to_path}
+    elif current:
+        roots = _object(withdrawal.get("libraryRoots"), "evidence.sharedWithdrawal.libraryRoots")
+        removed = roots.get("removed")
+        if (
+            not isinstance(removed, list)
+            or len(removed) != 1
+            or not client_udp_diagnostic_evidence.is_rust_resource_id(removed[0])
+        ):
+            raise ValueError("evidence.sharedWithdrawal must identify one removed library root")
+        method_receipt = {"libraryRoots": {"removed": removed}}
     else:
         shared_directories = _object(
             withdrawal.get("sharedDirectories"),
@@ -5322,13 +5334,21 @@ def _validate_client_udp_file_not_found_client(
         raise ValueError(
             f"evidence.clients.{client_id} reload response JSON is invalid"
         )
+    async_scan = current and responder == "rust"
+    if async_scan:
+        progress = _object(
+            _object(reload_json, "evidence.reloadResponse.json").get("reloadProgress"),
+            "evidence.reloadResponse.reloadProgress",
+        )
+        if "errorCode" not in progress or progress["errorCode"] is not None:
+            raise ValueError("evidence.sharedWithdrawal lacks a clean scan acknowledgement")
     withdrawal_receipt = {
         "fileHash": file_hash,
         "method": method,
         "fixturePath": fixture_path,
         **method_receipt,
         "presentBefore": True,
-        "reloadResponse": {"status": 200, "json": reload_json},
+        "reloadResponse": {"status": 202 if async_scan else 200, "json": reload_json},
         "absentAfter": True,
     }
     _require_exact_value(
@@ -5343,6 +5363,12 @@ def _validate_client_udp_file_not_found_client(
         "sourceUserHash": source_user_hash,
         "verifiedAbsent": True,
     }
+    if current and client_id == "rust":
+        absence = _object(client.get("sourceAbsence"), "evidence.clients.rust.sourceAbsence")
+        job_id = absence.get("downloadId")
+        if not client_udp_diagnostic_evidence.is_rust_resource_id(job_id):
+            raise ValueError("evidence.clients.rust.sourceAbsence has an invalid downloadId")
+        source_absence_receipt["downloadId"] = job_id
     _require_exact_value(
         client.get("sourceAbsence"),
         {"ok": True, **source_absence_receipt},
@@ -5592,11 +5618,22 @@ def _validate_client_udp_build(
         GIT_REVISION_PATTERN,
         f"builds.{build_key}.build.sourceRevision",
     )
-    _lower_hex(
+    builder_revision = _lower_hex(
         receipt.get("orchestratorRevision"),
         GIT_REVISION_PATTERN,
         f"builds.{build_key}.build.orchestratorRevision",
     )
+    if build_key == "ed2kServer":
+        # WHY: The checkout can lag the archive Builder fetched and compiled.
+        # Register only the revision bound to these bytes by the same Builder.
+        archive = _object(build.get("sourceBuild"), "builds.ed2kServer.sourceBuild")
+        if (
+            not rust_ed2k.is_current_server_source(archive)
+            or archive.get("sha256") != executable_sha256
+            or archive.get("builderRevision") != builder_revision
+        ):
+            raise ValueError("builds.ed2kServer.sourceBuild does not match the official upstream build")
+        source_revision = archive["sourceRevision"]
     return {
         "authorityId": authority_id,
         "executableSha256": executable_sha256,
@@ -6472,9 +6509,15 @@ def _build_client_udp_file_not_found_registration(
 
     report = _json_object_file(resolved_report, "client-UDP campaign report")
     coverage_id = client_udp_diagnostic_evidence.FILE_NOT_FOUND_COVERAGE_ID
+    # Historical receipts used synchronous shared-directory replacement
+    # and hash-addressed downloads. Never mix evidence across API generations.
+    current = report.get("schema") == client_udp_diagnostic_evidence.FILE_NOT_FOUND_CAMPAIGN_SCHEMA
+    diagnostics_schema = (
+        client_udp_diagnostic_evidence.FILE_NOT_FOUND_SCHEMA
+        if current else "emulebb-build-tests.client-udp-file-not-found-diagnostics.v1"
+    )
     if (
-        report.get("schema")
-        != "emulebb-build-tests.client-udp-file-not-found-campaign.v1"
+        (not current and report.get("schema") != "emulebb-build-tests.client-udp-file-not-found-campaign.v1")
         or report.get("suite") != CLIENT_UDP_SUITE
         or report.get("scenario") != "file-not-found"
         or report.get("clientUdpVersion") != 4
@@ -6504,7 +6547,7 @@ def _build_client_udp_file_not_found_registration(
 
     evidence = _object(report.get("evidence"), "evidence")
     if (
-        evidence.get("schema") != client_udp_diagnostic_evidence.FILE_NOT_FOUND_SCHEMA
+        evidence.get("schema") != diagnostics_schema
         or evidence.get("ok") is not True
         or evidence.get("failures") != []
         or evidence.get("partCount") != part_count
@@ -6546,6 +6589,7 @@ def _build_client_udp_file_not_found_registration(
         client_id: _validate_client_udp_file_not_found_client(
             client_id,
             clients[client_id],
+            current=current,
             file_hash=file_hash,
             part_count=part_count,
         )
@@ -6796,6 +6840,125 @@ def build_client_udp_registration(
     raise ValueError(f"unsupported client-UDP scenario: {scenario!r}")
 
 
+def _recheck_native_identity(
+    report_path: Path, witness: dict[str, Any], network: dict[str, Any], checks: dict[str, Any],
+) -> str:
+    """Rebuild both verdicts and ordered file grants from one Rust process."""
+    from emule_test_harness import secident_audit
+
+    case = report_path.parent
+    directory = _directory_within(str(case / "diagnostics" / "rust"), case, "native identity trace")
+    pid = _positive_int(witness.get("processId"), "identity process")
+    files = sorted(directory.glob("*.jsonl"))
+    identities = [diag_event_runs.diag_segment_identity(path, client="rust") for path in files]
+    if (
+        not files or any(i is None or i[0] != pid for i in identities)
+        or len({i[1] for i in identities}) != 1
+        or [i[2] for i in identities] != list(range(len(files)))
+        or any(path.resolve().parent != directory for path in files)
+    ):
+        raise ValueError("Identity check needs a single complete Rust process")
+
+    def events():
+        # Keep only one segment in memory, even when delivery itself is verbose.
+        previous = 0
+        for file, name in zip(files, identities):
+            for row in diag_event_runs.load_diag_event_segment(file):
+                if (
+                    (row["processId"], row["runId"], row["segmentId"]) != name
+                    or row["seq"] != previous + 1 or row["client"] != "rust"
+                ):
+                    raise ValueError("Missing or unrelated identity event")
+                previous = row["seq"]
+                yield row
+
+    incoming = _object(witness.get("upload"), "upload proof")
+    outgoing = _object(witness.get("download"), "download proof")
+    hello = next((row for row in events() if row["seq"] == incoming.get("hello")), None)
+    if not hello:
+        raise ValueError("Missing the inbound native HELLO")
+    remote = bytes.fromhex(hello["body"].get("payloadHex", ""))[1:17]
+    if len(remote) != 16 or hashlib.sha256(remote).hexdigest() != witness.get("peerIdentitySha256"):
+        raise ValueError("Unexpected native identity on the listener")
+    port = _positive_int(_object(network.get("ports"), "ports").get("client2_tcp"), "native TCP port")
+    for proof, upload in ((outgoing, False), (incoming, True)):
+        actual = secident_audit.verified_native_transfer(
+            events(), peer_hash=remote, peer_port=port, upload=upload, file_hash=proof["fileHash"],
+            expected_ip=network["p2p_bind_interface_address"],
+        )
+        if actual != proof:
+            raise ValueError("Identity proof differs from the matching trace")
+    return secident_audit.verify_identity_result(witness, checks)
+
+
+def _build_native_identity_registration(
+    report: dict[str, Any], report_path: Path, relative_report: Path,
+) -> dict[str, Any]:
+    """The native implementation determines the covered negotiation variant."""
+    location = relative_report.parent
+    stamp = RUN_DIRECTORY_PATTERN.match(location.parent.name)
+    if (location.parent.parent.name != "live-e2e-suite" or stamp is None or
+            location.name not in {"native-ed2k-secure-ident-stock", "native-ed2k-secure-ident-amule"}):
+        raise ValueError("Expected an isolated native SecureIdent run")
+    stock = location.name.endswith("-stock")
+    profiles = _object(report.get("profiles"), "profiles")
+    native = _profile_by_client_key(profiles, "stock_emule" if stock else "amule")
+    rust = _profile_by_client_key(profiles, "emulebb_rust")
+    source = _object(native.get("availability"), "native availability")
+    revision = _lower_hex(source.get("source_revision"), GIT_REVISION_PATTERN, "native source revision")
+    if stock and revision != "c547b7cf2b6b59d971600111e425330ec8d2944d":
+        raise ValueError("Unexpected frozen stock revision")
+    checks = report["checks"]
+    server = _object(_object(checks.get("server_build"), "server").get("source_build"), "server build")
+    upstream = "https://github.com/andrey23127/ed2k-server.git"
+    if (server.get("sourceUrl") != upstream or server.get("upstreamUrl") != upstream
+            or server.get("upstreamTip") != server.get("sourceRevision")):
+        raise ValueError("Expected the official eD2K server tip for this run")
+    variant = _recheck_native_identity(
+        report_path, _object(checks["native_secure_identity"], "native verification"),
+        _object(report.get("network"), "network"), checks,
+    )
+    receipt = {
+        "artifactLocator": f"output-root:{relative_report.as_posix()}",
+        "artifactSha256": _file_sha256(report_path),
+        "runnerPath": TRANSFER_RUNNER_PATH,
+        "runnerRevision": _lower_hex(report.get("runner_revision"), GIT_REVISION_PATTERN, "runner revision"),
+        "subjects": [
+            {
+                "authorityId": "rust-product",
+                "executableSha256": _lower_hex(rust.get("app_sha256"), SHA256_PATTERN, "Rust binary"),
+                "sourceRevision": _lower_hex(rust.get("source_revision"), GIT_REVISION_PATTERN, "Rust revision"),
+            },
+            {
+                "authorityId": "stock-instrumented" if stock else "amule",
+                "executableSha256": _lower_hex(native.get("app_sha256"), SHA256_PATTERN, "native binary"),
+                "sourceRevision": revision,
+            },
+            {
+                "authorityId": "ed2k-server-dependency",
+                "executableSha256": _lower_hex(server.get("sha256"), SHA256_PATTERN, "server binary"),
+                "sourceRevision": _lower_hex(server.get("sourceRevision"), GIT_REVISION_PATTERN, "server source"),
+            },
+        ],
+    }
+    if not stock:
+        return {"independentComparison": receipt, "variant": variant}
+    coverage = "ident." + variant
+    layers = ["codec-transcript", "deterministic-state-machine", "local-cross-client"]
+    name = f"rust-stock-identity-{variant}-{stamp.group('stamp').lower()}"
+    receipt.update(coverageIds=[coverage], evidenceLayers=layers, profileAuthority=PROFILE_AUTHORITY, receiptId=name)
+    return {
+        "coverageEvidence": [{
+            "coverageId": coverage, "evidenceLayers": layers, "verdict": "parity", "receiptIds": [name],
+            "reason": (
+                "Rust verified stock on an outbound file transfer and verified its returning signature "
+                "without requesting the key again. The reverse upload received credit and delivered the requested file."
+            ),
+        }],
+        "evidenceReceipt": receipt,
+    }
+
+
 def _build_native_slot_recycle_registration(
     report: dict[str, Any], report_path: Path, relative_report: Path,
 ) -> dict[str, Any]:
@@ -6872,10 +7035,84 @@ def _build_native_slot_recycle_registration(
     }
 
 
+def _build_native_legacy_offer_registration(
+    report: dict[str, Any], report_path: Path, relative_report: Path,
+) -> dict[str, Any]:
+    """Recheck both exact packet budgets and the official server's independent index."""
+    checks = report["checks"]
+    witness = _object(checks.get("legacy_offer_budget"), "classic offer witness")
+    network = _object(report.get("network"), "network")
+    ports = _object(network.get("ports"), "ports")
+    endpoint = f"{network.get('ed2k_server_address')}:{_positive_int(ports.get('ed2k_tcp'), 'server TCP port')}"
+    _canonical_ipv4_endpoint(endpoint, "classic server")
+    counts = legacy_offer_evidence.validate_epochs(witness.get("publicationPackets"), endpoint, 2)
+    catalog_count = legacy_offer_evidence.CATALOG_FILES
+    limit = legacy_offer_evidence.SOFT_LIMIT
+    server = _object(report.get("ed2k_server"), "server")
+    limits = _object(server.get("limits"), "server limits")
+    if (limits.get("offerfiles_v1") is not False or limits.get("soft_limit_files") != limit
+            or witness.get("advertisedSoftLimit") != limit or witness.get("catalogFiles") != catalog_count
+            or witness.get("quietSecondsPerConnection") != legacy_offer_evidence.QUIET_SECONDS):
+        raise ValueError("Classic offer budget requires the known soft limit and quiet control")
+    for phase, expected in (("initial", counts[:2]), ("reconnected", counts)):
+        state = _object(witness.get(phase), phase)
+        if state.get("serverIndexedFiles") != limit or state.get("cumulativePacketCounts") != expected:
+            raise ValueError(f"Classic offer {phase} count disagrees with the wire or server")
+    if _object(checks.get("client1_server_client"), "server client").get("shared_files") != limit:
+        raise ValueError("Server must retain the exact classic offer budget")
+    profile = _profile_by_client_key(_object(report.get("profiles"), "profiles"), "emulebb_rust")
+    server_build = _object(checks.get("server_build"), "server build")
+    source = _object(server_build.get("source_build"), "server source")
+    official = "https://github.com/andrey23127/ed2k-server.git"
+    if (source.get("sourceUrl") != official or source.get("upstreamUrl") != official
+            or source.get("upstreamTip") != source.get("sourceRevision")):
+        raise ValueError("Classic offer witness needs the official ed2k-server tip selected for the run")
+    directory = relative_report.parent
+    if directory.name == "native-ed2k-legacy-offers" and directory.parent.parent.name == "live-e2e-suite":
+        directory = directory.parent
+    match = RUN_DIRECTORY_PATTERN.match(directory.name)
+    if not match:
+        raise ValueError("Classic offer receipt requires a timestamped deterministic run")
+    coverage = "server.offer.legacy-soft-budget"
+    layers = ["codec-transcript", "deterministic-state-machine"]
+    receipt_id = f"rust-ed2k-server-legacy-offers-{match.group('stamp').lower()}"
+    return {
+        "coverageEvidence": [{
+            "coverageId": coverage,
+            "evidenceLayers": layers,
+            "reason": "Both classic sessions sent 200 then 150 distinct offers, stopped at 350 and stayed quiet.",
+            "receiptIds": [receipt_id],
+            "verdict": "parity",
+        }],
+        "evidenceReceipt": {
+            "artifactLocator": f"output-root:{relative_report.as_posix()}",
+            "artifactSha256": _file_sha256(report_path),
+            "coverageIds": [coverage],
+            "evidenceLayers": layers,
+            "profileAuthority": PROFILE_AUTHORITY,
+            "receiptId": receipt_id,
+            "runnerPath": TRANSFER_RUNNER_PATH,
+            "runnerRevision": _lower_hex(report.get("runner_revision"), GIT_REVISION_PATTERN, "runner revision"),
+            "subjects": [
+                {
+                    "authorityId": "rust-product",
+                    "executableSha256": _lower_hex(profile.get("app_sha256"), SHA256_PATTERN, "Rust binary"),
+                    "sourceRevision": _lower_hex(profile.get("source_revision"), GIT_REVISION_PATTERN, "Rust source"),
+                },
+                {
+                    "authorityId": "ed2k-server-dependency",
+                    "executableSha256": _lower_hex(source.get("sha256"), SHA256_PATTERN, "server binary"),
+                    "sourceRevision": _lower_hex(source.get("sourceRevision"), GIT_REVISION_PATTERN, "server source"),
+                },
+            ],
+        },
+    }
+
+
 def build_transfer_registration(
     report_path: Path, *, output_root: Path
 ) -> dict[str, Any]:
-    """Validates one immutable Rust-from-MFC report and builds catalog rows."""
+    """Validate one immutable deterministic report and its scoped subjects."""
 
     resolved_output = output_root.resolve()
     resolved_report = report_path.resolve()
@@ -6898,8 +7135,16 @@ def build_transfer_registration(
         raise ValueError(
             "report must be a passed deterministic-two-client-transfer receipt"
         )
+    if isinstance(report.get("checks"), dict) and "native_secure_identity" in report["checks"]:
+        if {"legacy_offer_budget", "native_download_slot_recycle"}.intersection(report["checks"]):
+            raise ValueError("A SecureIdent receipt must describe just one scenario")
+        return _build_native_identity_registration(report, resolved_report, relative_report)
     if isinstance(report.get("checks"), dict) and "native_download_slot_recycle" in report["checks"]:
+        if "legacy_offer_budget" in report["checks"]:
+            raise ValueError("A slot recycle receipt cannot claim a classic offer scenario")
         return _build_native_slot_recycle_registration(report, resolved_report, relative_report)
+    if isinstance(report.get("checks"), dict) and "legacy_offer_budget" in report["checks"]:
+        return _build_native_legacy_offer_registration(report, resolved_report, relative_report)
     run_directory = resolved_report.parent
     stamp_match = RUN_DIRECTORY_PATTERN.match(run_directory.name)
     if (
@@ -7110,11 +7355,292 @@ def build_transfer_registration(
     return {"coverageEvidence": coverage_evidence, "evidenceReceipt": receipt}
 
 
+def _kad_native_transcript(
+    events: list[dict[str, Any]], witness: dict[str, Any], *, enabled: bool, profile_id: str,
+) -> None:
+    """Rebuild the joins from the saved packets, including the post-proof referral."""
+    from emule_test_harness import native_kad_interop as interop
+
+    if not events or events[0].get("seq") != 1:
+        raise ValueError("Missing beginning of the Kad diagnostic run")
+    packets = [r for r in events if r["event"] == "packet"]
+    indexed = {r["seq"]: r for r in packets}
+    login = [r for r in packets if r["family"] == "ed2k_tcp" and r["body"].get("opcodeName") == "OP_LOGINREQUEST"]
+    if len(login) != 1 or login[0]["body"].get("direction") != "send":
+        raise ValueError("Expected a single outgoing server login")
+    tags = ed2k_wire.decode_login_request(bytes.fromhex(login[0]["body"]["payloadHex"]))["tags"]
+    flags = [tag["value"] for tag in tags if tag["name"] == ed2k_wire.CT_SERVER_FLAGS]
+    if len(flags) != 1 or bool(flags[0] & ed2k_wire.SRVCAP_SUPPORTCRYPT) != enabled:
+        raise ValueError("Unexpected eD2K obfuscation advertisement")
+
+    clear = _object(witness.get("clear"), "v5 control")
+    fw = _object(witness.get("firewall"), "firewall proof")
+    hello = _object(witness.get("hello"), "native HELLO")
+    order = [
+        clear.get("bootstrap"), clear.get("v5Contact"), clear.get("v5Lookup"), clear.get("v5Reply"),
+        fw.get("tcpRequest"), fw.get("udpProof"), fw.get("openVerdict"), hello.get("request"), hello.get("reply"),
+    ]
+    if any(type(i) is not int or i <= 0 for i in order) or order != sorted(set(order)):
+        raise ValueError("Kad evidence is incomplete or out of order")
+    if any(i not in indexed for i in order if i != fw["openVerdict"]):
+        raise ValueError("Missing Kad evidence packet")
+
+    legacy = indexed[clear["bootstrap"]]["keys"]["peer"]
+    _require_exact_value(interop.clear_evidence(packets, legacy), clear, "v5 control")
+    request = indexed[fw["tcpRequest"]]
+    udp = indexed[fw["udpProof"]]
+    tcp_ip, tcp_port = _canonical_ipv4_endpoint(request["keys"]["peer"], "tester TCP")
+    udp_ip, udp_port = _canonical_ipv4_endpoint(udp["keys"]["peer"], "tester UDP")
+    if tcp_ip != udp_ip or request["body"].get("flow") != "udp_firewall_check":
+        raise ValueError("Unrelated Kad tester endpoints or TCP flow")
+    expected_id = hashlib.sha256(f"{profile_id}-kad-helper".encode()).digest()[:16]
+    peer = interop.NativeKadPeer(tcp_ip, tcp_port, udp_port, expected_id)
+    port = int.from_bytes(bytes.fromhex(request["body"]["payloadHex"])[:2], "little")
+    if not port:
+        raise ValueError("Missing local UDP port")
+    _require_exact_value(interop.firewall_evidence(events, peer, port), fw, "firewall proof")
+
+    # A new bootstrap introduces the helper only after the unsolicited proof.
+    interval = [r for r in events if fw["openVerdict"] < r["seq"] < hello["request"]]
+    probes = [
+        r for r in interval if r["family"] == "kad_udp" and r["keys"].get("peer") == legacy
+        and r["body"].get("opcodeName") == "KADEMLIA2_BOOTSTRAP_REQ" and r["body"].get("outcome") == "send_succeeded"
+    ]
+    introductions = [
+        r for r in interval if r["family"] == "kad_udp" and r["keys"].get("peer") == legacy
+        and r["body"].get("opcodeName") == "KADEMLIA2_BOOTSTRAP_RES" and r["body"].get("outcome") == "accepted"
+    ]
+    advertised = bytes.fromhex(indexed[clear["v5Contact"]]["body"]["decodedHex"])
+    referral = (
+        advertised[:21] + b"\x01\0" + expected_id + ipaddress.IPv4Address(udp_ip).packed[::-1]
+        + udp_port.to_bytes(2, "little") + tcp_port.to_bytes(2, "little") + b"\x09"
+    )
+    if (
+        len(probes) != 1 or len(introductions) != 1 or probes[0]["seq"] >= introductions[0]["seq"]
+        or probes[0]["body"].get("requestId") is None
+        or probes[0]["body"]["requestId"] != introductions[0]["body"].get("requestId")
+        or any(r["body"].get("rawObfuscated") is not False for r in probes + introductions)
+        or bytes.fromhex(probes[0]["body"]["decodedHex"]) != b"\xe4\x01"
+        or bytes.fromhex(introductions[0]["body"]["decodedHex"]) != referral
+        or introductions[0]["body"].get("trackedRequestOpcode") != "KADEMLIA2_BOOTSTRAP_REQ"
+        or not any(
+            r["seq"] > introductions[0]["seq"] and r["family"] == "kad_event"
+            and r["body"].get("milestone") == "bootstrap_contact_added" and r["keys"].get("peer") == peer.udp
+            for r in interval
+        )
+    ):
+        raise ValueError("Missing post-verdict referral and route admission")
+    _require_exact_value(interop.hello_evidence(packets, peer, fw["openVerdict"]), hello, "HELLO")
+    sent, received = (indexed[hello[key]]["body"] for key in ("request", "reply"))
+    if (
+        hello.get("origin") != "send" or hello.get("outbound") != "node_id"
+        or hello.get("inbound") != "receiver_verify_key"
+        or received.get("trackedRequestOpcode") != "KADEMLIA2_HELLO_REQ"
+        or not bytes.fromhex(sent["decodedHex"]).startswith(b"\xe4\x11")
+        or not bytes.fromhex(received["decodedHex"]).startswith(b"\xe4\x19")
+    ):
+        raise ValueError("Unmatched E4 NodeID request and receiver-key response")
+
+
+_KAD_CLAIMS = {
+    "kad.crypto.node-id": "Rust sent a NodeID HELLO to frozen stock with both eD2K settings. Stock answered that request.",
+    "kad.crypto.receiver-key": "Both stock HELLO replies verified the receiver key and matched the admitted endpoint and ID.",
+    "kad.flow.firewall": "The exact fresh tester answered each TCP request by keyed UDP on the advertised port before the open verdict.",
+    "kad.frame.e4": "Rust admitted the referred contact and exchanged E4 HELLO frames with the matching stock peer.",
+}
+
+
+def _kad_case_files(run: Path, name: str, key: str) -> tuple[Path, Path, dict[str, Any]]:
+    case = _directory_within(str(run / name), run, name)
+    report = _path_within(str(case / "local-kad-mixed-client-swarm-result.json"), case, "Kad report")
+    data = _json_object_file(report, "Kad report")
+    if (
+        data.get("status") != "passed" or data.get("suite") != "local-kad-mixed-client-swarm"
+        or data.get("network_class") != "local-live-stack"
+    ):
+        raise ValueError("Expected a passed local Kad case")
+    return case, report, _object(_object(data.get("checks"), "checks").get(key), name)
+
+
+def _kad_native_case(run: Path, client: str, enabled: bool) -> dict[str, Any]:
+    """Read one terminal LAN report and verify a single contiguous process trace."""
+    name = f"native-kad-verify-{client}-{'enabled' if enabled else 'disabled'}"
+    case, report, result = _kad_case_files(run, name, "nativeFirewall")
+    proof = _object(result.get("nativePeer"), "native peer")
+    oracle = _object(proof.get("oracle"), "native oracle")
+    identifier = "stock_emule" if client == "stock" else "amule"
+    if (
+        result.get("verdict") != "independent-keyed"
+        or _positive_int(result.get("distinctPongReporters"), "PONG reporters") < 2
+        or proof.get("ed2kObfuscation") is not enabled
+        or proof.get("refusedPreferredTransport") is not enabled
+        or _object(proof.get("cleanup"), "native teardown").get("ok") is not True
+        or oracle.get("key") != identifier or oracle.get("available") is not True
+        or not oracle.get("profile_id")
+    ):
+        raise ValueError(f"Unexpected native peer, setting or verdict in {name}")
+    log_path = _path_within(str(case / "rust-native-firewall.out"), case, "Rust Kad log")
+    log = log_path.read_text(encoding="utf-8")
+    if (
+        "isolated diagnostics disabled optional public STUN probes" not in log
+        or "Kad UDP firewall check completed from" not in log
+        or "Kad UDP firewall check round produced no verdict" in log
+    ):
+        raise ValueError("Missing isolated Kad success or conflicting result")
+    files = sorted((case / "diagnostics" / "rust").glob("*.jsonl"))
+    identities = [diag_event_runs.diag_segment_identity(path, client="rust") for path in files]
+    if (
+        not files or any(item is None or not path.resolve().is_relative_to(case) for path, item in zip(files, identities))
+        or len({item[:2] for item in identities}) != 1
+        or [item[2] for item in identities] != list(range(len(files)))
+    ):
+        raise ValueError("Expected one complete Rust process trace")
+    pid, run_id, _ = identities[0]
+    snapshot = diag_event_runs.load_exact_diag_run_snapshot(files, client="rust", process_id=pid, run_id=run_id)
+    _kad_native_transcript(list(snapshot.records), proof, enabled=enabled, profile_id=oracle["profile_id"])
+    return _kad_receipt(run, report, client, result, proof, oracle)
+
+
+def _kad_replay_case(run: Path, client: str, route: int) -> dict[str, Any]:
+    """Only Rust supplies the record. The downloader has no other source or server result."""
+    from emule_test_harness import native_kad_source_replay as replay
+
+    selector = "stock" if client == "stock" else "source"
+    name = f"native-kad-{selector}-replay-{'direct' if route == 1 else 'buddy'}"
+    case, report, result = _kad_case_files(run, name, "sourceReplay")
+    source = replay.Source(**_object(result.get("fixture"), "fixture"))
+    proof = _object(result.get("transfer"), "native source transfer")
+    oracle = _object(proof.get("identity"), "independent reader")
+    expected = "stock_emule" if client == "stock" else "amule"
+    if (
+        route != source.route or oracle.get("key") != expected or oracle.get("available") is not True
+        or result.get("publishedOnce") is not True or result.get("historicalTagsReplayed") is not True
+        or result.get("publisherEndpoint") != [source.host, source.tcp]
+        or _object(proof.get("cleanup"), "reader teardown").get("ok") is not True
+    ):
+        raise ValueError("Expected the assigned source, route and native reader")
+    digest = _lower_hex(result.get("sourceReplySha256"), SHA256_PATTERN, "restored source result")
+    _lower_hex(result.get("canonicalSavedTagsSha256"), SHA256_PATTERN, "canonical source tags")
+    if digest != result.get("beforeRestartSha256"):
+        raise ValueError("Source reply changed after restart")
+    pids = result.get("cleanShutdownPids")
+    if not isinstance(pids, list) or len(pids) != 2:
+        raise ValueError("Expected publication and recovery processes")
+    traces = []
+    for phase, pid in zip(("publication", "recovery"), pids):
+        directory = _directory_within(str(case / "diagnostics" / phase), case, phase)
+        log = _path_within(str(case / f"rust-index-{phase}.out"), case, "index log")
+        if "isolated diagnostics disabled optional public STUN probes" not in log.read_text(encoding="utf-8"):
+            raise ValueError("Missing public STUN isolation")
+        traces.append(replay.read_index_trace(directory, _positive_int(pid, phase)))
+    if traces[0][0]["runId"] == traces[1][0]["runId"]:
+        raise ValueError("Expected a fresh process after shutdown")
+    reader = proof.get("readerKadEndpoint")
+    if not isinstance(reader, str) or reader.partition(":")[0] in {source.host, source.relay_ip, source.decoy_ip}:
+        raise ValueError("Expected a separate native reader")
+    history = replay.source_history(*traces, reader, source, digest)
+    if result.get("history") != history:
+        raise ValueError("Source trace and reported lookup differ")
+    replay.verify_transfer(proof, source)
+    return _kad_receipt(run, report, client, result, proof, oracle)
+
+
+def _kad_receipt(
+    run: Path, report: Path, client: str, result: dict, proof: dict, oracle: dict,
+) -> dict[str, Any]:
+    return {
+        "artifactLocator": f"output-root:reports/live-e2e-suite/{run.name}/{report.parent.name}/{report.name}",
+        "artifactSha256": _file_sha256(report),
+        "runnerRevision": _lower_hex(result.get("runnerRevision"), GIT_REVISION_PATTERN, "runner revision"),
+        "subjects": [
+            {
+                "authorityId": "rust-product",
+                "sourceRevision": _lower_hex(result.get("sourceRevision"), GIT_REVISION_PATTERN, "Rust revision"),
+                "executableSha256": _lower_hex(result.get("rustExecutableSha256"), SHA256_PATTERN, "Rust binary"),
+            },
+            {
+                "authorityId": "stock-instrumented" if client == "stock" else "amule",
+                "sourceRevision": _lower_hex(oracle.get("source_revision"), GIT_REVISION_PATTERN, "oracle revision"),
+                "executableSha256": _lower_hex(proof.get("executableSha256"), SHA256_PATTERN, "oracle binary"),
+            },
+        ],
+    }
+
+
+def build_kad_registration(run: Path, *, output_root: Path, source_replay: bool = False) -> dict[str, Any]:
+    """Register only frozen stock claims, requiring the independent aMule comparison too."""
+    root = output_root.resolve()
+    if "latest" in run.parts:
+        raise ValueError("Expected an immutable Kad run")
+    run = _directory_within(str(run), root, "Kad LAN run")
+    stamp = RUN_DIRECTORY_PATTERN.match(run.name)
+    if run.parent != root / "reports" / "live-e2e-suite" or stamp is None:
+        raise ValueError("Expected an immutable Kad LAN run under reports/live-e2e-suite")
+    if source_replay:
+        stock = [_kad_replay_case(run, "stock", route) for route in (1, 3)]
+        independent = [_kad_replay_case(run, "amule", route) for route in (1, 3)]
+        labels = ("source-direct", "source-buddy")
+        claims = {
+            "kad.flow.search": (
+                "Stock requested the exact target and size from a restarted Rust index. "
+                "Each matched reply led to the expected direct or Buddy route and a verified native download."
+            ),
+        }
+    else:
+        labels = ("disabled", "enabled")
+        claims = _KAD_CLAIMS
+        stock = [_kad_native_case(run, "stock", enabled) for enabled in (False, True)]
+        independent = [_kad_native_case(run, "amule", enabled) for enabled in (False, True)]
+    cases = stock + independent
+    if (
+        stock[0]["subjects"][1]["sourceRevision"] != "c547b7cf2b6b59d971600111e425330ec8d2944d"
+        or any(case["runnerRevision"] != stock[0]["runnerRevision"] for case in cases)
+        or any(case["subjects"][0] != stock[0]["subjects"][0] for case in cases)
+        or stock[0]["subjects"] != stock[1]["subjects"] or independent[0]["subjects"] != independent[1]["subjects"]
+        or len({case["artifactSha256"] for case in cases}) != len(cases)
+    ):
+        raise ValueError("Expected distinct reports on one Rust, stock, aMule and runner build set")
+    layers = ["codec-transcript", "deterministic-state-machine", "local-cross-client"]
+    for case, mode in zip(stock, labels):
+        case.update({
+            "coverageIds": sorted(claims),
+            "evidenceLayers": layers,
+            "profileAuthority": PROFILE_AUTHORITY,
+            "receiptId": f"rust-stock-kad-{mode}-{stamp.group('stamp').lower()}",
+            "runnerPath": "scripts/local-kad-mixed-client-swarm.py",
+        })
+    return {
+        "coverageEvidence": [
+            {
+                "coverageId": name, "evidenceLayers": layers, "reason": reason,
+                "receiptIds": sorted(case["receiptId"] for case in stock), "verdict": "parity",
+            }
+            for name, reason in claims.items()
+        ],
+        "evidenceReceipts": stock,
+        "independentComparisons": independent,
+    }
+
+
+def run_kad_registration_cli(argv: list[str] | None = None) -> int:
+    """Print registration rows without modifying either the evidence or the catalog."""
+    parser = argparse.ArgumentParser(description="Recheck native Kad firewall, HELLO or source-replay receipts.")
+    parser.add_argument("--source-replay", action="store_true", help="Verify the two restored source routes")
+    parser.add_argument("--run", type=Path, required=True)
+    args = parser.parse_args(argv)
+    inherited = os.environ.get("EMULEBB_WORKSPACE_OUTPUT_ROOT")
+    if not inherited:
+        parser.error("EMULEBB_WORKSPACE_OUTPUT_ROOT is required")
+    registration = build_kad_registration(args.run, output_root=Path(inherited), source_replay=args.source_replay)
+    print(json.dumps(registration, indent=2, sort_keys=True))
+    return 0
+
+
 def run_transfer_registration_cli(argv: list[str] | None = None) -> int:
     """Validates a local receipt and prints deterministic catalog registration JSON."""
 
     parser = argparse.ArgumentParser(
-        description="Build protocol catalog rows from one Rust-from-MFC transfer receipt."
+        description="Build protocol catalog rows from one immutable deterministic transfer receipt."
     )
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--output-root", type=Path)
