@@ -2783,6 +2783,8 @@ def main() -> int:
     parser.add_argument("--linux-libc", choices=("gnu", "musl"), help="Test the selected portable Linux archive.")
     parser.add_argument("--linux-install", choices=("deb", "rpm", "arch", "alpine"),
                         help="Install and remove this package in a disposable Linux guest.")
+    parser.add_argument("--verify-deb-install", action="store_true",
+                        help="Also verify this Stable run's DEB installation on native Debian and Ubuntu containers.")
     parser.add_argument("--full-installed-musl", action="store_true",
                         help="Run the full transfer lifecycle on an installed native Arch or Alpine package.")
     parser.add_argument("--basic-deb-sha256",
@@ -2897,6 +2899,13 @@ def main() -> int:
         parser.error("Linux package options require --target-os linux")
     if args.linux_libc and args.linux_install:
         parser.error("Select either a portable archive or an installed Linux package")
+    if args.verify_deb_install and (
+        args.target_os != "linux" or platform.system() != "Linux" or args.linux_install or args.linux_libc
+        or {"x64": "x86_64", "arm64": "aarch64"}.get(arch) != platform.machine().lower()
+        or args.expected_channel != "stable" or os.environ.get("GITHUB_ACTIONS") != "true"
+        or args.expected_source_sha != os.environ.get("GITHUB_WORKFLOW_SHA")
+    ):
+        parser.error("--verify-deb-install requires the exact Stable GitHub source and native Linux DEB/AppImage route")
     basic_deb = args.basic_deb_sha256 is not None
     if basic_deb and (args.linux_install != "deb" or re.fullmatch(r"[0-9a-f]{64}", args.basic_deb_sha256) is None):
         parser.error("--basic-deb-sha256 requires --linux-install deb and a full lowercase SHA-256")
@@ -2927,7 +2936,8 @@ def main() -> int:
                 or (args.report_path is not None and args.failure_report_path.resolve() == args.report_path.resolve())):
             parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
-    verify_rust = windows_x86 or portable_port is not None or args.full_installed_musl or upgrade
+    verify_rust = (windows_x86 or portable_port is not None or args.full_installed_musl or upgrade
+                   or args.verify_deb_install)
     if verify_rust:
         rust_before = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_before.revision != args.expected_source_sha:
@@ -2966,7 +2976,7 @@ def main() -> int:
     expected_target = portable_port.target if portable_port is not None else None
     if windows_x86 or windows_upgrade:
         expected_target = "i686-pc-windows-msvc" if windows_x86 else "x86_64-pc-windows-msvc"
-    if args.verify_profile_ownership or args.capture_public_webui or upgrade:
+    if args.verify_profile_ownership or args.capture_public_webui or upgrade or args.verify_deb_install:
         from emule_test_harness.paths import get_workspace_output_root
 
         output = get_workspace_output_root()
@@ -3043,6 +3053,14 @@ def main() -> int:
             started = time.monotonic()
             print(json.dumps({**progress, "status": "running"}), file=sys.stderr, flush=True)
             try:
+                installed_deb = None
+                if args.verify_deb_install and asset.suffix == ".deb":
+                    from emule_test_harness.release_deb import verify_deb_install
+
+                    installed_deb = verify_deb_install(
+                        asset, manifest, child, source=args.expected_source_sha, version=args.release_version,
+                        arch=arch, harness=REPO_ROOT, harness_sha=harness_before.revision,
+                    )
                 if upgrade:
                     result = _smoke_portable_upgrade(
                         asset, child, rust_repo=args.rust_repo.resolve(), expected_identity=expected_identity,
@@ -3067,6 +3085,8 @@ def main() -> int:
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
+                if installed_deb is not None:
+                    result["installedDeb"] = installed_deb
             except Exception as error:
                 if args.failure_report_path is not None:
                     try:
