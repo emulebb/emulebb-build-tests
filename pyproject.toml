@@ -301,6 +301,9 @@ testpaths = [
     "test_native_kad_interop.py",
     "test_native_kad_source_replay.py",
 ]
+"emule_test_harness/release_imports.py" = [
+    "test_smoke_rust_release_package.py",
+]
 "emule_test_harness/rust_client.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_emulebb_rust_emulebb_cross_client.py",
