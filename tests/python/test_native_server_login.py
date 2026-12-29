@@ -296,7 +296,7 @@ def _preference_input():
 
     controls = {
         "observer": login(observer, 1, "obfuscated", True),
-        "callback": login(callback, 3, "obfuscated", False),
+        "callback": login(callback, 3, "obfuscated", True),
     }
     cases = [("known", 3), ("endpoint-only", 3), ("plaintext-control", 3), ("known", 7), ("endpoint-only", 7)]
     trials = []
@@ -309,7 +309,7 @@ def _preference_input():
                 incoming = "plaintext" if options == 3 else "clear-suppressed-by-fixture"
             trials.append({
                 "entry": entry, "options": options, "masked": masked,
-                "subject": login(subject, advertised, transport, masked == (transport == "obfuscated")),
+                "subject": login(subject, advertised, transport, not masked),
                 "outgoing": {"reply": source(observer, 1, 0x71), "peer": hello(subject, observer, "obfuscated")},
                 "incoming": {"reply": source(subject, advertised, 0x31 + len(trials)),
                              "peer": hello(observer, subject, incoming)},
@@ -321,6 +321,7 @@ def _preference_input():
 
 def test_login_preferences_separate_server_transport_from_peer_directions():
     proof = fixture.verify_login_preferences(*_preference_input())
+    assert [row["matchesProduction"] for row in proof] == [False, True] * 5
     assert [row["loginFlags"] for row in proof] == [0x319, 0x719] * 3 + [0x319, 0xF19] * 2
     assert [row["sourceOptionsWithHash"] for row in proof] == [0x81, 0x83] * 3 + [0x81, 0x87] * 2
     assert [row["callbackOptions"] for row in proof] == [1, 3] * 3 + [1, 7] * 2
@@ -331,7 +332,7 @@ def test_login_preferences_separate_server_transport_from_peer_directions():
 
 
 @pytest.mark.parametrize("field", [
-    "omission", "duplicate", "wrong_transport", "changed_identity", "other_tag", "wrong_production",
+    "omission", "duplicate", "wrong_transport", "changed_identity", "other_tag", "wrong_production", "wrong_control", "unmasked_not_production",
     "source_options", "missing_hash_bit", "wrong_file", "short_callback", "callback_hash", "wrong_low_id",
     "wrong_hello", "wrong_endpoint", "required_downgrade", "false_suppression", "swapped_directions",
 ])
@@ -349,7 +350,11 @@ def test_login_preferences_reject_unpaired_or_misattributed_wire_evidence(field)
     elif field == "other_tag":
         first["subject"]["login"] = first["subject"]["login"][:-2] + "01"
     elif field == "wrong_production":
-        first["subject"]["matchesProduction"] = False
+        first["subject"]["matchesProduction"] = True
+    elif field == "wrong_control":
+        controls["callback"]["matchesProduction"] = False
+    elif field == "unmasked_not_production":
+        trials[1]["subject"]["matchesProduction"] = False
     elif field == "source_options":
         reply = first["incoming"]["reply"]
         first["incoming"]["reply"] = reply[:46] + "83" + reply[48:]
