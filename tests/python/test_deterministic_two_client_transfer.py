@@ -387,6 +387,107 @@ def test_native_peer_cases_reject_managed_server_and_manual_bind_options(scenari
             module.validate_args(module.parse_args([*base, "--client2-identity", "stock_emule", override, "x"]))
 
 
+@pytest.mark.parametrize("identity", ["stock_emule", "amule"])
+def test_native_browse_rated_fixture_uses_the_generated_publisher_profile(tmp_path, monkeypatch, identity):
+    from emule_test_harness.scripted_actions import file_digests
+
+    module = load_suite_module()
+    monkeypatch.setattr(module, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(module, "NATIVE_BROWSE_FILES_PER_BUCKET", 2)
+    leaves, expected = module.native_browse_catalog(tmp_path / "catalog", 1)
+    assert len(leaves) == 1 and len(expected) == 2
+    assert sorted(expected) == ["00000_000_browse alpha.mp3", "00000_001_browse_beta_[set].bin"]
+    media = leaves[0] / module.NATIVE_BROWSE_MEDIA
+    size, digest, _ = file_digests(media)
+    assert expected[media.name] == (size, digest, leaves[0].name)
+    data = media.read_bytes()
+    assert data[:6] == b"ID3\x03\0\0"
+    start = 10 + int.from_bytes(data[6:10], "big")  # the three tiny tags occupy <128 bytes
+    assert b"TPE1" in data[:start] and b"TIT2" in data[:start] and b"TALB" in data[:start]
+    assert data[start:] == (b"\xff\xfb\x94\x00" + bytes(380)) * 130
+
+    profile = tmp_path / "profiles" / module.CLIENT_IDENTITIES[identity].profile_id
+    config = profile / "profile-base" / "config" if identity == "stock_emule" else profile / "config"
+    config.mkdir(parents=True)
+    prefs = config / ("preferences.ini" if identity == "stock_emule" else "amule.conf")
+    prefs.write_text("[eMule]\nNick=fixture\n", encoding="utf-8")
+    executable = tmp_path / "client.exe"
+    with pytest.raises(RuntimeError, match="outside the native browse run"):
+        module.configure_native_browse_metadata(tmp_path, identity, profile, executable, digest)
+    probe = module.configure_native_browse_metadata(tmp_path, identity, config, executable, digest)
+    assert "Nick=fixture" in module.read_ini_text(prefs)
+    if identity == "stock_emule":
+        assert probe == "stock-id3"
+        assert "ExtractMetaData=1" in module.read_ini_text(prefs)
+        ratings = config / "fileinfo.ini"
+    else:
+        assert probe == "amule-helper-missing"
+        executable.with_name("amule-media-probe.exe").touch()
+        assert module.configure_native_browse_metadata(
+            tmp_path, identity, config, executable, digest,
+        ) == "amule-helper-present"
+        ratings = prefs
+    text = module.read_ini_text(ratings).replace("\r\n", "\n")
+    assert text.count(f"[{digest.upper()}]\nRate=4\n") == 1
+
+
+@pytest.mark.parametrize("probe", ["stock-id3", "amule-helper-present", "amule-helper-missing"])
+def test_native_browse_exact_metadata_and_saved_controls(monkeypatch, probe):
+    module = load_suite_module()
+    source = {"address": "192.0.2.10", "port": 4662, "viewSharedFiles": True, "id": "9", "userHash": "ab" * 16}
+    sparse = {"fileHash": "22" * 16, "displayName": "fixture.bin", "sizeBytes": 10, "directory": "root"}
+    tags = {"rating": 4}
+    if probe != "amule-helper-missing":
+        tags.update(artist="Example Artist", album="Example Album", title="Example Title",
+                    lengthSeconds=3, bitrateKbps=128)
+    if probe == "amule-helper-present":
+        tags["codec"] = "mp3"
+    rated = {"fileHash": "33" * 16, "displayName": module.NATIVE_BROWSE_MEDIA,
+             "sizeBytes": len(module.native_browse_silent_mp3()),
+             "directory": "bucket_00000", "peerMetadata": tags}
+    catalog = {row["displayName"]: (row["sizeBytes"], row["fileHash"], row["directory"])
+               for row in (sparse, rated)}
+    page = {"browseId": "7", "status": "complete", "total": 2, "offset": 0, "files": [sparse]}
+    roster = [{"id": "42", "userHash": source["userHash"], "endpoint": "192.0.2.10:4662", "lastSuccessfulAt": 123}]
+    saved = {"savedAt": 123, "offset": 0, "total": 1}
+    replies = iter([[source], {"browseId": "7"}, page, {**page, "offset": 1, "files": [rated]},
+                    roster, {**saved, "files": [sparse]}, roster, {**saved, "files": [rated]}])
+    calls = []
+
+    def request(_base_url, path, **_kwargs):
+        calls.append(path)
+        return {"status": 200, "raw_json": {"data": next(replies), "meta": {}}}
+
+    monkeypatch.setattr(module.rest_smoke, "http_request", request)
+    report = module.observe_native_peer_browse(
+        "http://test", "fixture", "1", host="192.0.2.10", port=4662,
+        file_hash=sparse["fileHash"], name=sparse["displayName"], size=10,
+        expected_catalog=catalog, media_probe=probe,
+    )
+    assert calls[3].endswith("/7?limit=200&offset=1")
+    assert calls[5].endswith("/42/browse-snapshot?filter=fixture.bin&limit=10")
+    assert calls[7].endswith("/42/browse-snapshot?filter=00000_000_browse+alpha.mp3&limit=10")
+    assert report["metadataControls"] == {"sparse": sparse, "rated": rated}
+    assert report["savedMetadataControls"]["savedAt"] == 123
+    assert report["mediaProbe"] == probe
+    for bad_tags in (None, {}, {**tags, "rating": 204}, {**tags, "artist": "different"}):
+        with pytest.raises(RuntimeError, match="metadata mismatch"):
+            module.require_native_browse_metadata({**rated, "peerMetadata": bad_tags}, probe)
+    with pytest.raises(RuntimeError, match="Sparse native browse"):
+        module.verify_native_browse_catalog(
+            None, {**page, "files": [{**sparse, "peerMetadata": None}, rated]},
+            catalog, sparse_name=sparse["displayName"], probe=probe,
+        )
+    for stale in ({**sparse, "peerMetadata": {}}, {**rated, "peerMetadata": {"rating": 1}}):
+        replies = iter([roster, {**saved, "files": [stale]}])
+        monkeypatch.setattr(module.live_common, "wait_for", lambda read, *_: read())
+        with pytest.raises(RuntimeError, match="Saved peer browse differs"):
+            module.verify_saved_peer_browse(
+                "http://test", "fixture", "192.0.2.10:4662", sparse if stale["sizeBytes"] == 10 else rated,
+                exact=True, user_hash=source["userHash"],
+            )
+
+
 @pytest.mark.parametrize("disconnected", [False, True])
 def test_observe_native_peer_browse_matches_endpoint_and_fixture(
     monkeypatch: pytest.MonkeyPatch, disconnected: bool,

@@ -34,8 +34,8 @@ _FULL_SETTINGS_SCHEMA = ("emulebb.metadata", 122)
 
 # Both the offline importer and Android debug smoke use freshly initialized,
 # disposable profiles. Review these reverse steps with every schema change.
-UPGRADE_FIXTURE_SCHEMA = 154
-UPGRADE_FIXTURE_SOURCES = (153, 152, 151, 150, 149)
+UPGRADE_FIXTURE_SCHEMA = 155
+UPGRADE_FIXTURE_SOURCES = (154, 153, 152, 151, 150, 149)
 
 
 def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) -> None:
@@ -51,9 +51,11 @@ def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) ->
         marker = database.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall()
         if marker != [("emulebb.metadata", UPGRADE_FIXTURE_SCHEMA)]:
             raise RuntimeError("Refresh the upgrade fixture for the selected Rust schema")
-        for column in ("source_route", "buddy_kad_port", "buddy_ip", "source_udp_port",
-                       "source_tcp_port", "source_ip"):
-            database.execute(f"ALTER TABLE kad_outbound_publish_schedule DROP COLUMN {column}")
+        database.execute("DROP TABLE peer_browse_snapshot_metadata")
+        if source_schema < 154:
+            for column in ("source_route", "buddy_kad_port", "buddy_ip", "source_udp_port",
+                           "source_tcp_port", "source_ip"):
+                database.execute(f"ALTER TABLE kad_outbound_publish_schedule DROP COLUMN {column}")
         if source_schema < 153:
             database.execute("DROP INDEX download_job_sources_kad_idx")
             database.execute("DROP INDEX download_job_sources_identity_idx")

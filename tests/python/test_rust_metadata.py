@@ -16,7 +16,7 @@ def rust_repo() -> Path:
     return contract_repository(get_required_emule_workspace_root(), Path(__file__).resolve().parents[2], "emulebb-rust")
 
 
-@pytest.mark.parametrize("source", [149, 150, 151, 152, 153])
+@pytest.mark.parametrize("source", [149, 150, 151, 152, 153, 154])
 def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)
@@ -29,10 +29,12 @@ def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
         assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         route = {row[1] for row in conn.execute("PRAGMA table_info(kad_outbound_publish_schedule)")}
-        assert route.isdisjoint({"source_route", "source_ip", "source_tcp_port", "source_udp_port",
-                                 "buddy_ip", "buddy_kad_port"})
+        assert not conn.execute("PRAGMA table_info(peer_browse_snapshot_metadata)").fetchall()
+        route_columns = {"source_route", "source_ip", "source_tcp_port", "source_udp_port",
+                         "buddy_ip", "buddy_kad_port"}
+        assert route.intersection(route_columns) == (route_columns if source == 154 else set())
         sources = {row[1] for row in conn.execute("PRAGMA table_info(download_job_sources)")}
-        assert ("kad_low_id" in sources) == (source == 153)
+        assert ("kad_low_id" in sources) == (source >= 153)
         if source == 149:
             assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='profile_compatibility'").fetchall()
         else:
@@ -51,6 +53,7 @@ def test_upgrade_fixture_rolls_back_an_unexpected_schema_shape(tmp_path):
         assert conn.execute("SELECT schema_version FROM metadata_schema").fetchone() == (
             rust_metadata.UPGRADE_FIXTURE_SCHEMA,
         )
+        assert conn.execute("PRAGMA table_info(peer_browse_snapshot_metadata)").fetchall()
         assert "source_route" in {row[1] for row in conn.execute("PRAGMA table_info(kad_outbound_publish_schedule)")}
 
 
