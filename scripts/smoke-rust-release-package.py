@@ -42,6 +42,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from emule_test_harness import release_imports, rust_client, rust_metadata  # noqa: E402
 from emule_test_harness.rust_rest_contract import verified_partial_snapshot as _partial_snapshot
+from emule_test_harness.release_profile_selection import MARKER, ProfileLaunch, ProfileSelection
 from emule_test_harness.rust_rest_contract import iter_library_locations, iter_library_roots, settings_patch
 from emule_test_harness.build_provenance import require_clean_git_source  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
@@ -282,9 +283,10 @@ def _write_profile(
 
 
 def _start_daemon(binary: Path, profile: Path, log_path: Path, *,
-                  log_delivery: bool = False, app_run: Path | None = None) -> tuple[subprocess.Popen[str], TextIO]:
+                  log_delivery: bool = False, app_run: Path | None = None,
+                  launch: ProfileLaunch | None = None) -> tuple[subprocess.Popen[str], TextIO]:
     env = {}
-    if app_run is not None:
+    if app_run is not None and launch is None:
         # WHY: the desktop launcher probes a fixed browser port if it finds xdg-open.
         # Only dirname is needed to resolve the extracted app. Keep the probe off
         # unrelated local services and bind the daemon's dynamic symbols at startup.
@@ -302,12 +304,13 @@ def _start_daemon(binary: Path, profile: Path, log_path: Path, *,
         log.write(DAEMON_START_MARKER + "\n")
         log.flush()
         process = subprocess.Popen(
-            [str(app_run or binary), "--profile", str(profile)],
+            launch.command if launch else [str(app_run or binary), "--profile", str(profile)],
+            cwd=launch.cwd if launch else None,
             stdout=log,
             stderr=subprocess.STDOUT,
             # Keep network startup stages and the local admission details needed
             # to explain a source that stays remembered throughout the transfer.
-            env={**os.environ, **env, "RUST_LOG": log_filter},
+            env={**(launch.env if launch else os.environ), **env, "RUST_LOG": log_filter},
             start_new_session=app_run is not None,
             text=True,
         )
@@ -869,6 +872,7 @@ def _parallel_download_proof(
     p2p_ip: str, seeder_ed2k_port: int, incoming: Path,
     seeder_process: subprocess.Popen[str], leecher_process: subprocess.Popen[str],
     binary: Path, rust_repo: Path, reserved_ports: set[int], measure_fixture_stages: bool = False,
+    leecher_pid: int | None = None,
 ) -> dict[str, object]:
     """Run distinct jobs against independent packaged peers."""
     with _parallel_sources(binary, temp_root, rust_repo=rust_repo, p2p_ip=p2p_ip,
@@ -877,6 +881,7 @@ def _parallel_download_proof(
         try:
             result = _parallel_download_jobs(temp_root, sources=sources, leecher_base_url=leecher_base_url,
                                              p2p_ip=p2p_ip, incoming=incoming, leecher_process=leecher_process,
+                                             **({"leecher_pid": leecher_pid} if leecher_pid is not None else {}),
                                              **({"measure_fixture_stages": True} if measure_fixture_stages else {}))
         except Exception as error:
             for index, source in enumerate(sources):
@@ -1029,7 +1034,7 @@ def _parallel_source_inventory(base_url: str, unfinished: set[str], fixtures: li
 
 def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_base_url: str,
                             p2p_ip: str, incoming: Path, leecher_process: subprocess.Popen[str],
-                            measure_fixture_stages: bool = False) -> dict:
+                            measure_fixture_stages: bool = False, leecher_pid: int | None = None) -> dict:
     """Observe admission and verify every delivered byte across independent peers."""
     from emule_test_harness.rust_shared_library_io import ProcessSampler
 
@@ -1099,7 +1104,8 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
         raise RuntimeError("Parallel admission did not produce distinct jobs and hashes")
     samplers = {f"seeder-{index:02d}": ProcessSampler(source["process"], 0.5)
                 for index, source in enumerate(sources)}
-    samplers["leecher"] = ProcessSampler(leecher_process, 0.5)
+    # The app launcher's Popen handle owns shutdown, but its child owns the transfer.
+    samplers["leecher"] = ProcessSampler(leecher_process, 0.5, observed_pid=leecher_pid)
     for sampler in samplers.values():
         sampler.maybe_sample(force=True)
     peaks: dict[str, int] = {}
@@ -1255,6 +1261,42 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
                 "maximumGeometry": False, "containerMemoryLimitQualified": False}}
 
 
+def _verify_packet_exclusion(base_url: str, process_id: int) -> dict:
+    """Check normal support diagnostics and the packet-only route on the staged process."""
+    support = request_json(base_url, "GET", PANEL_ROUTES["diagnostics"], API_KEY)
+    writer = support.get("diagnosticWriter")
+    flags = ("enabled", "configured", "initialized")
+    if (not isinstance(writer, dict) or writer.get("schema") != "diag_event_v2"
+            or type(writer.get("processId")) is not int or writer["processId"] != process_id
+            or any(type(writer.get(flag)) is not bool for flag in flags)):
+        raise RuntimeError("Authenticated diagnostics must identify the packaged daemon and writer state")
+
+    # WHY: The unknown field elicits a specific validation error from a
+    # diagnostics binary without creating fixture state or contacting peers.
+    path = "/api/v1/diagnostics/protocol-fixtures/queued-lowid-sources"
+    try:
+        _request(base_url + path, method="POST", api_key=API_KEY, json_body={"packageProbe": True})
+    except RustRestFailure as error:
+        expected = {
+            404: ("NOT_FOUND", "API route not found"),
+            400: ("INVALID_ARGUMENT", "unknown JSON field: packageProbe"),
+        }.get(error.status)
+        if expected is None or error.response_error != {
+            "code": expected[0], "message": expected[1], "details": {},
+        }:
+            raise RuntimeError(f"Unexpected response to packaged diagnostics probe (HTTP {error.status})") from None
+        proof = {"authenticatedSupportStatus": 200, "sameProcess": True, "schema": writer["schema"],
+                 **{key: writer[key] for key in flags}, "fixtureRoute": path,
+                 "fixtureStatus": error.status, "fixtureCode": error.response_error["code"]}
+    else:
+        raise RuntimeError("Packaged daemon accepted a diagnostics-only operation")
+    if proof["fixtureStatus"] != 404 or any(proof[key] for key in flags):
+        failure = RuntimeError("Public package exposed packet diagnostics")
+        failure.package_smoke_diagnostics = {"phase": "packet-diagnostics", "packetDiagnostics": proof}
+        raise failure
+    return proof
+
+
 def _verify_unauthenticated_status(base_url: str) -> None:
     try:
         _request(base_url + "/api/v1/status")
@@ -1331,6 +1373,9 @@ def _smoke_binary(
     verify_profile_ownership: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
+    verify_packet_exclusion: bool = False,
+    large_file_bits: int | None = None,
+    profile_route: str | None = None,
     transfer_checkpoint: Callable[[dict[str, object]], None] | None = None,
     local_single_transfer: bool = False,
     armv7_delivery_diagnostics: bool = False,
@@ -1351,7 +1396,10 @@ def _smoke_binary(
     reserved_ports: set[int] = set()
     p2p_ip = _local_p2p_ip()
     seeder_profile = temp_root / "seeder-profile"
-    leecher_profile = temp_root / "leecher-profile"
+    selection = ProfileSelection(temp_root, binary, app_run, profile_route) if profile_route else None
+    if selection:
+        selection.initialize()
+    leecher_profile = selection.profile if selection else temp_root / "leecher-profile"
     seeder_incoming = temp_root / "seeder-incoming"
     leecher_incoming = temp_root / "leecher-incoming"
     seeder_rest_port = _available_unique_port(reserved_ports)
@@ -1395,13 +1443,19 @@ def _smoke_binary(
     if app_run is not None:
         launch_options["app_run"] = app_run
 
+    leecher_pid = None
+
     def leecher_identity(process: subprocess.Popen[str]) -> dict:
+        nonlocal leecher_pid
         identity = _app_metadata(_wait_for_rest(leecher_base_url, process, leecher_log_path), expected_identity)
         if app_run is not None:
-            _verify_appimage_daemon(process, binary, leecher_profile)
+            leecher_pid = _verify_launched_daemon(process, binary, leecher_profile)
         return identity
 
     try:
+        if selection:
+            selection.protect_install()
+            launch_options["launch"] = selection.launch(restart=False)
         seeder_process, seeder_log = _start_daemon(binary, seeder_profile, seeder_log_path)
         log_handles.append(seeder_log)
         leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path, **launch_options)
@@ -1412,6 +1466,8 @@ def _smoke_binary(
         _verify_unauthenticated_status(seeder_base_url)
         _verify_unauthenticated_status(leecher_base_url)
         contenders = None
+        if selection:
+            selection.verify_owner()
         if verify_profile_ownership:
             contenders = _reject_offline_profile_writers(binary, leecher_profile, leecher_base_url, temp_root)
         request_json(seeder_base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
@@ -1428,10 +1484,14 @@ def _smoke_binary(
         if not isinstance(stats, dict) or "ed2kConnected" not in stats:
             raise RuntimeError("packaged REST status is invalid")
         panel_routes = {}
+        feature_proof = {}
+        if verify_packet_exclusion:
+            feature_proof["packetDiagnostics"] = _verify_packet_exclusion(seeder_base_url, seeder_process.pid)
         for panel, path in PANEL_ROUTES.items():
-            response = json.loads(_request(seeder_base_url + path, api_key=API_KEY))
-            if not isinstance(response, dict):
-                raise RuntimeError(f"{panel} panel REST backend returned non-object JSON")
+            if not (verify_packet_exclusion and panel == "diagnostics"):
+                response = json.loads(_request(seeder_base_url + path, api_key=API_KEY))
+                if not isinstance(response, dict):
+                    raise RuntimeError(f"{panel} panel REST backend returned non-object JSON")
             panel_routes[panel] = path
         rendered_webui = None
         category_proof = render_webui and verify_profile_ownership and expected_identity is not None
@@ -1494,6 +1554,9 @@ def _smoke_binary(
         _graceful_shutdown(leecher_base_url, leecher_process)
         leecher_process = None
         leecher_log.close()
+        if selection:
+            stored = _verify_stored_partial(leecher_profile / "temp", download_id, payload, before)
+            launch_options["launch"] = selection.launch(restart=True)
         leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path, **launch_options)
         log_handles.append(leecher_log)
         if leecher_identity(leecher_process) != app:
@@ -1507,6 +1570,9 @@ def _smoke_binary(
                 or after["verifiedBytes"] < before["verifiedBytes"]):
             raise RuntimeError("Verified partial data did not survive the same-profile packaged restart")
         settings = request_document(leecher_base_url, "GET", "/api/v1/settings", API_KEY)
+        if selection and (settings["data"]["effective"]["network"]["nickname"] != MARKER
+                          or _verify_stored_partial(leecher_profile / "temp", download_id, payload, after) != stored):
+            raise RuntimeError("The restarted package lost the selected profile marker or transfer root")
         saved_limit = settings["data"]["saved"]["transfers"]["downloadLimitBytesPerSecond"]
         effective_limit = settings["data"]["effective"]["transfers"]["downloadLimitBytesPerSecond"]
         expected_limit = {"mode": "custom", "value": PARTIAL_DOWNLOAD_LIMIT_BYTES_PER_SECOND}
@@ -1568,6 +1634,7 @@ def _smoke_binary(
                 p2p_ip=p2p_ip, seeder_ed2k_port=seeder_ed2k_port, incoming=leecher_incoming,
                 seeder_process=seeder_process, leecher_process=leecher_process,
                 binary=binary, rust_repo=rust_repo, reserved_ports=reserved_ports,
+                **({"leecher_pid": leecher_pid} if leecher_pid is not None else {}),
                 **({"measure_fixture_stages": True} if armv7_delivery_diagnostics else {}))}
         if armv7_delivery_diagnostics:
             _require_armv7_delivery_ownership(
@@ -1575,9 +1642,45 @@ def _smoke_binary(
                 profile=leecher_profile, incoming=leecher_incoming, log=leecher_log_path,
                 redactions=(str(temp_root), p2p_ip, seeder_base_url, leecher_base_url),
             )
+        offset_case = None
+        if large_file_bits is not None:
+            from emule_test_harness import release_windows_offsets as offsets
+
+            def read_offset(path: str) -> dict:
+                return request_document(leecher_base_url, "GET", path, API_KEY)
+
+            if app["appPlatform"] != {32: "x86", 64: "x64"}[large_file_bits]:
+                raise RuntimeError("Running daemon CPU differs from the checked Windows PE")
+            proof = offsets.preflight(leecher_profile, large_file_bits)
+            feature_proof["largeFileOffsets"] = proof
+            if proof["status"] == "ready":
+                print("packageLifecycle: verifying high-part offsets across 4 GiB", file=sys.stderr, flush=True)
+                offset_case, before_offset = offsets.transfer(
+                    leecher_profile, p2p_ip,
+                    lambda link, digest: _admit_direct_download(leecher_base_url, link, digest),
+                    read_offset, lambda job: _download_action(leecher_base_url, "stop", job),
+                )
+            else:
+                print(f"largeFileOffsets skipped: {proof['reason']}", file=sys.stderr, flush=True)
         _graceful_shutdown(leecher_base_url, leecher_process)
         _graceful_shutdown(seeder_base_url, seeder_process)
+        if offset_case is not None:
+            # Preserve the direct transfer's existing restart and snapshot counts.
+            # Observe this separate checkpoint before enabling any peer traffic.
+            leecher_log.close()
+            leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path)
+            log_handles.append(leecher_log)
+            if leecher_identity(leecher_process) != app:
+                raise RuntimeError("High-part restart changed package identity")
+            after_offset = offset_case.checkpoint(read_offset, stopped=True)
+            if after_offset != before_offset:
+                raise RuntimeError("The verified high part did not survive the offline restart")
+            proof.update(status="passed", jobId=offset_case.job, hash=offset_case.digest,
+                         before=before_offset, after=after_offset, **offset_case.readback())
+            _graceful_shutdown(leecher_base_url, leecher_process)
         ownership = {}
+        if selection:
+            feature_proof["profileSelection"] = selection.finish()
         if contenders is not None:
             offline = subprocess.run(
                 [str(binary), "--profile", str(leecher_profile), "settings", "get", "network.nickname"],
@@ -1598,6 +1701,7 @@ def _smoke_binary(
             "unauthenticatedStatus": 401,
             "restStatus": True,
             "webuiPanelBackends": panel_routes,
+            **feature_proof,
             "gracefulShutdown": True,
             "sharedRoots": 1 if local_single_transfer else PARALLEL_DOWNLOAD_COUNT + 1,
             **parallel_evidence,
@@ -1611,8 +1715,10 @@ def _smoke_binary(
         }
     except Exception as error:
         failure = error
-        if getattr(error, "package_smoke_diagnostics", {}).get("phase") in ("verified-partial", "verified-partial-stop"):
-            # The checkpoint already carries a closed projection. Keep raw logs out of its traceback.
+        if getattr(error, "package_smoke_diagnostics", {}).get("phase") in (
+            "verified-partial", "verified-partial-stop", "packet-diagnostics",
+        ):
+            # The check already carries a closed projection. Keep raw logs out of its traceback.
             raise
         # Preserve bounded diagnostics before temporary profiles are removed.
         # REST operation errors can contain less context than the daemon logs.
@@ -1637,6 +1743,8 @@ def _smoke_binary(
         for handle in log_handles:
             if not handle.closed:
                 handle.close()
+        if selection:
+            selection.restore_install()
         if failure is not None:
             _attach_transfer_persistence(failure, "seeder", seeder_log_path)
             _attach_transfer_persistence(failure, "leecher", leecher_log_path)
@@ -1798,11 +1906,11 @@ def _smoke_windows(
     public_capture_path: Path | None = None,
     verify_x86: bool = False,
 ) -> dict[str, object]:
+    arch = (expected_identity or {}).get("platform") or asset.stem.rsplit("-", 1)[-1]
     with zipfile.ZipFile(asset) as archive:
         if verify_x86:
             _verify_windows_x86_payload(archive)
         else:
-            arch = (expected_identity or {}).get("platform") or asset.stem.rsplit("-", 1)[-1]
             _verify_windows_64_payload(archive, arch)
         archive.extractall(temp_root / "unpacked")
     root = temp_root / "unpacked" / "emulebb-rust"
@@ -1816,6 +1924,9 @@ def _smoke_windows(
         render_webui=render_webui,
         verify_profile_ownership=verify_profile_ownership,
         expected_identity=expected_identity,
+        verify_packet_exclusion=not verify_x86,
+        large_file_bits=32 if verify_x86 else (64 if arch == "x64" else None),
+        profile_route="portable",
         public_capture_path=public_capture_path,
     )
     return {**result, "runtimeImports": imports}
@@ -2393,6 +2504,7 @@ def _smoke_linux_deb(
         render_webui=render_webui,
         verify_profile_ownership=verify_profile_ownership,
         expected_identity=expected_identity,
+        verify_packet_exclusion=True,
         public_capture_path=public_capture_path,
     )
 
@@ -2603,14 +2715,15 @@ def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | Non
     return result
 
 
-def _verify_appimage_daemon(process: subprocess.Popen[str], binary: Path, profile: Path) -> None:
+def _verify_launched_daemon(process: subprocess.Popen[str], binary: Path, profile: Path) -> int:
     """Require the launcher's only child to run the audited daemon with our disposable profile."""
     import psutil
 
     children = psutil.Process(process.pid).children()
     if (len(children) != 1 or not binary.samefile(children[0].exe())
             or children[0].cmdline()[1:] != ["--profile", str(profile)]):
-        raise RuntimeError("AppRun must start exactly one packaged daemon with the selected profile")
+        raise RuntimeError("Launcher must start exactly one packaged daemon with the selected profile")
+    return children[0].pid
 
 
 def _smoke_linux_appimage(
@@ -2660,6 +2773,7 @@ def _smoke_linux_appimage(
         expected_identity=expected_identity,
         public_capture_path=public_capture_path,
         app_run=app_run,
+        profile_route="appimage",
     )
     return {**result, **evidence}
 
@@ -2719,6 +2833,8 @@ def _smoke_macos(
         verify_profile_ownership=verify_profile_ownership,
         expected_identity=expected_identity,
         public_capture_path=public_capture_path,
+        app_run=root / "launch",
+        profile_route="bundle",
     )
     return {**result, "installedApp": True, "machOSlices": slices, "executedSlice": expected_machine,
             "macOSVersion": platform.mac_ver()[0], "runtimeImports": imports}
@@ -2819,6 +2935,8 @@ def main() -> int:
                         help="Set a 3–30 second socket timeout for a registered native portable port (default: 3).")
     parser.add_argument("--local-portable-single-transfer", action="store_true",
                         help="Run one verified transfer and restart for a local development GNU portable package.")
+    parser.add_argument("--require-large-file-offsets", action="store_true",
+                        help="Reject a skipped sparse offset proof for the Windows x86 or x64 ZIP.")
     parser.add_argument("--windows-x86-http-timeout-seconds", type=int, metavar="SECONDS",
                         help="Set a socket timeout of 3–30 seconds for native Windows 10 x86 guest requests (default: 3).")
     parser.add_argument("--windows-x86-use-package-peer-timeout", action="store_true",
@@ -2891,6 +3009,8 @@ def main() -> int:
             parser.error("Portable port qualification requires a fresh --report-path")
         if not args.expected_harness_sha or not args.retained_package_sha256:
             parser.error("Portable port qualification requires the harness SHA and archive digest")
+    if args.require_large_file_offsets and (args.target_os != "windows" or arch not in ("x86", "x64") or upgrade):
+        parser.error("--require-large-file-offsets needs the Windows x86 or x64 ZIP lifecycle")
     windows_x86 = args.platform == "x86"
     guest_timeout = args.windows_x86_http_timeout_seconds
     portable_timeout = args.portable_http_timeout_seconds
@@ -3097,6 +3217,9 @@ def main() -> int:
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
+                if args.require_large_file_offsets and result.get("largeFileOffsets", {}).get("status") != "passed":
+                    reason = result.get("largeFileOffsets", {}).get("reason", "missing evidence")
+                    raise RuntimeError(f"Required packaged large-file offset proof unavailable: {reason}")
                 if installed_deb is not None:
                     result["installedDeb"] = installed_deb
             except Exception as error:

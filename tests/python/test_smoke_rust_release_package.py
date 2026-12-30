@@ -23,6 +23,131 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+@pytest.mark.parametrize("fault", [
+    None, "writer-enabled", "configured", "initialized", "wrong-process", "missing-enabled",
+    "not-boolean", "missing-support", "enabled-route", "accepted", "unauthorized", "bad-url",
+    "other-404", "html", "timeout", "unavailable",
+])
+def test_native_packet_exclusion_needs_live_authenticated_controls(monkeypatch, fault):
+    base = "http://127.0.0.1:4711"
+    route = "/api/v1/diagnostics/protocol-fixtures/queued-lowid-sources"
+    calls = []
+
+    def request(url, **kwargs):
+        calls.append(url)
+        assert kwargs["api_key"] == smoke.API_KEY
+        if url == base + "/api/v1/diagnostics":
+            assert kwargs["method"] == "GET"
+            if fault == "unavailable":
+                raise ConnectionRefusedError()
+            if fault == "missing-support":
+                raise smoke.RustRestFailure("missing", status=404, detail="{}")
+            writer = {"schema": "diag_event_v2", "processId": 43 if fault == "wrong-process" else 42,
+                      "enabled": fault == "writer-enabled", "configured": fault == "configured",
+                      "initialized": fault == "initialized", "runId": "private-fixture"}
+            if fault == "missing-enabled":
+                del writer["enabled"]
+            if fault == "not-boolean":
+                writer["enabled"] = 0
+            return json.dumps({"data": {"diagnosticWriter": writer}, "meta": {"apiVersion": "v1"}}).encode()
+        assert url == base + route and kwargs["method"] == "POST"
+        assert kwargs["json_body"] == {"packageProbe": True}
+        if fault == "timeout":
+            raise TimeoutError()
+        if fault == "accepted":
+            return b"{}"
+        status, code, message = {
+            "unauthorized": (401, "UNAUTHORIZED", "missing or invalid API key"),
+            "bad-url": (404, "NOT_FOUND", "Missing page"),
+            "other-404": (404, "INVALID_ARGUMENT", "API route not found"),
+            "enabled-route": (400, "INVALID_ARGUMENT", "unknown JSON field: packageProbe"),
+        }.get(fault, (404, "NOT_FOUND", "API route not found"))
+        detail = json.dumps({"error": {"code": code, "message": message, "details": {}}})
+        raise smoke.RustRestFailure("probe", status=status, detail="<html>" if fault == "html" else detail)
+
+    monkeypatch.setattr(smoke, "_request", request)
+    if fault is None:
+        assert smoke._verify_packet_exclusion(base, 42) == {
+            "authenticatedSupportStatus": 200, "sameProcess": True, "schema": "diag_event_v2",
+            "enabled": False, "configured": False, "initialized": False,
+            "fixtureRoute": route, "fixtureStatus": 404, "fixtureCode": "NOT_FOUND",
+        }
+    else:
+        with pytest.raises((RuntimeError, OSError)) as rejected:
+            smoke._verify_packet_exclusion(base, 42)
+        if fault in {"enabled-route", "writer-enabled"}:
+            evidence = rejected.value.package_smoke_diagnostics["packetDiagnostics"]
+            assert evidence["enabled"] is (fault == "writer-enabled")
+            assert evidence["fixtureStatus"] == (400 if fault == "enabled-route" else 404)
+            assert "private-fixture" not in json.dumps(evidence)
+    assert calls[0] == base + "/api/v1/diagnostics"
+
+
+def test_gnu_deb_checks_packet_exclusion_on_extracted_daemon(monkeypatch, tmp_path):
+    asset = tmp_path / "sample.deb"
+    root = tmp_path / "deb/usr"
+    launcher = root / "bin/emulebb-rust-launch"
+
+    def extract(command, *, check):
+        assert command == ["dpkg-deb", "-x", str(asset), str(tmp_path / "deb")] and check
+        launcher.parent.mkdir(parents=True)
+        launcher.touch()
+
+    def startup(binary, webui, scratch, **options):
+        assert binary == root / "lib/emulebb-rust/emulebb-rust"
+        assert options["verify_packet_exclusion"] is True
+        return {"status": "passed"}
+
+    monkeypatch.setattr(smoke.subprocess, "run", extract)
+    monkeypatch.setattr(smoke, "_smoke_binary", startup)
+    assert smoke._smoke_linux_deb(asset, tmp_path, rust_repo=tmp_path, render_webui=False)["status"] == "passed"
+
+
+@pytest.mark.native
+def test_staged_packet_diagnostics_fails_public_package_check(tmp_path):
+    """Use the registered diagnostics stage as a separate known-positive control."""
+    from emule_test_harness.paths import get_workspace_output_root
+    from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
+
+    output = get_workspace_output_root()
+    assert tmp_path.resolve().is_relative_to(output.resolve() / "tmp")
+    repo = resolve_selected_workspace_repo(smoke.REPO_ROOT, "emulebb-rust")
+    stage = smoke.rust_client.verified_runtime_stage(repo, output, diagnostics=True)
+    binary = Path(stage["executable"])
+    digest = next(item["sha256"] for item in stage["files"] if item["path"] == "bin/" + binary.name)
+    assert smoke.file_sha256(binary) == digest
+    profile, log = tmp_path / "profile", tmp_path / "daemon.log"
+    port = smoke._available_port()
+    url = f"http://127.0.0.1:{port}"
+    smoke.rust_client.write_rust_profile(
+        profile, rust_repo=repo, rest_addr="127.0.0.1", rest_port=port, api_key=smoke.API_KEY,
+        replace_servers=True, local_only_discovery=True,
+        settings={"storage.incomingDirectory": str(tmp_path / "incoming"), "sharing.scanOnStartup": False},
+    )
+    process = smoke.rust_client.start_rust_client_executable(
+        binary, profile, log, env=smoke.rust_client.local_packet_diagnostics_env(tmp_path / "diagnostics"),
+    )
+    try:
+        app = smoke._wait_for_rest(url, process, log)
+        assert app["name"] == "eMuleBB" and app["apiVersion"] == "v1" and app["lifecycle"]["state"] == "running"
+        smoke._verify_unauthenticated_status(url)
+        with pytest.raises(RuntimeError, match="exposed packet diagnostics") as rejected:
+            smoke._verify_packet_exclusion(url, process.pid)
+        proof = rejected.value.package_smoke_diagnostics["packetDiagnostics"]
+        assert proof["enabled"] is True
+        assert (proof["fixtureStatus"], proof["fixtureCode"]) == (400, "INVALID_ARGUMENT")
+        smoke._graceful_shutdown(url, process)
+    finally:
+        smoke._stop_process(process)
+    assert smoke.file_sha256(binary) == digest
+    receipt = {"publicationEligible": False, "sourceSha": stage["source"]["revision"],
+               "target": stage["target"], "executableSha256": digest, "appBuild": app["build"],
+               "appVersion": app["version"], "appPlatform": app["platform"], "packetDiagnostics": proof}
+    report = json.dumps(receipt, sort_keys=True)
+    (tmp_path / "diagnostics-control.json").write_text(report + "\n", encoding="utf-8")
+    print(report)
+
+
 def test_armv7_ownership_failure_keeps_only_bounded_durable_and_publication_evidence(tmp_path):
     incoming = tmp_path / "incoming"
     incoming.mkdir()
@@ -1525,6 +1650,7 @@ def test_linux_appimage_audits_disposable_copy_and_uses_apprun(
     def lifecycle(binary, webui, scratch, **options):
         assert (binary, webui, scratch) == (daemon, daemon.parent / "webui", smoke_root)
         assert options["app_run"] == root / "AppRun" and options["verify_profile_ownership"] is True
+        assert options["profile_route"] == "appimage"
         assert options["expected_identity"] == identity
         events.append("lifecycle")
         return {"status": "passed", "localDownload": {"gracefulShutdowns": 3}}
@@ -1570,6 +1696,13 @@ def test_appimage_launcher_uses_explicit_profile_without_browser_probe(monkeypat
     assert env["LD_BIND_NOW"] == "1"
     assert Path(env["PATH"]).parent == tmp_path
     assert links == [(Path(env["PATH"]) / "dirname", "/usr/bin/dirname")]
+    launch = smoke.ProfileLaunch([str(app_run)], tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)})
+    _, log = smoke._start_daemon(tmp_path / "daemon", profile, tmp_path / "output.log",
+                                 app_run=app_run, launch=launch)
+    log.close()
+    command, options = commands[-1]
+    assert command == [str(app_run)] and options["cwd"] == tmp_path
+    assert "HOME" not in options["env"] and options["env"]["XDG_CONFIG_HOME"] == str(tmp_path)
 
 
 @pytest.mark.parametrize("fault", [None, "duplicate", "different-daemon", "different-profile"])
@@ -1580,15 +1713,15 @@ def test_appimage_requires_exactly_one_audited_daemon_and_profile(monkeypatch, t
     other.touch()
     profile = tmp_path / "profile"
     selected = other if fault == "different-profile" else profile
-    daemon = SimpleNamespace(exe=lambda: str(other if fault == "different-daemon" else binary),
+    daemon = SimpleNamespace(pid=21, exe=lambda: str(other if fault == "different-daemon" else binary),
                              cmdline=lambda: ["daemon", "--profile", str(selected)])
     launcher = SimpleNamespace(children=lambda: [daemon] * (2 if fault == "duplicate" else 1))
     monkeypatch.setitem(smoke.sys.modules, "psutil", SimpleNamespace(Process=lambda pid: launcher))
     if fault:
         with pytest.raises(RuntimeError, match="exactly one"):
-            smoke._verify_appimage_daemon(SimpleNamespace(pid=1), binary, profile)
+            smoke._verify_launched_daemon(SimpleNamespace(pid=1), binary, profile)
     else:
-        smoke._verify_appimage_daemon(SimpleNamespace(pid=1), binary, profile)
+        assert smoke._verify_launched_daemon(SimpleNamespace(pid=1), binary, profile) == 21
 
 
 def partial_details(*, size=12, verified=True, state="stopped", intent="stopped"):
@@ -1814,6 +1947,9 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
         closed.append(process.ordinal)
         process.returncode = 0
     def api(base_url, method, path, key, body=None, **kwargs):
+        if path == "/api/v1/diagnostics":
+            return {"diagnosticWriter": {"schema": "diag_event_v2", "processId": processes[0].pid,
+                                         "enabled": False, "configured": False, "initialized": False}}
         operations.append((method, path, body))
         if path == "/api/v1/downloads" and method == "POST":
             assert kwargs["expected_statuses"] == (201,)
@@ -1837,6 +1973,10 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
             return {"downloads": {"unfinished": 0, "completed": 1}}
         return {"ok": True}
     def request(url, **kwargs):
+        if url.endswith("/api/v1/diagnostics/protocol-fixtures/queued-lowid-sources"):
+            raise smoke.RustRestFailure("missing", status=404, detail=json.dumps({
+                "error": {"code": "NOT_FOUND", "message": "API route not found", "details": {}},
+            }))
         if url.endswith("/api/v1/status") and "api_key" not in kwargs:
             raise smoke.RustRestFailure("authentication required", status=401, detail='{"error":{"code":"UNAUTHORIZED"}}')
         if url.endswith("/api/v1/settings"):
@@ -1883,7 +2023,7 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
     monkeypatch.setattr(smoke, "_available_unique_port", lambda *args, **kwargs: next(ports))
     monkeypatch.setattr(smoke, "_write_profile", write_profile)
     monkeypatch.setattr(smoke, "_start_daemon", start)
-    monkeypatch.setattr(smoke, "_verify_appimage_daemon",
+    monkeypatch.setattr(smoke, "_verify_launched_daemon",
                         lambda process, binary, profile: verified.append((process.ordinal, binary, profile)))
     monkeypatch.setattr(smoke, "_reject_offline_profile_writers",
                         lambda binary, profile, *_: ownership.append((binary, profile)) or [{"profileBusy": True}])
@@ -1915,7 +2055,8 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
     else:
         result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
                                      transfer_checkpoint=checkpoints.append, app_run=entry,
-                                     verify_profile_ownership=appimage)
+                                     verify_profile_ownership=appimage, verify_packet_exclusion=True)
+        assert result["packetDiagnostics"]["fixtureStatus"] == 404
         assert not stopped_groups and launches == [None, entry, entry]
         if appimage:
             profile = tmp_path / "leecher-profile"
@@ -2151,8 +2292,10 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
     count = 16 if outcome == "paced-batch" else 3
     monkeypatch.setattr(smoke, "PARALLEL_DOWNLOAD_COUNT", count)
     monkeypatch.setattr(smoke, "PARALLEL_PAYLOAD_BYTES", 1024)
+    observed = []
     class Sampler:
-        def __init__(self, *args):
+        def __init__(self, *args, observed_pid=None):
+            observed.append(observed_pid)
             self.samples = 0
         def maybe_sample(self, **kwargs):
             self.samples += 1
@@ -2224,7 +2367,7 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
     arguments = dict(sources=[
         {"url": f"http://127.0.0.1:{port}", "port": port, "process": object()} for port in range(24001, 24001 + count)],
         leecher_base_url="http://127.0.0.1:24000", p2p_ip="127.0.0.1", incoming=tmp_path / "incoming",
-        leecher_process=object())
+        leecher_process=object(), leecher_pid=312 if outcome == "complete" else None)
     if outcome == "failed":
         with pytest.raises(RuntimeError, match=r"failed state \(jobs 3\)") as failure:
             smoke._parallel_download_jobs(tmp_path, **arguments)
@@ -2291,6 +2434,7 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         assert transfer_clock() == 180
         return
     result = smoke._parallel_download_jobs(tmp_path, **arguments)
+    assert observed == [None] * count + [arguments["leecher_pid"]]
     assert result["completionIdleTimeoutSeconds"] == 120.0
     if outcome == "paced-batch":
         assert transfer_clock() == 1440 and len(result["deliveries"]) == 16
@@ -2564,6 +2708,9 @@ def test_windows_zip_checks_machine_and_imports_before_launch(monkeypatch, tmp_p
 
     def startup(binary, webui, scratch, **kwargs):
         events.append("startup")
+        assert kwargs["verify_packet_exclusion"] is (arch != "x86")
+        assert kwargs["large_file_bits"] == {"x86": 32, "x64": 64, "arm64": None}[arch]
+        assert kwargs["profile_route"] == "portable"
         return {"status": "passed"}
 
     monkeypatch.setattr(smoke.release_imports, "windows_runtime_imports", inspect)
@@ -2641,10 +2788,13 @@ def test_windows_x86_receipt_uses_kernel_machine_and_exact_package(monkeypatch, 
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     report = tmp_path / "smoke.json"
 
+    offset_proof = {"status": "passed", "processPointerBits": 32}
+
     def probe(actual, root, *, expected_identity, verify_x86, **kwargs):
         assert actual == asset and verify_x86 and expected_identity["platform"] == "x86"
         return {"status": "passed", "appVersion": version, "appBuild": "release",
-                "appPlatform": "x86", "appChannel": "nightly", "appSourceRevision": source}
+                "appPlatform": "x86", "appChannel": "nightly", "appSourceRevision": source,
+                "largeFileOffsets": offset_proof}
 
     monkeypatch.setattr(smoke.sys, "platform", "win32")
     monkeypatch.setattr(smoke, "_windows_host_identity", lambda: host)
@@ -2656,12 +2806,20 @@ def test_windows_x86_receipt_uses_kernel_machine_and_exact_package(monkeypatch, 
         "--rust-repo", str(tmp_path), "--target-os", "windows", "--platform", "x86",
         "--expected-source-sha", source, "--expected-harness-sha", harness,
         "--expected-channel", "nightly", "--retained-package-sha256", digest, "--report-path", str(report),
+        "--require-large-file-offsets",
     ])
     assert smoke.main() == 0
     receipt = json.loads(report.read_text(encoding="utf-8"))
     assert receipt["windowsHost"] == host and receipt["runtimeExecution"] == execution
     assert receipt["platform"] == "windows-x86" and receipt["harnessSha"] == harness
     assert receipt["results"][0]["assetSha256"] == digest
+    assert receipt["results"][0]["largeFileOffsets"] == offset_proof
+    offset_proof.update(status="skipped", reason="requires-sparse-ntfs")
+    skipped = tmp_path / "skipped.json"
+    smoke.sys.argv[smoke.sys.argv.index("--report-path") + 1] = str(skipped)
+    with pytest.raises(RuntimeError, match="requires-sparse-ntfs"):
+        smoke.main()
+    assert not skipped.exists()
 
 
 @pytest.mark.parametrize(("build", "product_type"), [(7601, 1), (22631, 1), (19045, 3)])
@@ -2771,7 +2929,8 @@ def test_dmg_smoke_requires_native_cpu_and_installed_slices(monkeypatch, tmp_pat
 
     def full_startup(binary, webui, scratch, **kwargs):
         assert kwargs == {"rust_repo": tmp_path, "render_webui": True, "verify_profile_ownership": True,
-                          "expected_identity": {"platform": arch}, "public_capture_path": None}
+                          "expected_identity": {"platform": arch}, "public_capture_path": None,
+                          "app_run": installed / "launch", "profile_route": "bundle"}
         return startup(binary, webui, scratch, kwargs["expected_identity"])
 
     def qualify():

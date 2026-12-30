@@ -1647,7 +1647,8 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
-@pytest.mark.parametrize("case", ["buddy-serving", "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback",
+@pytest.mark.parametrize("case", ["buddy-serving", "buddy-capacity",
+                                  "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback",
                                   "tcp-check-stock", "buddy-reask-relay-stock", "buddy-reask-requester-stock"])
 def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)

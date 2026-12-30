@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -1534,14 +1534,21 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
     source = schemas.get("DownloadSourceInput")
     if (not isinstance(source, dict) or source.get("oneOf") != [
             {"$ref": "#/components/schemas/Ed2kLinkDownloadSource"},
-            {"$ref": "#/components/schemas/ContentDownloadSource"}]
+            {"$ref": "#/components/schemas/ContentDownloadSource"},
+            {"$ref": "#/components/schemas/PeerBrowseDownloadSource"}]
             or source.get("discriminator") != {"propertyName": "type", "mapping": {
                 "ed2k-link": "#/components/schemas/Ed2kLinkDownloadSource",
                 "content": "#/components/schemas/ContentDownloadSource",
+                "peer-browse": "#/components/schemas/PeerBrowseDownloadSource",
             }}):
-        drift.append(SchemaComponentDrift("DownloadSourceInput", "download source must discriminate link and content"))
-    for component, kind, required in (("Ed2kLinkDownloadSource", "ed2k-link", {"type", "link"}),
-                                      ("ContentDownloadSource", "content", {"type", "hash", "name"})):
+        drift.append(SchemaComponentDrift(
+            "DownloadSourceInput", "download source must discriminate link, content and live peer browse",
+        ))
+    for component, kind, required in (
+        ("Ed2kLinkDownloadSource", "ed2k-link", {"type", "link"}),
+        ("ContentDownloadSource", "content", {"type", "hash", "name"}),
+        ("PeerBrowseDownloadSource", "peer-browse", {"type", "browseId", "hash", "name", "sizeBytes"}),
+    ):
         value = schemas.get(component)
         properties = value.get("properties") if isinstance(value, dict) else None
         if (not isinstance(value, dict) or value.get("additionalProperties") is not False
@@ -1563,6 +1570,15 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
                     {"$ref": DOWNLOAD_SIZE_BYTES_REF}, {"type": "null"},
                 ]):
             drift.append(SchemaComponentDrift(component, "content source must permit unknown size"))
+        if component == "PeerBrowseDownloadSource" and (
+                set(properties) != required
+                or properties["browseId"] != {"$ref": "#/components/schemas/PeerBrowseId"}
+                or properties["hash"] != {"$ref": "#/components/schemas/ContentDownloadSource/properties/hash"}
+                or properties["name"] != {"$ref": "#/components/schemas/ContentDownloadSource/properties/name"}
+                or properties["sizeBytes"] != {"$ref": DOWNLOAD_SIZE_BYTES_REF}):
+            drift.append(SchemaComponentDrift(
+                component, "live selections must bind an exact browse ID and file without peer claims",
+            ))
     create = schemas.get("DownloadCreateRequest")
     create_properties = create.get("properties") if isinstance(create, dict) else None
     if (not isinstance(create, dict) or create.get("additionalProperties") is not False
@@ -1631,13 +1647,31 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
             or item_properties.get("id") != {"$ref": "#/components/schemas/DownloadId"}
             or not isinstance(item_properties.get("status"), dict)
             or item_properties["status"].get("enum") != ["accepted", "unchanged", "failed"]
-            or not isinstance(item.get("allOf"), list) or len(item["allOf"]) != 2):
+            or not isinstance(item.get("allOf"), list) or len(item["allOf"]) != 3):
         drift.append(SchemaComponentDrift("DownloadBatchItem", "batch result must report per-ID status and errors"))
     elif (item["allOf"][0].get("then", {}).get("required") != ["error"]
           or item["allOf"][0].get("then", {}).get("properties", {}).get("httpStatus", {}).get("minimum") != 400
           or item["allOf"][0].get("else", {}).get("not") != {"required": ["error"]}
           or item["allOf"][1].get("then", {}).get("properties", {}).get("httpStatus") != {"const": 200}):
         drift.append(SchemaComponentDrift("DownloadBatchItem", "failed items need errors and unchanged items need 200"))
+    elif (not isinstance(item_properties.get("verification"), dict)
+          or item_properties["verification"].get("type") != "string"
+          or item_properties["verification"].get("enum") != [
+              "full", "partial", "partial-damaged", "damaged", "conflict",
+              "no-verified-parts", "no-storage", "already-running", "superseded",
+          ]
+          or item["allOf"][2] != {
+              "if": {"required": ["verification"]},
+              "then": {
+                  "properties": {"httpStatus": {"const": 200}},
+                  "if": {"properties": {"verification": {"enum": ["no-storage", "already-running"]}}},
+                  "then": {"properties": {"status": {"const": "unchanged"}}},
+                  "else": {"properties": {"status": {"const": "accepted"}}},
+              },
+          }):
+        drift.append(SchemaComponentDrift(
+            "DownloadBatchItem", "verification evidence must match the completed control result",
+        ))
     source_row = schemas.get("DownloadSource")
     source_properties = source_row.get("properties") if isinstance(source_row, dict) else None
     if (not isinstance(source_properties, dict)
@@ -4221,6 +4255,22 @@ def compare_route_contract(
     )
 
 
+def compiled_settings_drift(openapi_yaml: Path, report: Path) -> tuple[SchemaComponentDrift, ...]:
+    """Use the live response validator for the local build, before staging a daemon."""
+    import jsonschema
+
+    from .rust_openapi_responses import validate_settings_surface_schemas
+
+    try:
+        surface = json.loads(report.read_text(encoding="utf-8"))
+        validate_settings_surface_schemas(read_openapi_yaml(openapi_yaml), {"data": surface})
+    except jsonschema.ValidationError as exc:
+        return (SchemaComponentDrift("SettingsSurface", exc.message),)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return (SchemaComponentDrift("SettingsSurface", "Missing or malformed compiled settings report"),)
+    return ()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Check emulebb-rust router metadata against the OpenAPI contract.")
     parser.add_argument("--rust-routes", type=Path, help="Path to crates/emulebb-rest/src/routes.rs.")
@@ -4232,6 +4282,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--rust-responses", type=Path, help="Path to crates/emulebb-rest/src/responses.rs.")
     parser.add_argument("--settings-surface", type=Path, help="Path to crates/emulebb-settings/src/surface.rs.")
+    parser.add_argument(
+        "--compiled-settings", type=Path,
+        help="Compare the emulebb-settings test report settings-surface.json with all generated OpenAPI components.",
+    )
     parser.add_argument("--openapi", type=Path, help="Path to the emulebb-rust OpenAPI YAML artifact.")
     parser.add_argument("--json", action="store_true", help="Emit a machine-readable JSON report.")
     return parser
@@ -4265,6 +4319,10 @@ def run_cli(argv: list[str] | None = None) -> int:
         private_routes=PRIVATE_DIAGNOSTICS_ROUTES,
         error_code_rs=routes_rs.with_name("error_code.rs"),
     )
+    if args.compiled_settings is not None:
+        extra = compiled_settings_drift(openapi_yaml, args.compiled_settings)
+        if extra:
+            report = replace(report, schema_component_drift=report.schema_component_drift + extra)
     if args.json:
         print(json.dumps(report.as_json_dict(), indent=2, sort_keys=True))
     elif report.ok:

@@ -104,7 +104,7 @@ def test_native_ingress_admission_is_an_explicit_exclusive_case() -> None:
         module.parse_args([*base, "--native-ingress-admission", "--native-firewall-case", "buddy"])
 
 
-@pytest.mark.parametrize("case", ["translation", "buddy-serving"])
+@pytest.mark.parametrize("case", ["translation", "buddy-serving", "buddy-capacity"])
 def test_isolated_case_uses_the_native_firewall_lane_exclusively(case: str) -> None:
     module = load_suite_module()
     args = ["--lan-bind-addr", "192.0.2.10", "--native-firewall-case", case]

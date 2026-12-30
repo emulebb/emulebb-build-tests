@@ -304,3 +304,88 @@ def test_file_link_and_server_supply_only_the_same_original_source(monkeypatch):
         client.sendall(request)
         with pytest.raises(ValueError, match="Unexpected source request"):
             serving._wait_for_source(listener, login, b"c" * 16, wait_seconds=2)
+
+
+@pytest.mark.parametrize("name", ["baseline", "retainedFour", "adaptiveLow", "adaptiveFast", "fixedFast", "connectionBound"])
+def test_capacity_controls_require_exact_live_ownership(name):
+    from emule_test_harness import native_kad_capacity as capacity
+
+    budget = capacity.WINDOWS[name]
+    state = dict(eligible=True, active=budget.owners, pending=0, capacity=budget.capacity,
+                 limitingFactor=budget.factor, available=0)
+    assert capacity._matches(state, budget, budget.owners) is state
+    for change in ({"active": budget.owners - 1}, {"pending": 1}, {"capacity": budget.capacity + 1},
+                   {"limitingFactor": "disabled"}, {"available": 1}, {"eligible": False}):
+        assert capacity._matches({**state, **change}, budget, budget.owners) is None
+    if name == "retainedFour":
+        constrained = capacity.WINDOWS["adaptiveLow"]
+        assert constrained.settings() == budget.settings() and (budget.owners, constrained.owners) == (4, 1)
+    if name == "fixedFast":
+        adaptive = capacity.WINDOWS["adaptiveFast"]
+        assert adaptive.connections == budget.connections == 80 and adaptive.rate == budget.rate
+        assert (budget.operator, adaptive.operator) == (4, 8)
+
+
+def test_capacity_settings_are_revision_fenced_and_checked_before_measurement(monkeypatch):
+    from emule_test_harness import native_kad_capacity as capacity
+
+    budget = capacity.DISABLED
+    desired = budget.settings()
+    applied = budget.settings()
+    applied["transfers"]["upload"] = {"baseSlots": 1, "elasticPercent": 0}
+    calls = []
+
+    def read(base, path, api_key, method="GET", body=None):
+        assert (base, path, api_key) == ("base", "/api/v1/settings", "key")
+        calls.append((method, body))
+        return {"meta": {"settingsRevision": "97"}, "data": {"effective": applied}}
+
+    monkeypatch.setattr(capacity, "http_json", read)
+    capacity._configure("base", "key", budget, write=True)
+    assert calls == [("GET", None), ("PATCH", {"expectedRevision": "97", "set": desired})]
+    assert desired["sharing"]["kadBuddyMaxSlots"] == 0
+    applied["sharing"]["kadBuddyMaxSlots"] = 1
+    with pytest.raises(ValueError, match="applied Buddy budget"):
+        capacity._configure("base", "key", budget, write=False)
+    assert len(calls) == 3 and calls[-1] == ("GET", None)
+
+
+def test_capacity_queue_requires_one_connected_waiter_for_the_exact_socket_and_file():
+    from types import SimpleNamespace
+    from emule_test_harness import native_kad_capacity as capacity
+
+    waiter = SimpleNamespace(user_hash=serving.identity("wait", 1), tcp_port=5103)
+    host = "198.51.100.240"
+    digest = serving.identity("upload", 1).hex()
+    row = dict(id="8", userHash=waiter.user_hash.hex(), address=host, port=waiter.tcp_port, connected=True,
+               requestedFileHash=digest, uploadState="queued", queueRank=1, sessionUploadedBytes=0)
+
+    def check(*rows):
+        return capacity._queue_entry({"data": rows, "meta": {"hasMore": False}}, waiter, host, digest)
+
+    assert check() is None and check(row) is row
+    for change in ({"port": 5102}, {"userHash": digest}, {"connected": False}, {"uploadState": "uploading"},
+                   {"address": "198.51.100.241"}, {"requestedFileHash": "aa" * 16}, {"queueRank": 2},
+                   {"sessionUploadedBytes": 1}):
+        with pytest.raises(ValueError):
+            check({**row, **change})
+    with pytest.raises(ValueError):
+        check(row, row)
+
+
+def test_capacity_comparison_uses_measured_time_and_peak_during_queue():
+    from emule_test_harness import native_kad_capacity as capacity
+
+    samples = [dict(cpuSeconds=1, tcpSockets=1), dict(cpuSeconds=2, tcpSockets=4), dict(cpuSeconds=3, tcpSockets=2)]
+    uploads = [dict(verifiedBytes=100, seconds=elapsed, queueSeconds=elapsed + 1, promotionSeconds=elapsed / 2)
+               for elapsed in (1, 2, 3)]
+
+    def summarize(rows):
+        return capacity._window(capacity.WINDOWS["adaptiveFast"], samples, [{}] * 3, rows, [1] * 12, {})
+
+    evidence = summarize(uploads)
+    assert evidence["cpuSeconds"] == 2 and evidence["peakSampled"]["tcpSockets"] == 4
+    assert evidence["uploadBytesPerSecond"] == 50
+    assert evidence["maxQueueSeconds"] == 4 and evidence["maxPromotionSeconds"] == 1.5
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        summarize(uploads[:-1])

@@ -71,6 +71,7 @@ def test_guest_smoke_exports_actual_result_without_lifecycle_deadline(tmp_path, 
         assert "timeout" not in kwargs
         assert command[command.index("--windows-x86-http-timeout-seconds") + 1] == "30"
         assert "--windows-x86-use-package-peer-timeout" in command
+        assert "--require-large-file-offsets" in command
         kwargs["stdout"].write(b"smoke log")
         if not exit_code:
             Path(command[command.index("--report-path") + 1]).write_bytes(b"receipt")
