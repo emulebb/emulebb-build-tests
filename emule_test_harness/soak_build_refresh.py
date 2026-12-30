@@ -17,7 +17,7 @@ def diagnostics_build_command(
 ) -> list[str]:
     """Return the official incremental diagnostics build for one soak client."""
 
-    common = [sys.executable, "-m", "emule_workspace", "build"]
+    common = [sys.executable, "-B", "-m", "emule_workspace", "build"]
     if client == "rust":
         command = [
             *common,

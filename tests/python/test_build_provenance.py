@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -185,3 +186,7 @@ def test_clean_build_commands_are_explicit() -> None:
         soak_build_refresh.diagnostics_build_command("mfc", clean=True)[-1] == "--clean"
     )
     assert rust_ed2k.server_build_command(clean=True)[-1] == "--clean"
+    for clean in (True, False):
+        assert rust_ed2k.server_build_command(clean=clean)[:5] == [
+            sys.executable, "-B", "-m", "emule_workspace", "build",
+        ]

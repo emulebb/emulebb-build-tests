@@ -64,6 +64,7 @@ def test_diagnostics_build_command_uses_canonical_rust_incremental_build() -> No
 
     assert command == [
         sys.executable,
+        "-B",
         "-m",
         "emule_workspace",
         "build",
@@ -90,6 +91,7 @@ def test_diagnostics_build_command_uses_selected_mfc_diagnostics_build() -> None
 
     assert command == [
         sys.executable,
+        "-B",
         "-m",
         "emule_workspace",
         "build",

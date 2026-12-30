@@ -60,6 +60,8 @@ def test_launcher_translates_inherited_operator_state(monkeypatch, tmp_path: Pat
     assert "CARGO_TARGET_DIR=/wsl/target" in command
     assert "GIT_CONFIG_KEY_0=core.autocrlf" in command
     assert "GIT_CONFIG_VALUE_0=true" in command
+    start = command.index("python3")
+    assert command[start:start + 4] == ["python3", "-B", "-m", "emule_workspace"]
     assert "--skip-build" in command
     reports = list((output / "reports" / "rust-linux-package-launch").glob("*/wsl-boundary.json"))
     assert len(reports) == 1
@@ -99,7 +101,7 @@ def test_launcher_builds_through_windows_before_wsl_packaging(monkeypatch, tmp_p
     )
 
     assert result == 0
-    assert calls[0][0][1:6] == ["-m", "emule_workspace", "build", "clients", "--client"]
+    assert calls[0][0][1:7] == ["-B", "-m", "emule_workspace", "build", "clients", "--client"]
     assert calls[0][1]["cwd"] == build_repo
     assert calls[1][0][0] == "wsl.exe"
     assert "--skip-build" in calls[1][0]

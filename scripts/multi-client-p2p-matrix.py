@@ -121,7 +121,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def build_python_command() -> list[str]:
     """Returns the current Python interpreter command for child suites."""
 
-    return [sys.executable]
+    return [sys.executable, "-B"]
 
 
 def emule_workspace_build_repo(workspace_root: Path) -> Path:

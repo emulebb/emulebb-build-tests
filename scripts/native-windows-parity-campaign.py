@@ -136,26 +136,27 @@ def _offline_result_requires_abort(return_code: int) -> bool:
 
 
 def build_commands(python: str = sys.executable) -> tuple[tuple[str, ...], ...]:
+    build = (python, "-B", "-m", "emule_workspace", "build")
     common = ("--platform", "x64", "--build-output-mode", "ErrorsOnly")
     return (
         (
-            python, "-m", "emule_workspace", "build", "clients", "--client", "emulebb-rust",
+            *build, "clients", "--client", "emulebb-rust",
             "--config", "Release", *common, "--clean",
         ),
         (
-            python, "-m", "emule_workspace", "build", "clients", "--client", "emulebb-rust",
+            *build, "clients", "--client", "emulebb-rust",
             "--config", "Release", *common, "--diagnostics",
         ),
         (
-            python, "-m", "emule_workspace", "build", "app", "--variant", "main",
+            *build, "app", "--variant", "main",
             "--config", "Debug", *common, "--clean",
         ),
         (
-            python, "-m", "emule_workspace", "build", "app", "--variant", "main",
+            *build, "app", "--variant", "main",
             "--config", "Release", *common, "--clean",
         ),
         (
-            python, "-m", "emule_workspace", "build", "app", "--variant", "main",
+            *build, "app", "--variant", "main",
             "--config", "Release", *common, "--diagnostics", "--clean",
         ),
     )

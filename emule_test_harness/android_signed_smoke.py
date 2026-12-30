@@ -22,7 +22,8 @@ from .android_adb_failure import AdbOperationFailure
 from .android_apk_device import existing_adb_server_version
 from .android_apk_lifecycle import (
     APPLICATION_ID, SETUP_SERVICE_PHASES, TV_DEVELOPMENT_ABIS, ProductionUi, _initial_visibility_facts,
-    _diagnostic_read, _lifecycle_failure, _post_failure_ui, _request, _startup_routes, admit_payload, verified_apk,
+    _diagnostic_read, _lifecycle_failure, _post_failure_ui, _request, _startup_routes, admit_payload,
+    admit_upgrade_baseline, verified_apk,
 )
 from .android_apk_upgrade import BOOTSTRAP, PROFILE, capture_stopped_profile, require_upgrade_pair
 from .android_emulator import _app_identity
@@ -698,9 +699,10 @@ def main():
             candidate = admit_payload(args.manifest.parent, args.manifest.name, source_sha=args.source_sha,
                 manifest_sha256=args.manifest_sha256, expected_cert_sha256=args.expected_cert_sha256,
                 universal_api28=True, standalone_abi=None if args.universal_api28 else args.abi)
-            baseline = admit_payload(args.baseline.parent, args.baseline.name, source_sha=args.baseline_source_sha,
+            baseline = admit_upgrade_baseline(
+                args.baseline.parent, args.baseline.name, source_sha=args.baseline_source_sha,
                 manifest_sha256=args.baseline_manifest_sha256, expected_cert_sha256=args.expected_cert_sha256,
-                universal_api28=True)
+            )
             require_upgrade_pair(baseline, candidate)
             evidence["baselineManifestSha256"] = args.baseline_manifest_sha256
         peer = _partial_peer(args, output, candidate)

@@ -166,6 +166,21 @@ def admit_production_certificate(payload: dict, *, expected_cert_sha256: str) ->
         raise RuntimeError("APK qualification requires a production release signed by the trusted certificate")
 
 
+def admit_upgrade_baseline(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
+                           expected_cert_sha256: str) -> dict:
+    """Verify the pinned historical universal APK without selecting any sibling."""
+    # WHY: Builder downloads only the published universal APK and its pinned
+    # receipt. Candidate admission must still verify every required sibling.
+    value = _admit_payload(root, manifest_name, source_sha=source_sha, manifest_sha256=manifest_sha256,
+                           expected_cert_sha256=expected_cert_sha256, debug=False,
+                           abis=TV_DEVELOPMENT_ABIS, min_sdk=28)
+    identity = value["buildIdentity"]
+    expected = f"emulebb-rust-v{identity['version']}-android-universal.apk"
+    if identity["channel"] not in {"nightly", "stable"} or value["apk"]["path"] != expected:
+        raise RuntimeError("APK upgrade baseline requires the published universal APK")
+    return value
+
+
 def admit_payload(root: Path, manifest_name: str, *, source_sha: str, manifest_sha256: str,
                   expected_cert_sha256: str, universal_api28: bool = False, standalone_abi: str | None = None) -> dict:
     """Bind the release receipt and all its sibling APKs before selecting install bytes."""

@@ -286,6 +286,10 @@ def _login_record(
     flags = 0x0119 | (advertised << 9)
     if tags[2][1] != flags or tags[2][2][-4:] != struct.pack("<I", flags):
         raise wire.Ed2kWireError("Unexpected CT_SERVER_FLAGS in the managed login")
+    # The server forwards these peer options on source and callback replies.
+    # The support-only mask is a historical control, independent of server transport.
+    if row["matchesProduction"] is not (advertised == options):
+        raise wire.Ed2kWireError(f"Unexpected production peer preferences in the {name} login")
     normalized = raw[:26] + b"".join(
         tag[:-4] if key == wire.CT_SERVER_FLAGS else tag for key, _, tag in tags
     )
@@ -361,8 +365,6 @@ def verify_login_preferences(network: dict, controls: dict, trials: list[dict]) 
         if normalized != identity:
             raise wire.Ed2kWireError("The trials changed login bytes outside CT_SERVER_FLAGS")
         production = trial["subject"]["matchesProduction"]
-        if production is not (masked == (transport == "obfuscated")):
-            raise wire.Ed2kWireError("The production transport mask changed. Review the interoperability decision.")
         outgoing, incoming, reverse = trial["outgoing"], trial["incoming"], trial["callback"]
         _source_reply(outgoing, 0x71, observer, network["observer"])
         advertised = _source_reply(incoming, 0x31 + index, subject, network["subject"])

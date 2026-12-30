@@ -56,6 +56,7 @@ def test_run_pytest_case_invokes_workspace_orchestration(monkeypatch, tmp_path: 
         {
             "command": [
                 sys.executable,
+                "-B",
                 "-m",
                 "emule_workspace",
                 "test",

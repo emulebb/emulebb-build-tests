@@ -37,6 +37,7 @@ def server_build_command(*, clean: bool = False) -> list[str]:
 
     command = [
         sys.executable,
+        "-B",
         "-m",
         "emule_workspace",
         "build",
