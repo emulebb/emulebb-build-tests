@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 
@@ -197,3 +198,49 @@ def test_migration_keeps_original_bootstrap_bytes_and_updates_only_the_live_webu
     (installed / BOOTSTRAP).write_bytes(candidate.replace(b"sample", b"changed"))
     with pytest.raises(RuntimeError, match="outside its bundled WebUI path"):
         _verify_migration_bootstrap(baseline, backup, installed, settings, 101)
+
+
+@pytest.mark.parametrize("changed", ["/", "/assets/app.js", "/assets/app.css", "missing"])
+def test_candidate_webui_requires_live_apk_bytes(tmp_path, monkeypatch, changed):
+    apk = tmp_path / "candidate.apk"
+    assets = {"/": b"<html>", "/assets/app.js": b"app()", "/assets/app.css": b"body{}"}
+    with ZipFile(apk, "w") as bundle:
+        for route, body in assets.items():
+            bundle.writestr("assets/webui" + ("/index.html" if route == "/" else route), body)
+    responses = {route: (200, body) for route, body in assets.items()}
+    monkeypatch.setattr(upgrade, "_request", lambda port, path: responses[path])
+    upgrade._verify_candidate_webui(1234, apk)
+    if changed == "missing":
+        responses["/assets/app.js"] = (404, assets["/assets/app.js"])
+    else:
+        responses[changed] = (200, b"x" * len(assets[changed]))
+    with pytest.raises(RuntimeError, match="served WebUI"):
+        upgrade._verify_candidate_webui(1234, apk)
+
+
+@pytest.mark.parametrize("change", ["missing", "mode", "effective", "type", "null", "extra", "pending", "failed"])
+def test_candidate_requires_complete_applied_settings(change):
+    defaults = {"group": {"added": {"mode": "default", "value": True},
+                          "nullable": {"mode": "default", "value": "default"}}}
+    overrides = {"group": {"nullable": None}}
+    saved = copy.deepcopy(defaults)
+    saved["group"]["nullable"] = {"mode": "custom", "value": None}
+    effective = {"group": {"added": True, "nullable": None}}
+    data = {"saved": saved, "effective": effective, "application": {"pendingRestart": [], "failed": []}}
+    upgrade._verify_candidate_settings(data, defaults, overrides)
+    if change == "missing":
+        del saved["group"]["added"]
+    elif change == "mode":
+        saved["group"]["added"]["mode"] = "custom"
+    elif change == "effective":
+        effective["group"]["added"] = False
+    elif change == "type":
+        saved["group"]["added"]["value"] = 1
+    elif change == "null":
+        saved["group"]["nullable"]["mode"] = "default"
+    elif change == "extra":
+        effective["group"]["unexpected"] = True
+    else:
+        data["application"]["pendingRestart" if change == "pending" else "failed"] = ["group.added"]
+    with pytest.raises(RuntimeError, match="candidate settings"):
+        upgrade._verify_candidate_settings(data, defaults, overrides)
