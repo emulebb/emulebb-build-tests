@@ -174,3 +174,72 @@ def test_reopened_process_must_own_the_profile_and_return_the_saved_marker(monke
     else:
         assert controls._run_daemon(*args, reopen=True)["exitCode"] == 0
         assert seen == ["console", "REST"]
+
+
+@pytest.mark.parametrize("fault", ["changed", "shared", "exited", None])
+def test_private_close_only_posts_to_same_owned_console(monkeypatch, fault):
+    console = controls.Console.__new__(controls.Console)
+    child = SimpleNamespace(pid=os.getpid() + 1, poll=lambda: 0 if fault == "exited" else None)
+
+    def members(pids, size):
+        pids[:2] = [os.getpid(), child.pid]
+        return 3 if fault == "shared" else 2
+
+    console.kernel = SimpleNamespace(GetConsoleProcessList=members)
+    original = (123, 456, 789)
+    monkeypatch.setattr(controls, "_classic_window", lambda: (123, 456, 790) if fault == "changed" else original)
+    sent = []
+
+    def send():
+        controls._post_close(console, child, original, lambda *args: sent.append(args))
+
+    if fault:
+        with pytest.raises(controls.ConsoleFailure):
+            send()
+        assert not sent
+    else:
+        send()
+        assert sent == [(123, 0x0010, 0, 0)] and console.expected == 2
+
+
+@pytest.mark.parametrize("exit_code", [0, 3221225786])
+def test_close_without_checkpoint_is_an_interruption_even_after_zero_exit(exit_code):
+    smoke = SimpleNamespace(TEARDOWN_DONE="done", shutdown_events=lambda _: [])
+    result = {"exitCode": exit_code, "listenerReceiptRemoved": True}
+    controls._close_outcome(smoke, None, result)
+    assert result["outcome"] == "interrupted" and not result["finalCheckpoints"]
+
+
+def test_close_rejects_an_unrelated_graceful_request():
+    events = [{"message": "request", "signal": "Ctrl-C"}, {"message": "done"}]
+    smoke = SimpleNamespace(TEARDOWN_DONE="done", PROCESS_SIGNAL="request", shutdown_events=lambda _: events)
+    with pytest.raises(controls.ConsoleFailure, match="Unexpected shutdown"):
+        controls._close_outcome(smoke, None, {})
+
+
+
+@pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", None])
+def test_surviving_parent_requires_independent_exit_and_close_evidence(tmp_path, monkeypatch, fault):
+    (tmp_path / "ready.json").write_text("[42, 123, 20017]", encoding="ascii")
+    closed = []
+    handle = SimpleNamespace(Close=lambda: closed.append(True))
+    api = SimpleNamespace(DuplicateHandle=lambda *args: handle, GetCurrentProcess=lambda: 11)
+    process = SimpleNamespace(GetProcessId=lambda h: 42, GetExitCodeProcess=lambda h: 17)
+    event = SimpleNamespace(WAIT_TIMEOUT=258, WAIT_OBJECT_0=0,
+                            WaitForSingleObject=lambda h, ms: 258 if not ms or fault == "late" else 0)
+    job = SimpleNamespace(JobObjectBasicAccountingInformation=1, IsProcessInJob=lambda *args: fault != "foreign",
+                          QueryInformationJobObject=lambda *args: {"ActiveProcesses": int(fault == "orphan")})
+    for name, module in dict(api=api, process=process, event=event, job=job,
+                             con=SimpleNamespace(DUPLICATE_SAME_ACCESS=2)).items():
+        monkeypatch.setitem(sys.modules, "win32" + name, module)
+    worker = SimpleNamespace(_handle=22, poll=lambda: None, wait=lambda timeout: 9,
+                             stdout=io.BytesIO(b"" if fault == "missing" else b"CTRL_CLOSE_EVENT"))
+    result = {}
+    if fault:
+        with pytest.raises(controls.ConsoleFailure):
+            controls._observe_close(worker, object(), tmp_path, result, 30)
+    else:
+        assert controls._observe_close(worker, object(), tmp_path, result, 30) == 20017
+        assert result["exitCode"] == 17 and result["workerExitCode"] == 9
+    assert (tmp_path / "armed").exists() == (fault != "foreign")
+    assert closed == [True]

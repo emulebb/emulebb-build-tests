@@ -238,11 +238,15 @@ def main() -> None:
     parser.add_argument("--wsl", metavar="DISTRO", help="Run the POSIX cases through a provisioned WSL distribution")
     parser.add_argument("--windows-console", action="store_true",
                         help="Also exercise Ctrl+C and Ctrl+Break on a new, isolated Windows console.")
+    parser.add_argument("--windows-console-close", action="store_true",
+                        help="Observe a private classic console close and test recovery even after interruption.")
     parser.add_argument("--crash-recovery", action="store_true",
                         help="Also interrupt an owned local transfer and prove verified-byte reuse offline.")
     args = parser.parse_args()
     if args.crash_recovery and args.wsl is not None:
         parser.error("--crash-recovery requires a direct native run")
+    if args.windows_console_close and (os.name != "nt" or args.wsl is not None):
+        parser.error("--windows-console-close requires a native Windows daemon")
     if args.windows_console and (os.name != "nt" or args.wsl is not None):
         parser.error("--windows-console requires a native Windows daemon")
     binary = args.binary.resolve(strict=True)
@@ -287,6 +291,12 @@ def main() -> None:
             from emule_test_harness.windows_console_shutdown import qualify
 
             result["windowsConsole"] = qualify(binary, source, output / "console", contract=contract)
+        if args.windows_console_close:
+            from emule_test_harness.windows_console_shutdown import qualify_close
+
+            result["windowsConsoleClose"] = {"status": "failed"}
+            qualify_close(sys.modules[__name__], binary, args.sha256, source, output / "console-close",
+                          contract, result["windowsConsoleClose"])
         if args.crash_recovery:
             from emule_test_harness.release_transfer_recovery import qualify
 
