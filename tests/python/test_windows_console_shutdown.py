@@ -1,7 +1,10 @@
-"""Isolated console guardrails tested without a console, socket or process."""
+"""Exercise ownership and drain checks without sending console events."""
 
 import io
+import json
 import os
+import subprocess
+import sys
 import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -9,6 +12,28 @@ from types import SimpleNamespace
 import pytest
 
 from emule_test_harness import windows_console_shutdown as controls
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows console membership")
+def test_worker_is_the_only_console_client_and_retains_the_interpreter_environment():
+    # Check the real process boundary without generating a control event.
+    probe = (
+        "import ctypes, json, os, sys\n"
+        "members = (ctypes.c_uint32 * 3)()\n"
+        "n = ctypes.WinDLL('kernel32').GetConsoleProcessList(members, len(members))\n"
+        "print(json.dumps([os.getpid(), n, list(members[:n]), sys.prefix]))\n"
+    )
+    with controls._console_python("-c", probe) as worker:
+        try:
+            payload, error = worker.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.communicate()
+            raise
+        assert worker.returncode == 0, error
+        pid, count, members, prefix = json.loads(payload)
+        assert (pid, count, members) == (worker.pid, 1, [worker.pid])
+        assert os.path.samefile(prefix, sys.prefix)
 
 
 @pytest.mark.parametrize("route", controls.EVENTS)
