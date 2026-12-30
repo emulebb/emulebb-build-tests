@@ -250,6 +250,7 @@ def _write_profile(
     kad_port: int,
     runtime_server_endpoint: str,
     p2p_ip: str,
+    openapi_contract: Path | None = None,
 ) -> None:
     settings = {
         'storage.incomingDirectory': str(incoming),
@@ -279,6 +280,7 @@ def _write_profile(
         local_only_discovery=True,
         use_system_route=use_system_route,
         settings=settings,
+        **({"openapi_contract": openapi_contract} if openapi_contract else {}),
     )
 
 

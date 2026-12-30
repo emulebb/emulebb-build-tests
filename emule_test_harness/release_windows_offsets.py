@@ -154,51 +154,19 @@ def _fragment(slot: wire.RequestedPart, start: int, data: bytes) -> bytes:
 
 
 def _serve(stream: socket.socket, digest: bytes, hashes: bytes, tail: bytes, deadline: float) -> None:
-    address, port = stream.getsockname()
-    ip = socket.inet_aton(address)
-    hello = wire.peer_hello_payload(b"offset-probe" + ip, int.from_bytes(ip, "little"), port,
-                                    ((0xFB, 50 << 10), (wire.CT_EMULE_MISCOPTIONS2, 0x10)))
-    status = struct.pack("<H", LAST + 1) + (3 << FIRST).to_bytes(LAST // 8 + 1, "little")
-    greeted = granted = False
     sent = 0
-    for _ in range(96):
-        if time.monotonic() >= deadline:
-            break
-        stream.settimeout(max(0.001, deadline - time.monotonic()))
-        proto, op, payload = receive_frame(stream)
-        if not greeted:
-            if (proto, op) != (wire.PROTO_EDONKEY, wire.OP_HELLO) or payload[:1] != b"\x10":
-                raise RuntimeError("Expected a peer HELLO for the offset fixture")
-            stream.sendall(wire.encode_frame(wire.OP_HELLOANSWER, hello[1:]))
-            greeted = True
-        elif (proto, op, payload) == (wire.PROTO_EMULE, partial.OP_PUBLICIP_REQ, b""):
-            stream.sendall(struct.pack("<BIB", wire.PROTO_EMULE, 5, partial.OP_PUBLICIP_ANSWER) + ip)
-        elif payload[:16] != digest:
-            raise RuntimeError("Offset peer changed file identity")
-        elif (proto, op) == (wire.PROTO_EDONKEY, wire.OP_REQUESTFILENAME):
-            answer = digest + struct.pack("<H", len(NAME)) + NAME
-            stream.sendall(wire.encode_frame(wire.OP_REQFILENAMEANSWER, answer))
-        elif (proto, op) == (wire.PROTO_EDONKEY, wire.OP_SETREQFILEID):
-            stream.sendall(wire.encode_frame(wire.OP_FILESTATUS, digest + status))
-        elif (proto, op) == (wire.PROTO_EDONKEY, partial.OP_HASHSETREQUEST):
-            answer = digest + struct.pack("<H", LAST + 1) + hashes
-            stream.sendall(wire.encode_frame(partial.OP_HASHSETANSWER, answer))
-        elif (proto, op) == (wire.PROTO_EDONKEY, partial.OP_STARTUPLOADREQ):
-            stream.sendall(wire.encode_frame(partial.OP_ACCEPTUPLOADREQ))
-            granted = True
-        elif granted:
-            for slot in _requests(wire.Ed2kFrame(proto, op, payload), digest):
-                sent += slot.end - slot.start
-                if sent > len(tail):
-                    raise RuntimeError("Offset transfer exceeded its two-part budget")
-                for start in range(slot.start, slot.end, 10240):
-                    end = min(slot.end, start + 10240)
-                    stream.sendall(_fragment(slot, start, tail[start - START:end - START]))
-            if sent == len(tail):
-                return
-        else:
-            raise RuntimeError(f"Unexpected offset peer frame {proto:02x}/{op:02x}")
-    raise TimeoutError("The high-part peer exhausted its time or frame limit")
+    for frame in partial.upload_requests(stream, digest, hashes, name=NAME, offered=3 << FIRST,
+                                         identity=b"offset-probe", receive=receive_frame, deadline=deadline,
+                                         frame_limit=96):
+        for slot in _requests(frame, digest):
+            sent += slot.end - slot.start
+            if sent > len(tail):
+                raise RuntimeError("Offset transfer exceeded its two-part budget")
+            for start in range(slot.start, slot.end, 10240):
+                end = min(slot.end, start + 10240)
+                stream.sendall(_fragment(slot, start, tail[start - START:end - START]))
+        if sent == len(tail):
+            return
 
 
 def _compare(stream: BinaryIO, tail: bytes) -> list[dict]:

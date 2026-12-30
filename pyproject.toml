@@ -309,6 +309,18 @@ testpaths = [
 "emule_test_harness/release_profile_selection.py" = [
     "test_smoke_rust_release_package.py",
 ]
+"emule_test_harness/native_partial_publisher.py" = [
+    "test_native_partial_publisher.py",
+    "test_release_transfer_recovery.py",
+    "test_release_windows_offsets.py",
+]
+"emule_test_harness/release_transfer_recovery.py" = [
+    "test_smoke_rust_process_shutdown.py",
+    "test_smoke_rust_release_package.py",
+]
+"emule_test_harness/startup_supervision.py" = [
+    "test_smoke_rust_process_shutdown.py",
+]
 "emule_test_harness/release_windows_offsets.py" = [
     "test_smoke_rust_release_package.py",
     "test_windows_x86_replay_guest.py",

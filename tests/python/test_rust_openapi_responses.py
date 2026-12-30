@@ -113,6 +113,7 @@ def test_server_connect_acknowledges_acceptance_without_claiming_connectivity(pa
 
 @pytest.mark.parametrize("component,field,nullable", [
     ("EnvelopeMeta", "generatedAt", False), ("DiagnosticBundle", "capturedAt", False),
+    ("SupportReport", "capturedAt", False), ("SupportReportEvent", "timestamp", False),
     ("Server", "hostNameResolvedAt", True), ("KadNode", "hostNameResolvedAt", True),
     ("KadNode", "createdAt", False), ("KadNode", "lastSeen", False),
     ("LogEntry", "timestamp", False),
@@ -268,6 +269,8 @@ def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
     ("GET", "/library/files", 500, "PERSISTENCE_FAILED", {}),
     ("GET", "/library/ignores", 500, "INTERNAL_ERROR", {}),
     ("POST", "/diagnostics/bundles", 503, "SERVICE_BUSY", {}),
+    ("GET", "/diagnostics/support-report", 503, "SERVICE_BUSY", {}),
+    ("GET", "/diagnostics/support-report", 500, "INTERNAL_ERROR", {}),
     *[("POST", "/downloads", 409, "LOCAL_CONTENT_CHOICE_REQUIRED", {"availability": value})
       for value in ("present", "unavailable", "absent")],
 ])
@@ -281,6 +284,41 @@ def test_local_content_choice_requires_typed_availability(details):
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_operation_response_payload("POST", "/downloads", 409,
             {"error": {"code": "LOCAL_CONTENT_CHOICE_REQUIRED", "message": "Explicit choice required", "details": details}})
+
+
+def test_support_report_requires_bounded_closed_projection_and_omission_counts():
+    path = "/diagnostics/support-report"
+    event = {
+        "timestamp": 0, "level": "WARN", "component": "core", "eventCode": "free_form_details_omitted",
+        "errorPresent": True, "osError": {"code": 13, "kind": "PermissionDenied"},
+    }
+    report = {
+        "schema": "emulebb.support-diagnostics/2", "capturedAt": 0,
+        "build": {"version": "0.1.2", "channel": "development", "sourceRevision": "unknown"},
+        "included": "Bounded timestamp, severity, component, safe event category and OS error summaries only",
+        "excluded": ["credentials", "configuration", "paths", "peer identifiers", "content identifiers",
+                     "free-form messages"],
+        "limits": {"maxReadBytes": 262144, "maxSegments": 2, "maxRecords": 200},
+        "snapshot": {"bytesRead": 262144, "segmentsRead": 2, "truncated": True,
+                     "malformedRecordsOmitted": 1, "readIssues": 1},
+        "recentLogs": [event],
+    }
+
+    def validate(data):
+        validate_openapi_operation_response_payload("GET", path, 200, {"data": data, "meta": {"apiVersion": "v1"}})
+
+    validate(report)
+    for invalid in (
+        {"apiKey": "private"},
+        {"snapshot": {"truncated": False}},
+        {"recentLogs": [dict(event, message="private")]},
+        {"recentLogs": [dict(event, eventCode="private")]},
+        {"recentLogs": [dict(event, osError={"code": 2, "kind": "NotFound", "path": "/private"})]},
+        {"recentLogs": [event] * 201},
+        {"limits": dict(report["limits"], maxReadBytes=262145)},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate({**report, **invalid})
 
 
 def test_response_component_schema_resolves_validation_refs(tmp_path: Path) -> None:

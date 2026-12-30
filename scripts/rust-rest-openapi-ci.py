@@ -840,6 +840,14 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         search_fixture = rust_metadata.seed_search_observation_fixture(rust_repo, database)
         process, handle = package._start_daemon(executable, profile, root / "daemon.log")
         wait_until("category REST readiness", remaining(), ready)
+        stage = "limited-support-report"
+        support = validated_read("/api/v1/diagnostics/support-report", "/diagnostics/support-report")["data"]
+        encoded = json.dumps(support, ensure_ascii=False)
+        if package.API_KEY in encoded or json.dumps(str(profile), ensure_ascii=False)[1:-1] in encoded:
+            raise RuntimeError("Limited support report contains a private fixture value")
+        # Retain proof of the selected schema and bounds without copying any operator data.
+        report["supportReport"] = {"status": "passed", "schema": support["schema"],
+                                   "records": len(support["recentLogs"]), "snapshot": support["snapshot"]}
         stage = "search-read-contract"
         session_path = f"/api/v1/searches/{search_fixture['sessionId']}"
         session_metadata = validated_read(session_path, "/searches/{searchId}")

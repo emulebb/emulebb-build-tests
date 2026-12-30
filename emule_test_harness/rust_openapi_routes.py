@@ -3792,7 +3792,9 @@ def openapi_auth_drift(openapi_yaml: Path) -> tuple[AuthDrift, ...]:
     return tuple(sorted(drift))
 
 
-CAPACITY_RESPONSES = {("get", "/storage"), ("post", "/diagnostics/bundles")}
+CAPACITY_RESPONSES = {
+    ("get", "/storage"), ("post", "/diagnostics/bundles"), ("get", "/diagnostics/support-report"),
+}
 CAPACITY_RESPONSE_REF = "#/components/responses/CapacityResponse"
 
 

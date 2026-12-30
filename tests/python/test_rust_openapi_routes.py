@@ -403,11 +403,13 @@ def test_selected_capacity_hint_is_optional_bounded_and_limited_to_known_refusal
     paths["/storage"]["get"]["responses"]["503"] = {"$ref": "#/components/responses/ErrorResponse"}
     paths["/downloads/start"]["post"]["responses"]["503"] = {"$ref": "#/components/responses/CapacityResponse"}
     del paths["/diagnostics/bundles"]["post"]["responses"]["503"]
+    del paths["/diagnostics/support-report"]["get"]["responses"]["503"]
     path = write(tmp_path / "spec.yaml", yaml.safe_dump(damaged))
     assert {(drift.method, drift.path, drift.status) for drift in openapi_error_response_drift(path)} == {
         ("", "<components.responses.CapacityResponse>", "503"),
         ("GET", "/storage", "503"),
         ("POST", "/diagnostics/bundles", "503"),
+        ("GET", "/diagnostics/support-report", "503"),
         ("POST", "/downloads/start", "503"),
     }
 

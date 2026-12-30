@@ -185,7 +185,7 @@ def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_
 
 
 def run_wsl(distribution: str, workspace: Path, output_root: Path, output: Path, binary: Path,
-            digest: str, source: Path, contract: Path, contract_pin: str) -> None:
+            digest: str, source: Path, contract: Path, contract_pin: str, *, startup_failures: bool = False) -> None:
     """Use inherited WSL login roots and one owned metadata mount for profile permissions."""
     from emule_test_harness.rust_upload_soak import (
         mount_wsl_output_with_metadata, unmount_wsl_output, wsl_metadata_path,
@@ -213,7 +213,7 @@ def run_wsl(distribution: str, workspace: Path, output_root: Path, output: Path,
             *wsl, "bash", "-lc", login_roots + 'exec python3 -B "$@"', "smoke", linux_workspace, linux_output,
             linux_script, "--binary", linux_binary, "--sha256", digest,
             "--rust-repo", linux_source, "--output-dir", wsl_metadata_path(mount, output),
-            "--openapi-contract", linux_contract, contract_pin,
+            "--openapi-contract", linux_contract, contract_pin, *(["--startup-failures"] if startup_failures else []),
         ]
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
     finally:
@@ -231,12 +231,18 @@ def main() -> None:
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--rust-repo", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--startup-failures", action="store_true",
+                        help="Also qualify rejected starts and loopback UDP conflicts in disposable profiles.")
     parser.add_argument("--openapi-contract", nargs=2, metavar=("PATH", "SHA256"),
                         help="Use a pinned workspace OpenAPI source in a provisioned standalone session")
     parser.add_argument("--wsl", metavar="DISTRO", help="Run the POSIX cases through a provisioned WSL distribution")
     parser.add_argument("--windows-console", action="store_true",
                         help="Also exercise Ctrl+C and Ctrl+Break on a new, isolated Windows console.")
+    parser.add_argument("--crash-recovery", action="store_true",
+                        help="Also interrupt an owned local transfer and prove verified-byte reuse offline.")
     args = parser.parse_args()
+    if args.crash_recovery and args.wsl is not None:
+        parser.error("--crash-recovery requires a direct native run")
     if args.windows_console and (os.name != "nt" or args.wsl is not None):
         parser.error("--windows-console requires a native Windows daemon")
     binary = args.binary.resolve(strict=True)
@@ -258,7 +264,7 @@ def main() -> None:
         if os.name != "nt" or contract is None or contract_pin is None:
             parser.error("--wsl requires a Windows host and an exact --openapi-contract input")
         run_wsl(args.wsl, workspace, get_workspace_output_root(), output, binary, args.sha256,
-                source, contract, contract_pin)
+                source, contract, contract_pin, startup_failures=args.startup_failures)
         return
     if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
         parser.error("Standalone shutdown smoke requires direct loopback REST access")
@@ -270,12 +276,23 @@ def main() -> None:
     if contract_pin is not None:
         result["openapiContractSha256"] = contract_pin
     try:
+        if args.startup_failures:
+            from emule_test_harness.startup_supervision import direct_startup
+
+            result["startup"] = {"status": "failed"}
+            direct_startup(sys.modules[__name__], binary, source, output / "startup", contract, result["startup"])
         for route in routes:
             result["cases"].append(run_case(binary, source, output / route, route, contract))
         if args.windows_console:
             from emule_test_harness.windows_console_shutdown import qualify
 
             result["windowsConsole"] = qualify(binary, source, output / "console", contract=contract)
+        if args.crash_recovery:
+            from emule_test_harness.release_transfer_recovery import qualify
+
+            result["crashRecovery"] = {"status": "failed", "cases": []}
+            qualify(sys.modules[__name__], binary, args.sha256, source, output / "crash", contract,
+                    result["crashRecovery"])
         if file_sha256(binary) != args.sha256:
             raise RuntimeError("Pinned daemon bytes changed during the standalone smoke")
         if contract is not None and file_sha256(contract) != contract_pin:
