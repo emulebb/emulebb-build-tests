@@ -53,6 +53,8 @@ class Console:
 
     def _observe(self, event: int) -> bool:
         if event == self.expected:
+            if event == 2:
+                os.write(1, b"CTRL_CLOSE_EVENT")
             self.seen.set()
         return event in EVENTS.values()
 
@@ -141,10 +143,11 @@ def _repeat_during_drain(console, process, route, address, key, profile, smoke):
 def _run_daemon(console, smoke, package, binary, profile, key, route, identity, progress, *, reopen):
     listener = profile / smoke.LISTENER_RECEIPT
     progress["stage"] = "reopen" if reopen else "start"
-    process, _ = smoke.launch(binary, profile, owned_console=True)
+    process, _ = smoke.launch(binary, profile, owned_console=console is not None)
     try:
         address, app = smoke.ready(process, listener, key)
-        console.require_members(process)
+        if console is not None:
+            console.require_members(process)
         if any(app.get(name) != value for name, value in identity.items()):
             raise ConsoleFailure("Unexpected daemon identity")
         smoke.verify_network_profile(address, key)
@@ -165,7 +168,9 @@ def _run_daemon(console, smoke, package, binary, profile, key, route, identity, 
             package.request_document(address, "PATCH", "/api/v1/settings", key, patch)
         progress["stage"] = "stop-reopened" if reopen else "request"
         started = time.monotonic()
-        if reopen or route == "REST":
+        if route == "WM_CLOSE":
+            _close_worker(console, process, profile, address)
+        elif reopen or route == "REST":
             smoke.request_rest_shutdown(address, key)
         else:
             _repeat_during_drain(console, process, route, address, key, profile, smoke)
@@ -196,13 +201,19 @@ def _worker(spec: dict, result: dict) -> None:
     console = Console()
     if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
         raise ConsoleFailure("Console tests require direct loopback access")
-    binary, source, output = (Path(spec[key]) for key in ("binary", "source", "output"))
+    binary, output = Path(spec["binary"]), Path(spec["output"])
     if file_sha256(binary) != spec["sha256"]:
         raise ConsoleFailure("Selected Windows daemon bytes changed")
     contract = Path(spec["contract"]) if spec.get("contract") else None
-    output.mkdir()
     smoke = load_script_module("standalone_shutdown", "smoke-rust-process-shutdown.py")
     package = load_script_module("package_shutdown", "smoke-rust-release-package.py")
+    if "closeKey" in spec:
+        console.window = _classic_window()
+        _run_daemon(console, smoke, package, binary, output / "profile", spec["closeKey"],
+                    "WM_CLOSE", {}, result["current"], reopen=False)
+        raise ConsoleFailure("Unexpected console survival")
+    output.mkdir()
+    source = Path(spec["source"])
     result.update(os=platform.platform(), deadlineSeconds=smoke.SHUTDOWN_TIMEOUT,
                   binarySha256=spec["sha256"], launchIsolation="new-hidden-console", cases=[])
     for route in ROUTES:
@@ -239,6 +250,167 @@ def _console_python(*args: str) -> subprocess.Popen[bytes]:
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup, close_fds=True,
     )
+
+
+def _classic_window():
+    """Accept only our own hidden, unowned, classic system console."""
+    import win32api
+    import win32con
+    import win32console
+    import win32gui
+    import win32process
+
+    hwnd = win32console.GetConsoleWindow()
+    if (not hwnd or hwnd in (-1, 0xFFFF) or win32gui.GetClassName(hwnd) != "ConsoleWindowClass"
+            or win32gui.GetAncestor(hwnd, win32con.GA_ROOTOWNER) != hwnd
+            or win32gui.IsWindowVisible(hwnd)):
+        raise ConsoleFailure("A private hidden classic Windows console is required")
+    thread, pid = win32process.GetWindowThreadProcessId(hwnd)
+    host = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
+    try:
+        image = Path(win32process.GetModuleFileNameEx(host, 0))
+        if image != Path(win32api.GetSystemDirectory()) / "conhost.exe":
+            raise ConsoleFailure("Refusing a non-system console host")
+    finally:
+        host.Close()
+    return hwnd, thread, pid
+
+
+def _post_close(console, child, original, post):
+    if _classic_window() != original:
+        raise ConsoleFailure("The owned console window changed")
+    console.expected = 2  # CTRL_CLOSE_EVENT, observed only, never generated
+    console.require_members(child)
+    post(original[0], 0x0010, 0, 0)  # WM_CLOSE
+
+
+def _close_worker(console, process, profile, address):
+    import win32gui
+
+    root = profile.parent
+    # WHY: the worker may die before the daemon. Wait until the outside
+    # observer has duplicated this exact Popen handle before closing.
+    pending = root / "pending.json"
+    pending.write_text(json.dumps([process.pid, int(process._handle), urlsplit(address).port]), encoding="ascii")
+    pending.rename(root / "ready.json")
+    wait_for(lambda: (root / "armed").exists() or None, timeout_seconds=15, interval_seconds=0.05,
+             description="parent console observer")
+    _post_close(console, process, console.window, win32gui.PostMessage)
+    time.sleep(40)
+    raise ConsoleFailure("Windows did not retire the console worker")
+
+
+def _observe_close(worker, job, output, result, timeout):
+    import win32api
+    import win32con
+    import win32event
+    import win32job
+    import win32process
+
+    def ready():
+        if worker.poll() is not None:
+            result["workerExitCode"] = worker.returncode
+            try:
+                refusal = json.loads(worker.stdout.read(4096))
+            except (ValueError, UnicodeError):
+                refusal = {}
+            result["workerStage"] = refusal.get("current", {}).get("stage")
+            result["workerError"] = refusal.get("reason") or refusal.get("errorType")
+            raise ConsoleFailure("Worker stopped before arming the private console")
+        return (output / "ready.json").is_file() or None
+
+    wait_for(ready, timeout_seconds=180, interval_seconds=0.05, description="private console readiness",
+             retry_exceptions=())
+    pid, handle, port = json.loads((output / "ready.json").read_text(encoding="ascii"))
+    child = win32api.DuplicateHandle(worker._handle, handle, win32api.GetCurrentProcess(), 0,
+                                     False, win32con.DUPLICATE_SAME_ACCESS)
+    try:
+        if (win32process.GetProcessId(child) != pid or not win32job.IsProcessInJob(child, job)
+                or win32event.WaitForSingleObject(child, 0) != win32event.WAIT_TIMEOUT):
+            raise ConsoleFailure("Missing live daemon in the private job")
+        result.update(pid=pid, deadlineSeconds=timeout, stage="close")
+        started = time.monotonic()
+        (output / "armed").touch(exist_ok=False)
+        if win32event.WaitForSingleObject(child, timeout * 1000) != win32event.WAIT_OBJECT_0:
+            raise ConsoleFailure("Console daemon missed its exit deadline")
+        elapsed = time.monotonic() - started
+        result.update(exitCode=win32process.GetExitCodeProcess(child), elapsedMs=round(elapsed * 1000))
+        if elapsed > timeout:
+            raise ConsoleFailure("Late console daemon exit")
+    finally:
+        child.Close()
+    result["workerExitCode"] = worker.wait(timeout=10)
+    result["jobEmpty"] = not win32job.QueryInformationJobObject(
+        job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]
+    result["closeObserved"] = result["jobEmpty"] and worker.stdout.read() == b"CTRL_CLOSE_EVENT"
+    if not result["closeObserved"] or not result["jobEmpty"]:
+        raise ConsoleFailure("Expected a witnessed console close and an empty job")
+    return port
+
+
+def _isolated_close(spec, output, result, timeout):
+    import win32job
+
+    job = win32job.CreateJobObject(None, None)
+    try:
+        info = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(job, info)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, info, limits)
+        with _console_python(str(Path(__file__).resolve())) as worker:
+            try:
+                # No spec (hence no daemon) until the worker is contained.
+                win32job.AssignProcessToJobObject(job, worker._handle)
+                worker.stdin.write(json.dumps(spec).encode("ascii"))
+                worker.stdin.close()
+                return _observe_close(worker, job, output, result, timeout)
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+    finally:
+        job.Close()
+
+
+def _close_outcome(smoke, profile, result):
+    # A dead process or even exit code zero alone cannot attest teardown.
+    events = smoke.shutdown_events(profile)
+    done = any(event.get("message") == smoke.TEARDOWN_DONE for event in events)
+    result.update(finalCheckpoints=False, outcome="interrupted")
+    if done:
+        requests = [event.get("signal") for event in events if event.get("message") == smoke.PROCESS_SIGNAL]
+        if len(requests) != 1 or not requests[0] or requests[0] in EVENTS:
+            raise ConsoleFailure("Unexpected shutdown request during console close")
+        smoke.verify_shutdown_log(profile, requests[0], checkpoints=True)
+        result["finalCheckpoints"] = True
+        result["outcome"] = "completed-before-interruption"
+        if result["exitCode"] == 0 and result["listenerReceiptRemoved"]:
+            result["outcome"] = "graceful"
+
+
+def qualify_close(smoke, binary, digest, source, output, contract, result):
+    """Observe console destruction from outside the job, then prove profile reuse."""
+    output.mkdir()
+    profile = output / "profile"
+    key = smoke.prepare_profile(source, profile, contract)
+    spec = {"binary": str(binary), "sha256": digest, "output": str(output), "closeKey": key}
+    result.update(stage="private-console", event="WM_CLOSE", binarySha256=digest,
+                  launchIsolation="new-hidden-console", os=platform.platform())
+    port = _isolated_close(spec, output, result, smoke.SHUTDOWN_TIMEOUT)
+    result.update(stage="listener", profileBusy=True,
+                  listenerReceiptRemoved=not (profile / smoke.LISTENER_RECEIPT).exists())
+    with socket.socket() as probe:
+        probe.settimeout(3)
+        result["listenerRetired"] = probe.connect_ex(("127.0.0.1", port)) == 10061  # WSAECONNREFUSED
+    if not result["listenerRetired"]:
+        raise ConsoleFailure("The original listener did not refuse a loopback connection")
+    _close_outcome(smoke, profile, result)
+    package = load_script_module("package_reopen", "smoke-rust-release-package.py")
+    result["restart"] = _run_daemon(None, smoke, package, binary, profile, key, "REST", {}, result, reopen=True)
+    released = subprocess.run([str(binary), "--profile", str(profile), "settings", "get", "network.nickname"],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
+    if released.returncode:
+        raise ConsoleFailure("The restarted daemon did not release the profile")
+    result.update(stage="finished", status="passed", profileReopened=True, profileReleased=True)
 
 
 def qualify(binary: Path, source: Path, output: Path, *, expected_identity: dict | None = None,
