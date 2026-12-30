@@ -130,6 +130,7 @@ NATIVE_ED2K_PHRASE_SEARCH_SUITE = "native-ed2k-phrase-search"
 NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
 NATIVE_DUPLICATE_BLOCKS = "native-ed2k-duplicate-blocks"
 NATIVE_SX2_CLOCK = "native-ed2k-sx2-clock-stock"
+NATIVE_LATE_FILES = ("native-ed2k-late-file-stock", "native-ed2k-late-file-amule")
 NATIVE_QUEUED_CALLBACK_SUITES = tuple(
     f"native-kad-queued-callback-{policy}"
     for policy in (
@@ -152,6 +153,7 @@ ED2K_SERVER_EXE_SUITE_NAMES = {
     "native-ed2k-queued-grant-stock",
     "native-ed2k-queued-grant-amule",
     NATIVE_SX2_CLOCK,
+    *NATIVE_LATE_FILES,
     "native-download-slot-recycle",
     "multi-client-p2p-matrix",
     NATIVE_ED2K_FILE_METADATA_SUITE,
@@ -296,6 +298,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-ed2k-queued-grant-stock",
         "native-ed2k-queued-grant-amule",
         NATIVE_SX2_CLOCK,
+        *NATIVE_LATE_FILES,
         "native-download-slot-recycle",
         "local-kad-swarm",
         "multi-client-p2p-matrix",
@@ -568,6 +571,8 @@ SUITE_SPECS = (
         network_scope="lan",
         default_enabled=False,
     ),
+    *(SuiteSpec(name=name, script_name="deterministic-two-client-transfer.py", category="protocol",
+                network_scope="lan", default_enabled=False) for name in NATIVE_LATE_FILES),
     SuiteSpec(
         name=NATIVE_SX2_CLOCK,
         script_name="deterministic-two-client-transfer.py",
@@ -1774,7 +1779,7 @@ def build_suite_command(
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
         or spec.name in {
             "native-ed2k-secure-ident-amule", "native-ed2k-listener-amule", "native-ed2k-queued-grant-amule",
-            "native-ed2k-smart-id-amule",
+            "native-ed2k-smart-id-amule", "native-ed2k-late-file-amule",
         }
     ):
         command.extend(["--amule-revision", amule_revision])
@@ -1828,6 +1833,11 @@ def build_suite_command(
         identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
         command.extend([
             "--client2-identity", identity, "--verify-queued-grant", "--fixture-size-bytes", "262144",
+        ])
+    if spec.name in NATIVE_LATE_FILES:
+        identity = "amule" if spec.name.endswith("-amule") else "stock_emule"
+        command.extend([
+            "--client2-identity", identity, "--verify-native-late-file", "--fixture-size-bytes", "2097152",
         ])
     if spec.name == NATIVE_SX2_CLOCK:
         command.extend([

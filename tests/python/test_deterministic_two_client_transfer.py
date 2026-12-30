@@ -1796,6 +1796,59 @@ def test_native_sx2_clock_requires_one_isolated_stock_profile() -> None:
             module.validate_args(module.parse_args([*base, *extra]))
 
 
+@pytest.mark.parametrize("identity", ("stock_emule", "amule"))
+def test_late_file_requires_current_isolated_pair(identity):
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-native-late-file", "--client2-identity", identity,
+        "--fixture-size-bytes", "2097152",
+    ]
+    args = module.parse_args(base)
+    module.validate_args(args)
+    assert not module.historical_server_allowed(args)
+    for extra in (
+        ["--verify-native-sx2-clock"], ["--verify-queued-grant"], ["--verify-peer-browse"],
+        ["--transfer-scenario", "native-sx2-callback"], ["--fixture-size-bytes", "16"],
+        ["--ed2k-server-repo", "other"], ["--ed2k-server-connect-address", "192.0.2.1"],
+        ["--p2p-bind-interface-address", "192.0.2.1"],
+    ):
+        with pytest.raises(ValueError):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
+@pytest.mark.parametrize("after", (100, 200, 0, 99))
+def test_late_file_brackets_admission_with_primary_progress(monkeypatch, after):
+    module = load_suite_module()
+    progress = iter([0, 100, after])
+    fixture = {"alternateTransferLink": "direct"}
+    observed = []
+
+    def details(base, key, job, *, expected_hash):
+        assert (job, expected_hash) == ("1", "a")
+        return {"state": "downloading"}
+
+    def parts(base, key, job):
+        value = next(progress)
+        observed.append(value)
+        return {"presentBytes": value}
+
+    def admit(base, key, link, file_hash):
+        assert (link, file_hash) == ("direct", "b")
+        observed.append("second")
+        return {"jobId": "2"}
+
+    monkeypatch.setattr(module.rust_local_ed2k, "download_detail", details)
+    monkeypatch.setattr(module.rust_local_ed2k, "download_part_totals", parts)
+    monkeypatch.setattr(module, "add_download", admit)
+    args = ("base", "key", "1", "a", 200, fixture, "b")
+    if after == 100:
+        assert module.admit_late_file(*args, timeout=1) == {"jobId": "2"}
+    else:
+        with pytest.raises(RuntimeError, match="Lost primary"):
+            module.admit_late_file(*args, timeout=1)
+    assert observed == [0, 100, "second", after]
+
+
 def test_reference_clients_reject_mfc_protocol_case() -> None:
     module = load_suite_module()
     args = module.parse_args(

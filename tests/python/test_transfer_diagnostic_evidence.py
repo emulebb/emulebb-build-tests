@@ -105,6 +105,50 @@ def stock_clock_trace(*, bundled=True, second_tail=b"", second_standalone=False)
     return events
 
 
+def late_trace():
+    records = stock_clock_trace()
+    trace = records[:2]
+
+    def add(direction, opcode, payload, time):
+        outcome = "send_succeeded" if direction == "send" else "accepted"
+        body = packet_body(direction=direction, outcome=outcome, opcode=opcode, opcode_name="test", payload=payload)
+        clear = wire.encode_frame(opcode, payload).hex()
+        body.update(protocolMarker=0xE3, rawHex=clear, clearFrameHex=clear, rawLen=len(clear) // 2)
+        if opcode == 0x56:
+            del body["payloadLen"], body["payloadHex"], body["payloadHexTruncated"]
+        trace.append({**records[0], "body": body, "ts": time})
+
+    for offset, file_hash in zip((0, 6), CLOCK_FILES):
+        time = records[offset]["ts"]
+        if offset:
+            add("send", 0x56, b"", time)
+        add("send", 0x54, bytes.fromhex(file_hash), time)
+        add("recv", 0x55, b"", time)
+        trace.extend(records[offset + 3:offset + 5])
+    return [{**r, "seq": n} for n, r in enumerate(trace, 1)]
+
+
+def test_native_late_file_requires_one_hello_and_two_complete_grants():
+    trace = late_trace()
+    options = {"peer": CLOCK_PEER, "peer_hash": SOURCE_USER_HASH, "file_hashes": CLOCK_FILES}
+    result = evidence.require_native_late_file(tuple(trace), **options)
+    assert (result["hello"], result["answer"], result["cancel"]) == (1, 2, 7)
+    assert [leg["payload"] for leg in result["legs"]] == [6, 11]
+    for missing in range(len(trace)):
+        with pytest.raises(ValueError):
+            evidence.require_native_late_file(tuple(trace[:missing] + trace[missing + 1:]), **options)
+    for extra in (trace[0], trace[1], trace[3], trace[6], trace[5],
+                  {"family": "ed2k_tcp", "event": "packet", "keys": {"peer": CLOCK_PEER},
+                   "body": {"rawLen": 0, "direction": "recv", "outcome": "recv_closed"}}):
+        with pytest.raises(ValueError):
+            evidence.require_native_late_file(tuple(trace[:7] + [extra] + trace[7:]), **options)
+    for position in (7, 9, 10):
+        broken = trace.copy()
+        broken[position] = trace[position - 5]
+        with pytest.raises(wire.Ed2kWireError if position == 9 else ValueError):
+            evidence.require_native_late_file(tuple(broken), **options)
+
+
 def check_clock(trace):
     return evidence.require_native_sx2_clock(
         tuple(trace), peer=CLOCK_PEER, peer_hash=SOURCE_USER_HASH, file_hashes=CLOCK_FILES,
