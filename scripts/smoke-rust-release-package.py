@@ -715,6 +715,70 @@ def _download_action(base_url: str, operation: str, download_id: str) -> str:
     return rows[0]["status"]
 
 
+class _StoppedRename(NamedTuple):
+    """Local GNU diagnostic only. Keep a new peer report distinct from the stopped job's history."""
+
+    url: str
+    job: str
+    file_hash: str
+    incoming: Path
+    seeder: tuple[str, int]
+
+    def detail(self, *, completed: bool = False) -> dict:
+        editable = not completed
+        row = request_json(self.url, "GET", f"/api/v1/downloads/{self.job}", API_KEY)
+        if ((row["id"], row["hash"], row["sizeBytes"], row["category"], row["name"], row["sanitizedName"]) != (
+                self.job, self.file_hash, TRANSFER_SIZE_BYTES, None, "Chosen?.bin", "Chosen_.bin")
+                or row["nameEditable"] is not editable
+                or row["state"] != ("completed" if completed else "stopped")
+                or (not completed and row["intent"] != "stopped")):
+            raise RuntimeError("Stopped rename did not preserve the expected job and filename")
+        return row
+
+    def edit(self) -> None:
+        response = _request(self.url + f"/api/v1/downloads/{self.job}", method="PATCH", api_key=API_KEY,
+                            json_body={"expectedName": TRANSFER_FILE_NAME, "name": "Chosen?.bin"},
+                            expected_statuses=(204,))
+        if response:
+            raise RuntimeError("Expected an empty rename response")
+        self.detail()
+        self.incoming.mkdir(parents=True, exist_ok=True)
+        with (self.incoming / "Chosen_.bin").open("xb") as stream:
+            stream.write(b"occupied")
+
+    def reports(self) -> int:
+        rows = _download_page(self.url, f"/api/v1/downloads/{self.job}/sources?limit=16")
+        matches = [row for row in rows if (row["address"], row["port"]) == self.seeder]
+        if len(matches) != 1 or matches[0]["reportedFileNamesHasMore"] is not False:
+            raise RuntimeError("Expected one isolated seeder with an untruncated name history")
+        return sum(item["origin"] == "peer" and item["rawName"] == TRANSFER_FILE_NAME
+                   for item in matches[0]["reportedFileNames"])
+
+    def wait_for_new_report(self, before: int) -> int:
+        def observe():
+            count = self.reports()
+            return count if count > before else None
+
+        return wait_for(observe, timeout_seconds=120, interval_seconds=0.25, retry_exceptions=(),
+                        description="a new filename report from the original seeder after restart")
+
+    def check_delivery(self) -> None:
+        try:
+            _request(self.url + f"/api/v1/downloads/{self.job}", method="PATCH", api_key=API_KEY,
+                     json_body={"expectedName": "Chosen?.bin", "name": "Late.bin"}, expected_statuses=(204,))
+        except RustRestFailure as error:
+            if error.status != 409 or error.response_error.get("code") != "DOWNLOAD_CONFLICT":
+                raise
+        else:
+            raise RuntimeError("A completed job accepted a rename")
+        row = self.detail(completed=True)
+        with (self.incoming / "Chosen_.bin").open("rb") as stream:
+            occupied = stream.read(9)
+        if (occupied != b"occupied"
+                or _resolved_delivery_path(row["delivery"]["path"]) != _resolved_delivery_path(self.incoming / "Chosen__01.bin")):
+            raise RuntimeError("Delivery did not respect the occupied sanitized filename")
+
+
 def _admit_direct_download(base_url: str, link: str, ed2k_hash: str) -> str:
     body = {"source": {"type": "ed2k-link", "link": link}, "intent": "started"}
     return _create_download_job(base_url, body, file_hash=ed2k_hash, attempts=[])
@@ -1553,6 +1617,11 @@ def _smoke_binary(
             raise RuntimeError("Packaged download did not accept stop")
         before = _wait_for_verified_partial(leecher_base_url, download_id, transfer_hash,
                                             int(payload["sizeBytes"]), stopped=True)
+        rename = None
+        if local_single_transfer:
+            rename = _StoppedRename(leecher_base_url, download_id, transfer_hash, leecher_incoming,
+                                    (p2p_ip, seeder_ed2k_port))
+            rename.edit()
         _graceful_shutdown(leecher_base_url, leecher_process)
         leecher_process = None
         leecher_log.close()
@@ -1571,6 +1640,9 @@ def _smoke_binary(
                 or not set(before["verifiedPartIndices"]).issubset(after["verifiedPartIndices"])
                 or after["verifiedBytes"] < before["verifiedBytes"]):
             raise RuntimeError("Verified partial data did not survive the same-profile packaged restart")
+        if rename:
+            rename.detail()
+            reports_before = rename.reports()
         settings = request_document(leecher_base_url, "GET", "/api/v1/settings", API_KEY)
         if selection and (settings["data"]["effective"]["network"]["nickname"] != MARKER
                           or _verify_stored_partial(leecher_profile / "temp", download_id, payload, after) != stored):
@@ -1586,9 +1658,15 @@ def _smoke_binary(
         else:
             restore = settings_patch(settings, set_values={"transfers": {
                 "downloadLimitBytesPerSecond": previous_limit["value"]}})
-        request_document(leecher_base_url, "PATCH", "/api/v1/settings", API_KEY, restore)
+        # Completed jobs can retire source history. Keep the partial rate limit
+        # until the local diagnostic has observed a fresh report for this job.
+        if not rename:
+            request_document(leecher_base_url, "PATCH", "/api/v1/settings", API_KEY, restore)
         if _download_action(leecher_base_url, "start", download_id) != "accepted":
             raise RuntimeError("Packaged download did not accept restart")
+        if rename:
+            reports_after = rename.wait_for_new_report(reports_before)
+            request_document(leecher_base_url, "PATCH", "/api/v1/settings", API_KEY, restore)
         download_delivery = _wait_for_download_delivery(
             leecher_base_url,
             download_id,
@@ -1616,6 +1694,12 @@ def _smoke_binary(
             "partialRestart": {"before": before, "after": after, "sameProfile": True, "sameBinary": True,
                                "startRequested": True, "downloadLimitRestored": True},
         }
+        if rename:
+            rename.check_delivery()
+            local_download["guardedRename"] = {
+                "persistedAfterReopen": True, "peerReportsBeforeResume": reports_before,
+                "peerReportsAfterResume": reports_after, "occupiedLeafPreserved": True, "lateEditRejected": True,
+            }
         if os.name == "nt":
             units = len(str(shared_root).encode("utf-16-le")) // 2
             if units <= 260:

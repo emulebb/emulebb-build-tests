@@ -553,20 +553,44 @@ def admit_category_download(*, port: int, api_key: str, deadline: float, hash_va
     return job_id
 
 
-def resolve_reopened_blank_link(request, *, openapi_contract: Path, job_id: str,
-                                hash_value: str, name: str) -> dict[str, Any]:
-    """Prove a stopped job keeps its identity through restart, size resolution and conflict."""
+def _download_exchange(request, *, openapi_contract: Path, job_id: str):
+    """Validate a single job's GET/PATCH calls without retrying ambiguous writes."""
     path = f"/api/v1/downloads/{job_id}"
 
-    def exchange(method: str, status: int, body: dict[str, int] | None = None) -> Any:
-        # WHY: a transport failure can occur after PATCH has committed the size.
-        # Retrying a now-idempotent PATCH would hide the failed first attempt.
+    def exchange(method: str, status: int, body: dict[str, Any] | None = None) -> Any:
+        # The write may already be durable even when the client loses its response.
         response = request(path, method=method, json_body=body, retry_transient=False)
         if response["status"] != status or (status == 204 and response["body_text"] != ""):
-            raise RuntimeError(f"Blank-size link {method} expected HTTP {status} with the documented body")
+            raise RuntimeError(f"Download {method} expected HTTP {status} with the documented body")
         payload = response["raw_json"]
         validate_openapi_operation_response_payload(method, "/downloads/{id}", status, payload, openapi_contract)
         return payload
+
+    return exchange
+
+
+def check_category_rename(request, *, openapi_contract: Path, job_id: str, hash_value: str, reopened: bool) -> None:
+    """Exercise a name-only edit on the stopped job in the surviving category."""
+    exchange = _download_exchange(request, openapi_contract=openapi_contract, job_id=job_id)
+    if not reopened:
+        before = exchange("GET", 200)["data"]
+        if before["id"] != job_id or before["name"] != "Beta.bin" or before["nameEditable"] is not True:
+            raise RuntimeError("Expected the original editable category download")
+        exchange("PATCH", 204, {"name": "NUL.txt", "expectedName": before["name"]})
+        stale = exchange("PATCH", 409, {"name": "Stale.bin", "expectedName": before["name"]})
+        if stale["error"]["code"] != "DOWNLOAD_CONFLICT":
+            raise RuntimeError("Stale rename returned an unrelated conflict")
+    row = exchange("GET", 200)["data"]
+    if (row["nameEditable"] is not True or (row["id"], row["hash"], row["name"], row["sanitizedName"],
+            row["intent"], row["state"], row["sizeBytes"], row["category"]) != (
+                job_id, hash_value, "NUL.txt", "NUL_.txt", "stopped", "stopped", 4096, "Second-2")):
+        raise RuntimeError("Guarded rename changed identity, state, category or filename projection")
+
+
+def resolve_reopened_blank_link(request, *, openapi_contract: Path, job_id: str,
+                                hash_value: str, name: str) -> dict[str, Any]:
+    """Prove a stopped job keeps its identity through restart, size resolution and conflict."""
+    exchange = _download_exchange(request, openapi_contract=openapi_contract, job_id=job_id)
 
     def check_size(expected: int | None) -> None:
         row = exchange("GET", 200)["data"]
@@ -853,6 +877,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         session_metadata = validated_read(session_path, "/searches/{searchId}")
         if session_metadata["data"]["resultCount"] != 1 or session_metadata["data"]["status"] != "completed":
             raise RuntimeError("Search metadata lost retained result cardinality or terminal state")
+        if session_metadata["data"]["progress"] is not None:
+            raise RuntimeError("Historical search invented filter evidence")
         summaries = validated_read(session_path + "/results?limit=1&sort=sources&order=desc", "/searches/{searchId}/results")
         if summaries["data"][0]["id"] != search_fixture["resultId"] or summaries["data"][0]["displayName"] != "Beta.bin":
             raise RuntimeError("Sorted result summary lost its permanent claim identity or selected name")
@@ -1016,6 +1042,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 raise RuntimeError(f"Stopped unallocated download returned unexpected {resource}: {payload}")
         report["downloadReadContracts"] = {"detail": "passed", "cursor": "passed",
                                            "parts": "passed", "sources": "passed", "comments": "passed"}
+        stage = "rename-stopped-category-download"
+        check_category_rename(download_request, openapi_contract=openapi_contract,
+                              job_id=job_ids[1], hash_value=hashes[1], reopened=False)
         stage = "source-less-storage-and-assignment"
         if download_action("start", job_ids[0]) != "accepted":
             raise RuntimeError("Stopped download was not started")
@@ -1250,6 +1279,10 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 != list(zip(job_ids, hashes, (None, "Second-2", None)))
                 or rows[0][4:8] != started_row[4:8]):
             raise RuntimeError("Job identity, selective category clearing or storage changed on reopen")
+        stage = "verify-reopened-category-rename"
+        check_category_rename(download_request, openapi_contract=openapi_contract,
+                              job_id=job_ids[1], hash_value=hashes[1], reopened=True)
+        report["guardedRename"] = {"jobId": job_ids[1], "staleRejected": True, "retainedAfterReopen": True}
         stage = "resolve-reopened-blank-size-link"
         report["blankSizeLink"] = resolve_reopened_blank_link(
             download_request, openapi_contract=openapi_contract, job_id=job_ids[2],
@@ -1755,6 +1788,15 @@ def _expect_search_silence(stream, duration):
             raise RuntimeError("Unexpected request while waiting for search silence")
 
 
+def _check_candidate_counts(snapshot, *, observed, filtered):
+    progress = snapshot.get("progress")
+    if not isinstance(progress, dict):
+        raise RuntimeError("Search has no candidate counts")
+    actual = progress.get("observedCandidates"), progress.get("locallyFilteredCandidates")
+    if any(type(value) is not int for value in actual) or actual != (observed, filtered):
+        raise RuntimeError("Search candidate counts disagree with controlled replies")
+
+
 def _check_search_snapshot(snapshot, *, status, digests, reason=None):
     if "statusReason" not in snapshot or snapshot["statusReason"] != reason:
         raise RuntimeError("Search statusReason did not match the server reply sequence")
@@ -1794,10 +1836,12 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
 
     expected = {}
 
-    def verify(session, status, markers, *, reason=None):
+    def verify(session, status, markers, *, reason=None, filtered=0):
         digests = tuple((bytes([value]) * 16).hex() for value in markers)
         snapshot = rust_local_ed2k.read_search_snapshot(base, api_key, session)
         _check_search_snapshot(snapshot, status=status, digests=digests, reason=reason)
+        # Each controlled page here supplies one distinct hit or no entries.
+        _check_candidate_counts(snapshot, observed=len(digests) + filtered, filtered=filtered)
         for item in snapshot["items"]:
             path = f"{root}/{session}/results/{item['id']}/observations?limit=1"
             page = rust_local_ed2k.request_json(base, "GET", path, api_key)
@@ -1827,6 +1871,16 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
     saved = rust_local_ed2k.request_json(base, "GET", f"{root}/{auto}", api_key)
     if saved["resolvedMethod"] != "global" or saved["criteria"]["minCompleteSources"] != 1:
         raise RuntimeError("Automatic search lost the server-only complete-source filter")
+
+    # A usable result without the requested complete-source count reaches
+    # local matching but must not create a result row.
+    checkpoint("search", "locally-filtered", peer["role"])
+    criteria = {"query": "amberfiltered", "method": "server", "minCompleteSources": 1}
+    excluded = rust_local_ed2k.request_json(base, "POST", root, api_key, criteria, expected_status=201)["id"]
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 20), criteria["query"], minimum_complete=1)
+    stream.sendall(_search_page(criteria["query"], "incomplete", 15, more=False))
+    await_state(excluded, "completed", 0)
+    verify(excluded, "completed", (), filtered=1)
 
     # None is a genuine zero-result first reply to A, followed by a paged B.
     for i, (continuation, more) in enumerate(((True, True), (True, False), (False, True), (False, None))):
@@ -2027,6 +2081,9 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     "method": "global", "minCompleteSources": 1, "results": 1,
                     "statusReason": "global-udp-no-destinations", "persistedAcrossReopen": False,
                 }
+                report["locallyFilteredSearch"] = {
+                    "observedCandidates": 1, "locallyFilteredCandidates": 1, "resultCount": 0,
+                }
                 report["partialSearchPhase"] = {
                     "completed": 2, "lateContinuationIsolated": True, "observationsPerResult": 1,
                     "server-continuation-timeout": {"results": 1, "moreRequests": 1},
@@ -2048,6 +2105,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         if live_search["id"] != search_id:
             raise RuntimeError("Full-width search identity did not roundtrip through its resource path")
         for search in (first_search["json"]["data"], live_search):
+            _check_candidate_counts(search, observed=0, filtered=0)
             if (search["criteria"]["minSizeBytes"], search["criteria"]["maxSizeBytes"]) != ("0", "18446744073709551615"):
                 raise RuntimeError("Exact search-size bounds did not roundtrip through creation and persistence")
         checkpoint("search", "results", "seeder")
@@ -2069,6 +2127,7 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
         checkpoint("search", "repeat-stop", "seeder")
         request(seeder, "POST", f"/api/v1/searches/{search_id}/stop", expected=204)
         stopped_session = data(seeder, "GET", f"/api/v1/searches/{search_id}")
+        _check_candidate_counts(stopped_session, observed=0, filtered=0)
         if stopped_session["status"] != "stopped" or stopped_session["resultCount"] != 0 or stopped_session["completedAt"] is not None:
             raise RuntimeError("Search stop failed to preserve frozen session metadata")
         checkpoint("search", "linked-create", "seeder")

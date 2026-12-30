@@ -1724,6 +1724,61 @@ def test_appimage_requires_exactly_one_audited_daemon_and_profile(monkeypatch, t
         assert smoke._verify_launched_daemon(SimpleNamespace(pid=1), binary, profile) == 21
 
 
+def test_local_rename_needs_new_report_and_a_guarded_collision(monkeypatch, tmp_path):
+    seed = ("192.0.2.7", 4662)
+    proof = smoke._StoppedRename("http://local", "17", "a" * 32, tmp_path, seed)
+    row = {"id": "17", "hash": "a" * 32, "sizeBytes": smoke.TRANSFER_SIZE_BYTES, "category": None,
+           "name": "Chosen?.bin", "sanitizedName": "Chosen_.bin", "nameEditable": True,
+           "state": "stopped", "intent": "stopped"}
+    writes = []
+
+    def patch(url, *, method, api_key, json_body, expected_statuses):
+        assert (url, method, api_key, expected_statuses) == (
+            "http://local/api/v1/downloads/17", "PATCH", smoke.API_KEY, (204,))
+        writes.append(json_body)
+        if len(writes) == 1:
+            return b""
+        raise smoke.RustRestFailure("rejected", status=409, detail='{"error":{"code":"DOWNLOAD_CONFLICT"}}')
+
+    monkeypatch.setattr(smoke, "_request", patch)
+    monkeypatch.setattr(smoke, "request_json", lambda *args: row)
+    proof.edit()
+    assert (tmp_path / "Chosen_.bin").read_bytes() == b"occupied"
+    row["name"] = smoke.TRANSFER_FILE_NAME
+    with pytest.raises(RuntimeError, match="Stopped rename"):
+        proof.detail()
+    row["name"] = "Chosen?.bin"
+
+    observation = {"origin": "peer", "rawName": smoke.TRANSFER_FILE_NAME}
+    source = {"address": seed[0], "port": seed[1], "reportedFileNamesHasMore": False,
+              "reportedFileNames": [observation]}
+    monkeypatch.setattr(smoke, "_download_page", lambda *args: [source])
+    baseline = proof.reports()
+    assert baseline == 1
+
+    def poll(probe, **options):
+        source["reportedFileNames"].append({**observation, "origin": "link"})
+        assert probe() is None
+        source["reportedFileNames"].append(observation)
+        return probe()
+
+    monkeypatch.setattr(smoke, "wait_for", poll)
+    assert proof.wait_for_new_report(baseline) == 2
+    source["reportedFileNamesHasMore"] = True
+    with pytest.raises(RuntimeError, match="untruncated"):
+        proof.reports()
+    row.update(nameEditable=False, state="completed", delivery={"path": str(tmp_path / "Chosen__01.bin")})
+    proof.check_delivery()
+    assert writes == [{"expectedName": smoke.TRANSFER_FILE_NAME, "name": "Chosen?.bin"},
+                      {"expectedName": "Chosen?.bin", "name": "Late.bin"}]
+    (tmp_path / "Chosen_.bin").write_bytes(b"occupied extension")
+    with pytest.raises(RuntimeError, match="occupied"):
+        proof.check_delivery()
+    monkeypatch.setattr(smoke, "_request", lambda *args, **kwargs: b"")
+    with pytest.raises(RuntimeError, match="accepted"):
+        proof.check_delivery()
+
+
 def partial_details(*, size=12, verified=True, state="stopped", intent="stopped"):
     first = size * 2 // 3
     return {"download": {"id": "7", "hash": "a" * 32, "sizeBytes": size,

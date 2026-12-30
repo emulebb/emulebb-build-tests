@@ -1478,7 +1478,8 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
                       "downloadRateBytesPerSecond", "state", "waitingReason", "createdAt", "updatedAt", "completedAt"}
     for component, expected in (("DownloadSummary", summary_fields),
                                 ("Download", summary_fields | {"payloadVerified", "delivery", "failure",
-                                                               "waitingDetail", "deliveryRetry"})):
+                                                               "waitingDetail", "deliveryRetry",
+                                                               "nameEditable", "sanitizedName"})):
         schema = schemas.get(component)
         properties = schema.get("properties") if isinstance(schema, dict) else None
         if (not isinstance(schema, dict) or schema.get("type") != "object"
@@ -1521,6 +1522,10 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
         ):
             drift.append(SchemaComponentDrift("Download", "verification and required delivery must be separate details"))
         if component == "Download":
+            editable, leaf = properties["nameEditable"], properties["sanitizedName"]
+            if (not isinstance(editable, dict) or editable.get("type") != "boolean"
+                    or not isinstance(leaf, dict) or leaf.get("type") != "string" or leaf.get("minLength") != 1):
+                drift.append(SchemaComponentDrift("Download", "name edit eligibility and preview must be typed"))
             for field, target in (("waitingDetail", "DownloadWaitingDetail"), ("deliveryRetry", "DownloadDeliveryRetry")):
                 expected_type = {"oneOf": [{"$ref": f"#/components/schemas/{target}"}, {"type": "null"}]}
                 if properties[field] != expected_type:
@@ -1596,10 +1601,14 @@ def append_download_schema_drift(drift: list[SchemaComponentDrift], schemas: dic
     patch_properties = patch.get("properties") if isinstance(patch, dict) else None
     if (not isinstance(patch, dict) or patch.get("additionalProperties") is not False
             or patch.get("minProperties") != 1 or not isinstance(patch_properties, dict)
-            or set(patch_properties) != {"name", "category", "sizeBytes"}
+            or set(patch_properties) != {"name", "expectedName", "category", "sizeBytes"}
+            or not isinstance(patch_properties["expectedName"], dict)
+            or patch_properties["expectedName"].get("type") != "string"
+            or patch.get("if") != {"required": ["expectedName"]}
+            or patch.get("then") != {"required": ["name"], "maxProperties": 2}
             or patch_properties["category"] != {"$ref": "#/components/schemas/NullableCategory"}
             or patch_properties["sizeBytes"] != {"$ref": DOWNLOAD_SIZE_BYTES_REF}):
-        drift.append(SchemaComponentDrift("DownloadPatch", "patch must use name, category and bounded sizeBytes"))
+        drift.append(SchemaComponentDrift("DownloadPatch", "patch must support conditional rename and scalar updates"))
 
     ids = schemas.get("DownloadIds")
     if (not isinstance(ids, dict) or ids.get("type") != "array" or ids.get("minItems") != 1

@@ -485,6 +485,37 @@ def test_blank_size_admission_sends_an_empty_link_field_and_requires_null(catego
             case.admit(case.response(201, {"data": wrong}, location), blank_size_link=True)
 
 
+def test_category_rename_compares_once_then_reads_after_reopen(category_admission):
+    case = category_admission
+    before = case.row | {"name": "Beta.bin", "nameEditable": True, "category": "Second-2", "state": "stopped"}
+    after = before | {"name": "NUL.txt", "sanitizedName": "NUL_.txt"}
+    responses = [
+        {"status": 200, "raw_json": {"data": before}},
+        {"status": 204, "raw_json": None, "body_text": ""},
+        {"status": 409, "raw_json": {"error": {"code": "DOWNLOAD_CONFLICT"}}},
+        {"status": 200, "raw_json": {"data": after}},
+        {"status": 200, "raw_json": {"data": after}},
+    ]
+    request = Mock(side_effect=responses)
+    options = {"openapi_contract": case.contract, "job_id": "27", "hash_value": before["hash"]}
+    for reopened in (False, True):
+        case.module.check_category_rename(request, reopened=reopened, **options)
+    calls = request.call_args_list
+    assert [(call.kwargs["method"], call.kwargs["json_body"]) for call in calls] == [
+        ("GET", None), ("PATCH", {"name": "NUL.txt", "expectedName": "Beta.bin"}),
+        ("PATCH", {"name": "Stale.bin", "expectedName": "Beta.bin"}), ("GET", None), ("GET", None),
+    ]
+    assert all(call.args == ("/api/v1/downloads/27",) and not call.kwargs["retry_transient"] for call in calls)
+    assert [call.args for call in case.validate.call_args_list] == [
+        (call.kwargs["method"], "/downloads/{id}", response["status"], response["raw_json"], case.contract)
+        for call, response in zip(calls, responses, strict=True)
+    ]
+    for change in ({"sanitizedName": "NUL.txt"}, {"name": "Stale.bin"}, {"category": None}, {"hash": "b" * 32}):
+        drift = Mock(return_value={"status": 200, "raw_json": {"data": after | change}})
+        with pytest.raises(RuntimeError, match="Guarded rename"):
+            case.module.check_category_rename(drift, reopened=True, **options)
+
+
 @pytest.fixture
 def blank_link_reopen(category_admission):
     case = category_admission
@@ -832,6 +863,19 @@ def test_completed_search_requires_the_exact_reason_and_all_results(reason, coun
         module._check_search_snapshot(snapshot, status="completed", digests=digests, reason=reason)
 
 
+def test_search_candidate_counts_distinguish_unavailable_zero_and_filtered():
+    module = load_module()
+    progress = {"observedCandidates": 1, "locallyFilteredCandidates": 1}
+    module._check_candidate_counts({"progress": progress}, observed=1, filtered=1)
+    for wrong in (None, {}, dict(progress, observedCandidates=True),
+                  dict(progress, locallyFilteredCandidates=0),
+                  {"observedCandidates": 0, "locallyFilteredCandidates": 0}):
+        with pytest.raises(RuntimeError, match="candidate counts"):
+            module._check_candidate_counts({"progress": wrong}, observed=1, filtered=1)
+    with pytest.raises(RuntimeError, match="candidate counts"):
+        module._check_candidate_counts({"progress": None}, observed=0, filtered=0)
+
+
 def test_empty_final_search_page_is_a_valid_zero_result_reply():
     module = load_module()
     wire = module.ed2k_wire
@@ -1023,7 +1067,8 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
     first, second, third = (str(2**53 + i) for i in range(1, 4))
     searches = iter([first, second, None, third])
     session = {"id": first, "criteria": {"minSizeBytes": "0", "maxSizeBytes": str(2**64 - 1)},
-               "resultCount": 0, "status": "stopped", "completedAt": None}
+               "resultCount": 0, "status": "stopped", "completedAt": None,
+               "progress": {"observedCandidates": 0, "locallyFilteredCandidates": 0}}
     child = {"id": second, "query": "Edited synthetic criteria", "parentSearchId": None, "resultCount": 0}
     deleted = False
 
@@ -1074,6 +1119,9 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
         assert report["lateSearchPhase"]["completed"] == report["lateSearchPhase"]["stopped"] == 4
         assert report["completeSourceSearch"]["persistedAcrossReopen"]
         assert report["completeSourceSearch"]["statusReason"] == "global-udp-no-destinations"
+        assert report["locallyFilteredSearch"] == {
+            "observedCandidates": 1, "locallyFilteredCandidates": 1, "resultCount": 0,
+        }
         assert report["partialSearchPhase"]["persistedAcrossReopen"]
         assert report["partialSearchPhase"]["server-continuation-timeout"] == {"results": 1, "moreRequests": 1}
         assert report["partialSearchPhase"]["server-page-limit"] == {"results": 6, "moreRequests": 5}

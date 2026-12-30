@@ -3167,7 +3167,16 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
     patch = openapi_schema_component(document, "DownloadPatch")
     validate_openapi_schema(document, patch, {"sizeBytes": 1024})
     validate_openapi_schema(document, patch, {"sizeBytes": 1 << 38})
-    for invalid_patch in ({}, {"sizeBytes": None}, {"sizeBytes": 0}, {"sizeBytes": (1 << 38) + 1}):
+    validate_openapi_schema(document, patch, {"name": "Chosen.bin", "expectedName": "Old.bin"})
+    validate_openapi_schema(document, patch, {"name": "Chosen.bin", "sizeBytes": 1024, "category": None})
+    for invalid_patch in (
+        {}, {"sizeBytes": None}, {"sizeBytes": 0}, {"sizeBytes": (1 << 38) + 1},
+        {"expectedName": "Old.bin"}, {"name": "New", "expectedName": None},
+        {"name": "New", "expectedName": " "}, {"name": "New", "expectedName": 0},
+        {"name": "New", "expectedName": "Old", "sizeBytes": 1},
+        {"name": "New", "expectedName": "Old", "category": None},
+        {"name": "New", "expectedName": "x" * 65_537}, {"name": "New\0"},
+    ):
         with pytest.raises(jsonschema.ValidationError):
             validate_openapi_schema(document, patch, invalid_patch)
     with pytest.raises(jsonschema.ValidationError):
@@ -3237,6 +3246,7 @@ def test_download_schema_drift_reports_missing_current_properties(selected_rust_
     schemas = damaged["components"]["schemas"]
     for component, field in (("DownloadSummary", "hash"),
                              ("Download", "deliveryRetry"),
+                             ("DownloadPatch", "expectedName"),
                              ("DownloadWaitingDetail", "code"),
                              ("DownloadStartRequest", "retryDelivery"),
                              ("Ed2kLinkDownloadSource", "link"),
@@ -3247,7 +3257,7 @@ def test_download_schema_drift_reports_missing_current_properties(selected_rust_
     path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
     components = {drift.component for drift in openapi_schema_component_drift(path)}
     assert {"DownloadSummary", "Ed2kLinkDownloadSource", "DownloadPageMeta",
-            "Download", "DownloadWaitingDetail", "DownloadStartRequest",
+            "Download", "DownloadWaitingDetail", "DownloadStartRequest", "DownloadPatch",
             "DownloadBatchItem"} <= components
 
 
@@ -4480,7 +4490,7 @@ def test_rust_body_field_inventory_reads_exact_and_parameterized_allowlists(tmp_
         '''
         fn route_body_fields(method: &str, path: &str) -> Option<&'static [&'static str]> {
             const DOWNLOAD_CREATE: &[&str] = &["source", "category", "intent", "redownload"];
-            const DOWNLOAD_PATCH: &[&str] = &["name", "category", "sizeBytes"];
+            const DOWNLOAD_PATCH: &[&str] = &["name", "expectedName", "category", "sizeBytes"];
             const DOWNLOAD_ACTION: &[&str] = &["ids"];
             const SEARCH_RESULT_DOWNLOAD: &[&str] = &["category", "intent", "redownload"];
             const SHARED_FILE_IGNORE_RULE: &[&str] = &["enabled"];
@@ -4532,7 +4542,7 @@ def test_rust_body_field_inventory_reads_exact_and_parameterized_allowlists(tmp_
         Route("GET", "/app"): (),
         Route("PATCH", "/library/ignores/defaults/{ruleKey}"): ("enabled",),
         Route("POST", "/downloads"): ("category", "intent", "redownload", "source"),
-        Route("PATCH", "/downloads/{id}"): ("category", "name", "sizeBytes"),
+        Route("PATCH", "/downloads/{id}"): ("category", "expectedName", "name", "sizeBytes"),
         Route("POST", "/downloads/start"): ("ids",),
         Route("POST", "/downloads/{id}/sources/{sourceId}/operations/ban"): ("scope",),
         Route("POST", "/uploads/{id}/operations/unban"): ("scope",),
@@ -4652,6 +4662,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "id": "1", "hash": "a" * 32, "name": "Sample.bin", "category": None,
         "sizeBytes": 4096, "progress": 0, "intent": "started", "state": "failed",
         "waitingReason": None, "waitingDetail": None, "deliveryRetry": None,
+        "nameEditable": True, "sanitizedName": "Sample.bin",
         "downloadRateBytesPerSecond": 0,
         "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,

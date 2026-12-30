@@ -44,6 +44,19 @@ def test_utf8_minimum_is_checked_independently_of_character_count():
         validate_openapi_schema({}, schema, "a")
 
 
+def test_search_progress_requires_both_local_candidate_counts_when_available():
+    document = load_openapi_document()
+    schema = document["components"]["schemas"]["SearchSession"]["properties"]["progress"]
+    validate_openapi_schema(document, schema, None)
+    progress = {"phase": "completed", "completedUnits": 1, "unit": "servers",
+                "observedCandidates": 2, "locallyFilteredCandidates": 1}
+    validate_openapi_schema(document, schema, progress)
+    for key in ("observedCandidates", "locallyFilteredCandidates"):
+        for invalid in ({k: v for k, v in progress.items() if k != key}, {**progress, key: -1}):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, schema, invalid)
+
+
 def test_decimal_bound_is_exact_through_component_refs():
     maximum = 2**63 - 1
     document = load_openapi_document()
@@ -218,6 +231,7 @@ def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
                "createdAt": 1, "updatedAt": 1, "completedAt": None}
     if component == "Download":
         payload.update(payloadVerified=False, delivery=None, failure=None, deliveryRetry=None,
+                       nameEditable=True, sanitizedName=payload["name"],
                        waitingDetail={"code": "awaiting-sources", "nextEligibleAt": None})
         with pytest.raises(jsonschema.ValidationError):
             validate_openapi_schema(document, schema, payload)
