@@ -1929,6 +1929,10 @@ def _smoke_windows(
         profile_route="portable",
         public_capture_path=public_capture_path,
     )
+    if not verify_x86 and arch == "x64":
+        from emule_test_harness.windows_console_shutdown import qualify
+
+        result["windowsConsole"] = qualify(binary, rust_repo, temp_root / "console", expected_identity=expected_identity)
     return {**result, "runtimeImports": imports}
 
 

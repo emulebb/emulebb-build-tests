@@ -2713,13 +2713,22 @@ def test_windows_zip_checks_machine_and_imports_before_launch(monkeypatch, tmp_p
         assert kwargs["profile_route"] == "portable"
         return {"status": "passed"}
 
+    from emule_test_harness import windows_console_shutdown
+
+    def console(binary, source, output, **kwargs):
+        assert binary.read_bytes() == executable and output == tmp_path / "console"
+        events.append("console")
+        return {"status": "passed"}
+
+    monkeypatch.setattr(windows_console_shutdown, "qualify", console)
     monkeypatch.setattr(smoke.release_imports, "windows_runtime_imports", inspect)
     monkeypatch.setattr(smoke, "_smoke_binary", startup)
     options = dict(rust_repo=tmp_path, render_webui=False, verify_x86=arch == "x86")
     if valid:
         result = smoke._smoke_windows(asset, tmp_path, **options)
-        assert events == ["imports", "startup"]
-        assert result == {"status": "passed", "runtimeImports": ["kernel32.dll"]}
+        assert events == ["imports", "startup"] + (["console"] if arch == "x64" else [])
+        assert result == {"status": "passed", "runtimeImports": ["kernel32.dll"],
+                          **({"windowsConsole": {"status": "passed"}} if arch == "x64" else {})}
     else:
         with pytest.raises(RuntimeError, match="PE32"):
             smoke._smoke_windows(asset, tmp_path, **options)
