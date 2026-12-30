@@ -3,7 +3,11 @@ from __future__ import annotations
 from fnmatch import fnmatchcase
 
 import json
+import os
 import re
+import sqlite3
+import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import yaml
@@ -134,3 +138,58 @@ def test_fast_harness_ci_runs_rust_openapi_route_drift_check() -> None:
             for job in (preflight, windows)
         ]
         assert selected[0] == selected[1]
+
+
+def test_fast_harness_ci_pinned_api_and_upgrade_inputs(tmp_path: Path) -> None:
+    """Exercise the exact checkouts used by hosted preflight before pushing."""
+    from emule_test_harness import rust_metadata, rust_openapi_routes
+    from emule_test_harness.paths import get_required_emule_workspace_root
+    from emule_test_harness.workspace_layout import contract_repository
+
+    harness = Path(__file__).resolve().parents[2]
+    root = get_required_emule_workspace_root()
+    workflow = yaml.safe_load((harness / ".github/workflows/fast-harness-ci.yml").read_text(encoding="utf8"))
+    steps = workflow["jobs"]["openapi-preflight"]["steps"]
+
+    def extract(repository: str, files: tuple[str, ...]) -> Path:
+        repo = contract_repository(root, harness, repository)
+        revision = next(step["with"]["ref"] for step in steps
+                        if step.get("with", {}).get("repository") == f"emulebb/{repository}")
+        assert re.fullmatch(r"[0-9a-f]{40}", revision)
+        snapshot = tmp_path / repository
+        # Git's pre-push hook may supply its own repository and index. Read
+        # only the named data blobs from the selected companion, never HEAD.
+        env = {key: value for key, value in os.environ.items()
+               if key not in {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"}}
+        for filename in files:
+            blob = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{filename}"],
+                                  env=env, capture_output=True, timeout=30, check=False)
+            assert blob.returncode == 0, f"Fetch {repository} {revision} and verify {filename} before pushing"
+            target = snapshot / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob.stdout)
+        return snapshot
+
+    rest = "crates/emulebb-rest/src/"
+    settings = "crates/emulebb-settings/src/surface.rs"
+    metadata = "crates/emulebb-metadata/src/"
+    rust = extract("emulebb-rust", (
+        rest + "routes.rs", rest + "route_metadata.rs", rest + "route_body_metadata.rs",
+        rest + "responses.rs", rest + "error_code.rs", settings, metadata + "schema.rs", metadata + "schema.sql",
+    ))
+    api = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+    tooling = extract("emulebb-tooling", (api,))
+    assert rust_openapi_routes.run_cli([
+        "--rust-routes", str(rust / rest / "routes.rs"),
+        "--route-metadata", str(rust / rest / "route_metadata.rs"),
+        "--route-body-metadata", str(rust / rest / "route_body_metadata.rs"),
+        "--rust-responses", str(rust / rest / "responses.rs"),
+        "--settings-surface", str(rust / settings),
+        "--openapi", str(tooling / api),
+    ]) == 0, "Review the paired fast-harness-ci.yml Rust and Tooling pins"
+    database = tmp_path / "pinned.db"
+    rust_metadata.create_metadata_db(rust, database)
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute("SELECT schema_version FROM metadata_schema").fetchone() == (
+            rust_metadata.UPGRADE_FIXTURE_SCHEMA,
+        ), "The pinned Rust schema and reverse upgrade fixture must advance together"
