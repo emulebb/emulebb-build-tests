@@ -271,14 +271,19 @@ def exercise(repo, executable, root, mode, evidence):
     evidence["stage"] = "complete"
 
 
-def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rust-repo", required=True, type=Path)
+    args = parser.parse_args(argv)
     workspace, output = get_required_emule_workspace_root(), get_workspace_output_root()
-    repo = contract_repository(workspace, ROOT, "emulebb-rust").resolve()
-    registered = repo.is_relative_to(workspace / "workspaces" / "agents")
-    stage = rust_client.verified_runtime_stage(repo, output) if registered else None
-    executable = Path(stage["executable"]) if stage else rust_client.staged_executable(output)
+    repo = contract_repository(workspace, ROOT, "emulebb-rust").resolve(strict=True)
+    if args.rust_repo.resolve(strict=True) != repo:
+        raise RuntimeError("Use the Rust companion of the selected Harness checkout")
+    stage = rust_client.verified_runtime_stage(repo, output)
+    executable = Path(stage["executable"])
     digest = rust_local_ed2k.file_sha256(executable)
+    if [item["sha256"] for item in stage["files"] if item["path"] == f"bin/{executable.name}"] != [digest]:
+        raise RuntimeError("Daemon executable differs from the verified stage")
     run_id = uuid.uuid4().hex
     report = {
         "schema": "emulebb.upload-wait-recovery.v1", "runId": run_id, "status": "failed",
@@ -286,10 +291,9 @@ def main():
         "executableSha256": digest, "rust": vars(git_source_state(repo, label="Rust")),
         "harness": vars(git_source_state(ROOT, label="Harness")), "cases": {},
     }
-    if stage:
-        if stage["source"]["revision"] != report["rust"]["revision"]:
-            raise RuntimeError("Selected daemon and Rust source revision differ")
-        report.update(workstream=stage["workstream"], target=stage["target"], runtimeStageReceipt=stage["receipt"])
+    if stage["source"]["revision"] != report["rust"]["revision"]:
+        raise RuntimeError("Selected daemon and Rust source revision differ")
+    report.update(workstream=stage["workstream"], target=stage["target"], runtimeStageReceipt=stage["receipt"])
     directory = output / "reports" / "rust-upload-wait-recovery"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{run_id}.json"

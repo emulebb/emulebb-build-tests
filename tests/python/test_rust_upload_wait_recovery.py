@@ -5,6 +5,7 @@ import os
 import signal
 import sqlite3
 from contextlib import ExitStack, closing
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +15,34 @@ from emule_test_harness import rust_upload_wait_recovery as proof
 USER = bytes(range(16))
 FILE = "ab" * 16
 SAVED = {"age": 15, "lastAsk": 100, "keySha256": hashlib.sha256(b"pin").hexdigest()}
+
+
+@pytest.mark.parametrize("mismatch", ["companion", "digest", "revision"])
+def test_mismatched_runtime_rejected_before_any_launch(tmp_path, monkeypatch, mismatch):
+    repo = tmp_path / "emulebb-rust"
+    repo.mkdir()
+    exe = tmp_path / "daemon"
+    exe.write_bytes(b"sample")
+    digest = hashlib.sha256(b"sample").hexdigest()
+    stage = Mock(return_value={
+        "executable": str(exe), "source": {"revision": "old"},
+        "files": [{"path": "bin/daemon", "sha256": "other" if mismatch == "digest" else digest}],
+    })
+    launch = Mock()
+    monkeypatch.setattr(proof, "get_required_emule_workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(proof, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(proof, "contract_repository", lambda *args: repo)
+    monkeypatch.setattr(proof.rust_client, "verified_runtime_stage", stage)
+    monkeypatch.setattr(proof, "git_source_state", Mock(return_value=SimpleNamespace(revision="new")))
+    monkeypatch.setattr(proof, "exercise", launch)
+    error = {"companion": "Rust companion", "digest": "verified stage", "revision": "revision differ"}
+    with pytest.raises(RuntimeError, match=error[mismatch]):
+        proof.main(["--rust-repo", str(tmp_path if mismatch == "companion" else repo)])
+    if mismatch == "companion":
+        stage.assert_not_called()
+    else:
+        stage.assert_called_once_with(repo, tmp_path)
+    launch.assert_not_called()
 
 
 @pytest.fixture

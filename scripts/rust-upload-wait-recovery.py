@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in upload wait recovery with real, single-slot Rust peers on loopback."""
+"""Run via Builder with test rust-upload-wait-recovery --workstream <id>."""
 
 from __future__ import annotations
 
