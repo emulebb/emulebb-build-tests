@@ -2441,10 +2441,22 @@ def _musl_guest_id(package_format: str, machine: str) -> str:
     return "archarm" if package_format == "arch" and machine == "aarch64" else package_format
 
 
-def _audit_installed_musl(manifest: dict, distro: str, *, system_root: Path) -> dict[str, object]:
-    """Match the entire installed payload and verify its static ABI and CA bundle."""
+def _installed_ca_count(system_root: Path) -> int:
+    """Read only the installed guest's system bundle, without falling back to other trust stores."""
     import ssl
 
+    bundle = system_root / "etc/ssl/certs/ca-certificates.crt"
+    try:
+        trusted = ssl.create_default_context(cafile=str(bundle)).cert_store_stats()["x509_ca"]
+    except OSError as error:
+        raise RuntimeError(f"Cannot load installed CA bundle: {bundle}") from error
+    if type(trusted) is not int or trusted < 1:
+        raise RuntimeError("Installed CA bundle has no trusted CA certificates.")
+    return trusted
+
+
+def _audit_installed_musl(manifest: dict, distro: str, *, system_root: Path) -> dict[str, object]:
+    """Match the entire installed payload and verify its static ABI and CA bundle."""
     files = manifest["files"]
     actual = {"usr/bin/emulebb-rust"}
     for directory in ("usr/lib/emulebb-rust", "usr/share/licenses/emulebb-rust"):
@@ -2475,19 +2487,17 @@ def _audit_installed_musl(manifest: dict, distro: str, *, system_root: Path) -> 
     else:
         tool_packages = ["pacman", "-Q", "pacman", "ca-certificates"]
     inventory = subprocess.check_output(tool_packages, text=True, timeout=30).splitlines()
-    bundle = system_root / "etc/ssl/certs/ca-certificates.crt"
-    trusted = ssl.create_default_context(cafile=str(bundle)).cert_store_stats()["x509_ca"]
-    if trusted == 0:
-        raise RuntimeError("Installed CA bundle has no trusted CA certificates.")
     return {"distribution": os_release["ID"], "distributionVersion": os_release.get("VERSION_ID"),
             "distributionBuildId": os_release.get("BUILD_ID"), "kernel": platform.release(),
             "cpu": machine, "installedFileCount": len(files), "dynamicLibraries": [],
-            "packageTools": inventory, "trustedCACertificates": trusted}
+            "packageTools": inventory, "trustedCACertificates": _installed_ca_count(system_root)}
 
 
 def _audit_installed_deb(asset: Path, temp_root: Path, system_root: Path, *, manifest: dict,
                          os_release: dict[str, str], machine: str) -> dict[str, object]:
-    """Match installed DEB metadata and files against the selected package."""
+    """Check the installed guest's CA roots and match its DEB metadata and files to the package."""
+    from emule_test_harness.release_deb import require_ca_dependency
+
     architecture = {"x86_64": "amd64", "aarch64": "arm64"}[machine]
     metadata = subprocess.check_output(
         ["dpkg-query", "-W", "-f=${db:Status-Status}\\t${Architecture}\\t${Version}\\t${Depends}", "emulebb-rust"],
@@ -2496,6 +2506,7 @@ def _audit_installed_deb(asset: Path, temp_root: Path, system_root: Path, *, man
     dependencies = manifest["runtimeDependencies"]
     if metadata.split("\t") != ["installed", architecture, manifest["version"], dependencies]:
         raise RuntimeError("Installed DEB metadata differs from the selected package.")
+    require_ca_dependency(dependencies)
     extracted = temp_root / "deb"
     subprocess.run(["dpkg-deb", "--extract", str(asset.resolve()), str(extracted)], check=True)
     files = [path for path in extracted.rglob("*") if path.is_file() or path.is_symlink()]
@@ -2509,7 +2520,8 @@ def _audit_installed_deb(asset: Path, temp_root: Path, system_root: Path, *, man
             raise RuntimeError("Installed DEB bytes differ from the selected package.")
     return {"distribution": os_release["ID"], "distributionVersion": os_release.get("VERSION_ID"),
             "kernel": platform.release(), "cpu": machine, "packageArchitecture": architecture,
-            "runtimeDependencies": dependencies, "installedFileCount": len(files)}
+            "runtimeDependencies": dependencies, "installedFileCount": len(files),
+            "trustedCACertificates": _installed_ca_count(system_root)}
 
 
 def _smoke_installed_linux(asset: Path, temp_root: Path, *, manifest: dict | None = None, basic_deb: bool = False,

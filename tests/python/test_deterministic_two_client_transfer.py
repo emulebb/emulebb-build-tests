@@ -387,6 +387,62 @@ def test_native_peer_cases_reject_managed_server_and_manual_bind_options(scenari
             module.validate_args(module.parse_args([*base, "--client2-identity", "stock_emule", override, "x"]))
 
 
+@pytest.mark.native
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the staged Windows aMule package")
+def test_native_amule_browse_helper_reads_the_published_mp3(tmp_path):
+    """Isolate a helper startup failure from a missing wire tag or Rust decoder error."""
+    import subprocess
+
+    from emule_test_harness.multi_client import resolve_amule_client
+    from emule_test_harness.paths import get_required_emule_workspace_root
+
+    module = load_suite_module()
+    publisher = resolve_amule_client(get_required_emule_workspace_root())
+    assert publisher.available, publisher.reason
+    helper = publisher.executable.with_name("amule-media-probe.exe")
+    assert helper.is_file() and not helper.is_symlink()
+    fixture = tmp_path / module.NATIVE_BROWSE_MEDIA
+    fixture.write_bytes(module.native_browse_silent_mp3())
+    with fixture.open("rb") as media:
+        result = subprocess.run(
+            [str(helper), "--json"], cwd=helper.parent, stdin=media, capture_output=True, timeout=30,
+        )
+    assert result.returncode == 0, (result.returncode, result.stderr[:1024])
+    tags = json.loads(result.stdout)
+    assert tags.items() >= {
+        "artist": "Example Artist", "album": "Example Album", "title": "Example Title",
+        "length_seconds": 3, "bitrate_kbps": 128, "codec": "mp3",
+    }.items()
+
+
+def test_reverse_browse_rejects_a_lost_request_even_after_peer_recovery(tmp_path, monkeypatch):
+    from emule_test_harness import diag_event_runs
+
+    module = load_suite_module()
+    digest = "ab" * 16
+
+    def packet(seq, opcode, outcome="send_succeeded"):
+        return {"seq": seq, "ts": f"2026-01-01T00:00:0{seq}+00:00", "event": "packet",
+                "keys": {"peer": "192.0.2.1:1234", "fileHash": digest},
+                "body": {"flow": "listener", "opcodeName": opcode, "outcome": outcome, "payloadLen": 424}}
+
+    records = [
+        packet(1, "OP_ASKSHAREDDIRS", "accepted"),
+        packet(2, "OP_SENDINGPART"),
+        packet(3, "OP_ASKSHAREDFILESDIRANS"),
+        {"event": "upload_request_outcome", "keys": {"fileHash": "cd" * 16},
+         "body": {"outcome": "requestWindowFull", "requestedBytes": 552960}},
+    ]
+    monkeypatch.setattr(diag_event_runs, "select_latest_diag_run", lambda *args, **kwargs: [tmp_path / "segment"])
+    monkeypatch.setattr(diag_event_runs, "load_diag_event_segment", lambda *args, **kwargs: records)
+    options = dict(process_id=1, peer=None, file_hash=digest, upload=True)
+    result = module.require_native_browse_transfer_progress(tmp_path, **options)
+    assert result["payloadBytesDuringBrowse"] == 400
+    records[-1]["keys"]["fileHash"] = digest.upper()
+    with pytest.raises(RuntimeError, match="requestWindowFull.*552960"):
+        module.require_native_browse_transfer_progress(tmp_path, **options)
+
+
 @pytest.mark.parametrize("identity", ["stock_emule", "amule"])
 def test_native_browse_rated_fixture_uses_the_generated_publisher_profile(tmp_path, monkeypatch, identity):
     from emule_test_harness.scripted_actions import file_digests

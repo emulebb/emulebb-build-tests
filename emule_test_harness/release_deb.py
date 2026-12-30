@@ -33,6 +33,13 @@ exec python3 -B /harness/scripts/smoke-rust-release-package.py "$@"
 """
 
 
+def require_ca_dependency(dependencies: object) -> None:
+    """Require the Builder's direct Depends entry, even when a guest already has CA roots."""
+    if (not isinstance(dependencies, str) or dependencies.splitlines() != [dependencies]
+            or "ca-certificates" not in (entry.strip() for entry in dependencies.split(","))):
+        raise RuntimeError("Installed DEB requires a direct ca-certificates dependency")
+
+
 def _require(record: object, expected: dict, label: str) -> None:
     if not isinstance(record, dict) or any(
         type(record.get(key)) is not type(value) or record[key] != value for key, value in expected.items()
@@ -63,11 +70,11 @@ def _child_result(path: Path, *, distro: str, manifest: dict, manifest_sha: str,
     audit = result.get("installedPackageAudit")
     _require(audit, {"distribution": distro, "cpu": machine, "packageArchitecture": package_arch,
                      "runtimeDependencies": manifest["runtimeDependencies"]}, "package audit")
-    counts = (result.get("webuiAssets"), audit.get("installedFileCount"))
+    counts = (result.get("webuiAssets"), audit.get("installedFileCount"), audit.get("trustedCACertificates"))
     if (any(type(value) is not int or value < 1 for value in counts)
             or any(not isinstance(audit.get(key), str) or not audit[key].strip()
                    for key in ("distributionVersion", "kernel"))):
-        raise RuntimeError("Installed DEB audit requires the guest OS, file inventory and served WebUI")
+        raise RuntimeError("Installed DEB audit requires the guest OS, file inventory, trusted CAs and served WebUI")
     return result
 
 
@@ -103,7 +110,6 @@ def verify_deb_install(asset: Path, manifest: dict, scratch: Path, *, source: st
     workflow = _hosted_workflow()
     producer = manifest.get("workflow")
     package_arch, machine = _CPUS[arch]
-    dependencies = manifest.get("runtimeDependencies")
     if (not hosted_release_version(version, "stable", source, workflow)
             or harness_sha != os.environ.get("EMULEBB_BUILD_TESTS_REF")
             or manifest.get("origin") != "github-actions" or not isinstance(producer, dict)
@@ -112,10 +118,11 @@ def verify_deb_install(asset: Path, manifest: dict, scratch: Path, *, source: st
             or int(producer["runAttempt"]) > int(workflow["runAttempt"])
             or producer != {**workflow, "runAttempt": producer["runAttempt"]}):
         raise RuntimeError("Installed DEB verification requires the exact Stable GitHub run and Harness")
-    if (manifest.get("platform") != f"linux-{machine}" or not isinstance(dependencies, str) or not dependencies.strip()
+    require_ca_dependency(manifest.get("runtimeDependencies"))
+    if (manifest.get("platform") != f"linux-{machine}"
             or asset.name != f"emulebb-rust-v{version}-linux-{package_arch}.deb"
             or manifest.get("sbom") != asset.name + ".sbom.spdx.json"):
-        raise RuntimeError("Installed DEB verification requires matching CPU, dependencies and SBOM")
+        raise RuntimeError("Installed DEB verification requires matching CPU and SBOM")
     with TemporaryDirectory(prefix="installed-deb-", dir=scratch) as temporary:
         work = Path(temporary).resolve()
         if "," in str(work):

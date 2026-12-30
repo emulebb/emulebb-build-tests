@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import ssl
 import stat
 import io
 import struct
@@ -698,12 +699,16 @@ def test_installed_musl_audit_checks_all_webui_bytes(tmp_path):
         smoke._audit_installed_musl({"files": files}, "alpine", system_root=tmp_path)
 
 
-@pytest.mark.parametrize("fault", [None, "cpu", "distribution", "metadata", "webui", "profile", "launcher"])
+@pytest.mark.parametrize("fault", [
+    None, "cpu", "distribution", "metadata", "webui", "profile", "launcher", "dependency", "empty-ca", "missing-ca",
+])
 def test_basic_installed_deb_audits_apt_lifecycle_and_retains_profile(tmp_path, monkeypatch, fault):
     version = "0.1.0-beta.2"
     asset = tmp_path / "candidate.deb"
     system_root = tmp_path / "system"
     runtime = "libc6 (>= 2.38), libgcc-s1 (>= 4.2), ca-certificates"
+    if fault == "dependency":
+        runtime += " | other"
     manifest = {"platform": "linux-x86_64", "version": version, "runtimeDependencies": runtime}
     expected_identity = {"platform": "x64", "version": version}
     deps = {
@@ -749,7 +754,15 @@ def test_basic_installed_deb_audits_apt_lifecycle_and_retains_profile(tmp_path, 
         assert command[0] == "dpkg-query" and command[-1] == "emulebb-rust"
         return f"installed\t{'arm64' if fault == 'metadata' else 'amd64'}\t{version}\t{runtime}"
 
+    def load_cas(*, cafile):
+        assert commands == [apt_install, extract]
+        assert Path(cafile) == system_root / "etc/ssl/certs/ca-certificates.crt"
+        if fault == "missing-ca":
+            raise FileNotFoundError(cafile)
+        return SimpleNamespace(cert_store_stats=lambda: {"x509": 152, "x509_ca": 0 if fault == "empty-ca" else 118})
+
     def startup(binary, webui, scratch, identity):
+        assert fault not in {"dependency", "empty-ca", "missing-ca"}
         assert binary == system_root / "usr/bin/emulebb-rust"
         assert webui == system_root / "usr/lib/emulebb-rust/webui"
         assert scratch == tmp_path and identity == expected_identity
@@ -764,10 +777,16 @@ def test_basic_installed_deb_audits_apt_lifecycle_and_retains_profile(tmp_path, 
                         lambda: {"ID": "fedora" if fault == "distribution" else "debian", "VERSION_ID": "13"})
     monkeypatch.setattr(smoke.subprocess, "run", run)
     monkeypatch.setattr(smoke.subprocess, "check_output", query)
+    monkeypatch.setattr(ssl, "create_default_context", load_cas)
     monkeypatch.setattr(smoke, "_smoke_basic_startup", startup)
     options = dict(manifest=manifest, basic_deb=True, system_root=system_root, expected_identity=expected_identity)
     if fault:
-        with pytest.raises(RuntimeError, match="matching Debian|metadata differs|bytes differ|Package removal"):
+        expected = {
+            "dependency": "direct ca-certificates dependency",
+            "empty-ca": "no trusted CA certificates",
+            "missing-ca": "Cannot load installed CA bundle",
+        }.get(fault, "matching Debian|metadata differs|bytes differ|Package removal")
+        with pytest.raises(RuntimeError, match=expected):
             smoke._smoke_installed_linux(asset, tmp_path, **options)
         if fault in {"cpu", "distribution"}:
             assert commands == []
@@ -781,6 +800,7 @@ def test_basic_installed_deb_audits_apt_lifecycle_and_retains_profile(tmp_path, 
         assert result["installedPackageAudit"]["distributionVersion"] == "13"
         assert result["installedPackageAudit"]["runtimeDependencies"] == runtime
         assert result["installedPackageAudit"]["installedFileCount"] == len(deps)
+        assert result["installedPackageAudit"]["trustedCACertificates"] == 118
 
 
 @pytest.mark.parametrize("body,code", [

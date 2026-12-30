@@ -87,6 +87,31 @@ def _tls_case_result(text: str, case: str) -> dict:
     return {"name": case, "passed": 1, "failed": 0, "ignored": 0}
 
 
+def _upload_tls_files(command, prefix: tuple[str, ...], directory: str, files: dict, progress: dict) -> None:
+    # WHY: First boot and hashing a large libtest binary on an emulated CPU
+    # can exceed the 10 s property-read timeout. Bound the entire upload too.
+    deadline = time.monotonic() + 300
+
+    def run(step: str, *args: str, limit: int = 30) -> str:
+        progress["uploadStep"] = step
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Android TLS file preparation exceeded its deadline")
+        return command(*prefix, *args, timeout=min(limit, remaining))
+
+    run("mkdir", "shell", "mkdir", "-m", "700", directory)
+    for name, identity in files.items():
+        progress["uploadFile"] = name
+        target = directory + "/" + name
+        run("push", "push", str(Path("/tls-payload") / name), target, limit=120)
+        digest = run("sha256sum", "shell", "sha256sum", target, limit=120).split()
+        if digest != [identity["sha256"], target]:
+            raise RuntimeError("Android guest TLS payload hash differs from its source-bound bytes")
+        run("chmod", "shell", "chmod", "500", target)
+    progress.pop("uploadFile", None)
+    progress.pop("uploadStep")
+
+
 def _run_tls_payload(command, payload: dict, *, adb: str, child: dict, report_dir: Path, progress: dict) -> dict:
     """Run only the six owned TLS cases on the already-owned Android guest."""
     directory = "/data/local/tmp/emulebb-tls-" + uuid4().hex
@@ -94,14 +119,7 @@ def _run_tls_payload(command, payload: dict, *, adb: str, child: dict, report_di
     results = []
     progress.update(stage="payload-upload", completedCases=[])
     try:
-        command(*prefix, "shell", "mkdir", "-m", "700", directory)
-        for name, identity in payload["files"].items():
-            target = directory + "/" + name
-            command(*prefix, "push", str(Path("/tls-payload") / name), target, timeout=120)
-            digest = command(*prefix, "shell", "sha256sum", target).split()
-            if digest != [identity["sha256"], target]:
-                raise RuntimeError("Android guest TLS payload hash differs from its source-bound bytes")
-            command(*prefix, "shell", "chmod", "500", target)
+        _upload_tls_files(command, prefix, directory, payload["files"], progress)
         for role, cases in TLS_CASES.items():
             for case in cases:
                 progress.update(stage="tls-test", activeCase=case)
