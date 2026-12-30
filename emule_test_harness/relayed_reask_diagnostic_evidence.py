@@ -233,8 +233,30 @@ def _client_evidence(
         source_udp_version=source_udp_version,
         queue_rank=queue_rank,
     )
-    request_raw_hex = probe.get("requestRawHex")
-    response_raw_hex = probe.get("responseRawHex")
+    diagnostics = reask_events(
+        records, file_hash=file_hash, source_tcp_endpoint=source_tcp_endpoint,
+        source_udp_endpoint=source_udp_endpoint, source_user_hash=source_user_hash,
+        source_udp_version=source_udp_version, buddy_endpoint=buddy_endpoint, buddy_id=buddy_id,
+        request_raw_hex=probe.get("requestRawHex"), response_raw_hex=probe.get("responseRawHex"),
+        queue_rank=queue_rank,
+    )
+    send_attempt_id = diagnostics["sendAttemptId"]
+    return {
+        "ok": bool(control["ok"] and probe["ok"] and diagnostics["ok"]
+                   and isinstance(send_attempt_id, int) and not isinstance(send_attempt_id, bool)
+                   and send_attempt_id > 0),
+        "control": control,
+        "probe": probe,
+        "diagnostics": diagnostics,
+    }
+
+
+def reask_events(
+    records: list[dict[str, Any]], *, file_hash: str, source_tcp_endpoint: str, source_udp_endpoint: str,
+    source_user_hash: str, source_udp_version: int, buddy_endpoint: str, buddy_id: str,
+    request_raw_hex: object, response_raw_hex: object, queue_rank: int, require_rank_application: bool = False,
+) -> dict[str, Any]:
+    """Join packet and scheduler evidence independently of how the source was discovered."""
 
     def identity(record: dict[str, Any]) -> bool:
         return _sched_identity(
@@ -336,6 +358,7 @@ def _client_evidence(
             and _body(record).get("outcome") == "applied"
             and _body(record).get("replyOpcode") == relayed_reask_probe.OP_REASKACK
             and _body(record).get("queueRank") == queue_rank
+            and (not require_rank_application or _body(record).get("queueRankApplied") is True)
             and _body(record).get("requestPendingAfter") is False
             and _body(record).get("remoteQueueFullAfter") is False
         ),
@@ -368,35 +391,15 @@ def _client_evidence(
         "inbound": inbound_count,
         "applied": applied_count,
     }
-    ok = bool(
-        control["ok"]
-        and probe["ok"]
-        and all(count == 1 for count in counts.values())
-        and isinstance(send_attempt_id, int)
-        and not isinstance(send_attempt_id, bool)
-        and send_attempt_id > 0
-        and ordered
-    )
     return {
-        "ok": ok,
-        "control": control,
-        "probe": probe,
-        "diagnostics": {
-            "ok": all(count == 1 for count in counts.values()) and ordered,
-            "counts": counts,
-            "sequences": sequences,
-            "ordered": ordered,
-            "sendAttemptId": send_attempt_id,
-            "requestRawHex": (
-                _body(outbound).get("rawHex") if outbound is not None else None
-            ),
-            "responseRawHex": (
-                _body(inbound).get("rawHex") if inbound is not None else None
-            ),
-            "queueRank": (
-                _body(applied).get("queueRank") if applied is not None else None
-            ),
-        },
+        "ok": all(count == 1 for count in counts.values()) and ordered,
+        "counts": counts,
+        "sequences": sequences,
+        "ordered": ordered,
+        "sendAttemptId": send_attempt_id,
+        "requestRawHex": _body(outbound).get("rawHex"),
+        "responseRawHex": _body(inbound).get("rawHex"),
+        "queueRank": _body(applied).get("queueRank"),
     }
 
 

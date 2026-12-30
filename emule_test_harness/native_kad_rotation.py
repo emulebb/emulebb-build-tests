@@ -224,7 +224,7 @@ def start_reader(
     target_hash: str, report: dict, stock_seed: Path | None = None,
     low_id: int | None = None, avoid_udp: tuple[int, ...] = (),
     bridge: ReaderBridge | None = None,
-    pair=None,
+    pair=None, on_stock_link=None,
 ):
     """Start an isolated source-free reader, HighID unless testing the LowID intermediary."""
     identity = "amule" if stock_seed is None else "stock_emule"
@@ -310,6 +310,8 @@ def start_reader(
     report["sourceFreeLink"] = True
     if stock_seed is not None:
         dtt.submit_stock_download_link(app, link)
+        if on_stock_link is not None:
+            on_stock_link(app)
         return ports, reader_hash, Path(profile["incoming_dir"]), lambda: "stock link submitted"
     control = {"ec_port": ports["client2_ec"], "ec_password": args.api_key}
     amule_client.wait_for_control(control_exe, **control, timeout_seconds=30)

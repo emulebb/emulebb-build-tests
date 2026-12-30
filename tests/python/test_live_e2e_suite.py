@@ -1205,9 +1205,13 @@ def test_duplicate_blocks_use_explicit_plain_mfc_diagnostics(tmp_path):
     assert option_values(command, "--client2-app-exe") == [str(tmp_path / "client")]
 
 
-@pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
-def test_native_queued_grant_selected_without_overrides(tmp_path, peer, identity):
-    selected = suite_spec("native-ed2k-queued-grant-" + peer)
+@pytest.mark.parametrize("scenario, peer, identity, flag", [
+    ("queued-grant", "stock", "stock_emule", "--verify-queued-grant"),
+    ("queued-grant", "amule", "amule", "--verify-queued-grant"),
+    ("sx2-clock", "stock", "stock_emule", "--verify-native-sx2-clock"),
+])
+def test_native_transfer_selected_without_overrides(tmp_path, scenario, peer, identity, flag):
+    selected = suite_spec(f"native-ed2k-{scenario}-{peer}")
     server = tmp_path / "ed2k-server"
     command = live_e2e_suite.build_suite_command(
         spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
@@ -1217,7 +1221,9 @@ def test_native_queued_grant_selected_without_overrides(tmp_path, peer, identity
     )
     assert not selected.default_enabled
     assert script_name(command) == "deterministic-two-client-transfer.py"
-    assert "--verify-queued-grant" in command
+    assert flag in command
+    assert all(selected.name not in names for names in live_e2e_suite.PROFILE_SUITE_NAMES.values())
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
     assert option_values(command, "--client2-identity") == [identity]
     assert option_values(command, "--client2-app-exe") == []
     assert option_values(command, "--ed2k-server-exe") == [str(server)]
@@ -1642,7 +1648,7 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("case", ["buddy-serving", "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback",
-                                  "tcp-check-stock"])
+                                  "tcp-check-stock", "buddy-reask-relay-stock", "buddy-reask-requester-stock"])
 def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)
     command = live_e2e_suite.build_suite_command(
@@ -1658,7 +1664,8 @@ def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) ->
 
 @pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous", "buddy-nat", "buddy-nat-restricted",
                                   "buddy-nat-quic", "buddy-nat-utp", "buddy-promotion", "buddy-fallback",
-                                  "tcp-check-amule", "buddy-crypt-stock", "buddy-crypt-amule"])
+                                  "tcp-check-amule", "buddy-crypt-stock", "buddy-crypt-amule",
+                                  "buddy-reask-relay-amule"])
 def test_native_buddy_uses_fresh_amule_in_isolation(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)
     command = live_e2e_suite.build_suite_command(

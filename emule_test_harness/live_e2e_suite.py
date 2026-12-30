@@ -129,6 +129,7 @@ NATIVE_ED2K_DELAYED_OFFERS_SUITE = "native-ed2k-delayed-offers"
 NATIVE_ED2K_PHRASE_SEARCH_SUITE = "native-ed2k-phrase-search"
 NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
 NATIVE_DUPLICATE_BLOCKS = "native-ed2k-duplicate-blocks"
+NATIVE_SX2_CLOCK = "native-ed2k-sx2-clock-stock"
 NATIVE_QUEUED_CALLBACK_SUITES = tuple(
     f"native-kad-queued-callback-{policy}"
     for policy in (
@@ -150,6 +151,7 @@ ED2K_SERVER_EXE_SUITE_NAMES = {
     "native-ed2k-secure-ident-amule",
     "native-ed2k-queued-grant-stock",
     "native-ed2k-queued-grant-amule",
+    NATIVE_SX2_CLOCK,
     "native-download-slot-recycle",
     "multi-client-p2p-matrix",
     NATIVE_ED2K_FILE_METADATA_SUITE,
@@ -266,6 +268,9 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-tcp-check-amule",
         "native-kad-buddy-crypt-stock",
         "native-kad-buddy-crypt-amule",
+        "native-kad-buddy-reask-relay-stock",
+        "native-kad-buddy-reask-relay-amule",
+        "native-kad-buddy-reask-requester-stock",
         "native-kad-buddy-serving",
         "native-kad-target-correlation",
         "native-kad-verify-stock-disabled",
@@ -289,6 +294,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-ed2k-secure-ident-amule",
         "native-ed2k-queued-grant-stock",
         "native-ed2k-queued-grant-amule",
+        NATIVE_SX2_CLOCK,
         "native-download-slot-recycle",
         "local-kad-swarm",
         "multi-client-p2p-matrix",
@@ -562,6 +568,13 @@ SUITE_SPECS = (
         default_enabled=False,
     ),
     SuiteSpec(
+        name=NATIVE_SX2_CLOCK,
+        script_name="deterministic-two-client-transfer.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
         name="native-download-slot-recycle",
         script_name="deterministic-two-client-transfer.py",
         category="protocol",
@@ -710,6 +723,27 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-buddy-crypt-amule",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-reask-relay-stock",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-reask-relay-amule",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-reask-requester-stock",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1725,7 +1759,7 @@ def build_suite_command(
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation",
                        "native-kad-buddy-rendezvous", "native-kad-buddy-promotion", "native-kad-buddy-fallback",
-                       "native-kad-tcp-check-amule",
+                       "native-kad-tcp-check-amule", "native-kad-buddy-reask-relay-amule",
                        "native-kad-buddy-crypt-stock", "native-kad-buddy-crypt-amule",
                        "native-kad-buddy-nat", "native-kad-buddy-nat-restricted",
                        "native-kad-buddy-nat-quic", "native-kad-buddy-nat-utp"}
@@ -1787,6 +1821,10 @@ def build_suite_command(
         command.extend([
             "--client2-identity", identity, "--verify-queued-grant", "--fixture-size-bytes", "262144",
         ])
+    if spec.name == NATIVE_SX2_CLOCK:
+        command.extend([
+            "--client2-identity", "stock_emule", "--verify-native-sx2-clock", "--fixture-size-bytes", "262144",
+        ])
     if spec.name == "native-download-slot-recycle":
         command.extend([
             "--client2-identity", "stock_emule",
@@ -1815,6 +1853,9 @@ def build_suite_command(
         "native-kad-tcp-check-amule": "tcp-check-amule",
         "native-kad-buddy-crypt-stock": "buddy-crypt-stock",
         "native-kad-buddy-crypt-amule": "buddy-crypt-amule",
+        "native-kad-buddy-reask-relay-stock": "buddy-reask-relay-stock",
+        "native-kad-buddy-reask-relay-amule": "buddy-reask-relay-amule",
+        "native-kad-buddy-reask-requester-stock": "buddy-reask-requester-stock",
         "native-kad-buddy-serving": "buddy-serving",
         "native-kad-target-correlation": "correlation",
         "native-kad-verify-stock-disabled": "verify-stock-disabled",
