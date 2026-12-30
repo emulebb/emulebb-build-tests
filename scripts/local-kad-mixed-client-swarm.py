@@ -28,7 +28,7 @@ from emule_test_harness.multi_client import CLIENT_IDENTITIES, resolve_mfc_oracl
 from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_nodes, rust_client, rust_ed2k  # noqa: E402
 from emule_test_harness import native_kad_nat_guest  # noqa: E402
 from emule_test_harness import native_kad_interop, native_kad_network, native_kad_promotion, native_kad_rendezvous  # noqa: E402
-from emule_test_harness import native_kad_crypt, native_kad_tcp_check  # noqa: E402
+from emule_test_harness import native_kad_crypt, native_kad_reask, native_kad_tcp_check  # noqa: E402
 from emule_test_harness import native_kad_serving  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
@@ -102,6 +102,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "stock-buddy-rotation", "stock-buddy-promotion",
         "tcp-check-stock", "tcp-check-amule",
         "buddy-crypt-stock", "buddy-crypt-amule",
+        "buddy-reask-relay-stock", "buddy-reask-relay-amule", "buddy-reask-requester-stock",
         "buddy-fallback", "stock-buddy-fallback",
         "verify-stock-disabled", "verify-stock-enabled", "verify-amule-disabled", "verify-amule-enabled",
     ))
@@ -360,6 +361,7 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
         protocol = {
             "tcp-check-stock": native_kad_tcp_check, "tcp-check-amule": native_kad_tcp_check,
             "buddy-crypt-stock": native_kad_crypt, "buddy-crypt-amule": native_kad_crypt,
+            "buddy-reask-relay-stock": native_kad_reask, "buddy-reask-relay-amule": native_kad_reask,
         }.get(args.native_firewall_case)
         if protocol:
             return protocol.observe(
@@ -382,7 +384,8 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
     stock_promotion = args.native_firewall_case == "stock-buddy-promotion"
     promotion = stock_promotion or args.native_firewall_case == "buddy-promotion"
     serving = args.native_firewall_case == "buddy-serving"
-    intermediary = fallback or promotion or serving or args.native_firewall_case == "buddy-rendezvous"
+    stock_requester = args.native_firewall_case == "buddy-reask-requester-stock"
+    intermediary = stock_requester or fallback or promotion or serving or args.native_firewall_case == "buddy-rendezvous"
     if args.native_firewall_case in {"buddy-rotation", "stock-buddy-rotation"}:
         offers = RotationOffers()
     elif args.native_firewall_case == "buddy" or recovery:
@@ -722,6 +725,11 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
                     stream=stream, profile=profile,
                 )
                 report["serving"]["requestedRuntimeWorkers"] = int(child_env["TOKIO_WORKER_THREADS"])
+            elif stock_requester:
+                report["reask"] = native_kad_reask.stock_requester(
+                    dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, process=process,
+                    stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir),
+                )
             elif fallback:
                 report["fallback"] = native_kad_promotion.observe_fallback(
                     dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,

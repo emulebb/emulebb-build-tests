@@ -79,7 +79,7 @@ def evidence(rows, captured, *, relay, reader, target, digest, held):
     return {**result, **returned, "hello": posture}
 
 
-def _reader(owned, *, dtt, args, rust_repo, exe, root, address, entry):
+def _reader(owned, *, dtt, args, rust_repo, exe, root, address, entry, enabled=True):
     indexes = []
 
     def contacts():
@@ -95,7 +95,7 @@ def _reader(owned, *, dtt, args, rust_repo, exe, root, address, entry):
         index.start()
     reader = queue.start_callback_client(
         owned, dtt=dtt, args=args, rust_repo=rust_repo, exe=exe, bind=address,
-        reporters=indexes, directory=root, enabled=True, queued=False,
+        reporters=indexes, directory=root, enabled=enabled, queued=False,
     )
     queue.address_evidence(reader.base, args.api_key, address)
     return reader, indexes

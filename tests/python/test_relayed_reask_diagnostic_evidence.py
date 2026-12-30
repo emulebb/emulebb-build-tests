@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import socket
+import struct
+from threading import Event
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from emule_test_harness import native_kad_reask as native
 from emule_test_harness import relayed_reask_diagnostic_evidence as evidence
 from emule_test_harness import relayed_reask_probe
 
@@ -200,6 +205,142 @@ def records() -> list[dict[str, Any]]:
             },
         ),
     ]
+
+
+def native_rows():
+    """Start with the same packet transcript, but derive both IDs from an asymmetric Kad record."""
+    kad_id = bytes.fromhex("c9a78563412f0debc9a78563218f0deb")
+    assert native.wire_id(kad_id, "buddy") == BUDDY_ID
+    relay = native.NativeKadPeer(HOST, 41010, BUDDY_UDP_PORT, b"")
+    source = native.NativeKadPeer(HOST, SOURCE_TCP_PORT, SOURCE_UDP_PORT, bytes(255 ^ b for b in kad_id), SOURCE_HASH)
+    reader = native.NativeKadPeer("192.0.2.1", 41011, REQUESTER_PORTS["rust"], b"")
+    entry = native.rendezvous.source_entry(source, relay, FILE_HASH, 256, stock_layout=True, crypt=0)
+    assert bytes.fromhex(entry.buddy_id) == kad_id
+    index = SimpleNamespace(bind_ip="192.0.2.2", udp_port=41234, node_id=b"I" * 16, returned=Event())
+    index.returned.set()
+    search = b"\xe4\x3b" + index.node_id + entry.target + b"\x01\x00" + entry.record
+    callback = b"\xe4\x52" + kad_id + entry.target + struct.pack("<H", reader.tcp_port)
+    held = socket.inet_aton(reader.bind_ip) + struct.pack("<H", reader.udp_port) + REQUEST_RAW[18:]
+    rows = records()
+    for row in rows:
+        row["seq"] += 2
+    rows[-1]["body"]["queueRankApplied"] = True
+    rows[:0] = [
+        {"family": "kad_udp", "event": "packet", "seq": 1, "keys": {"peer": "192.0.2.2:41234"},
+         "body": {"direction": "recv", "outcome": "accepted", "decodedHex": search.hex()}},
+        {"family": "kad_udp", "event": "packet", "seq": 2, "keys": {"peer": relay.udp},
+         "body": {"direction": "send", "outcome": "send_succeeded", "decodedHex": callback.hex()}},
+    ]
+    return rows, dict(source=source, reader=reader, relay=relay, digest=FILE_HASH, entry=entry,
+                      indexes=[index], held_payload=held)
+
+
+def test_native_reask_requires_correlated_file_relay_and_application():
+    rows, args = native_rows()
+    proof = native.evidence(rows, **args)
+    assert proof["queueRank"] == QUEUE_RANK
+    assert proof["sequences"]["applied"] == 9
+    assert proof["heldReaskHex"] == args["held_payload"].hex()
+
+
+@pytest.mark.parametrize("fault", ["publication", "index", "kad", "wrong-order", "other-id", "endpoint",
+                                   "zero-file", "trailing", "ack", "unapplied", "late"])
+def test_native_reask_rejects_partial_or_unrelated_evidence(fault):
+    rows, args = native_rows()
+    if fault == "publication":
+        rows[0]["body"]["decodedHex"] += "00"
+    elif fault == "index":
+        args["indexes"][0].returned.clear()
+    elif fault == "kad":
+        body = rows[1]["body"]
+        body["decodedHex"] = "e452" + BUDDY_ID.hex() + body["decodedHex"][36:]
+    elif fault in {"wrong-order", "other-id"}:
+        prefix = bytes.fromhex(args["entry"].buddy_id) if fault == "wrong-order" else b"X" * 16
+        rows[5]["body"]["rawHex"] = (b"\xc5\x94" + prefix + REQUEST_RAW[18:]).hex()
+    elif fault == "endpoint":
+        args["held_payload"] = bytes(6) + REQUEST_RAW[18:]
+    elif fault == "zero-file":
+        args["held_payload"] = args["held_payload"][:6] + bytes(16) + REQUEST_RAW[34:]
+    elif fault == "trailing":
+        args["held_payload"] += b"\0"
+    elif fault == "ack":
+        rows[-2]["keys"]["peer"] = args["relay"].udp
+    elif fault == "unapplied":
+        rows[-1]["body"]["queueRankApplied"] = False
+    elif fault == "late":
+        rows[0]["seq"] = 10
+    with pytest.raises(ValueError):
+        native.evidence(rows, **args)
+
+
+def test_stock_callback_hello_advertises_the_same_udp_identity():
+    _, args = native_rows()
+    source = args["source"]
+    frame = native.ed2k_wire.decode_frame_bytes(native.source_hello(source), peer_protocol=True)
+    data = frame.payload
+    assert frame.opcode == native.ed2k_wire.OP_HELLO
+    assert data[:23] == b"\x10" + SOURCE_HASH + struct.pack("<IH", 1, SOURCE_TCP_PORT)
+    assert data[-6:] == bytes(6)
+    count = int.from_bytes(data[23:27], "little")
+    tags = {k: v for k, v, _ in native.ed2k_wire.decode_tag_sequence(data[27:-6], count)}
+    assert tags == {1: native.NICK, 0xF9: SOURCE_UDP_PORT * 65537, 0xFA: 4 << 24}
+
+
+def relay_rows():
+    _, args = native_rows()
+    source, reader, entry = args["source"], args["reader"], args["entry"]
+    relay = native.NativeKadPeer(HOST, 41010, BUDDY_UDP_PORT, b"", b"C" * 16)
+    held = f"{HOST}:50123"
+    negative = ("192.0.2.3:41000", b"\xc5\x94" + b"X" * 16 + REQUEST_RAW[18:])
+    buddy = bytes.fromhex(entry.buddy_id)
+    offer = native.wire.encode_find_buddy_request(buddy_id=buddy, client_hash=SOURCE_HASH, tcp_port=SOURCE_TCP_PORT)
+    reply = b"\xe4\x5a" + buddy + native.wire_id(relay.user_hash, "relay") + struct.pack("<H", relay.tcp_port)
+    request, callback = native.callback(reader, buddy, FILE_HASH)
+    rows = []
+
+    def packet(family, peer, name, direction, outcome, **fields):
+        rows.append({"event": "packet", "seq": len(rows) + 1, "keys": {"peer": peer}, "family": family,
+                     "body": dict(opcodeName=name, direction=direction, outcome=outcome, **fields)})
+
+    packet("kad_udp", source.udp, "KADEMLIA_FINDBUDDY_REQ", "recv", "accepted", decodedHex=offer.hex())
+    packet("kad_udp", source.udp, "KADEMLIA_FINDBUDDY_RES", "send", "send_succeeded", decodedHex=reply.hex())
+    packet("ed2k_tcp", held, "OP_HELLO", "recv", "accepted", payloadHex=native.source_hello(source)[6:].hex())
+    packet("kad_udp", reader.udp, "KADEMLIA_CALLBACK_REQ", "recv", "accepted", decodedHex=request.hex())
+    packet("ed2k_tcp", held, "OP_CALLBACK", "send", "send_succeeded", payloadHex=callback.hex())
+    packet("ed2k_client_udp", negative[0], "OP_REASKCALLBACKUDP", "recv", "dropped",
+           note="buddy_not_registered", rawHex=negative[1].hex(), obfuscated=False)
+    packet("ed2k_client_udp", reader.udp, "OP_REASKCALLBACKUDP", "recv", "accepted",
+           note="buddy_relayed", rawHex=REQUEST_RAW.hex(), obfuscated=False)
+    packet("ed2k_tcp", held, "OP_REASKCALLBACKTCP", "send", "send_succeeded", payloadHex=args["held_payload"].hex())
+    return rows, dict(source=source, reader=reader, relay=relay, digest=FILE_HASH, held=held,
+                      entry=entry, payload=args["held_payload"], negative=negative)
+
+
+def test_stock_requester_binds_the_registered_session_to_both_relays():
+    rows, args = relay_rows()
+    proof = native.relay_events(rows, **args)
+    assert proof["association"]["reply"] == 2
+    assert proof["events"]["unrelated"] == 6
+    assert proof["events"]["relayed"] == 8
+
+
+@pytest.mark.parametrize("fault", ["missing", "route", "unrelated", "prefix", "repeat", "bytes"])
+def test_stock_requester_rejects_mismatched_or_partial_routes(fault):
+    rows, args = relay_rows()
+    if fault == "missing":
+        del rows[0]
+    elif fault == "route":
+        rows[-1]["keys"]["peer"] = "192.0.2.4:50123"
+    elif fault == "unrelated":
+        rows[-3]["body"]["outcome"] = "accepted"
+    elif fault == "prefix":
+        rows[-2]["body"]["rawHex"] = args["negative"][1].hex()
+    elif fault == "repeat":
+        rows.append(rows[-1])
+    elif fault == "bytes":
+        rows[-1]["body"]["payloadHex"] += "00"
+    with pytest.raises(ValueError):
+        native.relay_events(rows, **args)
 
 
 def passing_report(
