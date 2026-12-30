@@ -12,7 +12,7 @@ from datetime import datetime
 
 from . import (
     amule_client, converged_live_wire, diagnostic_logs, ed2k_wire as wire, kad_nodes, native_direct_callback as queue,
-    native_kad_network, native_kad_rendezvous as relay_case, native_kad_rotation,
+    native_kad_network, native_kad_reask, native_kad_rendezvous as relay_case, native_kad_rotation,
     native_slot_recycle as slots, rust_local_ed2k as rest,
 )
 from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
@@ -21,7 +21,7 @@ from .scripted_actions import _md4_digest
 
 
 def witnessed_relay(
-    requester_rows, relay_rows, *, target, relay, requester, source_hash: bytes, stock: bool,
+    requester_rows, relay_rows, *, target, relay, requester, source_hash: bytes, stock: bool, active, promotion=False,
 ) -> tuple[int, dict]:
     """Bind a single extended 0x52 to a previously admitted 0x99 socket."""
 
@@ -68,14 +68,46 @@ def witnessed_relay(
     offer = relay_case.attachment_proof(relay_rows, target=target, relay=relay, before=held, stock=stock)
     if not held < received["seq"] < written["seq"]:
         raise ValueError("The relay did not forward on the original held connection")
-    return request["seq"], {
+    proof = {
         "offer": offer, "hello": held, "received": received["seq"], "written": written["seq"],
     }
+    # Only promotion has an independent LowID download that can reask before the slot opens.
+    udp, tcp = "OP_REASKCALLBACKUDP", "OP_REASKCALLBACKTCP"
+    sends = [row for row in requester_rows if row["body"].get("opcodeName") == udp
+             and row["body"].get("direction") == "send"]
+    if sends or packets(relay_rows, udp, "recv") or packets(relay_rows, tcp, "send"):
+        if not promotion or len(sends) != 2:
+            raise ValueError("Unexpected or incomplete Buddy reask")
+        incoming = single(relay_rows, udp, "recv", requester.udp)
+        forwarded = single(relay_rows, tcp, "send", endpoint)
+        if (incoming["family"] != "ed2k_client_udp" or incoming["body"].get("note") != "buddy_relayed"
+                or forwarded["family"] != "ed2k_tcp" or forwarded["body"].get("payloadHexTruncated") is not False
+                or not held < incoming["seq"] < forwarded["seq"] < received["seq"]):
+            raise ValueError("Reask did not use the held Buddy before promotion")
+        expected = native_kad_reask.expected_request(
+            requester, published, source_hash, bytes.fromhex(forwarded["body"]["payloadHex"]),
+        )
+        sent = queue.originated_udp(
+            sends, captured=[bytes.fromhex(incoming["body"]["rawHex"])], endpoint=relay.udp,
+            expected=expected, mode="plaintext", buddy=True,
+        )
+        if sent["sent"] >= request["seq"]:
+            raise ValueError("Late promotion reask")
+        proof["reask"] = {"received": incoming["seq"], "written": forwarded["seq"], "sent": sent["sent"]}
+    check_owner(active, reasks=int("reask" in proof))
+    return request["seq"], proof
+
+
+def check_owner(active, *, reasks: int):
+    """The serving registry counts both file reasks and callbacks as completed writes."""
+    expected = {"admitted": 1, "callbacks": 1, "reasks": reasks, "written": 1 + reasks}
+    if not active or any(type(active.get(k)) is not int or active[k] != v for k, v in expected.items()):
+        raise ValueError("Stale or conflicting callback owner or unaccounted relay write")
 
 
 def witnessed_promotion(
     uploader_rows, relay_rows, *, target, relay, uploader, evidence, upload_hash: bytes, source_hash: bytes,
-    stock: bool = False,
+    active, stock: bool = False,
 ) -> dict:
     """Compare exact packets across daemons. Sequence numbers are local to each process."""
     if source_hash == upload_hash or not evidence["detached"] or evidence["rank"] != 1:
@@ -84,8 +116,8 @@ def witnessed_promotion(
            and row["body"].get("opcodeName") == "OP_DIRECTCALLBACKREQ" for row in uploader_rows):
         raise ValueError("Unexpected direct callback in a Buddy-only promotion")
     request, held = witnessed_relay(
-        uploader_rows, relay_rows, target=target, relay=relay, requester=uploader,
-        source_hash=source_hash, stock=stock,
+        uploader_rows, relay_rows, target=target, relay=relay, requester=uploader, promotion=True,
+        source_hash=source_hash, stock=stock, active=active,
     )
     if not evidence["rankSequence"] <= evidence["beforeRelease"] < request:
         raise ValueError("The callback did not follow the rank and original socket retirement")
@@ -208,8 +240,6 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_se
         elif not relay_case.low_id_status(waiter.command(key, "status")):
             raise ValueError("The native waiter lost its LowID posture")
         report["active"] = relay_case.serving(base, key, 1)
-        if not report["active"] or report["active"]["written"] != 1 or report["active"]["admitted"] != 1:
-            raise ValueError("Stale or conflicting callback owner")
         rest.request_json(client.base, "POST", "/api/v1/app/shutdown", key, {"confirmShutdown": True})
         if client.process.wait(timeout=60) != 0:
             raise RuntimeError("Unclean uploader shutdown")
@@ -220,7 +250,8 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_se
         )
         report["proof"] = witnessed_promotion(
             local, relay_rows, target=target, relay=relay, uploader=uploader,
-            evidence=evidence, upload_hash=bytes.fromhex(upload_hash), source_hash=digest, stock=stock_seed is not None,
+            evidence=evidence, active=report["active"], upload_hash=bytes.fromhex(upload_hash),
+            source_hash=digest, stock=stock_seed is not None,
         )
         report.update(bytes=delivery["size"], sha256=delivery["sha256"])
     report["released"] = rest.wait_for(
@@ -283,7 +314,7 @@ def qualified_pair(logs, job_id, direct_indexes, buddy_indexes):
 
 
 def witnessed_fallback(
-    rows, relay_rows, *, target, relay, reader, silent, captured, source_hash, stock=False,
+    rows, relay_rows, *, target, relay, reader, silent, captured, source_hash, active, stock=False,
 ) -> dict:
     """Bind each independent offer to its own transport, deadline and return identity."""
     if silent.user_hash != target.user_hash or silent.udp == target.udp:
@@ -296,7 +327,7 @@ def witnessed_fallback(
     )
     request, held = witnessed_relay(
         rows, relay_rows, target=target, relay=relay, requester=reader,
-        source_hash=source_hash, stock=stock,
+        source_hash=source_hash, stock=stock, active=active,
     )
     sent = [
         row for row in rows if row["event"] == "packet" and row["body"].get("direction") == "send"
@@ -464,8 +495,6 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         elif not relay_case.low_id_status(waiter.command(key, "status")):
             raise ValueError("The aMule target lost its LowID assignment")
         report["active"] = relay_case.serving(base, key, 1)
-        if not report["active"] or report["active"]["written"] != 1 or report["active"]["admitted"] != 1:
-            raise ValueError("Expected exactly one relay write to the served target")
         rest.request_json(client.base, "POST", "/api/v1/app/shutdown", key, {"confirmShutdown": True})
         if client.process.wait(timeout=60) != 0:
             raise RuntimeError("Unclean fallback reader shutdown")
@@ -483,7 +512,7 @@ def observe_fallback(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe,
         )
         report["proof"] = witnessed_fallback(
             local, relay_rows, target=target, relay=relay, reader=client.peer, silent=silent,
-            captured=frames, source_hash=digest, stock=stock_seed is not None,
+            captured=frames, source_hash=digest, active=report["active"], stock=stock_seed is not None,
         )
     report["released"] = rest.wait_for(
         lambda: relay_case.serving(base, key, 0), timeout_seconds=20,

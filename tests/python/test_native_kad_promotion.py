@@ -14,6 +14,7 @@ TARGET = NativeKadPeer("198.51.100.8", 5838, 6838, bytes(range(16)), b"T" * 16)
 RELAY = NativeKadPeer("198.51.100.9", 5839, 6839, b"", b"R" * 16)
 UPLOADER = NativeKadPeer("198.51.100.10", 5840, 6840, b"", b"U" * 16)
 SOURCE, UPLOAD = bytes(range(20, 36)), bytes(range(40, 56))
+ACTIVE = {"admitted": 1, "callbacks": 1, "reasks": 0, "written": 1}
 
 
 def test_only_the_same_jobs_subsequent_admission_retires_the_lookup(tmp_path):
@@ -134,12 +135,63 @@ def test_stock_buddy_requires_the_file_on_a_live_server_connection(monkeypatch, 
             assert serving == [1]
 
 
+def test_promotion_counts_only_an_independent_file_reask_on_the_held_socket():
+    client, relay = traces()
+    active = dict(ACTIVE, reasks=1, written=2)
+
+    def check(rows, held, status=active):
+        return proof.witnessed_promotion(
+            rows, held, target=TARGET, relay=RELAY, uploader=UPLOADER, active=status,
+            evidence={"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12},
+            upload_hash=UPLOAD, source_hash=SOURCE,
+        )
+
+    with pytest.raises(ValueError, match="unaccounted"):
+        check(client, relay)
+    for key in ACTIVE:
+        with pytest.raises(ValueError, match="unaccounted"):
+            check(client, relay, {k: v for k, v in ACTIVE.items() if k != key})
+    tail = SOURCE + bytes(4)
+    raw = b"\xc5\x94" + bytes(x ^ 255 for x in TARGET.node_id) + tail
+    attempt = frame(8, "OP_REASKCALLBACKUDP", "send", RELAY.udp, raw[2:])
+    attempt["family"] = "ed2k_client_udp"
+    attempt["keys"].update(protocolMarker=0xc5, opcode=0x94, sendAttemptId=1)
+    attempt["body"].update(
+        role="buddy_relay_request", phase="buddy_relay_request", sendAttemptId=1, outcome="attempted",
+        payloadHexTruncated=False, payloadLen=len(raw) - 2, rawHex=raw.hex(), rawLen=len(raw),
+        transportMode="plaintext", obfuscated=False,
+    )
+    outcome = dict(deepcopy(attempt), event="send_outcome", seq=9)
+    outcome["body"].update(outcome="send_succeeded", deliveryKnown=True)
+    received = frame(54, "OP_REASKCALLBACKUDP", "recv", UPLOADER.udp, raw[2:])
+    received["family"] = "ed2k_client_udp"
+    received["body"].update(rawHex=raw.hex(), note="buddy_relayed")
+    payload = socket.inet_aton(UPLOADER.bind_ip) + struct.pack("<H", UPLOADER.udp_port) + tail
+    written = frame(55, "OP_REASKCALLBACKTCP", "send", relay[-1]["keys"]["peer"], payload)
+    written["body"]["payloadHexTruncated"] = False
+    relay[-2]["seq"], relay[-1]["seq"] = 56, 57
+    client[:0] = [attempt, outcome]
+    relay[3:3] = [received, written]
+    assert check(client, relay)["relay"]["reask"] == {"received": 54, "written": 55, "sent": 9}
+    for status in (ACTIVE, dict(active, admitted=2), dict(active, callbacks=2), dict(active, written=3)):
+        with pytest.raises(ValueError, match="unaccounted"):
+            check(client, relay, status)
+    for change in ({"seq": 56}, {"keys": {"peer": TARGET.tcp}},
+                   {"body": dict(written["body"], payloadHex=(payload[:6] + UPLOAD + bytes(4)).hex())}):
+        with pytest.raises(ValueError):
+            check(client, relay[:4] + [dict(written, **change)] + relay[5:])
+    with pytest.raises(ValueError):
+        check(client[1:], relay)
+    with pytest.raises(ValueError):
+        check(client, relay + [written])
+
+
 def test_promotion_distinguishes_classic_and_extended_findbuddy():
     def check(client, relay, stock):
         return proof.witnessed_promotion(
             client, relay, target=TARGET, relay=RELAY, uploader=UPLOADER,
             evidence={"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12},
-            upload_hash=UPLOAD, source_hash=SOURCE, stock=stock,
+            upload_hash=UPLOAD, source_hash=SOURCE, active=ACTIVE, stock=stock,
         )
 
     client, relay = traces()
@@ -276,10 +328,12 @@ def test_fallback_requires_serial_routes_exact_hash_and_native_first_return(monk
     def check(rows, *, silent=old, stock=False, held=relay):
         return proof.witnessed_fallback(
             rows, held, target=TARGET, relay=RELAY, reader=UPLOADER, silent=silent,
-            captured=[b""], source_hash=SOURCE, stock=stock,
+            captured=[b""], source_hash=SOURCE, active=ACTIVE, stock=stock,
         )
 
     result = check(valid)
+    with pytest.raises(ValueError, match="reask"):
+        check(valid, held=[*relay, frame(56, "OP_REASKCALLBACKTCP", "send", relay[-1]["keys"]["peer"], b"")])
     assert result["waitSeconds"] == 45
     assert result["requestedParts"] == 17 and result["tcpObfuscated"] is True
     stock_link = deepcopy(relay)
@@ -320,7 +374,7 @@ def test_promotion_requires_a_single_bound_round_trip_and_a_grant_before_parts()
         evidence = {"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12, **changes}
         return proof.witnessed_promotion(
             client, relay, target=TARGET, relay=RELAY, uploader=UPLOADER, evidence=evidence,
-            upload_hash=UPLOAD, source_hash=SOURCE,
+            upload_hash=UPLOAD, source_hash=SOURCE, active=ACTIVE,
         )
 
     client, relay = traces()
