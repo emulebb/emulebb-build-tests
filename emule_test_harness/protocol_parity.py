@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from emule_test_harness.kad_opcodes import KAD_OPCODE_NAMES
+
 CATALOG_SCHEMA = "emulebb-build-tests.protocol-parity-catalog"
 NORMALIZED_EVIDENCE_SCHEMA = "emulebb-build-tests.protocol-normalized-evidence"
 CATALOG_EVIDENCE_LAYERS = (
@@ -231,35 +233,7 @@ REQUIRED_STOCK_COVERAGE_IDS = frozenset(
     }
 )
 
-KAD_OPCODE_NAME_BY_HEX = {
-    "0x01": "KADEMLIA2_BOOTSTRAP_REQ",
-    "0x09": "KADEMLIA2_BOOTSTRAP_RES",
-    "0x11": "KADEMLIA2_HELLO_REQ",
-    "0x19": "KADEMLIA2_HELLO_RES",
-    "0x20": "KADEMLIA2_HELLO_RES_ACK",
-    "0x21": "KADEMLIA2_REQ",
-    "0x29": "KADEMLIA2_RES",
-    "0x33": "KADEMLIA2_SEARCH_KEY_REQ",
-    "0x34": "KADEMLIA2_SEARCH_SOURCE_REQ",
-    "0x35": "KADEMLIA2_SEARCH_NOTES_REQ",
-    "0x3B": "KADEMLIA2_SEARCH_RES",
-    "0x43": "KADEMLIA2_PUBLISH_KEY_REQ",
-    "0x44": "KADEMLIA2_PUBLISH_SOURCE_REQ",
-    "0x45": "KADEMLIA2_PUBLISH_NOTES_REQ",
-    "0x4B": "KADEMLIA2_PUBLISH_RES",
-    "0x4C": "KADEMLIA2_PUBLISH_RES_ACK",
-    "0x50": "KADEMLIA_FIREWALLED_REQ",
-    "0x53": "KADEMLIA2_FIREWALLED2_REQ",
-    "0x58": "KADEMLIA2_FIREWALLED_RES",
-    "0x59": "KADEMLIA2_FIREWALLED_ACK_RES",
-    "0x60": "KADEMLIA2_FIREWALLUDP",
-    "0x61": "KADEMLIA2_FIREWALLUDP",
-    "0x62": "KADEMLIA_FINDBUDDY_REQ",
-    "0x63": "KADEMLIA_FINDBUDDY_RES",
-    "0x64": "KADEMLIA_CALLBACK_REQ",
-    "0x65": "KADEMLIA2_PING",
-    "0x66": "KADEMLIA2_PONG",
-}
+KAD_OPCODE_NAME_BY_HEX = {f"0x{opcode:02X}": name for opcode, name in KAD_OPCODE_NAMES.items()}
 
 
 @dataclass(frozen=True)
@@ -311,7 +285,11 @@ def normalize_udp_records(records: Iterable[dict[str, Any]], *, scenario_id: str
         direction = _clean_token(record.get("direction") or "-")
         family = _clean_token(record.get("family") or "udp")
         opcode = _normalize_opcode(record.get("opcode"))
-        opcode_name = _clean_token(record.get("opcode_name") or KAD_OPCODE_NAME_BY_HEX.get(opcode, "UNKNOWN"))
+        # UDP opcode numbers overlap across Kad, eD2K clients and eD2K servers.
+        name = record.get("opcode_name") or record.get("opcodeName")
+        if not name and family.lower() in {"kad", "kad2", "kad_udp", "kademlia"}:
+            name = KAD_OPCODE_NAME_BY_HEX.get(opcode)
+        opcode_name = _clean_token(name or "UNKNOWN")
         transport_mode = _clean_token(record.get("transport_mode") or _infer_udp_transport_mode(record))
         digest_source = _first_hex_value(record, ("decoded_hex", "wire_hex"))
         normalized.append(
