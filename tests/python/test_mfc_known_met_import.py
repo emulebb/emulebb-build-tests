@@ -273,6 +273,8 @@ def test_seed_shared_directory_roots_persists_startup_roots(tmp_path: Path) -> N
 
     with sqlite3.connect(db_path) as conn:
         first_id = conn.execute("SELECT id FROM shared_directory_roots").fetchone()[0]
+        origins = "SELECT root_id,origin,monitor_owned,shareable,accessible FROM shared_directory_root_origins"
+        assert conn.execute(origins).fetchall() == [(first_id, "explicit", 0, 1, 0)]
     rust_metadata.seed_shared_directory_roots(db_path, [{"path": str(root)}])
     with sqlite3.connect(db_path) as conn:
         retired = conn.execute(
@@ -286,6 +288,8 @@ def test_seed_shared_directory_roots_persists_startup_roots(tmp_path: Path) -> N
     assert isinstance(retired[3], int) and retired[3] > 0
     assert len(active) == 1 and active[0][0] > first_id
     assert active[0][1:] == (0, 0)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(origins).fetchall() == [(active[0][0], "explicit", 0, 1, 1)]
 
 
 def test_import_known_met_seeds_all_duplicate_paths(tmp_path: Path) -> None:

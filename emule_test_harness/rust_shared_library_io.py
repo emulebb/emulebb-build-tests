@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cache
@@ -2231,6 +2232,14 @@ def stop_daemon(
         return {"method": "forcedFallback", "exitCode": process.returncode}
 
 
+def _require_private_lan_ip(address: str) -> None:
+    ip = ipaddress.IPv4Address(address)
+    if not ip.is_loopback and not any(ip in ipaddress.IPv4Network(cidr) for cidr in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    )):
+        raise ValueError("LAN startup requires a private or loopback IPv4 address")
+
+
 def _configure_lan_startup_profile(
     *,
     paths: HarnessPaths,
@@ -2238,12 +2247,20 @@ def _configure_lan_startup_profile(
     spec,
     peer_spec,
     lan_bind_addr: str,
+    p2p_bind_ip: str,
+    witnesses: frozenset[str],
     server_endpoint: str,
     initial_reload: bool,
     shared_root: Path | None,
 ) -> dict[str, object]:
-    """Create one isolated Rust profile whose discovery is restricted to this LAN pair."""
+    """Create one isolated Rust profile whose discovery is restricted to the owned LAN peers."""
 
+    _require_private_lan_ip(lan_bind_addr)
+    _require_private_lan_ip(p2p_bind_ip)
+    _require_private_lan_ip(server_endpoint.rpartition(":")[0])
+    for endpoint in witnesses:
+        _require_private_lan_ip(endpoint.rpartition(":")[0])
+    peer = kad_nodes.BootstrapContact(p2p_bind_ip, peer_spec.udp_port, peer_spec.tcp_port)
     rust_client.write_rust_profile(
         profile_dir,
         rust_repo=paths.rust_repo,
@@ -2251,13 +2268,15 @@ def _configure_lan_startup_profile(
         rest_port=spec.rest_port,
         api_key=API_KEY,
         server_endpoint=server_endpoint,
-        local_kad_seed=kad_nodes.BootstrapContact(lan_bind_addr, peer_spec.udp_port, peer_spec.tcp_port),
+        local_kad_seed=peer,
         local_only_discovery=True,
         replace_servers=True,
         settings={
             'storage.incomingDirectory': str(profile_dir / 'incoming'),
             'network.autoConnect': True,
-            'network.p2p.bindIp': lan_bind_addr,
+            'network.p2p.bindIp': p2p_bind_ip,
+            'network.nickname': spec.nick,
+            'network.ed2kEnabled': True,
             'network.p2p.tcpPort': spec.tcp_port,
             'network.p2p.udpPort': spec.udp_port,
             'network.kadEnabled': True,
@@ -2268,10 +2287,9 @@ def _configure_lan_startup_profile(
         },
     )
     metadata_path = profile_dir / rust_metadata.RUST_PROFILE_METADATA_FILE
-    rust_metadata.edit_app_settings(
-        paths.rust_repo, metadata_path,
-        {"network.autoConnect": True, "network.ed2kEnabled": True, "network.kadEnabled": True},
-    )
+    # WHY: The regular daemon needs ten distinct routing IPs. Keep the real
+    # opposite client first for publication and supplement it with owned peers.
+    rust_metadata.replace_kad_bootstrap_endpoints(metadata_path, [peer.endpoint, *sorted(witnesses)])
     if shared_root is not None:
         rust_metadata.seed_shared_directory_roots(
             metadata_path,
@@ -2692,6 +2710,7 @@ def run_lan_startup_campaign(
     assert_ssd_target(target_disk_row, allow_non_ssd=args.allow_non_ssd)
 
     lan_bind_addr = _lan_transfer_harness().rest_smoke.require_lan_bind_addr(args.lan_bind_addr)
+    _require_private_lan_ip(lan_bind_addr)
     ports = _lan_transfer_harness().choose_distinct_ports(lan_bind_addr)
     seed_spec = _lan_kad_harness().KadClientSpec(
         index=1,
@@ -2715,7 +2734,7 @@ def run_lan_startup_campaign(
         raise RuntimeError("generated LAN startup run directory already exists")
     storage.make_directories(run_root)
     report_path = paths.reports_root / f"rust-shared-library-lan-startup-{run_id}.json"
-    server_endpoint = f"{lan_bind_addr}:{ports['ed2k_tcp']}"
+    owned = ExitStack()
     report: dict[str, object] = {
         "schema": LAN_STARTUP_REPORT_SCHEMA,
         "status": "running",
@@ -2731,7 +2750,6 @@ def run_lan_startup_campaign(
         },
         "network": {
             "bindAddress": lan_bind_addr,
-            "serverEndpoint": server_endpoint,
             "ports": ports,
             "publicDiscoveryEnabled": False,
         },
@@ -2752,28 +2770,6 @@ def run_lan_startup_campaign(
     target_client: RestClient | None = None
     started = time.monotonic()
     try:
-        report["profiles"] = {
-            "seed": _configure_lan_startup_profile(
-                paths=paths,
-                profile_dir=seed_profile,
-                spec=seed_spec,
-                peer_spec=target_spec,
-                lan_bind_addr=lan_bind_addr,
-                server_endpoint=server_endpoint,
-                initial_reload=False,
-                shared_root=None,
-            ),
-            "target": _configure_lan_startup_profile(
-                paths=paths,
-                profile_dir=target_profile,
-                spec=target_spec,
-                peer_spec=seed_spec,
-                lan_bind_addr=lan_bind_addr,
-                server_endpoint=server_endpoint,
-                initial_reload=True,
-                shared_root=paths.fixture_root,
-            ),
-        }
         server_repo = Path(args.ed2k_server_repo).resolve() if args.ed2k_server_repo else None
         if server_repo is not None and not (server_repo / "Cargo.toml").is_file():
             raise RuntimeError(f"Rust ed2k-server repo is missing Cargo.toml: {server_repo}")
@@ -2794,6 +2790,45 @@ def run_lan_startup_campaign(
             "build": server.build,
         }
 
+        # Windows runs the managed server in WSL. The REST listener address
+        # need not be the address used to reach that server.
+        _require_private_lan_ip(server.ed2k_host)
+        server_endpoint = launched_server_endpoint(server)
+        p2p_bind_ip = launched_client_bind_address(server)
+        _require_private_lan_ip(p2p_bind_ip)
+        swarm = load_script_module(
+            "shared_library_kad_witnesses", "emulebb-rust-emulebb-cross-client.py"
+        )
+        _, witnesses = swarm.start_local_kad_witnesses(owned, {p2p_bind_ip})
+        report["network"].update(
+            serverEndpoint=server_endpoint, p2pBindIp=p2p_bind_ip, kadWitnessCount=len(witnesses)
+        )
+        report["profiles"] = {
+            "seed": _configure_lan_startup_profile(
+                paths=paths,
+                profile_dir=seed_profile,
+                spec=seed_spec,
+                peer_spec=target_spec,
+                lan_bind_addr=lan_bind_addr,
+                p2p_bind_ip=p2p_bind_ip,
+                witnesses=witnesses,
+                server_endpoint=server_endpoint,
+                initial_reload=False,
+                shared_root=None,
+            ),
+            "target": _configure_lan_startup_profile(
+                paths=paths,
+                profile_dir=target_profile,
+                spec=target_spec,
+                peer_spec=seed_spec,
+                lan_bind_addr=lan_bind_addr,
+                p2p_bind_ip=p2p_bind_ip,
+                witnesses=witnesses,
+                server_endpoint=server_endpoint,
+                initial_reload=True,
+                shared_root=paths.fixture_root,
+            ),
+        }
         seed_log = run_root / "seed.log"
         seed_process = rust_client.start_rust_client_executable(
             paths.staged_executable, seed_profile, seed_log
@@ -2825,14 +2860,14 @@ def run_lan_startup_campaign(
             "POST",
             "/api/v1/kad/operations/bootstrap",
             API_KEY,
-            {"address": lan_bind_addr, "port": seed_spec.udp_port},
+            {"address": p2p_bind_ip, "port": seed_spec.udp_port},
         )
         rust_local_ed2k.request_json(
             seed_base_url,
             "POST",
             "/api/v1/kad/operations/bootstrap",
             API_KEY,
-            {"address": lan_bind_addr, "port": target_spec.udp_port},
+            {"address": p2p_bind_ip, "port": target_spec.udp_port},
         )
 
         deadline = started + args.timeout_seconds
@@ -2889,7 +2924,7 @@ def run_lan_startup_campaign(
                     seconds=observe_seconds, seed=sample_seed, root=paths.fixture_root,
                     target_db=target_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
                     seed_db=seed_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
-                    address=lan_bind_addr, target_spec=target_spec, seed_spec=seed_spec,
+                    address=p2p_bind_ip, target_spec=target_spec, seed_spec=seed_spec,
                     launched=target_launched, report=witness,
                     fetch_diagnostics=fetch_diagnostics, checkpoint=checkpoint,
                 )
@@ -2904,11 +2939,12 @@ def run_lan_startup_campaign(
         report["error"] = {"type": type(exc).__name__, "message": str(exc)}
         raise
     finally:
-        report["shutdown"] = {
-            "target": stop_daemon(target_process, target_client),
-            "seed": stop_daemon(seed_process, seed_client),
-        }
-        ed2k_harness.stop_process(server_process)
+        with owned:
+            owned.callback(ed2k_harness.stop_process, server_process)
+            report["shutdown"] = {
+                "target": stop_daemon(target_process, target_client),
+                "seed": stop_daemon(seed_process, seed_client),
+            }
         report["finishedAtUtc"] = utc_now()
         write_json(report_path, report)
     return report_path, report

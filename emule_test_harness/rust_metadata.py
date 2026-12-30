@@ -793,6 +793,10 @@ def seed_shared_directory_roots(db_path: Path, roots: list[dict[str, Any]]) -> N
         # WHY: root IDs identify a resource lifetime. Replacing a fixture retires
         # its previous roots; reusing the same path must allocate a fresh ID.
         conn.execute(
+            "DELETE FROM shared_directory_root_origins WHERE root_id IN "
+            "(SELECT id FROM shared_directory_roots WHERE deleted_at_s IS NULL)"
+        )
+        conn.execute(
             "UPDATE shared_directory_roots SET monitor_owned=0, shareable=0, "
             "accessible=0, enabled=0, deleted_at_s=? WHERE deleted_at_s IS NULL",
             (now,),
@@ -818,6 +822,13 @@ def seed_shared_directory_roots(db_path: Path, roots: list[dict[str, Any]]) -> N
                     now,
                 ),
             )
+        # Startup rebuilds the active configuration from origins. A root without
+        # an origin disappears before its first scan.
+        conn.execute(
+            "INSERT INTO shared_directory_root_origins(root_id,origin,monitor_owned,shareable,accessible) "
+            "SELECT id,'explicit',monitor_owned,shareable,accessible FROM shared_directory_roots "
+            "WHERE deleted_at_s IS NULL"
+        )
         conn.commit()
 
 
