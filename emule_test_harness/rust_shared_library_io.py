@@ -926,10 +926,26 @@ def reload_log_offsets(profile_dir: Path) -> dict[Path, int]:
     return {path: path.stat().st_size for path in (profile_dir / "logs").glob("emulebb-rust*.jsonl")}
 
 
+def reload_execution(data: dict[str, object]) -> dict[str, object]:
+    """Read the decision from this completion only. Legacy logs have no decision."""
+    flags = ("catalogReused", "inventoryStaged")
+    counters = ("stagedPayloadBytes", "inventoryPageRows", "inventoryPageBytes",
+                "rootCommitMillis", "catalogPublishMillis")
+    if not any(key in data for key in flags + counters):
+        return {}
+    if (any(type(data.get(key)) is not bool for key in flags)
+            or any(type(data.get(key)) is not int or not 0 <= data[key] < 2 ** 64 for key in counters)
+            or not data["inventoryPageRows"] or not data["inventoryPageBytes"]
+            or (not data["inventoryStaged"] and data["stagedPayloadBytes"] != 0)
+            or (data["inventoryStaged"] and data["scannedCount"] and not data["stagedPayloadBytes"])):
+        raise RuntimeError("reload completion log has invalid execution evidence")
+    return {key: data[key] for key in flags + counters}
+
+
 def completed_reload_from_logs(
     profile_dir: Path, offsets: dict[Path, int], expected_scanned: int,
 ) -> dict[str, object] | None:
-    """Stream the first current completion, retaining only numeric counters."""
+    """Stream the first current completion, retaining only validated fields."""
     fields = [field for field in PROGRESS_FIELDS if field not in {
         "phase", "running", "pending", "readRateBytesPerSec",
     }]
@@ -940,7 +956,10 @@ def completed_reload_from_logs(
         if any(type(data.get(field)) is not int or data[field] < 0 for field in fields):
             raise RuntimeError("reload completion log has invalid counters")
         if data["scannedCount"] == expected_scanned:
-            return {field: data[field] for field in fields} | {"phase": "idle"}
+            result = {field: data[field] for field in fields} | {"phase": "idle"}
+            if execution := reload_execution(data):
+                result["reloadExecution"] = execution
+            return result
     return None
 
 
@@ -3415,6 +3434,67 @@ def phase_acceptance(
     return {"ok": all(checks.values()), "checks": checks}
 
 
+@dataclass
+class WarmReloadProbe:
+    """Bound foreground traffic to one page per active phase of the extra reload."""
+
+    client: RestClient
+    sampler: ProcessSampler
+    reads: dict[str, dict] = field(default_factory=dict)
+
+    @staticmethod
+    def active_phase(progress: dict[str, object]) -> str | None:
+        phase = progress.get("phase")
+        if (progress.get("running") is True and progress.get("pending") is False
+                and phase in ("scanning", "planning", "hashing", "rebuilding")):
+            return phase
+        return None
+
+    def __call__(self, progress: dict[str, object]) -> None:
+        phase = self.active_phase(progress)
+        if phase is None or phase in self.reads:
+            return
+        self.sampler.maybe_sample(force=True)
+        started = time.monotonic()
+        shared = self.client.request(
+            "GET", LIBRARY_FILES_PROBE_PATH, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
+        )
+        elapsed = time.monotonic() - started
+        after = compact_progress(self.client.request(
+            "GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
+        ))
+        self.sampler.maybe_sample(force=True)
+        if type(shared["meta"]["total"]) is not int:
+            raise RuntimeError("invalid foreground share count")
+        self.reads[phase] = {
+            "elapsedSeconds": round(elapsed, 6),
+            "sharedFilesTotal": shared["meta"]["total"],
+            "activeBeforeAndAfter": self.active_phase(after) is not None,
+        }
+
+
+def warm_reuse_checks(phase: dict, expected_files: int) -> dict[str, bool]:
+    """An unchanged payload count alone cannot establish reuse of the catalog."""
+    execution = phase["progress"].get("reloadExecution", {})
+    process = phase["process"]
+    rows = phase["storage"]["rowCounts"]
+    reads = phase["foregroundReads"].values()
+    return {
+        "explicitCatalogReuse": phase["completionSource"] == "structuredLog"
+        and execution.get("catalogReused") is True,
+        "boundedStaging": execution.get("inventoryStaged") is True
+        and execution["stagedPayloadBytes"] > 0
+        and execution["inventoryPageRows"] <= 256 and execution["inventoryPageBytes"] <= 512 * 1024,
+        "unchangedFiles": all(phase["progress"].get(key) == 0 for key in (
+            "changedCount", "missingFingerprintCount", "staleHashCount", "plannedHashBytes", "completedHashBytes",
+        )),
+        "downloadRowsPreserved": all(rows.get(k) == v for k, v in RETAINED_DOWNLOAD_EXPECTED.items()),
+        "foregroundReadDuringReload": any(row["activeBeforeAndAfter"] for row in reads),
+        "foregroundCountsExact": all(row["sharedFilesTotal"] == expected_files for row in reads),
+        "workingSetSampled": process.get("sampleCount", 0) > 0 and (process.get("peakWorkingSetBytes") or 0) > 0,
+    }
+
+
 def media_initial_acceptance(
     phase: dict[str, object], *, expected_disk_count: int
 ) -> dict[str, object]:
@@ -4161,6 +4241,9 @@ def run_campaign(
 ) -> tuple[Path, dict[str, object]]:
     """Run initial scan, watcher lifecycle, reload, and persistence phases."""
 
+    verify_warm_reuse = getattr(args, "verify_warm_reuse", False)
+    if verify_warm_reuse and (args.watcher_replay_from is not None or stop_after_watcher_create):
+        raise ValueError("Warm reuse verification requires a full library campaign")
     policy = persistence_policy_evidence["requested"] if persistence_policy_evidence is not None else None
     cpus = 1
     if policy is not None and (memory_bytes is None or args.watcher_replay_from is not None):
@@ -4519,43 +4602,55 @@ def run_campaign(
             poll_seconds=args.poll_seconds,
         )
 
-        no_change_completion_logs = (profile_dir, reload_log_offsets(profile_dir))
-        client.request("POST", "/library/scan", {})
-        no_change = wait_for_reload(
-            label="noChangeReload",
-            client=client,
-            process=process,
-            sampler=sampler,
-            disk_counter_key=target.get("counterKey"),
-            expected_scanned=spec.file_count,
-            timeout_seconds=remaining_seconds(),
-            poll_seconds=args.poll_seconds,
-            completion_logs=no_change_completion_logs,
-        )
-        no_change["storage"] = profile_storage_snapshot(profile_dir)
-        no_change["acceptance"] = phase_acceptance(
-            no_change,
-            {
-                "sharedFilesTotal": spec.file_count,
-                "scannedCount": spec.file_count,
-                "plannedHashCount": 0,
-                "hashedCount": 0,
-                "reusedCount": spec.file_count,
-                "plannedReadBytes": 0,
-                "diskCount": 0,
-                "newCount": 0,
-            },
-        )
-        no_change["acceptance"]["checks"].update(
-            storage_acceptance(
-                no_change["storage"],
-                expected_active=spec.file_count,
-                expected_bytes=spec.total_bytes,
-                expected_minimum_long=fixture.baseline_long_path_count(spec),
+        def run_no_change(*, witness: bool = False) -> dict:
+            probe = WarmReloadProbe(client, sampler) if witness else None
+            no_change_completion_logs = (profile_dir, reload_log_offsets(profile_dir))
+            client.request("POST", "/library/scan", {})
+            no_change = wait_for_reload(
+                label="warmReuseWitness" if witness else "noChangeReload",
+                client=client,
+                process=process,
+                sampler=sampler,
+                disk_counter_key=target.get("counterKey"),
+                expected_scanned=spec.file_count,
+                timeout_seconds=remaining_seconds(),
+                poll_seconds=min(args.poll_seconds, COUPLED_SCAN_POLL_SECONDS) if witness else args.poll_seconds,
+                observe=probe,
+                completion_logs=no_change_completion_logs,
             )
-        )
-        no_change["acceptance"]["ok"] = all(no_change["acceptance"]["checks"].values())
-        report["phases"].append(no_change)
+            no_change["storage"] = profile_storage_snapshot(profile_dir)
+            no_change["acceptance"] = phase_acceptance(
+                no_change,
+                {
+                    "sharedFilesTotal": spec.file_count,
+                    "scannedCount": spec.file_count,
+                    "plannedHashCount": 0,
+                    "hashedCount": 0,
+                    "reusedCount": spec.file_count,
+                    "plannedReadBytes": 0,
+                    "diskCount": 0,
+                    "newCount": 0,
+                },
+            )
+            no_change["acceptance"]["checks"].update(
+                storage_acceptance(
+                    no_change["storage"],
+                    expected_active=spec.file_count,
+                    expected_bytes=spec.total_bytes,
+                    expected_minimum_long=fixture.baseline_long_path_count(spec),
+                )
+            )
+            if probe is not None:
+                no_change["foregroundReads"] = probe.reads
+                no_change["acceptance"]["checks"].update(warm_reuse_checks(no_change, spec.file_count))
+            no_change["acceptance"]["ok"] = all(no_change["acceptance"]["checks"].values())
+            return no_change
+
+        report["phases"].append(run_no_change())
+        if verify_warm_reuse:
+            # Startup hydration may require a rebuild first. Keep the original
+            # three phases and their acceptance independent of this extra pass.
+            report["warmReuseWitness"] = run_no_change(witness=True)
         sampler.maybe_sample(force=True)
         report["preMutationShutdown"] = stop_daemon(process, client)
         process = None
@@ -4775,6 +4870,8 @@ def run_campaign(
                 ),
                 kadDatabaseWorkObserved=kad_database_work_observed(database_work),
             )
+        if verify_warm_reuse:
+            global_checks["warmCatalogReuse"] = report["warmReuseWitness"]["acceptance"]["ok"] is True
         report["acceptance"] = {
             "ok": all(phase_results)
             and all(watcher_results)
@@ -5937,6 +6034,9 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
     from .build_provenance import require_clean_git_source
 
     profile = getattr(args, "resource_profile", None)
+    verify_warm_reuse = getattr(args, "verify_warm_reuse", False)
+    if profile and verify_warm_reuse:
+        raise ValueError("Warm reuse verification requires a full library campaign")
     target = getattr(args, "target", LIBRARY_CONTAINER_AMD64_TARGET)
     platforms = ({"armv7-unknown-linux-gnueabihf": ("armv7l",)}
                  if armv7_guest else LIBRARY_CONTAINER_TARGETS)
@@ -6091,6 +6191,7 @@ def run_container_campaign(args: argparse.Namespace, *, armv7_guest: bool = Fals
         if checkpoint:
             result["controllerMemory"]["cgroupBeforeCampaign"] = checkpoint
         campaign_args = build_parser().parse_args(["run", "--allow-non-ssd"])
+        campaign_args.verify_warm_reuse = verify_warm_reuse
         report_path, report = run_campaign(
             paths, campaign_args, spec=spec, memory_bytes=memory_bytes,
             larger_host=args.larger_host, persistence_policy_evidence=policy_evidence,
@@ -6171,6 +6272,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Require a native runtime and archive for this GNU target")
     container.add_argument("--native-root", type=Path, required=True)
     container.add_argument("--report-root", type=Path, required=True)
+    for command in (run, container):
+        command.add_argument("--verify-warm-reuse", action="store_true",
+                             help="Require an extra same-process reload with explicit catalog reuse and bounded staging")
     capacity = container.add_mutually_exclusive_group(required=True)
     capacity.add_argument("--library-files", type=int, choices=(50_000, 100_000))
     capacity.add_argument("--resource-profile", choices=LOW_RESOURCE_PROFILES)

@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from typing import Any
+
+from . import ed2k_wire as wire
 
 SCHEMA = "emulebb-build-tests.deterministic-transfer-diagnostics.v1"
 ED2K_HASH_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -245,6 +248,16 @@ def _decode_multipacket_request(
     expected_file_size: int,
     metadata_recovery_required: bool,
 ) -> dict[str, Any]:
+    details, _ = _multipacket_request_parts(
+        record, expected_file_hash=expected_file_hash, expected_file_size=expected_file_size,
+        metadata_recovery_required=metadata_recovery_required,
+    )
+    return details
+
+
+def _multipacket_request_parts(
+    record: dict[str, Any], *, expected_file_hash: str, expected_file_size: int, metadata_recovery_required: bool,
+) -> tuple[dict[str, Any], bytes]:
     identifier, remaining = _decode_file_identifier(
         _packet_payload(record),
         expected_file_hash=expected_file_hash,
@@ -274,7 +287,107 @@ def _decode_multipacket_request(
         not remaining or remaining[0] != OP_SETREQFILEID
     ):
         raise ValueError("large-file OP_MULTIPACKET_EXT2 omits OP_SETREQFILEID")
-    return {**identifier, "requestFilenamePartCount": part_count}
+    return {**identifier, "requestFilenamePartCount": part_count}, remaining
+
+
+def require_native_sx2_clock(
+    records: tuple[dict[str, Any], ...], *, peer: str, peer_hash: str, file_hashes: tuple[str, str],
+) -> dict[str, Any]:
+    """Check peer.startup.sx2 across two isolated stock downloads, without inferring a retry deadline."""
+    files = tuple(normalize_ed2k_hash(value) for value in file_hashes)
+    peer_hash = normalize_ed2k_hash(peer_hash)
+    if len(files) != 2 or files[0] == files[1] or peer_hash == "0" * 32:
+        raise ValueError("SX2 clock requires distinct files and one nonzero stock identity")
+    # load_current_diag_capture validates run, PID and sequence continuity. Reject a rotated prefix too.
+    if not records or records[0]["seq"] != 1:
+        raise ValueError("Missing initial SX2 diagnostic events")
+    legs: list[dict[str, Any]] = []
+    fixture_size = 256 * 1024
+    for record in _matches(records, family="ed2k_tcp", event="packet"):
+        body, keys = _body(record), record["keys"]
+        if keys.get("peer") != peer:
+            if body.get("flow") in {"source_probe", "native_download"}:
+                raise ValueError("Unexpected additional download peer")
+            continue
+        # Inspect every send, including packets a convenience view could discard as malformed.
+        if (body["direction"] == "recv" and body["outcome"] in {"recv_closed", "recv_cancelled"}
+                and body.get("rawLen") == 0 and not body.get("clearFrameHex")):
+            continue
+        sending = body["direction"] == "send"
+        expected = "send_succeeded" if sending else "accepted"
+        if body["direction"] not in {"send", "recv"} or body["outcome"] != expected:
+            raise ValueError("Incomplete stock peer exchange")
+        marker, opcode = body["protocolMarker"], body["opcode"]
+        if sending:
+            clear = bytes.fromhex(body["clearFrameHex"])
+            if (len(clear) < 6 or int.from_bytes(clear[1:5], "little") != len(clear) - 5
+                    or body["rawHex"] != body["clearFrameHex"] or body["transportMode"] != "plaintext"
+                    or body["writtenLen"] != len(clear) or body["attemptedLen"] != len(clear)
+                    or marker not in {wire.PROTO_EDONKEY, wire.PROTO_EMULE}
+                    or (clear[0], clear[5]) != (marker, opcode)):
+                raise ValueError("Incomplete or ambiguous SX2 write")
+            if len(clear) > 6:
+                _packet_payload(record)
+        if keys.get("peerHash") is not None and keys["peerHash"] != peer_hash:
+            raise ValueError("Unexpected stock peer identity")
+        kind = (marker, opcode)
+        if sending and kind == (wire.PROTO_EDONKEY, wire.OP_HELLO):
+            hello = _packet_payload(record)
+            if not hello.startswith(b"\x10") or len(hello) < 33 or len(legs) >= 2:
+                raise ValueError("Expected exactly two direct HELLO exchanges")
+            legs.append({"fileHash": files[len(legs)], "hello": record["seq"], "requests": []})
+        if not legs:
+            raise ValueError("Stock traffic before direct HELLO")
+        leg = legs[-1]
+        digest = bytes.fromhex(leg["fileHash"])
+        if not sending and kind == (wire.PROTO_EDONKEY, wire.OP_HELLOANSWER):
+            answer = wire.decode_login_request(_packet_payload(record)[:-6])
+            options = [tag["value"] for tag in answer["tags"] if tag["name"] == wire.CT_EMULE_MISCOPTIONS2]
+            if (answer["user_hash"].lower() != peer_hash or answer["tcp_port"] != int(peer.rsplit(":", 1)[1])
+                    or len(options) != 1 or type(options[0]) is not int or not options[0] & (1 << 10)
+                    or "answer" in leg):
+                raise ValueError("Expected one matching SX2-capable stock HELLOANSWER")
+            leg.update(answer=record["seq"], sx2Advertised=True)
+        if sending and marker == wire.PROTO_EMULE:
+            if opcode in {0x81, 0x92, 0xA4}:
+                raise ValueError("Stock SX2 clock does not allow SX1 or legacy multipackets")
+            if opcode == 0xA9:
+                if "answer" not in leg or "startup" in leg or keys.get("peerHash") != peer_hash:
+                    raise ValueError("Expected one negotiated EXT2 startup per file")
+                _, tail = _multipacket_request_parts(
+                    record, expected_file_hash=leg["fileHash"], expected_file_size=fixture_size,
+                    metadata_recovery_required=False,
+                )
+                if tail not in {b"", b"\x83\x04\x00\x00"}:
+                    raise ValueError("Unexpected one-part EXT2 subrequest")
+                leg.update(startup=record["seq"], startupAt=record["ts"])
+                if tail:
+                    leg["requests"].append({"seq": record["seq"], "at": record["ts"], "form": "embedded"})
+            elif opcode == wire.OP_REQUESTSOURCES2:
+                if "startup" not in leg or _packet_payload(record) != b"\x04\x00\x00" + digest:
+                    raise ValueError("Invalid standalone SX2 request")
+                leg["requests"].append({"seq": record["seq"], "at": record["ts"], "form": "standalone"})
+        if sending and kind == (wire.PROTO_EDONKEY, wire.OP_REQUESTPARTS):
+            frame = wire.Ed2kFrame(marker, opcode, _packet_payload(record))
+            if "startup" not in leg or not wire.decode_requested_parts(frame, file_hash=digest, file_size=fixture_size):
+                raise ValueError("Missing matching stock part request")
+            leg.setdefault("parts", record["seq"])
+        if not sending and kind in {(wire.PROTO_EDONKEY, wire.OP_SENDINGPART), (wire.PROTO_EMULE, 0x40)}:
+            payload = _packet_payload(record)
+            if "parts" not in leg or len(payload) <= 24 or payload[:16] != digest:
+                raise ValueError("Unmatched stock payload")
+            leg.setdefault("payload", record["seq"])
+
+    if [len(leg["requests"]) for leg in legs] != [1, 0] or any("payload" not in leg for leg in legs):
+        raise ValueError("Expected two stock deliveries with one SX2 request then none")
+    first = legs[0]["requests"][0]
+    elapsed = (datetime.fromisoformat(legs[1]["startupAt"]) - datetime.fromisoformat(first["at"])).total_seconds()
+    if first["seq"] >= legs[0]["parts"] or not 120 < elapsed < 2400 - 22.050:
+        raise ValueError("SX2 request must precede payload and the second startup must be inside the control window")
+    return {
+        "peer": peer, "peerHash": peer_hash, "processId": records[0]["processId"], "runId": records[0]["runId"],
+        "requestOpcode": "0x83", "version": 4, "elapsedSeconds": elapsed, "legs": legs,
+    }
 
 
 def _decode_multipacket_answer(

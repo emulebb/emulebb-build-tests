@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from emule_test_harness import ed2k_wire as wire
 from emule_test_harness import transfer_diagnostic_evidence as evidence
 
 FILE_HASH = "00112233445566778899aabbccddeeff"
@@ -58,6 +59,113 @@ def packet_body(
         body["attemptedLen"] = len(frame)
         body["writtenLen"] = len(frame)
     return body
+
+
+CLOCK_PEER = "198.51.100.17:4662"
+CLOCK_FILES = (FILE_HASH, "83" * 16)  # A hash full of opcode bytes is not a request.
+
+
+def stock_clock_trace(*, bundled=True, second_tail=b"", second_standalone=False):
+    """Two 256 KiB one-part starts, with the same stock HELLOANSWER on both."""
+    events = []
+    hello = wire.peer_hello_payload(b"R" * 16, 1 << 24, 4663)
+    answer = wire.peer_hello_payload(
+        bytes.fromhex(SOURCE_USER_HASH), 1 << 24, 4662, ((wire.CT_EMULE_MISCOPTIONS2, 1 << 10),),
+    )[1:]
+    for index, file_hash in enumerate(CLOCK_FILES):
+        digest = bytes.fromhex(file_hash)
+        identifier = b"\x03" + digest + (256 * 1024).to_bytes(8, "little")
+        tail = second_tail if index else b"\x83\x04\x00\x00" if bundled else b""
+        startup = identifier + b"\x58\x01\x00\x00\x00\x00" + tail
+        frames = [
+            ("send", 0xE3, 0x01, hello), ("recv", 0xE3, 0x4C, answer), ("send", 0xC5, 0xA9, startup),
+        ]
+        if (not index and not bundled) or (index and second_standalone):
+            frames.append(("send", 0xC5, 0x83, b"\x04\x00\x00" + digest))
+        frames.extend([
+            ("send", 0xE3, 0x47, digest + bytes(12) + (100).to_bytes(4, "little") + bytes(8)),
+            ("recv", 0xE3, 0x46, digest + bytes(4) + (100).to_bytes(4, "little") + bytes(100)),
+        ])
+        for direction, marker, opcode, payload in frames:
+            body = packet_body(
+                direction=direction, outcome="send_succeeded" if direction == "send" else "accepted",
+                opcode=opcode, opcode_name="fixture", payload=payload,
+            )
+            clear = f"{marker:02x}" + body["clearFrameHex"][2:]
+            body.update(
+                protocolMarker=marker, rawHex=clear, clearFrameHex=clear, rawLen=len(clear) // 2,
+                flow="source_probe" if not bundled and opcode in {1, 0x4C, 0xA9} else "native_download",
+            )
+            row = record("rust", len(events) + 1, "ed2k_tcp", "packet", body=body,
+                         keys={"peer": CLOCK_PEER, "peerHash": SOURCE_USER_HASH})
+            row.update(processId=101, runId="isolated", ts=f"2026-01-01T00:0{index * 3}:00Z")
+            events.append(row)
+        events.append(record("rust", len(events) + 1, "ed2k_tcp", "packet", keys={"peer": CLOCK_PEER},
+                             body={"direction": "recv", "outcome": "recv_cancelled", "rawLen": 0}))
+    return events
+
+
+def check_clock(trace):
+    return evidence.require_native_sx2_clock(
+        tuple(trace), peer=CLOCK_PEER, peer_hash=SOURCE_USER_HASH, file_hashes=CLOCK_FILES,
+    )
+
+
+@pytest.mark.parametrize("bundled", [True, False])
+def test_native_sx2_clock_accepts_both_request_forms(bundled):
+    result = check_clock(stock_clock_trace(bundled=bundled))
+    assert result["elapsedSeconds"] == 180
+    first, second = result["legs"]
+    assert first["requests"][0]["form"] == ("embedded" if bundled else "standalone")
+    assert second["requests"] == []
+
+
+@pytest.mark.parametrize("tail", [b"\x83\x04\x00\x00", b"\x81", b"\x83\x04", b"\xff"])
+def test_native_sx2_clock_rejects_second_or_ambiguous_request(tail):
+    with pytest.raises(ValueError):
+        check_clock(stock_clock_trace(second_tail=tail))
+
+
+def test_native_sx2_clock_rejects_standalone_repeat():
+    with pytest.raises(ValueError):
+        check_clock(stock_clock_trace(second_standalone=True))
+
+
+@pytest.mark.parametrize("problem", [
+    "missing-first", "wrong-file", "changed-identity", "missing-sx2-capability", "truncated", "failed-write",
+    "other-peer", "too-soon", "too-late", "no-delivery", "rotated", "partial-read", "wrong-hash",
+])
+def test_native_sx2_clock_rejects_missing_or_unrelated_evidence(problem):
+    trace = stock_clock_trace()
+    second = trace[8]
+    if problem == "missing-first":
+        trace = stock_clock_trace(bundled=False)
+        del trace[3]
+    elif problem == "wrong-file":
+        second["body"] = trace[2]["body"]
+    elif problem in {"changed-identity", "missing-sx2-capability"}:
+        digest = b"X" * 16 if problem == "changed-identity" else bytes.fromhex(SOURCE_USER_HASH)
+        flags = 0 if problem == "missing-sx2-capability" else 1 << 10
+        answer = wire.peer_hello_payload(digest, 1 << 24, 4662, ((wire.CT_EMULE_MISCOPTIONS2, flags),))[1:]
+        trace[7]["body"].update(payloadHex=answer.hex(), clearFrameHex=wire.encode_frame(0x4C, answer).hex())
+    elif problem == "truncated":
+        second["body"]["payloadHexTruncated"] = True
+    elif problem == "failed-write":
+        second["body"]["writtenLen"] -= 1
+    elif problem == "other-peer":
+        second["keys"]["peer"] = "198.51.100.17:4664"
+    elif problem in {"too-soon", "too-late"}:
+        second["ts"] = "2026-01-01T00:02:00Z" if problem == "too-soon" else "2026-01-01T00:40:00Z"
+    elif problem == "no-delivery":
+        del trace[-2]
+    elif problem == "partial-read":
+        trace[-1]["body"]["rawLen"] = 1
+    elif problem == "wrong-hash":
+        second["keys"]["peerHash"] = "55" * 16
+    else:
+        trace = trace[1:]
+    with pytest.raises(ValueError):
+        check_clock(trace)
 
 
 def modern_startup_records() -> tuple[list[dict[str, object]], list[dict[str, object]]]:

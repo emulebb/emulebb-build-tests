@@ -1426,6 +1426,93 @@ def completion_event(**overrides):
             "fields": fields | {"message": "shared-directory reload completed"}}
 
 
+def reload_evidence(**overrides):
+    return dict(catalogReused=True, inventoryStaged=True, stagedPayloadBytes=12345678,
+                inventoryPageRows=256, inventoryPageBytes=524288,
+                rootCommitMillis=123, catalogPublishMillis=0) | overrides
+
+
+@pytest.mark.parametrize("evidence", [
+    {}, reload_evidence(), reload_evidence(catalogReused=False),
+    reload_evidence(catalogReused=False, inventoryStaged=False, stagedPayloadBytes=0),
+])
+def test_reload_execution_only_uses_first_matching_current_completion(tmp_path, evidence):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    path = logs / "emulebb-rust.test.jsonl"
+    other = json.dumps(completion_event(**reload_evidence())) + "\n"
+    path.write_text(other, encoding="utf-8")
+    offsets = subject.reload_log_offsets(tmp_path)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(completion_event(scannedCount=0, **reload_evidence())) + "\n")
+        handle.write(json.dumps(completion_event(hashedCount=0, privatePath="hidden", **evidence)) + "\n")
+        handle.write(other)
+    result = subject.completed_reload_from_logs(tmp_path, offsets, 100000)
+    assert result["hashedCount"] == 0 and "privatePath" not in result
+    if evidence:
+        assert result["reloadExecution"] == evidence
+    else:
+        assert "reloadExecution" not in result
+
+
+@pytest.mark.parametrize("evidence", [
+    {"catalogReused": True}, reload_evidence(catalogReused=1), reload_evidence(inventoryStaged="yes"),
+    reload_evidence(inventoryStaged=False), reload_evidence(stagedPayloadBytes=0),
+    reload_evidence(inventoryPageRows=0), reload_evidence(inventoryPageBytes=-1),
+    reload_evidence(rootCommitMillis=True), reload_evidence(catalogPublishMillis=None),
+])
+def test_reload_execution_rejects_incomplete_or_inconsistent_fields(evidence):
+    with pytest.raises(RuntimeError, match="execution evidence"):
+        subject.reload_execution(completion_event(**evidence)["fields"])
+
+
+@pytest.mark.parametrize("count", [50_000, 100_000])
+@pytest.mark.parametrize("fault", [
+    None, "old-log", "rebuilt", "live", "inline", "over-budget", "pending", "settled",
+    "wrong-count", "no-peak", "history",
+])
+def test_warm_reuse_requires_decision_bounded_inventory_and_overlapping_read(count, fault):
+    active = {"running": True, "pending": False, "phase": "scanning"}
+    requests = []
+
+    def request(method, path, *, timeout_seconds):
+        assert method == "GET" and timeout_seconds == subject.STATUS_LATENCY_LIMIT_SECONDS
+        requests.append(path)
+        if path == subject.LIBRARY_FILES_PROBE_PATH:
+            return {"meta": {"total": count - int(fault == "wrong-count")}, "data": ["private"]}
+        assert path == "/library/scan"
+        return {"reloadProgress": active | {"running": fault != "settled", "pending": fault == "pending"}}
+
+    probe = subject.WarmReloadProbe(SimpleNamespace(request=request), SimpleNamespace(maybe_sample=lambda **kw: None))
+    probe(active | {"pending": True})
+    probe(active | {"running": False})
+    probe(active)
+    probe(active)
+    assert requests == [subject.LIBRARY_FILES_PROBE_PATH, "/library/scan"]
+    assert set(probe.reads["scanning"]) == {"elapsedSeconds", "sharedFilesTotal", "activeBeforeAndAfter"}
+    execution = reload_evidence(catalogReused=fault != "rebuilt", inventoryStaged=fault != "inline",
+                                stagedPayloadBytes=0 if fault == "inline" else 12345678,
+                                inventoryPageRows=257 if fault == "over-budget" else 256)
+    phase = {
+        "completionSource": "liveProgress" if fault == "live" else "structuredLog",
+        "progress": completion_event()["fields"] | ({} if fault == "old-log" else {"reloadExecution": execution}),
+        "foregroundReads": probe.reads,
+        "process": {"sampleCount": 1, "peakWorkingSetBytes": None if fault == "no-peak" else 1024},
+        "storage": {"rowCounts": {} if fault == "history" else subject.RETAINED_DOWNLOAD_EXPECTED},
+    }
+    assert all(subject.warm_reuse_checks(phase, count).values()) is (fault is None)
+
+
+def test_warm_reuse_is_opt_in_and_excludes_diagnostic_campaigns():
+    parser = subject.build_parser()
+    assert not parser.parse_args(["run"]).verify_warm_reuse
+    options = parser.parse_args(["run", "--verify-warm-reuse", "--watcher-replay-from", "old"])
+    with pytest.raises(ValueError, match="full library"):
+        subject.run_campaign(None, options)
+    with pytest.raises(ValueError, match="full library"):
+        subject.run_container_campaign(SimpleNamespace(resource_profile="regression-256", verify_warm_reuse=True))
+
+
 @pytest.mark.parametrize("started,updated", [(1, 1), (5, 1), (0, 0)])
 def test_completion_log_calendar_values_do_not_order_the_pass(tmp_path, started, updated):
     logs = tmp_path / "logs"
@@ -3104,6 +3191,7 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
     args = SimpleNamespace(native_root=native, report_root=output / "reports", archive=archive,
                            rust_repo=source, source_sha="a" * 40, version="0.1.0-beta.2", library_files=library_files,
                            larger_host=larger_host, persistence_policy=persistence_policy,
+                           verify_warm_reuse=library_files == 50_000,
                            hosted_disk_preflight=hosted or fault == "disk")
     monkeypatch.setattr(subject.sys, "platform", "linux")
     monkeypatch.setattr(subject.platform, "machine", lambda: "x86_64")
@@ -3193,6 +3281,7 @@ def test_container_campaign_measures_preparation_and_requires_campaign_acceptanc
             )
         stages.append("campaign")
         assert options.command == "run" and options.allow_non_ssd and options.watcher_replay_from is None
+        assert options.verify_warm_reuse is args.verify_warm_reuse
         ok = fault != "campaign-failure"
         return paths.reports_root / "full.json", {"status": "passed" if ok else "failed", "acceptance": {"ok": ok}}
     controller = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=35_000_000))

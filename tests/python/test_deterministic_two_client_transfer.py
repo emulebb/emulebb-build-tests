@@ -1777,6 +1777,25 @@ def test_native_queued_grant_requires_an_independent_fresh_peer(peer) -> None:
             module.validate_args(module.parse_args([*base, *extra]))
 
 
+def test_native_sx2_clock_requires_one_isolated_stock_profile() -> None:
+    module = load_suite_module()
+    base = [
+        "--lan-bind-addr", "192.0.2.5", "--verify-native-sx2-clock", "--client2-identity", "stock_emule",
+        "--fixture-size-bytes", "262144",
+    ]
+    args = module.parse_args(base)
+    module.validate_args(args)
+    assert not module.historical_server_allowed(args)
+    for extra in (
+        ["--client2-identity", "amule"], ["--verify-queued-grant"], ["--verify-peer-browse"],
+        ["--transfer-scenario", "native-sx2-callback"], ["--fixture-size-bytes", "16"],
+        ["--ed2k-server-repo", "other"], ["--ed2k-server-connect-address", "192.0.2.1"],
+        ["--p2p-bind-interface-address", "192.0.2.1"],
+    ):
+        with pytest.raises(ValueError, match="SX2 clock"):
+            module.validate_args(module.parse_args([*base, *extra]))
+
+
 def test_reference_clients_reject_mfc_protocol_case() -> None:
     module = load_suite_module()
     args = module.parse_args(
