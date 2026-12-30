@@ -630,7 +630,7 @@ def test_process_identity_binds_pid_birth_executable_bytes_and_default_invocatio
 
 
 @pytest.mark.parametrize("outcome", ["success", "unauthorized-open", "auth-failure", "source", "version",
-                                    "cwd-profile", "discovery",
+                                    "cwd-profile", "discovery", "stun",
                                     "permissions", "short-key", "pid-reused", "timeout", "exit", "forward-cleanup", "early-exit"])
 def test_production_first_launch_proof_requires_auth_identity_and_graceful_owned_shutdown(tmp_path, monkeypatch, outcome):
     payload = tls_manifest(tmp_path / "payload")
@@ -669,8 +669,11 @@ def test_production_first_launch_proof_requires_auth_identity_and_graceful_owned
         assert (port, path, key) == (32123, "/api/v1/settings", "SyntheticAndroidKeyMaterial1234567890")
         assert identities.call_count == 1
         return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {
-            "saved": {"network": {"autoSeedDiscovery": {"mode": "default", "value": False}}},
-            "effective": {"network": {"autoSeedDiscovery": outcome == "discovery"}},
+            "saved": {"network": {
+                "autoSeedDiscovery": {"mode": "default", "value": False},
+                "publicStun": {"mode": "default", "value": False},
+            }},
+            "effective": {"network": {"autoSeedDiscovery": outcome == "discovery", "publicStun": outcome == "stun"}},
         }}).encode()
     monkeypatch.setattr("emule_test_harness.android_apk_lifecycle._request", settings)
     monkeypatch.setattr(subject, "_rest_app", request)
@@ -697,7 +700,7 @@ def test_production_first_launch_proof_requires_auth_identity_and_graceful_owned
     else:
         with pytest.raises((RuntimeError, subprocess.TimeoutExpired)):
             subject._fresh_profile_startup(command, payload, "/owned", adb="private-adb", child={}, report_dir=tmp_path, progress=progress)
-        if outcome == "discovery":
+        if outcome in {"discovery", "stun"}:
             assert progress["failureStage"] == "fresh-seed-discovery"
         if outcome in {"source", "version", "pid-reused", "timeout"}:
             assert progress["failureStage"] == {"source": "app-identity", "version": "app-identity",

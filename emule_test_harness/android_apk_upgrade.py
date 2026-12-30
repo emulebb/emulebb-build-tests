@@ -19,7 +19,7 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from .android_adb_failure import AdbOperationFailure
-from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _request
+from .android_apk_lifecycle import ANDROID_DISABLED_BY_DEFAULT, APPLICATION_ID, PREFIX, _request
 from .android_apk_peer import (PEER_KEY, CampaignFailure, RetainedPeerIdentity, _completion_sample, _uses_automatic_peer_route,
                                guest_sha256, local_listener, production_peer)
 from .android_apk_rollback import OwnedAndroidInstall
@@ -140,13 +140,16 @@ def _verify_candidate_settings(data: dict, defaults: dict, overrides: dict) -> N
                 return False
         return True
 
-    # The generated snapshot uses desktop defaults. Apply the Android default
-    # before resolving overrides so even an explicit false keeps its custom mode.
-    network = defaults["network"]
-    discovery = network["autoSeedDiscovery"]
-    if discovery["mode"] != "default" or discovery["value"] is not True:
-        raise RuntimeError("Unexpected desktop default for network.autoSeedDiscovery")
-    android_network = {**network, "autoSeedDiscovery": {**discovery, "value": False}}
+    # Resolve platform defaults before overrides so an explicit false stays custom.
+    android_network = defaults["network"].copy()
+    custom = overrides.get("network", {})
+    for name in ANDROID_DISABLED_BY_DEFAULT:
+        leaf = android_network.get(name)
+        if not isinstance(leaf, dict) or leaf.get("mode") != "default" or leaf.get("value") is not True:
+            raise RuntimeError(f"Unexpected desktop default for network.{name}")
+        if not isinstance(custom, dict) or type(custom.get(name, False)) is not bool:
+            raise RuntimeError(f"Invalid Android candidate settings override for network.{name}")
+        android_network[name] = {"mode": "default", "value": False}
     android_defaults = {**defaults, "network": android_network}
     if (data["application"]["pendingRestart"] or data["application"]["failed"]
             or not matches(android_defaults, overrides, data["saved"], data["effective"])):

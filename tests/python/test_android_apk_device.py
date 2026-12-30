@@ -809,8 +809,11 @@ class Phone:
         assert key == self.api_key
         if route == "/api/v1/settings":
             return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {
-                "saved": {"network": {"autoSeedDiscovery": {"mode": "default", "value": False}}},
-                "effective": {"network": {"autoSeedDiscovery": False}},
+                "saved": {"network": {
+                    "autoSeedDiscovery": {"mode": "default", "value": False},
+                    "publicStun": {"mode": "default", "value": False},
+                }},
+                "effective": {"network": {"autoSeedDiscovery": False, "publicStun": False}},
             }}).encode()
         return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {
             **self.build_identity, "name": "eMuleBB", "apiVersion": "v1", "lifecycle": {"state": "running"}}}).encode()

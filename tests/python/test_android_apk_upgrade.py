@@ -218,45 +218,65 @@ def test_candidate_webui_requires_live_apk_bytes(tmp_path, monkeypatch, changed)
         upgrade._verify_candidate_webui(1234, apk)
 
 
-@pytest.mark.parametrize("custom", [None, True, False], ids=["unset", "custom-on", "custom-off"])
-@pytest.mark.parametrize("change", ["mode", "saved", "effective", "type", "other-setting"])
-def test_candidate_uses_android_discovery_default_and_retains_overrides(custom, change):
-    defaults = {"network": {"autoSeedDiscovery": {"mode": "default", "value": True},
-                            "autoConnect": {"mode": "default", "value": True}}}
-    overrides = {} if custom is None else {"network": {"autoSeedDiscovery": custom}}
-    value = False if custom is None else custom
+@pytest.mark.parametrize("custom", [
+    {}, {"autoSeedDiscovery": True}, {"publicStun": True},
+    {"autoSeedDiscovery": True, "publicStun": False}, {"autoSeedDiscovery": False, "publicStun": True},
+])
+@pytest.mark.parametrize("setting", ["autoSeedDiscovery", "publicStun"])
+@pytest.mark.parametrize("change", ["mode", "saved", "effective", "type", "other-setting", "override-type"])
+def test_candidate_uses_independent_android_network_defaults(custom, setting, change):
+    defaults = {"network": {name: {"mode": "default", "value": True}
+                            for name in ("autoSeedDiscovery", "publicStun", "autoConnect")}}
+    overrides = {"network": custom.copy()} if custom else {}
     saved = copy.deepcopy(defaults)
-    discovery = saved["network"]["autoSeedDiscovery"]
-    discovery.update(mode="default" if custom is None else "custom", value=value)
-    effective = {"network": {"autoSeedDiscovery": value, "autoConnect": True}}
+    for name in ("autoSeedDiscovery", "publicStun"):
+        saved["network"][name].update(mode="custom" if name in custom else "default", value=custom.get(name, False))
+    effective = {"network": {"autoSeedDiscovery": False, "publicStun": False, "autoConnect": True, **custom}}
     data = {"saved": saved, "effective": effective, "application": {"pendingRestart": [], "failed": []}}
     upgrade._verify_candidate_settings(data, defaults, overrides)
-    assert defaults["network"]["autoSeedDiscovery"]["value"] is True
+    assert defaults["network"][setting]["value"] is True
 
+    leaf = saved["network"][setting]
+    value = custom.get(setting, False)
     if change == "mode":
-        discovery["mode"] = "custom" if custom is None else "default"
+        leaf["mode"] = "default" if setting in custom else "custom"
     elif change == "saved":
-        discovery["value"] = not value
+        leaf["value"] = not value
     elif change == "effective":
-        effective["network"]["autoSeedDiscovery"] = not value
+        effective["network"][setting] = not value
     elif change == "type":
-        effective["network"]["autoSeedDiscovery"] = int(value)
+        effective["network"][setting] = int(value)
+    elif change == "override-type":
+        overrides.setdefault("network", {})[setting] = int(value)
+        leaf.update(mode="custom", value=int(value))
+        effective["network"][setting] = int(value)
     else:
         saved["network"]["autoConnect"]["value"] = effective["network"]["autoConnect"] = False
     with pytest.raises(RuntimeError, match="candidate settings"):
         upgrade._verify_candidate_settings(data, defaults, overrides)
 
 
+@pytest.mark.parametrize("setting", ["autoSeedDiscovery", "publicStun"])
+@pytest.mark.parametrize("value", [False, 1, None])
+def test_candidate_rejects_wrong_desktop_default(setting, value):
+    network = {name: {"mode": "default", "value": True} for name in ("autoSeedDiscovery", "publicStun")}
+    network[setting]["value"] = value
+    with pytest.raises(RuntimeError, match=f"Unexpected desktop default for network.{setting}"):
+        upgrade._verify_candidate_settings({}, {"network": network}, {})
+
+
 @pytest.mark.parametrize("change", ["missing", "mode", "effective", "type", "null", "extra", "pending", "failed"])
 def test_candidate_requires_complete_applied_settings(change):
     defaults = {"group": {"added": {"mode": "default", "value": True},
                           "nullable": {"mode": "default", "value": "default"}}}
-    defaults["network"] = {"autoSeedDiscovery": {"mode": "default", "value": True}}
+    defaults["network"] = {name: {"mode": "default", "value": True} for name in ("autoSeedDiscovery", "publicStun")}
     overrides = {"group": {"nullable": None}}
     saved = copy.deepcopy(defaults)
-    saved["network"]["autoSeedDiscovery"]["value"] = False
+    for leaf in saved["network"].values():
+        leaf["value"] = False
     saved["group"]["nullable"] = {"mode": "custom", "value": None}
-    effective = {"group": {"added": True, "nullable": None}, "network": {"autoSeedDiscovery": False}}
+    effective = {"group": {"added": True, "nullable": None},
+                 "network": {"autoSeedDiscovery": False, "publicStun": False}}
     data = {"saved": saved, "effective": effective, "application": {"pendingRestart": [], "failed": []}}
     upgrade._verify_candidate_settings(data, defaults, overrides)
     if change == "missing":

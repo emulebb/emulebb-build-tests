@@ -20,6 +20,7 @@ import zipfile
 from uuid import uuid4
 
 APPLICATION_ID = "org.emulebb.android"
+ANDROID_DISABLED_BY_DEFAULT = ("autoSeedDiscovery", "publicStun")
 LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
 MAIN_ACTIVITIES = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
 PREFIX = ("-s", "emulator-5554")
@@ -1253,21 +1254,34 @@ def _request(port: int, path: str, key: str | None = None) -> tuple[int, bytes]:
         connection.close()
 
 
+def require_android_network_settings(document: dict | None, overrides: dict) -> None:
+    """Check independent Android defaults and any explicit choices in a stopped profile."""
+    match document:
+        case {"meta": {"apiVersion": "v1"}, "data": {
+            "saved": {"network": dict() as saved}, "effective": {"network": dict() as effective},
+        }}:
+            network = overrides.get("network", {})
+            if not isinstance(network, dict):
+                raise RuntimeError("Invalid Android network settings overrides")
+            for name in ANDROID_DISABLED_BY_DEFAULT:
+                value = network.get(name, False)
+                mode = "custom" if name in network else "default"
+                leaf = saved.get(name)
+                if (type(value) is not bool or not isinstance(leaf, dict) or leaf.get("mode") != mode
+                        or leaf.get("value") is not value or effective.get(name) is not value):
+                    raise RuntimeError(f"Android settings mismatch for network.{name}")
+        case _:
+            raise RuntimeError("Invalid Android settings envelope for network.autoSeedDiscovery and network.publicStun")
+
+
 def require_fresh_seed_discovery_disabled(port: int, key: str) -> None:
-    """Verify the saved and effective seed setting before configuring a fresh Android profile."""
+    """Verify both network defaults before configuring a fresh Android profile."""
     status, raw = _request(port, "/api/v1/settings", key)
     try:
         document = json.loads(raw) if status == 200 else None
     except ValueError:
         document = None
-    # Literal False patterns require JSON booleans and reject numeric zero.
-    match document:
-        case {"meta": {"apiVersion": "v1"}, "data": {
-            "saved": {"network": {"autoSeedDiscovery": {"mode": "default", "value": False}}},
-            "effective": {"network": {"autoSeedDiscovery": False}},
-        }}:
-            return
-    raise RuntimeError("Fresh Android settings must default network.autoSeedDiscovery to false")
+    require_android_network_settings(document, {})
 
 
 def _require_storage_defaults(port: int, key: str, *, shared_exchange: bool = False) -> None:

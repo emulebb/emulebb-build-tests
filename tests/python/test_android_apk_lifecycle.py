@@ -918,8 +918,11 @@ class Guest:
         if path == "/api/v1/settings":
             incoming = self.storage_root if self.storage_defaults else "/storage/emulated/0/Download/eMuleBB"
             return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {
-                "saved": {"network": {"autoSeedDiscovery": {"mode": "default", "value": False}}},
-                "effective": {"network": {"autoSeedDiscovery": False}, "storage": {
+                "saved": {"network": {
+                    "autoSeedDiscovery": {"mode": "default", "value": False},
+                    "publicStun": {"mode": "default", "value": False},
+                }},
+                "effective": {"network": {"autoSeedDiscovery": False, "publicStun": False}, "storage": {
                     "incomingDirectory": incoming + "/Incoming", "tempDirectory": self.storage_root + "/transfers",
                 }},
             }}).encode()
@@ -968,7 +971,8 @@ def test_signed_older_guest_executes_only_its_contract(tmp_path, monkeypatch, ap
     "custom", "saved-on", "effective-on", "missing-saved", "missing-effective",
     "saved-number", "effective-number", "wrong-envelope", "malformed", "unauthorized",
 ])
-def test_fresh_apk_checks_seed_discovery_before_webui_and_fixture_setup(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("setting", ["autoSeedDiscovery", "publicStun"])
+def test_fresh_apk_checks_network_defaults_before_webui_and_fixture_setup(tmp_path, monkeypatch, fault, setting):
     peer, admitted = guest(tmp_path, monkeypatch)
 
     def request(port, path, key=None):
@@ -983,15 +987,15 @@ def test_fresh_apk_checks_seed_discovery_before_webui_and_fixture_setup(tmp_path
         saved = document["data"]["saved"]["network"]
         effective = document["data"]["effective"]["network"]
         if fault == "custom":
-            saved["autoSeedDiscovery"]["mode"] = "custom"
+            saved[setting]["mode"] = "custom"
         elif fault == "missing-saved":
-            del saved["autoSeedDiscovery"]
+            del saved[setting]
         elif fault == "missing-effective":
-            del effective["autoSeedDiscovery"]
+            del effective[setting]
         elif fault in {"saved-on", "saved-number"}:
-            saved["autoSeedDiscovery"]["value"] = True if fault == "saved-on" else 0
+            saved[setting]["value"] = True if fault == "saved-on" else 0
         elif fault in {"effective-on", "effective-number"}:
-            effective["autoSeedDiscovery"] = True if fault == "effective-on" else 0
+            effective[setting] = True if fault == "effective-on" else 0
         elif fault == "wrong-envelope":
             del document["meta"]
         else:
@@ -999,7 +1003,7 @@ def test_fresh_apk_checks_seed_discovery_before_webui_and_fixture_setup(tmp_path
         return status, json.dumps(document).encode()
 
     monkeypatch.setattr(subject, "_request", request)
-    with pytest.raises(RuntimeError, match="autoSeedDiscovery"):
+    with pytest.raises(RuntimeError, match=setting):
         subject.exercise(peer.command, admitted, report_dir=tmp_path)
     receipt = json.loads((tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8"))
     assert receipt["status"] == "failed" and receipt["failure"]["stage"] == "fresh-seed-discovery"
@@ -1016,7 +1020,7 @@ def test_signed_upgrade_does_not_require_candidate_defaults_from_the_old_apk(tmp
     monkeypatch.setattr(android_apk_upgrade, "exercise_signed_upgrade", lambda *args, **kwargs: {"status": "passed"})
     result = subject.exercise(peer.command, admitted, report_dir=tmp_path, universal_api28=True,
                               peer_payload={}, rust_source=tmp_path, adb="adb", child={}, qualify_file_links=True,
-                              upgrade_to={}, upgrade_stage=lambda phase: None, upgrade_schemas=(150, 159))
+                              upgrade_to={}, upgrade_stage=lambda phase: None, upgrade_schemas=(150, 160))
     assert result["profileUpgrade"]["status"] == "passed"
 
 

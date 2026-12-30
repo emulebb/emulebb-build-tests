@@ -235,7 +235,7 @@ def test_fresh_fdroid_checks_discovery_before_opening_the_webui(tmp_path, monkey
 @pytest.mark.parametrize("universal", [False, True])
 @pytest.mark.parametrize("selection", ["matching", "guest-default", "reselect"])
 @pytest.mark.parametrize("broken", [
-    None, "uid", "credential", "uuid", "settings", "lost-forward", "combined", "job", "intent", "state", "size",
+    None, "uid", "credential", "uuid", "settings", "stun", "lost-forward", "combined", "job", "intent", "state", "size",
 ])
 def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, selection, universal):
     installs, fixture, evidence = [], {}, {}
@@ -264,8 +264,14 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
         if supplied is None:
             return 401, b""
         name = "reset" if broken == "settings" else fixture.get("nickname")
-        return 200, json.dumps({"data": {"effective": {"network": {"nickname": name}}},
-                                "meta": {"settingsRevision": "1"}}).encode()
+        data = {"effective": {"network": {"nickname": name}}}
+        if len(installs) == (3 if selection == "reselect" else 2):
+            data["saved"] = {"network": {
+                "autoSeedDiscovery": {"mode": "default", "value": False},
+                "publicStun": {"mode": "default", "value": False},
+            }}
+            data["effective"]["network"].update(autoSeedDiscovery=False, publicStun=broken == "stun")
+        return 200, json.dumps({"data": data, "meta": {"apiVersion": "v1", "settingsRevision": "1"}}).encode()
 
     job = {"id": "17", "hash": "00112233445566778899aabbccddeeff", "sizeBytes": 1,
            "intent": "stopped", "state": "stopped"}
