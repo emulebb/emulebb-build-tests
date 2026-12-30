@@ -202,6 +202,15 @@ def write_rust_profile(
     for key in reset:
         values.pop(key, None)
     if local_only_discovery:
+        # Discovery markers suppress the first list import, not address probes.
+        # Older release fixtures predate these settings.
+        network = rust_metadata.saved_settings_defaults(rust_repo)["network"]
+        for name in ("autoSeedDiscovery", "publicStun"):
+            key = f"network.{name}"
+            if key in reset or values.get(key, False) is not False:
+                raise ValueError(f"Local discovery cannot enable or reset {key}")
+            if name in network:
+                values[key] = False
         if local_kad_seed is not None:
             if values.get("network.kadEnabled") is not True:
                 raise ValueError("local_kad_seed requires explicit network.kadEnabled=true")

@@ -526,7 +526,22 @@ def test_write_rust_profile_local_seed_allows_isolated_running_kad(tmp_path: Pat
             ("kad", "initialized"), ("servers", "initialized")
         ]
     assert setting_value(profile_dir, 'network.kadEnabled') is True
+    assert setting_value(profile_dir, 'network.publicStun') is False
+    assert setting_value(profile_dir, 'network.autoSeedDiscovery') is False
     assert initialized == [metadata_path(profile_dir)]
+
+
+@pytest.mark.parametrize("setting", ["network.publicStun", "network.autoSeedDiscovery"])
+@pytest.mark.parametrize("operation", ["set", "reset"])
+def test_local_profile_rejects_public_discovery_before_writing(tmp_path, setting, operation):
+    profile = tmp_path / "profile"
+    options = {"settings": {setting: True}} if operation == "set" else {"reset": (setting,)}
+    with pytest.raises(ValueError, match="Local discovery cannot enable or reset"):
+        rust_client.write_rust_profile(
+            profile, rust_repo=rust_repo(), rest_addr="127.0.0.1", rest_port=4711,
+            api_key="key", local_only_discovery=True, **options,
+        )
+    assert not profile.exists()
 
 
 def test_write_rust_profile_rejects_implicit_local_kad_enablement(tmp_path: Path) -> None:

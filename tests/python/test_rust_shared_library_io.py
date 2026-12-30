@@ -1853,22 +1853,42 @@ def test_lan_startup_profile_seeds_only_local_sqlite_endpoints(tmp_path):
 
     paths = replace(harness_paths(tmp_path), rust_repo=workspace_layout.resolve_selected_workspace_repo(
         Path(__file__).parents[2], "emulebb-rust"))
-    own = SimpleNamespace(rest_port=24660, tcp_port=24662, udp_port=24672)
+    own = SimpleNamespace(nick="rust-library-target", rest_port=24660, tcp_port=24662, udp_port=24672)
     peer = SimpleNamespace(tcp_port=24663, udp_port=24673)
     profile = tmp_path / "lan-profile"
+    witnesses = frozenset(f"127.0.0.{n}:24674" for n in range(3, 13))
+    expected = ["127.0.0.2:24673", *sorted(witnesses)]
     report = subject._configure_lan_startup_profile(
         paths=paths, profile_dir=profile, spec=own, peer_spec=peer, lan_bind_addr="127.0.0.1",
-        server_endpoint="127.0.0.1:24661", initial_reload=False, shared_root=None,
+        p2p_bind_ip="127.0.0.2", witnesses=witnesses, server_endpoint="127.0.0.13:24661",
+        initial_reload=True, shared_root=paths.fixture_root,
     )
     assert report["discovery"]["kad"] == {
         "status": "initialized", "revision": 0, "contactCount": 0,
-        "bootstrapEndpointCount": 1, "bootstrapEndpoints": ["127.0.0.1:24673"],
+        "bootstrapEndpointCount": len(expected), "bootstrapEndpoints": expected,
     }
     with sqlite3.connect(profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE) as connection:
-        assert connection.execute("SELECT endpoint FROM kad_bootstrap_endpoints").fetchall() == [("127.0.0.1:24673",)]
+        assert connection.execute(
+            "SELECT endpoint FROM kad_bootstrap_endpoints ORDER BY position"
+        ).fetchall() == [(endpoint,) for endpoint in expected]
+        assert connection.execute(
+            "SELECT p.display_path FROM shared_directory_roots r "
+            "JOIN shared_directory_root_origins o ON o.root_id=r.id "
+            "JOIN local_paths p ON p.id=r.path_id WHERE o.origin='explicit' AND r.enabled=1"
+        ).fetchall() == [(str(paths.fixture_root) + subject.os.sep,)]
     _, settings = subject.rust_metadata.read_app_settings(profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE)
+    assert settings["network"]["nickname"] == own.nick
+    assert settings["network"]["p2p"]["bindIp"] == "127.0.0.2"
+    assert settings["network"]["publicStun"] is False
+    assert settings["network"]["autoSeedDiscovery"] is False
     assert "kadEnabled" not in settings.get("network", {})
     assert not (profile / "nodes.dat").exists()
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0", "192.0.2.1", "localhost", "224.0.0.1"])
+def test_lan_startup_rejects_non_private_routes(address):
+    with pytest.raises(ValueError):
+        subject._require_private_lan_ip(address)
 
 
 def test_prepare_low_space_fails_before_creating_any_fixture_state(tmp_path, monkeypatch):
