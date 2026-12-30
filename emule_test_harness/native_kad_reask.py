@@ -68,11 +68,14 @@ def expected_request(reader, buddy, digest, held_payload):
     return packet
 
 
-def receive(link, udp, reader, buddy, digest):
+def receive(owned, link, source, udp, reader, buddy, digest):
     """The callback and reask run on independent clocks. Acknowledge only an exact file reask."""
     _, expected = callback(reader, buddy, digest)
     held = {}
+    deadline = None
     for _ in range(4):
+        if deadline is not None:
+            link.settimeout(remaining(deadline))
         frame = wire._recv_frame(link)
         if frame.marker != wire.OP_EMULEPROT:
             raise ValueError("Unexpected held Buddy protocol")
@@ -82,11 +85,23 @@ def receive(link, udp, reader, buddy, digest):
             raise ValueError("Duplicate Buddy relay")
         if frame.opcode == serving.REASK_TCP:
             expected_request(reader, buddy, digest, frame.payload)
-            serving.send(udp, reader, ACK)
         elif frame.opcode != wire.OP_CALLBACK or frame.payload != expected:
             raise ValueError("Wrong Kad callback on the held Buddy association")
+        # A callback can precede the next UDP tick by 30 s. Bound each
+        # leg from its own arrival inside the 45 s ticket and 30 s ACK window.
+        limit = time.monotonic() + (20 if frame.opcode == serving.REASK_TCP else 40)
+        deadline = limit if deadline is None else min(deadline, limit)
         held[frame.opcode] = frame.payload
         if len(held) == 2:
+            # WHY: a metadata-only job cannot apply rank. Keep the admitted
+            # callback alive until the requester records the UDP application.
+            stream = owned.enter_context(socket.create_connection(
+                (reader.bind_ip, reader.tcp_port), timeout=remaining(deadline),
+                source_address=(source.bind_ip, 0),
+            ))
+            queue_request(stream, source, reader, digest, deadline=deadline)
+            remaining(deadline)
+            serving.send(udp, reader, ACK)
             return held[serving.REASK_TCP]
     raise ValueError("Missing callback or reask on the enrolled TCP link")
 
@@ -107,6 +122,20 @@ def evidence(rows, *, source, reader, relay, digest, entry, indexes, held_payloa
     attempt = proof["sendAttemptId"]
     if not proof["ok"] or type(attempt) is not int or attempt <= 0:
         raise ValueError(f"Missing ordered reask and applied rank: {proof}")
+    # A live transfer can record rank even if the scheduler discarded
+    # the waiter. Check the same correlated event for both owners.
+    replies = [row["body"] for row in rows if row["seq"] == proof["sequences"]["applied"]]
+    if len(replies) != 1:
+        raise ValueError("Ambiguous scheduler event for the queue reply")
+    state = replies[0]
+    if (state.get("buddyRankAfter") != RANK or state.get("sourceRetainedAfter") is not True
+            or state.get("nextReaskScheduled") is not True
+            or type(state.get("udpTotalAfter")) is not int or state["udpTotalAfter"] != 1
+            or type(state.get("udpFailedAfter")) is not int or state["udpFailedAfter"] != 0):
+        raise ValueError("Missing retained Buddy waiter or renewed UDP clock")
+    proof["waiter"] = {key: state[key] for key in (
+        "buddyRankAfter", "sourceRetainedAfter", "nextReaskScheduled", "udpTotalAfter", "udpFailedAfter",
+    )}
     expected = {
         f"{idx.bind_ip}:{idx.udp_port}": b"\xe4\x3b" + idx.node_id + entry.target + b"\x01\x00" + entry.record
         for idx in indexes if idx.returned.is_set()
@@ -164,7 +193,7 @@ def observe(*, dtt, paths, args, runtime, runner, rust_repo, stock_seed):
             file_name=rendezvous.FILE_NAME, size=entry.size, file_hash=digest.hex(),
         )
         link.settimeout(args.swarm_ready_timeout_seconds)
-        payload = receive(link, udp, reader.peer, bytes.fromhex(entry.buddy_id), digest)
+        payload = receive(owned, link, source, udp, reader.peer, bytes.fromhex(entry.buddy_id), digest)
 
         def applied():
             records = converged_live_wire.load_current_diag_records(
@@ -197,21 +226,39 @@ def source_hello(source):
     return ed2k_wire.encode_frame(ed2k_wire.OP_HELLO, payload)
 
 
+def remaining(deadline):
+    """Fail closed if the next relay or callback operation would start too late."""
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("Buddy callback exceeded the reask reply window")
+    return seconds
+
+
+def queue_request(stream, source, reader, digest, *, deadline=None):
+    """For this one-part file the filename answer alone proves availability."""
+    def request(opcode):
+        if deadline is not None:
+            stream.settimeout(remaining(deadline))
+        return serving.frame(stream, opcode, ed2k_wire.PROTO_EDONKEY)
+
+    stream.sendall(source_hello(source))
+    hello = wire.decode_hello_answer(request(wire.OP_HELLOANSWER))
+    if (hello["userHash"] != reader.user_hash.hex().upper() or hello["tcpPort"] != reader.tcp_port
+            or hello["clientId"] != int.from_bytes(socket.inet_aton(reader.bind_ip), "little")):
+        raise ValueError("Callback reached a different requester")
+    name = rendezvous.FILE_NAME.encode("ascii")
+    if request(slots.OP_REQUESTFILENAME).payload != digest:
+        raise ValueError("Peer requested a different file")
+    stream.sendall(ed2k_wire.encode_frame(slots.OP_REQFILENAMEANSWER, digest + struct.pack("<H", len(name)) + name))
+    if request(slots.OP_STARTUPLOADREQ).payload != digest:
+        raise ValueError("Peer queued a different file")
+
+
 def queue_stock(source, reader, digest):
     """Answer the sole one-part request, set a known TCP rank, then disconnect while queued."""
     with socket.create_connection((reader.bind_ip, reader.tcp_port), timeout=15,
                                   source_address=(source.bind_ip, 0)) as stream:
-        stream.sendall(source_hello(source))
-        hello = wire.decode_hello_answer(serving.frame(stream, wire.OP_HELLOANSWER, ed2k_wire.PROTO_EDONKEY))
-        if (hello["userHash"] != reader.user_hash.hex().upper() or hello["tcpPort"] != reader.tcp_port
-                or hello["clientId"] != int.from_bytes(socket.inet_aton(reader.bind_ip), "little")):
-            raise ValueError("Callback reached a different requester")
-        name = rendezvous.FILE_NAME.encode("ascii")
-        if serving.frame(stream, slots.OP_REQUESTFILENAME, ed2k_wire.PROTO_EDONKEY).payload != digest:
-            raise ValueError("Stock requested a different file")
-        stream.sendall(ed2k_wire.encode_frame(slots.OP_REQFILENAMEANSWER, digest + struct.pack("<H", len(name)) + name))
-        if serving.frame(stream, slots.OP_STARTUPLOADREQ, ed2k_wire.PROTO_EDONKEY).payload != digest:
-            raise ValueError("Stock queued a different file")
+        queue_request(stream, source, reader, digest)
         stream.sendall(ed2k_wire.encode_frame(slots.OP_QUEUERANK, struct.pack("<I", INITIAL_RANK)))
         stream.shutdown(socket.SHUT_WR)
 

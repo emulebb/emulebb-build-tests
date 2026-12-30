@@ -243,6 +243,9 @@ testpaths = [
 "emule_test_harness/native_kad_promotion.py" = [
     "test_local_kad_mixed_client_swarm.py",
 ]
+"emule_test_harness/native_kad_reask.py" = [
+    "test_relayed_reask_diagnostic_evidence.py",
+]
 "emule_test_harness/native_kad_rendezvous.py" = [
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_crypt.py",
@@ -312,6 +315,9 @@ testpaths = [
     "test_legacy_offer_evidence.py",
     "test_native_kad_interop.py",
     "test_native_kad_source_replay.py",
+]
+"emule_test_harness/relayed_reask_diagnostic_evidence.py" = [
+    "test_protocol_evidence_registration.py",
 ]
 "emule_test_harness/release_profile_selection.py" = [
     "test_smoke_rust_release_package.py",
