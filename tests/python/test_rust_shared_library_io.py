@@ -1857,10 +1857,10 @@ def test_lan_startup_profile_seeds_only_local_sqlite_endpoints(tmp_path):
     peer = SimpleNamespace(tcp_port=24663, udp_port=24673)
     profile = tmp_path / "lan-profile"
     witnesses = frozenset(f"127.0.0.{n}:24674" for n in range(3, 13))
-    expected = ["127.0.0.2:24673", *sorted(witnesses)]
+    expected = ["127.0.0.14:24673", *sorted(witnesses)]
     report = subject._configure_lan_startup_profile(
         paths=paths, profile_dir=profile, spec=own, peer_spec=peer, lan_bind_addr="127.0.0.1",
-        p2p_bind_ip="127.0.0.2", witnesses=witnesses, server_endpoint="127.0.0.13:24661",
+        p2p_bind_ip="127.0.0.2", peer_ip="127.0.0.14", witnesses=witnesses, server_endpoint="127.0.0.13:24661",
         initial_reload=True, shared_root=paths.fixture_root,
     )
     assert report["discovery"]["kad"] == {

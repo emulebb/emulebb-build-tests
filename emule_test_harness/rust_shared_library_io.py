@@ -2248,6 +2248,7 @@ def _configure_lan_startup_profile(
     peer_spec,
     lan_bind_addr: str,
     p2p_bind_ip: str,
+    peer_ip: str,
     witnesses: frozenset[str],
     server_endpoint: str,
     initial_reload: bool,
@@ -2260,7 +2261,10 @@ def _configure_lan_startup_profile(
     _require_private_lan_ip(server_endpoint.rpartition(":")[0])
     for endpoint in witnesses:
         _require_private_lan_ip(endpoint.rpartition(":")[0])
-    peer = kad_nodes.BootstrapContact(p2p_bind_ip, peer_spec.udp_port, peer_spec.tcp_port)
+    _require_private_lan_ip(peer_ip)
+    if p2p_bind_ip == peer_ip:
+        raise ValueError("Kad routing requires distinct client addresses")
+    peer = kad_nodes.BootstrapContact(peer_ip, peer_spec.udp_port, peer_spec.tcp_port)
     rust_client.write_rust_profile(
         profile_dir,
         rust_repo=paths.rust_repo,
@@ -2799,7 +2803,8 @@ def run_lan_startup_campaign(
         proof = discovery.start_publication_witnesses(owned, p2p_bind_ip, target_spec.udp_port)
         witnesses = proof.endpoints
         report["network"].update(
-            serverEndpoint=server_endpoint, p2pBindIp=p2p_bind_ip, kadWitnessCount=len(witnesses)
+            serverEndpoint=server_endpoint, p2pBindIp=p2p_bind_ip, kadWitnessCount=len(witnesses),
+            seedBindIp=proof.seed_ip, readerBindIp=proof.reader_ip,
         )
         report["profiles"] = {
             "seed": _configure_lan_startup_profile(
@@ -2808,7 +2813,8 @@ def run_lan_startup_campaign(
                 spec=seed_spec,
                 peer_spec=target_spec,
                 lan_bind_addr=lan_bind_addr,
-                p2p_bind_ip=p2p_bind_ip,
+                p2p_bind_ip=proof.seed_ip,
+                peer_ip=p2p_bind_ip,
                 witnesses=witnesses,
                 server_endpoint=server_endpoint,
                 initial_reload=False,
@@ -2821,6 +2827,7 @@ def run_lan_startup_campaign(
                 peer_spec=seed_spec,
                 lan_bind_addr=lan_bind_addr,
                 p2p_bind_ip=p2p_bind_ip,
+                peer_ip=proof.seed_ip,
                 witnesses=witnesses,
                 server_endpoint=server_endpoint,
                 initial_reload=True,
@@ -2858,7 +2865,7 @@ def run_lan_startup_campaign(
             "POST",
             "/api/v1/kad/operations/bootstrap",
             API_KEY,
-            {"address": p2p_bind_ip, "port": seed_spec.udp_port},
+            {"address": proof.seed_ip, "port": seed_spec.udp_port},
         )
         rust_local_ed2k.request_json(
             seed_base_url,
@@ -2934,7 +2941,8 @@ def run_lan_startup_campaign(
                     seconds=observe_seconds, seed=sample_seed, root=paths.fixture_root,
                     target_db=target_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
                     seed_db=seed_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
-                    address=p2p_bind_ip, target_spec=target_spec, seed_spec=seed_spec,
+                    address=p2p_bind_ip, seed_ip=proof.seed_ip, reader_ip=proof.reader_ip,
+                    target_spec=target_spec, seed_spec=seed_spec,
                     launched=target_launched, report=witness,
                     fetch_diagnostics=fetch_diagnostics, checkpoint=checkpoint,
                 )
