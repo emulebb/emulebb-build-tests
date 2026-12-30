@@ -24,7 +24,24 @@ TAIL = 128 * 1024
 FRAGMENT = 8192
 
 
-def _serve(stream, seed: Path, digest: bytes, hashes: bytes, *, interrupt: bool, proof: dict) -> None:
+def _record_salvage(events, digest, size, ranges, proof):
+    """Corroborate every unrequested byte with the receiver's ICH recheck."""
+    matches = [event for event in events
+               if event.get("message") == "ED2K ICH re-hash salvaged corrupted part (gap filled from retained bytes)"
+               and event.get("file_hash") == digest.hex() and event.get("piece_index") == 1]
+    saved = size - PART - proof["requestedBytes"]
+    # Disjoint ranges within the file must include the changed byte at
+    # PART and the entire uncommitted tail, in either request order.
+    tail = sum(max(0, end - max(start, 2 * PART)) for start, end in ranges)
+    if (size != 2 * PART + TAIL or not 0 < saved < PART or len(matches) != 1
+            or matches[0].get("salvaged_bytes") != saved or tail != TAIL
+            or not any(start == PART for start, _ in ranges) or proof["servedBytes"] != proof["requestedBytes"]):
+        raise RuntimeError("Incomplete transfer without matching ICH salvage evidence")
+    proof.update(ichSalvagedBytes=saved, requestedRangesExclusive=[list(pair) for pair in sorted(ranges)])
+
+
+def _serve(stream, seed: Path, digest: bytes, hashes: bytes, *, interrupt: bool, proof: dict,
+           salvage_events=None) -> None:
     """Offer every part. Reject even one request overlapping retained good bytes."""
     size = seed.stat().st_size
     first = 0 if interrupt else PART
@@ -35,7 +52,16 @@ def _serve(stream, seed: Path, digest: bytes, hashes: bytes, *, interrupt: bool,
             stream, digest, hashes, name=NAME.encode("ascii"), offered=(1 << (len(hashes) // 16)) - 1,
             identity=b"resume-probe", receive=receive_frame, deadline=time.monotonic() + 120, frame_limit=192,
         )
-        for frame in frames:
+        while True:
+            try:
+                frame = next(frames)
+            except StopIteration:
+                break
+            except EOFError:
+                if interrupt or salvage_events is None:
+                    raise
+                _record_salvage(salvage_events(), digest, size, ranges, proof)
+                return
             slots = wire.decode_requested_parts(frame, file_hash=digest, file_size=size)
             if not slots:
                 raise RuntimeError("Missing valid requests for the isolated transfer")
@@ -231,7 +257,8 @@ def _case(smoke, package, binary, sha256, source, root, contract, proof):
             listener.listen(1)
             _connect(package, url)
             with _accept(listener) as stream:
-                _serve(stream, seed, digest, hashes, interrupt=False, proof=proof["resumedRequests"])
+                _serve(stream, seed, digest, hashes, interrupt=False, proof=proof["resumedRequests"],
+                       salvage_events=(lambda: smoke.shutdown_events(profile)) if damaged else None)
             proof["stage"] = "delivery"
             delivered = package._wait_for_download_delivery(
                 url, job, digest.hex(), incoming=incoming, expected_size=size, expected_sha256=payload["sha256"],

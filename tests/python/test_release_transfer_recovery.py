@@ -19,17 +19,22 @@ def tiny(monkeypatch):
     monkeypatch.setattr(recovery, "FRAGMENT", 4)
 
 
-def serve(monkeypatch, seed, slots, proof, *, interrupt):
+def serve(monkeypatch, seed, slots, proof, *, interrupt, events=None):
     digest = b"H" * 16
     frames = [
         wire.Ed2kFrame(wire.PROTO_EDONKEY, wire.OP_REQUESTPARTS,
                        digest + struct.pack("<6I", start, 0, 0, end, 0, 0))
         for start, end in slots
     ]
-    monkeypatch.setattr(recovery.partial, "upload_requests", lambda *a, **kw: iter(frames))
+    def requests(*args, **kwargs):
+        yield from frames
+        if events is not None:
+            raise EOFError("receiver finished")
+
+    monkeypatch.setattr(recovery.partial, "upload_requests", requests)
     sent = []
     recovery._serve(SimpleNamespace(sendall=sent.append), seed, digest, b"H" * 48,
-                    interrupt=interrupt, proof=proof)
+                    interrupt=interrupt, proof=proof, salvage_events=(lambda: events) if events is not None else None)
     return b"".join(wire.decode_frame_bytes(raw, peer_protocol=True).payload[24:] for raw in sent)
 
 
@@ -40,8 +45,7 @@ def test_refetch_control_rejects_intact_ranges_even_if_final_bytes_match(monkeyp
     proof = {}
     initial = serve(monkeypatch, seed, [(0, 32), (32, 64), (64, 80)], proof, interrupt=True)
     assert initial == data[:68] and proof["requestedBytes"] == 80 and proof["servedBytes"] == 68
-    # The damaged second part must be requested again, along with the
-    # entire tail even though the first peer emitted its initial fragment.
+    # With no proven salvage, require the full damaged part and tail.
     proof = {}
     resumed = serve(monkeypatch, seed, [(32, 64), (64, 80)], proof, interrupt=False)
     assert data[:32] + resumed == data
@@ -53,6 +57,28 @@ def test_refetch_control_rejects_intact_ranges_even_if_final_bytes_match(monkeyp
     assert proof["rejectedRange"] == [0, 32] and proof["servedBytes"] == 0
     with pytest.raises(RuntimeError, match="Duplicate"):
         serve(monkeypatch, seed, [(32, 64), (48, 64)], {}, interrupt=False)
+
+
+def test_rechecked_part_can_reuse_only_confirmed_ich_bytes(monkeypatch, tmp_path, tiny):
+    seed = tmp_path / "seed"
+    data = bytes(range(80))
+    seed.write_bytes(data)
+    event = {"message": "ED2K ICH re-hash salvaged corrupted part (gap filled from retained bytes)",
+             "piece_index": 1, "file_hash": (b"H" * 16).hex(), "salvaged_bytes": 24}
+    proof = {}
+    ranges = [(64, 80), (32, 40)]
+    resumed = serve(monkeypatch, seed, ranges, proof, interrupt=False, events=[event])
+    assert resumed == data[64:] + data[32:40]
+    assert proof["servedBytes"] == proof["requestedBytes"] == 24
+    assert proof["ichSalvagedBytes"] == 24 and proof["requestedRangesExclusive"] == [[32, 40], [64, 80]]
+    assert "requestedRangeExclusive" not in proof
+    for changed in ([], [event, event], [dict(event, piece_index=0)], [dict(event, message="unrelated")],
+                    [dict(event, file_hash="wrong")], [dict(event, salvaged_bytes=23)]):
+        with pytest.raises(RuntimeError, match="salvage"):
+            serve(monkeypatch, seed, ranges, {}, interrupt=False, events=changed)
+    for missing in ([(33, 41), (64, 80)], [(32, 41), (65, 80)], [(64, 80)]):
+        with pytest.raises(RuntimeError, match="salvage"):
+            serve(monkeypatch, seed, missing, {}, interrupt=False, events=[event])
 
 
 def test_missing_requests_cannot_be_counted_as_recovery(monkeypatch, tmp_path, tiny):
