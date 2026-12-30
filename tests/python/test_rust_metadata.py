@@ -16,7 +16,7 @@ def rust_repo() -> Path:
     return contract_repository(get_required_emule_workspace_root(), Path(__file__).resolve().parents[2], "emulebb-rust")
 
 
-@pytest.mark.parametrize("source", [149, 150, 151, 152, 153, 154, 155, 156, 157])
+@pytest.mark.parametrize("source", [149, 150, 151, 152, 153, 154, 155, 156, 157, 158])
 def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)
@@ -25,15 +25,16 @@ def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
                      (rust_metadata.UPGRADE_FIXTURE_SCHEMA,))
         conn.execute("UPDATE app_settings SET overrides_json = json_object('sharing', "
                      "json_object('kadBuddyMaxSlots', 0, 'kadPublishMaxPacketsPerSecond', 7), "
-                     "'network', json_object('autoSeedDiscovery', 0, 'autoConnect', 0), "
+                     "'network', json_object('autoSeedDiscovery', 0, 'autoConnect', 0, 'rememberKadBuddies', 0), "
                      "'transfers', json_object('maxConcurrentDownloads', NULL))")
         conn.commit()
         rust_metadata.prepare_upgrade_fixture(conn, source)
         assert bool(conn.execute("PRAGMA table_info(kad_buddy_candidates)").fetchall()) == (source >= 157)
         assert conn.execute(
-            "SELECT json_type(overrides_json, '$.network.autoSeedDiscovery'), "
+            "SELECT json_type(overrides_json, '$.network.rememberKadBuddies'), "
+            "json_extract(overrides_json, '$.network.autoSeedDiscovery'), "
             "json_extract(overrides_json, '$.network.autoConnect') FROM app_settings"
-        ).fetchone() == (None, 0)
+        ).fetchone() == (None, 0 if source >= 158 else None, 0)
         controls = conn.execute(
             "SELECT json_extract(overrides_json, '$.sharing.kadBuddyMaxSlots'), "
             "json_extract(overrides_json, '$.sharing.kadPublishMaxPacketsPerSecond'), "

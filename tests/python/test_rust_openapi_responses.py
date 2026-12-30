@@ -59,6 +59,29 @@ def test_search_title_evidence_is_bounded_and_includes_no_addresses():
             validate_openapi_schema(document, schema, {**warning, **bad})
 
 
+def test_kad_recovery_is_bounded_and_does_not_list_peer_identities():
+    document = load_openapi_document()
+    components = document["components"]["schemas"]
+    assert "kadRecovery" in components["NetworkDiagnostics"]["required"]
+    schema = components["KadRecoveryDiagnostics"]
+    data = {
+        "probeGradingPaused": False,
+        "heldContacts": 0,
+        "agingPauses": 0,
+        "probesWhilePaused": 0,
+        "buddyCandidates": 0,
+        "unansweredBuddyCandidates": 0,
+        "buddyReasksAccepted": 0,
+        "buddyReasksFull": 0,
+        "buddyReasksClosed": 0,
+    }
+    validate_openapi_schema(document, schema, data)
+    for bad in ({"heldContacts": 65}, {"buddyCandidates": 17}, {"unansweredBuddyCandidates": 17},
+                {"peer": "unbounded"}, {"agingPauses": -1}, {"probeGradingPaused": "false"}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**data, **bad})
+
+
 def test_operator_diagnostics_are_small_nonnegative_and_label_free():
     document = load_openapi_document()
     components = document["components"]["schemas"]

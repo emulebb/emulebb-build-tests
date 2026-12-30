@@ -34,8 +34,8 @@ _FULL_SETTINGS_SCHEMA = ("emulebb.metadata", 122)
 
 # Both the offline importer and Android debug smoke use freshly initialized,
 # disposable profiles. Review these reverse steps with every schema change.
-UPGRADE_FIXTURE_SCHEMA = 158
-UPGRADE_FIXTURE_SOURCES = (157, 156, 155, 154, 153, 152, 151, 150, 149)
+UPGRADE_FIXTURE_SCHEMA = 159
+UPGRADE_FIXTURE_SOURCES = (158, 157, 156, 155, 154, 153, 152, 151, 150, 149)
 
 
 def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) -> None:
@@ -51,13 +51,15 @@ def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) ->
         marker = database.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall()
         if marker != [("emulebb.metadata", UPGRADE_FIXTURE_SCHEMA)]:
             raise RuntimeError("Refresh the upgrade fixture for the selected Rust schema")
-        # Version 158 accepts a new optional restart setting. Leave older
-        # providers' explicit nulls and existing edit revisions untouched.
-        database.execute(
-            "UPDATE app_settings SET overrides_json = "
-            "json_remove(overrides_json, '$.network.autoSeedDiscovery') "
-            "WHERE json_type(overrides_json, '$.network.autoSeedDiscovery') IS NOT NULL"
-        )
+        # Remove only fields absent from the selected source declaration.
+        # An explicit null elsewhere and the edit revision must survive.
+        for version, key in ((159, "$.network.rememberKadBuddies"), (158, "$.network.autoSeedDiscovery")):
+            if source_schema < version:
+                database.execute(
+                    "UPDATE app_settings SET overrides_json = json_remove(overrides_json, ?1) "
+                    "WHERE json_type(overrides_json, ?1) IS NOT NULL",
+                    (key,),
+                )
         if source_schema < 157:
             database.execute("DROP TABLE kad_buddy_candidates")
         if source_schema < 156:
