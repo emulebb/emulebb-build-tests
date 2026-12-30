@@ -14,4 +14,4 @@ from emule_test_harness.rust_upload_wait_recovery import main  # noqa: E402
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
