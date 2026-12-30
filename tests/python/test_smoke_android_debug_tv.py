@@ -291,3 +291,83 @@ def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch
         ("app-managed", 49152, True), ("activate", "stop_service"), ("Stopped", True),
         ("forward", "--remove", "tcp:49152"), ("rm", "-f", "/owned-ui.xml"),
     ]
+
+
+@pytest.mark.parametrize("abi", ["arm64-v8a", "armeabi-v7a"])
+@pytest.mark.parametrize("wrong_abi", [False, True])
+def test_translated_debug_smoke_forces_and_proves_one_arm_slice(monkeypatch, tmp_path, abi, wrong_abi):
+    properties = {"ro.kernel.qemu": "1", "sys.boot_completed": "1", "ro.build.version.sdk": "30",
+                  "ro.product.cpu.abi": "x86_64", "ro.debuggable": "1",
+                  "ro.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a",
+                  "ro.dalvik.vm.native.bridge": "libndk_translation.so"}
+    commands = []
+    reports = []
+    lifecycle = []
+    payload = str(tmp_path / "universal.apk")
+
+    def run(command, **kwargs):
+        if command[1:] == ["version"]:
+            return SimpleNamespace(stdout="Android Debug Bridge version 1.0.41")
+        args = tuple(command[5:])
+        commands.append(args)
+        output = ""
+        if args[:2] == ("shell", "getprop"):
+            output = properties[args[2]]
+        elif args == ("shell", "id", "-u"):
+            output = "2000"
+        elif args == ("shell", "am", "get-current-user"):
+            output = "0"
+        elif args == ("shell", "dumpsys", "package", tv.APPLICATION_ID):
+            output = "primaryCpuAbi=" + ("x86_64" if wrong_abi else abi)
+        return SimpleNamespace(stdout=output, returncode=0)
+
+    monkeypatch.setattr(tv.sys, "argv", [
+        "smoke", "--adb", tv.sys.executable, "--serial", "emulator-5580",
+        "--manifest", str(tmp_path / "manifest.json"), "--manifest-sha256", "a" * 64,
+        "--source-sha", "b" * 40, "--certificate-sha256", "c" * 64,
+        "--abi", abi, "--min-sdk", "28", "--expected-api", "30", "--universal-tv",
+        "--report", str(tmp_path / "smoke.json"),
+    ])
+    monkeypatch.setattr(tv, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(tv, "admit_debug_payload", lambda *args, **kwargs: {
+        "payloadPath": payload, "abis": ["arm64-v8a", "x86_64", "armeabi-v7a"],
+        "apk": {"sha256": "d" * 64}, "buildIdentity": {},
+    })
+    monkeypatch.setattr(tv, "existing_adb_server_version", lambda port: 41)
+    monkeypatch.setattr(tv.subprocess, "run", run)
+    monkeypatch.setattr(tv, "_write_report", lambda path, report: reports.append(report))
+    monkeypatch.setattr(tv, "launch_main", lambda *args: None)
+    monkeypatch.setattr(tv, "smoke_expanded_daemon", lambda *args, **kwargs: lifecycle.append(kwargs["api"]))
+    if wrong_abi:
+        with pytest.raises(RuntimeError, match="unexpected ABI"):
+            tv.main()
+        assert not lifecycle and reports[0]["failureStage"] == "package-abi"
+    else:
+        assert tv.main() == 0
+        assert lifecycle == [30] and reports[0]["authenticatedDaemonSmoke"]
+        assert reports[0]["installedPrimaryAbi"] == reports[0]["abi"] == abi
+        assert reports[0]["guestAbi"] == "x86_64" and reports[0]["executionMode"] == "translated"
+        assert reports[0]["nativeBridge"] and not reports[0]["publishable"]
+    assert [c for c in commands if c[0] == "install"] == [("install", "-R", "--abi", abi, payload)]
+    assert commands[-1] == ("uninstall", tv.APPLICATION_ID)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("abi", "x86"), ("host", "x86"), ("min_sdk", 31), ("api", 29), ("expected_api", 28),
+    ("universal_tv", False), ("ro.debuggable", "0"), ("-u", "0"), ("get-current-user", "10"),
+    (tv.APPLICATION_ID, "package:" + tv.APPLICATION_ID), ("ro.product.cpu.abilist", "x86_64,armeabi-v7a"),
+    ("ro.product.cpu.abilist", "x86_64,,arm64-v8a"), ("ro.dalvik.vm.native.bridge", ""),
+    ("ro.dalvik.vm.native.bridge", "0"), ("ro.dalvik.vm.native.bridge", "/bad/path.so"),
+])
+def test_translated_debug_rejects_unsupported_or_stale_guest_before_install(field, value):
+    values = {"abi": "arm64-v8a", "host": "x86_64", "min_sdk": 28, "expected_api": 30, "api": 30,
+              "universal_tv": True, "ro.debuggable": "1", "-u": "2000", "get-current-user": "0",
+              tv.APPLICATION_ID: "", "ro.product.cpu.abilist": "x86_64,arm64-v8a",
+              "ro.dalvik.vm.native.bridge": "libndk_translation.so", field: value}
+
+    def adb(*command):
+        assert command[0] == "shell"
+        return SimpleNamespace(stdout=values[command[-1]])
+
+    with pytest.raises(RuntimeError):
+        tv._translated_guest(adb, SimpleNamespace(**values), values["host"], values["api"])
