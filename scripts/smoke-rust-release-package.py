@@ -1463,6 +1463,7 @@ def _smoke_binary(
     p2p_ip = _local_p2p_ip()
     seeder_profile = temp_root / "seeder-profile"
     selection = ProfileSelection(temp_root, binary, app_run, profile_route) if profile_route else None
+    direct_launch = selection.prepare_direct_launch(seeder_profile) if selection else None
     if selection:
         selection.initialize()
     leecher_profile = selection.profile if selection else temp_root / "leecher-profile"
@@ -1522,7 +1523,9 @@ def _smoke_binary(
         if selection:
             selection.protect_install()
             launch_options["launch"] = selection.launch(restart=False)
-        seeder_process, seeder_log = _start_daemon(binary, seeder_profile, seeder_log_path)
+        seeder_process, seeder_log = _start_daemon(
+            binary, seeder_profile, seeder_log_path, **({"launch": direct_launch} if direct_launch else {})
+        )
         log_handles.append(seeder_log)
         leecher_process, leecher_log = _start_daemon(binary, leecher_profile, leecher_log_path, **launch_options)
         log_handles.append(leecher_log)
@@ -1534,6 +1537,8 @@ def _smoke_binary(
         contenders = None
         if selection:
             selection.verify_owner()
+            if direct_launch:
+                selection.verify_owner(seeder_profile)
         if verify_profile_ownership:
             contenders = _reject_offline_profile_writers(binary, leecher_profile, leecher_base_url, temp_root)
         request_json(seeder_base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
@@ -2569,6 +2574,7 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
                            rust_repo=rust_repo, render_webui=render_webui,
                            verify_profile_ownership=verify_profile_ownership, expected_identity=expected_identity,
                            public_capture_path=public_capture_path, local_single_transfer=local_single_transfer,
+                           profile_route="portable" if portable_port is None else None,
                            **({"armv7_delivery_diagnostics": True} if armv7_delivery_diagnostics else {}))
     if evidence is not None:
         result["portableAbi"] = evidence

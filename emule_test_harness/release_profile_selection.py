@@ -47,6 +47,7 @@ class ProfileSelection:
             path.mkdir(parents=True)
         self.blocked.write_bytes(b"unavailable")
         self.modes = {}
+        self.direct_proof = {}
         if entry:
             if route == "bundle" and 'if command -v open ' not in entry.read_text(encoding="utf-8"):
                 raise RuntimeError("The app launcher must allow an isolated browser-free run")
@@ -100,6 +101,47 @@ class ProfileSelection:
             text=True, encoding="utf-8", errors="replace", check=False,
         )
 
+    def prepare_direct_launch(self, seeder_profile: Path) -> ProfileLaunch | None:
+        """Check failure before first use. Reuse the transfer seeder for standalone macOS startup."""
+        if self.route == "appimage":
+            return None
+        binary = self.binary
+        if self.route == "bundle":
+            # Keep the signed installation pristine. The DMG daemon has only system dependencies.
+            if seeder_profile.resolve().parent != self.scope.parent.resolve():
+                raise RuntimeError("Standalone CLI requires an isolated package seeder")
+            seeder_profile.mkdir()
+            binary = seeder_profile / self.binary.name
+            shutil.copy2(self.binary, binary)
+            # The seeder also serves the packaged WebUI from beside its executable.
+            shutil.copytree(self.binary.parent / "webui", binary.parent / "webui", symlinks=True)
+        home = self.scope / "direct home"
+        home.mkdir()
+        env = self._environment()
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), USERPROFILE=str(home),
+                   LOCALAPPDATA=str(home), APPDATA=str(home))
+        # An existing directory cannot be opened as a writable lock even when running as root.
+        lock = binary.parent / ".emulebb-profile.lock"
+        database = binary.parent / RUST_PROFILE_METADATA_FILE
+        lock.mkdir()
+        try:
+            # Offline settings require --profile, so only daemon startup probes the implicit root.
+            failed = subprocess.run([str(binary)], cwd=self.first, env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=30, text=True, encoding="utf-8",
+                                    errors="replace", check=False)
+            if (not failed.returncode or "failed to open ownership lock for profile" not in failed.stderr
+                    or database.exists() or any(home.iterdir()) or any(self.temp.iterdir())
+                    or self._inventory() != self.baseline):
+                raise RuntimeError("Direct CLI did not reject the blocked executable-directory profile")
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Direct CLI did not stop after encountering a blocked profile") from None
+        finally:
+            lock.rmdir()
+        self.direct_proof["blockedDirectDefaultRejected"] = True
+        if self.route == "bundle":
+            return ProfileLaunch([str(binary)], self.second, env)
+        return None
+
     def initialize(self) -> None:
         """Use a relative explicit path for intentional first creation, with no home fallback."""
         database = self.profile / RUST_PROFILE_METADATA_FILE
@@ -129,11 +171,13 @@ class ProfileSelection:
         for path, mode in self.modes.items():
             path.chmod(mode)
 
-    def verify_owner(self) -> None:
-        relative = os.path.relpath(self.profile, self.second)
+    def verify_owner(self, profile: Path | None = None) -> None:
+        relative = os.path.relpath(profile or self.profile, self.second)
         result = self._offline("--profile", relative, "settings", "get", "network.nickname", direct=True)
         if result.returncode == 0 or "profile is already in use:" not in result.stderr:
             raise RuntimeError("Direct CLI did not encounter the active packaged profile owner")
+        if profile is not None and self.route == "bundle":
+            self.direct_proof["standaloneCliRoot"] = "executable-directory"
 
     def finish(self) -> dict:
         relative = os.path.relpath(self.profile, self.second)
@@ -159,5 +203,6 @@ class ProfileSelection:
             "markerRetained": True, "temporaryPayloadReopened": True, "deliveryVerified": True,
             "unavailableProfileRejected": True, "outsideWritesDetected": False,
             "readOnlyInstallDirectories": bool(self.modes),
+            **self.direct_proof,
             **({"missingHomeRejected": True} if self.route != "portable" else {}),
         }
