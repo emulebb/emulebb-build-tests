@@ -140,8 +140,16 @@ def _verify_candidate_settings(data: dict, defaults: dict, overrides: dict) -> N
                 return False
         return True
 
+    # The generated snapshot uses desktop defaults. Apply the Android default
+    # before resolving overrides so even an explicit false keeps its custom mode.
+    network = defaults["network"]
+    discovery = network["autoSeedDiscovery"]
+    if discovery["mode"] != "default" or discovery["value"] is not True:
+        raise RuntimeError("Unexpected desktop default for network.autoSeedDiscovery")
+    android_network = {**network, "autoSeedDiscovery": {**discovery, "value": False}}
+    android_defaults = {**defaults, "network": android_network}
     if (data["application"]["pendingRestart"] or data["application"]["failed"]
-            or not matches(defaults, overrides, data["saved"], data["effective"])):
+            or not matches(android_defaults, overrides, data["saved"], data["effective"])):
         raise RuntimeError("Android candidate settings differ from retained overrides and target defaults")
 
 

@@ -218,14 +218,45 @@ def test_candidate_webui_requires_live_apk_bytes(tmp_path, monkeypatch, changed)
         upgrade._verify_candidate_webui(1234, apk)
 
 
+@pytest.mark.parametrize("custom", [None, True, False], ids=["unset", "custom-on", "custom-off"])
+@pytest.mark.parametrize("change", ["mode", "saved", "effective", "type", "other-setting"])
+def test_candidate_uses_android_discovery_default_and_retains_overrides(custom, change):
+    defaults = {"network": {"autoSeedDiscovery": {"mode": "default", "value": True},
+                            "autoConnect": {"mode": "default", "value": True}}}
+    overrides = {} if custom is None else {"network": {"autoSeedDiscovery": custom}}
+    value = False if custom is None else custom
+    saved = copy.deepcopy(defaults)
+    discovery = saved["network"]["autoSeedDiscovery"]
+    discovery.update(mode="default" if custom is None else "custom", value=value)
+    effective = {"network": {"autoSeedDiscovery": value, "autoConnect": True}}
+    data = {"saved": saved, "effective": effective, "application": {"pendingRestart": [], "failed": []}}
+    upgrade._verify_candidate_settings(data, defaults, overrides)
+    assert defaults["network"]["autoSeedDiscovery"]["value"] is True
+
+    if change == "mode":
+        discovery["mode"] = "custom" if custom is None else "default"
+    elif change == "saved":
+        discovery["value"] = not value
+    elif change == "effective":
+        effective["network"]["autoSeedDiscovery"] = not value
+    elif change == "type":
+        effective["network"]["autoSeedDiscovery"] = int(value)
+    else:
+        saved["network"]["autoConnect"]["value"] = effective["network"]["autoConnect"] = False
+    with pytest.raises(RuntimeError, match="candidate settings"):
+        upgrade._verify_candidate_settings(data, defaults, overrides)
+
+
 @pytest.mark.parametrize("change", ["missing", "mode", "effective", "type", "null", "extra", "pending", "failed"])
 def test_candidate_requires_complete_applied_settings(change):
     defaults = {"group": {"added": {"mode": "default", "value": True},
                           "nullable": {"mode": "default", "value": "default"}}}
+    defaults["network"] = {"autoSeedDiscovery": {"mode": "default", "value": True}}
     overrides = {"group": {"nullable": None}}
     saved = copy.deepcopy(defaults)
+    saved["network"]["autoSeedDiscovery"]["value"] = False
     saved["group"]["nullable"] = {"mode": "custom", "value": None}
-    effective = {"group": {"added": True, "nullable": None}}
+    effective = {"group": {"added": True, "nullable": None}, "network": {"autoSeedDiscovery": False}}
     data = {"saved": saved, "effective": effective, "application": {"pendingRestart": [], "failed": []}}
     upgrade._verify_candidate_settings(data, defaults, overrides)
     if change == "missing":
