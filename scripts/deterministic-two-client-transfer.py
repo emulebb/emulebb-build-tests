@@ -285,6 +285,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-native-identity", action="store_true")
     parser.add_argument("--verify-queued-grant", action="store_true")
     parser.add_argument("--verify-native-sx2-clock", action="store_true")
+    parser.add_argument("--verify-native-late-file", action="store_true")
     parser.add_argument("--verify-duplicate-blocks", action="store_true")
     parser.add_argument("--verify-native-large-file-status", action="store_true")
     parser.add_argument("--verify-native-partial-threshold", action="store_true")
@@ -328,6 +329,7 @@ def historical_server_allowed(args: argparse.Namespace) -> bool:
         args.client2_identity == "stock_emule"
         and not args.verify_unlimited_offers and not args.verify_search_phrases and not args.verify_delayed_offers
         and not args.verify_native_identity and not args.verify_queued_grant and not args.verify_native_sx2_clock
+        and not args.verify_native_late_file
     )
 
 
@@ -342,6 +344,15 @@ def validate_args(args: argparse.Namespace) -> None:
                if name.startswith("verify_") and name != "verify_native_sx2_clock")
     ):
         raise ValueError("SX2 clock requires an isolated stock transfer with two 256 KiB fixtures")
+
+    if args.verify_native_late_file and (
+        args.client2_identity not in {"stock_emule", "amule"} or args.transfer_scenario != FULL_METADATA_LINK
+        or args.fixture_size_bytes != 2 * 1024 * 1024 or args.ed2k_server_repo or args.ed2k_server_connect_address
+        or args.p2p_bind_interface_name or args.p2p_bind_interface_address
+        or any(value for name, value in vars(args).items()
+               if name.startswith("verify_") and name != "verify_native_late_file")
+    ):
+        raise ValueError("Late file requires an isolated stock or aMule transfer with two 2 MiB fixtures")
 
     if args.verify_delayed_offers and (
         args.client2_identity != "stock_emule" or args.transfer_scenario != FULL_METADATA_LINK
@@ -3092,6 +3103,30 @@ def add_download(base_url: str, api_key: str, link: str, expected_hash: str, *,
     }
 
 
+def admit_late_file(base, key, job, digest, size, pair, alternate_hash, *, timeout):
+    """Bracket B admission with evidence of A's active partial payload on the same job."""
+    def partial():
+        row = rust_local_ed2k.download_detail(base, key, job, expected_hash=digest)
+        if row["state"] == "completed":
+            raise RuntimeError("First delivery preceded late admission")
+        if row["state"] != "downloading":
+            return None
+        present = rust_local_ed2k.download_part_totals(base, key, job)["presentBytes"]
+        return present if 0 < present < size else None
+
+    pair["beforeBytes"] = rust_local_ed2k.wait_for(
+        partial, timeout_seconds=min(90, timeout), interval_seconds=0.1,
+        description="partial primary download before late file", retry_exceptions=(),
+    )
+    pair["alternateRequestedAt"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    second = add_download(base, key, pair["alternateTransferLink"], alternate_hash)
+    pair["alternateAdmittedAt"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    pair["afterBytes"] = partial()
+    if pair["afterBytes"] is None or pair["afterBytes"] < pair["beforeBytes"]:
+        raise RuntimeError("Lost primary transfer during late admission")
+    return second
+
+
 def wait_for_download(base_url: str, api_key: str, *, download_id: str,
                       expected_hash: str, expected_name: str, expected_size: int,
                       timeout_seconds: float) -> dict[str, object]:
@@ -4973,7 +5008,8 @@ def main(argv: list[str] | None = None) -> int:
     test_high_id_pool: LanIpPool | None = None
     test_high_id_address: str | None = None
     native_sx2_callback = args.transfer_scenario == NATIVE_SX2_CALLBACK
-    native_sx2 = native_sx2_callback or args.verify_native_sx2_clock
+    native_pair = args.verify_native_sx2_clock or args.verify_native_late_file
+    unindexed = native_sx2_callback or native_pair
     native_sx2_capture: native_windows_network.ManagedDumpcapCapture | None = None
     grant_capture: native_windows_network.ManagedDumpcapCapture | None = None
     native_target_bind_address = ""
@@ -5024,7 +5060,7 @@ def main(argv: list[str] | None = None) -> int:
             if not amule_availability.available:
                 raise RuntimeError(f"Could not verify the aMule reference client: {amule_availability.reason}")
         use_test_net_2 = (
-            verify_amule_browse or native_sx2 or args.verify_native_identity
+            verify_amule_browse or unindexed or args.verify_native_identity
             or args.verify_queued_grant or args.verify_duplicate_blocks
         )
         if args.transfer_scenario == RELAYED_REASK or use_test_net_2:
@@ -5120,19 +5156,21 @@ def main(argv: list[str] | None = None) -> int:
             "sha256": fixture_sha256,
             "pattern": fixture_pattern,
         }
-        native_sx2_link = native_browse_fixture_link(fixture_file, fixture_sha256) if native_sx2 else None
+        unindexed_link = native_browse_fixture_link(fixture_file, fixture_sha256) if unindexed else None
         unindexed_fixture_hashes = (
-            (str(parse_ed2k_file_link(native_sx2_link)["hash"]),) if native_sx2_link is not None else ()
+            (str(parse_ed2k_file_link(unindexed_link)["hash"]),) if unindexed_link is not None else ()
         )
-        if args.verify_native_sx2_clock:
-            alternate = fixture_dir / "deterministic-native-sx2-alternate.bin"
+        if native_pair:
+            pair_name = "native_late_file" if args.verify_native_late_file else "native_sx2_clock"
+            alternate = fixture_dir / ("deterministic-native-late-alternate.bin" if args.verify_native_late_file
+                                       else "deterministic-native-sx2-alternate.bin")
             alternate_sha256 = write_fixture_file(alternate, args.fixture_size_bytes, seed=0xED2B0609)
             alternate_link = native_browse_fixture_link(alternate, alternate_sha256)
             alternate_hash = str(parse_ed2k_file_link(alternate_link)["hash"])
             if alternate_hash.lower() == unindexed_fixture_hashes[0].lower():
-                raise RuntimeError("SX2 clock requires distinct files")
+                raise RuntimeError("Native pair requires distinct files")
             unindexed_fixture_hashes += (alternate_hash,)
-            clock = report["checks"]["native_sx2_clock"] = {
+            pair = report["checks"][pair_name] = {
                 "alternateFile": alternate.name, "alternateSha256": alternate_sha256,
             }
 
@@ -5153,7 +5191,7 @@ def main(argv: list[str] | None = None) -> int:
             protocol_obfuscation=(
                 protocol_case.server_protocol_obfuscation
                 if protocol_case is not None
-                else not (native_sx2 or args.verify_queued_grant or args.verify_delayed_offers)
+                else not (unindexed or args.verify_queued_grant or args.verify_delayed_offers)
             ),
             offerfiles_v1=args.verify_offerfiles_v1_stock_fallback or args.verify_delayed_offers,
             offerfiles_batch_max=legacy_offer_evidence.LATE_BATCH if args.verify_delayed_offers else None,
@@ -5611,7 +5649,7 @@ def main(argv: list[str] | None = None) -> int:
                 'network.p2p.udpPort': ports['client1_udp'],
                 'security.obfuscationEnabled': (
                     protocol_case.client_crypt_supported if protocol_case is not None
-                    else not (native_sx2 or args.verify_download_slot_recycle or args.verify_queued_grant
+                    else not (unindexed or args.verify_download_slot_recycle or args.verify_queued_grant
                               or args.verify_delayed_offers)
                 ),
                 'network.servers.acceptServerListUpdates': args.transfer_scenario == SERVER_TCP_METADATA,
@@ -5622,6 +5660,8 @@ def main(argv: list[str] | None = None) -> int:
                 **({'transfers.uploadLimitBytesPerSecond': 262_144} if args.verify_native_identity else {}),
                 # Observe the admitted server route before the 10 MiB delivery retires.
                 **({'transfers.downloadLimitBytesPerSecond': 1_048_576} if native_sx2_callback else {}),
+                # Keep A active long enough to admit B after a confirmed block, without pausing the socket.
+                **({'transfers.downloadLimitBytesPerSecond': 262_144} if args.verify_native_late_file else {}),
                 **({'transfers.uploadLimitBytesPerSecond': 65_536 if verify_amule_browse else 262_144,
                     'transfers.upload.sharedFilesVisibility': 'everyone'}
                    if args.verify_peer_browse else {}),
@@ -5762,7 +5802,7 @@ def main(argv: list[str] | None = None) -> int:
             # For the requester proof, reproduce the server-verified HighID
             # route instead of relying on Windows to select the managed alias.
             amule_bind_address = (
-                p2p_address if args.verify_native_identity or args.verify_queued_grant or (
+                p2p_address if args.verify_native_identity or args.verify_queued_grant or args.verify_native_late_file or (
                     verify_amule_browse and verify_reverse_browse
                 )
                 else native_target_bind_address
@@ -5785,7 +5825,7 @@ def main(argv: list[str] | None = None) -> int:
                 queued_upload=args.verify_queued_grant,
             )
         else:
-            plain_fixture = args.verify_download_slot_recycle or args.verify_queued_grant or args.verify_native_sx2_clock
+            plain_fixture = args.verify_download_slot_recycle or args.verify_queued_grant or native_pair
             fixture_crypt_override = False if plain_fixture else None
             configure_client_profile(
                 config_dir=Path(client2["config_dir"]),
@@ -6025,29 +6065,35 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     "Could not resolve the launched client2 process identity."
                 )
-        if native_sx2:
-            if native_sx2_link is None:
-                raise RuntimeError("Native SX2 file link was not initialized")
-            current_phase = "native_sx2_low_id_login" if native_sx2_callback else "native_sx2_clock_login"
+        if unindexed:
+            if unindexed_link is None:
+                raise RuntimeError("Native file link was not initialized")
+            current_phase = "native_sx2_low_id_login" if native_sx2_callback else f"{pair_name}_login"
             connected = server_control.wait_for_client(
                 client2_identity.nick, args.server_connect_timeout_seconds,
             )
-            if connected.get("high_id") is not args.verify_native_sx2_clock:
-                raise RuntimeError(f"Wrong native SX2 publisher ID class: {connected!r}")
+            if connected.get("high_id") is not native_pair:
+                raise RuntimeError(f"Wrong native publisher ID class: {connected!r}")
             if args.client2_identity == "amule":
                 amule_client.wait_for_shared_file_count(
                     client2_control_exe, ec_port=ports["client2_ec"], ec_password=args.api_key,
-                    expected=1, timeout_seconds=args.server_publish_timeout_seconds,
+                    expected=len(unindexed_fixture_hashes), timeout_seconds=args.server_publish_timeout_seconds,
                 )
             else:
                 wait_for_stock_browse_catalog(client2_app, len(unindexed_fixture_hashes))
-            exported_link = native_sx2_link
+            exported_link = unindexed_link
             link_info = parse_ed2k_file_link(exported_link)
             transfer_hash = str(link_info["hash"])
             isolated = file_observer.observe(transfer_hash, int(link_info["size"]))
             if isolated["indexed"] or isolated["sources"] != 0:
-                raise RuntimeError("The native SX2 fixture unexpectedly appeared in server search or sources")
-            report["checks"]["native_sx2_server_isolation"] = isolated
+                raise RuntimeError("The unindexed fixture unexpectedly appeared in server search or sources")
+            if args.verify_native_late_file:
+                pair["serverIsolation"] = isolated
+                pair["alternateServerIsolation"] = file_observer.observe(alternate_hash, args.fixture_size_bytes)
+                if pair["alternateServerIsolation"]["indexed"] or pair["alternateServerIsolation"]["sources"] != 0:
+                    raise RuntimeError("Late fixture appeared in server search or sources")
+            else:
+                report["checks"]["native_sx2_server_isolation"] = isolated
             report["checks"]["client2_server_client"] = connected
             report["checks"]["client2_shared_file_link"] = {
                 "adapter": "unindexed-native-publisher", "link": exported_link, "parsed": link_info,
@@ -7219,9 +7265,9 @@ def main(argv: list[str] | None = None) -> int:
                 protocol_case
             )
             stimulus_mode = "direct-source-link-with-profile-identity"
-        if args.verify_native_sx2_clock:
+        if native_pair:
             if not report["checks"]["client_id_classes"]["all_high_id"]:
-                raise RuntimeError("SX2 clock requires two verified HighID clients")
+                raise RuntimeError("Native pair requires two verified HighID clients")
             source_user_hash = native_network_user_hash(Path(client2["config_dir"]), args.client2_identity).hex()
             stimulus_mode = "direct-source-link-with-profile-identity"
         transfer_base_link = exported_link
@@ -7323,9 +7369,22 @@ def main(argv: list[str] | None = None) -> int:
             current_phase = "complete_native_queued_grant"
         else:
             intent = "stopped" if args.verify_disconnected_peer_browse else "started"
+            if args.verify_native_late_file:
+                pair["primaryRequestedAt"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
             admission = add_download(base_url, args.api_key, direct_source_link, transfer_hash, intent=intent)
         download_id = admission["jobId"]
         report["checks"]["client1_transfer_add"] = admission
+        if native_pair:
+            pair["alternateTransferLink"] = rust_local_ed2k.ed2k_link_with_source(
+                alternate_link, p2p_address, ports["client2_tcp"], source_user_hash,
+            )
+        if args.verify_native_late_file:
+            current_phase = "native_late_file_admit_during_primary"
+            second = admit_late_file(
+                base_url, args.api_key, download_id, transfer_hash, args.fixture_size_bytes,
+                pair, alternate_hash, timeout=args.transfer_completion_timeout_seconds,
+            )
+            current_phase = "complete_native_late_file"
         if args.verify_automatic_peer_browse:
             current_phase = "rust_automatically_browses_native_publisher"
             endpoint = f"{p2p_address}:{ports['client2_tcp']}"
@@ -7435,16 +7494,13 @@ def main(argv: list[str] | None = None) -> int:
             isolated = file_observer.observe(alternate_hash, args.fixture_size_bytes)
             if isolated["indexed"] or isolated["sources"] != 0:
                 raise RuntimeError("The alternate SX2 fixture appeared in server search or sources")
-            clock["alternateServerIsolation"] = isolated
-            link = rust_local_ed2k.ed2k_link_with_source(
-                alternate_link, p2p_address, ports["client2_tcp"], source_user_hash,
-            )
-            clock["alternateTransferLink"] = link
-            second = add_download(base_url, args.api_key, link, alternate_hash)
+            pair["alternateServerIsolation"] = isolated
+            second = add_download(base_url, args.api_key, pair["alternateTransferLink"], alternate_hash)
+        if native_pair:
             if second["jobId"] == download_id:
-                raise RuntimeError("SX2 clock reused the first download ID")
-            clock["jobIds"] = [download_id, second["jobId"]]
-            clock["alternateDelivery"] = rust_local_ed2k.wait_for_download_completed(
+                raise RuntimeError("Native pair reused the first download ID")
+            pair["jobIds"] = [download_id, second["jobId"]]
+            pair["alternateDelivery"] = rust_local_ed2k.wait_for_download_completed(
                 base_url, args.api_key, second["jobId"], expected_hash=alternate_hash,
                 expected_size=args.fixture_size_bytes, expected_sha256=alternate_sha256,
                 expected_delivery_path=rust_incoming / alternate.name,
@@ -7749,16 +7805,23 @@ def main(argv: list[str] | None = None) -> int:
             client1_process, base_url, args.api_key, request_json=rust_local_ed2k.request_json,
         )
         report["checks"]["client1_shutdown"] = {"returnCode": code}
-        if args.verify_native_sx2_clock:
-            current_phase = "verify_native_sx2_clock"
+        if native_pair:
+            current_phase = f"verify_{pair_name}"
             # Require the final, contiguous run. An incomplete active tail cannot prove absence.
             capture = converged_live_wire.load_current_diag_capture(
                 rust_diagnostics_dir, side="rust", process_id=client1_process.pid,
             )
-            clock["packets"] = transfer_diagnostic_evidence.require_native_sx2_clock(
+            check_pair = (transfer_diagnostic_evidence.require_native_late_file if args.verify_native_late_file
+                          else transfer_diagnostic_evidence.require_native_sx2_clock)
+            pair["packets"] = check_pair(
                 capture.records, peer=f"{p2p_address}:{ports['client2_tcp']}", peer_hash=source_user_hash,
                 file_hashes=(transfer_hash, alternate_hash),
             )
+            if args.verify_native_late_file:
+                a, b = pair["packets"]["legs"]
+                for leg, start in ((a, pair["primaryRequestedAt"]), (b, pair["alternateRequestedAt"])):
+                    delay = datetime.fromisoformat(leg["payloadAt"]) - datetime.fromisoformat(start)
+                    leg["apiRequestToPayloadMs"] = delay.total_seconds() * 1000
         report["status"] = "passed"
         return 0
     except Exception as exc:
@@ -7964,7 +8027,8 @@ def main(argv: list[str] | None = None) -> int:
             test_high_id_pool.release()
             cleanup_key = (
                 "relayed_reask_high_id_address" if args.transfer_scenario == RELAYED_REASK
-                else "native_sx2_high_id_address" if native_sx2
+                else "native_late_file_high_id_address" if args.verify_native_late_file
+                else "native_sx2_high_id_address" if unindexed
                 else "native_smart_id_address" if args.transfer_scenario == NATIVE_SMART_ID
                 else "native_identity_high_id_address" if args.verify_native_identity
                 else "native_queued_high_id_address" if args.verify_queued_grant

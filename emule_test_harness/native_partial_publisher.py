@@ -8,6 +8,7 @@ import select
 import socket
 import struct
 import threading
+import time
 from functools import cache
 
 from . import ed2k_wire as wire
@@ -22,6 +23,50 @@ OP_HASHSETREQUEST, OP_HASHSETANSWER = 0x51, 0x52
 OP_STARTUPLOADREQ, OP_ACCEPTUPLOADREQ, OP_CANCELTRANSFER = 0x54, 0x55, 0x56
 OP_REQUESTFILENAME, OP_REQFILENAMEANSWER = 0x58, 0x59
 OP_PUBLICIP_REQ, OP_PUBLICIP_ANSWER = 0x97, 0x98
+
+
+def upload_requests(stream: socket.socket, digest: bytes, hashes: bytes, *, name: bytes, offered: int,
+                    identity: bytes, receive, deadline: float, frame_limit: int):
+    """Serve one bounded partial-source handshake and yield granted request frames."""
+    count = len(hashes) // 16
+    if len(hashes) != count * 16 or not 1 <= count <= 65535 or not 0 < offered < 1 << count:
+        raise ValueError("Invalid advertised part inventory")
+    address, port = stream.getsockname()
+    ip = socket.inet_aton(address)
+    hello = wire.peer_hello_payload(identity + ip, int.from_bytes(ip, "little"), port,
+                                    ((0xFB, 50 << 10), (wire.CT_EMULE_MISCOPTIONS2, 0x10)))
+    status = struct.pack("<H", count) + offered.to_bytes((count + 7) // 8, "little")
+    greeted = granted = False
+    for _ in range(frame_limit):
+        if time.monotonic() >= deadline:
+            break
+        stream.settimeout(max(0.001, deadline - time.monotonic()))
+        proto, op, payload = receive(stream)
+        if not greeted:
+            if (proto, op) != (wire.PROTO_EDONKEY, wire.OP_HELLO) or payload[:1] != b"\x10":
+                raise RuntimeError("Expected a peer HELLO for the local fixture")
+            stream.sendall(wire.encode_frame(wire.OP_HELLOANSWER, hello[1:]))
+            greeted = True
+        elif (proto, op, payload) == (wire.PROTO_EMULE, OP_PUBLICIP_REQ, b""):
+            stream.sendall(struct.pack("<BIB", wire.PROTO_EMULE, 5, OP_PUBLICIP_ANSWER) + ip)
+        elif payload[:16] != digest:
+            raise RuntimeError("Local peer changed file identity")
+        elif (proto, op) == (wire.PROTO_EDONKEY, wire.OP_REQUESTFILENAME):
+            answer = digest + struct.pack("<H", len(name)) + name
+            stream.sendall(wire.encode_frame(wire.OP_REQFILENAMEANSWER, answer))
+        elif (proto, op) == (wire.PROTO_EDONKEY, wire.OP_SETREQFILEID):
+            stream.sendall(wire.encode_frame(wire.OP_FILESTATUS, digest + status))
+        elif (proto, op) == (wire.PROTO_EDONKEY, OP_HASHSETREQUEST):
+            answer = digest + struct.pack("<H", count) + hashes
+            stream.sendall(wire.encode_frame(OP_HASHSETANSWER, answer))
+        elif (proto, op) == (wire.PROTO_EDONKEY, OP_STARTUPLOADREQ):
+            stream.sendall(wire.encode_frame(OP_ACCEPTUPLOADREQ))
+            granted = True
+        elif granted:
+            yield wire.Ed2kFrame(proto, op, payload)
+        else:
+            raise RuntimeError(f"Unexpected local peer frame {proto:02x}/{op:02x}")
+    raise TimeoutError("The local peer exhausted its time or frame limit")
 
 
 @cache

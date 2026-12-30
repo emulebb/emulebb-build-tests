@@ -419,6 +419,35 @@ def test_rust_openapi_smoke_uses_canonical_server_controls() -> None:
     }
 
 
+def test_discovery_import_probes_send_valid_empty_files_once_as_binary(monkeypatch):
+    module = rust_rest_conformance.load_rest_smoke_module()
+    expected = {
+        "/api/v1/servers/operations/import-met-file": b"\x0e\x00\x00\x00\x00",
+        "/api/v1/kad/operations/import-nodes-file": b"\x00\x00\x00\x00",
+    }
+    module.REST_CONTRACT_ROUTES = [route for route in module.REST_CONTRACT_ROUTES
+                                   if route["path"] in expected]
+    sent = []
+
+    def request(base, path, *, method="GET", api_key=None, **kwargs):
+        if path != "/api/v1/settings":
+            sent.append((method, path, api_key, kwargs))
+        document = {"data": {"ok": True, "recordsRead": 0, "recordsAccepted": 0, "bootstrapOnly": False},
+                    "meta": {"apiVersion": "v1", "settingsRevision": "1"}}
+        return {"status": 200, "content_type": "application/json", "json": document["data"],
+                "raw_json": document, "body_text": json.dumps(document)}
+
+    monkeypatch.setattr(module, "http_request", request)
+    summary = module.exercise_rest_contract_completeness("http://127.0.0.1:4711", "key", "contract")
+    assert len(summary["routes"]) == 2
+    assert all(row["ok"] and not row["skipped"] for row in summary["routes"]), summary["routes"]
+    assert sorted(sent) == sorted(
+        ("POST", path, "key", {"raw_body": body, "content_type": "application/octet-stream",
+                               "retry_transient": False})
+        for path, body in expected.items()
+    )
+
+
 def test_live_settings_fixture_uses_selected_contract_and_exact_observed_revision(monkeypatch):
     module = rust_rest_conformance.load_rest_smoke_module()
     module.REST_CONTRACT_ROUTES = [route for route in module.REST_CONTRACT_ROUTES

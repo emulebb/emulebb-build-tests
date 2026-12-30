@@ -96,6 +96,7 @@ def run() -> int:
         "--expected-harness-sha", spec["harnessSha"], "--expected-channel", spec["channel"],
         "--retained-package-sha256", spec["packageSha256"], "--report-path", report,
         "--windows-x86-http-timeout-seconds", "30", "--windows-x86-use-package-peer-timeout",
+        "--require-large-file-offsets",
     ]
     print("Starting the verified PE32 ZIP with a fresh profile and the package's default peer timeout", flush=True)
     with capture.open("xb") as log:

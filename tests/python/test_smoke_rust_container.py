@@ -232,6 +232,69 @@ def test_image_proves_expected_runtime_release_identity(image_runtime, architect
     )
 
 
+def test_s6_retries_bad_settings_without_restarting_the_container(image_runtime, monkeypatch):
+    token, owner = "d" * 32, "e" * 64
+    error = f"Error: failed to parse settings {smoke._BOOTSTRAP}: invalid table header\n"
+    observed, original = [], smoke.docker
+
+    def docker(*args, **kwargs):
+        if args[0] == "inspect" and ".RestartCount" in args[2]:
+            return SimpleNamespace(stdout=f"{owner} true 0 {token}")
+        if args == ("logs", "--tail", "256", owner):
+            observed.append("reject")
+            return SimpleNamespace(stdout="unrelated\n", stderr=error * observed.count("reject"))
+        if args == ("exec", owner, "mv", smoke._SAVED_BOOTSTRAP, smoke._BOOTSTRAP):
+            observed.append("restore")
+            return SimpleNamespace(returncode=0)
+        return original(*args, **kwargs)
+
+    def retry(probe, **kwargs):
+        assert probe() is None
+        return probe()
+
+    monkeypatch.setattr(smoke, "docker", docker)
+    monkeypatch.setattr(smoke, "wait_for", retry)
+    result = run_image_runtime(image_runtime, verify_startup_retry=True, run_id=token)
+    assert observed == ["reject", "reject", "restore"]
+    setup = next(args[-1] for args, _ in image_runtime.calls if args[0] == "run")
+    assert setup.index("emulebb-profile-init") < setup.index(smoke._SAVED_BOOTSTRAP) < setup.index("exec /init")
+    assert result["startupRetry"] == {
+        "supervisor": "s6", "cause": "invalid-settings", "rejectionsBeforeCorrection": 2,
+        "failedRetriesBeforeCorrection": 1, "dockerRestarts": 0, "sameContainer": True,
+        "oneAuthenticatedDaemonAfterCorrection": True,
+    }
+    assert image_runtime.key not in str(result["startupRetry"])
+
+
+@pytest.mark.parametrize("fault", ["restarted", "replaced", "foreign", "stopped"])
+def test_supervision_rejects_ownership_change_before_repair(monkeypatch, fault):
+    token, owner = "a" * 32, "b" * 64
+    correct = f"{owner} true 0 {token}"
+    states = iter((correct, {
+        "restarted": f"{owner} true 1 {token}", "replaced": f"{'c' * 64} true 0 {token}",
+        "foreign": f"{owner} true 0 {'d' * 32}", "stopped": f"{owner} false 0 {token}",
+    }[fault]))
+
+    def docker(*args, **kwargs):
+        if args[0] == "inspect":
+            return SimpleNamespace(stdout=next(states))
+        assert args[0] == "logs"
+        return SimpleNamespace(stdout=f"Error: failed to parse settings {smoke._BOOTSTRAP}: invalid\n" * 2, stderr="")
+
+    monkeypatch.setattr(smoke, "docker", docker)
+    with pytest.raises(RuntimeError, match="running image-smoke owner|container changed"):
+        smoke._restore_after_retries("test", token)
+
+
+def test_startup_fault_is_unavailable_in_compose(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--plain-compose", "bundle",
+                                     "--image", "local/test:stable", "--verify-startup-retry"])
+    with pytest.raises(SystemExit) as error:
+        smoke.main()
+    assert error.value.code == 2
+    assert "requires an isolated --archive" in capsys.readouterr().err
+
+
 def test_exact_candidate_proves_sigterm_and_completed_daemon_shutdown(image_runtime):
     image_runtime.shutdown_logs = (
         'INFO emulebb_daemon::shutdown: shutdown requested via process signal signal="SIGTERM"\n'

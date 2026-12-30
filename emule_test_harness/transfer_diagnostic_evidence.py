@@ -290,19 +290,12 @@ def _multipacket_request_parts(
     return {**identifier, "requestFilenamePartCount": part_count}, remaining
 
 
-def require_native_sx2_clock(
-    records: tuple[dict[str, Any], ...], *, peer: str, peer_hash: str, file_hashes: tuple[str, str],
-) -> dict[str, Any]:
-    """Check peer.startup.sx2 across two isolated stock downloads, without inferring a retry deadline."""
-    files = tuple(normalize_ed2k_hash(value) for value in file_hashes)
-    peer_hash = normalize_ed2k_hash(peer_hash)
-    if len(files) != 2 or files[0] == files[1] or peer_hash == "0" * 32:
-        raise ValueError("SX2 clock requires distinct files and one nonzero stock identity")
+def _native_peer_packets(records, peer, peer_hash, *, single_connection=False):
+    """Retain the exact peer's complete packets and reject unrelated direct downloads."""
     # load_current_diag_capture validates run, PID and sequence continuity. Reject a rotated prefix too.
     if not records or records[0]["seq"] != 1:
-        raise ValueError("Missing initial SX2 diagnostic events")
-    legs: list[dict[str, Any]] = []
-    fixture_size = 256 * 1024
+        raise ValueError("Missing initial paired diagnostic events")
+    closed = False
     for record in _matches(records, family="ed2k_tcp", event="packet"):
         body, keys = _body(record), record["keys"]
         if keys.get("peer") != peer:
@@ -312,11 +305,14 @@ def require_native_sx2_clock(
         # Inspect every send, including packets a convenience view could discard as malformed.
         if (body["direction"] == "recv" and body["outcome"] in {"recv_closed", "recv_cancelled"}
                 and body.get("rawLen") == 0 and not body.get("clearFrameHex")):
+            closed |= body["outcome"] == "recv_closed"
             continue
+        if single_connection and closed:
+            raise ValueError("Native traffic resumed after connection close")
         sending = body["direction"] == "send"
         expected = "send_succeeded" if sending else "accepted"
         if body["direction"] not in {"send", "recv"} or body["outcome"] != expected:
-            raise ValueError("Incomplete stock peer exchange")
+            raise ValueError("Incomplete native peer exchange")
         marker, opcode = body["protocolMarker"], body["opcode"]
         if sending:
             clear = bytes.fromhex(body["clearFrameHex"])
@@ -325,11 +321,86 @@ def require_native_sx2_clock(
                     or body["writtenLen"] != len(clear) or body["attemptedLen"] != len(clear)
                     or marker not in {wire.PROTO_EDONKEY, wire.PROTO_EMULE}
                     or (clear[0], clear[5]) != (marker, opcode)):
-                raise ValueError("Incomplete or ambiguous SX2 write")
+                raise ValueError("Incomplete or ambiguous native write")
             if len(clear) > 6:
                 _packet_payload(record)
         if keys.get("peerHash") is not None and keys["peerHash"] != peer_hash:
-            raise ValueError("Unexpected stock peer identity")
+            raise ValueError("Unexpected native peer identity")
+        yield record, sending, marker, opcode
+
+
+def require_native_late_file(
+    records: tuple[dict[str, Any], ...], *, peer: str, peer_hash: str, file_hashes: tuple[str, str],
+) -> dict[str, Any]:
+    """Check one HELLO and two independent grants for the native peer.startup and transfer-blocks fixture."""
+    from .native_partial_publisher import OP_ACCEPTUPLOADREQ, OP_CANCELTRANSFER, OP_STARTUPLOADREQ
+
+    files = tuple(normalize_ed2k_hash(value) for value in file_hashes)
+    peer_hash = normalize_ed2k_hash(peer_hash)
+    if len(files) != 2 or files[0] == files[1] or peer_hash == "0" * 32:
+        raise ValueError("Late file requires two distinct hashes and one nonzero identity")
+    result = {"peer": peer, "peerHash": peer_hash, "legs": [{"fileHash": name} for name in files]}
+    first, second = result["legs"]
+    leg = first
+    for record, sending, marker, opcode in _native_peer_packets(records, peer, peer_hash, single_connection=True):
+        kind = (marker, opcode)
+        seq = record["seq"]
+        digest = bytes.fromhex(leg["fileHash"])
+        if sending and kind == (wire.PROTO_EDONKEY, wire.OP_HELLO):
+            hello = _packet_payload(record)
+            if "hello" in result or len(hello) < 33 or hello[0] != 16:
+                raise ValueError("Expected exactly one direct HELLO")
+            result.update(hello=seq, helloAt=record["ts"])
+        elif not sending and kind == (wire.PROTO_EDONKEY, wire.OP_HELLOANSWER):
+            answer = wire.decode_login_request(_packet_payload(record)[:-6])
+            if ("hello" not in result or "answer" in result or answer["user_hash"].lower() != peer_hash
+                    or answer["tcp_port"] != int(peer.rsplit(":", 1)[1])):
+                raise ValueError("Expected one matching HELLOANSWER")
+            result["answer"] = seq
+        elif sending and kind == (wire.PROTO_EDONKEY, OP_STARTUPLOADREQ):
+            if "answer" not in result or "start" in leg or _packet_payload(record) != digest:
+                raise ValueError("Missing or duplicate native file negotiation")
+            leg.update(start=seq, startAt=record["ts"])
+        elif not sending and kind == (wire.PROTO_EDONKEY, OP_ACCEPTUPLOADREQ):
+            if "start" not in leg or "grant" in leg or _packet_payload(record):
+                raise ValueError("Unexpected native upload grant")
+            leg["grant"] = seq
+        elif sending and kind == (wire.PROTO_EDONKEY, wire.OP_REQUESTPARTS):
+            frame = wire.Ed2kFrame(marker, opcode, _packet_payload(record))
+            if "grant" not in leg or not wire.decode_requested_parts(frame, file_hash=digest, file_size=2 * 1024 * 1024):
+                raise ValueError("Part request without a fresh grant for the selected file")
+            leg.setdefault("request", seq)
+        elif not sending and kind in {(wire.PROTO_EDONKEY, wire.OP_SENDINGPART), (wire.PROTO_EMULE, 0x40)}:
+            payload = _packet_payload(record)
+            if "request" not in leg or len(payload) <= (24 if marker == wire.PROTO_EDONKEY else 20) or payload[:16] != digest:
+                raise ValueError("Unmatched native payload")
+            if "payload" not in leg:
+                leg.update(payload=seq, payloadAt=record["ts"])
+        elif sending and kind == (wire.PROTO_EDONKEY, OP_CANCELTRANSFER):
+            if leg is not first or "payload" not in first or len(_body(record)["clearFrameHex"]) != 12:
+                raise ValueError("Unexpected slot release in late file transfer")
+            result["cancel"] = seq
+            leg = second
+    if "payload" not in second:
+        raise ValueError("Missing late file transfer on the original connection")
+    for item in result["legs"]:
+        latency = datetime.fromisoformat(item["payloadAt"]) - datetime.fromisoformat(item["startAt"])
+        item["grantRequestToPayloadMs"] = latency.total_seconds() * 1000
+    return result
+
+
+def require_native_sx2_clock(
+    records: tuple[dict[str, Any], ...], *, peer: str, peer_hash: str, file_hashes: tuple[str, str],
+) -> dict[str, Any]:
+    """Check peer.startup.sx2 across two isolated stock downloads, without inferring a retry deadline."""
+    files = tuple(normalize_ed2k_hash(value) for value in file_hashes)
+    peer_hash = normalize_ed2k_hash(peer_hash)
+    if len(files) != 2 or files[0] == files[1] or peer_hash == "0" * 32:
+        raise ValueError("SX2 clock requires distinct files and one nonzero stock identity")
+    legs: list[dict[str, Any]] = []
+    fixture_size = 256 * 1024
+    for record, sending, marker, opcode in _native_peer_packets(records, peer, peer_hash):
+        keys = record["keys"]
         kind = (marker, opcode)
         if sending and kind == (wire.PROTO_EDONKEY, wire.OP_HELLO):
             hello = _packet_payload(record)

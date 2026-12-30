@@ -34,12 +34,14 @@ PROBE_TIMEOUT = 90
 SHUTDOWN_TIMEOUT = 30
 
 
-def launch(executable: Path, profile: Path) -> tuple[subprocess.Popen, str]:
-    """Give the daemon an independent session and explicitly null standard streams."""
+def launch(executable: Path, profile: Path, *, owned_console: bool = False) -> tuple[subprocess.Popen, str]:
+    """Detach by default. Only the isolated console worker inherits its own console."""
     options = {"start_new_session": True}
     null_device = "/dev/null"
     if os.name == "nt":
-        options = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        options = {} if owned_console else {
+            "creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        }
         null_device = "NUL"
     process = subprocess.Popen(
         [str(executable), "--profile", str(profile)], cwd=profile, close_fds=True,
@@ -80,7 +82,7 @@ def verify_network_profile(address: str, key: str) -> None:
         raise RuntimeError("The running fixture must keep automatic peer connections, eD2K, Kad and NAT disabled")
 
 
-def verify_shutdown_log(profile: Path, route: str) -> None:
+def shutdown_events(profile: Path) -> list[dict]:
     logs = sorted((profile / "logs").glob("emulebb-rust*.jsonl"))
     if not logs or len(logs) > 8 or sum(path.stat().st_size for path in logs) > 4 * 1024**2:
         raise RuntimeError("Expected the fresh standalone daemon's bounded profile logs")
@@ -89,6 +91,11 @@ def verify_shutdown_log(profile: Path, route: str) -> None:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
                 events.append(json.loads(line).get("fields", {}))
+    return events
+
+
+def verify_shutdown_log(profile: Path, route: str, *, checkpoints: bool = False) -> None:
+    events = shutdown_events(profile)
     messages = [fields.get("message", "") for fields in events]
     if any(message.startswith(("graceful network teardown timed out", "graceful network teardown failed",
                                "daemon terminated with an error")) for message in messages):
@@ -104,9 +111,16 @@ def verify_shutdown_log(profile: Path, route: str) -> None:
         raise RuntimeError(f"The profile did not record the selected {route} shutdown request")
     try:
         start = messages.index(TEARDOWN_START, index + 1)
-        messages.index(TEARDOWN_DONE, start + 1)
+        done = messages.index(TEARDOWN_DONE, start + 1)
     except ValueError as error:
         raise RuntimeError("The daemon must record teardown start and completion after shutdown") from error
+    if checkpoints:
+        required = ("upload_wait", "kad_snapshot", "http_drain", "persistence_drain")
+        phases = [fields for fields in events[index + 1:done] if fields.get("message") == "shutdown phase"]
+        if (messages.count(TEARDOWN_START) != 1 or messages.count(TEARDOWN_DONE) != 1
+                or any(fields.get("outcome") != "complete" for fields in phases)
+                or any(sum(fields.get("phase") == name for fields in phases) != 1 for name in required)):
+            raise RuntimeError("Missing or repeated final shutdown checkpoint")
 
 
 def verify_contract(path: Path, digest: str, workspace: Path) -> Path:
@@ -117,7 +131,7 @@ def verify_contract(path: Path, digest: str, workspace: Path) -> Path:
     return contract
 
 
-def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_contract: Path | None) -> dict:
+def prepare_profile(source: Path, profile: Path, openapi_contract: Path | None) -> str:
     key = secrets.token_hex(24)
     write_rust_profile(
         profile, rust_repo=source, rest_addr="127.0.0.1", rest_port=0, api_key=key,
@@ -129,6 +143,12 @@ def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_
         raise RuntimeError("A shutdown fixture cannot consume a previous run's listener or logs")
     if os.name != "nt" and stat.S_IMODE((profile / RUST_PROFILE_SETTINGS_FILE).stat().st_mode) != 0o600:
         raise RuntimeError("The fresh POSIX profile storage cannot preserve its required 0600 bootstrap mode")
+    return key
+
+
+def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_contract: Path | None) -> dict:
+    key = prepare_profile(source, profile, openapi_contract)
+    listener = profile / LISTENER_RECEIPT
     process, null_device = launch(executable, profile)
     address = None
     try:
@@ -165,7 +185,7 @@ def run_case(executable: Path, source: Path, profile: Path, route: str, openapi_
 
 
 def run_wsl(distribution: str, workspace: Path, output_root: Path, output: Path, binary: Path,
-            digest: str, source: Path, contract: Path, contract_pin: str) -> None:
+            digest: str, source: Path, contract: Path, contract_pin: str, *, startup_failures: bool = False) -> None:
     """Use inherited WSL login roots and one owned metadata mount for profile permissions."""
     from emule_test_harness.rust_upload_soak import (
         mount_wsl_output_with_metadata, unmount_wsl_output, wsl_metadata_path,
@@ -193,7 +213,7 @@ def run_wsl(distribution: str, workspace: Path, output_root: Path, output: Path,
             *wsl, "bash", "-lc", login_roots + 'exec python3 -B "$@"', "smoke", linux_workspace, linux_output,
             linux_script, "--binary", linux_binary, "--sha256", digest,
             "--rust-repo", linux_source, "--output-dir", wsl_metadata_path(mount, output),
-            "--openapi-contract", linux_contract, contract_pin,
+            "--openapi-contract", linux_contract, contract_pin, *(["--startup-failures"] if startup_failures else []),
         ]
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
     finally:
@@ -211,10 +231,20 @@ def main() -> None:
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--rust-repo", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--startup-failures", action="store_true",
+                        help="Also qualify rejected starts and loopback UDP conflicts in disposable profiles.")
     parser.add_argument("--openapi-contract", nargs=2, metavar=("PATH", "SHA256"),
                         help="Use a pinned workspace OpenAPI source in a provisioned standalone session")
     parser.add_argument("--wsl", metavar="DISTRO", help="Run the POSIX cases through a provisioned WSL distribution")
+    parser.add_argument("--windows-console", action="store_true",
+                        help="Also exercise Ctrl+C and Ctrl+Break on a new, isolated Windows console.")
+    parser.add_argument("--crash-recovery", action="store_true",
+                        help="Also interrupt an owned local transfer and prove verified-byte reuse offline.")
     args = parser.parse_args()
+    if args.crash_recovery and args.wsl is not None:
+        parser.error("--crash-recovery requires a direct native run")
+    if args.windows_console and (os.name != "nt" or args.wsl is not None):
+        parser.error("--windows-console requires a native Windows daemon")
     binary = args.binary.resolve(strict=True)
     workspace = get_required_emule_workspace_root().resolve(strict=True)
     source, output = args.rust_repo.resolve(strict=True), args.output_dir.resolve()
@@ -234,7 +264,7 @@ def main() -> None:
         if os.name != "nt" or contract is None or contract_pin is None:
             parser.error("--wsl requires a Windows host and an exact --openapi-contract input")
         run_wsl(args.wsl, workspace, get_workspace_output_root(), output, binary, args.sha256,
-                source, contract, contract_pin)
+                source, contract, contract_pin, startup_failures=args.startup_failures)
         return
     if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
         parser.error("Standalone shutdown smoke requires direct loopback REST access")
@@ -246,13 +276,31 @@ def main() -> None:
     if contract_pin is not None:
         result["openapiContractSha256"] = contract_pin
     try:
+        if args.startup_failures:
+            from emule_test_harness.startup_supervision import direct_startup
+
+            result["startup"] = {"status": "failed"}
+            direct_startup(sys.modules[__name__], binary, source, output / "startup", contract, result["startup"])
         for route in routes:
             result["cases"].append(run_case(binary, source, output / route, route, contract))
+        if args.windows_console:
+            from emule_test_harness.windows_console_shutdown import qualify
+
+            result["windowsConsole"] = qualify(binary, source, output / "console", contract=contract)
+        if args.crash_recovery:
+            from emule_test_harness.release_transfer_recovery import qualify
+
+            result["crashRecovery"] = {"status": "failed", "cases": []}
+            qualify(sys.modules[__name__], binary, args.sha256, source, output / "crash", contract,
+                    result["crashRecovery"])
         if file_sha256(binary) != args.sha256:
             raise RuntimeError("Pinned daemon bytes changed during the standalone smoke")
         if contract is not None and file_sha256(contract) != contract_pin:
             raise RuntimeError("Pinned OpenAPI contract bytes changed during the standalone smoke")
         result["status"] = "passed"
+    except Exception as error:
+        result.update(getattr(error, "package_smoke_diagnostics", {}))
+        raise
     finally:
         with report.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(result, stream, indent=2)

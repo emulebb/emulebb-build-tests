@@ -22,7 +22,8 @@ from emule_test_harness.android_adb_failure import AdbOperationFailure
 from emule_test_harness.android_apk_device import existing_adb_server_version
 from emule_test_harness.android_apk_lifecycle import (
     APPLICATION_ID, LEANBACK_CATEGORY, MAIN_ACTIVITIES, SETUP_SERVICE_PHASES, ProductionUi, _initial_visibility_facts,
-    _request, _require_storage_defaults, admit_debug_payload, dpad_activate, wait_dpad_state as _wait_tv_state,
+    _request, _require_storage_defaults, admit_debug_payload, dpad_activate, require_fresh_seed_discovery_disabled,
+    wait_dpad_state as _wait_tv_state,
 )
 from emule_test_harness.android_emulator import _app_identity
 from emule_test_harness.paths import get_workspace_output_root
@@ -146,7 +147,7 @@ def _tv_initial_status(adb, ui):
     }
 
 
-def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, api=None, startup_evidence=None):
+def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, api=None, startup_evidence=None, fresh_profile=True):
     """Exercise startup and shutdown through the app's own controls on an owned guest."""
     ui = ProductionUi(lambda *command: _ui_command(adb, *command), prefix=())
 
@@ -183,6 +184,8 @@ def smoke_expanded_daemon(adb, identity, *, tv_dpad=False, api=None, startup_evi
         if status != 200 or _request(port, "/api/v1/app")[0] != 401:
             raise RuntimeError("Debug app REST authentication did not pass")
         _app_identity(json.loads(raw), identity)
+        if fresh_profile:
+            require_fresh_seed_discovery_disabled(port, key)
         status, body = _request(port, "/")
         if status != 200 or b"<html" not in body.lower():
             raise RuntimeError("Debug app did not serve its bundled WebUI")
@@ -252,7 +255,7 @@ def smoke_schema_149_upgrade(adb, identity, output):
         _replace_profile_fixture(adb, PROFILE_DATABASE, candidate.read_bytes())
     _replace_profile_fixture(adb, PROFILE_SETTINGS, old_bootstrap)
 
-    smoke_expanded_daemon(adb, identity, api=28)
+    smoke_expanded_daemon(adb, identity, api=28, fresh_profile=False)
 
     backups = _run_as_shell(adb, f"printf '%s\\n' {PROFILE}/.emulebb-upgrade-*/backup").stdout.splitlines()
     backup_pattern = rf"{PROFILE}/\.emulebb-upgrade-[0-9a-f-]{{36}}/backup"
@@ -273,6 +276,27 @@ def smoke_schema_149_upgrade(adb, identity, output):
                     raise RuntimeError("Android source backup or destination had the wrong schema")
     return {"sourceSchema": 149, "targetSchema": UPGRADE_FIXTURE_SCHEMA,
             "sourceBootstrapPreserved": True, "newBootstrapApplied": True}
+
+
+def _translated_guest(adb, args, host, api):
+    """Admit only an explicit ARM slice on the empty API 30 translation guest."""
+    if (host != "x86_64" or args.abi not in {"arm64-v8a", "armeabi-v7a"}
+            or not args.universal_tv or (args.min_sdk, args.expected_api, api) != (28, 30, 30)):
+        raise RuntimeError("Select a matching emulator or the API 30 universal ARM debug smoke")
+
+    def shell(*command):
+        return adb("shell", *command).stdout.strip()
+
+    if (shell("getprop", "ro.debuggable") != "1" or shell("id", "-u") != "2000"
+            or shell("am", "get-current-user") != "0" or shell("pm", "list", "packages", "-u", APPLICATION_ID)):
+        raise RuntimeError("Select an empty, debuggable emulator with the default shell and user")
+    advertised = shell("getprop", "ro.product.cpu.abilist").split(",")
+    bridge = shell("getprop", "ro.dalvik.vm.native.bridge")
+    if (advertised[0] != host or args.abi not in advertised
+            or not all(re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", item) for item in advertised)
+            or not re.fullmatch(r"lib[a-zA-Z0-9_-]{1,96}\.so", bridge)):
+        raise RuntimeError("The emulator cannot translate the selected ARM ABI")
+    return {"guestAbi": host, "advertisedAbis": advertised, "nativeBridge": True, "executionMode": "translated"}
 
 
 def main() -> int:
@@ -324,13 +348,19 @@ def main() -> int:
                               check=check, timeout=timeout, capture_output=True, text=not binary, input=input)
 
     if (adb("shell", "getprop", "ro.kernel.qemu").stdout.strip() != "1"
-            or adb("shell", "getprop", "sys.boot_completed").stdout.strip() != "1"
-            or adb("shell", "getprop", "ro.product.cpu.abi").stdout.strip() != args.abi):
-        raise RuntimeError("Select a booted emulator with the package ABI")
+            or adb("shell", "getprop", "sys.boot_completed").stdout.strip() != "1"):
+        raise RuntimeError("Select a booted emulator")
     api = int(adb("shell", "getprop", "ro.build.version.sdk").stdout.strip())
     if api < args.min_sdk or (args.min_sdk == 28 and api != args.expected_api):
         raise RuntimeError("Debug smoke requires a guest matching the selected SDK test path")
+    host = adb("shell", "getprop", "ro.product.cpu.abi").stdout.strip()
     guest = {}
+    install_flags = ()
+    if host != args.abi:
+        guest = _translated_guest(adb, args, host, api)
+        # WHY: a universal APK would otherwise run its x86_64 slice. Refuse replacement
+        # even if another installation appeared after the empty-guest check.
+        install_flags = ("-R", "--abi", args.abi)
     if args.abi == "x86":
         machine = adb("shell", "uname", "-m").stdout.strip()
         abi32 = adb("shell", "getprop", "ro.product.cpu.abilist32").stdout.strip()
@@ -341,7 +371,7 @@ def main() -> int:
     installed = adb("shell", "pm", "list", "packages", APPLICATION_ID).stdout.splitlines()
     if f"package:{APPLICATION_ID}" in installed:
         raise RuntimeError("Debug smoke requires an emulator without an existing eMuleBB installation")
-    adb("install", package["payloadPath"], timeout=120)
+    adb("install", *install_flags, package["payloadPath"], timeout=120)
     tv_evidence = {}
     startup = {}
     stage = "package-abi"
@@ -354,7 +384,7 @@ def main() -> int:
             details = adb("shell", "dumpsys", "package", APPLICATION_ID).stdout
             if re.findall(r"(?m)^\s*primaryCpuAbi=([^\s]+)\s*$", details) != [args.abi]:
                 raise RuntimeError("The installed debug package selected an unexpected ABI")
-            if args.abi == "x86":
+            if args.abi == "x86" or host != args.abi:
                 report["installedPrimaryAbi"] = args.abi
         if args.min_sdk == 28 and api == 30:
             stage = "app-managed-storage"

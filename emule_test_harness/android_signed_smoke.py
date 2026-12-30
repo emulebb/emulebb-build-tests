@@ -23,7 +23,7 @@ from .android_apk_device import existing_adb_server_version
 from .android_apk_lifecycle import (
     APPLICATION_ID, SETUP_SERVICE_PHASES, TV_DEVELOPMENT_ABIS, ProductionUi, _initial_visibility_facts,
     _diagnostic_read, _lifecycle_failure, _post_failure_ui, _request, _startup_routes, admit_payload,
-    admit_upgrade_baseline, verified_apk,
+    admit_upgrade_baseline, require_android_network_settings, require_fresh_seed_discovery_disabled, verified_apk,
 )
 from .android_apk_upgrade import BOOTSTRAP, PROFILE, capture_stopped_profile, require_upgrade_pair
 from .android_emulator import _app_identity
@@ -578,6 +578,10 @@ def _exercise(command, args, candidate, baseline, evidence, *, peer=None):
             if status != 200 or _request(int(port), "/api/v1/app")[0] != 401:
                 raise RuntimeError("Expected the same authenticated daemon API")
             _app_identity(json.loads(raw), package["buildIdentity"])
+            if baseline is None:
+                evidence["phase"] = "candidate-fresh-seed-discovery"
+                require_fresh_seed_discovery_disabled(int(port), key)
+                evidence["phase"] = "candidate-readiness"
             status, html = _request(int(port), "/")
             if status != 200 or b"<html" not in html.lower():
                 raise RuntimeError("Missing bundled WebUI")
@@ -601,6 +605,8 @@ def _exercise(command, args, candidate, baseline, evidence, *, peer=None):
                         raise RuntimeError("Baseline profile setting was rejected")
                 elif settings["data"]["effective"]["network"]["nickname"] != nickname:
                     raise RuntimeError("The updated daemon did not use the persisted profile setting")
+                if stage == "candidate":
+                    require_android_network_settings(settings, prior_state[2])
                 evidence["phase"] = stage + "-queue"
                 if prior_state is not None and job_id is None:
                     raise RuntimeError("Missing baseline download")

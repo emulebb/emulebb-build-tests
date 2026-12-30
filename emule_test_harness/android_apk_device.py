@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from .android_apk_lifecycle import (
     APPLICATION_ID, APK_NAVIGATION_CONTROLS, LEANBACK_CATEGORY, MAIN_ACTIVITIES, PRODUCTION_ABIS,
     TV_DEVELOPMENT_ABIS, DeviceUiUnavailable, ProductionUi, _request, admit_production_certificate,
-    required_apk_cases, wait_dpad_state,
+    require_fresh_seed_discovery_disabled, required_apk_cases, wait_dpad_state,
 )
 from .android_apk_profile import OwnedUpdateApproval, admit_owned_update, admit_storage_configuration, read_hashed_receipt
 from .android_adb_failure import AdbOperationFailure, StartupSummaryCapture
@@ -818,7 +818,7 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
 
     Runtime is limited to a package installed here while previously absent, or a
     prior hash-bound receipt for that installation. Unknown existing profiles are
-    read-only. Public first-run bootstrap is ordinary app behavior, not isolation.
+    read-only. The default seed setting does not guarantee network isolation.
     """
     admit_production_certificate(payload, expected_cert_sha256=expected_cert_sha256)
     expected_abis = TV_DEVELOPMENT_ABIS if universal_api28 else PRODUCTION_ABIS
@@ -1228,7 +1228,7 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
                 raise RuntimeError("Physical smoke could not allocate its private REST forward")
             port = int(forwarded)
         value.update(phase="ordinary-default-first-start", networkIsolation="not-claimed",
-                     startupNetworkBehavior="production-public-discovery-and-auto-connect-defaults")
+                     startupNetworkBehavior="production-profile-settings")
         attempted_start = True
         ui.click("start_service")
         ui.wait_state("Running")
@@ -1237,6 +1237,11 @@ def probe_physical_device(command, payload: dict, *, serial: str, output_root: P
         app()
         value["runtimeExecution"] = "executed"
         passed("authenticated-source-bound-physical-readiness")
+        if value.get("freshInstallation") is True and configured_storage is None and state == "Stopped":
+            value["phase"] = "verify-fresh-seed-discovery"
+            require_fresh_seed_discovery_disabled(port, key)
+            value["startupNetworkBehavior"] = "automatic-seed-discovery-disabled-by-default"
+            passed("fresh-seed-discovery-disabled")
         if verify_fresh_defaults:
             from .rust_local_ed2k import request_json
             value["phase"] = "verify-fresh-storage-defaults"

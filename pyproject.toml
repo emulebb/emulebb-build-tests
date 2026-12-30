@@ -203,6 +203,11 @@ testpaths = [
     "test_native_kad_rotation.py",
     "test_native_kad_translation.py",
 ]
+"emule_test_harness/native_kad_capacity.py" = [
+    "test_native_kad_serving.py",
+    "test_live_e2e_suite.py",
+    "test_local_kad_mixed_client_swarm.py",
+]
 "emule_test_harness/native_kad_crypt.py" = [
     "test_local_kad_mixed_client_swarm.py",
 ]
@@ -301,6 +306,29 @@ testpaths = [
     "test_native_kad_interop.py",
     "test_native_kad_source_replay.py",
 ]
+"emule_test_harness/release_profile_selection.py" = [
+    "test_smoke_rust_release_package.py",
+]
+"emule_test_harness/native_partial_publisher.py" = [
+    "test_native_partial_publisher.py",
+    "test_release_transfer_recovery.py",
+    "test_release_windows_offsets.py",
+]
+"emule_test_harness/release_transfer_recovery.py" = [
+    "test_smoke_rust_process_shutdown.py",
+    "test_smoke_rust_release_package.py",
+]
+"emule_test_harness/startup_supervision.py" = [
+    "test_smoke_rust_process_shutdown.py",
+]
+"emule_test_harness/release_windows_offsets.py" = [
+    "test_smoke_rust_release_package.py",
+    "test_windows_x86_replay_guest.py",
+]
+"emule_test_harness/windows_console_shutdown.py" = [
+    "test_smoke_rust_process_shutdown.py",
+    "test_smoke_rust_release_package.py",
+]
 "emule_test_harness/release_imports.py" = [
     "test_smoke_rust_release_package.py",
 ]
@@ -331,10 +359,26 @@ testpaths = [
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_metadata.py" = [
+    "test_fast_harness_ci_workflow.py",
     "test_nat_lease_campaign.py",
     "test_profile_import_job.py",
     "test_smoke_android_debug_tv.py",
     "test_rust_rest_openapi_ci.py",
+]
+"emule_test_harness/rust_openapi_routes.py" = [
+    "test_fast_harness_ci_workflow.py",
+    "test_rust_rest_openapi_ci.py",
+]
+"emule_test_harness/rust_openapi_responses.py" = [
+    "test_fast_harness_ci_workflow.py",
+    "test_rust_openapi_routes.py",
+]
+"emule_test_harness/rust_rest_conformance.py" = [
+    "test_fast_harness_ci_workflow.py",
+    "test_rust_rest_openapi_ci.py",
+]
+"emule_test_harness/rust_shared_library_kad_discovery.py" = [
+    "test_rust_shared_library_io.py",
 ]
 "emule_test_harness/rust_shared_library_io.py" = [
     "test_profile_import_job.py",
@@ -416,6 +460,10 @@ testpaths = [
 ]
 "scripts/radarr-sonarr-emulebb-live.py" = [
     "test_ed2k_server.py",
+]
+"scripts/rest-api-smoke.py" = [
+    "test_fast_harness_ci_workflow.py",
+    "test_rust_rest_conformance.py",
 ]
 "scripts/smoke-android-debug-apk.py" = [
     "test_smoke_android_debug_tv.py",

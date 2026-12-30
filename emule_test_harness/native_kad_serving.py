@@ -157,12 +157,14 @@ def keepalive(links, *, expect_pong):
             raise ValueError("Unexpected Buddy keepalive body")
 
 
-def coherent(state, *, callbacks, introductions, octets, replaced, duplicates, incompatible, malformed):
+def coherent(state, *, callbacks, introductions, octets, replaced, duplicates, incompatible, malformed,
+             capacity=CAPACITY, admitted=None):
     """Require the wire and REST totals to converge without silently losing a slot."""
     if not state:
         return None
     counts = state["rendezvous"]
-    if state["capacity"] != CAPACITY or state["available"] or state["admitted"] != CAPACITY + replaced:
+    expected_admitted = capacity + replaced if admitted is None else admitted
+    if state["capacity"] != capacity or state["available"] or state["admitted"] != expected_admitted:
         raise ValueError("Capacity or ownership changed without the expected replacement")
     for name in ("hints", "punches", "failures", "expired"):
         if counts[name]:
@@ -377,6 +379,18 @@ def _round_spacing(sent):
     return round(min(gaps), 4)
 
 
+def snapshot_process(measured):
+    import psutil
+
+    usage = measured.cpu_times()
+    sockets = measured.net_connections(kind="inet4")
+    tcp = [item for item in sockets if item.type == socket.SOCK_STREAM]
+    return {"cpuSeconds": round(usage.user + usage.system, 3), "rssBytes": measured.memory_info().rss,
+            "handles": measured.num_handles(), "threads": measured.num_threads(),
+            "tcpSockets": len(tcp), "udpSockets": len(sockets) - len(tcp),
+            "established": sum(item.status == psutil.CONN_ESTABLISHED for item in tcp)}
+
+
 def run(*, dtt, lab, relay, base, key, process, stream, profile):
     """Compare idle serving capacity and four active slots on one CPU across two keepalives each."""
     import psutil
@@ -386,13 +400,7 @@ def run(*, dtt, lab, relay, base, key, process, stream, profile):
     measured.cpu_affinity([cpu])
 
     def snapshot():
-        usage = measured.cpu_times()
-        sockets = measured.net_connections(kind="inet4")
-        tcp = [item for item in sockets if item.type == socket.SOCK_STREAM]
-        return {"cpuSeconds": round(usage.user + usage.system, 3), "rssBytes": measured.memory_info().rss,
-                "handles": measured.num_handles(), "threads": measured.num_threads(),
-                "tcpSockets": len(tcp), "udpSockets": len(sockets) - len(tcp),
-                "established": sum(item.status == psutil.CONN_ESTABLISHED for item in tcp)}
+        return snapshot_process(measured)
 
     def wait_for(check, why):
         return rest.wait_for(check, timeout_seconds=15, interval_seconds=0.2, description=why, retry_exceptions=())

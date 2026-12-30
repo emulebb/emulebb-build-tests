@@ -20,6 +20,7 @@ import zipfile
 from uuid import uuid4
 
 APPLICATION_ID = "org.emulebb.android"
+ANDROID_DISABLED_BY_DEFAULT = ("autoSeedDiscovery", "publicStun")
 LEANBACK_CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
 MAIN_ACTIVITIES = {f"{APPLICATION_ID}/.MainActivity", f"{APPLICATION_ID}/{APPLICATION_ID}.MainActivity"}
 PREFIX = ("-s", "emulator-5554")
@@ -72,7 +73,8 @@ REST_CONTEXTS = frozenset({"ed2k-not-configured", "ed2k-disabled", "ed2k-no-serv
 FIXTURE_CODES = frozenset({"inventory-invalid", "inventory-limit", "nonce-invalid", "payload-authority-invalid", "protected-root", "unsafe-directory-type", "directory-redirected", "unknown-contents", "unsafe-entry-type", "entry-changed-before-delete", "entry-delete-failed", "directory-remove-failed"})
 APK_LIFECYCLE_STAGES = frozenset({
     "install", "installed-identity", "rest-forward", "initial-start", "initial-wait-running",
-    "initial-authentication", "app-managed-storage", "bundled-webui", "graceful-stop", "notification-denial",
+    "initial-authentication", "fresh-seed-discovery", "app-managed-storage", "bundled-webui",
+    "graceful-stop", "notification-denial",
     "notification-restoration", "all-files-denial", "all-files-revocation",
     "all-files-restoration-grant", "all-files-restoration-reopen", "all-files-restoration-start",
     "all-files-restoration-wait-running", "all-files-restoration-authentication",
@@ -1252,6 +1254,36 @@ def _request(port: int, path: str, key: str | None = None) -> tuple[int, bytes]:
         connection.close()
 
 
+def require_android_network_settings(document: dict | None, overrides: dict) -> None:
+    """Check independent Android defaults and any explicit choices in a stopped profile."""
+    match document:
+        case {"meta": {"apiVersion": "v1"}, "data": {
+            "saved": {"network": dict() as saved}, "effective": {"network": dict() as effective},
+        }}:
+            network = overrides.get("network", {})
+            if not isinstance(network, dict):
+                raise RuntimeError("Invalid Android network settings overrides")
+            for name in ANDROID_DISABLED_BY_DEFAULT:
+                value = network.get(name, False)
+                mode = "custom" if name in network else "default"
+                leaf = saved.get(name)
+                if (type(value) is not bool or not isinstance(leaf, dict) or leaf.get("mode") != mode
+                        or leaf.get("value") is not value or effective.get(name) is not value):
+                    raise RuntimeError(f"Android settings mismatch for network.{name}")
+        case _:
+            raise RuntimeError("Invalid Android settings envelope for network.autoSeedDiscovery and network.publicStun")
+
+
+def require_fresh_seed_discovery_disabled(port: int, key: str) -> None:
+    """Verify both network defaults before configuring a fresh Android profile."""
+    status, raw = _request(port, "/api/v1/settings", key)
+    try:
+        document = json.loads(raw) if status == 200 else None
+    except ValueError:
+        document = None
+    require_android_network_settings(document, {})
+
+
 def _require_storage_defaults(port: int, key: str, *, shared_exchange: bool = False) -> None:
     """Verify fresh Android storage defaults through authenticated REST."""
     def read(path):
@@ -1612,6 +1644,11 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
         result["runtimeExecution"] = "executed"
         if universal_api28:
             result["runtimeAbi"] = expected_runtime_abi
+        # The upgrade lane starts a pinned older APK here. Only its replacement
+        # must resolve the candidate defaults against the retained overrides.
+        if upgrade_to is None:
+            setup_stage = "fresh-seed-discovery"
+            require_fresh_seed_discovery_disabled(port, key)
         passed("authenticated-source-bound-readiness")
         if api < 30:
             setup_stage = "app-managed-storage"

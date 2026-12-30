@@ -29,6 +29,7 @@ from emule_test_harness import diag_event_runs, ed2k_server, ed2k_wire, kad_node
 from emule_test_harness import native_kad_nat_guest  # noqa: E402
 from emule_test_harness import native_kad_interop, native_kad_network, native_kad_promotion, native_kad_rendezvous  # noqa: E402
 from emule_test_harness import native_kad_crypt, native_kad_reask, native_kad_tcp_check  # noqa: E402
+from emule_test_harness import native_kad_capacity  # noqa: E402
 from emule_test_harness import native_kad_serving  # noqa: E402
 from emule_test_harness.buddy_callback_probe import _kad_uint128_wire_bytes  # noqa: E402
 from emule_test_harness.lan_ip_pool import LanIpPool  # noqa: E402
@@ -97,7 +98,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     native = parser.add_mutually_exclusive_group()
     native.add_argument("--native-firewall-case", choices=(
         "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy",
-        "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "correlation",
+        "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "buddy-capacity", "correlation",
         *native_kad_nat_guest.CASES,
         "stock-buddy-rotation", "stock-buddy-promotion",
         "tcp-check-stock", "tcp-check-amule",
@@ -383,7 +384,8 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
     fallback = stock_fallback or args.native_firewall_case == "buddy-fallback"
     stock_promotion = args.native_firewall_case == "stock-buddy-promotion"
     promotion = stock_promotion or args.native_firewall_case == "buddy-promotion"
-    serving = args.native_firewall_case == "buddy-serving"
+    adaptive = args.native_firewall_case == "buddy-capacity"
+    serving = adaptive or args.native_firewall_case == "buddy-serving"
     stock_requester = args.native_firewall_case == "buddy-reask-requester-stock"
     intermediary = stock_requester or fallback or promotion or serving or args.native_firewall_case == "buddy-rendezvous"
     if args.native_firewall_case in {"buddy-rotation", "stock-buddy-rotation"}:
@@ -402,7 +404,7 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
         lab = None
         if isinstance(offers, RotationOffers) or verify or intermediary:
             lab = pair.lab if pair else native_kad_network.acquire(
-                owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK, rendezvous=intermediary,
+                owned, dtt.AMULE_BROWSE_HIGH_ID_NETWORK, rendezvous=intermediary, capacity=adaptive,
             )
             bind = lab.daemon
         if isinstance(offers, RotationOffers):
@@ -538,6 +540,7 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
                 "network.p2p.tcpPort": tcp_port,
                 "network.p2p.udpPort": udp_port,
                 **(native_kad_serving.LIMITS if serving else {}),
+                **(native_kad_capacity.LIMITS if adaptive else {}),
                 "security.obfuscationEnabled": correlation is not None or native_proof.get("ed2kObfuscation", False),
             },
         )
@@ -720,7 +723,8 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
                 raise RuntimeError("A reachable intermediary needs a local HighID")
             report["tcpChecks"] = native_kad_rendezvous.require_eligible(reporters, base, args.api_key)
             if serving:
-                report["serving"] = native_kad_serving.run(
+                scenario = native_kad_capacity.run if adaptive else native_kad_serving.run
+                report["serving"] = scenario(
                     dtt=dtt, lab=lab, relay=identity, base=base, key=args.api_key, process=process,
                     stream=stream, profile=profile,
                 )

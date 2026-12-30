@@ -1209,6 +1209,8 @@ def test_duplicate_blocks_use_explicit_plain_mfc_diagnostics(tmp_path):
     ("queued-grant", "stock", "stock_emule", "--verify-queued-grant"),
     ("queued-grant", "amule", "amule", "--verify-queued-grant"),
     ("sx2-clock", "stock", "stock_emule", "--verify-native-sx2-clock"),
+    ("late-file", "stock", "stock_emule", "--verify-native-late-file"),
+    ("late-file", "amule", "amule", "--verify-native-late-file"),
 ])
 def test_native_transfer_selected_without_overrides(tmp_path, scenario, peer, identity, flag):
     selected = suite_spec(f"native-ed2k-{scenario}-{peer}")
@@ -1227,7 +1229,7 @@ def test_native_transfer_selected_without_overrides(tmp_path, scenario, peer, id
     assert option_values(command, "--client2-identity") == [identity]
     assert option_values(command, "--client2-app-exe") == []
     assert option_values(command, "--ed2k-server-exe") == [str(server)]
-    assert option_values(command, "--fixture-size-bytes") == ["262144"]
+    assert option_values(command, "--fixture-size-bytes") == ["2097152" if scenario == "late-file" else "262144"]
     assert option_values(command, "--amule-revision") == (["b" * 40] if peer == "amule" else [])
 
 
@@ -1647,7 +1649,8 @@ def test_local_kad_bootstrap_mode_reaches_local_kad_suite(tmp_path: Path) -> Non
     assert option_values(command, "--min-contacts-per-client") == ["0"]
 
 
-@pytest.mark.parametrize("case", ["buddy-serving", "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback",
+@pytest.mark.parametrize("case", ["buddy-serving", "buddy-capacity",
+                                  "stock-buddy-rotation", "stock-buddy-promotion", "stock-buddy-fallback",
                                   "tcp-check-stock", "buddy-reask-relay-stock", "buddy-reask-requester-stock"])
 def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) -> None:
     spec = suite_spec("native-kad-" + case)

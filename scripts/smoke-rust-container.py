@@ -280,9 +280,50 @@ def debian_runtime(container: str, architecture: str) -> dict:
             "caCertificates": int(count[1]), "caCertificatesSha256": digest[0]}
 
 
+_BOOTSTRAP = "/config/emulebb-rust/emulebb-rust-settings.toml"
+_SAVED_BOOTSTRAP = f"{_BOOTSTRAP}.startup-control"
+# Only the archive smoke creates these private tmpfs volumes. Preserve the
+# initialized file's original ownership and never include its key in logs.
+_INVALID_START = f"""
+test -f {_BOOTSTRAP}
+test ! -e {_SAVED_BOOTSTRAP}
+mv {_BOOTSTRAP} {_SAVED_BOOTSTRAP}
+(umask 077; printf '%s\\n' '[rest' > {_BOOTSTRAP})
+chown 1234:1235 {_BOOTSTRAP}
+"""
+
+
+def _running_owner(container: str, run_id: str) -> str:
+    state = docker("inspect", "--format",
+                   '{{.Id}} {{.State.Running}} {{.RestartCount}} {{index .Config.Labels "io.emulebb.ci.image-smoke-owner"}}',
+                   container, timeout=10).stdout.split()
+    if len(state) != 4 or not re.fullmatch("[a-f0-9]{64}", state[0]) or state[1:] != ["true", "0", run_id]:
+        raise RuntimeError("Expected the same running image-smoke owner without Docker restarts")
+    return state[0]
+
+
+def _restore_after_retries(container: str, run_id: str) -> tuple[str, int]:
+    """Require at least one failed s6 retry before restoring a valid bootstrap."""
+    owner = _running_owner(container, run_id)
+
+    def rejected():
+        logs = docker("logs", "--tail", "256", owner, timeout=10)
+        failures = sum(line.startswith(f"Error: failed to parse settings {_BOOTSTRAP}:")
+                       for line in (logs.stdout + "\n" + logs.stderr).splitlines())
+        return failures if failures >= 2 else None
+
+    count = wait_for(rejected, timeout_seconds=45, interval_seconds=0.5, description="repeated s6 startup rejection",
+                     retry_exceptions=())
+    if _running_owner(container, run_id) != owner:
+        raise RuntimeError("Image-smoke container changed before restoring its bootstrap")
+    docker("exec", owner, "mv", _SAVED_BOOTSTRAP, _BOOTSTRAP, timeout=10)
+    return owner, count
+
+
 def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None,
                    expected_source: str | None = None, expected_channel: str | None = None,
-                   expected_version: str | None = None, require_shutdown_completion: bool = False) -> dict[str, object]:
+                   expected_version: str | None = None, require_shutdown_completion: bool = False,
+                   verify_startup_retry: bool = False) -> dict[str, object]:
     architecture = platform.removeprefix("linux/")
     run_id = run_id or uuid4().hex
     container = f"emulebb-rust-image-smoke-{architecture}-{run_id}"
@@ -307,7 +348,7 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             "--env", "http_proxy=", "--env", "https_proxy=", "--env", "all_proxy=", image,
             "-ec", container_profile_setup_script(
                 {"network.p2p.bindInterface": "eth0"}, uid=1234, gid=1235
-            ) + "\nexec /init",
+            ) + (_INVALID_START if verify_startup_retry else "") + "\nexec /init",
         )
         # The containerd image store's .Image is an index ID, not a config ID.
         # Its platform descriptor binds the running container to exact CPU bytes.
@@ -315,6 +356,8 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
         actual_manifest = descriptor.get("digest") if isinstance(descriptor, dict) else None
         if actual_manifest != expected_identity["manifestDigest"]:
             raise RuntimeError(f"Running platform manifest does not match the OCI archive: {actual_manifest} != {expected_identity['manifestDigest']}")
+        if verify_startup_retry:
+            owner, rejected = _restore_after_retries(container, run_id)
         deadline = time.monotonic() + 90
         while True:
             running = docker("inspect", "--format", "{{.State.Running}}", container,
@@ -370,6 +413,14 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
             runtime = {"debianRuntime": debian_runtime(container, architecture), "exposedPorts": sorted(exposed)}
         app = authenticated_app(container, architecture, expected_source=expected_source,
                                 expected_channel=expected_channel, expected_version=expected_version)
+        if verify_startup_retry:
+            if _running_owner(container, run_id) != owner:
+                raise RuntimeError("Image-smoke container changed during startup recovery")
+            runtime["startupRetry"] = {
+                "supervisor": "s6", "cause": "invalid-settings", "rejectionsBeforeCorrection": rejected,
+                "failedRetriesBeforeCorrection": rejected - 1, "dockerRestarts": 0,
+                "sameContainer": True, "oneAuthenticatedDaemonAfterCorrection": True,
+            }
         docker("stop", "--time", "30", container)
         shutdown = verify_daemon_shutdown(container, require_completion=require_shutdown_completion)
         return {
@@ -941,10 +992,14 @@ def main() -> int:
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
     parser.add_argument("--report-path", type=Path)
+    parser.add_argument("--verify-startup-retry", action="store_true",
+                        help="Require repeated supervised startup errors and recovery on the same archive container.")
     parser.add_argument("--require-daemon-shutdown-completion", action="store_true",
                         help="Require exact-candidate SIGTERM and a successful daemon teardown marker")
     parser.add_argument("--run-id", default=uuid4().hex, help="Owner token for orchestration cleanup.")
     args = parser.parse_args()
+    if args.verify_startup_retry and not args.archive:
+        parser.error("--verify-startup-retry requires an isolated --archive smoke")
     if not args.nas_compose and (args.nas_share or args.nas_test_image or args.nas_expected_source_sha):
         parser.error("NAS qualification options require --nas-compose")
     if not args.plain_compose and (args.plain_test_image or args.plain_expected_source_sha):
@@ -1010,6 +1065,7 @@ def main() -> int:
                 args.image, platform, identities[platform], run_id=args.run_id, expected_version=args.release_version,
                 expected_channel=args.expected_channel, expected_source=args.expected_source_sha,
                 require_shutdown_completion=args.require_daemon_shutdown_completion,
+                **({"verify_startup_retry": True} if args.verify_startup_retry else {}),
             ))
         report["status"] = "passed"
     except Exception as error:

@@ -2674,6 +2674,11 @@ def run_lan_startup_campaign(
 ) -> tuple[Path, dict[str, object]]:
     """Prove LAN eD2K/Kad readiness and publication during the 100k startup scan."""
 
+    from . import rust_shared_library_kad_discovery as discovery
+
+    observe_seconds = getattr(args, "kad_observe_seconds", 0)
+    sample_seed = getattr(args, "kad_sample_seed", 720)
+    discovery.validate_options(observe_seconds, sample_seed)
     manifest = load_prepared_manifest(paths)
     validation = validate_fixture(paths.fixture_root)
     if not validation["ok"]:
@@ -2736,6 +2741,8 @@ def run_lan_startup_campaign(
         },
         "observations": [],
     }
+    if observe_seconds:
+        report["executableSha256"] = rust_local_ed2k.file_sha256(paths.staged_executable)
     seed_profile = run_root / "seed-profile"
     target_profile = run_root / "target-profile"
     seed_process: subprocess.Popen[str] | None = None
@@ -2800,6 +2807,7 @@ def run_lan_startup_campaign(
             seed_base_url, "POST", "/api/v1/kad/operations/start", API_KEY, {}
         )
 
+        target_launched = time.monotonic()
         target_log = run_root / "target.log"
         target_process = rust_client.start_rust_client_executable(
             paths.staged_executable, target_profile, target_log
@@ -2860,6 +2868,35 @@ def run_lan_startup_campaign(
             )
         report["overlapEvidence"] = final_observation
         report["acceptance"] = final_observation["acceptance"]
+        if observe_seconds:
+            witness = report["kadDiscovery"] = {}
+            sampler = ProcessSampler(target_process, interval_seconds=5.0)
+            monitor = RestClient(target_client.base_url, API_KEY)
+
+            def fetch_diagnostics() -> dict:
+                if seed_process.poll() is not None or target_process.poll() is not None:
+                    raise RuntimeError("A controlled Kad peer exited during discovery")
+                sampler.maybe_sample(force=True)
+                return monitor.request("GET", "/diagnostics", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+
+            def checkpoint() -> None:
+                witness["targetProcess"] = sampler.summary()
+                witness["foregroundRest"] = {**rest_summary([monitor]), **_get_latency_summary([monitor])}
+                write_json(report_path, report)
+
+            try:
+                discovery.observe(
+                    seconds=observe_seconds, seed=sample_seed, root=paths.fixture_root,
+                    target_db=target_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
+                    seed_db=seed_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
+                    address=lan_bind_addr, target_spec=target_spec, seed_spec=seed_spec,
+                    launched=target_launched, report=witness,
+                    fetch_diagnostics=fetch_diagnostics, checkpoint=checkpoint,
+                )
+                if sampler.summary()["sampleCount"] < 2:
+                    raise RuntimeError("Kad observation needs target CPU and memory samples")
+            finally:
+                checkpoint()
         report["elapsedSeconds"] = round(time.monotonic() - started, 3)
         report["status"] = "passed"
     except Exception as exc:
@@ -6305,6 +6342,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lan_startup.add_argument("--poll-seconds", type=float, default=1.0)
     lan_startup.add_argument("--rest-ready-timeout-seconds", type=float, default=60.0)
+    lan_startup.add_argument(
+        "--kad-observe-seconds", type=int, default=0,
+        help="after startup overlap, sample isolated Kad discovery for 300 to 604800 seconds (0 disables)",
+    )
+    lan_startup.add_argument("--kad-sample-seed", type=int, default=720, help="unsigned 32-bit fixture seed")
     lan_startup.add_argument("--allow-non-ssd", action="store_true")
     lan_startup.add_argument("--ed2k-server-repo")
     lan_startup.add_argument("--ed2k-server-exe")

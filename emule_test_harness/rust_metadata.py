@@ -34,8 +34,8 @@ _FULL_SETTINGS_SCHEMA = ("emulebb.metadata", 122)
 
 # Both the offline importer and Android debug smoke use freshly initialized,
 # disposable profiles. Review these reverse steps with every schema change.
-UPGRADE_FIXTURE_SCHEMA = 155
-UPGRADE_FIXTURE_SOURCES = (154, 153, 152, 151, 150, 149)
+UPGRADE_FIXTURE_SCHEMA = 160
+UPGRADE_FIXTURE_SOURCES = (159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149)
 
 
 def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) -> None:
@@ -51,7 +51,33 @@ def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) ->
         marker = database.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall()
         if marker != [("emulebb.metadata", UPGRADE_FIXTURE_SCHEMA)]:
             raise RuntimeError("Refresh the upgrade fixture for the selected Rust schema")
-        database.execute("DROP TABLE peer_browse_snapshot_metadata")
+        # Remove only fields absent from the selected source declaration.
+        # An explicit null elsewhere and the edit revision must survive.
+        for version, key in (
+            (160, "$.network.publicStun"),
+            (159, "$.network.rememberKadBuddies"),
+            (158, "$.network.autoSeedDiscovery"),
+        ):
+            if source_schema < version:
+                database.execute(
+                    "UPDATE app_settings SET overrides_json = json_remove(overrides_json, ?1) "
+                    "WHERE json_type(overrides_json, ?1) IS NOT NULL",
+                    (key,),
+                )
+        if source_schema < 157:
+            database.execute("DROP TABLE kad_buddy_candidates")
+        if source_schema < 156:
+            # Older daemons do not accept the two optional Kad controls.
+            # Change only fixture overrides. Keep explicit nulls on other keys.
+            database.execute(
+                "UPDATE app_settings SET overrides_json = "
+                "json_remove(overrides_json, '$.sharing.kadBuddyMaxSlots', "
+                "'$.sharing.kadPublishMaxPacketsPerSecond') "
+                "WHERE json_type(overrides_json, '$.sharing.kadBuddyMaxSlots') IS NOT NULL "
+                "OR json_type(overrides_json, '$.sharing.kadPublishMaxPacketsPerSecond') IS NOT NULL"
+            )
+        if source_schema < 155:
+            database.execute("DROP TABLE peer_browse_snapshot_metadata")
         if source_schema < 154:
             for column in ("source_route", "buddy_kad_port", "buddy_ip", "source_udp_port",
                            "source_tcp_port", "source_ip"):

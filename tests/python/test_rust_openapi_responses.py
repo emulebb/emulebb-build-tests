@@ -44,6 +44,76 @@ def test_utf8_minimum_is_checked_independently_of_character_count():
         validate_openapi_schema({}, schema, "a")
 
 
+def test_search_title_evidence_is_bounded_and_includes_no_addresses():
+    document = load_openapi_document()
+    result = document["components"]["schemas"]["SearchResult"]
+    assert "nameWarning" in result["required"]
+    schema = result["properties"]["nameWarning"]
+    warning = {"reason": "conflicting-titles", "distinctTitles": 3, "reportingNetworks": 6,
+               "observationsReviewed": 32, "truncated": True}
+    for valid in (None, warning):
+        validate_openapi_schema(document, schema, valid)
+    for bad in ({"reportingNetworks": 5}, {"distinctTitles": 2}, {"reason": "spam"},
+                {"observationsReviewed": 33}, {"reporters": ["192.0.2.4"]}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**warning, **bad})
+
+
+def test_kad_recovery_is_bounded_and_does_not_list_peer_identities():
+    document = load_openapi_document()
+    components = document["components"]["schemas"]
+    assert "kadRecovery" in components["NetworkDiagnostics"]["required"]
+    schema = components["KadRecoveryDiagnostics"]
+    data = {
+        "probeGradingPaused": False,
+        "heldContacts": 0,
+        "agingPauses": 0,
+        "probesWhilePaused": 0,
+        "buddyCandidates": 0,
+        "unansweredBuddyCandidates": 0,
+        "buddyReasksAccepted": 0,
+        "buddyReasksFull": 0,
+        "buddyReasksClosed": 0,
+    }
+    validate_openapi_schema(document, schema, data)
+    for bad in ({"heldContacts": 65}, {"buddyCandidates": 17}, {"unansweredBuddyCandidates": 17},
+                {"peer": "unbounded"}, {"agingPauses": -1}, {"probeGradingPaused": "false"}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**data, **bad})
+
+
+def test_operator_diagnostics_are_small_nonnegative_and_label_free():
+    document = load_openapi_document()
+    components = document["components"]["schemas"]
+    signals = components["RuntimeDiagnostics"]
+    assert {"p2pEgressBlocked", "downloadsWaitingForStorage", "diagnosticOutputBlocked",
+            "persistence"} <= set(signals["required"])
+    latency = dict(admitted=0, slowQueue=0, slowAdmission=0, slowService=0, slowPublication=0)
+    data = dict(available=True, faulted=False, busy=0, slowThresholdMs=100,
+                bulk=latency, operator=latency, background=latency)
+    schema = components["PersistenceDiagnostics"]
+    validate_openapi_schema(document, schema, data)
+    for bad in ({"slowThresholdMs": 0}, {"busy": -1}, {"peer": "unbounded"},
+                {"operator": {**latency, "path": "not a label"}}, {"bulk": {**latency, "slowService": -1}}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**data, **bad})
+    with pytest.raises(jsonschema.ValidationError):
+        validate_openapi_schema(document, signals["properties"]["downloadsWaitingForStorage"], 257)
+
+
+def test_search_progress_requires_both_local_candidate_counts_when_available():
+    document = load_openapi_document()
+    schema = document["components"]["schemas"]["SearchSession"]["properties"]["progress"]
+    validate_openapi_schema(document, schema, None)
+    progress = {"phase": "completed", "completedUnits": 1, "unit": "servers",
+                "observedCandidates": 2, "locallyFilteredCandidates": 1}
+    validate_openapi_schema(document, schema, progress)
+    for key in ("observedCandidates", "locallyFilteredCandidates"):
+        for invalid in ({k: v for k, v in progress.items() if k != key}, {**progress, key: -1}):
+            with pytest.raises(jsonschema.ValidationError):
+                validate_openapi_schema(document, schema, invalid)
+
+
 def test_decimal_bound_is_exact_through_component_refs():
     maximum = 2**63 - 1
     document = load_openapi_document()
@@ -113,6 +183,7 @@ def test_server_connect_acknowledges_acceptance_without_claiming_connectivity(pa
 
 @pytest.mark.parametrize("component,field,nullable", [
     ("EnvelopeMeta", "generatedAt", False), ("DiagnosticBundle", "capturedAt", False),
+    ("SupportReport", "capturedAt", False), ("SupportReportEvent", "timestamp", False),
     ("Server", "hostNameResolvedAt", True), ("KadNode", "hostNameResolvedAt", True),
     ("KadNode", "createdAt", False), ("KadNode", "lastSeen", False),
     ("LogEntry", "timestamp", False),
@@ -217,6 +288,7 @@ def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
                "createdAt": 1, "updatedAt": 1, "completedAt": None}
     if component == "Download":
         payload.update(payloadVerified=False, delivery=None, failure=None, deliveryRetry=None,
+                       nameEditable=True, sanitizedName=payload["name"],
                        waitingDetail={"code": "awaiting-sources", "nextEligibleAt": None})
         with pytest.raises(jsonschema.ValidationError):
             validate_openapi_schema(document, schema, payload)
@@ -268,6 +340,8 @@ def test_download_waiting_reason_is_closed_and_matches_lifecycle(component):
     ("GET", "/library/files", 500, "PERSISTENCE_FAILED", {}),
     ("GET", "/library/ignores", 500, "INTERNAL_ERROR", {}),
     ("POST", "/diagnostics/bundles", 503, "SERVICE_BUSY", {}),
+    ("GET", "/diagnostics/support-report", 503, "SERVICE_BUSY", {}),
+    ("GET", "/diagnostics/support-report", 500, "INTERNAL_ERROR", {}),
     *[("POST", "/downloads", 409, "LOCAL_CONTENT_CHOICE_REQUIRED", {"availability": value})
       for value in ("present", "unavailable", "absent")],
 ])
@@ -281,6 +355,41 @@ def test_local_content_choice_requires_typed_availability(details):
     with pytest.raises(jsonschema.ValidationError):
         validate_openapi_operation_response_payload("POST", "/downloads", 409,
             {"error": {"code": "LOCAL_CONTENT_CHOICE_REQUIRED", "message": "Explicit choice required", "details": details}})
+
+
+def test_support_report_requires_bounded_closed_projection_and_omission_counts():
+    path = "/diagnostics/support-report"
+    event = {
+        "timestamp": 0, "level": "WARN", "component": "core", "eventCode": "free_form_details_omitted",
+        "errorPresent": True, "osError": {"code": 13, "kind": "PermissionDenied"},
+    }
+    report = {
+        "schema": "emulebb.support-diagnostics/2", "capturedAt": 0,
+        "build": {"version": "0.1.2", "channel": "development", "sourceRevision": "unknown"},
+        "included": "Bounded timestamp, severity, component, safe event category and OS error summaries only",
+        "excluded": ["credentials", "configuration", "paths", "peer identifiers", "content identifiers",
+                     "free-form messages"],
+        "limits": {"maxReadBytes": 262144, "maxSegments": 2, "maxRecords": 200},
+        "snapshot": {"bytesRead": 262144, "segmentsRead": 2, "truncated": True,
+                     "malformedRecordsOmitted": 1, "readIssues": 1},
+        "recentLogs": [event],
+    }
+
+    def validate(data):
+        validate_openapi_operation_response_payload("GET", path, 200, {"data": data, "meta": {"apiVersion": "v1"}})
+
+    validate(report)
+    for invalid in (
+        {"apiKey": "private"},
+        {"snapshot": {"truncated": False}},
+        {"recentLogs": [dict(event, message="private")]},
+        {"recentLogs": [dict(event, eventCode="private")]},
+        {"recentLogs": [dict(event, osError={"code": 2, "kind": "NotFound", "path": "/private"})]},
+        {"recentLogs": [event] * 201},
+        {"limits": dict(report["limits"], maxReadBytes=262145)},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate({**report, **invalid})
 
 
 def test_response_component_schema_resolves_validation_refs(tmp_path: Path) -> None:

@@ -157,6 +157,7 @@ target = {json.dumps(str(media))}
     with closing(module.audit.open_profile_snapshot(destination)) as db:
         schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
         assert schema == rust_metadata.UPGRADE_FIXTURE_SCHEMA
+        assert db.execute("SELECT count(*) FROM kad_buddy_candidates").fetchone() == (0,)
         assert db.execute("SELECT stable_schema, nightly_backup_id FROM profile_compatibility").fetchone() == (
             schema, None,
         )
@@ -182,6 +183,7 @@ target = {json.dumps(str(media))}
         assert (backup / settings).read_bytes() == original_settings
         with closing(module.audit.open_profile_snapshot(backup)) as db:
             assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source_schema,)
+            assert not db.execute("PRAGMA table_info(kad_buddy_candidates)").fetchall()
             assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
             assert db.execute("SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings").fetchone() == (
                 "Before import",

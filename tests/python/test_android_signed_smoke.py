@@ -203,10 +203,39 @@ def test_bootstrap_diagnostics_only_report_presence():
     assert smoke._bootstrap_progress(check) == {"directory": "present", "settings": "unknown"}
 
 
+def test_fresh_fdroid_checks_discovery_before_opening_the_webui(tmp_path, monkeypatch):
+    events, evidence = [], {"guestAbi": "arm64-v8a"}
+    args = SimpleNamespace(abi="arm64-v8a", expected_api=34, capture_webui=False, route_recovery=False,
+                           report=tmp_path / "report.json")
+    package = {"payloadPath": "sample.apk", "buildIdentity": {}, "abis": [args.abi]}
+    key = "a" * 40
+    ui = SimpleNamespace(shell=lambda *args: None, click=lambda name: None, wait_state=lambda state: None,
+                         find=lambda *args, **kwargs: {"text": key})
+
+    def command(*args, **kwargs):
+        return "Success" if args[2] == "install" else "8011"
+
+    def request(port, path, supplied=None):
+        if path == "/":
+            return 200, b"<html>"
+        return (200, b"{}") if supplied == key else (401, b"")
+
+    monkeypatch.setattr(smoke, "ProductionUi", lambda *args, **kwargs: ui)
+    for name in ("_prepare", "_offline", "_foreground", "_app_identity"):
+        monkeypatch.setattr(smoke, name, lambda *args: None)
+    monkeypatch.setattr(smoke, "_installed", lambda *args: {"uid": 10000})
+    monkeypatch.setattr(smoke, "_request", request)
+    monkeypatch.setattr(smoke, "require_fresh_seed_discovery_disabled",
+                        lambda port, credential: events.append(("discovery", port, credential == key)))
+    monkeypatch.setattr(smoke, "_webui", lambda *args: events.append("webui"))
+    smoke._exercise(command, args, package, None, evidence)
+    assert events == [("discovery", 8011, True), "webui"]
+
+
 @pytest.mark.parametrize("universal", [False, True])
 @pytest.mark.parametrize("selection", ["matching", "guest-default", "reselect"])
 @pytest.mark.parametrize("broken", [
-    None, "uid", "credential", "uuid", "settings", "lost-forward", "combined", "job", "intent", "state", "size",
+    None, "uid", "credential", "uuid", "settings", "stun", "lost-forward", "combined", "job", "intent", "state", "size",
 ])
 def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatch, broken, selection, universal):
     installs, fixture, evidence = [], {}, {}
@@ -235,8 +264,14 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
         if supplied is None:
             return 401, b""
         name = "reset" if broken == "settings" else fixture.get("nickname")
-        return 200, json.dumps({"data": {"effective": {"network": {"nickname": name}}},
-                                "meta": {"settingsRevision": "1"}}).encode()
+        data = {"effective": {"network": {"nickname": name}}}
+        if len(installs) == (3 if selection == "reselect" else 2):
+            data["saved"] = {"network": {
+                "autoSeedDiscovery": {"mode": "default", "value": False},
+                "publicStun": {"mode": "default", "value": False},
+            }}
+            data["effective"]["network"].update(autoSeedDiscovery=False, publicStun=broken == "stun")
+        return 200, json.dumps({"data": data, "meta": {"apiVersion": "v1", "settingsRevision": "1"}}).encode()
 
     job = {"id": "17", "hash": "00112233445566778899aabbccddeeff", "sizeBytes": 1,
            "intent": "stopped", "state": "stopped"}
@@ -285,6 +320,8 @@ def test_upgrade_replaces_real_path_and_requires_continuity(tmp_path, monkeypatc
         monkeypatch.setattr(smoke, name, lambda *args: None)
     monkeypatch.setattr(smoke, "ProductionUi", UI)
     monkeypatch.setattr(smoke, "_request", request)
+    monkeypatch.setattr(smoke, "require_fresh_seed_discovery_disabled",
+                        lambda *args: pytest.fail("Signed upgrades use the previous profile"))
     monkeypatch.setattr(smoke, "request_json", api_call)
     monkeypatch.setattr(smoke, "capture_stopped_profile", profile)
     monkeypatch.setattr(smoke, "_installed", installed)

@@ -27,6 +27,7 @@ def write_logs(profile, request, *messages):
     ("REST", {"message": smoke.REST_SHUTDOWN}),
     ("SIGTERM", {"message": smoke.PROCESS_SIGNAL, "signal": "SIGTERM"}),
     ("SIGINT", {"message": smoke.PROCESS_SIGNAL, "signal": "Ctrl-C"}),
+    ("Ctrl-Break", {"message": smoke.PROCESS_SIGNAL, "signal": "Ctrl-Break"}),
 ])
 def test_selected_request_must_precede_teardown_and_completion(tmp_path, route, request_event):
     write_logs(tmp_path, request_event, smoke.TEARDOWN_START, smoke.TEARDOWN_DONE)
@@ -35,6 +36,30 @@ def test_selected_request_must_precede_teardown_and_completion(tmp_path, route, 
     write_logs(tmp_path, request_event, smoke.TEARDOWN_DONE, smoke.TEARDOWN_START)
     with pytest.raises(RuntimeError, match="teardown start and completion"):
         smoke.verify_shutdown_log(tmp_path, route)
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "failed", "repeated"])
+def test_console_shutdown_requires_one_completed_set_of_checkpoints(tmp_path, fault):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    rows = [{"message": smoke.PROCESS_SIGNAL, "signal": "Ctrl-C"}, {"message": smoke.TEARDOWN_START}]
+    rows.extend({"message": "shutdown phase", "phase": phase, "outcome": "complete"}
+                for phase in ("upload_wait", "kad_snapshot", "http_drain", "persistence_drain"))
+    if fault == "missing":
+        rows.pop()
+    if fault == "failed":
+        rows[-1]["outcome"] = "failed"
+    if fault == "repeated":
+        rows.append(rows[-1])
+    rows.append({"message": smoke.TEARDOWN_DONE})
+    (logs / "emulebb-rust-console.jsonl").write_text(
+        "".join(json.dumps({"fields": row}) + "\n" for row in rows), encoding="utf-8",
+    )
+    if fault:
+        with pytest.raises(RuntimeError, match="checkpoint"):
+            smoke.verify_shutdown_log(tmp_path, "Ctrl-C", checkpoints=True)
+    else:
+        smoke.verify_shutdown_log(tmp_path, "Ctrl-C", checkpoints=True)
 
 
 def test_timeout_or_different_signal_cannot_qualify(tmp_path):

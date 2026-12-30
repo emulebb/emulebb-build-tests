@@ -14,16 +14,19 @@ import shlex
 import sqlite3
 from subprocess import TimeoutExpired
 import tomllib
+from urllib.parse import quote
 from uuid import uuid4
+from zipfile import ZipFile
 
 from .android_adb_failure import AdbOperationFailure
-from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _request
+from .android_apk_lifecycle import ANDROID_DISABLED_BY_DEFAULT, APPLICATION_ID, PREFIX, _request
 from .android_apk_peer import (PEER_KEY, CampaignFailure, RetainedPeerIdentity, _completion_sample, _uses_automatic_peer_route,
                                guest_sha256, local_listener, production_peer)
 from .android_apk_rollback import OwnedAndroidInstall
 from .rust_client import RUST_PROFILE_METADATA_FILE as DATABASE, RUST_PROFILE_SETTINGS_FILE as BOOTSTRAP
 from .rust_local_ed2k import (RustRestFailure, ed2k_link_with_source, publish_shared_tree, request_json,
                              require_download_batch, require_download_id, WaitDeadlineExceeded, wait_for)
+from .rust_metadata import saved_settings_defaults
 from .rust_rest_contract import iter_library_locations, settings_patch, verified_partial_snapshot
 from .rust_shared_library_fixture import deterministic_payload
 from .vm_guest_profiles import http_json
@@ -98,6 +101,59 @@ def _verify_migration_bootstrap(
         raise RuntimeError("Android migration backup did not preserve the original bootstrap bytes")
     if _bootstrap(installed, candidate_version_code) != baseline_settings:
         raise RuntimeError("Android candidate changed bootstrap settings outside its bundled WebUI path")
+
+
+def _verify_candidate_webui(port: int, apk: Path) -> None:
+    """Compare public responses with the installed candidate bundle, including the SPA entry point."""
+    with ZipFile(apk) as archive:
+        prefix = "assets/webui/"
+        assets = [entry for entry in archive.infolist() if entry.filename.startswith(prefix) and not entry.is_dir()]
+        names = {entry.filename.removeprefix(prefix) for entry in assets}
+        if (len(names) != len(assets) or "index.html" not in names or not any(name.endswith(".js") for name in names)
+                or not any(name.endswith(".css") for name in names)):
+            raise RuntimeError("Android candidate WebUI bundle is incomplete or ambiguous")
+        for entry in assets:
+            name = entry.filename.removeprefix(prefix)
+            route = "/" if name == "index.html" else "/" + quote(name)
+            status, body = _request(port, route)
+            if status != 200 or not body or len(body) != entry.file_size or body != archive.read(entry):
+                raise RuntimeError("Android served WebUI differs from the candidate APK")
+
+
+def _verify_candidate_settings(data: dict, defaults: dict, overrides: dict) -> None:
+    """Resolve the selected Rust catalog against the stopped baseline, including explicit nulls."""
+    def matches(catalog, custom, saved, effective):
+        if (not all(isinstance(group, dict) for group in (custom, saved, effective))
+                or not custom.keys() <= catalog.keys() or saved.keys() != catalog.keys()
+                or effective.keys() != catalog.keys()):
+            return False
+        for key, item in catalog.items():
+            if set(item) != {"mode", "value"}:
+                if not matches(item, custom.get(key, {}), saved[key], effective[key]):
+                    return False
+                continue
+            expected = {"mode": "custom", "value": custom[key]} if key in custom else item
+            value = expected["value"]
+            # Python equality alone accepts a JSON boolean in place of an integer.
+            if (saved[key] != expected or type(saved[key]["value"]) is not type(value)
+                    or effective[key] != value or type(effective[key]) is not type(value)):
+                return False
+        return True
+
+    # Resolve platform defaults before overrides so an explicit false stays custom.
+    android_network = defaults["network"].copy()
+    custom = overrides.get("network", {})
+    for name in ANDROID_DISABLED_BY_DEFAULT:
+        leaf = android_network.get(name)
+        if not isinstance(leaf, dict) or leaf.get("mode") != "default" or leaf.get("value") is not True:
+            raise RuntimeError(f"Unexpected desktop default for network.{name}")
+        if not isinstance(custom, dict) or type(custom.get(name, False)) is not bool:
+            raise RuntimeError(f"Invalid Android candidate settings override for network.{name}")
+        android_network[name] = {"mode": "default", "value": False}
+    android_defaults = {**defaults, "network": android_network}
+    if (data["application"]["pendingRestart"] or data["application"]["failed"]
+            or not matches(android_defaults, overrides, data["saved"], data["effective"])):
+        raise RuntimeError("Android candidate settings differ from retained overrides and target defaults")
 
 
 def _backup_dir(guest: OwnedAndroidInstall) -> str | None:
@@ -314,12 +370,19 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     if old_state[0] != baseline_schema or old_state[2]["network"]["nickname"] != NICKNAME or _backup_dir(guest) is not None:
         raise RuntimeError("Android baseline did not leave the selected pristine profile schema")
 
+    defaults = saved_settings_defaults(rust_source)
+
     def retained():
         if (download_status(job, file_hash, TRANSFER_BYTES) != before
                 or _piece_hashes(guest, temporary, before["verifiedBytes"]) != pieces):
             raise RuntimeError("Android update changed the stopped partial download or its bytes")
         if deliver(history_job, history_hash, history_size, digests[history_name]) != history:
             raise RuntimeError("Android update changed completed transfer history")
+
+        _verify_candidate_webui(port, Path(candidate["payloadPath"]))
+        current = settings()["data"]
+        _verify_candidate_settings(current, defaults, old_state[2])
+        return current
 
     set_stage("install")
     guest.install(candidate, replace=True)
@@ -328,8 +391,7 @@ def exercise_signed_upgrade(command, baseline: dict, candidate: dict, *, port: i
     set_stage("candidate-identity")
     identify(candidate)
     set_stage("candidate-profile")
-    retained()
-    target_settings = settings()["data"]
+    target_settings = retained()
     if any(target_settings["saved"]["transfers"][name]["mode"] != "default" for name in DEFAULTS):
         raise RuntimeError("Android migration changed the mode of an unset transfer setting")
     automatic = request("GET", "/status")["stats"]["downloadResources"]["concurrency"]

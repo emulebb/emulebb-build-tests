@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 
@@ -197,3 +198,100 @@ def test_migration_keeps_original_bootstrap_bytes_and_updates_only_the_live_webu
     (installed / BOOTSTRAP).write_bytes(candidate.replace(b"sample", b"changed"))
     with pytest.raises(RuntimeError, match="outside its bundled WebUI path"):
         _verify_migration_bootstrap(baseline, backup, installed, settings, 101)
+
+
+@pytest.mark.parametrize("changed", ["/", "/assets/app.js", "/assets/app.css", "missing"])
+def test_candidate_webui_requires_live_apk_bytes(tmp_path, monkeypatch, changed):
+    apk = tmp_path / "candidate.apk"
+    assets = {"/": b"<html>", "/assets/app.js": b"app()", "/assets/app.css": b"body{}"}
+    with ZipFile(apk, "w") as bundle:
+        for route, body in assets.items():
+            bundle.writestr("assets/webui" + ("/index.html" if route == "/" else route), body)
+    responses = {route: (200, body) for route, body in assets.items()}
+    monkeypatch.setattr(upgrade, "_request", lambda port, path: responses[path])
+    upgrade._verify_candidate_webui(1234, apk)
+    if changed == "missing":
+        responses["/assets/app.js"] = (404, assets["/assets/app.js"])
+    else:
+        responses[changed] = (200, b"x" * len(assets[changed]))
+    with pytest.raises(RuntimeError, match="served WebUI"):
+        upgrade._verify_candidate_webui(1234, apk)
+
+
+@pytest.mark.parametrize("custom", [
+    {}, {"autoSeedDiscovery": True}, {"publicStun": True},
+    {"autoSeedDiscovery": True, "publicStun": False}, {"autoSeedDiscovery": False, "publicStun": True},
+])
+@pytest.mark.parametrize("setting", ["autoSeedDiscovery", "publicStun"])
+@pytest.mark.parametrize("change", ["mode", "saved", "effective", "type", "other-setting", "override-type"])
+def test_candidate_uses_independent_android_network_defaults(custom, setting, change):
+    defaults = {"network": {name: {"mode": "default", "value": True}
+                            for name in ("autoSeedDiscovery", "publicStun", "autoConnect")}}
+    overrides = {"network": custom.copy()} if custom else {}
+    saved = copy.deepcopy(defaults)
+    for name in ("autoSeedDiscovery", "publicStun"):
+        saved["network"][name].update(mode="custom" if name in custom else "default", value=custom.get(name, False))
+    effective = {"network": {"autoSeedDiscovery": False, "publicStun": False, "autoConnect": True, **custom}}
+    data = {"saved": saved, "effective": effective, "application": {"pendingRestart": [], "failed": []}}
+    upgrade._verify_candidate_settings(data, defaults, overrides)
+    assert defaults["network"][setting]["value"] is True
+
+    leaf = saved["network"][setting]
+    value = custom.get(setting, False)
+    if change == "mode":
+        leaf["mode"] = "default" if setting in custom else "custom"
+    elif change == "saved":
+        leaf["value"] = not value
+    elif change == "effective":
+        effective["network"][setting] = not value
+    elif change == "type":
+        effective["network"][setting] = int(value)
+    elif change == "override-type":
+        overrides.setdefault("network", {})[setting] = int(value)
+        leaf.update(mode="custom", value=int(value))
+        effective["network"][setting] = int(value)
+    else:
+        saved["network"]["autoConnect"]["value"] = effective["network"]["autoConnect"] = False
+    with pytest.raises(RuntimeError, match="candidate settings"):
+        upgrade._verify_candidate_settings(data, defaults, overrides)
+
+
+@pytest.mark.parametrize("setting", ["autoSeedDiscovery", "publicStun"])
+@pytest.mark.parametrize("value", [False, 1, None])
+def test_candidate_rejects_wrong_desktop_default(setting, value):
+    network = {name: {"mode": "default", "value": True} for name in ("autoSeedDiscovery", "publicStun")}
+    network[setting]["value"] = value
+    with pytest.raises(RuntimeError, match=f"Unexpected desktop default for network.{setting}"):
+        upgrade._verify_candidate_settings({}, {"network": network}, {})
+
+
+@pytest.mark.parametrize("change", ["missing", "mode", "effective", "type", "null", "extra", "pending", "failed"])
+def test_candidate_requires_complete_applied_settings(change):
+    defaults = {"group": {"added": {"mode": "default", "value": True},
+                          "nullable": {"mode": "default", "value": "default"}}}
+    defaults["network"] = {name: {"mode": "default", "value": True} for name in ("autoSeedDiscovery", "publicStun")}
+    overrides = {"group": {"nullable": None}}
+    saved = copy.deepcopy(defaults)
+    for leaf in saved["network"].values():
+        leaf["value"] = False
+    saved["group"]["nullable"] = {"mode": "custom", "value": None}
+    effective = {"group": {"added": True, "nullable": None},
+                 "network": {"autoSeedDiscovery": False, "publicStun": False}}
+    data = {"saved": saved, "effective": effective, "application": {"pendingRestart": [], "failed": []}}
+    upgrade._verify_candidate_settings(data, defaults, overrides)
+    if change == "missing":
+        del saved["group"]["added"]
+    elif change == "mode":
+        saved["group"]["added"]["mode"] = "custom"
+    elif change == "effective":
+        effective["group"]["added"] = False
+    elif change == "type":
+        saved["group"]["added"]["value"] = 1
+    elif change == "null":
+        saved["group"]["nullable"]["mode"] = "default"
+    elif change == "extra":
+        effective["group"]["unexpected"] = True
+    else:
+        data["application"]["pendingRestart" if change == "pending" else "failed"] = ["group.added"]
+    with pytest.raises(RuntimeError, match="candidate settings"):
+        upgrade._verify_candidate_settings(data, defaults, overrides)

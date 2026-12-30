@@ -20,6 +20,7 @@ from emule_test_harness.workspace_layout import resolve_selected_workspace_repo
 
 from emule_test_harness.rust_openapi_routes import (
     AuthDrift,
+    compiled_settings_drift,
     BodyFieldDrift,
     ConfirmationContractDrift,
     ComponentRefDrift,
@@ -78,6 +79,36 @@ def selected_rust_openapi():
     tooling = resolve_selected_workspace_repo(Path(__file__).parents[2], "emulebb-tooling")
     path = tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
     return path, load_openapi_document(path)
+
+
+def test_accepted_settings_inventory_matches_generated_setting_keys(selected_rust_openapi):
+    path, document = selected_rust_openapi
+    inventory = json.loads((path.parent.parent / "design/SETTINGS-INVENTORY.json").read_text(encoding="utf-8"))
+    declared = [item["path"] for item in inventory["settings"]]
+    generated = document["components"]["schemas"]["SettingKey"]["enum"]
+    assert len(declared) == inventory["acceptedLeafCount"] == len(set(declared))
+    assert sorted(declared) == sorted(generated)
+
+
+def test_compiled_settings_require_the_exact_generated_contract(selected_rust_openapi, tmp_path):
+    path, document = selected_rust_openapi
+    report = tmp_path / "settings-surface.json"
+    assert compiled_settings_drift(path, report)
+    schemas = document["components"]["schemas"]
+    names = schemas["SettingsSurface"]["properties"]["schemas"]["required"]
+    generated = {name: deepcopy(schemas[name]) for name in names}
+
+    def check():
+        report.write_text(json.dumps({"schemas": generated}), encoding="utf-8")
+        return compiled_settings_drift(path, report)
+
+    assert not check()
+    generated["SettingsValues"]["properties"]["sharing"]["properties"]["kadBuddyMaxSlots"]["maximum"] = 9
+    assert "SettingsValues" in check()[0].issue
+    del generated["SettingsValues"]
+    assert "inventory" in check()[0].issue
+    report.write_text("{}", encoding="utf-8")
+    assert compiled_settings_drift(path, report)
 
 
 def test_kad_complete_source_filter_is_rejected_by_the_request_schema(selected_rust_openapi):
@@ -342,7 +373,7 @@ def test_peer_browse_contract_shares_exact_unsigned_ids(selected_rust_openapi):
     for path in ("/peers/{peerId}", "/downloads/{id}/sources/{sourceId}"):
         parameters = document["paths"][path + "/operations/browse/{browseId}"]["parameters"]
         assert {"$ref": "#/components/parameters/PeerBrowseId"} in parameters
-    for name in ("PeerBrowseStart", "PeerBrowsePage"):
+    for name in ("PeerBrowseStart", "PeerBrowsePage", "PeerBrowseDownloadSource"):
         payload = openapi_schema_component(document, name)
         assert "browseId" in payload["required"]
         assert payload["properties"]["browseId"] == identity
@@ -381,11 +412,13 @@ def test_selected_capacity_hint_is_optional_bounded_and_limited_to_known_refusal
     paths["/storage"]["get"]["responses"]["503"] = {"$ref": "#/components/responses/ErrorResponse"}
     paths["/downloads/start"]["post"]["responses"]["503"] = {"$ref": "#/components/responses/CapacityResponse"}
     del paths["/diagnostics/bundles"]["post"]["responses"]["503"]
+    del paths["/diagnostics/support-report"]["get"]["responses"]["503"]
     path = write(tmp_path / "spec.yaml", yaml.safe_dump(damaged))
     assert {(drift.method, drift.path, drift.status) for drift in openapi_error_response_drift(path)} == {
         ("", "<components.responses.CapacityResponse>", "503"),
         ("GET", "/storage", "503"),
         ("POST", "/diagnostics/bundles", "503"),
+        ("GET", "/diagnostics/support-report", "503"),
         ("POST", "/downloads/start", "503"),
     }
 
@@ -3069,6 +3102,39 @@ def test_selected_delivery_retry_is_a_separate_single_generation_action(selected
 
 
 
+def test_live_peer_browse_download_source_requires_exact_selection(selected_rust_openapi, tmp_path):
+    path, document = selected_rust_openapi
+    components = {"DownloadSourceInput", "PeerBrowseDownloadSource", "PeerBrowseId"}
+    assert not [drift for drift in openapi_schema_component_drift(path) if drift.component in components]
+    create = openapi_schema_component(document, "DownloadCreateRequest")
+    source = {
+        "type": "peer-browse", "browseId": "18446744073709551615",
+        "hash": "a" * 32, "name": "Sample.bin", "sizeBytes": 1 << 38,
+    }
+    validate_openapi_schema(document, create, {"source": source})
+    validate_openapi_schema(document, create, {"source": source, "intent": "stopped", "redownload": True})
+    for key in source:
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, create, {"source": {k: v for k, v in source.items() if k != key}})
+    for changes in (
+        {"browseId": 1}, {"browseId": "01"}, {"browseId": "18446744073709551616"},
+        {"hash": "bad"}, {"name": " "}, {"sizeBytes": 0}, {"sizeBytes": None}, {"sizeBytes": (1 << 38) + 1},
+        {"endpoint": "127.0.0.1:4662"}, {"userHash": "b" * 32}, {"peerMetadata": {"rating": 5}},
+        {"type": "content"},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, create, {"source": {**source, **changes}})
+
+    damaged = deepcopy(document)
+    schemas = damaged["components"]["schemas"]
+    schemas["PeerBrowseDownloadSource"]["properties"]["endpoint"] = {"type": "string"}
+    del schemas["DownloadSourceInput"]["discriminator"]["mapping"]["peer-browse"]
+    broken = tmp_path / "REST-API-OPENAPI.yaml"
+    broken.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
+    drifted = {drift.component for drift in openapi_schema_component_drift(broken)}
+    assert {"DownloadSourceInput", "PeerBrowseDownloadSource"} <= drifted
+
+
 def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_results(selected_rust_openapi) -> None:
     openapi, document = selected_rust_openapi
     assert not [drift for drift in openapi_schema_component_drift(openapi)
@@ -3110,7 +3176,16 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
     patch = openapi_schema_component(document, "DownloadPatch")
     validate_openapi_schema(document, patch, {"sizeBytes": 1024})
     validate_openapi_schema(document, patch, {"sizeBytes": 1 << 38})
-    for invalid_patch in ({}, {"sizeBytes": None}, {"sizeBytes": 0}, {"sizeBytes": (1 << 38) + 1}):
+    validate_openapi_schema(document, patch, {"name": "Chosen.bin", "expectedName": "Old.bin"})
+    validate_openapi_schema(document, patch, {"name": "Chosen.bin", "sizeBytes": 1024, "category": None})
+    for invalid_patch in (
+        {}, {"sizeBytes": None}, {"sizeBytes": 0}, {"sizeBytes": (1 << 38) + 1},
+        {"expectedName": "Old.bin"}, {"name": "New", "expectedName": None},
+        {"name": "New", "expectedName": " "}, {"name": "New", "expectedName": 0},
+        {"name": "New", "expectedName": "Old", "sizeBytes": 1},
+        {"name": "New", "expectedName": "Old", "category": None},
+        {"name": "New", "expectedName": "x" * 65_537}, {"name": "New\0"},
+    ):
         with pytest.raises(jsonschema.ValidationError):
             validate_openapi_schema(document, patch, invalid_patch)
     with pytest.raises(jsonschema.ValidationError):
@@ -3140,12 +3215,47 @@ def test_selected_download_shapes_use_job_ids_nullable_metadata_and_per_id_resul
             validate_openapi_schema(document, observation, {**reported, field: "a" * size})
 
 
+def test_download_verification_evidence_is_optional_and_restricted_to_results(
+    selected_rust_openapi, tmp_path: Path,
+) -> None:
+    _, document = selected_rust_openapi
+    batch = openapi_schema_component(document, "DownloadBatchItem")
+    accepted = {"id": "1", "status": "accepted", "httpStatus": 200}
+    unchanged = {**accepted, "status": "unchanged"}
+    for legacy in (accepted, unchanged):
+        validate_openapi_schema(document, batch, legacy)
+    for outcome in ("full", "partial", "partial-damaged", "damaged", "conflict",
+                    "no-verified-parts", "superseded"):
+        validate_openapi_schema(document, batch, {**accepted, "verification": outcome})
+    for outcome in ("no-storage", "already-running"):
+        validate_openapi_schema(document, batch, {**unchanged, "verification": outcome})
+    for invalid in (
+        {**accepted, "verification": None},
+        {**accepted, "verification": "unknown"},
+        {**accepted, "verification": "already-running"},
+        {**accepted, "verification": "full", "httpStatus": 202},
+        {**unchanged, "verification": "full"},
+        {"id": "2", "status": "failed", "httpStatus": 409, "verification": "full",
+         "error": {"code": "OUTPUT_MISSING", "message": "Missing output", "details": {}}},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, batch, invalid)
+
+    damaged = deepcopy(document)
+    del damaged["components"]["schemas"]["DownloadBatchItem"]["properties"]["verification"]
+    path = tmp_path / "REST-API-OPENAPI.yaml"
+    path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
+    assert any(drift.component == "DownloadBatchItem" and "verification" in drift.issue
+               for drift in openapi_schema_component_drift(path))
+
+
 def test_download_schema_drift_reports_missing_current_properties(selected_rust_openapi, tmp_path: Path) -> None:
     _, document = selected_rust_openapi
     damaged = deepcopy(document)
     schemas = damaged["components"]["schemas"]
     for component, field in (("DownloadSummary", "hash"),
                              ("Download", "deliveryRetry"),
+                             ("DownloadPatch", "expectedName"),
                              ("DownloadWaitingDetail", "code"),
                              ("DownloadStartRequest", "retryDelivery"),
                              ("Ed2kLinkDownloadSource", "link"),
@@ -3156,7 +3266,7 @@ def test_download_schema_drift_reports_missing_current_properties(selected_rust_
     path.write_text(yaml.safe_dump(damaged, sort_keys=False), encoding="utf-8")
     components = {drift.component for drift in openapi_schema_component_drift(path)}
     assert {"DownloadSummary", "Ed2kLinkDownloadSource", "DownloadPageMeta",
-            "Download", "DownloadWaitingDetail", "DownloadStartRequest",
+            "Download", "DownloadWaitingDetail", "DownloadStartRequest", "DownloadPatch",
             "DownloadBatchItem"} <= components
 
 
@@ -3714,6 +3824,25 @@ components:
     assert openapi_body_field_inventory(openapi_yaml) == {
         Route("POST", "/downloads"): ("category", "intent", "redownload", "source"),
     }
+
+
+@pytest.mark.parametrize("path", ["/servers/operations/import-met-file", "/kad/operations/import-nodes-file"])
+def test_local_discovery_requires_exact_binary_request_metadata(tmp_path: Path, path: str) -> None:
+    def check(request):
+        document = {"paths": {path: {"post": {"requestBody": request}}}}
+        return openapi_request_body_metadata_drift(write(tmp_path / "contract.yaml", yaml.safe_dump(document)))
+
+    schema = {"type": "string", "format": "binary", "maxLength": 8192}
+    content = {"application/octet-stream": {"schema": schema}}
+    assert not check({"required": True, "content": content})
+    for request in (None, {"required": False, "content": content},
+                    {"required": True, "content": {**content, "application/json": {}}},
+                    {"required": True, "content": {"application/octet-stream": {
+                        "schema": {**schema, "maxLength": 8193},
+                    }}}):
+        assert check(request) == (RequestBodyMetadataDrift(
+            method="POST", path=path, issue="local discovery requires a bounded 8192-byte binary request body",
+        ),)
 
 
 def test_openapi_request_body_metadata_drift_requires_json_schema_ref_and_explicit_required(
@@ -4389,7 +4518,7 @@ def test_rust_body_field_inventory_reads_exact_and_parameterized_allowlists(tmp_
         '''
         fn route_body_fields(method: &str, path: &str) -> Option<&'static [&'static str]> {
             const DOWNLOAD_CREATE: &[&str] = &["source", "category", "intent", "redownload"];
-            const DOWNLOAD_PATCH: &[&str] = &["name", "category", "sizeBytes"];
+            const DOWNLOAD_PATCH: &[&str] = &["name", "expectedName", "category", "sizeBytes"];
             const DOWNLOAD_ACTION: &[&str] = &["ids"];
             const SEARCH_RESULT_DOWNLOAD: &[&str] = &["category", "intent", "redownload"];
             const SHARED_FILE_IGNORE_RULE: &[&str] = &["enabled"];
@@ -4441,7 +4570,7 @@ def test_rust_body_field_inventory_reads_exact_and_parameterized_allowlists(tmp_
         Route("GET", "/app"): (),
         Route("PATCH", "/library/ignores/defaults/{ruleKey}"): ("enabled",),
         Route("POST", "/downloads"): ("category", "intent", "redownload", "source"),
-        Route("PATCH", "/downloads/{id}"): ("category", "name", "sizeBytes"),
+        Route("PATCH", "/downloads/{id}"): ("category", "expectedName", "name", "sizeBytes"),
         Route("POST", "/downloads/start"): ("ids",),
         Route("POST", "/downloads/{id}/sources/{sourceId}/operations/ban"): ("scope",),
         Route("POST", "/uploads/{id}/operations/unban"): ("scope",),
@@ -4561,6 +4690,7 @@ def test_selected_download_detail_and_nonempty_parts_match_checkpointed_projecti
         "id": "1", "hash": "a" * 32, "name": "Sample.bin", "category": None,
         "sizeBytes": 4096, "progress": 0, "intent": "started", "state": "failed",
         "waitingReason": None, "waitingDetail": None, "deliveryRetry": None,
+        "nameEditable": True, "sanitizedName": "Sample.bin",
         "downloadRateBytesPerSecond": 0,
         "observedSourceCounts": None,
         "createdAt": 1, "updatedAt": 2, "completedAt": None, "payloadVerified": False,
