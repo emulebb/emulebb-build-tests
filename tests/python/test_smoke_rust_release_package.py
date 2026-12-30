@@ -491,11 +491,31 @@ def test_portable_archive_rejects_preexisting_symlink_paths(tmp_path, linked_des
     assert list(outside.iterdir()) == []
 
 
+def test_native_linux_archive_uses_portable_profile_and_keeps_ownership(tmp_path, monkeypatch):
+    monkeypatch.setattr(smoke, "_unpack_portable_archive", lambda *_: None)
+
+    def lifecycle(binary, webui, root, **options):
+        assert binary == root / "emulebb-rust" / "emulebb-rust"
+        assert options["profile_route"] == "portable"
+        assert options["verify_profile_ownership"] is True
+        return {"profileSelection": {"status": "passed"}}
+
+    monkeypatch.setattr(smoke, "_smoke_binary", lifecycle)
+    result = smoke._smoke_portable_archive(tmp_path / "candidate.tar.zst", tmp_path, rust_repo=tmp_path,
+                                           render_webui=False, verify_profile_ownership=True)
+    assert result["profileSelection"]["status"] == "passed"
+
+
 @pytest.mark.parametrize("arch,sparse_expected", [("armv7", True), ("i686", True), ("riscv64", False)])
 def test_full_portable_smoke_probes_large_offsets_in_32_bit_guests(tmp_path, monkeypatch, arch, sparse_expected):
     monkeypatch.setattr(smoke, "_unpack_portable_archive", lambda *_: None)
     monkeypatch.setattr(smoke, "_verify_portable_port", lambda *_: {"target": arch})
-    monkeypatch.setattr(smoke, "_smoke_binary", lambda *_, **__: {"restStatus": True})
+
+    def lifecycle(*args, **options):
+        assert options.get("profile_route") is None
+        return {"restStatus": True}
+
+    monkeypatch.setattr(smoke, "_smoke_binary", lifecycle)
     probes = []
 
     def sparse(directory):
