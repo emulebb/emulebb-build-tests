@@ -186,23 +186,35 @@ def _worker(spec: dict, result: dict) -> None:
     result["status"] = "passed"
 
 
+def _console_python(*args: str) -> subprocess.Popen[bytes]:
+    """Start the sole Python worker of a new hidden console."""
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    # A Windows venv launcher stays attached and waits for the interpreter.
+    # As in multiprocessing.popen_spawn_win32, run the base Python directly
+    # and point it at the venv. Never relax the console membership check.
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    env = None
+    if os.path.normcase(python) != os.path.normcase(sys.executable):
+        env = {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
+    return subprocess.Popen(
+        [python, "-I", "-B", *args], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup, close_fds=True,
+    )
+
+
 def qualify(binary: Path, source: Path, output: Path, *, expected_identity: dict | None = None,
             contract: Path | None = None) -> dict:
     """Run the packaged helper as the sole initial client of a fresh console."""
     if os.name != "nt" or output.exists() or output.is_symlink():
         raise ConsoleFailure("A new disposable Windows console fixture is required")
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startup.wShowWindow = subprocess.SW_HIDE
     digest = file_sha256(binary)
     spec = {"binary": str(binary.resolve()), "source": str(source.resolve()), "output": str(output.resolve()),
             "contract": str(contract.resolve()) if contract else None,
             "sha256": digest, "identity": expected_identity or {}}
-    worker = subprocess.Popen(
-        [sys.executable, "-I", "-B", str(Path(__file__).resolve())],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup, close_fds=True,
-    )
+    worker = _console_python(str(Path(__file__).resolve()))
     try:
         raw, stderr = worker.communicate(json.dumps(spec).encode("ascii"), timeout=1200)
     except BaseException as original:
