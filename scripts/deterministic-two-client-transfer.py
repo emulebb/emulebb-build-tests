@@ -93,6 +93,7 @@ LEGACY_OFFER_SOFT_LIMIT = legacy_offer_evidence.SOFT_LIMIT
 LEGACY_OFFER_QUIET_SECONDS = legacy_offer_evidence.QUIET_SECONDS
 UNLIMITED_OFFER_CATALOG_COUNT = 201
 UNLIMITED_OFFER_DEADLINE_SECONDS = 70.0
+NATIVE_BROWSE_MEDIA = "00000_000_browse alpha.mp3"
 NATIVE_BROWSE_MAX_BUCKETS = 271
 NATIVE_BROWSE_FILES_PER_BUCKET = 369
 NATIVE_BROWSE_READY_SECONDS = 900
@@ -3135,6 +3136,71 @@ def wait_for_download_sources(base_url: str, api_key: str, *, download_id: str,
     return live_common.wait_for(resolve, timeout_seconds, 0.25, f"Rust download {download_id} source")
 
 
+def native_browse_silent_mp3() -> bytes:
+    """Build tagged silence, with no media files or encoder dependencies."""
+    # Both KnownFile.cpp (stock) and mediaprobe/tags.cpp (aMule) read
+    # ID3v2.3 text. Use Latin-1, the v2.3 encoding for these ASCII fields.
+    frames = bytearray()
+    for tag, text in ((b"TPE1", "Example Artist"), (b"TALB", "Example Album"), (b"TIT2", "Example Title")):
+        value = b"\0" + text.encode("ascii")
+        frames.extend(tag + struct.pack(">I", len(value)) + b"\0\0" + value)
+    size = bytes((len(frames) >> shift) & 127 for shift in (21, 14, 7, 0))
+    # 130 MPEG-1 Layer III frames at 48 kHz and 128 kbps. Zero side
+    # information and zero main data describe silence for 3.12 seconds.
+    return b"ID3\x03\0\0" + size + frames + (b"\xff\xfb\x94\x00" + bytes(380)) * 130
+
+
+def configure_native_browse_metadata(
+    artifacts: Path, identity: str, config: Path, executable: Path, digest: str,
+) -> str:
+    """Rate only the generated media hash in the publisher's fresh profile."""
+    from emule_test_harness.ini import upsert_ini_section_value, write_utf16_ini_text
+
+    if identity not in {"stock_emule", "amule"} or not re.fullmatch(r"[a-f0-9]{32}", digest):
+        raise ValueError("Invalid native browse publisher or fixture hash")
+    run = artifacts.resolve()
+    profile = run / "profiles" / CLIENT_IDENTITIES[identity].profile_id
+    expected = profile / "profile-base" / "config" if identity == "stock_emule" else profile / "config"
+    config = config.resolve(strict=True)
+    if not run.is_relative_to(get_workspace_output_root().resolve()) or config != expected:
+        raise RuntimeError("Refusing to change a profile outside the native browse run")
+    # Stock AbstractFile.cpp and aMule KnownFile.cpp load Rate from a
+    # file-hash group. Native CreateOfferedFilePacket scales it by 51.
+    ratings = config / ("fileinfo.ini" if identity == "stock_emule" else "amule.conf")
+    preferences = config / "preferences.ini" if identity == "stock_emule" else ratings
+    if ratings.resolve() != ratings or preferences.resolve() != preferences:
+        raise RuntimeError("Native browse settings must belong to the disposable profile")
+    contents = read_ini_text(ratings) if ratings.is_file() else ""
+    contents = upsert_ini_section_value(contents, digest.upper(), "Rate", "4")
+    if identity == "stock_emule":
+        live_common.apply_emule_preferences(config, (("ExtractMetaData", "1"),))
+        write_utf16_ini_text(ratings, contents)
+        return "stock-id3"
+    if not ratings.is_file():
+        raise RuntimeError("Missing generated aMule configuration")
+    contents = upsert_ini_section_value(contents, "MediaMetadata", "Enabled", "1")
+    rust_client.write_private_text(ratings, contents)
+    # AutoDetectPath in MediaProbe.cpp looks beside the native Windows client.
+    return "amule-helper-present" if executable.with_name("amule-media-probe.exe").is_file() else "amule-helper-missing"
+
+
+def require_native_browse_metadata(row: dict, probe: str) -> None:
+    """Check the exact tags available from this publisher for the rated fixture."""
+    expected: dict[str, object] = {"rating": 4}
+    observed = row.get("peerMetadata")
+    if probe not in {"stock-id3", "amule-helper-present", "amule-helper-missing"}:
+        raise ValueError("Unknown native media probe")
+    # An installed aMule can also resolve its helper by a build-relative path.
+    # If it emitted media, require the complete set even without a sibling.
+    if probe != "amule-helper-missing" or observed != expected:
+        expected.update(artist="Example Artist", album="Example Album", title="Example Title",
+                        lengthSeconds=3, bitrateKbps=128)
+        if probe != "stock-id3":
+            expected["codec"] = "mp3"
+    if observed != expected or any(type(observed[key]) is not type(value) for key, value in expected.items()):
+        raise RuntimeError(f"Native browse metadata mismatch for {probe}: {repr(observed)[:320]}")
+
+
 def native_browse_catalog(root: Path, buckets: int) -> tuple[list[Path], dict[str, tuple[int, str, str]]]:
     """Create named, independently hashed files and return their leaf directories."""
     from emule_test_harness.scripted_actions import file_digests
@@ -3148,11 +3214,20 @@ def native_browse_catalog(root: Path, buckets: int) -> tuple[list[Path], dict[st
     )
     leaves = set()
     expected = {}
+    # Retain the bucket sizes and full 100,000-row ceiling, including the
+    # transferred sparse control. Change one generated .bin into tagged silence.
+    selected = generator.make_browse_stress_file_name(0, 0)
     for path in root.glob("group_*/bucket_*/*.bin"):
+        if path.name == selected:
+            media = path.with_name(NATIVE_BROWSE_MEDIA)
+            if media.exists():
+                raise RuntimeError("Native browse fixture requires a fresh catalog")
+            path = path.rename(media)
+            path.write_bytes(native_browse_silent_mp3())
         size, digest, _ = file_digests(path)
         leaves.add(path.parent)
         expected[path.name] = (size, digest, path.parent.name)
-    if len(expected) != buckets * NATIVE_BROWSE_FILES_PER_BUCKET:
+    if NATIVE_BROWSE_MEDIA not in expected or len(expected) != buckets * NATIVE_BROWSE_FILES_PER_BUCKET:
         raise RuntimeError("Native browse fixture did not produce the requested unique names")
     return sorted(leaves), expected
 
@@ -3399,8 +3474,9 @@ def capture_native_sx2_callback(
     raise RuntimeError("No TCP capture stream matched the selected native callback target login")
 
 
-def verify_native_browse_catalog(fetch, first_page, expected) -> None:
-    """Compare the complete, paged native listing against the on-disk fixture."""
+def verify_native_browse_catalog(fetch, first_page, expected, *, sparse_name: str, probe: str) -> dict:
+    """Compare the full listing and retain only the two independently identified controls."""
+    witnesses = {}
     total = len(expected)
     remaining = expected.copy()
     offset, page = 0, first_page
@@ -3416,11 +3492,21 @@ def verify_native_browse_catalog(fetch, first_page, expected) -> None:
             actual = (row.get("sizeBytes"), row.get("fileHash"), leaf)
             if actual != remaining.pop(name, None):
                 raise RuntimeError(f"Unexpected, duplicate or mismatched native browse row {name!r}: {actual!r}")
+            if name == NATIVE_BROWSE_MEDIA:
+                require_native_browse_metadata(row, probe)
+                witnesses["rated"] = row
+            elif "peerMetadata" in row:
+                raise RuntimeError(f"Sparse native browse row unexpectedly carries metadata: {name!r}")
+            elif name == sparse_name:
+                witnesses["sparse"] = row
         offset += len(files)
         if offset < total:
             page = fetch(offset)
     if remaining:
         raise RuntimeError(f"Native browse omitted {len(remaining)} catalog entries")
+    if set(witnesses) != {"rated", "sparse"}:
+        raise RuntimeError("Native browse must contain both rated and sparse controls")
+    return witnesses
 
 
 def require_native_browse_transfer_progress(
@@ -3466,6 +3552,7 @@ def observe_native_peer_browse(
     base_url: str, api_key: str, download_id: str, *,
     host: str, port: int, file_hash: str, name: str, size: int,
     expected_catalog: dict[str, tuple[int, str, str]] | None = None,
+    media_probe: str | None = None,
     disconnected: bool = False,
 ) -> dict[str, object]:
     """Browse the native publisher and match the fixture in its catalog."""
@@ -3512,10 +3599,23 @@ def observe_native_peer_browse(
     if not isinstance(files, list):
         raise RuntimeError("Native peer browse did not return a file list")
     if expected_catalog is not None:
-        verify_native_browse_catalog(fetch_page, page, expected_catalog)
+        if media_probe is None:
+            raise RuntimeError("Missing native publisher metadata setup")
+        controls = verify_native_browse_catalog(
+            fetch_page, page, expected_catalog, sparse_name=name, probe=media_probe,
+        )
+        elapsed = round(time.monotonic() - started_at, 3)
+        snapshots = [
+            verify_saved_peer_browse(base_url, api_key, f"{host}:{port}", row, exact=True,
+                                     user_hash=source.get("userHash"))
+            for row in controls.values()
+        ]
+        if snapshots[0] != snapshots[1]:
+            raise RuntimeError("Native browse controls came from different saved snapshots")
         return {"status": page["status"], "browseId": browse_id, "userHash": source.get("userHash"),
                 "total": page["total"], "verifiedCatalog": True,
-                "elapsedSecondsIncludingPaging": round(time.monotonic() - started_at, 3)}
+                "elapsedSecondsIncludingPaging": elapsed, "mediaProbe": media_probe,
+                "metadataControls": controls, "savedMetadataControls": snapshots[0]}
     matches = [
         row for row in files
         if isinstance(row, dict)
@@ -3531,7 +3631,8 @@ def observe_native_peer_browse(
 
 
 def verify_saved_peer_browse(base_url: str, api_key: str, endpoint: str,
-                             fixture: dict[str, object], *, automatic: bool = False) -> dict[str, object]:
+                             fixture: dict[str, object], *, automatic: bool = False, exact: bool = False,
+                             user_hash: str | None = None) -> dict[str, object]:
     """Cross-check the roster and saved-list routes used by the embedded WebUI."""
     def read_saved() -> dict[str, object] | None:
         roster = response_payload(rest_smoke.http_request(
@@ -3543,6 +3644,8 @@ def verify_saved_peer_browse(base_url: str, api_key: str, endpoint: str,
                      and row["lastSuccessfulAt"] is not None), None)
         if peer is None:
             return None
+        if user_hash and peer["userHash"].lower() != user_hash.lower():
+            raise RuntimeError("Saved native browse publisher differs from the live source")
         if automatic and (peer["friendName"] is not None or peer["lastAttemptStatus"] != "complete"
                           or peer["lastAttemptAt"] is None):
             raise RuntimeError("Automatic browse did not record a completed non-friend attempt")
@@ -3552,7 +3655,8 @@ def verify_saved_peer_browse(base_url: str, api_key: str, endpoint: str,
         ), 200)
         files = page["files"]
         if (page["savedAt"] != peer["lastSuccessfulAt"] or len(files) != 1
-                or any(files[0].get(key) != value for key, value in fixture.items())):
+                or any(files[0].get(key) != value for key, value in fixture.items())
+                or (exact and (page.get("offset") != 0 or page.get("total") != 1 or files[0] != fixture))):
             raise RuntimeError("Saved peer browse differs from the completed listing")
         return {"peerId": peer["id"], "savedAt": page["savedAt"], "verifiedFixture": True}
 
@@ -5781,6 +5885,13 @@ def main(argv: list[str] | None = None) -> int:
                 Path(client2["config_dir"]) / "shareddir.dat",
                 [live_common.win_path(path, trailing_slash=True) for path in (fixture_dir, *browse_leaves)],
             )
+        media_probe = None
+        if browse_catalog is not None:
+            media_probe = configure_native_browse_metadata(
+                paths.source_artifacts_dir, args.client2_identity, Path(client2["config_dir"]),
+                client2_app_exe, browse_catalog[NATIVE_BROWSE_MEDIA][1],
+            )
+            report["fixture"]["nativeBrowse"]["mediaProbe"] = media_probe
         client2_server_met = Path(client2["config_dir"]) / "server.met"
         if (
             args.transfer_scenario == SERVER_UDP_METADATA
@@ -7196,7 +7307,7 @@ def main(argv: list[str] | None = None) -> int:
             report["checks"]["rust_browses_native_publisher"] = observe_native_peer_browse(
                 base_url, args.api_key, download_id, host=p2p_address, port=ports["client2_tcp"],
                 file_hash=transfer_hash, name=fixture_file.name, size=int(link_info["size"]),
-                expected_catalog=browse_catalog,
+                expected_catalog=browse_catalog, media_probe=media_probe,
                 disconnected=args.verify_disconnected_peer_browse,
             )
             if args.verify_disconnected_peer_browse:
