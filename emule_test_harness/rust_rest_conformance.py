@@ -35,6 +35,9 @@ EVENT_STREAM_EXPECTED_HEADERS = {
 RUST_MISSING_CATEGORY_NAME = "MissingCategory"
 RUST_MISSING_TAG_NAME = "MissingTag"
 RUST_MISSING_DOWNLOAD_ID = "9223372036854775807"
+# A valid empty file exercises the decoder without seeding any live endpoints.
+EMPTY_SERVER_MET = b"\x0e" + bytes(4)
+EMPTY_KAD_NODES = bytes(4)
 
 
 class RestConformanceError(AssertionError):
@@ -77,7 +80,11 @@ def load_rest_smoke_module(openapi_path: Path | None = None) -> Any:
                                                  "/categories/{categoryName}"))
         return normalized.replace(f"/downloads/{RUST_MISSING_DOWNLOAD_ID}", "/downloads/{id}")
 
-    def rust_contract_body(operation_id: str) -> dict[str, object] | None:
+    def rust_contract_body(operation_id: str) -> dict[str, object] | bytes | None:
+        if operation_id == "createServerMetFileImport":
+            return EMPTY_SERVER_MET
+        if operation_id == "createKadNodesFileImport":
+            return EMPTY_KAD_NODES
         if operation_id == "patchSettings":
             return {"expectedRevision": "1", "set": {"network": {"servers": {"safeConnect": True}}}}
         if operation_id == "createLibraryRoot":

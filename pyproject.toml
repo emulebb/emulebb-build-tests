@@ -373,6 +373,10 @@ testpaths = [
     "test_fast_harness_ci_workflow.py",
     "test_rust_openapi_routes.py",
 ]
+"emule_test_harness/rust_rest_conformance.py" = [
+    "test_fast_harness_ci_workflow.py",
+    "test_rust_rest_openapi_ci.py",
+]
 "emule_test_harness/rust_shared_library_kad_discovery.py" = [
     "test_rust_shared_library_io.py",
 ]
@@ -456,6 +460,10 @@ testpaths = [
 ]
 "scripts/radarr-sonarr-emulebb-live.py" = [
     "test_ed2k_server.py",
+]
+"scripts/rest-api-smoke.py" = [
+    "test_fast_harness_ci_workflow.py",
+    "test_rust_rest_conformance.py",
 ]
 "scripts/smoke-android-debug-apk.py" = [
     "test_smoke_android_debug_tv.py",

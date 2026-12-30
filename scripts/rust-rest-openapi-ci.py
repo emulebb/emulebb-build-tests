@@ -174,8 +174,8 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
             or any(before["data"][field] != after["data"][field] for field in ("saved", "effective"))):
         raise RuntimeError("Rejected settings writes changed the saved revision or effective values")
     for kind, path, empty in (
-        ("servers", "/servers/operations/import-met-file", b"\x0e" + bytes(4)),
-        ("nodes", "/kad/operations/import-nodes-file", bytes(4)),
+        ("servers", "/servers/operations/import-met-file", rust_rest_conformance.EMPTY_SERVER_MET),
+        ("nodes", "/kad/operations/import-nodes-file", rust_rest_conformance.EMPTY_KAD_NODES),
     ):
         request(kind + "Oversize", "POST", path, 413, body=bytes(8193),
                 media_type="application/octet-stream", code="PAYLOAD_TOO_LARGE",

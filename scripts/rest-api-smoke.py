@@ -3666,7 +3666,7 @@ def build_contract_coverage_summary(routes: list[dict[str, object]], budget: str
 
 
 def exercise_rest_contract_completeness(base_url: str, api_key: str, budget: str, *,
-                                       request_bodies: dict[str, dict[str, object]] | None = None) -> dict[str, object]:
+                                       request_bodies: dict[str, dict[str, object] | bytes] | None = None) -> dict[str, object]:
     """Exercises and reports the safe broadband REST contract surface."""
 
     routes: list[dict[str, object]] = []
@@ -3703,12 +3703,19 @@ def exercise_rest_contract_completeness(base_url: str, api_key: str, budget: str
                             get_contract_route_body(str(route["name"]))) if bool(route["hasRequestBody"]) else None
             if bool(route["requestBodyRequired"]) and request_body is None:
                 raise RuntimeError(f"OpenAPI operation requires a request body but no safe contract payload is registered: {route['name']}")
+            # Binary file imports must reach the decoder byte for byte. Do not replay
+            # an import if the response is lost after the server accepted the body.
+            if isinstance(request_body, bytes):
+                payload = {"raw_body": request_body, "content_type": "application/octet-stream",
+                           "retry_transient": False}
+            else:
+                payload = {"json_body": request_body}
             result = http_request(
                 base_url,
                 str(route["path"]),
                 method=str(route["method"]),
                 api_key=api_key,
-                json_body=request_body,
+                **payload,
             )
             status = int(result["status"])
             openapi_response_path = str(
