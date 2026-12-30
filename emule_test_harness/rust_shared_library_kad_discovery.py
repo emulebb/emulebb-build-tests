@@ -26,7 +26,7 @@ from . import native_kad_network
 from . import rust_shared_library_fixture as fixture
 from . import rust_shared_library_storage as storage
 from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
-from .local_kad_peer import LocalKadPeer
+from .local_kad_peer import LocalKadPeer, StoreReferral
 from .scripted_actions import _md4_digest
 
 
@@ -59,6 +59,12 @@ class PublicationWitnesses:
     seed_ip: str
     reader_ip: str
     armed: threading.Event = field(default_factory=threading.Event)
+
+    def advertise_index(self, database: Path, udp_port: int, tcp_port: int) -> None:
+        """Refer STORE lookups to the real peer, never to the reader or fresh tester."""
+        contact = StoreReferral(self.seed_ip, udp_port, tcp_port, _identity(database, "kad-node-id"))
+        for reporter in self.reporters:
+            reporter.store_referral = contact
 
     def referrals(self, _target: bytes) -> tuple[LocalKadPeer, ...]:
         return (self.tester,) if self.armed.is_set() else ()

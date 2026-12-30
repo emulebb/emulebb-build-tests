@@ -23,7 +23,7 @@ from collections import Counter
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from .docker_ed2k_source_publisher import encode_hello_answer
 from .kad_nodes import BootstrapContact, encode_nodes_dat
@@ -62,6 +62,15 @@ def receive_frame(stream: socket.socket) -> tuple[int, int, bytes]:
     return header[0], header[5], exact(length - 1)
 
 
+class StoreReferral(NamedTuple):
+    """Bound endpoint and wire identity of a live private Kad index."""
+
+    bind_ip: str
+    udp_port: int
+    tcp_port: int
+    node_id: bytes
+
+
 class LocalKadPeer:
     """Own one local TCP listener and UDP socket until explicit cleanup."""
 
@@ -85,6 +94,8 @@ class LocalKadPeer:
         self._node_only_referrals = node_only_referrals
         self._referral_peer = referral_peer
         self.reported_referral_port = False
+        self.store_referral: StoreReferral | None = None
+        self.store_referrals_sent = 0
         self._firewall_reply = firewall_reply
         self._reported_udp_port = reported_udp_port
         self._firewall_requests: list[dict[str, object]] = []
@@ -295,6 +306,12 @@ class LocalKadPeer:
                 and (self._referral_peer is None or peer == self._referral_peer)
             )
             referrals = self._route_referrals(body[1:17]) if eligible and self._route_referrals else ()
+            # A warm route may have expired by the time hashing admits the
+            # first batch. Only refer the configured publisher to the index.
+            index = self.store_referral
+            if body[0] == 0x04 and peer == self._referral_peer and index is not None:
+                referrals = (index,)
+                self.store_referrals_sent += 1
             self._counts["routingReferrals"] += len(referrals)
             return b"\xe4\x29" + body[1:17] + bytes([len(referrals)]) + b"".join(
                 target.node_id + struct.pack(

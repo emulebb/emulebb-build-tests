@@ -2847,6 +2847,11 @@ def run_lan_startup_campaign(
             seed_base_url, "POST", "/api/v1/kad/operations/start", API_KEY, {}
         )
 
+        if observe_seconds:
+            proof.advertise_index(
+                seed_profile / rust_metadata.RUST_PROFILE_METADATA_FILE,
+                seed_spec.udp_port, seed_spec.tcp_port,
+            )
         target_launched = time.monotonic()
         target_log = run_root / "target.log"
         target_process = rust_client.start_rust_client_executable(
@@ -2932,6 +2937,7 @@ def run_lan_startup_campaign(
                 return monitor.request("GET", "/diagnostics", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
 
             def checkpoint() -> None:
+                witness["storeReferrals"] = sum(peer.store_referrals_sent for peer in proof.reporters)
                 witness["targetProcess"] = sampler.summary()
                 witness["foregroundRest"] = {**rest_summary([monitor]), **_get_latency_summary([monitor])}
                 write_json(report_path, report)
