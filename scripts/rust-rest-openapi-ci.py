@@ -44,7 +44,8 @@ from emule_test_harness.paths import get_required_emule_workspace_root, get_work
 from emule_test_harness.vm_guest_profiles import http_json, wait_until  # noqa: E402
 from emule_test_harness.script_modules import load_script_module  # noqa: E402
 from emule_test_harness.rust_openapi_responses import (  # noqa: E402
-    load_openapi_document, openapi_operation_response, response_json_schema, validate_openapi_schema,
+    load_openapi_document, openapi_operation_response, response_json_schema,
+    validate_openapi_operation_response_payload, validate_openapi_schema,
 )
 from emule_test_harness.rust_rest_contract import iter_categories, settings_patch  # noqa: E402
 
@@ -464,10 +465,14 @@ def run_kad_persistence_phase(*, executable: Path, rust_repo: Path, root: Path,
 
 
 def admit_category_download(*, port: int, api_key: str, deadline: float, hash_value: str, name: str,
-                            category: str | None, evidence: dict[str, Any]) -> str:
+                            category: str | None, evidence: dict[str, Any], openapi_contract: Path,
+                            blank_size_link: bool = False) -> str:
     """Create one stopped job, retaining only closed admission facts for CI."""
-    body = {"source": {"type": "content", "hash": hash_value, "name": name, "sizeBytes": 4096},
-            "intent": "stopped"}
+    if blank_size_link:
+        source = {"type": "ed2k-link", "link": f"ed2k://|file|{urllib.parse.quote(name, safe='')}||{hash_value}|/"}
+    else:
+        source = {"type": "content", "hash": hash_value, "name": name, "sizeBytes": 4096}
+    body = {"source": source, "intent": "stopped"}
     if category is not None:
         body["category"] = category
     payload = json.dumps(body).encode("utf-8")
@@ -538,11 +543,45 @@ def admit_category_download(*, port: int, api_key: str, deadline: float, hash_va
         reject("invalid-id")
     if location != f"/api/v1/downloads/{job_id}":
         reject("location-mismatch")
-    if (row.get("name"), row.get("category"), row.get("sizeBytes"), row.get("intent")) != (
-            name, category.title() if category is not None else None, 4096, "stopped"):
+    expected_size = None if blank_size_link else 4096
+    if ("sizeBytes" not in row or row["sizeBytes"] != expected_size
+            or (row.get("name"), row.get("category"), row.get("intent")) != (
+                name, category.title() if category is not None else None, "stopped")):
         reject("fields-mismatch")
+    validate_openapi_operation_response_payload("POST", "/downloads", 201, document, openapi_contract)
     evidence["reason"] = "created"
     return job_id
+
+
+def resolve_reopened_blank_link(request, *, openapi_contract: Path, job_id: str,
+                                hash_value: str, name: str) -> dict[str, Any]:
+    """Prove a stopped job keeps its identity through restart, size resolution and conflict."""
+    path = f"/api/v1/downloads/{job_id}"
+
+    def exchange(method: str, status: int, body: dict[str, int] | None = None) -> Any:
+        # WHY: a transport failure can occur after PATCH has committed the size.
+        # Retrying a now-idempotent PATCH would hide the failed first attempt.
+        response = request(path, method=method, json_body=body, retry_transient=False)
+        if response["status"] != status or (status == 204 and response["body_text"] != ""):
+            raise RuntimeError(f"Blank-size link {method} expected HTTP {status} with the documented body")
+        payload = response["raw_json"]
+        validate_openapi_operation_response_payload(method, "/downloads/{id}", status, payload, openapi_contract)
+        return payload
+
+    def check_size(expected: int | None) -> None:
+        row = exchange("GET", 200)["data"]
+        if ((row["id"], row["hash"], row["name"], row["category"], row["intent"], row["state"], row["sizeBytes"])
+                != (job_id, hash_value, name, None, "stopped", "stopped", expected)):
+            raise RuntimeError("Blank-size download changed identity, state or size")
+
+    check_size(None)
+    exchange("PATCH", 204, {"sizeBytes": 4096})
+    check_size(4096)
+    conflict = exchange("PATCH", 409, {"sizeBytes": 4097})
+    if conflict["error"]["code"] != "DOWNLOAD_CONFLICT":
+        raise RuntimeError("Contradictory size returned an unrelated conflict")
+    check_size(4096)
+    return {"jobId": job_id, "unknownAfterReopen": True, "resolvedBytes": 4096, "conflictRejected": True}
 
 
 class CategoryPersistenceError(RuntimeError):
@@ -740,11 +779,17 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
     def assignments() -> list[object]:
         return [download(job_id).get("category") for job_id in job_ids]
 
-    def add_download(hash_value: str, name: str, *, category: str | None = None) -> str:
+    def add_download(hash_value: str, name: str, *, category: str | None = None,
+                     blank_size_link: bool = False) -> str:
         evidence = {}
         report.setdefault("downloadAdmissions", []).append(evidence)
         return admit_category_download(port=port, api_key=package.API_KEY, deadline=deadline,
-                                       hash_value=hash_value, name=name, category=category, evidence=evidence)
+                                       hash_value=hash_value, name=name, category=category, evidence=evidence,
+                                       openapi_contract=openapi_contract, blank_size_link=blank_size_link)
+
+    def download_request(path: str, **options: Any) -> dict[str, Any]:
+        return smoke.http_request(base_url, path, api_key=package.API_KEY,
+                                  request_timeout_seconds=min(5.0, remaining()), **options)
 
     def download_action(operation: str, job_id: str) -> str:
         result = smoke.http_request(base_url, f"/api/v1/downloads/{operation}", method="POST",
@@ -921,7 +966,7 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         stage = "create-download-with-category-defaults"
         job_ids.append(add_download(hashes[1], "Beta.bin", category="second-2"))
         stage = "create-download-without-category"
-        job_ids.append(add_download(hashes[2], "Gamma.bin"))
+        job_ids.append(add_download(hashes[2], "Gamma.bin", blank_size_link=True))
         stage = "verify-download-identities"
         if len(set(job_ids)) != 3 or list(map(int, job_ids)) != sorted(map(int, job_ids)):
             raise RuntimeError("Distinct downloads did not receive ordered job IDs")
@@ -1197,6 +1242,11 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
                 != list(zip(job_ids, hashes, (None, "Second-2", None)))
                 or rows[0][4:8] != started_row[4:8]):
             raise RuntimeError("Job identity, selective category clearing or storage changed on reopen")
+        stage = "resolve-reopened-blank-size-link"
+        report["blankSizeLink"] = resolve_reopened_blank_link(
+            download_request, openapi_contract=openapi_contract, job_id=job_ids[2],
+            hash_value=hashes[2], name="Gamma.bin",
+        )
         stage = "verify-category-recreation-and-cursor"
         recreated = request("POST", "/api/v1/categories", body={"name": "ALPHA"})
         require_category(recreated, name="ALPHA", temp_dir=None, destination_dir=None, comment="")

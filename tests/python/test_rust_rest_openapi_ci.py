@@ -442,13 +442,19 @@ def category_admission(monkeypatch):
         reply.begin()
         return reply
 
-    def admit(*replies, deadline=120.0):
+    contract = Path("selected-openapi.yaml")
+    validate = Mock()
+    monkeypatch.setattr(module, "validate_openapi_operation_response_payload", validate)
+
+    def admit(*replies, deadline=120.0, blank_size_link=False):
         connection.getresponse.side_effect = replies
         return module.admit_category_download(port=1, api_key="private", deadline=deadline, hash_value="a" * 32,
-                                              name="Alpha.bin", category="alpha", evidence=evidence)
+                                              name="Alpha.bin", category=None if blank_size_link else "alpha",
+                                              evidence=evidence, openapi_contract=contract,
+                                              blank_size_link=blank_size_link)
 
     return SimpleNamespace(module=module, clock=clock, connection=connection, row=row, busy=busy,
-                           evidence=evidence, response=response, admit=admit)
+                           evidence=evidence, response=response, admit=admit, validate=validate, contract=contract)
 
 
 def test_category_admission_repeats_only_identical_refused_request(category_admission):
@@ -463,6 +469,83 @@ def test_category_admission_repeats_only_identical_refused_request(category_admi
                                                    "hash": "a" * 32, "sizeBytes": 4096}}
     case.clock.sleep.assert_called_once_with(0.05)
     assert case.evidence == {"busyRefusals": 1, "httpStatus": 201, "reason": "created"}
+
+
+def test_blank_size_admission_sends_an_empty_link_field_and_requires_null(category_admission):
+    case = category_admission
+    row = case.row | {"category": None, "sizeBytes": None, "state": "stopped"}
+    location = "/api/v1/downloads/27"
+    assert case.admit(case.response(201, {"data": row}, location), blank_size_link=True) == "27"
+    sent = json.loads(case.connection.request.call_args.args[2])
+    assert sent == {"intent": "stopped",
+                    "source": {"type": "ed2k-link", "link": f"ed2k://|file|Alpha.bin||{row['hash']}|/"}}
+    case.validate.assert_called_once_with("POST", "/downloads", 201, {"data": row}, case.contract)
+    for wrong in (row | {"sizeBytes": 4096}, {key: value for key, value in row.items() if key != "sizeBytes"}):
+        with pytest.raises(RuntimeError, match="fields-mismatch"):
+            case.admit(case.response(201, {"data": wrong}, location), blank_size_link=True)
+
+
+@pytest.fixture
+def blank_link_reopen(category_admission):
+    case = category_admission
+    unknown = case.row | {"category": None, "sizeBytes": None, "state": "stopped"}
+    resolved = unknown | {"sizeBytes": 4096}
+    responses = [
+        {"status": 200, "raw_json": {"data": unknown}},
+        {"status": 204, "raw_json": None, "body_text": ""},
+        {"status": 200, "raw_json": {"data": resolved}},
+        {"status": 409, "raw_json": {"error": {"code": "DOWNLOAD_CONFLICT"}}},
+        {"status": 200, "raw_json": {"data": resolved.copy()}},
+    ]
+    request = Mock()
+
+    def run():
+        request.side_effect = responses
+        return case.module.resolve_reopened_blank_link(
+            request, openapi_contract=case.contract, job_id="27", hash_value=unknown["hash"], name="Alpha.bin",
+        )
+
+    return SimpleNamespace(run=run, responses=responses, request=request, case=case)
+
+
+def test_reopened_blank_link_validates_each_response_without_retry(blank_link_reopen):
+    proof = blank_link_reopen
+    assert proof.run() == {"jobId": "27", "unknownAfterReopen": True,
+                           "resolvedBytes": 4096, "conflictRejected": True}
+    requests = proof.request.call_args_list
+    assert [(call.kwargs["method"], call.kwargs["json_body"]) for call in requests] == [
+        ("GET", None), ("PATCH", {"sizeBytes": 4096}), ("GET", None),
+        ("PATCH", {"sizeBytes": 4097}), ("GET", None),
+    ]
+    assert all(call.args == ("/api/v1/downloads/27",) and not call.kwargs["retry_transient"] for call in requests)
+    assert [call.args for call in proof.case.validate.call_args_list] == [
+        (request.kwargs["method"], "/downloads/{id}", response["status"], response["raw_json"], proof.case.contract)
+        for request, response in zip(requests, proof.responses, strict=True)
+    ]
+
+
+@pytest.mark.parametrize(("step", "change"), [
+    (0, {"sizeBytes": 4096}), (2, {"id": "28"}), (2, {"sizeBytes": None}),
+    (4, {"sizeBytes": 4097}), (4, {"intent": "started"}), (4, {"hash": "b" * 32}),
+])
+def test_reopened_blank_link_rejects_drift(blank_link_reopen, step, change):
+    proof = blank_link_reopen
+    proof.responses[step]["raw_json"]["data"].update(change)
+    with pytest.raises(RuntimeError, match="changed identity"):
+        proof.run()
+    assert proof.request.call_count == step + 1
+
+
+@pytest.mark.parametrize(("step", "change"), [
+    (1, {"body_text": "unexpected"}), (1, {"status": 503}), (3, {"status": 204}),
+    (3, {"raw_json": {"error": {"code": "UNRELATED"}}}),
+])
+def test_reopened_blank_link_rejects_ambiguous_write(blank_link_reopen, step, change):
+    proof = blank_link_reopen
+    proof.responses[step].update(change)
+    with pytest.raises(RuntimeError, match="HTTP|unrelated conflict"):
+        proof.run()
+    assert proof.request.call_count == step + 1
 
 
 @pytest.mark.parametrize(("deadline", "count"), [(120.0, 20), (0.08, 2)])
