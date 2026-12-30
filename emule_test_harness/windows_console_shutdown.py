@@ -11,6 +11,8 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
+from http.client import HTTPResponse
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
@@ -18,7 +20,7 @@ from urllib.request import getproxies, proxy_bypass
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from emule_test_harness.rust_client import stop_process_tree
+from emule_test_harness.rust_client import RUST_PROFILE_SETTINGS_FILE, stop_process_tree
 from emule_test_harness.rust_local_ed2k import file_sha256, wait_for
 from emule_test_harness.rust_rest_contract import settings_patch
 from emule_test_harness.script_modules import load_script_module
@@ -26,6 +28,8 @@ from emule_test_harness.script_modules import load_script_module
 EVENTS = {"Ctrl-C": 0, "Ctrl-Break": 1}
 ROUTES = ("REST", *EVENTS)
 MARKER = "Console restart witness"
+RESPONSE_BLOCK = b"x" * (64 * 1024)
+RESPONSE_BLOCKS = 64
 
 
 class ConsoleFailure(RuntimeError):
@@ -75,33 +79,63 @@ class Console:
             raise ConsoleFailure("The isolated console did not deliver the selected event")
 
 
+def _prepare_response(profile: Path) -> None:
+    root = profile / "webui"
+    root.mkdir()
+    with (root / "index.html").open("xb") as index:
+        for _ in range(RESPONSE_BLOCKS):
+            index.write(RESPONSE_BLOCK)
+    with (profile / RUST_PROFILE_SETTINGS_FILE).open("a", encoding="utf-8") as settings:
+        settings.write('\nweb_root_dir = "webui"\n')
+
+
+@contextmanager
+def _held_response(port: int):
+    # Keep a dispatched response in flight. The daemon deliberately cancels
+    # partial request bodies on shutdown, before they can enter a handler.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as stream:
+        stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+        stream.settimeout(5)
+        stream.connect(("127.0.0.1", port))
+        stream.sendall((f"GET /index.html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        "Connection: close\r\n\r\n").encode("ascii"))
+        with HTTPResponse(stream) as response:
+            response.begin()
+            if response.status != 200 or response.length != len(RESPONSE_BLOCK) * RESPONSE_BLOCKS:
+                raise ConsoleFailure("No confirmed in-flight WebUI response")
+            yield response
+            for _ in range(RESPONSE_BLOCKS):
+                if response.read(len(RESPONSE_BLOCK)) != RESPONSE_BLOCK:
+                    raise ConsoleFailure("Interrupted WebUI response during shutdown")
+
+
 def _repeat_during_drain(console, process, route, address, key, profile, smoke):
-    """Let a valid authenticated request span signal delivery and graceful drain."""
+    """Observe both request cancellation and graceful response completion."""
     port = urlsplit(address).port
-    body = b'{"confirmShutdown":true}'
     headers = (f"POST /api/v1/app/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                f"X-API-Key: {key}\r\nContent-Type: application/json\r\n"
-               f"Content-Length: {len(body)}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
+               "Content-Length: 24\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
 
     def draining():
         if process.poll() is not None:
             raise ConsoleFailure("Daemon exited before the repeat control")
         events = smoke.shutdown_events(profile)
         if any(event.get("message") == "shutdown phase" and event.get("phase") == "http_drain" for event in events):
-            raise ConsoleFailure("The pending request did not hold the HTTP drain")
+            raise ConsoleFailure("The pending response did not hold the HTTP drain")
         return True if any(event.get("message") == smoke.TEARDOWN_START for event in events) else None
 
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as stream, stream.makefile("rb") as reply:
+    with _held_response(port), socket.create_connection(("127.0.0.1", port), timeout=5) as stream:
         stream.sendall(headers.encode("ascii"))
-        if not reply.readline(128).startswith(b"HTTP/1.1 100 ") or reply.readline(128) != b"\r\n":
-            raise ConsoleFailure("No confirmed in-flight shutdown request")
-        console.send(process, route)
+        with stream.makefile("rb") as reply:
+            if not reply.readline(128).startswith(b"HTTP/1.1 100 ") or reply.readline(128) != b"\r\n":
+                raise ConsoleFailure("No confirmed in-flight shutdown request")
+            console.send(process, route)
+            if not reply.readline(128).startswith(b"HTTP/1.1 503 "):
+                raise ConsoleFailure("Shutdown did not cancel an incomplete request")
         wait_for(draining, timeout_seconds=8, interval_seconds=0.05,
                  description="owned console teardown start", retry_exceptions=(OSError, json.JSONDecodeError))
         console.send(process, route)
-        if process.poll() is not None:
-            raise ConsoleFailure("Second console event interrupted the drain")
-        stream.sendall(body)
+        draining()
 
 
 def _run_daemon(console, smoke, package, binary, profile, key, route, identity, progress, *, reopen):
@@ -175,6 +209,8 @@ def _worker(spec: dict, result: dict) -> None:
         progress = result["current"] = {"event": route, "stage": "profile"}
         profile = output / route
         key = smoke.prepare_profile(source, profile, contract)
+        if route in EVENTS:
+            _prepare_response(profile)
         args = (console, smoke, package, binary, profile, key, route, spec["identity"], progress)
         stopped = _run_daemon(*args, reopen=False)
         restarted = _run_daemon(*args, reopen=True)
