@@ -56,6 +56,8 @@ class PublicationWitnesses:
     port: int
     tester: LocalKadPeer
     reporters: list[LocalKadPeer]
+    seed_ip: str
+    reader_ip: str
     armed: threading.Event = field(default_factory=threading.Event)
 
     def referrals(self, _target: bytes) -> tuple[LocalKadPeer, ...]:
@@ -86,16 +88,18 @@ def start_publication_witnesses(owned: ExitStack, address: str, port: int) -> Pu
     """Use private peers for routing and one fresh IP for the unsolicited UDP reply."""
     # The managed eD2K server assigns private addresses LowID. A real callback
     # path is therefore required even when all listeners are on this host.
-    hosts = native_kad_network.acquire_private_peers(owned, 11)
-    if len(set(hosts)) != 11 or address in hosts:
+    # Kad routing excludes the local IP even on another port. Keep the
+    # querying socket independent of both publisher and index identities.
+    hosts = native_kad_network.acquire_private_peers(owned, 13)
+    if len(set(hosts)) != 13 or address in hosts:
         raise ValueError("Private Kad witnesses must have distinct addresses")
     tester = LocalKadPeer(hosts[0], {address}, firewall_reply="keyed-probe")
     owned.callback(tester.close)
     tester.start()
-    proof = PublicationWitnesses(port, tester, [])
-    for host in hosts[1:]:
+    proof = PublicationWitnesses(port, tester, [], hosts[1], hosts[2])
+    for host in hosts[3:]:
         reporter = LocalKadPeer(
-            host, {address}, route_referrals=proof.referrals,
+            host, {address, proof.seed_ip}, route_referrals=proof.referrals,
             referral_peer=(address, port), node_only_referrals=True,
         )
         owned.callback(reporter.close)
@@ -114,6 +118,8 @@ def validate_options(seconds: int, seed: int) -> None:
 @dataclass(frozen=True)
 class Peer:
     address: str
+    seed_ip: str
+    reader_ip: str
     seed_port: int
     seed_id: bytes
     publisher: bytes
@@ -121,11 +127,14 @@ class Peer:
     udp_port: int
 
     def __post_init__(self) -> None:
-        address = ipaddress.IPv4Address(self.address)
-        if not any(address in ipaddress.IPv4Network(network) for network in (
-            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
-        )):
-            raise ValueError("Independent Kad queries require the private test bind address")
+        addresses = {ipaddress.IPv4Address(value) for value in (self.address, self.seed_ip, self.reader_ip)}
+        if len(addresses) != 3:
+            raise ValueError("Kad publisher, seed and reader must have distinct addresses")
+        for address in addresses:
+            if not any(address in ipaddress.IPv4Network(network) for network in (
+                "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+            )):
+                raise ValueError("Independent Kad queries require the private test bind address")
         if (self.seed_port == self.udp_port
                 or not all(0 < port < 65536 for port in (self.seed_port, self.tcp_port, self.udp_port))
                 or len(self.seed_id) != 16 or len(self.publisher) != 16):
@@ -277,7 +286,7 @@ def _decode(packet: bytes, peer: Peer, probe: Probe) -> tuple[int, bool] | None:
 
 
 def _exchange(udp, peer: Peer, probes: tuple[Probe | None, Probe | None], *, negative: bool) -> dict:
-    endpoint = peer.address, peer.seed_port
+    endpoint = peer.seed_ip, peer.seed_port
     rows = {}
     sent = time.monotonic()
     for kind, probe in zip(KINDS, probes):
@@ -387,15 +396,17 @@ def _summarize(report: dict) -> None:
 
 def observe(
     *, seconds: int, seed: int, root: Path, target_db: Path, seed_db: Path,
-    address: str, target_spec, seed_spec, launched: float, report: dict,
+    address: str, seed_ip: str, reader_ip: str, target_spec, seed_spec, launched: float, report: dict,
     fetch_diagnostics, checkpoint,
 ) -> None:
     """Run only after the unchanged startup overlap assertion has passed."""
     validate_options(seconds, seed)
     if not seconds:
         return
-    peer = Peer(address, seed_spec.udp_port, _identity(seed_db, "kad-node-id"),
-                _identity(target_db, "ed2k-user-hash"), target_spec.tcp_port, target_spec.udp_port)
+    peer = Peer(
+        address, seed_ip, reader_ip, seed_spec.udp_port, _identity(seed_db, "kad-node-id"),
+        _identity(target_db, "ed2k-user-hash"), target_spec.tcp_port, target_spec.udp_port,
+    )
     report.update(
         schema="emulebb.lan-kad-discovery.v1", durationSeconds=seconds, seed=seed,
         scope="one LAN index, cold startup, no distributed capacity or steady-state claim",
@@ -436,7 +447,7 @@ def observe(
             else:
                 probes = _conditioned_draws(target_db, seed_db, peer, cohort, seed + turn)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                udp.bind((address, 0))
+                udp.bind((peer.reader_ip, 0))
                 sent = time.monotonic()
                 rows = _exchange(udp, peer, probes, negative=cohort == "negative")
             report["queries"].append({"elapsedSeconds": round(sent - launched, 3), "cohort": cohort, **rows})

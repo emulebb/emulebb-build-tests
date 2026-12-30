@@ -17,10 +17,12 @@ from emule_test_harness.inbound_kad_publish import _kad_tag, _kad_text
 
 pytestmark = pytest.mark.unit
 
-PEER = subject.Peer("127.0.0.1", 12001, bytes(range(16)), bytes(range(16, 32)), 12002, 12003)
+PEER = subject.Peer(
+    "127.0.0.1", "127.0.0.3", "127.0.0.4", 12001, bytes(range(16)), bytes(range(16, 32)), 12002, 12003,
+)
 SOURCE = subject.Probe(bytes(range(32, 48)), 16384, "file-000021.bin")
 KEYWORD = replace(SOURCE, keyword="000021")
-ENDPOINT = (PEER.address, PEER.seed_port)
+ENDPOINT = (PEER.seed_ip, PEER.seed_port)
 
 
 def _reply(probe, *, port=12002, title=None, empty=False):
@@ -58,7 +60,7 @@ class Socket:
         return reply
 
     def bind(self, endpoint):
-        assert endpoint == (PEER.address, 0)
+        assert endpoint == (PEER.reader_ip, 0)
 
     def __enter__(self):
         return self
@@ -94,7 +96,7 @@ def test_lan_startup_verification_requires_fresh_keyed_reply_for_the_publisher()
     data = {"firewallRequestDetails": [details], "keyedUdpProbeReplies": 1, "unbiasedRequests": 1}
     tester = SimpleNamespace(evidence=lambda: data)
     reporters = [SimpleNamespace(reported_referral_port=True) for _ in range(2)]
-    proof = subject.PublicationWitnesses(PEER.udp_port, tester, reporters)
+    proof = subject.PublicationWitnesses(PEER.udp_port, tester, reporters, PEER.seed_ip, PEER.reader_ip)
     assert proof.evidence()["ok"] is False
     proof.armed.set()
     assert proof.evidence()["ok"] is True
@@ -115,8 +117,8 @@ def test_independent_replies_require_exact_seed_route_publisher_hash_and_size():
     packed = b"\xe5\x3b" + zlib.compress(key[2:])
     stale = _reply(SOURCE, port=13000)
     udp = Socket(
-        (_reply(SOURCE), ("127.0.0.2", PEER.seed_port)),
-        (_reply(SOURCE), (PEER.address, PEER.seed_port + 1)),
+        (_reply(SOURCE), (PEER.address, PEER.seed_port)),
+        (_reply(SOURCE), (PEER.seed_ip, PEER.seed_port + 1)),
         (stale, ENDPOINT), (packed, ENDPOINT),
     )
     rows = subject._exchange(udp, PEER, (SOURCE, KEYWORD), negative=False)
@@ -162,7 +164,8 @@ def test_controlled_lan_observation_is_disabled_by_default_and_rejects_invalid_l
     report = {}
     subject.observe(
         seconds=0, seed=720, root=tmp_path, target_db=tmp_path / "target", seed_db=tmp_path / "seed",
-        address=PEER.address, target_spec=None, seed_spec=None, launched=0, report=report,
+        address=PEER.address, seed_ip=PEER.seed_ip, reader_ip=PEER.reader_ip,
+        target_spec=None, seed_spec=None, launched=0, report=report,
         fetch_diagnostics=None, checkpoint=None,
     )
     assert not report and not list(tmp_path.iterdir())
@@ -170,8 +173,12 @@ def test_controlled_lan_observation_is_disabled_by_default_and_rejects_invalid_l
         with pytest.raises(ValueError):
             subject.validate_options(seconds, seed)
     for address in ("0.0.0.0", "198.51.100.3", "224.0.0.1"):
-        with pytest.raises(ValueError):
-            replace(PEER, address=address)
+        for field in ("address", "seed_ip", "reader_ip"):
+            with pytest.raises(ValueError):
+                replace(PEER, **{field: address})
+    for alias in ({"seed_ip": PEER.address}, {"reader_ip": PEER.seed_ip}, {"reader_ip": PEER.address}):
+        with pytest.raises(ValueError, match="distinct addresses"):
+            replace(PEER, **alias)
 
 
 def test_random_draws_are_reproducible_before_any_publication(monkeypatch, tmp_path):
@@ -296,7 +303,8 @@ def test_bounded_observer_preserves_pacing_and_requires_both_queries(
     def run():
         subject.observe(
             seconds=seconds, seed=720, root=tmp_path, target_db=tmp_path / "target", seed_db=tmp_path / "seed",
-            address=PEER.address, target_spec=PEER, seed_spec=SimpleNamespace(udp_port=PEER.seed_port),
+            address=PEER.address, seed_ip=PEER.seed_ip, reader_ip=PEER.reader_ip,
+            target_spec=PEER, seed_spec=SimpleNamespace(udp_port=PEER.seed_port),
             launched=0, report=report, fetch_diagnostics=lambda: {"kadPublish": _metrics(int(now[0]))},
             checkpoint=lambda: checkpoints.append(now[0]),
         )
