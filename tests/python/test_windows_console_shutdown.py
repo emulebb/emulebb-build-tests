@@ -72,26 +72,64 @@ def test_controls_only_reach_the_exact_private_console(route):
     assert calls == [(controls.EVENTS[route], 0)]
 
 
-@pytest.mark.parametrize("fault", [None, "no-continue", "finished"])
+@pytest.mark.parametrize("fault", [None, "short", "wrong-size", "wrong-status", "corrupt"])
+def test_drain_spans_a_complete_bounded_fixture(monkeypatch, tmp_path, fault):
+    monkeypatch.setattr(controls, "RESPONSE_BLOCKS", 2)
+    monkeypatch.setattr(controls, "RESPONSE_BLOCK", b"xyz")
+    settings = tmp_path / controls.RUST_PROFILE_SETTINGS_FILE
+    settings.write_text("[rest]\n", encoding="utf-8")
+    controls._prepare_response(tmp_path)
+    assert 'web_root_dir = "webui"' in settings.read_text(encoding="utf-8")
+    payload = (tmp_path / "webui/index.html").read_bytes()
+    assert payload == b"xyzxyz"
+    status = 404 if fault == "wrong-status" else 200
+    size = 9 if fault == "wrong-size" else len(payload)
+    if fault == "short":
+        payload = payload[:-1]
+    if fault == "corrupt":
+        payload = b"abcxyz"
+    raw = f"HTTP/1.1 {status} Test\r\nContent-Length: {size}\r\n\r\n".encode("ascii") + payload
+    stream = SimpleNamespace(setsockopt=lambda *a: None, settimeout=lambda t: None, connect=lambda addr: None,
+                             sendall=lambda request: None, makefile=lambda mode: io.BytesIO(raw))
+    monkeypatch.setattr(controls.socket, "socket", lambda *a: nullcontext(stream))
+    if fault:
+        with pytest.raises(controls.ConsoleFailure, match="WebUI response"):
+            with controls._held_response(20017):
+                assert fault in {"short", "corrupt"}
+    else:
+        with controls._held_response(20017) as response:
+            assert response.length == 6
+
+
+@pytest.mark.parametrize("fault", [None, "no-continue", "unconfirmed", "finished", "finished-on-repeat"])
 def test_second_signal_requires_a_held_request_during_real_drain(monkeypatch, tmp_path, fault):
     steps = []
     events = [{"message": "teardown"}]
     if fault == "finished":
         events.append({"message": "shutdown phase", "phase": "http_drain"})
     response = b"HTTP/1.1 417 Failed\r\n\r\n" if fault == "no-continue" else b"HTTP/1.1 100 Continue\r\n\r\n"
+    if fault != "unconfirmed":
+        response += b"HTTP/1.1 503 Service Unavailable\r\n\r\n"
+    monkeypatch.setattr(controls, "_held_response", lambda port: nullcontext())
     stream = SimpleNamespace(sendall=steps.append, makefile=lambda mode: io.BytesIO(response))
     monkeypatch.setattr(controls.socket, "create_connection", lambda *args, **kwargs: nullcontext(stream))
-    console = SimpleNamespace(send=lambda process, route: steps.append(route))
+
+    def send(process, route):
+        steps.append(route)
+        if fault == "finished-on-repeat" and steps.count(route) == 2:
+            events.append({"message": "shutdown phase", "phase": "http_drain"})
+
+    console = SimpleNamespace(send=send)
     smoke = SimpleNamespace(TEARDOWN_START="teardown", shutdown_events=lambda profile: events)
     args = (console, SimpleNamespace(poll=lambda: None), "Ctrl-C", "http://127.0.0.1:20017", "test", tmp_path, smoke)
     if fault:
-        with pytest.raises(RuntimeError, match="in-flight|hold the HTTP drain"):
+        with pytest.raises(RuntimeError, match="in-flight|hold the HTTP drain|cancel an incomplete"):
             controls._repeat_during_drain(*args)
-        assert len(steps) == (1 if fault == "no-continue" else 2)
+        assert len(steps) == {"no-continue": 1, "finished-on-repeat": 3}.get(fault, 2)
     else:
         controls._repeat_during_drain(*args)
         assert b"Expect: 100-continue\r\n" in steps[0] and b"X-API-Key: test\r\n" in steps[0]
-        assert steps[1:] == ["Ctrl-C", "Ctrl-C", b'{"confirmShutdown":true}']
+        assert steps[1:] == ["Ctrl-C", "Ctrl-C"]
 
 
 def test_failed_cleanup_preserves_original_stop_error(tmp_path):
