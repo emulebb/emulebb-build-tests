@@ -246,7 +246,8 @@ def test_debug_profile_diagnostics_use_quoted_shell_builtins():
 
 
 @pytest.mark.parametrize("storage_choice", [False, True])
-def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch, storage_choice):
+@pytest.mark.parametrize("fresh_profile", [True, False])
+def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch, storage_choice, fresh_profile):
     key = "a" * 64
     identity = {"version": "synthetic"}
     events = []
@@ -275,15 +276,18 @@ def test_tv_readiness_checks_app_managed_storage_and_proves_shutdown(monkeypatch
     monkeypatch.setattr(tv, "dpad_activate", lambda selected, control: events.append(("activate", control)))
     monkeypatch.setattr(tv, "_request", request)
     monkeypatch.setattr(tv, "_app_identity", lambda _document, expected: events.append(("identity", expected)))
+    monkeypatch.setattr(tv, "require_fresh_seed_discovery_disabled", lambda port, credential: events.append(
+        ("discovery", port, credential == key)))
     monkeypatch.setattr(tv, "_require_storage_defaults", lambda port, credential: events.append(
         ("app-managed", port, credential == key)))
     evidence = {}
-    tv.smoke_expanded_daemon(adb, identity, tv_dpad=True, startup_evidence=evidence)
+    tv.smoke_expanded_daemon(adb, identity, tv_dpad=True, startup_evidence=evidence, fresh_profile=fresh_profile)
     assert evidence.get("appStorageSelected", False) is storage_choice
     assert events == [
         ("Stopped", True), ("forward", "--no-rebind", "tcp:0", "tcp:20017"),
         *([("activate", "use_app_storage")] if storage_choice else []),
         ("activate", "start_service"), ("Running", True), ("identity", identity),
+        *([("discovery", 49152, True)] if fresh_profile else []),
         ("app-managed", 49152, True), ("activate", "stop_service"), ("Stopped", True),
         ("forward", "--remove", "tcp:49152"), ("rm", "-f", "/owned-ui.xml"),
     ]

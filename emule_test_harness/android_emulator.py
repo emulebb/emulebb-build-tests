@@ -405,6 +405,8 @@ def _startup_file_flags(command, directory: str) -> dict:
 
 def _fresh_profile_startup(command, payload: dict, directory: str, *, adb: str, child: dict, report_dir: Path, progress: dict) -> dict:
     """Prove an EXE-relative fresh profile, authenticated REST and owned graceful shutdown."""
+    from .android_apk_lifecycle import require_fresh_seed_discovery_disabled
+
     prefix = ("-s", "emulator-5554")
     executable_dir, cwd = directory + "/startup-exe", directory + "/caller-cwd"
     executable = executable_dir + "/emulebb-rust"
@@ -477,6 +479,8 @@ def _fresh_profile_startup(command, payload: dict, directory: str, *, adb: str, 
             raise RuntimeError("Android authenticated REST must accept the generated API key")
         progress["stage"] = "app-identity"
         app = _app_identity(document, payload["buildIdentity"])
+        progress["stage"] = "fresh-seed-discovery"
+        require_fresh_seed_discovery_disabled(port, key)
         progress["stage"] = "shutdown-identity"
         if _daemon_identity(command, pid, executable, sha256, cwd) != identity:
             raise RuntimeError("Android daemon PID was reused before graceful shutdown")

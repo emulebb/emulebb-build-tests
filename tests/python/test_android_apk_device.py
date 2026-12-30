@@ -807,11 +807,17 @@ class Phone:
         if key is None:
             return self.unauthenticated, b"{}"
         assert key == self.api_key
+        if route == "/api/v1/settings":
+            return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {
+                "saved": {"network": {"autoSeedDiscovery": {"mode": "default", "value": False}}},
+                "effective": {"network": {"autoSeedDiscovery": False}},
+            }}).encode()
         return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {
             **self.build_identity, "name": "eMuleBB", "apiVersion": "v1", "lifecycle": {"state": "running"}}}).encode()
 
 
 def run(tmp_path, monkeypatch, phone, *, execute=False, receipt=None, configure=False, **kwargs):
+    monkeypatch.setattr("emule_test_harness.android_apk_lifecycle._request", phone.request)
     monkeypatch.setattr(subject, "_request", phone.request)
     clock = [0.0]
     monkeypatch.setattr(subject.time, "monotonic", lambda: clock[0])
@@ -1123,6 +1129,7 @@ def test_absent_install_and_bounded_smoke_preserve_phone_state(tmp_path, monkeyp
     assert all(call[:3] not in {("shell", "appops", "set"), ("shell", "pm", "clear"), ("shell", "pm", "grant"),
                                ("shell", "pm", "revoke"), ("shell", "am", "force-stop")} for call in phone.calls)
     if execute:
+        assert value["startupNetworkBehavior"] == "automatic-seed-discovery-disabled-by-default"
         assert value["networkIsolation"] == "not-claimed" and value["webui"]["rendered"] == "not-run"
         assert value["appVersion"] == {"versionName": "0.1.0-test", "bounds": [0, 100, 700, 180],
             "displayBounds": [0, 0, 1080, 1920], "whollyVisible": True}
@@ -1355,6 +1362,33 @@ def test_exact_existing_apk_admission_keeps_unknown_profile_readonly(tmp_path, m
     assert not any(call[0] == "install" or call[:3] == ("shell", "am", "start") for call in phone.calls)
 
 
+def test_fresh_phone_requires_discovery_off_before_configuring_storage(tmp_path, monkeypatch):
+    from emule_test_harness import android_apk_profile
+
+    phone = Phone()
+    request = phone.request
+
+    def missing_settings(port, route, key=None):
+        return (200, b"{}") if route == "/api/v1/settings" else request(port, route, key)
+
+    phone.request = missing_settings
+    monkeypatch.setattr(android_apk_profile, "configure_storage",
+                        lambda *args, **kwargs: pytest.fail("Must check the untouched profile first"))
+    with pytest.raises(RuntimeError, match="autoSeedDiscovery"):
+        run(tmp_path, monkeypatch, phone, execute=True, configure=True)
+    assert not phone.running and not phone.forward
+
+
+def test_retained_phone_does_not_require_fresh_seed_settings(tmp_path, monkeypatch):
+    phone = Phone()
+    receipt = run(tmp_path, monkeypatch, phone, execute=True)
+    monkeypatch.setattr(subject, "require_fresh_seed_discovery_disabled",
+                        lambda *args: pytest.fail("Retained profiles may have custom seed settings"))
+    report = run(tmp_path, monkeypatch, phone, execute=True, receipt=receipt)
+    value = json.loads(report.read_text())
+    assert value["status"] == "passed" and value["startupNetworkBehavior"] == "production-profile-settings"
+
+
 def test_storage_configuration_requires_owned_execution_and_uses_authenticated_context(tmp_path, monkeypatch):
     from emule_test_harness import android_apk_profile
     phone = Phone()
@@ -1479,6 +1513,7 @@ def test_known_owned_active_service_is_gracefully_stopped_before_smoke(tmp_path,
     phone.running, phone.phase = True, phase
     report = run(tmp_path, monkeypatch, phone, execute=True, receipt=receipt)
     value = json.loads(report.read_text())
+    assert value["startupNetworkBehavior"] == "production-profile-settings"
     assert value["status"] == "passed" and value["initialServicePhase"] == phase
     assert value["initialServiceNormalization"] == {"from": phase, "method": "normal-ui-stop", "status": "passed"}
     assert [call[3] for call in phone.calls if call[:3] == ("shell", "input", "tap")] == ["250", "50", "250", "1040"]

@@ -917,9 +917,12 @@ class Guest:
         assert key == self.key
         if path == "/api/v1/settings":
             incoming = self.storage_root if self.storage_defaults else "/storage/emulated/0/Download/eMuleBB"
-            return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {"effective": {"storage": {
-                "incomingDirectory": incoming + "/Incoming", "tempDirectory": self.storage_root + "/transfers",
-            }}}}).encode()
+            return 200, json.dumps({"meta": {"apiVersion": "v1"}, "data": {
+                "saved": {"network": {"autoSeedDiscovery": {"mode": "default", "value": False}}},
+                "effective": {"network": {"autoSeedDiscovery": False}, "storage": {
+                    "incomingDirectory": incoming + "/Incoming", "tempDirectory": self.storage_root + "/transfers",
+                }},
+            }}).encode()
         if path == "/api/v1/library/roots?limit=10":
             return 200, json.dumps({"meta": {"apiVersion": "v1", "hasMore": False, "nextCursor": None},
                                    "data": [{"managed": False, "path": self.storage_root + "/Shared"}]}).encode()
@@ -959,6 +962,62 @@ def test_signed_older_guest_executes_only_its_contract(tmp_path, monkeypatch, ap
     assert operations == (["allow", "deny", "allow", "deny", "allow"] if api == 30 else [])
     receipt = (tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8")
     assert peer.key not in receipt and peer.storage_root not in receipt
+
+
+@pytest.mark.parametrize("fault", [
+    "custom", "saved-on", "effective-on", "missing-saved", "missing-effective",
+    "saved-number", "effective-number", "wrong-envelope", "malformed", "unauthorized",
+])
+def test_fresh_apk_checks_seed_discovery_before_webui_and_fixture_setup(tmp_path, monkeypatch, fault):
+    peer, admitted = guest(tmp_path, monkeypatch)
+
+    def request(port, path, key=None):
+        assert path != "/"
+        status, raw = peer.request(port, path, key)
+        if path != "/api/v1/settings":
+            return status, raw
+        assert key == peer.key
+        if fault == "malformed":
+            return 200, b"{"
+        document = json.loads(raw)
+        saved = document["data"]["saved"]["network"]
+        effective = document["data"]["effective"]["network"]
+        if fault == "custom":
+            saved["autoSeedDiscovery"]["mode"] = "custom"
+        elif fault == "missing-saved":
+            del saved["autoSeedDiscovery"]
+        elif fault == "missing-effective":
+            del effective["autoSeedDiscovery"]
+        elif fault in {"saved-on", "saved-number"}:
+            saved["autoSeedDiscovery"]["value"] = True if fault == "saved-on" else 0
+        elif fault in {"effective-on", "effective-number"}:
+            effective["autoSeedDiscovery"] = True if fault == "effective-on" else 0
+        elif fault == "wrong-envelope":
+            del document["meta"]
+        else:
+            status = 401
+        return status, json.dumps(document).encode()
+
+    monkeypatch.setattr(subject, "_request", request)
+    with pytest.raises(RuntimeError, match="autoSeedDiscovery"):
+        subject.exercise(peer.command, admitted, report_dir=tmp_path)
+    receipt = json.loads((tmp_path / "apk-lifecycle.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "failed" and receipt["failure"]["stage"] == "fresh-seed-discovery"
+    assert peer.key not in json.dumps(receipt)
+
+
+def test_signed_upgrade_does_not_require_candidate_defaults_from_the_old_apk(tmp_path, monkeypatch):
+    from emule_test_harness import android_apk_upgrade
+
+    peer, admitted = guest(tmp_path, monkeypatch, universal_api28=True)
+    peer.api = 34
+    monkeypatch.setattr(subject, "require_fresh_seed_discovery_disabled",
+                        lambda *args: pytest.fail("An upgrade starts the older APK first"))
+    monkeypatch.setattr(android_apk_upgrade, "exercise_signed_upgrade", lambda *args, **kwargs: {"status": "passed"})
+    result = subject.exercise(peer.command, admitted, report_dir=tmp_path, universal_api28=True,
+                              peer_payload={}, rust_source=tmp_path, adb="adb", child={}, qualify_file_links=True,
+                              upgrade_to={}, upgrade_stage=lambda phase: None, upgrade_schemas=(150, 159))
+    assert result["profileUpgrade"]["status"] == "passed"
 
 
 def test_api29_rejects_public_defaults_even_after_authentication(tmp_path, monkeypatch):
