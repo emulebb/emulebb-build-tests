@@ -1818,6 +1818,127 @@ def _check_search_snapshot(snapshot, *, status, digests, reason=None):
         raise RuntimeError("A search did not keep exactly its own results")
 
 
+def _ordinary_udp_walk(request, stream, target):
+    """Empty TCP results must cause global keyword and source requests on the restored server."""
+    from emule_test_harness.amule_client import file_link
+
+    packets = {"status": target.ordinary()}
+    query = "sample"
+    session = request("POST", "/searches", {"query": query, "method": "global"})["id"]
+    _expect_search_command(stream, time.monotonic() + 12, query)
+    stream.sendall(_empty_final_search_page())
+    packets["keyword"] = target.ordinary(b"\xe3\x98" + ed2k_wire.encode_search_request(query))
+    request("POST", f"/searches/{session}/stop")
+
+    digest = bytes([0x5A]) * 16
+    link = file_link("sample.bin", 1024, digest.hex())
+    request("POST", "/downloads", {"source": {"type": "ed2k-link", "link": link}, "intent": "started"})
+    deadline = time.monotonic() + 12
+    while True:
+        _, frame = native_server_login.receive_frame(stream, deadline)
+        if frame.opcode not in (0x14, ed2k_wire.OP_OFFERFILES):
+            break
+    if frame.opcode != ed2k_wire.OP_GETSOURCES or frame.payload[:16] != digest:
+        raise RuntimeError("Expected a TCP source request for the synthetic download")
+    stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_FOUNDSOURCES, digest + b"\0"))
+    packets["source"] = target.ordinary(ed2k_wire.encode_server_udp_source_v1_request([digest]))
+    return packets
+
+
+def run_server_udp_restart(*, executable: Path, rust_repo: Path, root: Path, openapi_contract: Path,
+                           progress: dict[str, str]):
+    """Learn a key on loopback, exit cleanly and check the disabled preference in a new process."""
+    from emule_test_harness.scripted_ed2k_udp_source import RestartUdpTarget
+
+    package = load_script_module("package_helpers_for_udp_restart", "smoke-rust-release-package.py")
+    root.mkdir(parents=True, exist_ok=False)
+    profile = root / "profile"
+    database = profile / rust_metadata.RUST_PROFILE_METADATA_FILE
+    user_hash = bytes.fromhex("01020304050e0708090a0b0c0d0e6f10")
+
+    def request(method, path, body=None):
+        return rust_local_ed2k.request_json(base, method, "/api/v1" + path, package.API_KEY, body)
+
+    def saved_target():
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(
+                "SELECT id,enabled,udp_flags,udp_key,udp_key_ip,obfuscation_udp_port FROM servers "
+                "WHERE address=? AND port=? AND deleted_at_s IS NULL", (REST_ADDR, target.port),
+            ).fetchone()
+
+    with ExitStack() as owned:
+        listener = owned.enter_context(socket.create_server((REST_ADDR, 0), backlog=2))
+        listener.settimeout(12)
+        login = listener.getsockname()[1]
+        target = RestartUdpTarget(owned, login)
+        ports = {login, target.port, target.port + 4, target.port + 12, target.crypt_port}
+        rest = package._available_unique_port(ports)
+        base = f"http://{REST_ADDR}:{rest}"
+        package._write_profile(
+            profile, rust_repo=rust_repo, incoming=profile / "incoming", rest_port=rest,
+            ed2k_port=package._available_unique_port(ports),
+            kad_port=package._available_unique_port(ports, socket_type=socket.SOCK_DGRAM),
+            runtime_server_endpoint=f"{REST_ADDR}:{login}", p2p_ip=REST_ADDR, openapi_contract=openapi_contract,
+        )
+        rust_metadata.seed_local_user_hash(database, user_hash)
+        rust_metadata.edit_app_settings(rust_repo, database, {
+            "network.publicStun": False, "network.autoSeedDiscovery": False,
+            "security.obfuscationEnabled": True, "network.servers.acceptServerListUpdates": False,
+            "network.servers.autoReconnect": False, "network.servers.staticOnly": False,
+        })
+        rust_metadata.seed_server(database, {"host": REST_ADDR, "port": target.port, "enabled": False})
+        server_id = saved_target()[0]
+        if saved_target() != (server_id, 0, None, None, None, None):
+            raise RuntimeError("UDP fixture must start with an empty disabled target")
+        resource = f"/servers/{server_id}"
+        client_id = int.from_bytes(socket.inet_aton(REST_ADDR), "little")
+        metadata = (target.flags, target.key, client_id, target.crypt_port)
+        pids = []
+        for enabled in (True, False):
+            progress["stage"] = "initial-login" if enabled else "restart-login"
+            log = root / ("enabled.log" if enabled else "disabled.log")
+            process, handle = package._start_daemon(executable, profile, log)
+            with handle, ExitStack() as session:
+                session.callback(package._stop_process, process)
+                pids.append(process.pid)
+                rust_local_ed2k.wait_for_rest_ready(base, process, log, package.API_KEY, 20)
+                if request("GET", "/settings")["effective"]["security"]["obfuscationEnabled"] is not enabled:
+                    raise RuntimeError("Unexpected effective server obfuscation setting")
+                request("POST", "/servers/operations/connect")
+                stream, _ = native_kad_admission.accept_plain_server_login(session, listener, expect_probe=enabled)
+                native_server_login.send_assignment(
+                    stream, time.monotonic() + 12, expected_user_hash=user_hash, flags=0, assigned_id=client_id,
+                )
+                status = rust_local_ed2k.wait_for_ed2k_connected(base, package.API_KEY, 12)
+                observation = status["network"]["diagnostics"]["egress"]["ed2kServer"]
+                if not observation or observation["publicIp"] != REST_ADDR:
+                    raise RuntimeError("Server login did not restore the key's address")
+                # WHY: including the target before login lets the first poll discard a
+                # seemingly stale key, making the disabled test pass for the wrong reason.
+                if not enabled and saved_target() != (server_id, 0, *metadata):
+                    raise RuntimeError("Lost server UDP key or address across process exit")
+                request("PATCH", resource, {"enabled": True})
+                if enabled:
+                    progress["stage"] = "learn-key"
+                    target.advertise_key()
+                    wait_until("learned server UDP key", 12, lambda: saved_target() == (server_id, 1, *metadata))
+                    request("PATCH", resource, {"enabled": False})
+                    snapshot = http_json(base, "/api/v1/settings", api_key=package.API_KEY)
+                    request("PATCH", "/settings", settings_patch(
+                        snapshot, set_values={"security": {"obfuscationEnabled": False}},
+                    ))
+                else:
+                    progress["stage"] = "ordinary-requests"
+                    packets = _ordinary_udp_walk(request, stream, target)
+                    if saved_target() != (server_id, 1, *metadata):
+                        raise RuntimeError("Server UDP key changed during the disabled request walk")
+                progress["stage"] = "initial-shutdown" if enabled else "restart-shutdown"
+                package._graceful_shutdown(base, process)
+                target.require_silence()
+        return {"status": "passed", "processIds": pids, "keyAddress": REST_ADDR, "serverPort": target.port,
+                "enabledAdvertisedPort": target.crypt_port, "disabledCryptPackets": 0, "ordinaryHex": packets}
+
+
 def prove_search_replacement(*, owned, listener, peer, api_key, remaining, checkpoint):
     """Prove ownership and completion reasons across searches on one server stream."""
     base = peer["base"]
@@ -2709,6 +2830,17 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
                 os.environ.pop("EMULEBB_REST_CONTRACT_SHARED_ROOT", None)
             else:
                 os.environ["EMULEBB_REST_CONTRACT_SHARED_ROOT"] = previous_contract_shared_root
+        # Retain only a harness-owned stage when a profile, socket or REST operation fails.
+        progress = {"stage": "setup"}
+        try:
+            report["serverUdpRestart"] = run_server_udp_restart(
+                executable=executable, rust_repo=rust_repo, root=profile_dir / "server-udp-restart",
+                openapi_contract=openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH,
+                progress=progress,
+            )
+        except Exception as error:
+            report["serverUdpRestart"] = {"status": "failed", **progress}
+            raise RuntimeError("Local server UDP restart proof failed") from error
         report["friendPeerPhase"] = run_friend_peer_phase(
             executable=executable, rust_repo=rust_repo, root=profile_dir / "friend-peer-phase",
             openapi_contract=openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH,

@@ -4,6 +4,7 @@ import json
 import socket
 import struct
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -15,10 +16,42 @@ from emule_test_harness.scripted_ed2k_udp_source import (
     SERVER_UDP_FLAG_EXT_GETSOURCES,
     SERVER_UDP_FLAG_EXT_GETSOURCES2,
     SERVER_UDP_FLAG_LARGEFILES,
+    RestartUdpTarget,
     ScriptedEd2kUdpSourceServer,
     V1_TRANSCRIPT_SCHEMA,
     V2_TRANSCRIPT_SCHEMA,
 )
+
+
+@pytest.mark.parametrize("endpoint", ["advertised", "discovery"])
+def test_restart_target_rejects_crypt_traffic_during_and_after_walk(endpoint):
+    with ExitStack() as owned:
+        target = RestartUdpTarget(owned, 4661)
+        sender = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        sender.bind((target.host, 0))
+        status = b"\xe3\x96\x01\x02\xaa\x55"
+        sender.sendto(status, target.plain.getsockname())
+        assert target.ordinary() == status.hex()
+        sender.sendto(b"unexpected", getattr(target, endpoint).getsockname())
+        with pytest.raises(RuntimeError, match="Unexpected server UDP destination"):
+            target.ordinary()
+        with pytest.raises(RuntimeError, match="extra server UDP traffic"):
+            target.require_silence()
+
+
+def test_restart_target_checks_challenge_and_exact_request():
+    with ExitStack() as owned:
+        target = RestartUdpTarget(owned, 4661)
+        sender = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        sender.bind((target.host, 0))
+        sender.sendto(b"\xe3\x96" + bytes(4), target.plain.getsockname())
+        with pytest.raises(ed2k_wire.Ed2kWireError, match="prefix"):
+            target.ordinary()
+        source = ed2k_wire.encode_server_udp_source_v1_request([bytes([90]) * 16])
+        sender.sendto(source, target.plain.getsockname())
+        with pytest.raises(RuntimeError, match="Unexpected ordinary"):
+            target.ordinary(source[:-1])
+        target.require_silence()
 
 
 def _free_server_base_port() -> int:

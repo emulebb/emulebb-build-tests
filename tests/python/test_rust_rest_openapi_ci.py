@@ -998,7 +998,8 @@ def test_peer_launch_failure_preserves_report_and_closes_owned_fixture(peer_phas
     assert peer_phase.stopped == [None]
 
 
-def test_campaign_retains_safe_friend_failure(peer_phase, tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase", ["server-udp", "friend"])
+def test_campaign_retains_only_safe_local_failure(peer_phase, tmp_path, monkeypatch, phase):
     module = peer_phase.module
     rust = tmp_path / "repos" / "emulebb-rust"
     rust.mkdir(parents=True)
@@ -1016,13 +1017,19 @@ def test_campaign_retains_safe_friend_failure(peer_phase, tmp_path, monkeypatch)
     for name in ("run_settings_cli_phase", "verify_listener_receipt", "prove_request_body_limits"):
         monkeypatch.setattr(module, name, Mock(return_value={}))
     monkeypatch.setattr(module.rust_rest_conformance, "run_response_conformance", Mock(return_value={}))
+    if phase == "friend":
+        monkeypatch.setattr(module, "run_server_udp_restart", Mock(return_value={"status": "passed"}))
     peer_phase.package._write_profile = Mock(side_effect=RuntimeError("synthetic-private"))
     _, path = module.run_campaign()
     retained = json.loads(path.read_text())
     assert retained["status"] == "failed" and retained["teardown"] == "graceful"
-    assert retained["error"] == "Local friend-peer proof failed"
-    assert retained["friendPeerPhase"] == {"status": "failed", "teardown": [],
-                                          "primary": {"stage": "setup", "check": "profile", "role": "seeder"}}
+    if phase == "server-udp":
+        assert retained["error"] == "RuntimeError: Local server UDP restart proof failed"
+        assert retained["serverUdpRestart"] == {"status": "failed", "stage": "setup"}
+    else:
+        assert retained["error"] == "Local friend-peer proof failed"
+        assert retained["friendPeerPhase"] == {"status": "failed", "teardown": [],
+                                              "primary": {"stage": "setup", "check": "profile", "role": "seeder"}}
     assert "synthetic-private" not in path.read_text()
 
 
