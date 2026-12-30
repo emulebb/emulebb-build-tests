@@ -16,15 +16,30 @@ def rust_repo() -> Path:
     return contract_repository(get_required_emule_workspace_root(), Path(__file__).resolve().parents[2], "emulebb-rust")
 
 
-@pytest.mark.parametrize("source", [149, 150, 151, 152, 153, 154, 155])
+@pytest.mark.parametrize("source", [149, 150, 151, 152, 153, 154, 155, 156, 157])
 def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)
     with closing(sqlite3.connect(database)) as conn:
         conn.execute("INSERT INTO profile_compatibility(id, stable_schema) VALUES(1, ?)",
                      (rust_metadata.UPGRADE_FIXTURE_SCHEMA,))
+        conn.execute("UPDATE app_settings SET overrides_json = json_object('sharing', "
+                     "json_object('kadBuddyMaxSlots', 0, 'kadPublishMaxPacketsPerSecond', 7), "
+                     "'network', json_object('autoSeedDiscovery', 0, 'autoConnect', 0), "
+                     "'transfers', json_object('maxConcurrentDownloads', NULL))")
         conn.commit()
         rust_metadata.prepare_upgrade_fixture(conn, source)
+        assert bool(conn.execute("PRAGMA table_info(kad_buddy_candidates)").fetchall()) == (source >= 157)
+        assert conn.execute(
+            "SELECT json_type(overrides_json, '$.network.autoSeedDiscovery'), "
+            "json_extract(overrides_json, '$.network.autoConnect') FROM app_settings"
+        ).fetchone() == (None, 0)
+        controls = conn.execute(
+            "SELECT json_extract(overrides_json, '$.sharing.kadBuddyMaxSlots'), "
+            "json_extract(overrides_json, '$.sharing.kadPublishMaxPacketsPerSecond'), "
+            "json_type(overrides_json, '$.transfers.maxConcurrentDownloads') FROM app_settings"
+        ).fetchone()
+        assert controls == ((0, 7, "null") if source >= 156 else (None, None, "null"))
         assert conn.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source,)
         assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -54,6 +69,7 @@ def test_upgrade_fixture_rolls_back_an_unexpected_schema_shape(tmp_path):
             rust_metadata.UPGRADE_FIXTURE_SCHEMA,
         )
         assert conn.execute("PRAGMA table_info(peer_browse_snapshot_metadata)").fetchall()
+        assert conn.execute("PRAGMA table_info(kad_buddy_candidates)").fetchall()
         assert "source_route" in {row[1] for row in conn.execute("PRAGMA table_info(kad_outbound_publish_schedule)")}
 
 

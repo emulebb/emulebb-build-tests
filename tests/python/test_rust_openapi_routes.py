@@ -81,6 +81,15 @@ def selected_rust_openapi():
     return path, load_openapi_document(path)
 
 
+def test_accepted_settings_inventory_matches_generated_setting_keys(selected_rust_openapi):
+    path, document = selected_rust_openapi
+    inventory = json.loads((path.parent.parent / "design/SETTINGS-INVENTORY.json").read_text(encoding="utf-8"))
+    declared = [item["path"] for item in inventory["settings"]]
+    generated = document["components"]["schemas"]["SettingKey"]["enum"]
+    assert len(declared) == inventory["acceptedLeafCount"] == len(set(declared))
+    assert sorted(declared) == sorted(generated)
+
+
 def test_compiled_settings_require_the_exact_generated_contract(selected_rust_openapi, tmp_path):
     path, document = selected_rust_openapi
     report = tmp_path / "settings-surface.json"
@@ -3815,6 +3824,25 @@ components:
     assert openapi_body_field_inventory(openapi_yaml) == {
         Route("POST", "/downloads"): ("category", "intent", "redownload", "source"),
     }
+
+
+@pytest.mark.parametrize("path", ["/servers/operations/import-met-file", "/kad/operations/import-nodes-file"])
+def test_local_discovery_requires_exact_binary_request_metadata(tmp_path: Path, path: str) -> None:
+    def check(request):
+        document = {"paths": {path: {"post": {"requestBody": request}}}}
+        return openapi_request_body_metadata_drift(write(tmp_path / "contract.yaml", yaml.safe_dump(document)))
+
+    schema = {"type": "string", "format": "binary", "maxLength": 8192}
+    content = {"application/octet-stream": {"schema": schema}}
+    assert not check({"required": True, "content": content})
+    for request in (None, {"required": False, "content": content},
+                    {"required": True, "content": {**content, "application/json": {}}},
+                    {"required": True, "content": {"application/octet-stream": {
+                        "schema": {**schema, "maxLength": 8193},
+                    }}}):
+        assert check(request) == (RequestBodyMetadataDrift(
+            method="POST", path=path, issue="local discovery requires a bounded 8192-byte binary request body",
+        ),)
 
 
 def test_openapi_request_body_metadata_drift_requires_json_schema_ref_and_explicit_required(

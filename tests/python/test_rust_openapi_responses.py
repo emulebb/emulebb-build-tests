@@ -44,6 +44,40 @@ def test_utf8_minimum_is_checked_independently_of_character_count():
         validate_openapi_schema({}, schema, "a")
 
 
+def test_search_title_evidence_is_bounded_and_includes_no_addresses():
+    document = load_openapi_document()
+    result = document["components"]["schemas"]["SearchResult"]
+    assert "nameWarning" in result["required"]
+    schema = result["properties"]["nameWarning"]
+    warning = {"reason": "conflicting-titles", "distinctTitles": 3, "reportingNetworks": 6,
+               "observationsReviewed": 32, "truncated": True}
+    for valid in (None, warning):
+        validate_openapi_schema(document, schema, valid)
+    for bad in ({"reportingNetworks": 5}, {"distinctTitles": 2}, {"reason": "spam"},
+                {"observationsReviewed": 33}, {"reporters": ["192.0.2.4"]}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**warning, **bad})
+
+
+def test_operator_diagnostics_are_small_nonnegative_and_label_free():
+    document = load_openapi_document()
+    components = document["components"]["schemas"]
+    signals = components["RuntimeDiagnostics"]
+    assert {"p2pEgressBlocked", "downloadsWaitingForStorage", "diagnosticOutputBlocked",
+            "persistence"} <= set(signals["required"])
+    latency = dict(admitted=0, slowQueue=0, slowAdmission=0, slowService=0, slowPublication=0)
+    data = dict(available=True, faulted=False, busy=0, slowThresholdMs=100,
+                bulk=latency, operator=latency, background=latency)
+    schema = components["PersistenceDiagnostics"]
+    validate_openapi_schema(document, schema, data)
+    for bad in ({"slowThresholdMs": 0}, {"busy": -1}, {"peer": "unbounded"},
+                {"operator": {**latency, "path": "not a label"}}, {"bulk": {**latency, "slowService": -1}}):
+        with pytest.raises(jsonschema.ValidationError):
+            validate_openapi_schema(document, schema, {**data, **bad})
+    with pytest.raises(jsonschema.ValidationError):
+        validate_openapi_schema(document, signals["properties"]["downloadsWaitingForStorage"], 257)
+
+
 def test_search_progress_requires_both_local_candidate_counts_when_available():
     document = load_openapi_document()
     schema = document["components"]["schemas"]["SearchSession"]["properties"]["progress"]

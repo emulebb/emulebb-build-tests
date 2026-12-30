@@ -94,7 +94,7 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
     def request(case: str, method: str, path: str, expected: int, *, body: bytes | None = None,
                 code: str | None = None, message: str | None = None,
                 contract_path: str | None = None, authenticated: bool = True,
-                reject_before_body: bool = False) -> Any:
+                reject_before_body: bool = False, media_type: str = "application/json") -> Any:
         headers = None
         if reject_before_body:
             assert body is not None
@@ -105,7 +105,7 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
                 base_url, "/api/v1" + path, method=method,
                 api_key=API_KEY if authenticated else None,
                 raw_body=None if reject_before_body else body,
-                content_type="application/json" if body is not None else None,
+                content_type=media_type if body is not None else None,
                 extra_headers=headers,
             )
         except OSError as exc:
@@ -173,6 +173,17 @@ def prove_request_body_limits(base_url: str, openapi_contract: Path) -> dict[str
     if (before["meta"]["settingsRevision"] != after["meta"]["settingsRevision"]
             or any(before["data"][field] != after["data"][field] for field in ("saved", "effective"))):
         raise RuntimeError("Rejected settings writes changed the saved revision or effective values")
+    for kind, path, empty in (
+        ("servers", "/servers/operations/import-met-file", b"\x0e" + bytes(4)),
+        ("nodes", "/kad/operations/import-nodes-file", bytes(4)),
+    ):
+        request(kind + "Oversize", "POST", path, 413, body=bytes(8193),
+                media_type="application/octet-stream", code="PAYLOAD_TOO_LARGE",
+                message="request body exceeds the 8192-byte limit", reject_before_body=True)
+        response = request(kind + "Empty", "POST", path, 200, body=empty,
+                           media_type="application/octet-stream")
+        if response["data"] != {"ok": True, "recordsRead": 0, "recordsAccepted": 0, "bootstrapOnly": False}:
+            raise RuntimeError(f"{kind}: an empty discovery file reported unexpected records")
     return {"status": "passed", "cases": cases, "settingsUnchanged": True}
 
 
@@ -887,6 +898,8 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Selected and paged result summaries disagree or lost the exact byte count")
         if selected["data"]["reportedSourceCounts"] != {"completeSources": 4, "partialSources": 5}:
             raise RuntimeError("Search summary did not project the paired source report")
+        if selected["data"]["nameWarning"] is not None:
+            raise RuntimeError("Uncorroborated search aliases raised a title warning")
         if selected["data"]["rating"] is not None:
             raise RuntimeError("Search summary assigned a rating to an unrated result")
         if (selected["data"]["aichHash"] != search_fixture["reportedAichHash"]

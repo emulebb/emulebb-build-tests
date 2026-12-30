@@ -3493,7 +3493,7 @@ def openapi_body_field_inventory(openapi_yaml: Path) -> dict[Route, tuple[str, .
 
 
 def openapi_request_body_metadata_drift(openapi_yaml: Path) -> tuple[RequestBodyMetadataDrift, ...]:
-    """Returns request bodies that are ambiguous for JSON-only native clients."""
+    """Check JSON operations and the two explicit raw discovery uploads."""
 
     document = read_openapi_yaml(openapi_yaml) or {}
     components = document.get("components", {}) if isinstance(document, dict) else {}
@@ -3504,9 +3504,24 @@ def openapi_request_body_metadata_drift(openapi_yaml: Path) -> tuple[RequestBody
             if method not in HTTP_METHODS:
                 continue
             request_body = operation.get("requestBody")
+            route = Route(method.upper(), path)
+            if method == "post" and path in {
+                "/servers/operations/import-met-file", "/kad/operations/import-nodes-file",
+            }:
+                # Discovery inputs are the original bytes, not a JSON path or
+                # a URL. Keep the binary exception exact and route-specific.
+                expected = {"application/octet-stream": {"schema": {
+                    "type": "string", "format": "binary", "maxLength": 8192,
+                }}}
+                if (not isinstance(request_body, dict) or request_body.get("required") is not True
+                        or request_body.get("content") != expected):
+                    drift.append(RequestBodyMetadataDrift(
+                        method=route.method, path=route.path,
+                        issue="local discovery requires a bounded 8192-byte binary request body",
+                    ))
+                continue
             if request_body is None:
                 continue
-            route = Route(method.upper(), path)
             if not isinstance(request_body, dict):
                 drift.append(
                     RequestBodyMetadataDrift(

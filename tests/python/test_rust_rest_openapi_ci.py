@@ -62,6 +62,10 @@ def request_body_fixture(monkeypatch):
         (413, "PAYLOAD_TOO_LARGE", "request body exceeds the 262144-byte limit"),
         (413, "PAYLOAD_TOO_LARGE", "Settings document exceeds its serialized byte limit."),
         (200, None, ""),
+        (413, "PAYLOAD_TOO_LARGE", "request body exceeds the 8192-byte limit"),
+        (200, None, ""),
+        (413, "PAYLOAD_TOO_LARGE", "request body exceeds the 8192-byte limit"),
+        (200, None, ""),
     ]
     calls = []
     validated = []
@@ -71,6 +75,8 @@ def request_body_fixture(monkeypatch):
         calls.append((base_url, path, kwargs))
         status, code, message = expected[index]
         payload = json.loads(json.dumps(settings)) if path.endswith("/settings") and status == 200 else {}
+        if path.endswith("-file") and status == 200:
+            payload = {"data": {"ok": True, "recordsRead": 0, "recordsAccepted": 0, "bootstrapOnly": False}}
         if code:
             payload["error"] = {"code": code, "message": message}
         return {"status": status, "raw_json": payload}
@@ -91,7 +97,10 @@ def test_request_body_limit_phase_exercises_boundaries_without_retaining_inputs(
     assert result["status"] == "passed" and result["settingsUnchanged"] is True
     assert len(result["cases"]) == len(validated) == len(expected)
     assert [len(calls[index][2]["raw_body"]) for index in (2, 7)] == [1_048_576, 262_144]
-    header_rejections = [(3, 1_048_577), (4, 1_048_577), (8, 262_145)]
+    header_rejections = [(3, 1_048_577), (4, 1_048_577), (8, 262_145), (11, 8193), (13, 8193)]
+    assert all(call[2]["content_type"] == "application/octet-stream" for call in calls[11:])
+    assert calls[12][2]["raw_body"] == b"\x0e" + bytes(4)
+    assert calls[14][2]["raw_body"] == bytes(4)
     for index, size in header_rejections:
         assert calls[index][2]["raw_body"] is None
         assert calls[index][2]["extra_headers"] == {"Content-Length": str(size), "Expect": "100-continue"}
