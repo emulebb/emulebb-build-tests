@@ -91,6 +91,38 @@ def test_publication_helpers_are_reserved_for_the_selected_node_lookup():
         reporter.close()
 
 
+def test_only_store_requests_from_publisher_receive_the_live_index(tmp_path):
+    from emule_test_harness.local_kad_peer import LocalKadPeer
+
+    database = tmp_path / "seed.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE local_identities(identity_kind TEXT, public_identity BLOB)")
+        connection.execute("INSERT INTO local_identities VALUES('kad-node-id', ?)", (PEER.seed_id,))
+        connection.commit()
+    target = (PEER.address, PEER.udp_port)
+    peer = LocalKadPeer(
+        PEER.address, {PEER.address, PEER.seed_ip}, referral_peer=target, node_only_referrals=True,
+    )
+    try:
+        proof = subject.PublicationWitnesses(PEER.udp_port, peer, [peer], PEER.seed_ip, PEER.reader_ip)
+        request = b"\xe4\x21\x04" + b"Q" * 16 + peer.node_id
+        response = b"\xe4\x29" + b"Q" * 16
+        assert peer._kad_reply(request, target) == response + b"\0"
+        proof.advertise_index(database, PEER.seed_port, 12345)
+        for other in (ENDPOINT, (PEER.address, PEER.udp_port + 1)):
+            assert peer._kad_reply(request, other) == response + b"\0"
+        for opcode in (0x0B, 0x02):
+            assert peer._kad_reply(request[:2] + bytes([opcode]) + request[3:], target) == response + b"\0"
+        assert peer._kad_reply(request, target) == (
+            response + b"\1" + PEER.seed_id + socket.inet_aton(PEER.seed_ip)[::-1]
+            + struct.pack("<HHB", PEER.seed_port, 12345, 9)
+        )
+        assert peer.store_referrals_sent == 1
+        assert not peer.reported_referral_port
+    finally:
+        peer.close()
+
+
 def test_lan_startup_verification_requires_fresh_keyed_reply_for_the_publisher():
     details = {"internalPort": PEER.udp_port, "externalPort": 0, "priorUdp": False, "senderKeyPresent": True}
     data = {"firewallRequestDetails": [details], "keyedUdpProbeReplies": 1, "unbiasedRequests": 1}
