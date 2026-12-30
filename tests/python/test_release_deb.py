@@ -41,7 +41,7 @@ def _manifest(asset, selected, machine):
     manifest = {**selected, "schema": "emulebb.rust.package/2", "version": VERSION, "sourceDirty": False,
                 "source": {"emulebbRust": {"commit": SOURCE}}, "platform": f"linux-{machine}",
                 "asset": asset.name, "sha256": smoke.file_sha256(asset), "sbom": sbom.name,
-                "sbomSha256": smoke.file_sha256(sbom), "runtimeDependencies": "libc6 (>= 2.35)"}
+                "sbomSha256": smoke.file_sha256(sbom), "runtimeDependencies": "libc6 (>= 2.35), ca-certificates"}
     asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
 
@@ -59,7 +59,7 @@ def _receipt(asset, manifest, distro="debian", arch="x64", machine="x86_64", pac
             "packageManager": "apt-get", "uninstallPreservedProfiles": 1, "installedPackageAudit": {
                 "distribution": distro, "distributionVersion": "13" if distro == "debian" else "24.04",
                 "kernel": "6.8.0", "cpu": machine, "packageArchitecture": package_arch, "installedFileCount": 19,
-                "runtimeDependencies": manifest["runtimeDependencies"],
+                "runtimeDependencies": manifest["runtimeDependencies"], "trustedCACertificates": 118,
             },
         }],
     }
@@ -169,13 +169,20 @@ def test_stable_installs_only_same_run_deb_in_both_native_guests(
     ("audit", "distribution", "ubuntu"), ("audit", "cpu", "aarch64"),
     ("audit", "packageArchitecture", "arm64"), ("audit", "runtimeDependencies", "other"),
     ("audit", "kernel", ""), ("audit", "installedFileCount", False),
+    ("audit", "trustedCACertificates", None), ("audit", "trustedCACertificates", True),
+    ("audit", "trustedCACertificates", 0), ("audit", "trustedCACertificates", -1),
+    ("audit", "trustedCACertificates", "118"),
 ])
 def test_rejects_unrelated_or_incomplete_install(tmp_path, selected, section, key, value):
     asset = tmp_path / f"emulebb-rust-v{VERSION}-linux-amd64.deb"
     manifest = _manifest(asset, selected, "x86_64")
     receipt = _receipt(asset, manifest)
     result, = receipt["results"]
-    {"report": receipt, "result": result, "audit": result["installedPackageAudit"]}[section][key] = value
+    target = {"report": receipt, "result": result, "audit": result["installedPackageAudit"]}[section]
+    if value is None:
+        del target[key]
+    else:
+        target[key] = value
     report = tmp_path / "child.json"
     report.write_text(json.dumps(receipt), encoding="utf-8")
     with pytest.raises(RuntimeError, match="Installed DEB"):
@@ -219,6 +226,20 @@ def test_rejects_wrong_producer_or_engine_before_install(monkeypatch, tmp_path, 
     monkeypatch.setattr(deb.subprocess, "check_output", lambda *_a, **_k: "linux/arm64")
     monkeypatch.setattr(deb, "_stage_harness", lambda *_a, **_k: pytest.fail("unexpected staging"))
     with pytest.raises(RuntimeError, match="Docker engine" if fault == "engine" else "GitHub run"):
+        deb.verify_deb_install(asset, manifest, tmp_path, source=SOURCE, version=VERSION, arch="x64",
+                               harness=tmp_path / "harness", harness_sha=HARNESS)
+
+
+@pytest.mark.parametrize("dependency", [
+    "libc6", "libc6, ca-certificates-java", "libc6, ca-certificates | other", "libc6, other | ca-certificates",
+    "libc6,\nca-certificates",
+])
+def test_deb_requires_direct_ca_dependency_before_guest_launch(monkeypatch, tmp_path, selected, dependency):
+    asset = tmp_path / f"emulebb-rust-v{VERSION}-linux-amd64.deb"
+    manifest = _manifest(asset, selected, "x86_64")
+    manifest["runtimeDependencies"] = dependency
+    monkeypatch.setattr(deb.subprocess, "check_output", lambda *_a, **_k: pytest.fail("unexpected guest setup"))
+    with pytest.raises(RuntimeError, match="direct ca-certificates dependency"):
         deb.verify_deb_install(asset, manifest, tmp_path, source=SOURCE, version=VERSION, arch="x64",
                                harness=tmp_path / "harness", harness_sha=HARNESS)
 

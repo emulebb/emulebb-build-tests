@@ -430,6 +430,11 @@ def resolve_amule_client(
         if not isinstance(binaries, dict):
             raise ValueError("aMule build receipt must record executable SHA-256 digests")
         required = {daemon_name: executable, control_name: control}
+        if not linux_reader:
+            # The daemon loads the parser next to its own EXE, including for overrides.
+            probe = executable.with_name("amule-media-probe.exe")
+            if probe.name in binaries or probe.exists():
+                required[probe.name] = probe
         if gui is not None:
             required["amule.exe"] = gui
         for name, path in required.items():

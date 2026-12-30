@@ -184,7 +184,7 @@ def staged_amule(tmp_path: Path, monkeypatch):
     stage = output_root / "tools" / "amule" / "bin"
     stage.mkdir(parents=True)
     binaries = {}
-    for name in ("amuled.exe", "amulecmd.exe", "amule.exe"):
+    for name in ("amuled.exe", "amulecmd.exe", "amule.exe", "amule-media-probe.exe"):
         content = name.encode("ascii")
         (stage / name).write_bytes(content)
         binaries[name] = hashlib.sha256(content).hexdigest()
@@ -273,6 +273,8 @@ def test_resolve_amule_client_verifies_runtime_and_control(staged_amule) -> None
         ("amulecmd.exe", None, False, "amulecmd.exe"),
         ("amuled.exe", b"stale", False, "digest does not match amuled.exe"),
         ("amule.exe", b"stale", True, "digest does not match amule.exe"),
+        ("amule-media-probe.exe", None, False, "amule-media-probe.exe"),
+        ("amule-media-probe.exe", b"stale", False, "digest does not match amule-media-probe.exe"),
     ],
 )
 def test_resolve_amule_client_rejects_unverified_stage(staged_amule, name, tamper, require_gui, error) -> None:
@@ -288,6 +290,17 @@ def test_resolve_amule_client_rejects_unverified_stage(staged_amule, name, tampe
     assert available.available is False
     assert available.source_revision is None
     assert error in available.reason
+
+
+def test_resolve_amule_client_checks_for_unrecorded_media_helpers(staged_amule) -> None:
+    workspace, output_root, stage, receipt = staged_amule
+    receipt["binaries"].pop("amule-media-probe.exe")
+    (stage / "amule-build.json").write_text(json.dumps(receipt), encoding="utf-8")
+    client = multi_client.resolve_amule_client(workspace, output_root=output_root)
+    assert not client.available
+    assert "digest does not match amule-media-probe.exe" in client.reason
+    (stage / "amule-media-probe.exe").unlink()
+    assert multi_client.resolve_amule_client(workspace, output_root=output_root).available
 
 
 def test_resolve_amule_client_rejects_a_stale_explicit_run_pin(staged_amule) -> None:

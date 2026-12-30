@@ -506,7 +506,29 @@ def test_tls_result_requires_one_actual_named_test(bad):
             subject._tls_case_result(text, case)
 
 
-@pytest.mark.parametrize("outcome", ["success", "guest-hash", "test-failure", "timeout"])
+def test_tls_upload_bounds_all_files_and_preserves_verified_bytes(tmp_path, monkeypatch):
+    payload = tls_manifest(tmp_path / "payload")
+    now = 1000
+    progress = {}
+    seen = []
+
+    def command(*args, timeout):
+        nonlocal now
+        step = progress["uploadStep"]
+        seen.append((step, timeout))
+        now += min(timeout, {"mkdir": 20, "push": 115, "sha256sum": 113, "chmod": 22}[step])
+        if step == "sha256sum":
+            return payload["files"][progress["uploadFile"]]["sha256"] + "  " + args[-1]
+        return ""
+
+    monkeypatch.setattr(subject.time, "monotonic", lambda: now)
+    with pytest.raises(TimeoutError, match="file preparation"):
+        subject._upload_tls_files(command, ("-s", "emulator-5554"), "/owned", payload["files"], progress)
+    assert seen == [("mkdir", 30), ("push", 120), ("sha256sum", 120), ("chmod", 30), ("push", 30)]
+    assert progress == {"uploadFile": list(payload["files"])[1], "uploadStep": "sha256sum"}
+
+
+@pytest.mark.parametrize("outcome", ["success", "guest-hash", "hash-timeout", "test-failure", "timeout"])
 def test_tls_adb_uses_only_fixed_cases_and_always_removes_owned_guest_directory(tmp_path, monkeypatch, outcome):
     payload = tls_manifest(tmp_path / "payload")
     calls = []
@@ -522,6 +544,9 @@ def test_tls_adb_uses_only_fixed_cases_and_always_removes_owned_guest_directory(
             directory = arguments[-1]
         if "sha256sum" in arguments:
             name = arguments[-1].split("/")[-1]
+            assert kwargs["timeout"] == 120
+            if outcome == "hash-timeout":
+                raise subprocess.TimeoutExpired("owned-adb", kwargs["timeout"])
             digest = "0" * 64 if outcome == "guest-hash" else payload["files"][name]["sha256"]
             return digest + "  " + arguments[-1]
         if "--exact" in arguments:
@@ -542,7 +567,14 @@ def test_tls_adb_uses_only_fixed_cases_and_always_removes_owned_guest_directory(
         with pytest.raises((RuntimeError, subprocess.TimeoutExpired)):
             subject._run_tls_payload(command, payload, adb="owned-adb", child={}, report_dir=tmp_path, progress=progress)
         startup.assert_not_called()
-        assert progress["failureStage"] == ("payload-upload" if outcome == "guest-hash" else "tls-test")
+        if outcome in {"guest-hash", "hash-timeout"}:
+            assert progress["failureStage"] == "payload-upload"
+            assert progress["uploadFile"] == next(iter(payload["files"]))
+            assert progress["uploadStep"] == "sha256sum"
+            assert not any("chmod" in call for call in calls)
+        else:
+            assert progress["failureStage"] == "tls-test"
+            assert "uploadFile" not in progress and "uploadStep" not in progress
     assert calls[-1] == ("-s", "emulator-5554", "shell", "rm", "-rf", directory)
     assert directory.startswith("/data/local/tmp/emulebb-tls-")
     assert all(call[:2] == ("-s", "emulator-5554") for call in calls)

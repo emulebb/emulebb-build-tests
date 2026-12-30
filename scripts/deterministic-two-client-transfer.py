@@ -3525,6 +3525,13 @@ def require_native_browse_transfer_progress(
     for path in paths:
         for event in load_diag_event_segment(path, allow_incomplete_tail=True):
             keys, body = event.get("keys", {}), event.get("body", {})
+            # Scheduler outcomes use the advertised endpoint, not the TCP source port.
+            # This isolated upload has exactly one peer for the anchor hash.
+            if (upload and event.get("event") == "upload_request_outcome"
+                    and body.get("outcome") == "requestWindowFull"
+                    and str(keys.get("fileHash")).casefold() == file_hash.casefold()):
+                raise RuntimeError(f"Native browse upload lost a request (requestWindowFull): "
+                                   f"{body.get('requestedBytes')} bytes")
             if body.get("flow") != flow or (peer is not None and keys.get("peer") != peer):
                 continue
             operation, outcome = body.get("opcodeName"), body.get("outcome")
@@ -7737,9 +7744,18 @@ def main(argv: list[str] | None = None) -> int:
                 server_udp_source_evidence
             )
         if isinstance(exc, TransferCompletionTimeout):
-            report["checks"]["client1_transfer_completion_timeout"] = {
-                "observations": exc.observations
-            }
+            if current_phase == "verify_native_reverse_browse_transfer":
+                failure = {"observations": exc.observations}
+                report["checks"]["native_reverse_browse_timeout"] = failure
+                try:
+                    failure["progress"] = require_native_browse_transfer_progress(
+                        rust_diagnostics_dir, process_id=client1_process.pid,
+                        peer=None, file_hash=reverse_browse.anchor_hash, upload=True,
+                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    failure["diagnosticError"] = str(error)
+            else:
+                report["checks"]["client1_transfer_completion_timeout"] = {"observations": exc.observations}
         return 1
     except KeyboardInterrupt:
         report["status"] = "interrupted"
