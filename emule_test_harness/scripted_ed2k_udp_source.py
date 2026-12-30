@@ -10,6 +10,7 @@ import threading
 import time
 from copy import deepcopy
 from pathlib import Path
+from select import select
 from typing import Any
 
 from emule_test_harness import ed2k_wire
@@ -20,6 +21,82 @@ SERVER_UDP_FLAG_LARGEFILES = 0x0000_0100
 V1_TRANSCRIPT_SCHEMA = "scripted_ed2k_udp_source_v1_transcript_v1"
 V2_TRANSCRIPT_SCHEMA = "scripted_ed2k_udp_source_v2_transcript_v1"
 BOUNDARY_TRANSCRIPT_SCHEMA = "scripted_ed2k_udp_source_boundary_transcript_v1"
+
+
+class RestartUdpTarget:
+    """Keep both crypt destinations and the ordinary port bound across daemon exits."""
+
+    host = "127.0.0.1"
+    key = 0x11223344
+    flags = ed2k_wire.SERVER_UDP_FLAG_UDPOBFUSCATION
+
+    def __init__(self, owned, login_port: int):
+        self.discovery = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        for _ in range(32):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as candidate:
+                candidate.bind((self.host, 0))
+                port = candidate.getsockname()[1] - 4
+                if not 1024 <= port <= 65523 or abs(port - login_port) in (0, 8):
+                    continue
+                try:
+                    self.discovery.bind((self.host, port + 12))
+                except OSError:
+                    continue
+                self.port = port
+                self.plain = owned.enter_context(candidate.dup())
+                break
+        else:
+            raise RuntimeError("No loopback server UDP port pair available")
+        for _ in range(8):
+            self.advertised = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            self.advertised.bind((self.host, 0))
+            self.crypt_port = self.advertised.getsockname()[1]
+            if self.crypt_port not in (login_port + 4, login_port + 12):
+                break
+        else:
+            raise RuntimeError("No separate advertised UDP port available")
+
+    def _receive(self, expected):
+        ready, _, _ = select([self.discovery, self.advertised, self.plain], [], [], 12)
+        if not ready:
+            raise TimeoutError(f"No server UDP request on port {expected.getsockname()[1]}")
+        if ready != [expected]:
+            raise RuntimeError(f"Unexpected server UDP destination: {[s.getsockname()[1] for s in ready]}")
+        packet, peer = expected.recvfrom(65535)
+        if peer[0] != self.host:
+            raise RuntimeError("Non-loopback server UDP client")
+        return packet, peer
+
+    def advertise_key(self) -> None:
+        """Echo the enabled crypt probe challenge and supply a key via a real status reply."""
+        probe, peer = self._receive(self.discovery)
+        if not 4 <= len(probe) <= 19 or probe[:4] == bytes(4):
+            raise RuntimeError("Invalid server UDP discovery challenge")
+        status = bytes([ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_GLOBSERVSTATRES]) + probe[:4]
+        self.discovery.sendto(status + struct.pack(
+            "<7IHHI", 12, 34, 100, 111, 222, self.flags, 0, self.crypt_port, 0, self.key,
+        ), peer)
+        followup, sender = self._receive(self.advertised)
+        if sender != peer or len(followup) != 14 or followup[0] == ed2k_wire.PROTO_EDONKEY:
+            raise RuntimeError("Missing enabled server UDP follow-up on advertised port")
+        # Complete the description transaction with two empty legacy strings.
+        self.advertised.sendto(bytes([ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_SERVER_DESC_RES]) + bytes(4), peer)
+
+    def ordinary(self, expected: bytes | None = None) -> str:
+        """Require a challenged status or one exact plaintext request on base + 4."""
+        packet, _ = self._receive(self.plain)
+        if expected is None:
+            if packet[:2] != bytes([ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_GLOBSERVSTATREQ]):
+                raise RuntimeError("Missing ordinary server UDP status request")
+            ed2k_wire.decode_server_udp_status_request(packet[2:])
+        elif packet != expected:
+            raise RuntimeError("Unexpected ordinary server UDP request")
+        return packet.hex()
+
+    def require_silence(self) -> None:
+        """Check queued packets after each process exits, including late crypt traffic."""
+        if select([self.discovery, self.advertised, self.plain], [], [], 0)[0]:
+            raise RuntimeError("Unexpected extra server UDP traffic")
 
 
 class ScriptedEd2kUdpSourceServer:
