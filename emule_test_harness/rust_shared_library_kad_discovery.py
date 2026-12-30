@@ -14,16 +14,19 @@ import re
 import socket
 import sqlite3
 import struct
+import threading
 import time
 import zlib
-from contextlib import closing
-from dataclasses import dataclass
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import ed2k_wire as wire
+from . import native_kad_network
 from . import rust_shared_library_fixture as fixture
 from . import rust_shared_library_storage as storage
 from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
+from .local_kad_peer import LocalKadPeer
 from .scripted_actions import _md4_digest
 
 
@@ -44,6 +47,61 @@ COVERAGE_INTS = (
 COVERAGE_FLAGS = ("capacityLimited", "indexComplete", "countsTruncated")
 LIMITS = {"none", "host", "operator", "upload", "contacts", "destinationWindow", "slots", "pressure"}
 ACKS = ("sourceAckedContactsTotal", "keywordAckedContactsTotal", "notesAckedContactsTotal")
+
+
+@dataclass
+class PublicationWitnesses:
+    """Keep the firewall tester outside routing until a fresh NODE referral."""
+
+    port: int
+    tester: LocalKadPeer
+    reporters: list[LocalKadPeer]
+    armed: threading.Event = field(default_factory=threading.Event)
+
+    def referrals(self, _target: bytes) -> tuple[LocalKadPeer, ...]:
+        return (self.tester,) if self.armed.is_set() else ()
+
+    @property
+    def endpoints(self) -> frozenset[str]:
+        return frozenset(f"{peer.bind_ip}:{peer.udp_port}" for peer in self.reporters)
+
+    def evidence(self) -> dict:
+        proof = self.tester.evidence()
+        details = proof["firewallRequestDetails"]
+        reporters = sum(peer.reported_referral_port for peer in self.reporters)
+        keyed = proof.get("keyedUdpProbeReplies", 0)
+        valid = (
+            self.armed.is_set() and reporters >= 2 and keyed == 1
+            and proof.get("unbiasedRequests") == 1 and len(details) == 1
+            and details[0]["internalPort"] == self.port and details[0]["externalPort"] == 0
+            and details[0]["priorUdp"] is False and details[0]["senderKeyPresent"] is True
+        )
+        return {
+            "ok": valid, "armed": self.armed.is_set(), "distinctPortReporters": reporters,
+            "keyedUdpProbeReplies": keyed, "requests": details[:2],
+        }
+
+
+def start_publication_witnesses(owned: ExitStack, address: str, port: int) -> PublicationWitnesses:
+    """Use private peers for routing and one fresh IP for the unsolicited UDP reply."""
+    # The managed eD2K server assigns private addresses LowID. A real callback
+    # path is therefore required even when all listeners are on this host.
+    hosts = native_kad_network.acquire_private_peers(owned, 11)
+    if len(set(hosts)) != 11 or address in hosts:
+        raise ValueError("Private Kad witnesses must have distinct addresses")
+    tester = LocalKadPeer(hosts[0], {address}, firewall_reply="keyed-probe")
+    owned.callback(tester.close)
+    tester.start()
+    proof = PublicationWitnesses(port, tester, [])
+    for host in hosts[1:]:
+        reporter = LocalKadPeer(
+            host, {address}, route_referrals=proof.referrals,
+            referral_peer=(address, port), node_only_referrals=True,
+        )
+        owned.callback(reporter.close)
+        reporter.start()
+        proof.reporters.append(reporter)
+    return proof
 
 
 def validate_options(seconds: int, seed: int) -> None:

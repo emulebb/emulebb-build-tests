@@ -2796,10 +2796,8 @@ def run_lan_startup_campaign(
         server_endpoint = launched_server_endpoint(server)
         p2p_bind_ip = launched_client_bind_address(server)
         _require_private_lan_ip(p2p_bind_ip)
-        swarm = load_script_module(
-            "shared_library_kad_witnesses", "emulebb-rust-emulebb-cross-client.py"
-        )
-        _, witnesses = swarm.start_local_kad_witnesses(owned, {p2p_bind_ip})
+        proof = discovery.start_publication_witnesses(owned, p2p_bind_ip, target_spec.udp_port)
+        witnesses = proof.endpoints
         report["network"].update(
             serverEndpoint=server_endpoint, p2pBindIp=p2p_bind_ip, kadWitnessCount=len(witnesses)
         )
@@ -2887,6 +2885,15 @@ def run_lan_startup_campaign(
             acceptance = lan_startup_overlap_acceptance(
                 observation, expected_file_count=PRODUCTION_SPEC.file_count
             )
+            checks = acceptance["checks"]
+            if not proof.armed.is_set() and checks["targetKadConnected"] and checks["seedKadConnected"]:
+                proof.armed.set()
+                rust_local_ed2k.request_json(
+                    target_base_url, "POST", "/api/v1/kad/operations/recheck-firewall", API_KEY, {}
+                )
+            report["firewall"] = proof.evidence()
+            checks["verifiedPublisherProbe"] = report["firewall"]["ok"]
+            acceptance["ok"] = all(checks.values())
             observation["acceptance"] = acceptance
             observations = report["observations"]
             if isinstance(observations, list):
@@ -2898,8 +2905,11 @@ def run_lan_startup_campaign(
                 break
             time.sleep(args.poll_seconds)
         if final_observation is None:
+            checks = report["observations"][-1]["acceptance"]["checks"] if report["observations"] else {}
+            missing = ", ".join(name for name, passed in checks.items() if not passed)
             raise TimeoutError(
                 "LAN startup did not prove eD2K/Kad publication before the initial scan settled"
+                f" (missing at last sample: {missing or 'no observation'})"
             )
         report["overlapEvidence"] = final_observation
         report["acceptance"] = final_observation["acceptance"]

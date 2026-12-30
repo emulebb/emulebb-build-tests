@@ -67,6 +67,49 @@ class Socket:
         return None
 
 
+def test_publication_helpers_are_reserved_for_the_selected_node_lookup():
+    from emule_test_harness.local_kad_peer import LocalKadPeer
+
+    target = (PEER.address, PEER.udp_port)
+    helper = SimpleNamespace(bind_ip="127.0.0.3", udp_port=3030, tcp_port=3031, node_id=b"H" * 16)
+    reporter = LocalKadPeer(
+        PEER.address, {PEER.address}, referral_peer=target,
+        route_referrals=lambda _: (helper,), node_only_referrals=True,
+    )
+    try:
+        request = b"\xe4\x21\x0b" + b"Q" * 16 + reporter.node_id
+        assert reporter._kad_reply(request, ENDPOINT)[18] == 0
+        assert reporter._kad_reply(request.replace(b"\x0b", b"\x04", 1), target)[18] == 0
+        assert reporter._kad_reply(request, target)[18] == 1
+        reporter._kad_reply(b"\xe4\x60", ENDPOINT)
+        assert not reporter.reported_referral_port
+        reporter._kad_reply(b"\xe4\x60", target)
+        assert reporter.reported_referral_port
+    finally:
+        reporter.close()
+
+
+def test_lan_startup_verification_requires_fresh_keyed_reply_for_the_publisher():
+    details = {"internalPort": PEER.udp_port, "externalPort": 0, "priorUdp": False, "senderKeyPresent": True}
+    data = {"firewallRequestDetails": [details], "keyedUdpProbeReplies": 1, "unbiasedRequests": 1}
+    tester = SimpleNamespace(evidence=lambda: data)
+    reporters = [SimpleNamespace(reported_referral_port=True) for _ in range(2)]
+    proof = subject.PublicationWitnesses(PEER.udp_port, tester, reporters)
+    assert proof.evidence()["ok"] is False
+    proof.armed.set()
+    assert proof.evidence()["ok"] is True
+    for key, value in (("priorUdp", True), ("internalPort", PEER.seed_port),
+                       ("externalPort", 4123), ("senderKeyPresent", False)):
+        data["firewallRequestDetails"] = [{**details, key: value}]
+        assert proof.evidence()["ok"] is False
+    data["firewallRequestDetails"] = [details]
+    reporters[0].reported_referral_port = False
+    assert proof.evidence()["ok"] is False
+    reporters[0].reported_referral_port = True
+    data["keyedUdpProbeReplies"] = 0
+    assert proof.evidence()["ok"] is False
+
+
 def test_independent_replies_require_exact_seed_route_publisher_hash_and_size():
     key = _reply(KEYWORD)
     packed = b"\xe5\x3b" + zlib.compress(key[2:])
