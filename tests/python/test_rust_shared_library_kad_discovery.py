@@ -177,13 +177,17 @@ def test_seed_controls_exclude_stale_ip_and_port_after_churn(tmp_path):
 
 def _metrics(value):
     coverage = {key: 0 for key in subject.COVERAGE_INTS}
-    coverage.update(capacityLimited=True, indexComplete=False, lookupDatagrams=value * 2, storeDatagrams=value)
+    coverage.update(capacityLimited=True, indexComplete=False, countsTruncated=False, limitingFactor="host",
+                    attemptedKeywordFiles=value * 2, acknowledgedKeywordFiles=value,
+                    lookupDatagrams=value * 2, storeDatagrams=value)
     return {"coverage": coverage, "sourceAckedContactsTotal": value,
             "keywordAckedContactsTotal": 0, "notesAckedContactsTotal": 0}
 
 
 def test_invalid_metrics_and_regressing_counters_are_rejected():
-    for key, value in (("eligibleFiles", True), ("storeDatagrams", -1), ("indexComplete", 1)):
+    for key, value in (("eligibleFiles", True), ("storeDatagrams", -1), ("indexComplete", 1),
+                       ("countsTruncated", 1), ("attemptedKeywordFiles", -1),
+                       ("acknowledgedKeywordFiles", False), ("limitingFactor", "unknown")):
         publish = _metrics(1)
         publish["coverage"][key] = value
         with pytest.raises(ValueError, match="coverage"):
@@ -193,6 +197,28 @@ def test_invalid_metrics_and_regressing_counters_are_rejected():
     rows = [subject._snapshot(_metrics(10), 0), subject._snapshot(_metrics(9), 1)]
     with pytest.raises(ValueError, match="regressed"):
         subject._summarize({"samples": rows, "queries": []})
+
+
+def test_index_controls_cannot_prove_random_coverage_or_hide_truncated_counts():
+    metrics = _metrics(8)
+    metrics["coverage"]["countsTruncated"] = True
+    sample = subject._snapshot(metrics, 10)
+    assert sample["attemptedKeywordFiles"] == 16
+    assert sample["acknowledgedKeywordFiles"] == 8
+    report = {"samples": [sample], "queries": [
+        {"cohort": cohort, **{kind: {"result": result, "fileHash": "abc"} for kind in subject.KINDS}}
+        for cohort, result in [("negative", "noAnswer"), ("indexControl", "matched"),
+                               ("indexControl", "matched"), ("randomFixture", "empty")]
+    ]}
+    subject._summarize(report)
+    assert report["witnessed"]
+    assert not report["randomFixtureWitnessed"]
+    assert report["window"]["countsTruncatedObserved"]
+    assert report["window"]["limitingFactors"] == ["host"]
+    for result in report["independentResults"].values():
+        assert result["byCohort"]["indexControl"]["matched"] == 2
+        assert result["byCohort"]["indexControl"]["distinctFilesMatched"] == 1
+        assert result["byCohort"]["randomFixture"]["distinctFilesMatched"] == 0
 
 
 @pytest.mark.parametrize("seconds,answers", [(300, False), (300, True), (86400, True)])
@@ -242,6 +268,7 @@ def test_bounded_observer_preserves_pacing_and_requires_both_queries(
     assert all(right - left >= 21 for left, right in zip(checkpoints, checkpoints[1:]))
     assert len(report["samples"]) <= 602
     assert report["witnessed"] is answers
+    assert report["randomFixtureWitnessed"] is answers
     assert report["window"]["datagramsPerAckedStore"] == 3
     assert report["independentResults"]["source"]["distinctFilesMatched"] == 1
     assert report["independentResults"]["keyword"]["distinctFilesMatched"] == int(answers)

@@ -35,11 +35,14 @@ KINDS = ("source", "keyword")
 NUMERIC_NAME = re.compile(r"file-([0-9]{6})\.bin")
 COVERAGE_INTS = (
     "eligibleFiles", "firstSourceDue", "overdueSources", "firstKeywordDue", "overdueKeywords",
-    "attemptedFiles", "acknowledgedFiles", "maxSourceOverdueMillis", "maxKeywordOverdueMillis",
+    "attemptedFiles", "acknowledgedFiles", "attemptedKeywordFiles", "acknowledgedKeywordFiles",
+    "maxSourceOverdueMillis", "maxKeywordOverdueMillis", "windowSeconds",
+    "operatorMaxPacketsPerSecond", "effectiveMaxPacketsPerSecond",
     "sourceSlots", "keywordSlots", "publishPacketsPerSecond", "lookupDatagrams",
     "storeDatagrams", "destinationDeferrals",
 )
-COVERAGE_FLAGS = ("capacityLimited", "indexComplete")
+COVERAGE_FLAGS = ("capacityLimited", "indexComplete", "countsTruncated")
+LIMITS = {"none", "host", "operator", "upload", "contacts", "destinationWindow", "slots", "pressure"}
 ACKS = ("sourceAckedContactsTotal", "keywordAckedContactsTotal", "notesAckedContactsTotal")
 
 
@@ -261,11 +264,13 @@ def _snapshot(publish: dict, elapsed: float) -> dict:
         type(coverage.get(key)) is not int or coverage[key] < 0 for key in COVERAGE_INTS
     ) or any(type(coverage.get(key)) is not bool for key in COVERAGE_FLAGS):
         raise ValueError("Missing or invalid Kad publication coverage metrics")
+    if not isinstance(coverage.get("limitingFactor"), str) or coverage["limitingFactor"] not in LIMITS:
+        raise ValueError("Missing or invalid Kad publication coverage limit")
     if any(type(publish.get(key)) is not int or publish[key] < 0 for key in ACKS):
         raise ValueError("Missing Kad acknowledgement counters")
     return {
         "elapsedSeconds": round(elapsed, 3),
-        **{key: coverage[key] for key in (*COVERAGE_INTS, *COVERAGE_FLAGS)},
+        **{key: coverage[key] for key in (*COVERAGE_INTS, *COVERAGE_FLAGS, "limitingFactor")},
         **{key: publish[key] for key in ACKS},
     }
 
@@ -285,6 +290,8 @@ def _summarize(report: dict) -> None:
             if accepted else None
         ),
         "capacityLimitedObserved": any(row["capacityLimited"] for row in samples),
+        "countsTruncatedObserved": any(row["countsTruncated"] for row in samples),
+        "limitingFactors": sorted({row["limitingFactor"] for row in samples if row["capacityLimited"]}),
         "maxSourceOverdueMillis": max(row["maxSourceOverdueMillis"] for row in samples),
         "maxKeywordOverdueMillis": max(row["maxKeywordOverdueMillis"] for row in samples),
     }
@@ -305,10 +312,18 @@ def _summarize(report: dict) -> None:
                 result: sum(row["result"] == result for row in rows)
                 for result in ("matched", "noAnswer", "empty", "otherResults", "unexpected", "noCandidate")
             }
+            observed[kind]["byCohort"][cohort]["distinctFilesMatched"] = len({
+                row["fileHash"] for row in rows if row["result"] == "matched"
+            })
     report["independentResults"] = observed
     report["witnessed"] = all(
         value["distinctFilesMatched"] > 0 and not value["byCohort"]["negative"]["unexpected"]
         for value in observed.values()
+    )
+    # Index-based controls can demonstrate protocol success even when no
+    # unconditional sample was found. Never label such an outcome random.
+    report["randomFixtureWitnessed"] = report["witnessed"] and all(
+        value["byCohort"]["randomFixture"]["matched"] > 0 for value in observed.values()
     )
 
 
