@@ -2044,13 +2044,73 @@ def test_download_page_requires_settled_bounded_envelope(monkeypatch):
         smoke._download_page("http://127.0.0.1:4711", "/api/v1/downloads?view=completed")
 
 
-@pytest.mark.parametrize(("fault", "appimage"), [
-    (None, False), (None, True), ("lost-parts", False), ("lost-setting", False),
-    ("changed-part-count", False), ("lost-setting", True),
+@pytest.mark.parametrize("fault", [
+    None, "origin", "occupied", "exception", "schema", "status", "identity", "confirmation", "missing-check",
+    "intent", "hash", "size", "id", "cleanup", "cleanup-error", "still-queued",
+])
+def test_packaged_file_link_requires_owned_stopped_confirmation_and_cleanup(tmp_path, monkeypatch, fault):
+    from emule_test_harness.android_apk_lifecycle import FILE_LINK_BROWSER_REQUIRED_CHECKS
+
+    identity = {"version": "0.1.2", "build": "release", "platform": "x64",
+                "channel": "stable", "sourceRevision": "b" * 40}
+    base = "http://127.0.0.1:4711"
+    file_hash = "00112233445566778899aabbccddeeff"
+    calls = []
+
+    def inventory(url, path):
+        assert url == base and path == "/api/v1/downloads?view=all&limit=1"
+        calls.append("inventory")
+        return [{"id": "7"}] if fault == "occupied" or (fault == "still-queued" and len(calls) > 1) else []
+
+    def browser(**kwargs):
+        calls.append("browser")
+        assert kwargs == {
+            "base_url": base, "api_key": smoke.API_KEY, "report_path": tmp_path / "file-link-browser.json",
+            "identity": identity, "file_hash": file_hash, "size_bytes": 1,
+            "link": "ed2k://|file|Android%20Intent%20Sample.bin|1|00112233445566778899aabbccddeeff|/",
+        }
+        if fault == "exception":
+            raise smoke.FileLinkBrowserFailure("confirm", "file-link-browser-failed")
+        confirmation = {
+            "status": "failed" if fault == "confirmation" else "passed",
+            "downloadId": "0" if fault == "id" else "8", "hash": "a" * 32 if fault == "hash" else file_hash,
+            "intent": "started" if fault == "intent" else "stopped", "sizeBytes": 2 if fault == "size" else 1,
+            **{key: True for key in FILE_LINK_BROWSER_REQUIRED_CHECKS},
+        }
+        if fault == "missing-check":
+            del confirmation["cancelWithoutEnqueue"]
+        return {"schema": "other" if fault == "schema" else "emulebb-rust.webui-file-link-proof/1",
+                "status": "failed" if fault == "status" else "passed",
+                "buildIdentity": {} if fault == "identity" else identity, "confirmation": confirmation,
+                "cleanup": {"status": "failed" if fault == "cleanup" else "passed",
+                            "errorTypes": ["RuntimeError"] if fault == "cleanup-error" else []}, "extra": "private"}
+
+    monkeypatch.setattr(smoke, "_download_page", inventory)
+    monkeypatch.setattr(smoke, "run_file_link_browser_proof", browser)
+    if fault:
+        with pytest.raises(RuntimeError) as failure:
+            smoke._verify_packaged_file_link(base + "@external" if fault == "origin" else base, tmp_path, identity)
+        if fault == "exception":
+            assert failure.value.package_smoke_diagnostics == {
+                "phase": "webui-file-link", "browserPhase": "confirm", "code": "file-link-browser-failed",
+            }
+        assert ("browser" in calls) == (fault not in {"origin", "occupied"})
+        return
+    result = smoke._verify_packaged_file_link(base, tmp_path, identity)
+    assert calls == ["inventory", "browser", "inventory"]
+    assert result == {"status": "passed", "intent": "stopped", "sizeBytes": 1, "cleanup": "passed",
+                      **{key: True for key in FILE_LINK_BROWSER_REQUIRED_CHECKS}}
+
+
+@pytest.mark.parametrize(("fault", "appimage", "render", "bound"), [
+    (None, False, False, False), (None, True, False, False), ("lost-parts", False, False, False),
+    ("lost-setting", False, False, False), ("changed-part-count", False, False, False),
+    ("lost-setting", True, False, False), (None, True, True, True), (None, True, True, False),
+    (None, False, True, True),
 ])
 @pytest.mark.parametrize("initial_mode", ["default", "custom"])
 def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
-    monkeypatch, tmp_path, fault, initial_mode, appimage
+    monkeypatch, tmp_path, fault, initial_mode, appimage, render, bound
 ):
     entry = tmp_path / "AppRun" if appimage else None
     launches, verified, ownership, stopped_groups = [], [], [], []
@@ -2062,6 +2122,25 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
     webui.mkdir()
     (webui / "index.html").write_text("SPA")
     processes, starts, operations, closed, checkpoints = [], [], [], [], []
+    identity = {"version": "0.1.0-beta.2", "build": "release", "platform": "x64",
+                "channel": "stable", "sourceRevision": "a" * 40}
+    strict = render and appimage and bound
+    links = []
+
+    def file_link(url, root, expected):
+        assert strict and root == tmp_path and expected == identity
+        assert ownership and not operations  # no server connect or transfer yet
+        links.append(url)
+        return {"status": "passed"}
+
+    def render_browser(**kwargs):
+        assert kwargs["category_root"] == (tmp_path if strict else None)
+        return {"status": "passed", "checks": {"settingsForm": {}, "eventStreamNavigationClosures": {},
+                                               "categoryEdits": {"status": "passed"}}}
+
+    monkeypatch.setattr(smoke, "_verify_packaged_file_link", file_link)
+    monkeypatch.setattr(smoke, "run_webui_live_proof", render_browser)
+    monkeypatch.setattr(smoke, "_verify_cli_identity", lambda *args: None)
     initial_limit = 12499968 if initial_mode == "default" else 2000000
     state = {"stopped": False, "limit": initial_limit, "mode": initial_mode,
              "revision": 9007199254740993, "leecherStarts": 0}
@@ -2166,8 +2245,8 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
     monkeypatch.setattr(smoke, "_reject_offline_profile_writers",
                         lambda binary, profile, *_: ownership.append((binary, profile)) or [{"profileBusy": True}])
     monkeypatch.setattr(smoke, "_graceful_shutdown", shutdown)
-    monkeypatch.setattr(smoke, "_wait_for_rest", lambda *args: {"name": "eMuleBB", "apiVersion": "v1", "version": "0.1.0-beta.2",
-                                                               "build": "release", "platform": "x64", "lifecycle": {"state": "running"}})
+    monkeypatch.setattr(smoke, "_wait_for_rest", lambda *args: {"name": "eMuleBB", "apiVersion": "v1",
+                                                               **identity, "lifecycle": {"state": "running"}})
     monkeypatch.setattr(smoke, "request_json", api)
     monkeypatch.setattr(smoke, "_request", request)
     monkeypatch.setattr(smoke.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "--profile"))
@@ -2191,9 +2270,13 @@ def test_packaged_restart_reuses_binary_and_profile_without_recreating_job(
         assert checkpoints == []
         assert stopped_groups == ([(102, 9)] if appimage else [])
     else:
-        result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=False,
+        result = smoke._smoke_binary(binary, webui, tmp_path, rust_repo=tmp_path / "rust", render_webui=render,
+                                     expected_identity=identity if bound else None,
                                      transfer_checkpoint=checkpoints.append, app_run=entry,
                                      verify_profile_ownership=appimage, verify_packet_exclusion=True)
+        assert links == (["http://127.0.0.1:10000"] if strict else [])
+        assert result["renderedWebui"] is render
+        assert ("webuiFileLink" in result) == ("webuiCategories" in result) == strict
         assert result["packetDiagnostics"]["fixtureStatus"] == 404
         assert not stopped_groups and launches == [None, entry, entry]
         if appimage:

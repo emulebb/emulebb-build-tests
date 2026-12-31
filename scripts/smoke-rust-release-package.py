@@ -46,6 +46,7 @@ from emule_test_harness.release_profile_selection import MARKER, ProfileLaunch, 
 from emule_test_harness.rust_rest_contract import iter_library_locations, iter_library_roots, settings_patch
 from emule_test_harness.build_provenance import require_clean_git_source  # noqa: E402
 from emule_test_harness.rust_local_ed2k import (  # noqa: E402
+    canonical_download_id,
     ed2k_link_with_source,
     file_sha256,
     PayloadProgress,
@@ -55,7 +56,9 @@ from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     WaitDeadlineExceeded,
     wait_for,
 )
-from emule_test_harness.rust_webui_live_proof import run_webui_live_proof, sanitize_report_text  # noqa: E402
+from emule_test_harness.rust_webui_live_proof import (  # noqa: E402
+    FileLinkBrowserFailure, run_file_link_browser_proof, run_webui_live_proof, sanitize_report_text,
+)
 from emule_test_harness.scripted_actions import file_digests  # noqa: E402
 from emule_test_harness.transfer_diagnostic_evidence import normalize_ed2k_hash  # noqa: E402
 
@@ -1434,6 +1437,39 @@ def _require_armv7_delivery_ownership(direct: dict, parallel: dict, *, profile: 
     raise error
 
 
+def _verify_packaged_file_link(base_url: str, root: Path, identity: dict[str, str]) -> dict:
+    """Run the APK's source-free stopped link on the fresh local seeder before either peer connects."""
+    from emule_test_harness.android_apk_lifecycle import (
+        FILE_LINK_BROWSER_HASH, FILE_LINK_BROWSER_LINK, FILE_LINK_BROWSER_REQUIRED_CHECKS,
+    )
+
+    inventory = "/api/v1/downloads?view=all&limit=1"
+    if not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", base_url) or _download_page(base_url, inventory):
+        raise RuntimeError("File-link proof requires an empty loopback seeder")
+    try:
+        proof = run_file_link_browser_proof(
+            base_url=base_url, api_key=API_KEY, identity=identity, report_path=root / "file-link-browser.json",
+            link=FILE_LINK_BROWSER_LINK, file_hash=FILE_LINK_BROWSER_HASH, size_bytes=1,
+        )
+    except FileLinkBrowserFailure as error:
+        error.package_smoke_diagnostics = {"phase": "webui-file-link", "browserPhase": error.phase, "code": error.code}
+        raise
+    confirmation = proof.get("confirmation")
+    cleanup = proof.get("cleanup")
+    if (proof.get("schema") != "emulebb-rust.webui-file-link-proof/1"
+            or proof.get("status") != "passed" or proof.get("buildIdentity") != identity
+            or not isinstance(confirmation, dict) or confirmation.get("status") != "passed"
+            or confirmation.get("intent") != "stopped" or confirmation.get("hash") != FILE_LINK_BROWSER_HASH
+            or type(confirmation.get("sizeBytes")) is not int or confirmation["sizeBytes"] != 1
+            or any(confirmation.get(key) is not True for key in FILE_LINK_BROWSER_REQUIRED_CHECKS)
+            or not isinstance(cleanup, dict) or cleanup.get("status") != "passed" or cleanup.get("errorTypes") != []
+            or _download_page(base_url, inventory)):
+        raise RuntimeError("Packaged WebUI file-link confirmation or cleanup failed")
+    canonical_download_id(confirmation.get("downloadId"))
+    return {"status": "passed", "intent": "stopped", "sizeBytes": 1, "cleanup": "passed",
+            **{key: confirmation[key] for key in sorted(FILE_LINK_BROWSER_REQUIRED_CHECKS)}}
+
+
 def _smoke_binary(
     binary: Path,
     webui: Path,
@@ -1546,6 +1582,11 @@ def _smoke_binary(
                 selection.verify_owner(seeder_profile)
         if verify_profile_ownership:
             contenders = _reject_offline_profile_writers(binary, leecher_profile, leecher_base_url, temp_root)
+        feature_proof = {}
+        strict_webui = render_webui and verify_profile_ownership and expected_identity is not None
+        if strict_webui:
+            # Keep the receiver's job IDs, snapshot counts and restart evidence independent.
+            feature_proof["webuiFileLink"] = _verify_packaged_file_link(seeder_base_url, temp_root, expected_identity)
         request_json(seeder_base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
         request_json(leecher_base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
         html = _request(seeder_base_url + "/").decode("utf-8")
@@ -1560,7 +1601,6 @@ def _smoke_binary(
         if not isinstance(stats, dict) or "ed2kConnected" not in stats:
             raise RuntimeError("packaged REST status is invalid")
         panel_routes = {}
-        feature_proof = {}
         if verify_packet_exclusion:
             feature_proof["packetDiagnostics"] = _verify_packet_exclusion(seeder_base_url, seeder_process.pid)
         for panel, path in PANEL_ROUTES.items():
@@ -1570,7 +1610,6 @@ def _smoke_binary(
                     raise RuntimeError(f"{panel} panel REST backend returned non-object JSON")
             panel_routes[panel] = path
         rendered_webui = None
-        category_proof = render_webui and verify_profile_ownership and expected_identity is not None
         if render_webui:
             rendered_webui = run_webui_live_proof(
                 base_url=seeder_base_url,
@@ -1583,13 +1622,13 @@ def _smoke_binary(
                 navigation_only=True,
                 verify_stale_key_recovery=True,
                 verify_settings_edits=True,
-                category_root=temp_root if category_proof else None,
+                category_root=temp_root if strict_webui else None,
                 expected_app_identity=expected_identity,
                 public_capture_path=public_capture_path,
             )
             if rendered_webui.get("status") != "passed":
                 raise RuntimeError(f"packaged rendered WebUI proof failed: {rendered_webui!r}")
-            if category_proof and rendered_webui["checks"].get("categoryEdits", {}).get("status") != "passed":
+            if strict_webui and rendered_webui["checks"].get("categoryEdits", {}).get("status") != "passed":
                 raise RuntimeError("Missing packaged category edit proof")
         if not (seeder_profile / "emulebb-rust-metadata.db").exists():
             raise RuntimeError("packaged daemon did not create its profile database")
@@ -1808,7 +1847,7 @@ def _smoke_binary(
                 "webuiSettings": rendered_webui["checks"]["settingsForm"],
                 "webuiEventStreamNavigationClosures": rendered_webui["checks"]["eventStreamNavigationClosures"],
             } if rendered_webui else {}),
-            **({"webuiCategories": rendered_webui["checks"]["categoryEdits"]} if category_proof else {}),
+            **({"webuiCategories": rendered_webui["checks"]["categoryEdits"]} if strict_webui else {}),
             **({"publicWebuiCapture": rendered_webui["checks"]["publicCapture"]}
                if public_capture_path is not None else {}),
             "localDownload": {**local_download, "gracefulShutdowns": 3},
@@ -1816,7 +1855,7 @@ def _smoke_binary(
     except Exception as error:
         failure = error
         if getattr(error, "package_smoke_diagnostics", {}).get("phase") in (
-            "verified-partial", "verified-partial-stop", "packet-diagnostics",
+            "verified-partial", "verified-partial-stop", "packet-diagnostics", "webui-file-link",
         ):
             # The check already carries a closed projection. Keep raw logs out of its traceback.
             raise

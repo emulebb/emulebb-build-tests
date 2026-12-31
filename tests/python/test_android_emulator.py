@@ -237,7 +237,7 @@ def test_modern_apk_keeps_its_peer_prerequisite(isolated, monkeypatch, universal
     spawn.assert_not_called()
 
 
-@pytest.mark.parametrize("api", [31, 32])
+@pytest.mark.parametrize("api", [31, 32, 34])
 @pytest.mark.parametrize("case", ["healthy", "transient", "recover", "stale", "missing", "ambiguous", "link-local", "invalid", "no-default"])
 def test_hosted_guest_network_precedes_install_and_never_retries_an_app(monkeypatch, api, case):
     calls, clock = [], 0
@@ -290,7 +290,7 @@ def test_hosted_guest_network_precedes_install_and_never_retries_an_app(monkeypa
     assert clock <= 113
 
 
-@pytest.mark.parametrize("api, change", [(30, None), (33, None), (31, "ro.kernel.qemu"), (32, "ro.debuggable"),
+@pytest.mark.parametrize("api, change", [(30, None), (33, None), (34, "pm"), (31, "ro.kernel.qemu"), (32, "ro.debuggable"),
                                           (31, "ro.build.version.sdk"), (32, "sys.boot_completed"),
                                           (31, "id"), (32, "am"), (31, "pm")])
 def test_hosted_network_rejects_wrong_owner_before_any_mutation(api, change):
@@ -310,7 +310,7 @@ def test_hosted_network_rejects_wrong_owner_before_any_mutation(api, change):
                                     "cleanup", "late-capture", "transient-adb", "tls-success", "tls-failure", "tls-shell-binary",
                                     "tls-adb-failure", "apk-api28", "apk-api29", "apk-api30", "apk-wrong-api",
                                     "apk-modern", "apk-legacy", "apk-hosted31", "apk-hosted32", "apk-network-error",
-                                    "apk-hosted33", "apk-display-drift",
+                                    "apk-hosted33", "apk-hosted34", "apk-hosted34-rollback", "apk-local34", "apk-display-drift",
                                     "apk-display-transient", "apk-display-error"])
 def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, outcome):
     arguments, _ = isolated
@@ -321,7 +321,9 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         from emule_test_harness import android_apk_lifecycle, android_apk_peer, rust_webui_live_proof
 
         api = {"apk-api28": 28, "apk-api29": 29, "apk-api30": 30, "apk-wrong-api": 28,
-               "apk-hosted31": 31, "apk-hosted32": 32, "apk-network-error": 31, "apk-hosted33": 33, "apk-display-drift": 33, "apk-display-transient": 36}.get(outcome, 37)
+               "apk-hosted31": 31, "apk-hosted32": 32, "apk-network-error": 31, "apk-hosted33": 33,
+               "apk-hosted34": 34, "apk-hosted34-rollback": 34, "apk-local34": 34,
+               "apk-display-drift": 33, "apk-display-transient": 36}.get(outcome, 37)
         older = api < 31
         arguments.update(api=api, page_size=4096 if api < 35 else 16384, universal_api28=outcome != "apk-legacy",
                          apk_source_sha="a" * 40, apk_manifest_sha256="b" * 64,
@@ -329,7 +331,10 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         if not older:
             arguments.update(apk_peer_manifest_sha256="d" * 64, apk_rust_source=arguments["output_root"].parent)
         signed = {"buildIdentity": {"sourceRevision": "a" * 40}}
-        if api in (31, 32, 33) or older or outcome.startswith("apk-display-"):
+        if outcome == "apk-hosted34-rollback":
+            arguments.update(apk34_rollback_preflight=True)
+            monkeypatch.setattr(android_apk_rollback, "probe_rollback_snapshot", Mock(return_value={"status": "passed"}))
+        if api in (31, 32, 33) or older or outcome.startswith(("apk-hosted", "apk-display-")):
             signed["origin"] = "github-actions"
         peer = {"syntheticPeer": True}
         admit = Mock(return_value=signed)
@@ -420,7 +425,8 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     monkeypatch.setattr(subject.subprocess, "run", run)
     passed = outcome in {"success", "transient-adb", "tls-success", "tls-shell-binary",
                          "apk-api28", "apk-api29", "apk-api30", "apk-modern", "apk-legacy", "apk-hosted33",
-                         "apk-hosted31", "apk-hosted32", "apk-display-transient"}
+                         "apk-hosted31", "apk-hosted32", "apk-hosted34", "apk-hosted34-rollback", "apk-local34",
+                         "apk-display-transient"}
     if passed:
         report = subject.probe_guest(**arguments)
         assert report == arguments["report_dir"] / "report.json"
@@ -445,13 +451,14 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     assert commands[-1][-1] == "kill-server"
     display_commands = [c[5:] for c in commands if "stay_on_while_plugged_in" in c]
     assert not any("screen_off_timeout" in c for c in commands)
-    if outcome in ("apk-hosted31", "apk-hosted32", "apk-network-error"):
+    if outcome in ("apk-hosted31", "apk-hosted32", "apk-hosted34", "apk-network-error"):
         network.assert_called_once()
         assert network.call_args.args[1] == api
     else:
         network.assert_not_called()
     if outcome.startswith(("apk-hosted", "apk-display-")):
         assert "property" not in result
+        assert ("rollbackPreflight" in result) == (outcome == "apk-hosted34-rollback")
         assert result["guest"]["sdk"] == api
         assert sum(c[-1] == "/proc/self/auxv" for c in commands) == 1
         cycles = {"apk-display-drift": 3, "apk-display-transient": 2}.get(outcome, 1)

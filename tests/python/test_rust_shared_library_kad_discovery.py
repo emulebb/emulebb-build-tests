@@ -5,7 +5,7 @@ import socket
 import sqlite3
 import struct
 import zlib
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -144,6 +144,175 @@ def test_lan_startup_verification_requires_fresh_keyed_reply_for_the_publisher()
     assert proof.evidence()["ok"] is False
 
 
+@pytest.fixture
+def publication_pool(monkeypatch):
+    """Exercise real referral and TCP handling without threads, aliases or outbound packets."""
+    now = [0.0]
+    started = []
+
+    class Peer(subject.LocalKadPeer):
+        def __init__(self, host, allowed, **options):
+            super().__init__(PEER.address, allowed, **options)
+            self.bind_ip = host
+
+        def start(self):
+            started.append(self)
+
+        def _send_keyed_probe(self, packet, host, internal, port):
+            assert packet and host == PEER.address and port == internal
+
+    def release():
+        for peer in started:
+            assert peer._udp.fileno() == peer._tcp.fileno() == peer._http.socket.fileno() == -1
+
+    def acquire(owned, count):
+        owned.callback(release)
+        return [f"127.0.0.{i + 2}" for i in range(count)]
+
+    monkeypatch.setattr(subject.native_kad_network, "acquire_private_peers", acquire)
+    monkeypatch.setattr(subject, "LocalKadPeer", Peer)
+    monkeypatch.setattr(subject, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    with ExitStack() as owned:
+        def start(seconds):
+            proof = subject.start_publication_witnesses(owned, PEER.address, PEER.udp_port, observe_seconds=seconds)
+            assert len(started) == 11 + len(proof.renewals)
+            assert len(proof.endpoints) == len(proof.reporters) == 10
+            for peer in proof.reporters[:2]:
+                peer._kad_reply(b"\xe4\x60", (PEER.address, PEER.udp_port))
+            return proof
+
+        yield start, now
+
+
+def _request_probe(tester, port=PEER.udp_port):
+    hello = b"\xe3" + struct.pack("<I", 24) + b"\x01\x10" + bytes(22)
+    check = b"\xc5" + struct.pack("<I", 9) + b"\xa7" + struct.pack("<HHI", port, 0, 1234)
+    tester._handle_tcp(SimpleNamespace(recv=io.BytesIO(hello + check).read, sendall=lambda _: None), PEER.address)
+
+
+def _arm_and_verify(proof):
+    assert not proof.referrals(bytes(16)) and not proof.renewal_evidence()["ok"]
+    proof.armed.set()
+    assert proof.referrals(bytes(16)) == (proof.tester,)
+    _request_probe(proof.tester)
+    assert proof.evidence()["ok"] and proof.renewal_evidence()["ok"]
+    assert proof.renewal_evidence()["verifiedReplies"] == 1
+
+
+@pytest.mark.parametrize("seconds", [0, 300])
+def test_short_observations_reserve_only_the_startup_tester(publication_pool, seconds):
+    start, now = publication_pool
+    proof = start(seconds)
+    assert not proof.renewals
+    _arm_and_verify(proof)
+    now[0] = 3600
+    assert not proof.referrals(bytes(16))
+
+
+def test_fresh_node_referral_is_withheld_until_renewal_and_never_handles_store(publication_pool):
+    start, now = publication_pool
+    proof = start(21600)
+    assert len(proof.renewals) == 8
+    now[0] = 137
+    _arm_and_verify(proof)
+    reporter = proof.reporters[0]
+    target = (PEER.address, PEER.udp_port)
+    node = b"\xe4\x21\x0b" + bytes(16) + reporter.node_id
+    store = b"\xe4\x21\x04" + bytes(16) + reporter.node_id
+    reporter.store_referral = subject.StoreReferral(proof.seed_ip, PEER.seed_port, 12345, PEER.seed_id)
+    now[0] += 3594
+    assert reporter._kad_reply(node, target)[18] == 0
+    now[0] += 1
+    fresh = proof.renewals[0]
+    assert reporter._kad_reply(node, (proof.seed_ip, PEER.seed_port))[18] == 0
+    assert reporter._kad_reply(node, target)[18:35] == b"\x01" + fresh.node_id
+    assert proof.referrals(b"Q" * 16) == (fresh,)
+    assert reporter._kad_reply(store, target)[18:35] == b"\x01" + PEER.seed_id
+    assert fresh._kad_reply(b"\xe4\x44", target) is None
+    now[0] += 5
+    _request_probe(fresh)
+    assert not proof.referrals(bytes(16))
+    assert proof.evidence()["ok"]
+    evidence = proof.renewal_evidence()
+    assert evidence["ok"] and evidence["distinctPortReporters"] == 2
+    assert evidence["verifiedReplies"] == evidence["distinctTesters"] == 2
+    assert evidence["maximumGapSeconds"] == 3600 and evidence["lastReplyAgeSeconds"] == 0
+
+
+def test_unusable_tester_turns_over_and_pool_exhaustion_is_explicit(publication_pool):
+    start, now = publication_pool
+    proof = start(3600)
+    _arm_and_verify(proof)
+    now[0] += 3600
+    for peer in proof.renewals:
+        assert proof.referrals(bytes(16)) == (peer,)
+        peer._known_udp_ips.add(PEER.address)
+        peer._counts["priorUdpPackets"] += 1
+    assert not proof.referrals(bytes(16))
+    evidence = proof.renewal_evidence()
+    assert not evidence["ok"] and evidence["poolExhausted"]
+    assert evidence["verifiedReplies"] == 1 and evidence["biasedRequests"] == 0
+
+
+@pytest.mark.parametrize("fault", ["stale", "biased", "port", "duplicate"])
+def test_bad_or_replayed_probes_do_not_advance_renewal(publication_pool, fault):
+    start, now = publication_pool
+    proof = start(21600)
+    _arm_and_verify(proof)
+    now[0] += 3600
+    peer, = proof.referrals(bytes(16))
+    if fault == "stale":
+        now[0] += 120
+        assert proof.referrals(bytes(16)) == (proof.renewals[1],)
+    elif fault == "biased":
+        peer._known_udp_ips.add(PEER.address)
+    elif fault == "duplicate":
+        peer = proof.tester
+    _request_probe(peer, PEER.udp_port + (fault == "port"))
+    evidence = proof.renewal_evidence()
+    assert not evidence["ok"] and evidence["rejectedReplies"] == 1
+    assert evidence["verifiedReplies"] == evidence["distinctTesters"] == 1
+    assert evidence["biasedRequests"] == int(fault == "biased")
+
+
+def test_failed_send_does_not_count_as_a_verified_reply(publication_pool, monkeypatch):
+    start, now = publication_pool
+    proof = start(21600)
+    _arm_and_verify(proof)
+    now[0] += 3600
+    peer, = proof.referrals(bytes(16))
+
+    def fail(*args):
+        raise OSError("failed probe")
+
+    monkeypatch.setattr(subject.LocalKadPeer, "_send_keyed_probe", fail)
+    with pytest.raises(OSError, match="failed probe"):
+        _request_probe(peer)
+    assert proof.renewal_evidence()["verifiedReplies"] == 1
+    now[0] += 120
+    assert proof.referrals(bytes(16)) == (proof.renewals[1],)
+
+
+def test_seven_day_rotation_is_bounded_and_preserves_prior_udp_history(publication_pool):
+    start, now = publication_pool
+    proof = start(7 * 86400)
+    assert len(proof.renewals) == 9
+    _arm_and_verify(proof)
+    first, *rest = proof.renewals
+    for hour in range(168):
+        now[0] += 3600
+        peer, = proof.referrals(bytes(16))
+        assert peer is (first if hour == 0 else rest[(hour - 1) % len(rest)])
+        _request_probe(peer)
+        if hour == 0:
+            first._known_udp_ips.add(PEER.address)
+            first._counts["priorUdpPackets"] += 1
+    evidence = proof.renewal_evidence()
+    assert proof.evidence()["ok"] and evidence["ok"]
+    assert evidence["verifiedReplies"] == 169 and evidence["distinctTesters"] == 10
+    assert first.evidence()["priorUdpPackets"] == first.evidence()["keyedUdpProbeReplies"] == 1
+
+
 def test_independent_replies_require_exact_seed_route_publisher_hash_and_size():
     key = _reply(KEYWORD)
     packed = b"\xe5\x3b" + zlib.compress(key[2:])
@@ -198,7 +367,7 @@ def test_controlled_lan_observation_is_disabled_by_default_and_rejects_invalid_l
         seconds=0, seed=720, root=tmp_path, target_db=tmp_path / "target", seed_db=tmp_path / "seed",
         address=PEER.address, seed_ip=PEER.seed_ip, reader_ip=PEER.reader_ip,
         target_spec=None, seed_spec=None, launched=0, report=report,
-        fetch_diagnostics=None, checkpoint=None,
+        fetch_status=None, checkpoint=None,
     )
     assert not report and not list(tmp_path.iterdir())
     for seconds, seed in ((299, 720), (-1, 720), (300, -1), (300, 2**32), (604801, 1)):
@@ -262,7 +431,9 @@ def _metrics(value):
     coverage.update(capacityLimited=True, indexComplete=False, countsTruncated=False, limitingFactor="host",
                     attemptedKeywordFiles=value * 2, acknowledgedKeywordFiles=value,
                     lookupDatagrams=value * 2, storeDatagrams=value)
-    return {"coverage": coverage, "sourceAckedContactsTotal": value,
+    return {"running": True, "bootstrapped": True, "gateAllowed": True, "phase": "publishing",
+            "gateBlockReason": "", "updatedAt": value, "inspectedCount": 20, "inFlightCount": 1,
+            "coverage": coverage, "sourceAckedContactsTotal": value,
             "keywordAckedContactsTotal": 0, "notesAckedContactsTotal": 0}
 
 
@@ -279,6 +450,73 @@ def test_invalid_metrics_and_regressing_counters_are_rejected():
     rows = [subject._snapshot(_metrics(10), 0), subject._snapshot(_metrics(9), 1)]
     with pytest.raises(ValueError, match="regressed"):
         subject._summarize({"samples": rows, "queries": []})
+
+
+@pytest.mark.parametrize("key,value", [
+    ("gateAllowed", 1), ("running", None), ("updatedAt", False), ("inspectedCount", -1),
+    ("phase", "unknown"), ("gateBlockReason", "untrusted diagnostic"),
+])
+def test_gate_snapshots_reject_unknown_fields(key, value):
+    with pytest.raises(ValueError, match="gate"):
+        subject._snapshot({**_metrics(1), key: value}, 0)
+
+
+def _status(metrics):
+    return {"runtimeDiagnostics": {"kadPublish": metrics}, "servers": {"ed2kIdState": "low"},
+            "kad": {"firewallState": "open"}}
+
+
+def _continuity_rows():
+    rows = []
+    for elapsed in (0, 60, 7560, 8100, 15120, 18000, 19000, 21500, 21600):
+        metrics = _metrics(elapsed)
+        metrics["coverage"].update(eligibleFiles=100_000, firstSourceDue=98_327)
+        rows.append(subject._status_sample(_status(metrics), 137 + elapsed))
+    return rows
+
+
+def test_low_id_publication_must_continue_after_proof_expiry_and_window_reset():
+    rows = _continuity_rows()
+    proof = {"ok": True, "verifiedReplies": 6, "distinctTesters": 6,
+             "maximumGapSeconds": 3601, "lastReplyAgeSeconds": 3580}
+    evidence = subject.publication_continuity(rows, proof)
+    assert evidence["ok"] and evidence["requiredReplies"] == 3
+    assert [check["afterSeconds"] for check in evidence["checks"]] == [0, 7560, 15120, 18000]
+    for field, invalid in (("ok", False), ("verifiedReplies", 1), ("distinctTesters", 1),
+                           ("maximumGapSeconds", 7560), ("lastReplyAgeSeconds", None), ("lastReplyAgeSeconds", 7560)):
+        assert not subject.publication_continuity(rows, {**proof, field: invalid})["ok"]
+    for field, invalid in (("ed2kIdState", "high"), ("firewallState", "unknown"), ("gateAllowed", False)):
+        assert not subject.publication_continuity([*rows[:-1], {**rows[-1], field: invalid}], proof)["ok"]
+    # A late lookup after hours of inactivity cannot cover a frozen interval.
+    stalled = [row.copy() for row in rows]
+    for row in stalled[2:5]:
+        row.update(storeDatagrams=7560, lookupDatagrams=15120)
+    stalled[4]["lookupDatagrams"] += 1
+    assert not subject.publication_continuity(stalled, proof)["ok"]
+    assert not subject.publication_continuity([{**row, "updatedAt": 1} for row in rows], proof)["ok"]
+    # An old index hit with a frozen publisher after startup must fail.
+    for row in rows[2:]:
+        row.update(storeDatagrams=3960, lookupDatagrams=6341)
+    assert not subject.publication_continuity(rows, proof)["ok"]
+    for row in rows[2:]:
+        row.update(phase="blocked", gateAllowed=False, gateBlockReason="firewalledWithoutBuddyOrUdp")
+    evidence = subject.publication_continuity(rows, proof)
+    assert not evidence["ok"] and not evidence["tailOpen"]
+    assert evidence["gateBlockReasons"] == ["firewalledWithoutBuddyOrUdp"]
+
+
+def test_continuity_allows_short_cold_start_and_settled_work_but_rejects_late_stall():
+    rows = _continuity_rows()
+    proof = {"ok": True, "verifiedReplies": 1, "distinctTesters": 1,
+             "maximumGapSeconds": 0, "lastReplyAgeSeconds": 60}
+    assert subject.publication_continuity(rows[:2], proof)["ok"]
+    proof.update(verifiedReplies=6, distinctTesters=6)
+    for row in rows[5:]:
+        row.update(storeDatagrams=18000, lookupDatagrams=36000)
+    assert not subject.publication_continuity(rows, proof)["ok"]
+    for row in rows[5:]:
+        row.update(firstSourceDue=0)
+    assert subject.publication_continuity(rows, proof)["ok"]
 
 
 def test_index_controls_cannot_prove_random_coverage_or_hide_truncated_counts():
@@ -337,7 +575,7 @@ def test_bounded_observer_preserves_pacing_and_requires_both_queries(
             seconds=seconds, seed=720, root=tmp_path, target_db=tmp_path / "target", seed_db=tmp_path / "seed",
             address=PEER.address, seed_ip=PEER.seed_ip, reader_ip=PEER.reader_ip,
             target_spec=PEER, seed_spec=SimpleNamespace(udp_port=PEER.seed_port),
-            launched=0, report=report, fetch_diagnostics=lambda: {"kadPublish": _metrics(int(now[0]))},
+            launched=0, report=report, fetch_status=lambda: _status(_metrics(int(now[0]))),
             checkpoint=lambda: checkpoints.append(now[0]),
         )
 

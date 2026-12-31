@@ -133,8 +133,16 @@ def test_browser_api_key_scripts_use_tab_scoped_storage() -> None:
     assert "localStorage" not in read_script
 
 
-@pytest.mark.parametrize("failure", [None, "automatic", "cancel", "body", "size", "hash", "duplicate", "cleanup", "body-cleanup",
-    "creation-200", "creation-id", "creation-hash", "redownload"])
+INVALID_FILE_LINK_RECEIPTS = (
+    "body", "body-cleanup", "creation-200", "creation-id", "creation-hash", "redownload",
+    "missing-category", "wrong-category", "creation-category", "creation-intent", "redownload-number",
+)
+
+
+@pytest.mark.parametrize("failure", [
+    None, "automatic", "cancel", "size", "hash", "duplicate", "cleanup", "persisted-category",
+    "delayed-prefill", "wrong-prefill", *INVALID_FILE_LINK_RECEIPTS,
+])
 def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_size(monkeypatch, failure):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -165,16 +173,25 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
 
         def post(self):
             body = {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped",
-                    "redownload": failure == "redownload"}
+                    "category": None, "redownload": failure == "redownload"}
+            if failure == "missing-category":
+                del body["category"]
+            if failure == "wrong-category":
+                body["category"] = "Unexpected"
+            if failure == "redownload-number":
+                body["redownload"] = 0
             if failure in {"body", "body-cleanup"}:
                 body = {"source": {"type": "ed2k-link"}, "intent": "stopped"}
             self.observer(SimpleNamespace(method="POST", url="http://127.0.0.1:1234/api/v1/downloads",
                                           post_data_json=body))
             items.append({"id": "8", "hash": "c" * 32 if failure == "hash" else file_hash,
-                          "sizeBytes": 2 if failure == "size" else 1, "intent": "stopped"})
+                          "sizeBytes": 2 if failure == "size" else 1, "intent": "stopped",
+                          "category": "Unexpected" if failure == "persisted-category" else None})
 
         def goto(self, url, **kwargs):
             self.value = parse_qs(urlparse(url).fragment)["ed2k"][0]
+            if self.authenticated and failure in {"delayed-prefill", "wrong-prefill"}:
+                self.value = ""  # The input remains mounted until hashchange updates the form.
             if failure == "automatic" or failure == "duplicate" and self.confirmed:
                 self.post()
 
@@ -202,7 +219,11 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
                     assert self.authenticated
                     self.confirmed = True
                     self.post()
-            return SimpleNamespace(wait_for=lambda **kwargs: None, input_value=lambda: self.value,
+            def wait_for(**kwargs):
+                if name == "Cancel links" and failure in {"delayed-prefill", "wrong-prefill"}:
+                    self.value = link if failure == "delayed-prefill" else "different"
+
+            return SimpleNamespace(wait_for=wait_for, input_value=lambda: self.value,
                                    fill=lambda value: None, check=lambda **kwargs: None, click=click)
 
         def wait_for_function(self, value, **kwargs):
@@ -217,7 +238,9 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
                                        request=SimpleNamespace(method="POST"),
                                        url="http://127.0.0.1:1234/api/v1/downloads",
                                        json=lambda: {"data": {"id": "0" if failure == "creation-id" else "8",
-                                           "hash": "c" * 32 if failure == "creation-hash" else file_hash, "sizeBytes": 1}})
+                                           "hash": "c" * 32 if failure == "creation-hash" else file_hash, "sizeBytes": 1,
+                                           "intent": "started" if failure == "creation-intent" else "stopped",
+                                           "category": "Unexpected" if failure == "creation-category" else None}})
             assert predicate(response)
             yield SimpleNamespace(value=response)
 
@@ -244,19 +267,24 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
     monkeypatch.setattr(rust_local_ed2k, "request_json", delete)
     kwargs = dict(base_url="http://127.0.0.1:1234", api_key="synthetic-private-key-not-for-receipts",
                   link=link, file_hash=file_hash, size_bytes=1, cleanup_evidence=cleanup, progress=progress)
-    if failure:
-        with pytest.raises(RuntimeError, match={"automatic": "before authentication", "cancel": "cancellation",
-            "body": "exact requested", "body-cleanup": "exact requested", "size": "not persisted", "hash": "not persisted",
-            "duplicate": "automatically changed",
-            "cleanup": "cleanup failed", "creation-200": "exact requested",
-            "creation-id": "exact requested", "creation-hash": "exact requested", "redownload": "exact requested"}[failure]):
+    if failure in INVALID_FILE_LINK_RECEIPTS:
+        with pytest.raises(RuntimeError, match="exact requested"):
             rust_webui_live_proof.file_link_confirmation(Page(), **kwargs)
-        assert progress["phase"] == {
-            "automatic": "sign-in", "cancel": "cancel", "body": "confirm", "body-cleanup": "confirm",
-            "size": "verify-persistence", "hash": "verify-persistence", "duplicate": "repeat-navigation",
-            "cleanup": "cleanup", "creation-200": "confirm", "creation-id": "confirm",
-            "creation-hash": "confirm", "redownload": "confirm",
+        assert progress["phase"] == "confirm"
+    elif failure not in {None, "delayed-prefill"}:
+        message, phase = {
+            "automatic": ("before authentication", "sign-in"),
+            "cancel": ("cancellation", "cancel"),
+            "size": ("not persisted", "verify-persistence"),
+            "hash": ("not persisted", "verify-persistence"),
+            "persisted-category": ("not persisted", "verify-persistence"),
+            "duplicate": ("automatically changed", "repeat-navigation"),
+            "cleanup": ("cleanup failed", "cleanup"),
+            "wrong-prefill": ("restore the requested link", "confirm"),
         }[failure]
+        with pytest.raises(RuntimeError, match=message):
+            rust_webui_live_proof.file_link_confirmation(Page(), **kwargs)
+        assert progress["phase"] == phase
     else:
         result = rust_webui_live_proof.file_link_confirmation(Page(), **kwargs)
         assert result["status"] == "passed" and result["downloadId"] == "8" and result["sizeBytes"] == 1
@@ -265,12 +293,12 @@ def test_file_link_confirmation_requires_real_request_shape_and_persisted_hash_s
             "signInPreserved", "cancelWithoutEnqueue", "explicitConfirmation", "repeatedNavigationWithoutEnqueue"})
         assert all(result[name] is True for name in FILE_LINK_BROWSER_REQUIRED_CHECKS)
         assert calls == ["Connect", "Cancel links", "Add links", "Cancel links"]
-    assert cleanup["status"] == ("failed" if failure in {"automatic", "cancel", "duplicate", "body", "cleanup", "body-cleanup",
-        "creation-200", "creation-id", "creation-hash", "redownload"} else "passed")
-    if failure in {"automatic", "cancel", "body", "body-cleanup", "creation-200", "creation-id", "creation-hash", "redownload"}:
+    unreceipted = failure in {"automatic", "cancel", *INVALID_FILE_LINK_RECEIPTS}
+    cleanup_failed = unreceipted or failure in {"duplicate", "cleanup"}
+    assert cleanup["status"] == ("failed" if cleanup_failed else "passed")
+    if unreceipted:
         assert removals == [], "an unreceipted enqueue must not grant deletion authority"
-    if failure not in {"automatic", "cancel", "duplicate", "body", "cleanup", "body-cleanup",
-            "creation-200", "creation-id", "creation-hash", "redownload"}:
+    if not cleanup_failed:
         assert items == baseline
 
 
