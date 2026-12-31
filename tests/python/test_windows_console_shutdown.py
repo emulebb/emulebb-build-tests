@@ -261,7 +261,7 @@ def test_close_rejects_an_unrelated_graceful_request():
         controls._close_outcome(smoke, None, {})
 
 
-@pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", None])
+@pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", "settling", None])
 def test_surviving_parent_requires_independent_exit_and_close_evidence(tmp_path, monkeypatch, fault):
     (tmp_path / "ready.json").write_text("[42, 123, 20017]", encoding="ascii")
     closed = []
@@ -270,19 +270,30 @@ def test_surviving_parent_requires_independent_exit_and_close_evidence(tmp_path,
     process = SimpleNamespace(GetProcessId=lambda h: 42, GetExitCodeProcess=lambda h: 17)
     event = SimpleNamespace(WAIT_TIMEOUT=258, WAIT_OBJECT_0=0,
                             WaitForSingleObject=lambda h, ms: 258 if not ms or fault == "late" else 0)
+    counts = iter([1, 0] if fault == "settling" else [int(fault == "orphan")] * 2)
     job = SimpleNamespace(JobObjectBasicAccountingInformation=1, IsProcessInJob=lambda *args: fault != "foreign",
-                          QueryInformationJobObject=lambda *args: {"ActiveProcesses": int(fault == "orphan")})
+                          QueryInformationJobObject=lambda *args: {"ActiveProcesses": next(counts)})
+
+    def poll(probe, *, timeout_seconds, **kwargs):
+        assert timeout_seconds > 0
+        for _ in range(2):
+            if (value := probe()) is not None:
+                return value
+        raise controls.WaitDeadlineExceeded("still occupied")
+
+    monkeypatch.setattr(controls, "wait_for", poll)
     for name, module in dict(api=api, process=process, event=event, job=job,
                              con=SimpleNamespace(DUPLICATE_SAME_ACCESS=2)).items():
         monkeypatch.setitem(sys.modules, "win32" + name, module)
     worker = SimpleNamespace(_handle=22, poll=lambda: None, wait=lambda timeout: 9,
                              stdout=io.BytesIO(b"" if fault == "missing" else b"CTRL_CLOSE_EVENT"))
     result = {}
-    if fault:
+    if fault not in (None, "settling"):
         with pytest.raises(controls.ConsoleFailure):
             controls._observe_close(worker, object(), tmp_path, result, 30)
     else:
         assert controls._observe_close(worker, object(), tmp_path, result, 30) == 20017
         assert result["exitCode"] == 17 and result["workerExitCode"] == 9
+        assert result["jobEmpty"] and result["closeObserved"]
     assert (tmp_path / "armed").exists() == (fault != "foreign")
     assert closed == [True]

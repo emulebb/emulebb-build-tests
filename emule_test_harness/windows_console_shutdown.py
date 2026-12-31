@@ -21,7 +21,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from emule_test_harness.rust_client import RUST_PROFILE_SETTINGS_FILE, stop_process_tree
-from emule_test_harness.rust_local_ed2k import file_sha256, wait_for
+from emule_test_harness.rust_local_ed2k import WaitDeadlineExceeded, file_sha256, wait_for
 from emule_test_harness.rust_rest_contract import settings_patch
 from emule_test_harness.script_modules import load_script_module
 
@@ -340,16 +340,28 @@ def _observe_close(worker, job, output, result, timeout):
         if win32event.WaitForSingleObject(child, timeout * 1000) != win32event.WAIT_OBJECT_0:
             raise ConsoleFailure("Console daemon missed its exit deadline")
         elapsed = time.monotonic() - started
-        result.update(exitCode=win32process.GetExitCodeProcess(child), elapsedMs=round(elapsed * 1000))
+        result.update(exitCode=win32process.GetExitCodeProcess(child) & 0xFFFFFFFF, elapsedMs=round(elapsed * 1000))
         if elapsed > timeout:
             raise ConsoleFailure("Late console daemon exit")
     finally:
         child.Close()
     result["workerExitCode"] = worker.wait(timeout=10)
-    result["jobEmpty"] = not win32job.QueryInformationJobObject(
-        job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]
-    result["closeObserved"] = result["jobEmpty"] and worker.stdout.read() == b"CTRL_CLOSE_EVENT"
-    if not result["closeObserved"] or not result["jobEmpty"]:
+    # The process handles can signal before job accounting catches up. Keep
+    # the original close deadline and never read a pipe still held by a child.
+    def empty():
+        accounting = win32job.QueryInformationJobObject(job, win32job.JobObjectBasicAccountingInformation)
+        result["remainingProcesses"] = accounting["ActiveProcesses"]
+        return True if not accounting["ActiveProcesses"] else None
+
+    result.update(jobEmpty=False, closeObserved=False)
+    try:
+        result["jobEmpty"] = wait_for(empty, timeout_seconds=timeout - (time.monotonic() - started),
+                                      interval_seconds=0.05, description="private job retirement",
+                                      retry_exceptions=())
+    except WaitDeadlineExceeded as error:
+        raise ConsoleFailure("Private console job did not drain before the close deadline") from error
+    result["closeObserved"] = worker.stdout.read() == b"CTRL_CLOSE_EVENT"
+    if not result["closeObserved"]:
         raise ConsoleFailure("Expected a witnessed console close and an empty job")
     return port
 
