@@ -58,6 +58,8 @@ FREEBSD_RETURN_BYTES = 128 * 1024**2
 FREEBSD_RETURN_SERIAL = "emulebb-pkg-return"
 FREEBSD_PROFILE_SERIAL = "emulebb-profile"
 LOCAL_SINGLE_TRANSFER_TARGETS = {"ppc64le", "i686", "armv7", "riscv64"}
+# WHY: The full signed userspace needs room for both the reserved initrd and the unpacked tmpfs.
+PPC64LE_KERNEL_MEMORY_MIB = 2048
 PPC64LE_BASE_NAME = "debian-13-generic-ppc64el-20261130-2678.qcow2"
 PPC64LE_BASE_URL = f"https://cloud.debian.org/images/cloud/trixie/20261130-2678/{PPC64LE_BASE_NAME}"
 PPC64LE_BASE_SIZE = 397344768
@@ -436,6 +438,7 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, con
                   *, freebsd_accelerator: str = "kvm", armv7_admission: bool = False) -> list[str]:
     guest = GUESTS[target]
     kernel_boot = guest.boot == "kernel" or (target in {"i686", "ppc64le"} and "kernel" in pins)
+    memory = PPC64LE_KERNEL_MEMORY_MIB if target == "ppc64le" and kernel_boot else guest.memory
     machine, cpu, cpus = guest.machine, guest.cpu, "2"
     accelerator = {"armv7": "tcg"}.get(target, "tcg,thread=multi")
     if target in FREEBSD_NATIVE_TARGETS:
@@ -450,7 +453,7 @@ def _qemu_command(target: str, pins: dict[str, Input], overlay: Path | None, con
         accelerator = "tcg,thread=single"
     command = [
         str(pins["qemu"].path), "-machine", machine, "-accel", accelerator,
-        "-smp", cpus, "-m", str(guest.memory),
+        "-smp", cpus, "-m", str(memory),
         "-display", "none", "-vga", "none", "-monitor", "none", "-serial", f"file:{console}", "-no-reboot",
     ]
     if cpu:
@@ -888,6 +891,12 @@ def _run_once(
     clean_local_failure = ((armv7_admission or diagnostic or getattr(args, "local_single_transfer_receipt", None)) and host_clean
                            and evidence_error is None and evidence["shutdownMarker"]
                            and type(evidence["guestExit"]) is int and evidence["guestExit"] > 0)
+    initramfs_write_error = (
+        args.target == "ppc64le" and "initrd" in pins and host_clean and evidence_error is None
+        and report is None and evidence["guestExit"] is None and not evidence["shutdownMarker"]
+        and b"EMULEBB_PPC64LE_" not in raw and b"Run /guest-proof as init process" not in raw
+        and re.search(rb"^\[ *[0-9]+\.[0-9]+\] Initramfs unpacking failed: write error\r?$", raw, re.M) is not None
+    )
     early_boot_panic = (args.target == "s390x" and not backing and host_clean and evidence_error is None
                         and report is None and evidence["guestExit"] is None and not evidence["shutdownMarker"]
                         and _s390x_early_boot_panic(raw))
@@ -899,9 +908,12 @@ def _run_once(
         "baseUnchanged": base_unchanged, "evidenceError": evidence_error, "publicationEligible": False,
         **({"exactQemuCustodyRecorded": custody is not None} if local_lease is not None and os.name == "nt" else {}),
         **({"cleanGuestFailure": True} if clean_local_failure else {}),
+        **({"earlyBootFailure": "ppc64le-initramfs-write-error"} if initramfs_write_error else {}),
         **({"earlyBootFailure": "s390x-udev-kernel-panic"} if early_boot_panic else {}),
         **({"qemuAccelerator": freebsd_accelerator} if native_media is not None else {}),
     })
+    if initramfs_write_error:
+        raise RuntimeError("ppc64le kernel reported an initramfs write error before /guest-proof started")
     if early_boot_panic:
         raise _EarlyS390xBootPanic("IBM Z guest halted during early udev boot")
     if clean_local_failure:

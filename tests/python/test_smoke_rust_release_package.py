@@ -23,6 +23,69 @@ from emule_test_harness.script_modules import load_script_module
 smoke = load_script_module("smoke_rust_release_package", "smoke-rust-release-package.py")
 
 
+@pytest.mark.parametrize(("arch", "cpus", "timeout"), [("arm64", 1, 20), ("arm64", 2, 3), ("x64", 1, 3)])
+def test_freebsd_guest_scopes_portable_http_budget_to_emulated_arm(monkeypatch, tmp_path, arch, cpus, timeout):
+    guest = load_script_module("freebsd_package_guest", "freebsd-arm64-native-guest.py")
+    monkeypatch.setattr(guest.os, "cpu_count", lambda: cpus)
+    inputs = {"version": "0.1.2", "channel": "stable", "sourceSha": "a" * 40}
+    seen = []
+
+    def run(*args, **kwargs):
+        seen.append((smoke.HTTP_TIMEOUT_SECONDS.get(), smoke.USE_PACKAGE_PEER_TIMEOUT.get()))
+        assert kwargs["expected_identity"]["platform"] == arch
+        assert not kwargs.get("local_single_transfer")
+        return {"status": "passed"}
+
+    result = guest._smoke({**vars(smoke), "_smoke_binary": run}, tmp_path, tmp_path, arch, inputs)
+    assert seen == [(timeout, False)]
+    assert result == {"status": "passed", "httpSocketTimeoutSeconds": timeout}
+    assert smoke.HTTP_TIMEOUT_SECONDS.get() == 3
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("timeout", "socket-timeout"), ("idle", "idle"), ("status", "http-status"),
+    ("failed", "job-failed"), ("shutdown", "source-shutdown"),
+])
+def test_freebsd_guest_projects_failure_and_never_retries_or_promotes_it(monkeypatch, tmp_path, capsys, kind, expected):
+    from emule_test_harness.portable_guest_receipt import read_serial_evidence
+
+    guest = load_script_module("freebsd_package_guest", "freebsd-arm64-native-guest.py")
+    monkeypatch.setattr(guest.os, "cpu_count", lambda: 1)
+    inputs = {"version": "0.1.2", "channel": "stable", "sourceSha": "a" * 40}
+    error = {
+        "timeout": TimeoutError("private endpoint"),
+        "idle": smoke.WaitDeadlineExceeded("private profile"),
+        "status": smoke.RustRestFailure("private", status=503, detail="private"),
+    }.get(kind, RuntimeError("private"))
+    error.package_smoke_diagnostics = {
+        "phase": "parallel-source-shutdown" if kind == "shutdown" else "parallel-transfer-completion",
+        "lastRead": {"path": "/downloads?view=all&limit=100", "errorType": "private"},
+        "latestJobs": [{"state": "completed", "id": "private"}] * 12 + [{"state": "waiting"}] * 4,
+        "failedDownload": {"message": "private"} if kind == "failed" else None,
+        "appProbe": {"status": "responded", "detail": "private"},
+    }
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(smoke.HTTP_TIMEOUT_SECONDS.get())
+        raise error
+
+    with pytest.raises(type(error)) as failure:
+        guest._smoke({**vars(smoke), "_smoke_binary": run}, tmp_path, tmp_path, "arm64", inputs)
+    assert failure.value is error and calls == [20] and smoke.HTTP_TIMEOUT_SECONDS.get() == 3
+    marker = b"EMULEBB_FREEBSD_ARM64_RUNTIME_"
+    diagnostic = capsys.readouterr().err.encode("ascii")
+    assert b"private" not in diagnostic
+    raw = (marker + b"PROGRESS transfer\npackageLifecycle: 16/16 parallel jobs started\n"
+           + diagnostic + marker + b"STAGE transfer\n" + marker + b"EXIT_1\nAll buffers synced.\n")
+    proof = read_serial_evidence("freebsd-arm64-native", raw)
+    assert proof["guestTransferMilestone"] == "started-16" and proof["guestExit"] == 1
+    assert proof["guestTransferFailure"] == {
+        "reason": expected, "lastRead": "downloads", "completedJobs": 12, "appProbe": "responded",
+    }
+    assert proof["guestReport"] is None and proof["shutdownMarker"] is True
+
+
 @pytest.mark.parametrize("fault", [
     None, "writer-enabled", "configured", "initialized", "wrong-process", "missing-enabled",
     "not-boolean", "missing-support", "enabled-route", "accepted", "unauthorized", "bad-url",
@@ -2361,7 +2424,7 @@ def test_parallel_source_shutdown_preserves_first_failure_before_fallback(tmp_pa
 @pytest.mark.parametrize("outcome", ["complete", "timeout", "wrong-source-hash", "failed", "slow", "oscillating",
                                      "paced-batch"])
 def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
-    tmp_path, monkeypatch, outcome, transfer_clock,
+    tmp_path, monkeypatch, outcome, transfer_clock, capsys,
 ):
     from emule_test_harness import rust_shared_library_io
     count = 16 if outcome == "paced-batch" else 3
@@ -2509,6 +2572,11 @@ def test_parallel_captures_admission_peak_and_waits_until_every_job_is_complete(
         assert transfer_clock() == 180
         return
     result = smoke._parallel_download_jobs(tmp_path, **arguments)
+    milestones = [line for line in capsys.readouterr().err.splitlines() if line.startswith("packageLifecycle: parallel ")]
+    assert milestones == [
+        "packageLifecycle: parallel transfers completed", "packageLifecycle: parallel ownership verified",
+        "packageLifecycle: parallel deliveries verified", "packageLifecycle: parallel history verified",
+    ]
     assert observed == [None] * count + [arguments["leecher_pid"]]
     assert result["completionIdleTimeoutSeconds"] == 120.0
     if outcome == "paced-batch":

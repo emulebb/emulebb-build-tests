@@ -237,19 +237,91 @@ def test_modern_apk_keeps_its_peer_prerequisite(isolated, monkeypatch, universal
     spawn.assert_not_called()
 
 
+@pytest.mark.parametrize("api", [31, 32])
+@pytest.mark.parametrize("case", ["healthy", "transient", "recover", "stale", "missing", "ambiguous", "link-local", "invalid", "no-default"])
+def test_hosted_guest_network_precedes_install_and_never_retries_an_app(monkeypatch, api, case):
+    calls, clock = [], 0
+    radio = None
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def command(*args):
+        nonlocal radio
+        assert args[:3] == ("-s", "emulator-5554", "shell")
+        args = args[3:]
+        calls.append(args)
+        if args[0] == "getprop":
+            return str(api) if args[1] == "ro.build.version.sdk" else "1"
+        if args[0] == "id":
+            return "2000"
+        if args[0] == "am":
+            return "0"
+        if args[:2] == ("settings", "get"):
+            return "1" if args[-1] == "airplane_mode_on" and calls[-2][-1] == "enable" else "0"
+        if args[:2] == ("svc", "wifi"):
+            radio = args[2]
+        if args == ("ip", "-o", "-4", "address", "show"):
+            if case == "missing" or (case == "recover" and radio != "enable") or (radio == "disable" and case != "stale"):
+                return ""
+            address = "169.254.1.1" if case == "link-local" else (
+                "192.0.2.10" if case == "transient" and clock < 1.5 else "192.0.2.11")
+            if case == "invalid":
+                address = "999.0.2.1"
+            row = f"12: wlan0    inet {address}/24 scope global wlan0"
+            return row + ("\n13: eth0    inet 192.0.2.11/24 scope global eth0" if case == "ambiguous" else "")
+        if args == ("dumpsys", "connectivity"):
+            return "Active default network: " + ("none" if case in ("stale", "no-default") else "123")
+        return ""
+
+    monkeypatch.setattr(subject, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
+    if case in ("healthy", "transient", "recover"):
+        subject._prepare_hosted_apk_network(command, api)
+        assert clock == {"healthy": 2, "transient": 3.5, "recover": 12}[case]
+    else:
+        with pytest.raises(RuntimeError, match="lacks stable IPv4"):
+            subject._prepare_hosted_apk_network(command, api)
+    assert ("settings", "put", "global", "captive_portal_mode", "0") in calls
+    expected = [] if case in ("healthy", "transient") else ["disable"] if case == "stale" else ["disable", "enable"]
+    assert [args[2] for args in calls if args[:2] == ("svc", "wifi")] == expected
+    assert [args[2] for args in calls if args[:2] == ("svc", "data")] == (["disable"] if expected else [])
+    assert not any("root" in args or "install" in args for args in calls)
+    assert clock <= 113
+
+
+@pytest.mark.parametrize("api, change", [(30, None), (33, None), (31, "ro.kernel.qemu"), (32, "ro.debuggable"),
+                                          (31, "ro.build.version.sdk"), (32, "sys.boot_completed"),
+                                          (31, "id"), (32, "am"), (31, "pm")])
+def test_hosted_network_rejects_wrong_owner_before_any_mutation(api, change):
+    def command(*args):
+        assert args[:3] == ("-s", "emulator-5554", "shell")
+        tool, key = args[3:5]
+        if tool == "getprop":
+            return "0" if key == change else str(api) if key == "ro.build.version.sdk" else "1"
+        assert tool in {"id", "am", "pm"}
+        return "other" if tool == change else {"id": "2000", "am": "0", "pm": ""}[tool]
+
+    with pytest.raises(RuntimeError, match="fresh debuggable guest"):
+        subject._prepare_hosted_apk_network(command, api)
+
+
 @pytest.mark.parametrize("outcome", ["success", "guest-mismatch", "exit", "timeout", "capture", "adb-start",
                                     "cleanup", "late-capture", "transient-adb", "tls-success", "tls-failure", "tls-shell-binary",
                                     "tls-adb-failure", "apk-api28", "apk-api29", "apk-api30", "apk-wrong-api",
-                                    "apk-modern", "apk-legacy", "apk-hosted33", "apk-display-drift",
+                                    "apk-modern", "apk-legacy", "apk-hosted31", "apk-hosted32", "apk-network-error",
+                                    "apk-hosted33", "apk-display-drift",
                                     "apk-display-transient", "apk-display-error"])
 def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, outcome):
     arguments, _ = isolated
     apk_scope = None
+    network = Mock(side_effect=RuntimeError("Guest IPv4 unavailable") if outcome == "apk-network-error" else None)
+    monkeypatch.setattr(subject, "_prepare_hosted_apk_network", network)
     if outcome.startswith("apk-"):
         from emule_test_harness import android_apk_lifecycle, android_apk_peer, rust_webui_live_proof
 
         api = {"apk-api28": 28, "apk-api29": 29, "apk-api30": 30, "apk-wrong-api": 28,
-               "apk-hosted33": 33, "apk-display-drift": 33, "apk-display-transient": 36}.get(outcome, 37)
+               "apk-hosted31": 31, "apk-hosted32": 32, "apk-network-error": 31, "apk-hosted33": 33, "apk-display-drift": 33, "apk-display-transient": 36}.get(outcome, 37)
         older = api < 31
         arguments.update(api=api, page_size=4096 if api < 35 else 16384, universal_api28=outcome != "apk-legacy",
                          apk_source_sha="a" * 40, apk_manifest_sha256="b" * 64,
@@ -257,7 +329,7 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
         if not older:
             arguments.update(apk_peer_manifest_sha256="d" * 64, apk_rust_source=arguments["output_root"].parent)
         signed = {"buildIdentity": {"sourceRevision": "a" * 40}}
-        if api == 33 or older or outcome.startswith("apk-display-"):
+        if api in (31, 32, 33) or older or outcome.startswith("apk-display-"):
             signed["origin"] = "github-actions"
         peer = {"syntheticPeer": True}
         admit = Mock(return_value=signed)
@@ -348,7 +420,7 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     monkeypatch.setattr(subject.subprocess, "run", run)
     passed = outcome in {"success", "transient-adb", "tls-success", "tls-shell-binary",
                          "apk-api28", "apk-api29", "apk-api30", "apk-modern", "apk-legacy", "apk-hosted33",
-                         "apk-display-transient"}
+                         "apk-hosted31", "apk-hosted32", "apk-display-transient"}
     if passed:
         report = subject.probe_guest(**arguments)
         assert report == arguments["report_dir"] / "report.json"
@@ -361,6 +433,7 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     assert result["applicationQualification"] == (apk_scope if passed and apk_scope else "not-run")
     expected_phase = {"adb-start": "adb-start", "exit": "guest-boot", "timeout": "guest-boot",
                       "capture": "guest-boot", "guest-mismatch": "guest-validation", "apk-wrong-api": "guest-validation",
+                      "apk-network-error": "guest-validation",
                       "apk-display-drift": "apk-display-setup", "apk-display-error": "apk-display-setup",
                       "tls-failure": "tls-execution",
                       "tls-adb-failure": "tls-execution"}.get(outcome, "complete")
@@ -372,7 +445,12 @@ def test_lifecycle_retains_truthful_report_and_cleans_up(isolated, monkeypatch, 
     assert commands[-1][-1] == "kill-server"
     display_commands = [c[5:] for c in commands if "stay_on_while_plugged_in" in c]
     assert not any("screen_off_timeout" in c for c in commands)
-    if outcome == "apk-hosted33" or outcome.startswith("apk-display-"):
+    if outcome in ("apk-hosted31", "apk-hosted32", "apk-network-error"):
+        network.assert_called_once()
+        assert network.call_args.args[1] == api
+    else:
+        network.assert_not_called()
+    if outcome.startswith(("apk-hosted", "apk-display-")):
         assert "property" not in result
         assert result["guest"]["sdk"] == api
         assert sum(c[-1] == "/proc/self/auxv" for c in commands) == 1

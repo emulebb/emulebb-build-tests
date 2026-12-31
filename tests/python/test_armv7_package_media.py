@@ -16,6 +16,31 @@ VERSION = "0.1.1-nightly.20261218.g22222222"
 WORKFLOW = {"repository": "emulebb/emulebb-build", "runId": "42", "runAttempt": "2", "workflowSha": "4" * 40}
 
 
+def test_ppc64le_full_image_checks_extraction_budget_before_sealing(monkeypatch, tmp_path, capsys):
+    # The old 1 GiB guest booted storage, then failed to unpack the full 317600 KiB initial filesystem.
+    image = media.InitramfsFootprint(archive_bytes=325_223_992, payload_pages=82_000, members=7_500)
+    monkeypatch.setattr(media, "_assemble", lambda *args, **kwargs: image)
+    output = tmp_path / "package.cpio"
+    pins = {"mode": "full-smoke", "target": "ppc64le"}
+    assert "armv7_boot_init.py" in media._assemble_package_capsule(output, [], {}, pins, {})
+    log = capsys.readouterr().out
+    assert "guestMiB=2048" in log and "archiveBytes=325223992" in log and "payloadPages=82000" in log
+    monkeypatch.setattr(media, "PPC64LE_KERNEL_MEMORY_MIB", 1024)
+    with pytest.raises(ValueError, match="PPC64LE initramfs.*guestMiB=1024"):
+        media._assemble_package_capsule(output, [], {}, pins, {})
+    assert media._assemble_package_capsule(output, [], {}, {**pins, "target": "i686"}, {})
+
+
+def test_ppc64le_extraction_accounts_for_archive_rounding_and_root_inode():
+    # 256 MiB minus 128 MiB kernel allowance and 32 MiB archive. Half remains for tmpfs,
+    # including 32 MiB of spare space. The root itself consumes an inode.
+    full = media.InitramfsFootprint(archive_bytes=32 << 20, payload_pages=4096, members=12_287)
+    media._check_ppc64le_capacity(full, 256)
+    for size, pages, members in ((32 << 20, 4097, 1), ((32 << 20) + 1, 4096, 1), (32 << 20, 1, 12_288)):
+        with pytest.raises(ValueError, match="PPC64LE initramfs"):
+            media._check_ppc64le_capacity(media.InitramfsFootprint(size, pages, members), 256)
+
+
 def _pin(path, raw):
     path.write_bytes(raw)
     return media.Input(path, hashlib.sha256(raw).hexdigest())

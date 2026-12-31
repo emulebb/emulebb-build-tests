@@ -1,5 +1,6 @@
 import argparse
 import base64
+from contextlib import nullcontext
 import gzip
 import hashlib
 from io import BytesIO
@@ -36,6 +37,21 @@ def test_replay_uses_machine_specific_devices_and_offline_network(target, argume
     assert "-no-reboot" in command
     assert command[command.index("-display") + 1] == "none"
     assert command[command.index("-vga") + 1] == "none"
+
+
+@pytest.mark.parametrize(("target", "kernel_boot", "memory"), [
+    ("ppc64le", True, 2048),
+    ("ppc64le", False, 1024),
+    ("i686", True, 1536),
+    ("armv7", True, 1024),
+])
+def test_replay_memory_depends_on_target_and_boot_media(tmp_path, target, kernel_boot, memory):
+    media = {"kernel", "initrd", "firmware"} if kernel_boot else {"iso"}
+    pins = {key: replay.Input(tmp_path / key, "0" * 64) for key in media | {"qemu"}}
+    command = replay._qemu_command(target, pins, tmp_path / "overlay", tmp_path / "log")
+    assert command.count("-m") == 1
+    assert command[command.index("-m") + 1] == str(memory)
+    assert ("-initrd" in command) == kernel_boot
 
 
 def test_compose_attaches_two_read_only_discs_with_restricted_uefi_boot(tmp_path):
@@ -770,6 +786,42 @@ def test_ibm_z_guest_delegates_complete_smoke_and_exports_its_result(tmp_path, m
     else:
         guest.main()
     guest.emit_report.assert_called_once_with(report)
+
+
+@pytest.mark.parametrize("case", ["write-error", "started", "other-error", "cold-check"])
+def test_ppc64le_initramfs_write_error_is_diagnostic_only(monkeypatch, tmp_path, case):
+    args = argparse.Namespace(target="ppc64le", preflight=False, work_dir=tmp_path / "overlay",
+                              output_dir=tmp_path / "runtime", source="1" * 40, harness="2" * 40,
+                              package="a" * 64, manifest="b" * 64)
+    pins = {name: _pin(tmp_path / name, name.encode())
+            for name in ("qemu", "qemu_img", "base", "kernel", "initrd", "firmware")}
+    serial = b"[    2.187754] Initramfs unpacking failed: write error\r\n"
+    if case == "started":
+        serial += b"[    3.000000] Run /guest-proof as init process\r\n"
+    if case == "other-error":
+        serial = serial.replace(b"write error", b"invalid magic")
+    cold = {"commandExit": 0, "check-errors": int(case == "cold-check")}
+    monkeypatch.setattr(replay, "_checked_chain", lambda *_args: {})
+    monkeypatch.setattr(replay, "_require_idle_windows_qemu", lambda: None)
+    monkeypatch.setattr(replay, "_cold_check", lambda *_args: cold)
+    monkeypatch.setattr(replay.subprocess, "run", Mock())
+
+    def launch(*_args, **_kwargs):
+        (args.output_dir / "guest-console.log").write_bytes(serial)
+        return nullcontext(SimpleNamespace(pid=1234, returncode=0, poll=lambda: 0))
+
+    process = Mock(side_effect=launch)
+    monkeypatch.setattr(replay.subprocess, "Popen", process)
+    expected = "initramfs write error" if case == "write-error" else "guest shutdown and cold overlay checks"
+    with pytest.raises(RuntimeError, match=expected):
+        replay._run(args, pins, [])
+    process.assert_called_once()
+    outcome = json.loads((args.output_dir / "runtime-exit.json").read_bytes())
+    assert outcome["coldChecks"] == [cold] and outcome["baseUnchanged"] is True
+    assert outcome["serialSha256"] == hashlib.sha256(serial).hexdigest()
+    assert outcome["guestExit"] is None and outcome["shutdownMarker"] is False
+    assert outcome.get("earlyBootFailure") == ("ppc64le-initramfs-write-error" if case == "write-error" else None)
+    assert not (args.output_dir / "package-smoke.json").exists()
 
 
 _EARLY_S390X_PANIC = (
