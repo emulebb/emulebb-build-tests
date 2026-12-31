@@ -9,6 +9,46 @@ import pytest
 from emule_test_harness import ed2k_wire
 
 
+@pytest.mark.parametrize("version", [0x00012000, 0x03060080])
+def test_browse_requester_uses_hello_identity_port_and_single_software_version(version):
+    tag = (ed2k_wire.CT_EMULE_VERSION, version)
+    hello = ed2k_wire.peer_hello_payload(b"h" * 16, 0, 4662, (tag,))
+    assert ed2k_wire.decode_browse_requester(hello) == (b"h" * 16, 4662, version)
+    for bad in (hello[1:], hello[:-1], ed2k_wire.peer_hello_payload(b"h" * 16, 0, 4662),
+                ed2k_wire.peer_hello_payload(b"h" * 16, 0, 4662, (tag, tag))):
+        with pytest.raises(ed2k_wire.Ed2kWireError):
+            ed2k_wire.decode_browse_requester(bad)
+
+
+def test_browse_directory_decoders_bound_labels_and_retain_selected_wire_types():
+    label = b"\x0b\0Shared 0001"
+    labels = struct.pack("<I", 1) + label
+    assert ed2k_wire.decode_browse_directories(labels) == {b"Shared 0001"}
+    assert ed2k_wire.decode_browse_directory_request(label + b"extra") == b"Shared 0001"
+    with pytest.raises(ed2k_wire.Ed2kWireError):
+        ed2k_wire.decode_browse_directory_request(label[:-1])
+    for bad in (labels[:-1], labels + b"x", struct.pack("<I", 2) + label * 2, struct.pack("<IH", 1, 0)):
+        with pytest.raises(ed2k_wire.Ed2kWireError):
+            ed2k_wire.decode_browse_directories(bad)
+    selected = b"m" * 16
+    tags = b"\x91\x01A\x89\x02\xfe\x89\xf7\xcc\x11\x06\0ArtistA"
+    header = selected + bytes(6)
+    short = header + struct.pack("<I", 4) + tags
+    filler = ed2k_wire.encode_offer_file(file_hash=b"b" * 16, name="sibling.bin", size=42)[4:]
+    payload = label + struct.pack("<I", 512) + filler * 511 + short
+    assert len(payload) > 4096
+    assert ed2k_wire.decode_browse_directory_reply(payload, controls={selected}) == (
+        b"Shared 0001", 512, {selected: {
+            1: (0x91, "A"), 2: (0x89, 254), 0xF7: (0x89, 204), "Artist": (0x11, "A"),
+        }},
+    )
+    for bad in (payload[:-1], payload + b"x", label + struct.pack("<I", 513) + filler * 513,
+                label + struct.pack("<I", 2) + short * 2,
+                label + struct.pack("<I", 1) + header + struct.pack("<I", 5) + tags + b"\x89\xf7\xcc"):
+        with pytest.raises(ed2k_wire.Ed2kWireError):
+            ed2k_wire.decode_browse_directory_reply(bad, controls={selected})
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("requested_hash", [b"f" * 16, b"x" * 16])
 def test_solicited_sx2_fixture_matches_the_original_file_and_server(requested_hash: bytes) -> None:

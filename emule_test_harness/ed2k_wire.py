@@ -26,6 +26,10 @@ OP_SETREQFILEID = 0x4F
 OP_FILESTATUS = 0x50
 OP_REQUESTFILENAME = 0x58
 OP_REQFILENAMEANSWER = 0x59
+OP_ASKSHAREDDIRS = 0x5D
+OP_ASKSHAREDFILESDIR = 0x5E
+OP_ASKSHAREDDIRSANS = 0x5F
+OP_ASKSHAREDFILESDIRANS = 0x60
 OP_OFFERFILES = 0x15
 OP_SEARCHREQUEST = 0x16
 OP_GETSOURCES = 0x19
@@ -54,12 +58,14 @@ CT_NAME = 0x01
 CT_SERVER_FLAGS = 0x20
 CT_EMULE_MISCOPTIONS2 = 0xFE
 CT_EMULE_UDPPORTS = 0xF9
+CT_EMULE_VERSION = 0xFB
 FT_FILENAME = 0x01
 FT_FILESIZE = 0x02
 FT_FILETYPE = 0x03
 FT_SOURCES = 0x15
 FT_COMPLETE_SOURCES = 0x30
 FT_FILESIZE_HI = 0x3A
+FT_FILERATING = 0xF7
 ST_SERVERNAME = 0x01
 ST_DESCRIPTION = 0x0B
 ST_DYNIP = 0x85
@@ -1038,6 +1044,71 @@ def decode_tag_sequence(payload: bytes, count: int) -> list[tuple[int | str, Any
     if reader.remaining:
         raise Ed2kWireError("Tag vector has trailing bytes")
     return tags
+
+
+def decode_browse_requester(payload: bytes) -> tuple[bytes, int, int]:
+    """Read the user hash, advertised TCP port and software version from a native HELLO."""
+    if len(payload) < 33 or payload[0] != 16:
+        raise Ed2kWireError("Expected a complete peer HELLO with a 16-byte hash")
+    port, count = struct.unpack_from("<HI", payload, 21)
+    versions = [value for tag, value, _ in decode_tag_sequence(payload[27:-6], count) if tag == CT_EMULE_VERSION]
+    if len(versions) != 1 or type(versions[0]) is not int or not 0 < versions[0] <= 0xFFFF_FFFF:
+        raise Ed2kWireError("Expected one native peer software version")
+    return payload[1:17], port, versions[0]
+
+
+def decode_browse_directories(payload: bytes) -> set[bytes]:
+    """Decode the exact labels announced by the Rust peer, including any incomplete directory."""
+    reader = _Reader(payload)
+    count = reader.u32()
+    if not 1 <= count <= 8192:
+        raise Ed2kWireError("Unexpected Rust browse directory count")
+    labels = {reader.take(reader.u16()) for _ in range(count)}
+    if reader.remaining or b"" in labels or len(labels) != count:
+        raise Ed2kWireError("Duplicate, empty or malformed browse directory label")
+    return labels
+
+
+def decode_browse_directory_request(payload: bytes) -> bytes:
+    """Like Rust's split_browse_directory, compare just the declared label, allowing trailing bytes."""
+    reader = _Reader(payload)
+    return reader.take(reader.u16())
+
+
+def decode_browse_directory_reply(
+    payload: bytes, *, controls: set[bytes],
+) -> tuple[bytes, int, dict[bytes, dict[int | str, tuple[int, Any]]]]:
+    """Check one bounded Rust directory and retain wire tag types only for the selected files."""
+    reader = _Reader(payload)
+    label = reader.take(reader.u16())
+    count = reader.u32()
+    # Rust currently groups complete offers in sets of at most 512.
+    # The dedicated incomplete label is empty in a completed reverse transfer.
+    if not label or count > 512:
+        raise Ed2kWireError("Unexpected Rust browse directory or file count")
+    matches = {}
+    for _ in range(count):
+        digest = reader.take(16)
+        reader.take(6)  # Advertised source ID and TCP port.
+        tag_count = reader.u32()
+        if not 2 <= tag_count <= 255:
+            raise Ed2kWireError("Invalid Rust browse offer tag count")
+        if digest not in controls:
+            for _ in range(tag_count):
+                _decode_tag(reader)
+            continue
+        if digest in matches:
+            raise Ed2kWireError("Duplicate reverse browse control")
+        tags = matches[digest] = {}
+        for _ in range(tag_count):
+            start = reader.offset
+            name, value = _decode_tag(reader)
+            if name in tags:
+                raise Ed2kWireError("Duplicate reverse browse tag")
+            tags[name] = (payload[start], value)
+    if reader.remaining:
+        raise Ed2kWireError("Trailing bytes in the Rust directory response")
+    return label, count, matches
 
 
 def _server_file_rows(reader: _Reader) -> Iterable[tuple[bytes, int, int, dict[int | str, Any]]]:

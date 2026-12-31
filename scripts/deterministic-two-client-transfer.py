@@ -33,7 +33,7 @@ from emule_test_harness import amule_client  # noqa: E402
 from emule_test_harness import buddy_callback_diagnostic_evidence  # noqa: E402
 from emule_test_harness import buddy_callback_probe  # noqa: E402
 from emule_test_harness import converged_live_wire  # noqa: E402
-from emule_test_harness.diag_event_diff import ed2k_tcp_packet_views  # noqa: E402
+from emule_test_harness.diag_event_diff import ed2k_tcp_packet_view, ed2k_tcp_packet_views  # noqa: E402
 from emule_test_harness import direct_callback_diagnostic_evidence  # noqa: E402
 from emule_test_harness import direct_callback_probe  # noqa: E402
 from emule_test_harness import docker_ed2k_source_publisher  # noqa: E402
@@ -3181,7 +3181,7 @@ def wait_for_download_sources(base_url: str, api_key: str, *, download_id: str,
     return live_common.wait_for(resolve, timeout_seconds, 0.25, f"Rust download {download_id} source")
 
 
-def native_browse_silent_mp3() -> bytes:
+def native_browse_silent_mp3(*, reverse: bool = False) -> bytes:
     """Build tagged silence, with no media files or encoder dependencies."""
     # Both KnownFile.cpp (stock) and mediaprobe/tags.cpp (aMule) read
     # ID3v2.3 text. Use Latin-1, the v2.3 encoding for these ASCII fields.
@@ -3190,9 +3190,9 @@ def native_browse_silent_mp3() -> bytes:
         value = b"\0" + text.encode("ascii")
         frames.extend(tag + struct.pack(">I", len(value)) + b"\0\0" + value)
     size = bytes((len(frames) >> shift) & 127 for shift in (21, 14, 7, 0))
-    # 130 MPEG-1 Layer III frames at 48 kHz and 128 kbps. Zero side
-    # information and zero main data describe silence for 3.12 seconds.
-    return b"ID3\x03\0\0" + size + frames + (b"\xff\xfb\x94\x00" + bytes(380)) * 130
+    # MPEG-1 Layer III silence at 48 kHz and 128 kbps. One extra frame
+    # gives the reverse file a distinct hash while retaining three whole seconds.
+    return b"ID3\x03\0\0" + size + frames + (b"\xff\xfb\x94\x00" + bytes(380)) * (131 if reverse else 130)
 
 
 def configure_native_browse_metadata(
@@ -3556,12 +3556,15 @@ def verify_native_browse_catalog(fetch, first_page, expected, *, sparse_name: st
 
 def require_native_browse_transfer_progress(
     diagnostics: Path, *, process_id: int, peer: str | None, file_hash: str, upload: bool = False,
+    reverse: ReverseBrowseEvidence | None = None,
 ) -> dict[str, object]:
     """Require accepted transfer payload between directory requests and replies."""
     from datetime import datetime
 
     from emule_test_harness.diag_event_runs import load_diag_event_segment, select_latest_diag_run
 
+    if reverse is not None and (not upload or peer is not None or file_hash != reverse.fixture.anchor_hash):
+        raise ValueError("Reverse browse requires the listener's own anchor and negotiated peer")
     paths = select_latest_diag_run(diagnostics.glob("*.jsonl"), client="rust", process_id=process_id)
     flow = "listener" if upload else "native_download"
     request_outcome, reply_outcome = ("accepted", "send_succeeded") if upload else ("send_succeeded", "accepted")
@@ -3578,6 +3581,8 @@ def require_native_browse_transfer_progress(
                 raise RuntimeError(f"Native browse upload lost a request (requestWindowFull): "
                                    f"{body.get('requestedBytes')} bytes")
             if body.get("flow") != flow or (peer is not None and keys.get("peer") != peer):
+                continue
+            if reverse is not None and not reverse.observe(event, process_id):
                 continue
             operation, outcome = body.get("opcodeName"), body.get("outcome")
             if operation == "OP_ASKSHAREDDIRS" and outcome == request_outcome:
@@ -3597,6 +3602,7 @@ def require_native_browse_transfer_progress(
         "lastSequence": browse_end["seq"],
         "payloadBytesDuringBrowse": files_at_last_reply,
         "elapsedSeconds": (datetime.fromisoformat(browse_end["ts"]) - datetime.fromisoformat(browse_start["ts"])).total_seconds(),
+        **({"reverseMetadata": reverse.finish()} if reverse is not None else {}),
     }
 
 
@@ -3724,6 +3730,146 @@ class ReverseBrowseFixture:
     source_link: str
     canary: dict[str, object]
     expected_count: int | None
+    rated: dict[str, object] | None = None
+
+
+class ReverseBrowseEvidence:
+    """Join a native HELLO, requests, exact Rust offers and anchor progress on one listener connection."""
+
+    operations = {
+        "OP_HELLO": (ed2k_wire.OP_HELLO, "recv"),
+        "OP_ASKSHAREDDIRS": (ed2k_wire.OP_ASKSHAREDDIRS, "recv"),
+        "OP_ASKSHAREDDIRSANS": (ed2k_wire.OP_ASKSHAREDDIRSANS, "send"),
+        "OP_ASKSHAREDFILESDIR": (ed2k_wire.OP_ASKSHAREDFILESDIR, "recv"),
+        "OP_ASKSHAREDFILESDIRANS": (ed2k_wire.OP_ASKSHAREDFILESDIRANS, "send"),
+        "OP_SENDINGPART": (ed2k_wire.OP_SENDINGPART, "send"),
+    }
+
+    def __init__(self, fixture: ReverseBrowseFixture, *, identity: str, host: str, port: int, user_hash: bytes):
+        if (identity not in {"amule", "stock_emule"} or not fixture.rated or not fixture.expected_count
+                or len(user_hash) != 16):
+            raise ValueError("Reverse browse requires a native requester and the two catalog controls")
+        self.fixture, self.identity = fixture, identity
+        self.host, self.port, self.user_hash = host, port, user_hash
+        self.expected = {bytes.fromhex(row["hash"]): row for row in (fixture.canary, fixture.rated)}
+        self.hellos = {}
+        self.endpoint = None
+        self.labels = None
+        self.pending = {}
+        self.controls = {}
+        self.total = 0
+        self.replies = 0
+
+    def observe(self, event: dict, process_id: int) -> bool:
+        """Consume only packets needed by the existing single pass over Rust diagnostics."""
+        body, keys = event["body"], event["keys"]
+        peer = keys.get("peer", "")
+        operation = self.operations.get(body.get("opcodeName"))
+        if (not operation or event.get("family") != "ed2k_tcp" or event.get("event") != "packet"
+                or event.get("client") != "rust" or event.get("processId") != process_id
+                or peer.rpartition(":")[0] != self.host):
+            return False
+        opcode, direction = operation
+        if opcode != ed2k_wire.OP_HELLO and peer not in self.hellos:
+            if opcode == ed2k_wire.OP_ASKSHAREDDIRS:
+                raise RuntimeError("No native HELLO matching the reverse browse profile and port")
+            return False
+        # The 10 MiB anchor outlives the browse. Avoid decoding transfer payloads
+        # outside the interval in which directory replies can still advance.
+        if opcode == ed2k_wire.OP_SENDINGPART and (
+                peer != self.endpoint or keys.get("fileHash") != self.fixture.anchor_hash
+                or (self.replies and not self.pending and not self.labels)):
+            return False
+        packet = ed2k_tcp_packet_view(event)
+        if (packet is None or packet["protocol_marker"] != ed2k_wire.PROTO_EDONKEY
+                or packet["opcode"] != opcode or packet["direction"] != direction
+                or packet["outcome"] != ("accepted" if direction == "recv" else "send_succeeded")):
+            raise RuntimeError("Incomplete or mismatched native reverse browse packet")
+        payload = bytes.fromhex(packet["payload_hex"])
+        if ed2k_wire.encode_frame(opcode, payload).hex() != packet["clear_frame_hex"]:
+            raise RuntimeError("Native reverse browse packet differs from its clear frame")
+        if opcode == ed2k_wire.OP_HELLO:
+            if peer == self.endpoint:
+                raise RuntimeError("Native reverse browse connection changed during the transfer")
+            self.hellos.pop(peer, None)
+            digest, port, version = ed2k_wire.decode_browse_requester(payload)
+            if digest != self.user_hash or port != self.port:
+                return False
+            # Both selected native builds use compact numeric tags and integer duration.
+            if (version >> 24 != (3 if self.identity == "amule" else 0)
+                    or (version & 0x00FFFF80) < ((42 << 10) | (7 << 7))):
+                raise RuntimeError("Unexpected native reverse browse software or capabilities")
+            self.hellos[peer] = (event["seq"], version, packet["transport_mode"])
+            return False
+        if (packet["peer_hash"] != self.user_hash.hex()
+                or packet["transport_mode"] != self.hellos[peer][2]):
+            raise RuntimeError("Reverse browse peer identity or transport changed")
+        if opcode == ed2k_wire.OP_ASKSHAREDDIRS:
+            self.endpoint = peer
+        elif peer != self.endpoint:
+            return False
+        elif opcode == ed2k_wire.OP_ASKSHAREDDIRSANS:
+            if self.labels is not None:
+                raise RuntimeError("Duplicate Rust browse directory list")
+            self.labels = ed2k_wire.decode_browse_directories(payload)
+        elif opcode == ed2k_wire.OP_ASKSHAREDFILESDIR:
+            label = ed2k_wire.decode_browse_directory_request(payload)
+            if not self.labels or label not in self.labels:
+                raise RuntimeError("Unannounced or repeated native browse directory request")
+            self.labels.remove(label)
+            self.pending[label] = event["seq"]
+        elif opcode == ed2k_wire.OP_ASKSHAREDFILESDIRANS:
+            label, count, rows = ed2k_wire.decode_browse_directory_reply(payload, controls=set(self.expected))
+            request = self.pending.pop(label, None)
+            if request is None or request >= event["seq"]:
+                raise RuntimeError("Native browse directory reply has no matching request")
+            self.total += count
+            self.replies += 1
+            for digest, tags in rows.items():
+                self._control(digest, tags, label, request, event["seq"])
+        elif opcode == ed2k_wire.OP_SENDINGPART:
+            if len(payload) <= 24 or payload[:16].hex() != self.fixture.anchor_hash:
+                raise RuntimeError("Invalid native reverse browse anchor payload")
+            start, end = struct.unpack_from("<II", payload, 16)
+            if end - start != len(payload) - 24 or end > self.fixture.anchor_size:
+                raise RuntimeError("Invalid native reverse browse anchor range")
+        return True
+
+    def _control(self, digest: bytes, tags: dict, label: bytes, request: int, reply: int) -> None:
+        row = self.expected[digest]
+        role = "rated" if row is self.fixture.rated else "sparse"
+        expected = {ed2k_wire.FT_FILENAME: row["displayName"], ed2k_wire.FT_FILESIZE: row["sizeBytes"]}
+        media = {}
+        if role == "rated":
+            # Stock names the media fields. aMule uses numeric IDs. The
+            # verified local MP3 extractor deliberately leaves codec absent.
+            fields = (range(0xD0, 0xD5) if self.identity == "amule"
+                      else ("Artist", "Album", "Title", "length", "bitrate"))
+            values = ("Example Artist", "Example Album", "Example Title", 3, 128)
+            media = {ed2k_wire.FT_FILERATING: 4 * 51, **dict(zip(fields, values, strict=True))}
+            expected.update(media)
+        actual = {key: value for key, (_, value) in tags.items() if key != ed2k_wire.FT_FILETYPE}
+        if (role in self.controls or not re.fullmatch(rb"Shared [0-9]{4}", label) or actual != expected
+                or any(type(actual[k]) is not type(v) for k, v in expected.items())
+                or any(bool(raw & ed2k_wire.TAG_SHORT_NAME) != isinstance(k, int) for k, (raw, _) in tags.items())
+                or any(isinstance(v, int) and tags[k][0] & 0x7F != ed2k_wire.TAGTYPE_UINT8 for k, v in media.items())):
+            raise RuntimeError(f"Reverse browse {role} control has duplicate or mismatched native tags")
+        self.controls[role] = {
+            "fileHash": digest.hex(), "displayName": row["displayName"], "sizeBytes": row["sizeBytes"],
+            "directory": label.decode("ascii"), "requestSequence": request, "replySequence": reply,
+            "wireMetadata": {f"0x{k:02x}" if isinstance(k, int) else k: actual[k] for k in media},
+        }
+
+    def finish(self) -> dict:
+        import hashlib
+
+        if (self.pending or self.labels is None or self.labels - {b"!Incomplete Files"}
+                or self.total != self.fixture.expected_count or set(self.controls) != {"rated", "sparse"}):
+            raise RuntimeError("Native reverse browse did not return the complete catalog and both metadata controls")
+        sequence, version, transport = self.hellos[self.endpoint]
+        return {"identity": self.identity, "helloSequence": sequence, "versionTag": version, "transport": transport,
+                "peerIdentitySha256": hashlib.sha256(self.user_hash).hexdigest(), "peer": self.endpoint,
+                "total": self.total, "directoryReplies": self.replies, "controls": self.controls}
 
 
 def publish_reverse_browse_fixture(
@@ -3732,9 +3878,11 @@ def publish_reverse_browse_fixture(
 ) -> ReverseBrowseFixture:
     """Publish an anchor with a direct link and a separate unrequested canary."""
     from emule_test_harness.rust_rest_contract import iter_library_files
+    from emule_test_harness.scripted_actions import file_digests
 
     anchor = share / "RustBrowseAnchor.bin"
     canary = share / "Canary" / ("000000RustBrowseCanary.bin" if buckets else "RustBrowseCanary.bin")
+    media = canary.with_name("000001RustBrowseMedia.mp3")
     expected_count = None
     if buckets:
         count_route = "/api/v1/library/files?view=shared&limit=1&countTotal=true"
@@ -3748,10 +3896,12 @@ def publish_reverse_browse_fixture(
             catalog, bucket_count=buckets, files_per_bucket=NATIVE_BROWSE_FILES_PER_BUCKET,
             min_file_count=generated_count,
         )
-        # Reserve one generated entry for the canary, then add the transfer anchor.
+        # Replace two generated entries and keep the sparse UI canary first.
         canary.parent.mkdir(parents=True)
         first_bucket = catalog / "group_000_browse buckets" / "bucket_00000"
         (first_bucket / generator.make_browse_stress_file_name(0, 0)).rename(canary)
+        (first_bucket / generator.make_browse_stress_file_name(0, 2)).rename(media)
+        media.write_bytes(native_browse_silent_mp3(reverse=True))
         if before:
             # Rust also shares the fresh file completed by the forward transfer.
             (first_bucket / generator.make_browse_stress_file_name(0, 1)).unlink()
@@ -3788,9 +3938,24 @@ def publish_reverse_browse_fixture(
         view="shared", root_id=root_id, search=canary.name,
     )
     expected = rust_local_ed2k.require_library_file(rows, canary.name)
+    rated = None
+    if buckets:
+        if (expected["sizeBytes"], expected["hash"]) != file_digests(canary)[:2]:
+            raise RuntimeError("Reverse browse canary differs from the local fixture")
+        size, digest, _ = file_digests(media)
+        route = f"/api/v1/library/files/{digest}"
+        # The shared-file edit contract requires the comment and rating together.
+        rust_local_ed2k.request_json(
+            base_url, "PATCH", route, api_key, {"comment": "", "rating": 4}, expected_status=204,
+        )
+        detail = rust_local_ed2k.request_json(base_url, "GET", route, api_key)
+        rated = {"displayName": media.name, "hash": digest, "sizeBytes": size}
+        if (any(detail.get(key) != value for key, value in rated.items()) or detail.get("rating") != 4
+                or detail.get("present") is not True or detail.get("sharingEnabled") is not True):
+            raise RuntimeError("Rust did not publish the exact rated reverse browse control")
     return ReverseBrowseFixture(
         anchor.name, str(anchor_row["hash"]), anchor_sha256, anchor.stat().st_size,
-        link, expected, expected_count,
+        link, expected, expected_count, rated,
     )
 
 
@@ -7605,6 +7770,10 @@ def main(argv: list[str] | None = None) -> int:
             report["checks"]["native_reverse_browse_transfer_progress"] = require_native_browse_transfer_progress(
                 rust_diagnostics_dir, process_id=client1_process.pid,
                 peer=None, file_hash=reverse_browse.anchor_hash, upload=True,
+                reverse=ReverseBrowseEvidence(
+                    reverse_browse, identity=args.client2_identity, host=p2p_address, port=ports["client2_tcp"],
+                    user_hash=native_network_user_hash(Path(client2["config_dir"]), args.client2_identity),
+                ),
             )
         if args.verify_native_large_file_status:
             from emule_test_harness import native_large_file_status
