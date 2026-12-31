@@ -36,6 +36,34 @@ def test_worker_is_the_only_console_client_and_retains_the_interpreter_environme
         assert os.path.samefile(prefix, sys.prefix)
 
 
+@pytest.mark.parametrize("owner", ["worker", "system", "thread", "foreign", "image", "lookalike", "visible"])
+def test_classic_window_requires_the_exact_worker_or_system_host(monkeypatch, tmp_path, owner):
+    worker = tmp_path / "python.exe"
+    system = tmp_path / "System32"
+    image = {"system": system / "conhost.exe", "image": tmp_path / "unrelated.exe",
+             "lookalike": tmp_path / "conhost.exe"}.get(owner, worker)
+    pid = os.getpid() + int(owner in {"foreign", "system", "lookalike"})
+    thread = 42 + int(owner == "thread")
+    closed = []
+    process = SimpleNamespace(GetWindowThreadProcessId=lambda _: (thread, pid),
+                              GetModuleFileNameEx=lambda *_: str(image))
+    api = SimpleNamespace(GetCurrentThreadId=lambda: 42, GetSystemDirectory=lambda: str(system),
+                          OpenProcess=lambda *args: SimpleNamespace(Close=lambda: closed.append(args[-1])))
+    gui = SimpleNamespace(GetAncestor=lambda h, _: h, IsWindowVisible=lambda _: owner == "visible",
+                          GetClassName=lambda _: "ConsoleWindowClass")
+    con = SimpleNamespace(GA_ROOTOWNER=3, PROCESS_QUERY_INFORMATION=1, PROCESS_VM_READ=2)
+    monkeypatch.setattr(sys, "_base_executable", str(worker), raising=False)
+    for name, module in dict(api=api, process=process, gui=gui, con=con,
+                             console=SimpleNamespace(GetConsoleWindow=lambda: 123)).items():
+        monkeypatch.setitem(sys.modules, "win32" + name, module)
+    if owner in {"system", "worker"}:
+        assert controls._classic_window() == (123, thread, pid)
+    else:
+        with pytest.raises(controls.ConsoleFailure):
+            controls._classic_window()
+    assert closed == ([] if owner == "visible" else [pid])
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
 def test_private_close_owns_an_independent_kill_on_close_job():
     import win32job

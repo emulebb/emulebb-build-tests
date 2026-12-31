@@ -269,7 +269,13 @@ def _classic_window():
     host = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
     try:
         image = Path(win32process.GetModuleFileNameEx(host, 0))
-        if image != Path(win32api.GetSystemDirectory()) / "conhost.exe":
+        # Windows 10 can report the creating client thread for its console.
+        # An interpreter path alone never establishes ownership.
+        if pid == os.getpid():
+            worker = Path(getattr(sys, "_base_executable", None) or sys.executable)
+            if thread != win32api.GetCurrentThreadId() or image != worker:
+                raise ConsoleFailure("Refusing a different console worker")
+        elif image != Path(win32api.GetSystemDirectory()) / "conhost.exe":
             raise ConsoleFailure("Refusing a non-system console host")
     finally:
         host.Close()
