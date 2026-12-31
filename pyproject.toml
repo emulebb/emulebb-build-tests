@@ -122,6 +122,8 @@ testpaths = [
 "emule_test_harness/ed2k_wire.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_ed2k_file_observer.py",
+    "test_ed2k_server_state_campaign.py",
+    "test_legacy_offer_evidence.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_crypt.py",
     "test_native_kad_promotion.py",
@@ -134,7 +136,10 @@ testpaths = [
     "test_native_peer_listener.py",
     "test_native_queued_grant.py",
     "test_native_server_login.py",
+    "test_protocol_evidence_registration.py",
     "test_rust_gluetun_smoke.py",
+    "test_rust_rest_openapi_ci.py",
+    "test_server_search_diagnostic_evidence.py",
 ]
 "emule_test_harness/external_port_lease.py" = [
     "test_nat_lease_campaign.py",
