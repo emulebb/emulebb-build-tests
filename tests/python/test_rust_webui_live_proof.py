@@ -462,6 +462,85 @@ def test_request_recorder_counts_only_same_origin_api_and_static_assets() -> Non
     assert recorder.snapshot()["staticAssets"] == {"/assets/index-test.js": 1}
 
 
+_WEBUI_ORIGIN = "http://127.0.0.1:1234"
+
+
+def _fail_event_stream(*, source=_WEBUI_ORIGIN + "/network", destination=_WEBUI_ORIGIN + "/kad",
+                       url=_WEBUI_ORIGIN + "/api/v1/events", method="GET", resource_type="fetch",
+                       status=200, content_type="text/event-stream", failure="net::ERR_ABORTED",
+                       subframe=False, lifecycle="open"):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    listeners = {}
+    page = SimpleNamespace(main_frame=Mock(url=source), on=listeners.__setitem__)
+    diagnostics = {"console_errors": [], "page_errors": [], "request_failures": []}
+    expected = rust_webui_live_proof.install_browser_diagnostics(page, diagnostics, origin=_WEBUI_ORIGIN)
+    frame = Mock(url=source) if subframe else page.main_frame
+
+    def new_request():
+        return Mock(frame=frame, method=method, resource_type=resource_type, url=url, failure=None)
+
+    request = new_request()
+    if lifecycle != "no-response":
+        listeners["response"](SimpleNamespace(request=request, status=status, headers={"content-type": content_type}))
+    if lifecycle == "finished":
+        listeners["requestfinished"](request)
+    page.main_frame.url = destination
+    failed = new_request() if lifecycle == "different-request" else request
+    failed.failure = failure
+    listeners["requestfailed"](failed)
+    return diagnostics, expected
+
+
+@pytest.mark.parametrize("view", ["/", "/network", "/downloads", "/diagnostics"])
+@pytest.mark.parametrize("content_type", ["text/event-stream", "text/event-stream; charset=utf-8"])
+def test_browser_counts_event_stream_teardown_by_subscribing_view(view, content_type):
+    diagnostics, expected = _fail_event_stream(
+        source=_WEBUI_ORIGIN + view + "?q=synthetic-private", content_type=content_type)
+    assert expected == {view: 1}
+    rust_webui_live_proof.assert_no_browser_diagnostics(diagnostics)
+
+
+@pytest.mark.parametrize(("source", "destination", "label"), [
+    ("/diagnostics", "/downloads", "/diagnostics"),
+    ("/downloads/123456", "/diagnostics", "/downloads"),
+])
+def test_browser_counts_stream_owner_change_without_retaining_ids(source, destination, label):
+    diagnostics, expected = _fail_event_stream(
+        source=_WEBUI_ORIGIN + source, destination=_WEBUI_ORIGIN + destination)
+    assert expected == {label: 1}
+    rust_webui_live_proof.assert_no_browser_diagnostics(diagnostics)
+
+
+@pytest.mark.parametrize("change", [
+    {"destination": _WEBUI_ORIGIN + "/network"},
+    {"destination": _WEBUI_ORIGIN + "/downloads"},
+    {"destination": "http://127.0.0.1:4321/kad"},
+    {"source": _WEBUI_ORIGIN + "/searches"},
+    {"source": "http://127.0.0.1:4321/network"},
+    {"subframe": True},
+    {"lifecycle": "no-response"},
+    {"lifecycle": "different-request"},
+    {"lifecycle": "finished"},
+    {"method": "POST"},
+    {"resource_type": "xhr"},
+    {"url": "http://127.0.0.1:4321/api/v1/events"},
+    {"url": _WEBUI_ORIGIN + "/api/v1/events/other"},
+    {"url": _WEBUI_ORIGIN + "/api/v1/events?q=synthetic-private"},
+    {"status": 204},
+    {"content_type": "text/event-stream-invalid"},
+    {"failure": "net::ERR_CONNECTION_RESET"},
+])
+def test_browser_blocks_unverified_event_stream_failures(change):
+    diagnostics, expected = _fail_event_stream(**change)
+    assert not expected
+    assert len(diagnostics["request_failures"]) == 1
+    with pytest.raises(RuntimeError, match="request_failures") as error:
+        rust_webui_live_proof.assert_no_browser_diagnostics(diagnostics)
+    assert "synthetic-private" not in str(error.value)
+
+
 @pytest.mark.parametrize("meta", [
     {"apiVersion": "v1", "hasMore": False},
     {"apiVersion": "v1", "hasMore": True, "nextCursor": "next"},

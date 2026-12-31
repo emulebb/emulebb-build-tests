@@ -1743,8 +1743,53 @@ def browser_performance_check(
     }
 
 
-def install_browser_diagnostics(page, diagnostics: dict[str, list[dict[str, Any]]]) -> None:
-    """Installs compact browser diagnostics collectors on a Playwright page."""
+def install_browser_diagnostics(
+    page, diagnostics: dict[str, list[dict[str, Any]]], *, origin: str
+) -> Counter[str]:
+    """Keep browser failures strict and count navigation away from established download streams."""
+
+    active: dict[Any, str] = {}
+    closed: Counter[str] = Counter()
+
+    def local_view() -> str | None:
+        url = urlparse(page.main_frame.url)
+        if f"{url.scheme}://{url.netloc}" != origin:
+            return None
+        # Never retain resource IDs or query parameters from the browser.
+        if re.fullmatch(r"/downloads/[1-9][0-9]{0,18}", url.path):
+            return "/downloads"
+        return url.path if url.path in {"/", "/network", "/downloads", "/diagnostics"} else ""
+
+    def response_received(response) -> None:
+        request = response.request
+        if (
+            request.url == origin + "/api/v1/events"
+            and request.method == "GET"
+            and request.resource_type == "fetch"
+            and request.frame is page.main_frame
+            and response.status == 200
+            and response.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/event-stream"
+            and (view := local_view())
+        ):
+            active[request] = view
+
+    def request_failed(request) -> None:
+        previous = active.pop(request, None)
+        if previous and request.failure == "net::ERR_ABORTED":
+            # The WebUI cancels its fetch on leaving a subscribed view. Diagnostics
+            # also changes the stream owner when entering or leaving that view.
+            current = local_view()
+            if current is not None and previous != current and (
+                not current or "/diagnostics" in (previous, current)
+            ):
+                closed[previous] += 1
+                return
+        diagnostics["request_failures"].append({
+            "failure": str(request.failure),
+            "method": request.method,
+            "resourceType": request.resource_type,
+            "urlPath": sanitize_api_request_key(urlparse(request.url).path),
+        })
 
     page.on(
         "console",
@@ -1755,17 +1800,10 @@ def install_browser_diagnostics(page, diagnostics: dict[str, list[dict[str, Any]
         else None,
     )
     page.on("pageerror", lambda error: diagnostics["page_errors"].append({"text": str(error)}))
-    page.on(
-        "requestfailed",
-        lambda request: diagnostics["request_failures"].append(
-            {
-                "failure": str(request.failure),
-                "method": request.method,
-                "resourceType": request.resource_type,
-                "urlPath": sanitize_api_request_key(urlparse(request.url).path),
-            }
-        ),
-    )
+    page.on("response", response_received)
+    page.on("requestfinished", lambda request: active.pop(request, None))
+    page.on("requestfailed", request_failed)
+    return closed
 
 
 def assert_no_browser_diagnostics(diagnostics: dict[str, list[dict[str, Any]]]) -> None:
@@ -1874,7 +1912,8 @@ def run_webui_live_proof(
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1366, "height": 900})
-            install_browser_diagnostics(page, diagnostics)
+            closures = install_browser_diagnostics(page, diagnostics, origin=recorder.origin)
+            report["checks"]["eventStreamNavigationClosures"] = closures
             page.on("request", lambda request: recorder.record_url(request.url))
             try:
                 initial_api_key = "stale-package-proof-key" if verify_stale_key_recovery else api_key
