@@ -12,11 +12,14 @@ import re
 from tempfile import TemporaryDirectory
 
 from . import armv7_resource_admission, rust_cgroup_budget
-from .armv7_userspace_boot import _GUEST_INIT, _assemble, _package_pins, _smoke_dependency_pins, _storage_modules
+from .armv7_userspace_boot import (
+    INITRAMFS_PAGE_BYTES, InitramfsFootprint, _GUEST_INIT, _assemble, _package_pins,
+    _smoke_dependency_pins, _storage_modules,
+)
 from .mechanical_guest_volume import configured_volume, mechanical_volume_lease
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
 from .portable_cidata_media import _archive, _gnu_guest_workflow
-from .portable_guest_replay import Input, _pinned_document, _readonly_image, _write_json
+from .portable_guest_replay import PPC64LE_KERNEL_MEMORY_MIB, Input, _pinned_document, _readonly_image, _write_json
 from .portable_initramfs_media import GIT_SHA, MAX_ARCHIVE_BYTES
 from .rust_local_ed2k import file_sha256
 
@@ -61,6 +64,21 @@ def _read_member(pin: Input) -> bytes:
     return raw
 
 
+def _check_ppc64le_capacity(image: InitramfsFootprint, memory_mib: int) -> None:
+    # WHY: The signed Debian kernel reserves the archive until extraction finishes. Its tmpfs
+    # defaults to half of available pages. Budget 128 MiB for kernel/firmware (observed 84 MiB)
+    # and keep 32 MiB free on the extracted root. The actual guest boot remains mandatory.
+    pages_per_mib = (1 << 20) // INITRAMFS_PAGE_BYTES
+    archive_pages = (image.archive_bytes + INITRAMFS_PAGE_BYTES - 1) // INITRAMFS_PAGE_BYTES
+    tmpfs_pages = ((memory_mib - 128) * pages_per_mib - archive_pages) // 2
+    spare_pages = tmpfs_pages - image.payload_pages
+    details = (f"guestMiB={memory_mib} archiveBytes={image.archive_bytes} members={image.members} "
+               f"payloadPages={image.payload_pages} tmpfsPages={tmpfs_pages} sparePages={spare_pages}")
+    if spare_pages < 32 * pages_per_mib or image.members + 1 > tmpfs_pages:
+        raise ValueError(f"PPC64LE initramfs exceeds the extraction budget: {details}")
+    print(f"PPC64LE initramfs extraction budget: {details}", flush=True)
+
+
 def _assemble_package_capsule(output: Path, packages: list[tuple[Path, str, int]], modules: dict[str, bytes],
                               pins: dict, materials: dict[str, Input], *,
                               omit_package_directory: tuple[str, str, int, int, int] | None = None) -> dict[str, str]:
@@ -79,8 +97,12 @@ def _assemble_package_capsule(output: Path, packages: list[tuple[Path, str, int]
     init = _PACKAGE_INIT.read_bytes()
     if pins.get("target") == "i686":
         init = init.replace(b"#!/usr/bin/python3.13\n", b"#!/usr/bin/python3.11\n", 1)
-    _assemble(output, packages, init, modules, qualification_files=payload,
-              **({"omit_package_directory": omit_package_directory} if omit_package_directory is not None else {}))
+    image = _assemble(
+        output, packages, init, modules, qualification_files=payload,
+        **({"omit_package_directory": omit_package_directory} if omit_package_directory is not None else {}),
+    )
+    if pins.get("target") == "ppc64le":
+        _check_ppc64le_capacity(image, PPC64LE_KERNEL_MEMORY_MIB)
     return members
 
 

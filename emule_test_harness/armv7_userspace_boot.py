@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 from io import BytesIO
 import lzma
@@ -166,15 +167,29 @@ def _extract_storage_modules(deb: Path, release: str, wanted: tuple[tuple[str, s
     return {name: modules[name] for name, _ in wanted}
 
 
+INITRAMFS_PAGE_BYTES = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class InitramfsFootprint:
+    """Archive length and conservative extraction cost for the signed 4 KiB-page kernel."""
+
+    archive_bytes: int
+    payload_pages: int
+    members: int
+
+
 def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
               storage_modules: dict[str, bytes] | None = None, *, smoke_dependencies: bool = False,
               qualification_files: dict[str, bytes] | None = None,
-              omit_package_directory: tuple[str, str, int, int, int] | None = None) -> None:
+              omit_package_directory: tuple[str, str, int, int, int] | None = None) -> InitramfsFootprint:
     with output.open("xb") as archive:
         modes: dict[str, int] = {}
+        payload_pages = 0
         omitted = False
 
         def write(name, mode, payload=b"", *, device=(0, 0)) -> None:
+            nonlocal payload_pages
             for parent in reversed(PurePosixPath(name).parents):
                 prefix = str(parent)
                 if prefix == ".":
@@ -190,6 +205,7 @@ def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
             if len(modes) >= MAX_ENTRIES - 1:
                 raise ValueError("ARMv7 initramfs exceeds the member limit")
             modes[name] = mode
+            payload_pages += (len(payload) + INITRAMFS_PAGE_BYTES - 1) // INITRAMFS_PAGE_BYTES
             _new_header(archive, len(modes), name, len(payload), mode,
                         links=2 if stat.S_ISDIR(mode) else 1, device=device)
             archive.write(payload + b"\0" * _pad(len(payload)))
@@ -246,6 +262,7 @@ def _assemble(output: Path, packages: list[tuple[Path, str, int]], init: bytes,
             write(f"qualification-inputs/{name}", stat.S_IFREG | 0o444, data)
         write("guest-proof", stat.S_IFREG | 0o755, init)
         _new_header(archive, len(modes) + 1, TRAILER, 0, 0)
+        return InitramfsFootprint(archive.tell(), payload_pages, len(modes))
 
 
 def _boot_evidence(console: bytes, *, storage: bool = False, smoke_dependencies: bool = False) -> dict:

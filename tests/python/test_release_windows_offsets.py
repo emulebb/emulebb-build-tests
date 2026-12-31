@@ -27,6 +27,29 @@ def test_unsupported_volume_skips_before_sparse_seek(monkeypatch, tmp_path, file
     assert proof["status"] == "skipped" and proof["reason"] == reason
 
 
+def test_sentinel_requires_one_matching_canonical_job_directory(tmp_path, monkeypatch):
+    root = tmp_path / "temp"
+    directory = root / f"18-{uuid.uuid4()}"
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="invalid job identity"):
+        offsets._seed_sentinel(tmp_path, "*")
+    with pytest.raises(RuntimeError, match="Missing offset job"):
+        offsets._seed_sentinel(tmp_path, "1")
+    with pytest.raises(RuntimeError, match="authority"):
+        offsets._seed_sentinel(tmp_path, "18")
+    other = root / f"18-{uuid.uuid4()}"
+    other.mkdir()
+    with pytest.raises(RuntimeError, match="Multiple offset job"):
+        offsets._seed_sentinel(tmp_path, "18")
+    other.rmdir()
+    resolve = type(directory).resolve
+    monkeypatch.setattr(type(directory), "resolve",
+                        lambda path, **kw: other if path == directory else resolve(path, **kw))
+    with pytest.raises(RuntimeError, match="Aliased"):
+        offsets._seed_sentinel(tmp_path, "18")
+    assert not list(root.glob("*/pieces.bin"))
+
+
 def test_sentinel_never_replaces_payload_or_uses_unowned_directory(tmp_path):
     marker = uuid.uuid4()
     directory = tmp_path / "temp" / f"7-{marker}"
@@ -72,7 +95,27 @@ def test_offset_comparisons_detect_truncation_and_low_overwrite():
         offsets._compare(stream, tail)
 
 
-def test_peer_only_sends_requested_final_parts_and_widens_at_boundary(monkeypatch):
+@pytest.mark.parametrize("case", ["wrong-digest", "outside", "overlap", "empty"])
+def test_first_request_must_be_valid_before_any_sentinel_or_data(monkeypatch, tmp_path, case):
+    digest = b"D" * 16
+    start = offsets.START
+    slots = (start, 0, 0, start + 4, 0, 0)
+    if case == "outside":
+        slots = (start, 1, 0, start + 4, 4, 0)
+    elif case == "overlap":
+        slots = (start, start + 2, 0, start + 4, start + 6, 0)
+    elif case == "empty":
+        slots = (0,) * 6
+    payload = (b"E" * 16 if case == "wrong-digest" else digest) + struct.pack("<6Q", *slots)
+    frame = wire.Ed2kFrame(0xc5, 0xa3, payload)
+    monkeypatch.setattr(offsets.partial, "upload_requests", lambda *args, **kw: iter([frame]))
+    monkeypatch.setattr(offsets, "_seed_sentinel", lambda *_: pytest.fail("premature sentinel"))
+    stream = SimpleNamespace(sendall=lambda _: pytest.fail("unexpected payload"))
+    with pytest.raises(RuntimeError, match="block request|advertised parts"):
+        offsets._serve(stream, digest, b"", b"12345678", time.monotonic() + 30, profile=tmp_path, job="18")
+
+
+def test_peer_only_sends_requested_final_parts_and_widens_at_boundary(monkeypatch, tmp_path):
     digest, hashes = b"D" * 16, b"H" * (16 * (offsets.LAST + 1))
     tail = hashlib.shake_256(b"wire").digest(offsets.SIZE - offsets.START)
     frames = [
@@ -87,11 +130,25 @@ def test_peer_only_sends_requested_final_parts_and_widens_at_boundary(monkeypatc
             end = min(limit, start + 180 * 1024)
             proto, op, fmt = (0xc5, 0xa3, "<6Q") if end >= 2**32 else (0xe3, 0x47, "<6I")
             frames.append((proto, op, digest + struct.pack(fmt, start, 0, 0, end, 0, 0)))
-    monkeypatch.setattr(offsets, "receive_frame", lambda _: frames.pop(0))
-    sent = []
+    sent, seeds = [], []
+    marker = uuid.uuid4()
+    directory = tmp_path / "temp" / f"18-{marker}"
+
+    def receive(_):
+        if len(sent) == 5:
+            # The source probe and upload grant use the same socket. Allocate late.
+            directory.mkdir(parents=True)
+            (directory / f".emulebb-delete-authority-{marker}.tmp").write_bytes(marker.bytes)
+        return frames.pop(0)
+
+    monkeypatch.setattr(offsets, "receive_frame", receive)
+    monkeypatch.setattr(offsets, "_mark_sparse", lambda _: seeds.append(len(sent)))
+    monkeypatch.setattr(offsets, "SENTINEL", b"low sentinel")
     stream = SimpleNamespace(getsockname=lambda: ("192.0.2.42", 4662), settimeout=lambda _: None,
                              sendall=lambda raw: sent.append(wire.decode_frame_bytes(raw, peer_protocol=True)))
-    offsets._serve(stream, digest, hashes, tail, time.monotonic() + 30)
+    path = offsets._serve(stream, digest, hashes, tail, time.monotonic() + 30, profile=tmp_path, job="18")
+    assert seeds == [5]
+    assert path == directory.resolve() / "pieces.bin" and path.read_bytes() == offsets.SENTINEL
     assert not frames
     assert sent[2].opcode == wire.OP_FILESTATUS
     assert int.from_bytes(sent[2].payload[16:18], "little") == offsets.LAST + 1

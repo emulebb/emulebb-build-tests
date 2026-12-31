@@ -48,16 +48,28 @@ def test_builds_deterministic_boot_media_with_local_hardlinks_and_guest_devices(
         ("./usr/bin/alias", tarfile.LNKTYPE, "./usr/bin/tool"),
     ])
     first, second = tmp_path / "first.cpio", tmp_path / "second.cpio"
-    boot._assemble(first, [package], b"guest bootstrap")
-    boot._assemble(second, [package], b"guest bootstrap")
+    footprint = boot._assemble(first, [package], b"guest bootstrap")
+    assert boot._assemble(second, [package], b"guest bootstrap") == footprint
     assert first.read_bytes() == second.read_bytes()
     entries = dict(_entries(first))
+    assert footprint.archive_bytes == first.stat().st_size
+    assert footprint.members == len(entries)
+    assert footprint.payload_pages == 4  # Symlink, regular file, copied hardlink and guest init.
     assert entries["bin"][1] == b"usr/bin"
     assert entries["usr/bin/alias"][1] == entries["usr/bin/tool"][1] == b"armhf executable"
     assert entries["dev/console"][0][1] == stat.S_IFCHR | 0o600
     assert entries["dev/console"][0][9:11] == [5, 1]
     assert entries["dev/null"][0][9:11] == [1, 3]
     assert entries["guest-proof"][0][1] == stat.S_IFREG | 0o755
+
+
+def test_counts_pages_per_member_including_inputs_and_modules(tmp_path):
+    image = tmp_path / "guest.cpio"
+    footprint = boot._assemble(image, [], b"", {"disk": b"x" * 4096},
+                               qualification_files={"a": b"", "b": b"y", "c": b"z" * 4097})
+    assert footprint.archive_bytes == image.stat().st_size
+    assert footprint.members == len(dict(_entries(image)))
+    assert footprint.payload_pages == 4
 
 
 @pytest.mark.parametrize(("rows", "expected"), [

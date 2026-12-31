@@ -111,13 +111,29 @@ def preflight(profile: Path, bits: int) -> dict:
 
 def _seed_sentinel(profile: Path, job: str) -> Path:
     root = profile.resolve() / "temp"
-    directories = list(root.glob(f"{canonical_download_id(job)}-*"))
-    if len(directories) != 1 or directories[0].resolve(strict=True) != directories[0]:
-        raise RuntimeError("Expected one isolated offset job directory")
-    directory, = directories
-    marker = uuid.UUID(directory.name.split("-", 1)[1])
+    prefix = f"{canonical_download_id(job)}-"
+    matches = root.glob(f"{prefix}*")
+    directory = next(matches, None)
+    if directory is None:
+        raise RuntimeError("Missing offset job directory after block request")
+    if next(matches, None) is not None:
+        raise RuntimeError("Multiple offset job directories after block request")
+    if not directory.is_dir() or directory.resolve(strict=True) != directory:
+        raise RuntimeError("Aliased or invalid offset job directory")
+    try:
+        marker = uuid.UUID(directory.name.removeprefix(prefix))
+    except ValueError:
+        raise RuntimeError("Invalid offset job directory marker") from None
+    if directory.name != f"{prefix}{marker}" or marker.version != 4:
+        raise RuntimeError("Invalid offset job directory marker")
     authority = directory / f".emulebb-delete-authority-{marker}.tmp"
-    if authority.is_symlink() or authority.stat().st_size != 16 or authority.read_bytes() != marker.bytes:
+    try:
+        info = authority.lstat()
+        owned = (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 16
+                 and authority.read_bytes() == marker.bytes)
+    except OSError:
+        owned = False
+    if not owned:
         raise RuntimeError("The offset job lacks its directory authority")
     # No peer data has been served. Never replace an existing payload.
     path = directory / "pieces.bin"
@@ -153,20 +169,33 @@ def _fragment(slot: wire.RequestedPart, start: int, data: bytes) -> bytes:
     return struct.pack("<BIB", wire.PROTO_EMULE, 1 + len(payload), OP_SENDINGPART_I64) + payload
 
 
-def _serve(stream: socket.socket, digest: bytes, hashes: bytes, tail: bytes, deadline: float) -> None:
+def _serve(stream: socket.socket, digest: bytes, hashes: bytes, tail: bytes, deadline: float, *,
+           profile: Path, job: str) -> Path:
     sent = 0
+    ranges: list[tuple[int, int]] = []
+    path: Path | None = None
     for frame in partial.upload_requests(stream, digest, hashes, name=NAME, offered=3 << FIRST,
                                          identity=b"offset-probe", receive=receive_frame, deadline=deadline,
                                          frame_limit=96):
-        for slot in _requests(frame, digest):
+        slots = _requests(frame, digest)
+        for slot in slots:
+            if any(slot.start < end and start < slot.end for start, end in ranges):
+                raise RuntimeError("Overlapping offset block requests")
+            ranges.append((slot.start, slot.end))
             sent += slot.end - slot.start
             if sent > len(tail):
                 raise RuntimeError("Offset transfer exceeded its two-part budget")
+        if path is None:
+            # WHY: TCP accept can precede storage allocation during source probing.
+            # Seed only on the first validated block request, before sending any payload.
+            path = _seed_sentinel(profile, job)
+        for slot in slots:
             for start in range(slot.start, slot.end, 10240):
                 end = min(slot.end, start + 10240)
                 stream.sendall(_fragment(slot, start, tail[start - START:end - START]))
         if sent == len(tail):
-            return
+            return path
+    raise RuntimeError("Incomplete offset block transfer")
 
 
 def _compare(stream: BinaryIO, tail: bytes) -> list[dict]:
@@ -248,8 +277,7 @@ def transfer(profile: Path, ip: str, admit: Callable[[str, str], str],
         with connection:
             if peer[0] != ip:
                 raise RuntimeError("Expected the isolated package leecher")
-            path = _seed_sentinel(profile, job)
-            _serve(connection, digest, hashes, tail, deadline)
+            path = _serve(connection, digest, hashes, tail, deadline, profile=profile, job=job)
     case = Download(job, digest.hex(), tail, path)
     wait_for(lambda: case.checkpoint(get, stopped=False), timeout_seconds=90, interval_seconds=0.5,
              description="packaged high-part verification", retry_exceptions=())
