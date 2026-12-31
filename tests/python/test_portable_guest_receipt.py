@@ -54,6 +54,12 @@ def test_freebsd_x64_failed_return_names_the_stage_without_losing_exit(stage):
     (b"8/16 parallel sources ready", "sources-8"),
     (b"12/16 parallel fixtures published and jobs created", "published-12"),
     (b"16/16 parallel jobs started", "started-16"),
+    (b"parallel transfers completed", "completed"),
+    (b"parallel ownership verified", "concurrent"),
+    (b"parallel deliveries verified", "delivered"),
+    (b"parallel history verified", "history"),
+    (b"parallel sources stopped", "sources-stopped"),
+    (b"packaged peers stopped", "peers-stopped"),
     (b"17/16 parallel jobs started", None),
     (b"4/16 parallel jobs started /private/path", None),
 ])
@@ -79,6 +85,30 @@ def test_freebsd_transfer_diagnostics_keep_the_last_recognized_checkpoint():
     )
     assert receipt["guestTransferMilestone"] == "published-4"
     assert receipt["guestReport"] is None and receipt["shutdownMarker"] is False
+
+
+@pytest.mark.parametrize("fault", ["before", "after", "duplicate", "count", "path", "unknown", "success", "later"])
+def test_transfer_failure_requires_one_bounded_diagnostic_in_a_failed_native_transfer(fault):
+    marker = b"EMULEBB_FREEBSD_X64_RUNTIME_"
+    begin = marker + b"PROGRESS transfer\r\n"
+    end = marker + b"STAGE transfer\r\n" + marker + b"EXIT_1\r\n"
+    diagnostic = marker + b"TRANSFER_FAILURE idle status 16 responded\r\n"
+    if fault == "before":
+        console = diagnostic + begin + end
+    elif fault == "after":
+        console = begin + end + diagnostic
+    elif fault == "duplicate":
+        console = begin + diagnostic * 2 + end
+    else:
+        console = begin + diagnostic + end
+        old, new = {
+            "count": (b"16", b"17"), "path": (b"status", b"/private/path"),
+            "unknown": (b"idle", b"unknown"), "success": (b"EXIT_1", b"EXIT_0"),
+            "later": (b"STAGE transfer", b"STAGE remove"),
+        }[fault]
+        console = console.replace(old, new)
+    result = portable.read_serial_evidence("freebsd-x64-native", console)
+    assert "guestTransferFailure" not in result and "private" not in json.dumps(result)
 
 
 def test_ibm_z_systemd_poweroff_and_checksummed_result():

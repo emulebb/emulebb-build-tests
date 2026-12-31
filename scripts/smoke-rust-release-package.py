@@ -967,6 +967,7 @@ def _parallel_download_proof(
         error.package_smoke_diagnostics = {"phase": "parallel-source-shutdown", "failedSources": failures}
         error.add_note(f"Parallel source shutdown diagnostics: {json.dumps(failures, sort_keys=True)}")
         raise error
+    print("packageLifecycle: parallel sources stopped", file=sys.stderr, flush=True)
     result["auxiliarySourceExitCodes"] = exits
     return result
 
@@ -1300,17 +1301,21 @@ def _parallel_download_jobs(temp_root: Path, *, sources: list[dict], leecher_bas
             "readAttempts": read_attempts,
         }, sort_keys=True))
         raise
+    print("packageLifecycle: parallel transfers completed", file=sys.stderr, flush=True)
     if peaks.get("chargedActive", 0) < 2:
         raise RuntimeError(f"Parallel proof did not observe concurrent charged download owners: samples={samples}, peaks={peaks}")
+    print("packageLifecycle: parallel ownership verified", file=sys.stderr, flush=True)
     deliveries = [_wait_for_download_delivery(leecher_base_url, job_id, file_hash,
                     incoming=incoming, expected_size=int(payload["sizeBytes"]), expected_sha256=str(payload["sha256"]))
                   for job_id, (file_hash, payload) in jobs.items()]
+    print("packageLifecycle: parallel deliveries verified", file=sys.stderr, flush=True)
     counts = _parallel_read(
         lambda: request_json(leecher_base_url, "GET", "/api/v1/snapshot", API_KEY),
         read_attempts, path="/snapshot",
     )["downloads"]
     if counts != {"unfinished": 0, "completed": baseline["completed"] + PARALLEL_DOWNLOAD_COUNT}:
         raise RuntimeError("Parallel jobs did not remain in completed history")
+    print("packageLifecycle: parallel history verified", file=sys.stderr, flush=True)
     return {"status": "passed", "jobs": len(jobs), "sourcePeers": len(sources), "payloadBytesEach": PARALLEL_PAYLOAD_BYTES,
             "createAttempts": create_attempts,
             "controlRequests": len(control_attempts), "controlBatchSize": 1,
@@ -1755,6 +1760,7 @@ def _smoke_binary(
                 print(f"largeFileOffsets skipped: {proof['reason']}", file=sys.stderr, flush=True)
         _graceful_shutdown(leecher_base_url, leecher_process)
         _graceful_shutdown(seeder_base_url, seeder_process)
+        print("packageLifecycle: packaged peers stopped", file=sys.stderr, flush=True)
         if offset_case is not None:
             # Preserve the direct transfer's existing restart and snapshot counts.
             # Observe this separate checkpoint before enabling any peer traffic.

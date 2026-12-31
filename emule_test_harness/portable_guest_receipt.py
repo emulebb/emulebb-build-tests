@@ -159,6 +159,12 @@ def _freebsd_transfer_milestone(console: bytes, marker: bytes) -> str | None:
     milestones = {
         b"authenticated REST and WebUI verified, starting direct transfer": "direct",
         b"retained direct transfer verified, starting parallel sources": "parallel",
+        b"parallel transfers completed": "completed",
+        b"parallel ownership verified": "concurrent",
+        b"parallel deliveries verified": "delivered",
+        b"parallel history verified": "history",
+        b"parallel sources stopped": "sources-stopped",
+        b"packaged peers stopped": "peers-stopped",
     }
     for message, label in ((b"sources ready", "sources"), (b"fixtures published and jobs created", "published"),
                            (b"jobs started", "started")):
@@ -170,6 +176,21 @@ def _freebsd_transfer_milestone(console: bytes, marker: bytes) -> str | None:
         if match[1] in milestones:
             last = milestones[match[1]]
     return last
+
+
+def _freebsd_transfer_failure(console: bytes, marker: bytes) -> dict | None:
+    """Accept a single fixed-format diagnostic between transfer start and stage exit."""
+    transfer = console.rpartition(marker + b"PROGRESS transfer")[2].partition(marker + b"STAGE transfer")[0]
+    findings = re.finditer(
+        rb"^" + marker + rb"TRANSFER_FAILURE "
+        rb"(source-shutdown|job-failed|idle|wait|http-status|socket-timeout|http-transport|process-timeout|check) "
+        rb"(status|downloads|none) (1[0-6]|[0-9]|-) (responded|failed|none)\r?$", transfer, re.M,
+    )
+    found = next(findings, None)
+    if found is None or next(findings, None) is not None:
+        return None
+    return {"reason": found[1].decode("ascii"), "lastRead": found[2].decode("ascii"),
+            "completedJobs": int(found[3]) if found[3] != b"-" else None, "appProbe": found[4].decode("ascii")}
 
 
 def read_serial_evidence(target: str, console: bytes) -> dict:
@@ -202,6 +223,10 @@ def read_serial_evidence(target: str, console: bytes) -> dict:
         stage = re.findall(rb"^" + marker + rb"STAGE ([a-z]+)\r?$", clean, re.M)
         if len(stage) == 1 and stage[0] in FREEBSD_GUEST_STAGES:
             details["guestStage"] = stage[0].decode("ascii")
+            if stage[0] == b"transfer" and guest_exit and details.get("guestProgressPhase") == "transfer":
+                failure = _freebsd_transfer_failure(clean, marker)
+                if failure is not None:
+                    details["guestTransferFailure"] = failure
             if stage[0] == b"upgrade":
                 steps = re.findall(rb"^" + marker + rb"UPGRADE_STEP ([a-z-]{1,24})\r?$", clean, re.M)
                 if steps:
