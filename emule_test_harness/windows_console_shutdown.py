@@ -348,15 +348,27 @@ def _observe_close(worker, job, output, result, timeout):
     return port
 
 
-def _isolated_close(spec, output, result, timeout):
+@contextmanager
+def _private_job():
+    """Contain only this fixture's processes until the observer releases its handle."""
     import win32job
 
-    job = win32job.CreateJobObject(None, None)
+    # pywin32 312 requires a string. An empty name creates a fresh, unnamed job.
+    job = win32job.CreateJobObject(None, "")
     try:
         info = win32job.JobObjectExtendedLimitInformation
         limits = win32job.QueryInformationJobObject(job, info)
         limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(job, info, limits)
+        yield job
+    finally:
+        job.Close()
+
+
+def _isolated_close(spec, output, result, timeout):
+    import win32job
+
+    with _private_job() as job:
         with _console_python(str(Path(__file__).resolve())) as worker:
             try:
                 # No spec (hence no daemon) until the worker is contained.
@@ -367,8 +379,6 @@ def _isolated_close(spec, output, result, timeout):
             finally:
                 if worker.poll() is None:
                     worker.kill()
-    finally:
-        job.Close()
 
 
 def _close_outcome(smoke, profile, result):

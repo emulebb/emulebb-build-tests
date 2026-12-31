@@ -36,6 +36,22 @@ def test_worker_is_the_only_console_client_and_retains_the_interpreter_environme
         assert os.path.samefile(prefix, sys.prefix)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_private_close_owns_an_independent_kill_on_close_job():
+    import win32job
+
+    info = win32job.JobObjectExtendedLimitInformation
+    flag = win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    with controls._private_job() as first, controls._private_job() as second:
+        limits = win32job.QueryInformationJobObject(first, info)
+        assert limits["BasicLimitInformation"]["LimitFlags"] & flag
+        # Neither job has any members. Changing one must not affect the other.
+        limits["BasicLimitInformation"]["LimitFlags"] &= ~flag
+        win32job.SetInformationJobObject(first, info, limits)
+        assert not win32job.QueryInformationJobObject(first, info)["BasicLimitInformation"]["LimitFlags"] & flag
+        assert win32job.QueryInformationJobObject(second, info)["BasicLimitInformation"]["LimitFlags"] & flag
+
+
 @pytest.mark.parametrize("route", controls.EVENTS)
 def test_controls_only_reach_the_exact_private_console(route):
     current = os.getpid()
@@ -215,7 +231,6 @@ def test_close_rejects_an_unrelated_graceful_request():
     smoke = SimpleNamespace(TEARDOWN_DONE="done", PROCESS_SIGNAL="request", shutdown_events=lambda _: events)
     with pytest.raises(controls.ConsoleFailure, match="Unexpected shutdown"):
         controls._close_outcome(smoke, None, {})
-
 
 
 @pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", None])
