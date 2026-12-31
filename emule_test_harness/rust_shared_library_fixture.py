@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import sqlite3
 import time
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from . import rust_shared_library_storage as storage
+from .rust_native_fingerprint import encode_fingerprint, windows_native_fingerprint
 
 FIXTURE_SCHEMA = "emulebb.rust-shared-library-fixture.v2"
 MIB = 1024 * 1024
@@ -500,3 +504,129 @@ def restore_fixture_baseline(
         write_payload(path, deterministic_payload(index, size))
         total_bytes += size
     return {"fileCount": len(mutation_indices(spec)), "totalBytes": total_bytes}
+
+
+@contextmanager
+def _locked_payload(path: Path) -> Iterator[None]:
+    """Keep metadata and opens available while denying reads through other handles."""
+    import msvcrt
+
+    with path.open("rb", buffering=0) as owner:
+        msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            with path.open("rb", buffering=0) as control:
+                if os.fstat(control.fileno()).st_size == 0:
+                    raise RuntimeError("Read control requires a nonempty file")
+                try:
+                    control.read(1)
+                except PermissionError:
+                    pass
+                else:
+                    raise RuntimeError("Byte-range lock did not deny a second handle's read")
+            yield
+        finally:
+            msvcrt.locking(owner.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _age_locked_failure(db: sqlite3.Connection, path_id: int, fingerprint: bytes, updated: int) -> None:
+    # WHY: Only the observed disposable failure may cross the 60-second I/O
+    # cooldown. A concurrent replacement must invalidate this proof.
+    with db:
+        changed = db.execute(
+            """UPDATE shared_file_scan_failures SET updated_at_s=updated_at_s-61
+               WHERE path_id=? AND source_fingerprint=? AND updated_at_s=?
+                 AND reason='ingest I/O failed'""",
+            (path_id, fingerprint, updated),
+        )
+        if changed.rowcount != 1:
+            raise RuntimeError("Locked read failure changed before cooldown simulation")
+
+
+def prove_locked_read_recovery(
+    *, base_url: str, api_key: str, root: Path, database: Path
+) -> dict[str, object]:
+    """Exercise ordinary full scans against one fresh unwatched Windows root in a disposable profile."""
+    if os.name != "nt":
+        raise RuntimeError("Locked read recovery requires Windows")
+    from .rust_rest_contract import iter_library_files
+    from .vm_guest_profiles import http_json, wait_until
+
+    def request(route: str, method: str = "GET", body: dict | None = None) -> dict[str, Any]:
+        return http_json(base_url, "/api/v1" + route, api_key=api_key, method=method,
+                         body=body, timeout_seconds=5)
+
+    def settled() -> dict | None:
+        state = request("/library/scan")["data"]
+        progress = state["reloadProgress"]
+        if progress["running"] or progress["pending"] or state["hashingCount"]:
+            return None
+        return progress
+
+    root.mkdir(exist_ok=False)
+    registered = request("/library/roots", "POST", {"path": str(root), "watchEnabled": False})["data"]
+    if registered["watchEnabled"] is not False or registered["watchState"] != "disabled":
+        raise RuntimeError("Locked read root must have watching disabled")
+    wait_until("empty root registration", 15, settled)
+    path = root / "Synthetic.Locked.Read.bin"
+    payload = deterministic_payload(0, 65536, generation="locked-read")
+    path.write_bytes(payload)
+    original = windows_native_fingerprint(path)
+    fingerprint = encode_fingerprint(original)
+    passes = {}
+
+    def scan(stage: str, *, failed: int = 0, skipped: int = 0, hashed: int = 0,
+             shared: int = 0) -> dict:
+        request("/library/scan", "POST")
+        progress = wait_until(stage, 15, settled)
+        expected = {"plannedHashCount": failed + hashed, "hashedCount": hashed,
+                    "failedHashCount": failed, "skippedFailedCount": skipped,
+                    "statFailedCount": 0, "missingFingerprintCount": 0}
+        actual = {key: progress[key] for key in expected}
+        if progress["phase"] != "idle" or progress["errorCode"] is not None or actual != expected:
+            raise RuntimeError(f"Unexpected locked read scan at {stage}: {actual}")
+        if windows_native_fingerprint(path) != original:
+            raise RuntimeError(f"Locked read fingerprint changed at {stage}")
+        rows = list(iter_library_files(request, view="shared", root_id=str(registered["id"])))
+        if len(rows) != shared or any(row["displayName"] != path.name or row["sizeBytes"] != len(payload)
+                                     or not row["present"] or not row["sharingEnabled"] for row in rows):
+            raise RuntimeError(f"Unexpected locked root publication at {stage}")
+        passes[stage] = {**actual, "rootSharedCount": len(rows), "reusedCount": progress["reusedCount"]}
+        return rows[0] if rows else {}
+
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+        with _locked_payload(path):
+            for stage in ("initial", "lockedRetry"):
+                scan(stage, failed=1)
+                failures = db.execute(
+                    """SELECT f.path_id, p.display_path, f.updated_at_s
+                       FROM shared_file_scan_failures f JOIN local_paths p ON p.id=f.path_id
+                       WHERE f.source_fingerprint=? AND f.reason='ingest I/O failed' AND f.size_bytes=?""",
+                    (fingerprint, len(payload)),
+                ).fetchall()
+                if len(failures) != 1 or not path.samefile(failures[0][1]):
+                    raise RuntimeError(f"Expected one durable locked read failure at {stage}")
+                path_id, _, updated = failures[0]
+                scan(stage + "Cooldown", skipped=1)
+                _age_locked_failure(db, path_id, fingerprint, updated)
+
+        if path.read_bytes() != payload:
+            raise RuntimeError("Locked payload changed after release")
+        recovered_hashes = set()
+        for stage, hashed in (("unlockedRetry", 1), ("reuse", 0)):
+            row = scan(stage, hashed=hashed, shared=1)
+            recovered_hashes.add(row["hash"])
+            if db.execute("SELECT 1 FROM shared_file_scan_failures WHERE path_id=? OR source_fingerprint=?",
+                          (path_id, fingerprint)).fetchone():
+                raise RuntimeError(f"Stale locked read failure remained at {stage}")
+            verified = db.execute(
+                """SELECT i.verified_fingerprint FROM local_file_instances i
+                   JOIN known_files k ON k.id=i.known_file_id WHERE i.path_id=? AND k.ed2k_hash=?""",
+                (path_id, bytes.fromhex(row["hash"])),
+            ).fetchone()
+            if verified != (fingerprint,):
+                raise RuntimeError(f"Recovered share lost its native fingerprint at {stage}")
+        if len(recovered_hashes) != 1 or passes["reuse"]["reusedCount"] != passes["initial"]["reusedCount"] + 1:
+            raise RuntimeError("Recovered share was not reused on the next full scan")
+    return {"status": "passed", "controlReadDeniedAfterOpen": True, "watchEnabled": False,
+            "fingerprintUnchanged": True, "failureCleared": True, "cooldownBackdateSeconds": 61,
+            "passes": passes}

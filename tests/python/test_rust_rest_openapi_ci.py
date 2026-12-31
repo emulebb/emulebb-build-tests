@@ -894,10 +894,49 @@ def test_empty_final_search_page_is_a_valid_zero_result_reply():
     assert wire.decode_search_results(frame.payload) == []
 
 
+def test_search_completion_fault_is_persistent_scoped_and_removed_on_failure(tmp_path):
+    module = load_module()
+    database = tmp_path / "search.db"
+    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        connection.executescript("""
+            CREATE TABLE search_sessions (id INTEGER, status TEXT, result_count INTEGER);
+            INSERT INTO search_sessions VALUES (1, 'running', 0), (2, 'running', 0);
+        """)
+        complete = "UPDATE search_sessions SET status='completed' WHERE id=1"
+        with pytest.raises(RuntimeError, match="failed proof"):
+            with module._deny_search_completion(database, "1"):
+                connection.execute("UPDATE search_sessions SET result_count=1 WHERE id=1")
+                connection.execute("UPDATE search_sessions SET status='completed' WHERE id=2")
+                for _ in range(3):
+                    with pytest.raises(sqlite3.IntegrityError, match="injected search completion failure"):
+                        connection.execute(complete)
+                assert connection.execute("SELECT * FROM search_sessions ORDER BY id").fetchall() == [
+                    (1, "running", 1), (2, "completed", 0)]
+                raise RuntimeError("failed proof")
+        connection.execute(complete)
+        assert not connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+
+
+def test_search_storage_failure_requires_matching_detail_and_latest_list_entry():
+    module = load_module()
+    header = {"id": "1", "status": "error", "statusReason": "search-finalization-storage-failed",
+              "resultCount": 1, "completedAt": None, "progress": None}
+    module._check_failed_search_headers("1", header, {"data": [header]})
+    for entries in ([], [header, header]):
+        with pytest.raises(RuntimeError, match="Missing or duplicate"):
+            module._check_failed_search_headers("1", header, {"data": entries})
+    for field, value in dict(id="2", status="running", statusReason=None, resultCount=0,
+                             completedAt=1, progress={}).items():
+        wrong = {**header, field: value}
+        for detail, listed in ((wrong, header), (header, wrong)):
+            with pytest.raises(RuntimeError, match="storage failure"):
+                module._check_failed_search_headers("1", detail, {"data": [listed]})
+
+
 def test_reopened_searches_reject_missing_extra_and_cross_session_observations():
     module = load_module()
     expected = {5: ("stopped", None, ("11"*16,)), 6: ("completed", None, ("33"*16,)), 7: ("stopped", None, ()),
-                8: ("completed", "server-continuation-timeout", ("44"*16,)),
+                8: ("completed", "server-continuation-timeout", ("44"*16,)), 10: ("running", None, ("55"*16,)),
                 9: ("completed", "server-page-limit", tuple(f"{i:02x}" * 16 for i in range(1, 7)))}
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.executescript("""
@@ -906,11 +945,12 @@ def test_reopened_searches_reject_missing_extra_and_cross_session_observations()
             CREATE TABLE search_result_observations (session_id, claim_id, observation_count);
             INSERT INTO search_sessions VALUES (5, 'stopped', NULL, 1), (6, 'completed', NULL, 1),
                 (7, 'stopped', NULL, 0), (8, 'completed', 'server-continuation-timeout', 1),
-                (9, 'completed', 'server-page-limit', 6);
+                (9, 'completed', 'server-page-limit', 6), (10, 'running', NULL, 1);
             INSERT INTO search_results VALUES (5, 1, X'11111111111111111111111111111111'),
                                               (6, 2, X'33333333333333333333333333333333'),
-                                              (8, 3, X'44444444444444444444444444444444');
-            INSERT INTO search_result_observations VALUES (5, 1, 1), (6, 2, 1), (8, 3, 1);
+                                              (8, 3, X'44444444444444444444444444444444'),
+                                              (10, 10, X'55555555555555555555555555555555');
+            INSERT INTO search_result_observations VALUES (5, 1, 1), (6, 2, 1), (8, 3, 1), (10, 10, 1);
         """)
         with connection:
             for i in range(6, 0, -1):
@@ -919,6 +959,8 @@ def test_reopened_searches_reject_missing_extra_and_cross_session_observations()
         module.check_reopened_searches(connection, expected)
         for change in (
             "UPDATE search_sessions SET result_count=1 WHERE id=7",
+            "UPDATE search_sessions SET status='completed' WHERE id=10",
+            "DELETE FROM search_result_observations WHERE session_id=10",
             "UPDATE search_sessions SET status_reason='server-page-limit' WHERE id=6",
             "UPDATE search_sessions SET status_reason=NULL WHERE id=8",
             "UPDATE search_sessions SET status_reason='server-continuation-timeout' WHERE id=9",
@@ -1139,6 +1181,11 @@ def test_peer_phase_retains_only_fixed_failure_fields(peer_phase, tmp_path, monk
             "observedCandidates": 1, "locallyFilteredCandidates": 1, "resultCount": 0,
         }
         assert report["partialSearchPhase"]["persistedAcrossReopen"]
+        assert report["searchFinalizationFailure"] == {
+            "status": "error", "statusReason": "search-finalization-storage-failed", "listAndDetail": True,
+            "results": 1, "observations": 1, "duplicateRequests": 0, "nextSearch": "completed",
+            "storedStatus": "running", "verifiedAcrossReopen": True,
+        }
         assert report["partialSearchPhase"]["server-continuation-timeout"] == {"results": 1, "moreRequests": 1}
         assert report["partialSearchPhase"]["server-page-limit"] == {"results": 6, "moreRequests": 5}
         assert handoff.call_args.kwargs["listener"] is listener

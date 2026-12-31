@@ -2,13 +2,50 @@ from __future__ import annotations
 
 import mmap
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from emule_test_harness import rust_shared_library_fixture as fixture
 from emule_test_harness import rust_shared_library_storage as storage
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name != "nt", reason="Windows mandatory byte-range locks")
+def test_locked_payload_preserves_fingerprint_and_releases_on_failure(tmp_path):
+    path = tmp_path / "locked.bin"
+    path.write_bytes(b"synthetic")
+    original = fixture.windows_native_fingerprint(path)
+    with pytest.raises(RuntimeError, match="abort scan"):
+        with fixture._locked_payload(path):
+            assert fixture.windows_native_fingerprint(path) == original
+            with pytest.raises(PermissionError):
+                path.read_bytes()
+            raise RuntimeError("abort scan")
+    assert path.read_bytes() == b"synthetic"
+    assert fixture.windows_native_fingerprint(path) == original
+
+
+@pytest.mark.unit
+def test_locked_failure_age_is_guarded_and_scoped():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE shared_file_scan_failures(path_id, source_fingerprint, updated_at_s, reason)")
+        db.executemany("INSERT INTO shared_file_scan_failures VALUES (?, ?, ?, ?)", [
+            (1, b"fixture", 100, "ingest I/O failed"),
+            (2, b"fixture", 100, "ingest I/O failed"),
+            (3, b"fixture", 100, "ingest failed"),
+        ])
+        db.commit()
+        for args in ((1, b"changed", 100), (1, b"fixture", 99), (3, b"fixture", 100)):
+            with pytest.raises(RuntimeError, match="changed before cooldown"):
+                fixture._age_locked_failure(db, *args)
+        fixture._age_locked_failure(db, 1, b"fixture", 100)
+        assert db.execute("SELECT updated_at_s FROM shared_file_scan_failures ORDER BY path_id").fetchall() == [
+            (39,), (100,), (100,),
+        ]
 
 
 @pytest.mark.unit
