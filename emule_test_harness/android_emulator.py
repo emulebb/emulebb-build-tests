@@ -5,6 +5,7 @@ from functools import partial
 import json
 import hashlib
 import http.client
+from ipaddress import IPv4Address
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -566,6 +567,98 @@ def _ini(path: Path, values: dict[str, str]) -> None:
     path.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
 
 
+def _disable_portal_checks(shell):
+    shell("settings", "put", "global", "captive_portal_mode", "0")
+    if shell("settings", "get", "global", "captive_portal_mode") != "0":
+        raise RuntimeError("Could not disable captive portal checks in the disposable guest")
+
+
+def _guest_addresses(shell):
+    """Match the active address without recording an interface name or IP."""
+    addresses = shell("ip", "-o", "-4", "address", "show")
+    rows = re.findall(r"(?m)^\d+:\s+([^\s@]+)(?:@\S+)?\s+inet\s+([0-9.]+)/", addresses)
+    networks = {}
+    for name, address in rows:
+        kind = "other"
+        if re.fullmatch(r"wlan\d+", name):
+            kind = "wifi"
+        elif name.startswith(("rmnet", "ccmni")):
+            kind = "cellular"
+        elif re.fullmatch(r"eth\d+", name):
+            kind = "ethernet"
+        networks[address] = kind if address not in networks else "ambiguous"
+    return {ip for ip, kind in networks.items() if kind == "wifi"}, networks
+
+
+def _airplane_mode(shell, enabled):
+    shell("cmd", "connectivity", "airplane-mode", "enable" if enabled else "disable")
+    if shell("settings", "get", "global", "airplane_mode_on") != ("1" if enabled else "0"):
+        raise RuntimeError("Could not switch the disposable guest radio")
+
+
+def _switch_wifi(shell, api, connected):
+    # Wi-Fi may stay suppressed if enabled during airplane mode. Cycle
+    # both together while mobile data and off-guest traffic remain blocked.
+    _airplane_mode(shell, not connected)
+    if api == 37:
+        shell("cmd", "wifi", "set-wifi-enabled", "enabled" if connected else "disabled")
+    else:
+        shell("svc", "wifi", "enable" if connected else "disable")
+
+
+def _prepare_hosted_apk_network(command, api: int) -> None:
+    """Settle the simulated Android 12 route before installing the signed APK."""
+    from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _startup_routes
+
+    def shell(*args):
+        return command(*PREFIX, "shell", *args)
+
+    if (api not in (31, 32) or shell("getprop", "ro.kernel.qemu") != "1"
+            or shell("getprop", "ro.debuggable") != "1" or shell("getprop", "sys.boot_completed") != "1"
+            or shell("getprop", "ro.build.version.sdk") != str(api) or shell("id", "-u") != "2000"
+            or shell("am", "get-current-user") != "0" or shell("pm", "list", "packages", "-u", APPLICATION_ID)):
+        raise RuntimeError("Hosted Android network preparation requires a fresh debuggable guest")
+
+    def settled(connected: bool, seconds: int) -> bool:
+        deadline = time.monotonic() + seconds
+        previous = stable_since = None
+        while time.monotonic() < deadline:
+            wifi, networks = _guest_addresses(shell)
+            now = time.monotonic()
+            if now >= deadline:
+                return False
+            if wifi != previous:
+                previous, stable_since = wifi, now
+            if now - stable_since >= 2 and "ambiguous" not in networks.values():
+                if not connected and not wifi:
+                    return True
+                if connected and len(wifi) == 1:
+                    try:
+                        address = IPv4Address(next(iter(wifi)))
+                    except ValueError:
+                        return False
+                    if (not (address.is_unspecified or address.is_loopback or address.is_link_local
+                             or address.is_multicast or address == IPv4Address("255.255.255.255"))
+                            and _startup_routes(shell)["frameworkDefault"] == "present" and time.monotonic() < deadline):
+                        return True
+            time.sleep(0.5)
+        return False
+
+    # WHY: Android 12 can discard its simulated route after an Internet check in
+    # the loopback-only container. Recreate it at most once, before app execution.
+    # The daemon still has to establish its own per-UID route and authenticate.
+    _disable_portal_checks(shell)
+    if settled(True, 8):
+        return
+    shell("svc", "data", "disable")
+    _switch_wifi(shell, api, False)
+    if settled(False, 30):
+        _switch_wifi(shell, api, True)
+        if settled(True, 75):
+            return
+    raise RuntimeError("Hosted Android guest lacks stable IPv4 before APK installation")
+
+
 def _set_interactive_power(command, *, enabled: bool) -> None:
     """Hold a disposable AVD awake on AC, USB or wireless power only during UI checks."""
     settings = ("-s", "emulator-5554", "shell", "settings")
@@ -771,8 +864,10 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             from .android_apk_lifecycle import exercise
             release_display = None
             if universal_api28 and not older_apk and not upgrade and apk_payload.get("origin") == "github-actions":
-                value["phase"] = "apk-display-setup"
                 del value["property"]
+                if api in (31, 32):
+                    _prepare_hosted_apk_network(command, api)
+                value["phase"] = "apk-display-setup"
                 _set_interactive_power(command, enabled=True)
                 release_display = partial(_set_interactive_power, command, enabled=False)
             if apk34_rollback_preflight:

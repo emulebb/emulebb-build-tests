@@ -26,7 +26,7 @@ from .android_apk_lifecycle import (
     admit_upgrade_baseline, require_android_network_settings, require_fresh_seed_discovery_disabled, verified_apk,
 )
 from .android_apk_upgrade import BOOTSTRAP, PROFILE, capture_stopped_profile, require_upgrade_pair
-from .android_emulator import _app_identity
+from .android_emulator import _app_identity, _disable_portal_checks, _guest_addresses, _switch_wifi
 from .paths import get_workspace_output_root
 from .rust_local_ed2k import request_json, require_download_id
 from .rust_rest_contract import settings_patch
@@ -101,12 +101,6 @@ def _offline(shell, api, *, install=False):
         shell(tool, "-w", "5", "-C", "OUTPUT", *rule)
         if shell(tool, "-w", "5", "-S", "OUTPUT", "1").split() != ["-A", "OUTPUT", *rule]:
             raise RuntimeError("Guest egress denial is not the first output rule")
-
-
-def _disable_portal_checks(shell):
-    shell("settings", "put", "global", "captive_portal_mode", "0")
-    if shell("settings", "get", "global", "captive_portal_mode") != "0":
-        raise RuntimeError("Could not disable captive portal checks in the disposable guest")
 
 
 def _prepare(command, shell, api, abi, evidence):
@@ -298,39 +292,6 @@ def _health_instance(port):
         return instance
     finally:
         connection.close()
-
-
-def _guest_addresses(shell):
-    """Match the active address without recording an interface name or IP."""
-    addresses = shell("ip", "-o", "-4", "address", "show")
-    rows = re.findall(r"(?m)^\d+:\s+([^\s@]+)(?:@\S+)?\s+inet\s+([0-9.]+)/", addresses)
-    networks = {}
-    for name, address in rows:
-        kind = "other"
-        if re.fullmatch(r"wlan\d+", name):
-            kind = "wifi"
-        elif name.startswith(("rmnet", "ccmni")):
-            kind = "cellular"
-        elif re.fullmatch(r"eth\d+", name):
-            kind = "ethernet"
-        networks[address] = kind if address not in networks else "ambiguous"
-    return {ip for ip, kind in networks.items() if kind == "wifi"}, networks
-
-
-def _airplane_mode(shell, enabled):
-    shell("cmd", "connectivity", "airplane-mode", "enable" if enabled else "disable")
-    if shell("settings", "get", "global", "airplane_mode_on") != ("1" if enabled else "0"):
-        raise RuntimeError("Could not switch the disposable guest radio")
-
-
-def _switch_wifi(shell, api, connected):
-    # Wi-Fi may stay suppressed if enabled during airplane mode. Cycle
-    # both together while mobile data and off-guest traffic remain blocked.
-    _airplane_mode(shell, not connected)
-    if api == 37:
-        shell("cmd", "wifi", "set-wifi-enabled", "enabled" if connected else "disabled")
-    else:
-        shell("svc", "wifi", "enable" if connected else "disable")
 
 
 def _failed_wifi(shell):
