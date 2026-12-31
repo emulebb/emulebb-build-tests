@@ -286,7 +286,11 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
         with pytest.raises(RuntimeError):
             subject.prove_library_reads(fetch, spec=spec, sample=lambda: samples.append(1))
         return
-    report = subject.prove_library_reads(fetch, spec=spec, sample=lambda: samples.append(1))
+    pair = subject.LibraryPagePair()
+    report = subject.prove_library_reads(fetch, spec=spec, sample=lambda: samples.append(1), page_pair=pair)
+    assert pair.depth == 2 and pair.boundary == ("file-000001.bin", f"{2:032x}")
+    assert pair.deep == pair.first + "&cursor=2"
+    assert "cursor=" not in json.dumps(report) and "cursor=" not in repr(pair)
     assert report["ok"] is True
     assert len(report["traversals"]) == 25
     for traversal in report["traversals"][:20]:
@@ -302,10 +306,36 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
 
 
 @pytest.mark.unit
+def test_library_read_qualification_keeps_nearest_full_page_to_ninety_percent(monkeypatch):
+    monkeypatch.setattr(subject, "LIBRARY_FILE_SORTS", ("displayName",))
+    monkeypatch.setattr(subject, "LIBRARY_SUBSTRING_PROBES", ())
+    pair = subject.LibraryPagePair()
+    paths = []
+
+    def fetch(path):
+        query = parse_qs(urlsplit(path).query)
+        offset = int(query.get("cursor", ["0"])[0])
+        if query["order"] == ["asc"]:
+            paths.append(path)
+        indices = range(4001) if query["order"] == ["asc"] else range(4000, -1, -1)
+        rows = [{"displayName": f"{i:04d}", "hash": f"{i:032x}", "present": True, "sharingEnabled": True}
+                for i in indices[offset:offset + 200]]
+        more = offset + len(rows) < len(indices)
+        return {"data": rows, "meta": {"hasMore": more, "nextCursor": str(offset + 200) if more else None}}
+
+    subject.prove_library_reads(fetch, spec=SimpleNamespace(file_count=4001), sample=lambda: None, page_pair=pair)
+    assert len(paths) == 21 and pair.first == paths[0] and pair.deep == paths[18]
+    assert pair.depth == 3600 and pair.rows == 200
+    assert pair.boundary == ("3599", f"{3599:032x}")
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(("fault", "low_resource"), [
     (fault, False) for fault in (None, "activation", "no-hashing", "no-byte-growth", "budget", "scan",
                                  "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown",
-                                 "page-timeout", "page-overrun", "page-http-failure", "page-deadline")
+                                 "page-timeout", "page-overrun", "page-http-failure", "page-deadline",
+                                 "deep-http", "deep-order", "deep-cursor", "deep-empty", "deep-ineligible",
+                                 "deep-short", "deep-miss", "deep-unverified", "deep-late", "deep-static")
 ] + [(fault, True) for fault in (None, "disabled-after-restart", "restart-detail-timeout",
                                   "restart-detail-deadline", "restart-detail-rest-error", "restart-parts-timeout")])
 def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(
@@ -318,6 +348,12 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     incoming = profile / "incoming" / "Foundation.Coupled.Payload.bin"
     started, stopped, scans, source_settings, mutations = [], [], [], [], []
     paging_cursors = []
+    pair = subject.LibraryPagePair(
+        first="/library/files?view=shared&limit=200&sort=displayName&order=asc",
+        deep="/library/files?view=shared&limit=200&sort=displayName&order=asc&cursor=opaque%2Btoken",
+        depth=1800, rows=200, boundary=("1799", f"{1799:032x}"),
+    )
+    comparison_reads = []
     page_timeouts = []
     clock = 100.0
     source_process = object()
@@ -405,8 +441,30 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert parsed.path == "/api/v1/library/files"
         assert request.get_method() == "GET" and request.get_header("X-api-key") == subject.API_KEY
         query = parse_qs(parsed.query)
-        assert query["view"] == ["shared"] and query["limit"] == ["50"]
+        assert query["view"] == ["shared"]
         cursor = query.get("cursor", [None])[0]
+        if query["limit"] == ["200"]:
+            assert timeout == 10
+            comparison_reads.append(parsed.path.removeprefix("/api/v1") + "?" + parsed.query)
+            assert cursor in (None, "opaque+token")
+            if cursor and fault == "deep-http":
+                raise HTTPError(request.full_url, 500, "error", {}, io.BytesIO(b'{"error":{"code":"INTERNAL"}}'))
+            if cursor and fault == "deep-miss":
+                state["hashing"] = False
+            clock += 0.25 if cursor else 0.125
+            offset = (0 if fault == "deep-order" else 1800) if cursor else 0
+            rows = [{"hash": f"{i:032x}", "displayName": f"{i:04d}", "present": True,
+                     "sharingEnabled": not (cursor and fault == "deep-ineligible")}
+                    for i in range(offset, offset + 200)]
+            if cursor and fault == "deep-short":
+                rows.pop()
+            document = {"data": [] if cursor and fault == "deep-empty" else rows,
+                        "meta": {"apiVersion": "v1", "hasMore": not cursor or fault == "deep-cursor",
+                                 "nextCursor": "another" if not cursor else cursor if fault == "deep-cursor" else None}}
+            response = io.BytesIO(json.dumps(document).encode())
+            response.status = 200
+            return response
+        assert query["limit"] == ["50"]
         assert cursor in (None, "next")
         paging_cursors.append(cursor)
         page_timeouts.append(timeout)
@@ -452,6 +510,10 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             raise TimeoutError("adjacent route socket timeout")
         state["parts"] += 1
         count = state["parts"]
+        if count in (3, 4, 5) and (fault is None or fault.startswith("deep-")) and not low_resource:
+            current = min(count, 4) if fault == "deep-static" else count
+            return {"partCount": 1, "presentBytes": 10 if fault == "deep-late" else current,
+                    "verifiedBytes": 0 if fault == "deep-unverified" else current - 2}
         present = 1 if fault == "no-byte-growth" and count < 4 else (1, 3, 6, 10)[min(count - 1, 3)]
         return {"partCount": 1, "presentBytes": present, "verifiedBytes": 10 if present == 10 else 0}
 
@@ -514,12 +576,13 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             client=receiver, process=object(), sampler=sample, evidence=evidence,
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
-            watch_root=tmp_path if not low_resource and (fault is None or fault.startswith("page-")) else None,
+            watch_root=tmp_path if not low_resource and (fault is None or fault.startswith(("page-", "deep-"))) else None,
+            page_pair=pair,
             reload_args={"label": "onePercentMutation", "timeout_seconds": 2.0 if fault == "page-deadline" else 60.0,
                          "poll_seconds": 2.0},
             require_hashing_overlap=not low_resource, low_resource_restart=restart if low_resource else None,
         )
-    if fault and fault != "restart-detail-timeout":
+    if fault and fault not in ("restart-detail-timeout", "deep-miss", "deep-unverified", "deep-late", "deep-static"):
         expected_error = (subject.rust_local_ed2k.RustRestFailure if fault == "page-http-failure" else
                           TimeoutError if fault.startswith("page-") or fault == "restart-parts-timeout" else
                           jsonschema.ValidationError if fault == "activation" else
@@ -527,6 +590,11 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         with pytest.raises(expected_error) as failure:
             run()
         assert evidence["status"] == "failed"
+        if fault.startswith("deep-"):
+            assert comparison_reads == [pair.first, pair.deep]
+            assert "opaque" not in json.dumps(evidence) and "opaque" not in str(failure.value)
+            assert evidence["libraryPaging"]["comparison"]["pairsDuringHashing"] == 0
+            assert "deep" in evidence["libraryPaging"]["comparison"]["samples"][0]
         if fault == "restart-detail-deadline":
             assert isinstance(failure.value, subject.rust_local_ed2k.WaitDeadlineExceeded)
             assert evidence["postRestartCompletionDetail"]["attemptCount"] == 1
@@ -563,6 +631,12 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             assert evidence["activeHashObservations"] == (0 if fault == "no-hashing" else 2)
             assert evidence["baselineRestored"]["ok"] and evidence["sourceShutdown"]["exitCode"] == 0
             assert evidence["delivery"]["ownership"] == "owned"
+    elif fault == "deep-late":
+        assert run()["label"] == "onePercentMutation"
+        comparison = evidence["libraryPaging"]["comparison"]
+        assert comparison["status"] == "not-observed" and comparison["completedPairs"] == 0
+        assert comparison["samples"][0]["before"]["presentBytes"] == 10
+        assert not comparison_reads
     elif low_resource:
         assert run() == {}
         assert evidence["activationServer"] == evidence["activationServerAfterRestart"]
@@ -584,6 +658,27 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert evidence["activeHashObservations"] == 2
         assert evidence["libraryPaging"]["completedTraversals"] == 2
         assert evidence["libraryPaging"]["duringHashing"] == 1
+        comparison = evidence["libraryPaging"]["comparison"]
+        assert comparison_reads == [pair.first, pair.deep]
+        assert comparison["baselineRowsBeforeDeep"] == 1800
+        assert comparison["status"] == ("not-observed" if fault == "deep-miss" else "hashing-observed")
+        assert comparison["completedPairs"] == 1
+        assert comparison["pairsWithVerifiedGrowthDuringHashing"] == int(fault in (None, "deep-static"))
+        assert comparison["pairsDuringHashing"] == int(fault != "deep-miss")
+        trial, = comparison["samples"]
+        assert trial["first"]["elapsedSeconds"] == 0.125 and trial["deep"]["elapsedSeconds"] == 0.25
+        assert trial["first"]["rows"] == trial["deep"]["rows"] == 200
+        assert trial["before"]["activeHashCount"] == 1 and trial["after"]["activeHashCount"] == int(fault != "deep-miss")
+        assert trial["first"]["duringHashing"] is True
+        assert trial["deep"]["duringHashing"] is (fault != "deep-miss")
+        growth = int(fault != "deep-static")
+        assert trial["presentBytesDelta"] == 1 + growth
+        assert trial["first"]["presentBytesDelta"] == 1
+        assert trial["deep"]["presentBytesDelta"] == growth
+        assert trial["first"]["verifiedBytesDelta"] == int(fault != "deep-unverified")
+        assert trial["deep"]["verifiedBytesDelta"] == int(fault not in ("deep-static", "deep-unverified"))
+        assert trial["verifiedBytesDelta"] == (0 if fault == "deep-unverified" else 1 + growth)
+        assert "opaque" not in json.dumps(evidence)
         assert paging_cursors[:2] == [None, "next"]
         assert page_timeouts[:2] == [10, 10]
         assert evidence["libraryPaging"]["pageAttempts"] >= 2

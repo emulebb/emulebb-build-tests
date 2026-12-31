@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
@@ -644,7 +645,8 @@ class RestClient:
         except Exception as exc:
             if record:
                 self.errors.append(
-                    {"method": method, "path": path, "errorType": type(exc).__name__}
+                    {"method": method, "path": path.split("?", 1)[0] if "cursor=" in path else path,
+                     "errorType": type(exc).__name__}
                 )
             raise
         finally:
@@ -1316,9 +1318,27 @@ def retained_download_observation(
     return observed
 
 
+@dataclass
+class LibraryPagePair:
+    """Keep only two matching requests and the deep boundary outside public evidence."""
+
+    first: str = field(default="", repr=False)
+    deep: str = field(default="", repr=False)
+    depth: int = 0
+    rows: int = 0
+    boundary: tuple[str, str] | None = field(default=None, repr=False)
+
+
+def _shared_name_key(row: dict) -> tuple[str, str]:
+    if row.get("present") is not True or row.get("sharingEnabled") is not True:
+        raise RuntimeError("library shared traversal returned an ineligible row")
+    return row["displayName"].lower(), row["hash"]
+
+
 def prove_library_reads(
     fetch_page: Callable[[str], dict], *, spec: FixtureSpec,
     sample: Callable[[], object],
+    page_pair: LibraryPagePair | None = None,
 ) -> dict[str, object]:
     """Stream all sort directions and literal searches, retaining only page summaries.
 
@@ -1343,6 +1363,14 @@ def prove_library_reads(
             latency = time.monotonic() - page_started
             max_page_latency = max(max_page_latency, latency)
             rows = document.get("data", [])
+            if page_pair is not None and (sort, order, search) == ("displayName", "asc", None):
+                target = spec.file_count * 9 // 10
+                if not row_count:
+                    page_pair.first = path
+                    page_pair.rows = len(rows)
+                elif (len(rows) == page_pair.rows
+                      and (not page_pair.deep or abs(row_count - target) < abs(page_pair.depth - target))):
+                    page_pair.deep, page_pair.depth, page_pair.boundary = path, row_count, previous
             summary = {
                 "latencySeconds": round(latency, 6),
                 "rows": len(rows),
@@ -1359,13 +1387,11 @@ def prove_library_reads(
         for row in rust_rest_contract.iter_library_files(
             fetch, view="shared", sort=sort, order=order, search=search,
         ):
-            name = row["displayName"].lower()
-            if row.get("present") is not True or row.get("sharingEnabled") is not True:
-                raise RuntimeError("library shared traversal returned an ineligible row")
+            name, file_hash = _shared_name_key(row)
             if search is not None and search.lower() not in name:
                 raise RuntimeError("library substring traversal returned a nonmatching name")
             if sort == "displayName":
-                key = (name, row["hash"])
+                key = (name, file_hash)
             else:
                 value = row.get(sort)
                 nullable = sort in ("sizeBytes", "lastUploadRequestedAt", "lastUploadedAt")
@@ -1393,6 +1419,71 @@ def prove_library_reads(
             "elapsedSeconds": round(time.monotonic() - started, 3),
         })
     return {"ok": True, "traversals": traversals}
+
+
+def _validate_coupled_page(document: dict, path: str, boundary: tuple[str, str] | None) -> int:
+    """Validate a single replay without following its next cursor over HTTP."""
+    cursor = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("cursor", [None])[0]
+    previous = boundary
+    count = 0
+    # The canonical iterator validates continuation metadata only when resumed.
+    # Terminate locally at that point, after checking that replay also advanced.
+    def page(request: str) -> dict:
+        if "cursor=" not in request:
+            return document
+        if document["meta"]["nextCursor"] == cursor:
+            raise RuntimeError("coupled library cursor did not advance")
+        return {"data": [], "meta": {"hasMore": False, "nextCursor": None}}
+
+    for row in rust_rest_contract.iter_library_files(page, view="shared", sort="displayName"):
+        key = _shared_name_key(row)
+        if previous is not None and key <= previous:
+            raise RuntimeError("coupled library page did not strictly advance")
+        previous = key
+        count += 1
+    if not count:
+        raise RuntimeError("coupled library page was empty")
+    return count
+
+
+def _compare_library_pages(
+    pair: LibraryPagePair, comparison: dict, payload_bytes: int, *,
+    snapshot: Callable[[], dict], read_page: Callable[[str, dict], dict],
+) -> None:
+    """Bracket each request separately. Verification can stop between pages."""
+    before = snapshot()
+    trial = {"before": before}
+    comparison["samples"].append(trial)
+    if before["activeHashCount"] <= 0 or not 0 < before["presentBytes"] < payload_bytes:
+        trial["duringHashing"] = False
+        return
+    for label, path, boundary, prior, following in (
+        ("first", pair.first, None, "before", "between"),
+        ("deep", pair.deep, pair.boundary, "between", "after"),
+    ):
+        metrics = trial[label] = {}
+        started = time.monotonic()
+        try:
+            document = read_page(path, metrics)
+        finally:
+            metrics["elapsedSeconds"] = round(time.monotonic() - started, 6)
+        metrics["rows"] = _validate_coupled_page(document, path, boundary)
+        if metrics["rows"] != pair.rows:
+            raise RuntimeError("coupled library page size differed from the baseline")
+        left, right = trial[prior], snapshot()
+        trial[following] = right
+        metrics["duringHashing"] = left["activeHashCount"] > 0 and right["activeHashCount"] > 0
+        for key in ("presentBytes", "verifiedBytes"):
+            metrics[key + "Delta"] = right[key] - left[key]
+    comparison["completedPairs"] += 1
+    trial["duringHashing"] = trial["first"]["duringHashing"] and trial["deep"]["duringHashing"]
+    for key in ("presentBytes", "verifiedBytes"):
+        trial[key + "Delta"] = trial["after"][key] - before[key]
+    if trial["duringHashing"]:
+        comparison["pairsDuringHashing"] += 1
+        comparison["status"] = "hashing-observed"
+        if trial["verifiedBytesDelta"] > 0:
+            comparison["pairsWithVerifiedGrowthDuringHashing"] += 1
 
 
 class UploadListPoller:
@@ -1586,6 +1677,7 @@ def run_coupled_reload(
     require_hashing_overlap: bool = True,
     kad_publications: CoupledKadPublications | None = None,
     watch_root: Path | None = None,
+    page_pair: LibraryPagePair | None = None,
     low_resource_restart: Callable[..., tuple] | None = None,
     retained_expected: dict[str, int] | None = None,
     low_disk_transfer: Callable[[str, int], None] | None = None,
@@ -1729,11 +1821,20 @@ def run_coupled_reload(
         last_library_probe = 0.0
         if watch_root is not None:
             evidence["libraryPaging"] = {"completedTraversals": 0, "duringHashing": 0}
+            if page_pair is not None:
+                evidence["libraryPaging"]["comparison"] = {
+                    "status": "not-observed" if page_pair.deep else "no-comparable-baseline-page",
+                    "sort": "displayName", "order": "asc", "limit": 200,
+                    "baselineRowsBeforeDeep": page_pair.depth,
+                    "samples": [], "completedPairs": 0, "pairsDuringHashing": 0,
+                    "pairsWithVerifiedGrowthDuringHashing": 0,
+                }
         if kad_publications is not None:
             evidence["kadSamplesDuringHashing"] = 0
 
-        def read_library_page(path: str) -> dict:
-            paging = evidence["libraryPaging"]
+        def read_library_page(path: str, paging: dict | None = None) -> dict:
+            if paging is None:
+                paging = evidence["libraryPaging"]
 
             def fetch() -> dict:
                 timeout = min(STATUS_LATENCY_LIMIT_SECONDS, remaining())
@@ -1751,17 +1852,37 @@ def run_coupled_reload(
                     raise TimeoutError("coupled library page exceeded its observation budget")
                 return document
 
-            return native._parallel_read(fetch, read_attempts, path=path)
+            try:
+                return native._parallel_read(fetch, read_attempts, path=path.split("?", 1)[0])
+            except rust_local_ed2k.RustRestFailure as error:
+                # WHY: the native transport includes the full cursor URL in its exception.
+                raise rust_local_ed2k.RustRestFailure(
+                    f"GET /library/files HTTP {error.status}", status=error.status,
+                    detail=json.dumps({"error": {"code": error.response_error.get("code")}}),
+                ) from None
+            except RuntimeError as error:
+                if path in str(error):
+                    raise RuntimeError("unexpected coupled library page response") from None
+                raise
+
+        def part_totals() -> dict:
+            return native._parallel_read(
+                lambda: rust_local_ed2k.download_part_totals(base_url, API_KEY, job_id),
+                read_attempts, path=f"/downloads/{job_id}/parts",
+            )
+
+        def paging_snapshot() -> dict:
+            progress = compact_progress(read("/library/scan"))
+            totals = part_totals()
+            return {"activeHashCount": int(progress.get("activeHashCount") or 0),
+                    "presentBytes": totals["presentBytes"], "verifiedBytes": totals["verifiedBytes"]}
 
         def observe(progress: dict[str, object], *, detail: dict | None = None) -> dict[str, object]:
             nonlocal previous_hashing_bytes, last_print, last_library_probe
             source_sampler.maybe_sample()
             sampler.maybe_sample()
             row = read(f"/downloads/{job_id}") if detail is None else detail
-            totals = native._parallel_read(
-                lambda: rust_local_ed2k.download_part_totals(base_url, API_KEY, job_id),
-                read_attempts, path=f"/downloads/{job_id}/parts",
-            )
+            totals = part_totals()
             resources = read("/stats")["downloadResources"]
             rust_openapi_responses.validate_openapi_schema(openapi, resource_schema, resources)
             resident = resources["residentMemory"]
@@ -1803,6 +1924,14 @@ def run_coupled_reload(
                             evidence["kadSamplesDuringHashing"] += 1
                         if traversed_pages:
                             evidence["libraryPaging"]["duringHashing"] += 1
+                if (watch_root is not None and page_pair is not None and page_pair.deep
+                        and observed["activeHashCount"] > 0):
+                    comparison = evidence["libraryPaging"]["comparison"]
+                    if not comparison["samples"] or (traversed_pages and len(comparison["samples"]) < 3):
+                        _compare_library_pages(
+                            page_pair, comparison, payload["sizeBytes"],
+                            snapshot=paging_snapshot, read_page=read_library_page,
+                        )
             if observed["activeHashCount"] > 0:
                 evidence["activeHashObservations"] += 1
                 if previous_hashing_bytes is not None and observed["presentBytes"] > previous_hashing_bytes:
@@ -4548,8 +4677,9 @@ def run_campaign(
             return client.request("GET", path, timeout_seconds=min(120.0, remaining_seconds()))
 
         read_start = len(sampler.samples)
+        page_pair = LibraryPagePair()
         report["libraryReads"] = prove_library_reads(
-            fetch_library_page, spec=spec, sample=sampler.maybe_sample,
+            fetch_library_page, spec=spec, sample=sampler.maybe_sample, page_pair=page_pair,
         )
         report["libraryReads"]["process"] = sampler.summary(read_start)
 
@@ -4784,6 +4914,7 @@ def run_campaign(
             poll_upload_lists=True,
             kad_publications=kad_publications,
             watch_root=watch_root if kad_publications is not None else None,
+            page_pair=page_pair,
             reload_args={"label": "onePercentMutation", "disk_counter_key": target.get("counterKey"),
                          "expected_scanned": spec.file_count, "timeout_seconds": remaining_seconds(),
                          "poll_seconds": args.poll_seconds, "completion_logs": mutation_completion_logs},
