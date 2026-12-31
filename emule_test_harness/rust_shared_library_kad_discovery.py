@@ -49,9 +49,19 @@ LIMITS = {"none", "host", "operator", "upload", "contacts", "destinationWindow",
 ACKS = ("sourceAckedContactsTotal", "keywordAckedContactsTotal", "notesAckedContactsTotal")
 
 
+GATE_FLAGS = ("running", "bootstrapped", "gateAllowed")
+GATE_COUNTERS = ("updatedAt", "inspectedCount", "inFlightCount")
+GATE_PHASES = {"waitingBootstrap", "scanning", "publishing", "idle", "dhtSearchBusy", "blocked", "stopped"}
+GATE_REASONS = {
+    "", "kadNotBootstrapped", "kadNotConnected", "firewalledWithoutBuddyOrUdp", "dhtSearchBusy", "blocked",
+}
+PROOF_SECONDS = 126 * 60
+PUBLICATION_WINDOW = 5 * 3600
+
+
 @dataclass
 class PublicationWitnesses:
-    """Keep the firewall tester outside routing until a fresh NODE referral."""
+    """Offer one unbiased tester at startup and at each natural hourly recheck."""
 
     port: int
     tester: LocalKadPeer
@@ -59,6 +69,22 @@ class PublicationWitnesses:
     seed_ip: str
     reader_ip: str
     armed: threading.Event = field(default_factory=threading.Event)
+    renewals: tuple[LocalKadPeer, ...] = ()
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _active: LocalKadPeer | None = field(default=None, init=False)
+    _offered: dict[str, float] = field(default_factory=dict, init=False)
+    _last_reply: float | None = field(default=None, init=False)
+    _max_gap: float = field(default=0.0, init=False)
+    _verified: int = field(default=0, init=False)
+    _distinct: set[str] = field(default_factory=set, init=False)
+    _rejected: int = field(default=0, init=False)
+    _exhausted: bool = field(default=False, init=False)
+
+    # Ordinary NODE walks can expose a tester before the hourly firewall walk.
+    # Retain a referral for the walk, then allow another IP if no probe arrived.
+    _RENEW_AFTER = 3600 - 5
+    _OFFER_SECONDS = 120
+    _REUSE_AFTER = 360
 
     def advertise_index(self, database: Path, udp_port: int, tcp_port: int) -> None:
         """Refer STORE lookups to the real peer, never to the reader or fresh tester."""
@@ -67,7 +93,75 @@ class PublicationWitnesses:
             reporter.store_referral = contact
 
     def referrals(self, _target: bytes) -> tuple[LocalKadPeer, ...]:
-        return (self.tester,) if self.armed.is_set() else ()
+        if not self.armed.is_set():
+            return ()
+        # All ten reporters can receive the same walk concurrently.
+        with self._lock:
+            now = time.monotonic()
+            if self._last_reply is None:
+                self._active = self.tester
+                return (self.tester,)
+            if not self.renewals or now - self._last_reply < self._RENEW_AFTER:
+                return ()
+            # WHY: An inbound UDP packet permanently biases this IP. Only
+            # reuse a previously clean tester after exhausting unused IPs and
+            # waiting well beyond the daemon's 180-second recent-use guard.
+            eligible = [peer for peer in self.renewals if not peer.evidence().get("priorUdpPackets")]
+            if self._active is not None and self._active in eligible and (
+                now - self._offered[self._active.bind_ip] < self._OFFER_SECONDS
+            ):
+                return (self._active,)
+
+            def last_offer(peer: LocalKadPeer) -> float:
+                return self._offered.get(peer.bind_ip, float("-inf"))
+
+            available = (peer for peer in eligible if now - last_offer(peer) >= self._REUSE_AFTER)
+            self._active = min(available, key=last_offer, default=None)
+            if self._active is None:
+                self._exhausted = True
+                return ()
+            self._offered[self._active.bind_ip] = now
+            return (self._active,)
+
+    def _valid_probe(self, request: dict) -> bool:
+        return (
+            request["internalPort"] == self.port and request["externalPort"] == 0
+            and request["priorUdp"] is False and request["senderKeyPresent"] is True
+        )
+
+    def _record_reply(self, tester: LocalKadPeer, request: dict) -> None:
+        """Anchor the next window to a completed send, independent of REST polling."""
+        with self._lock:
+            now = time.monotonic()
+            if (
+                tester is not self._active or not self._valid_probe(request)
+                or (tester is not self.tester and now - self._offered[tester.bind_ip] >= self._OFFER_SECONDS)
+            ):
+                self._rejected += 1
+                return
+            self._verified += 1
+            self._distinct.add(tester.bind_ip)
+            if self._last_reply is not None:
+                self._max_gap = max(self._max_gap, now - self._last_reply)
+            self._last_reply = now
+            self._active = None
+
+    def renewal_evidence(self) -> dict:
+        """Count sent keyed probes separately from daemon acceptance and publication."""
+        with self._lock:
+            reporters = sum(peer.reported_referral_port for peer in self.reporters)
+            biased = sum(peer.evidence().get("biasedRequests", 0) for peer in (self.tester, *self.renewals))
+            return {
+                "ok": self.armed.is_set() and reporters >= 2 and self._verified > 0
+                and not (biased or self._rejected or self._exhausted),
+                "verifiedReplies": self._verified, "distinctTesters": len(self._distinct),
+                "maximumGapSeconds": round(self._max_gap, 3),
+                "lastReplyAgeSeconds": (
+                    round(time.monotonic() - self._last_reply, 3) if self._last_reply is not None else None
+                ),
+                "biasedRequests": biased, "distinctPortReporters": reporters,
+                "rejectedReplies": self._rejected, "poolExhausted": self._exhausted,
+            }
 
     @property
     def endpoints(self) -> frozenset[str]:
@@ -81,8 +175,7 @@ class PublicationWitnesses:
         valid = (
             self.armed.is_set() and reporters >= 2 and keyed == 1
             and proof.get("unbiasedRequests") == 1 and len(details) == 1
-            and details[0]["internalPort"] == self.port and details[0]["externalPort"] == 0
-            and details[0]["priorUdp"] is False and details[0]["senderKeyPresent"] is True
+            and self._valid_probe(details[0])
         )
         return {
             "ok": valid, "armed": self.armed.is_set(), "distinctPortReporters": reporters,
@@ -90,20 +183,39 @@ class PublicationWitnesses:
         }
 
 
-def start_publication_witnesses(owned: ExitStack, address: str, port: int) -> PublicationWitnesses:
-    """Use private peers for routing and one fresh IP for the unsolicited UDP reply."""
+def start_publication_witnesses(
+    owned: ExitStack, address: str, port: int, *, observe_seconds: int = 0,
+) -> PublicationWitnesses:
+    """Reserve a bounded pool of private firewall testers separate from routing and STORE."""
+    class FirewallTester(LocalKadPeer):
+        def _kad_reply(self, packet: bytes, peer: tuple[str, int]) -> None:
+            # The base receiver still records prior UDP. Never act as a Kad index.
+            return None
+
+        def _send_keyed_probe(self, packet: bytes, host: str, internal: int, port: int) -> None:
+            super()._send_keyed_probe(packet, host, internal, port)
+            proof._record_reply(self, self._firewall_requests[-1])
+
     # The managed eD2K server assigns private addresses LowID. A real callback
     # path is therefore required even when all listeners are on this host.
     # Kad routing excludes the local IP even on another port. Keep the
     # querying socket independent of both publisher and index identities.
-    hosts = native_kad_network.acquire_private_peers(owned, 13)
-    if len(set(hosts)) != 13 or address in hosts:
+    # One startup tester, then one per hour plus two spare IPs for ordinary
+    # NODE traffic. Even a seven-day observation uses at most ten testers.
+    count = 1 if observe_seconds < 3600 else min(10, 3 + observe_seconds // 3600)
+    hosts = native_kad_network.acquire_private_peers(owned, 12 + count)
+    if len(set(hosts)) != 12 + count or address in hosts:
         raise ValueError("Private Kad witnesses must have distinct addresses")
-    tester = LocalKadPeer(hosts[0], {address}, firewall_reply="keyed-probe")
-    owned.callback(tester.close)
-    tester.start()
-    proof = PublicationWitnesses(port, tester, [], hosts[1], hosts[2])
-    for host in hosts[3:]:
+    # Retain the original seed, reader and reporter slots in longer runs.
+    testers = []
+    for host in (hosts[0], *hosts[13:]):
+        tester = FirewallTester(host, {address}, firewall_reply="keyed-probe")
+        owned.callback(tester.close)
+        testers.append(tester)
+    proof = PublicationWitnesses(port, testers[0], [], hosts[1], hosts[2], renewals=tuple(testers[1:]))
+    for tester in testers:
+        tester.start()
+    for host in hosts[3:13]:
         reporter = LocalKadPeer(
             host, {address, proof.seed_ip}, route_referrals=proof.referrals,
             referral_peer=(address, port), node_only_referrals=True,
@@ -341,10 +453,77 @@ def _snapshot(publish: dict, elapsed: float) -> dict:
         raise ValueError("Missing or invalid Kad publication coverage limit")
     if any(type(publish.get(key)) is not int or publish[key] < 0 for key in ACKS):
         raise ValueError("Missing Kad acknowledgement counters")
+    if (
+        any(type(publish.get(key)) is not bool for key in GATE_FLAGS)
+        or any(type(publish.get(key)) is not int or publish[key] < 0 for key in GATE_COUNTERS)
+        or publish.get("phase") not in GATE_PHASES
+        or publish.get("gateBlockReason") not in GATE_REASONS
+    ):
+        raise ValueError("Missing or invalid Kad gate diagnostics")
     return {
         "elapsedSeconds": round(elapsed, 3),
+        **{key: publish[key] for key in (*GATE_FLAGS, *GATE_COUNTERS, "phase", "gateBlockReason")},
         **{key: coverage[key] for key in (*COVERAGE_INTS, *COVERAGE_FLAGS, "limitingFactor")},
         **{key: publish[key] for key in ACKS},
+    }
+
+
+def _status_sample(status: dict, elapsed: float) -> dict:
+    # The gate may open via HighID, TCP or a Buddy. Check UDP independently.
+    row = _snapshot(status["runtimeDiagnostics"]["kadPublish"], elapsed)
+    identity = status["servers"]["ed2kIdState"]
+    udp = status["kad"]["firewallState"]
+    if identity not in ("unknown", "low", "high") or udp not in ("unknown", "open", "firewalled"):
+        raise ValueError("Invalid status reachability")
+    return {**row, "ed2kIdState": identity, "firewallState": udp}
+
+
+def _open_low_id(row: dict) -> bool:
+    return (
+        row["running"] and row["bootstrapped"] and row["gateAllowed"]
+        and row["ed2kIdState"] == "low" and row["firewallState"] == "open"
+    )
+
+
+def publication_continuity(samples: list[dict], proof: dict) -> dict:
+    """Do not accept old index hits as evidence of an active LowID publisher."""
+    first, last = samples[0], samples[-1]
+    duration = last["elapsedSeconds"] - first["elapsedSeconds"]
+    reasons = sorted({row["gateBlockReason"] for row in samples if row["gateBlockReason"]})
+    # Split at the first sample after each reachability and coverage boundary.
+    # Coalesce only intervals too short to include two further observations.
+    interval = max(5, duration / 600)
+    boundaries = {offset for period in (PROOF_SECONDS, PUBLICATION_WINDOW)
+                  for offset in range(period, int(duration) + 1, period)}
+    cuts = [(0, 0)]
+    for offset in sorted(boundaries):
+        if min(offset - cuts[-1][0], duration - offset) < max(300, 3 * interval):
+            continue
+        pos = next(i for i, row in enumerate(samples) if row["elapsedSeconds"] >= first["elapsedSeconds"] + offset)
+        cuts.append((offset, pos))
+    cuts.append((duration, len(samples) - 1))
+    checks = []
+    for (offset, start), (_, end) in zip(cuts, cuts[1:]):
+        rows = samples[start:end + 1]
+        due = any(row[key] for row in rows[:-1]
+                  for key in ("firstSourceDue", "firstKeywordDue", "overdueSources", "overdueKeywords"))
+        open_rows = sum(_open_low_id(row) for row in rows[1:])
+        stores = rows[-1]["storeDatagrams"] - rows[0]["storeDatagrams"]
+        lookups = rows[-1]["lookupDatagrams"] - rows[0]["lookupDatagrams"]
+        ticked = rows[-1]["updatedAt"] > rows[0]["updatedAt"]
+        checks.append({
+            "afterSeconds": offset, "due": due, "openSamples": open_rows, "tickAdvanced": ticked,
+            "lookupDatagrams": lookups, "storeDatagrams": stores,
+            "ok": open_rows > 0 and ticked and (not due or stores > 0),
+        })
+    required = max(1, 1 + int((duration - interval) // PROOF_SECONDS))
+    age = proof["lastReplyAgeSeconds"]
+    fresh = age is not None and max(proof["maximumGapSeconds"], age) < PROOF_SECONDS
+    active = _open_low_id(last)
+    return {
+        "ok": proof["ok"] and proof["verifiedReplies"] >= required and fresh
+        and proof["distinctTesters"] >= min(required, 2) and active and all(row["ok"] for row in checks),
+        "gateBlockReasons": reasons, "requiredReplies": required, "tailOpen": active, "checks": checks,
     }
 
 
@@ -403,7 +582,7 @@ def _summarize(report: dict) -> None:
 def observe(
     *, seconds: int, seed: int, root: Path, target_db: Path, seed_db: Path,
     address: str, seed_ip: str, reader_ip: str, target_spec, seed_spec, launched: float, report: dict,
-    fetch_diagnostics, checkpoint,
+    fetch_status, checkpoint,
 ) -> None:
     """Run only after the unchanged startup overlap assertion has passed."""
     validate_options(seconds, seed)
@@ -434,9 +613,9 @@ def observe(
     while True:
         now = time.monotonic()
         if now >= next_poll or now >= end:
-            diagnostics = fetch_diagnostics()
+            status = fetch_status()
             now = time.monotonic()
-            report["samples"].append(_snapshot(diagnostics["kadPublish"], now - launched))
+            report["samples"].append(_status_sample(status, now - launched))
             next_poll = now + interval
         if now >= end:
             break

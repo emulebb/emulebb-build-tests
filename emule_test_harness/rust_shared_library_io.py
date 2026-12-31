@@ -2800,7 +2800,9 @@ def run_lan_startup_campaign(
         server_endpoint = launched_server_endpoint(server)
         p2p_bind_ip = launched_client_bind_address(server)
         _require_private_lan_ip(p2p_bind_ip)
-        proof = discovery.start_publication_witnesses(owned, p2p_bind_ip, target_spec.udp_port)
+        proof = discovery.start_publication_witnesses(
+            owned, p2p_bind_ip, target_spec.udp_port, observe_seconds=observe_seconds,
+        )
         witnesses = proof.endpoints
         report["network"].update(
             serverEndpoint=server_endpoint, p2pBindIp=p2p_bind_ip, kadWitnessCount=len(witnesses),
@@ -2930,14 +2932,15 @@ def run_lan_startup_campaign(
             sampler = ProcessSampler(target_process, interval_seconds=5.0)
             monitor = RestClient(target_client.base_url, API_KEY)
 
-            def fetch_diagnostics() -> dict:
+            def fetch_status() -> dict:
                 if seed_process.poll() is not None or target_process.poll() is not None:
                     raise RuntimeError("A controlled Kad peer exited during discovery")
                 sampler.maybe_sample(force=True)
-                return monitor.request("GET", "/diagnostics", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
+                return monitor.request("GET", "/status", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS)
 
             def checkpoint() -> None:
                 witness["storeReferrals"] = sum(peer.store_referrals_sent for peer in proof.reporters)
+                witness["firewallRenewals"] = proof.renewal_evidence()
                 witness["targetProcess"] = sampler.summary()
                 witness["foregroundRest"] = {**rest_summary([monitor]), **_get_latency_summary([monitor])}
                 write_json(report_path, report)
@@ -2950,10 +2953,15 @@ def run_lan_startup_campaign(
                     address=p2p_bind_ip, seed_ip=proof.seed_ip, reader_ip=proof.reader_ip,
                     target_spec=target_spec, seed_spec=seed_spec,
                     launched=target_launched, report=witness,
-                    fetch_diagnostics=fetch_diagnostics, checkpoint=checkpoint,
+                    fetch_status=fetch_status, checkpoint=checkpoint,
                 )
                 if sampler.summary()["sampleCount"] < 2:
                     raise RuntimeError("Kad observation needs target CPU and memory samples")
+                witness["continuity"] = discovery.publication_continuity(
+                    witness["samples"], proof.renewal_evidence(),
+                )
+                if not witness["continuity"]["ok"]:
+                    raise RuntimeError("Kad observation did not sustain LowID publication and UDP verification")
             finally:
                 checkpoint()
         report["elapsedSeconds"] = round(time.monotonic() - started, 3)
