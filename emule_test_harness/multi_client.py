@@ -386,6 +386,7 @@ def resolve_amule_client(
     *,
     expected_revision: str | None = None,
     require_gui: bool = False,
+    require_media_probe: bool = False,
     linux_reader: bool = False,
     linux_only_transport: str | None = None,
 ) -> ClientAvailability:
@@ -430,11 +431,10 @@ def resolve_amule_client(
         if not isinstance(binaries, dict):
             raise ValueError("aMule build receipt must record executable SHA-256 digests")
         required = {daemon_name: executable, control_name: control}
-        if not linux_reader:
-            # The daemon loads the parser next to its own EXE, including for overrides.
-            probe = executable.with_name("amule-media-probe.exe")
-            if probe.name in binaries or probe.exists():
-                required[probe.name] = probe
+        # The daemon loads the parser next to its own executable, including for overrides.
+        probe = executable.with_name("amule-media-probe" if linux_reader else "amule-media-probe.exe")
+        if require_media_probe or probe.name in binaries or probe.exists():
+            required[probe.name] = probe
         if gui is not None:
             required["amule.exe"] = gui
         for name, path in required.items():

@@ -317,7 +317,7 @@ def wait_for_shared_file_hash(
 
 
 def wait_for_shared_file_count(
-    control_exe: Path, *, ec_port: int, ec_password: str, expected: int, timeout_seconds: float,
+    control_exe: Path | ScopedControl, *, ec_port: int, ec_password: str, expected: int, timeout_seconds: float,
 ) -> None:
     """Wait for the native Statistics count without transferring the complete EC list."""
     deadline = time.monotonic() + timeout_seconds

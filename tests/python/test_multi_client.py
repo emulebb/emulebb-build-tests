@@ -231,6 +231,7 @@ def test_linux_reader_requires_a_separate_matching_official_pair(staged_amule) -
         (linux / "amule-build.json").write_text(json.dumps(dict(receipt, target=target, binaries=binaries)))
         assert resolve().available is ok
     assert resolve().control_executable == linux / "amulecmd"
+    assert not resolve(require_media_probe=True).available
     with pytest.raises(ValueError, match="Linux"):
         multi_client.resolve_amule_client(workspace, output_root=output_root, linux_only_transport="utp")
     with pytest.raises(ValueError, match="Linux"):
@@ -247,6 +248,17 @@ def test_linux_reader_requires_a_separate_matching_official_pair(staged_amule) -
     (alternate / "amuled").write_bytes(b"drift")
     assert not resolve(linux_only_transport="quic").available
     assert resolve().available
+    probe = linux / "amule-media-probe"
+    probe.write_bytes(b"Linux media parser")
+    assert not resolve().available
+    proof["binaries"][probe.name] = hashlib.sha256(probe.read_bytes()).hexdigest()
+    (linux / "amule-build.json").write_text(json.dumps(proof))
+    assert resolve(require_media_probe=True).available
+    probe.write_bytes(b"stale")
+    assert not resolve(require_media_probe=True).available
+    probe.unlink()
+    assert not resolve().available
+    probe.write_bytes(b"Linux media parser")
     (linux / "amulecmd").write_bytes(b"stale")
     assert not resolve().available
     assert multi_client.resolve_amule_client(workspace, output_root=output_root).available
