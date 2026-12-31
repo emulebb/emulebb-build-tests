@@ -606,14 +606,19 @@ def _switch_wifi(shell, api, connected):
         shell("svc", "wifi", "enable" if connected else "disable")
 
 
+# These hosted images have stalled at the initial network wait in
+# isolation. App readiness still requires a working per-UID route.
+_HOSTED_NETWORK_APIS = frozenset({31, 32, 34})
+
+
 def _prepare_hosted_apk_network(command, api: int) -> None:
-    """Settle the simulated Android 12 route before installing the signed APK."""
+    """Settle the simulated route before installing the signed APK."""
     from .android_apk_lifecycle import APPLICATION_ID, PREFIX, _startup_routes
 
     def shell(*args):
         return command(*PREFIX, "shell", *args)
 
-    if (api not in (31, 32) or shell("getprop", "ro.kernel.qemu") != "1"
+    if (api not in _HOSTED_NETWORK_APIS or shell("getprop", "ro.kernel.qemu") != "1"
             or shell("getprop", "ro.debuggable") != "1" or shell("getprop", "sys.boot_completed") != "1"
             or shell("getprop", "ro.build.version.sdk") != str(api) or shell("id", "-u") != "2000"
             or shell("am", "get-current-user") != "0" or shell("pm", "list", "packages", "-u", APPLICATION_ID)):
@@ -644,8 +649,8 @@ def _prepare_hosted_apk_network(command, api: int) -> None:
             time.sleep(0.5)
         return False
 
-    # WHY: Android 12 can discard its simulated route after an Internet check in
-    # the loopback-only container. Recreate it at most once, before app execution.
+    # The guest cannot reach a captive portal in the loopback-only container.
+    # Recreate the simulated route at most once, before app execution.
     # The daemon still has to establish its own per-UID route and authenticate.
     _disable_portal_checks(shell)
     if settled(True, 8):
@@ -865,7 +870,7 @@ def probe_guest(*, sdk_root: Path, image_dir: Path, api: int, page_size: int,
             release_display = None
             if universal_api28 and not older_apk and not upgrade and apk_payload.get("origin") == "github-actions":
                 del value["property"]
-                if api in (31, 32):
+                if api in _HOSTED_NETWORK_APIS and not apk34_rollback_preflight:
                     _prepare_hosted_apk_network(command, api)
                 value["phase"] = "apk-display-setup"
                 _set_interactive_power(command, enabled=True)
