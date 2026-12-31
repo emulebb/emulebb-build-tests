@@ -21,7 +21,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from emule_test_harness.rust_client import RUST_PROFILE_SETTINGS_FILE, stop_process_tree
-from emule_test_harness.rust_local_ed2k import file_sha256, wait_for
+from emule_test_harness.rust_local_ed2k import WaitDeadlineExceeded, file_sha256, wait_for
 from emule_test_harness.rust_rest_contract import settings_patch
 from emule_test_harness.script_modules import load_script_module
 
@@ -269,7 +269,13 @@ def _classic_window():
     host = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
     try:
         image = Path(win32process.GetModuleFileNameEx(host, 0))
-        if image != Path(win32api.GetSystemDirectory()) / "conhost.exe":
+        # Windows 10 can report the creating client thread for its console.
+        # An interpreter path alone never establishes ownership.
+        if pid == os.getpid():
+            worker = Path(getattr(sys, "_base_executable", None) or sys.executable)
+            if thread != win32api.GetCurrentThreadId() or image != worker:
+                raise ConsoleFailure("Refusing a different console worker")
+        elif image != Path(win32api.GetSystemDirectory()) / "conhost.exe":
             raise ConsoleFailure("Refusing a non-system console host")
     finally:
         host.Close()
@@ -334,29 +340,57 @@ def _observe_close(worker, job, output, result, timeout):
         if win32event.WaitForSingleObject(child, timeout * 1000) != win32event.WAIT_OBJECT_0:
             raise ConsoleFailure("Console daemon missed its exit deadline")
         elapsed = time.monotonic() - started
-        result.update(exitCode=win32process.GetExitCodeProcess(child), elapsedMs=round(elapsed * 1000))
+        result.update(exitCode=win32process.GetExitCodeProcess(child) & 0xFFFFFFFF, elapsedMs=round(elapsed * 1000))
         if elapsed > timeout:
             raise ConsoleFailure("Late console daemon exit")
     finally:
         child.Close()
-    result["workerExitCode"] = worker.wait(timeout=10)
-    result["jobEmpty"] = not win32job.QueryInformationJobObject(
-        job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]
-    result["closeObserved"] = result["jobEmpty"] and worker.stdout.read() == b"CTRL_CLOSE_EVENT"
-    if not result["closeObserved"] or not result["jobEmpty"]:
+    try:
+        remaining = max(0.0, timeout - (time.monotonic() - started))
+        result["workerExitCode"] = worker.wait(timeout=min(10, remaining))
+    except subprocess.TimeoutExpired as error:
+        raise ConsoleFailure("Private console worker missed its exit deadline") from error
+    # The process handles can signal before job accounting catches up. Keep
+    # the original close deadline and never read a pipe still held by a child.
+    def empty():
+        accounting = win32job.QueryInformationJobObject(job, win32job.JobObjectBasicAccountingInformation)
+        result["remainingProcesses"] = accounting["ActiveProcesses"]
+        return True if not accounting["ActiveProcesses"] else None
+
+    result.update(jobEmpty=False, closeObserved=False)
+    try:
+        result["jobEmpty"] = wait_for(empty, timeout_seconds=timeout - (time.monotonic() - started),
+                                      interval_seconds=0.05, description="private job retirement",
+                                      retry_exceptions=())
+    except WaitDeadlineExceeded as error:
+        raise ConsoleFailure("Private console job did not drain before the close deadline") from error
+    result["closeObserved"] = worker.stdout.read() == b"CTRL_CLOSE_EVENT"
+    if not result["closeObserved"]:
         raise ConsoleFailure("Expected a witnessed console close and an empty job")
     return port
 
 
-def _isolated_close(spec, output, result, timeout):
+@contextmanager
+def _private_job():
+    """Contain only this fixture's processes until the observer releases its handle."""
     import win32job
 
-    job = win32job.CreateJobObject(None, None)
+    # pywin32 312 requires a string. An empty name creates a fresh, unnamed job.
+    job = win32job.CreateJobObject(None, "")
     try:
         info = win32job.JobObjectExtendedLimitInformation
         limits = win32job.QueryInformationJobObject(job, info)
         limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(job, info, limits)
+        yield job
+    finally:
+        job.Close()
+
+
+def _isolated_close(spec, output, result, timeout):
+    import win32job
+
+    with _private_job() as job:
         with _console_python(str(Path(__file__).resolve())) as worker:
             try:
                 # No spec (hence no daemon) until the worker is contained.
@@ -367,8 +401,6 @@ def _isolated_close(spec, output, result, timeout):
             finally:
                 if worker.poll() is None:
                     worker.kill()
-    finally:
-        job.Close()
 
 
 def _close_outcome(smoke, profile, result):

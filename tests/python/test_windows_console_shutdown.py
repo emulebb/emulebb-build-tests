@@ -36,6 +36,50 @@ def test_worker_is_the_only_console_client_and_retains_the_interpreter_environme
         assert os.path.samefile(prefix, sys.prefix)
 
 
+@pytest.mark.parametrize("owner", ["worker", "system", "thread", "foreign", "image", "lookalike", "visible"])
+def test_classic_window_requires_the_exact_worker_or_system_host(monkeypatch, tmp_path, owner):
+    worker = tmp_path / "python.exe"
+    system = tmp_path / "System32"
+    image = {"system": system / "conhost.exe", "image": tmp_path / "unrelated.exe",
+             "lookalike": tmp_path / "conhost.exe"}.get(owner, worker)
+    pid = os.getpid() + int(owner in {"foreign", "system", "lookalike"})
+    thread = 42 + int(owner == "thread")
+    closed = []
+    process = SimpleNamespace(GetWindowThreadProcessId=lambda _: (thread, pid),
+                              GetModuleFileNameEx=lambda *_: str(image))
+    api = SimpleNamespace(GetCurrentThreadId=lambda: 42, GetSystemDirectory=lambda: str(system),
+                          OpenProcess=lambda *args: SimpleNamespace(Close=lambda: closed.append(args[-1])))
+    gui = SimpleNamespace(GetAncestor=lambda h, _: h, IsWindowVisible=lambda _: owner == "visible",
+                          GetClassName=lambda _: "ConsoleWindowClass")
+    con = SimpleNamespace(GA_ROOTOWNER=3, PROCESS_QUERY_INFORMATION=1, PROCESS_VM_READ=2)
+    monkeypatch.setattr(sys, "_base_executable", str(worker), raising=False)
+    for name, module in dict(api=api, process=process, gui=gui, con=con,
+                             console=SimpleNamespace(GetConsoleWindow=lambda: 123)).items():
+        monkeypatch.setitem(sys.modules, "win32" + name, module)
+    if owner in {"system", "worker"}:
+        assert controls._classic_window() == (123, thread, pid)
+    else:
+        with pytest.raises(controls.ConsoleFailure):
+            controls._classic_window()
+    assert closed == ([] if owner == "visible" else [pid])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_private_close_owns_an_independent_kill_on_close_job():
+    import win32job
+
+    info = win32job.JobObjectExtendedLimitInformation
+    flag = win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    with controls._private_job() as first, controls._private_job() as second:
+        limits = win32job.QueryInformationJobObject(first, info)
+        assert limits["BasicLimitInformation"]["LimitFlags"] & flag
+        # Neither job has any members. Changing one must not affect the other.
+        limits["BasicLimitInformation"]["LimitFlags"] &= ~flag
+        win32job.SetInformationJobObject(first, info, limits)
+        assert not win32job.QueryInformationJobObject(first, info)["BasicLimitInformation"]["LimitFlags"] & flag
+        assert win32job.QueryInformationJobObject(second, info)["BasicLimitInformation"]["LimitFlags"] & flag
+
+
 @pytest.mark.parametrize("route", controls.EVENTS)
 def test_controls_only_reach_the_exact_private_console(route):
     current = os.getpid()
@@ -217,8 +261,7 @@ def test_close_rejects_an_unrelated_graceful_request():
         controls._close_outcome(smoke, None, {})
 
 
-
-@pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", None])
+@pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", "settling", "slow", "timeout", None])
 def test_surviving_parent_requires_independent_exit_and_close_evidence(tmp_path, monkeypatch, fault):
     (tmp_path / "ready.json").write_text("[42, 123, 20017]", encoding="ascii")
     closed = []
@@ -227,19 +270,40 @@ def test_surviving_parent_requires_independent_exit_and_close_evidence(tmp_path,
     process = SimpleNamespace(GetProcessId=lambda h: 42, GetExitCodeProcess=lambda h: 17)
     event = SimpleNamespace(WAIT_TIMEOUT=258, WAIT_OBJECT_0=0,
                             WaitForSingleObject=lambda h, ms: 258 if not ms or fault == "late" else 0)
+    counts = iter([1, 0] if fault == "settling" else [int(fault == "orphan")] * 2)
     job = SimpleNamespace(JobObjectBasicAccountingInformation=1, IsProcessInJob=lambda *args: fault != "foreign",
-                          QueryInformationJobObject=lambda *args: {"ActiveProcesses": int(fault == "orphan")})
+                          QueryInformationJobObject=lambda *args: {"ActiveProcesses": next(counts)})
+
+    def poll(probe, *, timeout_seconds, **kwargs):
+        assert timeout_seconds > 0
+        for _ in range(2):
+            if (value := probe()) is not None:
+                return value
+        raise controls.WaitDeadlineExceeded("still occupied")
+
+    monkeypatch.setattr(controls, "wait_for", poll)
     for name, module in dict(api=api, process=process, event=event, job=job,
                              con=SimpleNamespace(DUPLICATE_SAME_ACCESS=2)).items():
         monkeypatch.setitem(sys.modules, "win32" + name, module)
-    worker = SimpleNamespace(_handle=22, poll=lambda: None, wait=lambda timeout: 9,
+    def wait(*, timeout):
+        if fault in ("slow", "timeout"):
+            assert 0 < timeout <= 1
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired("worker", timeout)
+        return 9
+
+    if fault in ("slow", "timeout"):
+        ticks = iter([0, 29, 29, 29, 29])
+        monkeypatch.setattr(controls, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    worker = SimpleNamespace(_handle=22, poll=lambda: None, wait=wait,
                              stdout=io.BytesIO(b"" if fault == "missing" else b"CTRL_CLOSE_EVENT"))
     result = {}
-    if fault:
+    if fault not in (None, "settling", "slow"):
         with pytest.raises(controls.ConsoleFailure):
             controls._observe_close(worker, object(), tmp_path, result, 30)
     else:
         assert controls._observe_close(worker, object(), tmp_path, result, 30) == 20017
         assert result["exitCode"] == 17 and result["workerExitCode"] == 9
+        assert result["jobEmpty"] and result["closeObserved"]
     assert (tmp_path / "armed").exists() == (fault != "foreign")
     assert closed == [True]

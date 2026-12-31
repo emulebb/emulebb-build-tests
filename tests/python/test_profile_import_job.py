@@ -107,6 +107,8 @@ def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path,
                    capture_output=True, text=True, timeout=60, check=True)
     database = destination / module.RUST_PROFILE_METADATA_FILE
     original_settings = (destination / settings).read_bytes()
+    buddy_fields = "slot, route_key, ip, udp_port, tcp_port, client_hash, verified_at_s, retry_at_s, unanswered"
+    expected_hints = []
     with closing(sqlite3.connect(database)) as db:
         profile_id = db.execute("SELECT uuid FROM profile").fetchone()[0]
         initial_schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
@@ -118,6 +120,15 @@ def test_operator_import_reuses_shareddir_hashes_with_existing_profile(tmp_path,
                               VALUES (1, zeroblob(16), 1024, 'cancelled', 1)""")
         if source_schema in rust_metadata.UPGRADE_FIXTURE_SOURCES:
             rust_metadata.prepare_upgrade_fixture(db, source_schema)
+        # Compare the backup to the actual input, including all columns and indexes.
+        schema_sql = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
+        original_schema = db.execute(schema_sql).fetchall()
+        if source_schema is not None and db.execute("PRAGMA table_info(kad_buddy_candidates)").fetchall():
+            # An offline import must preserve hints without using or renewing them.
+            expected_hints.append((3, b"r" * 32, 0xC0000209, 4672, 4662, b"u" * 16, 100, 101, 1))
+            with db:
+                db.executemany(f"INSERT INTO kad_buddy_candidates ({buddy_fields}) VALUES (?,?,?,?,?,?,?,?,?)",
+                               expected_hints)
 
     repair_profile = None
     if previous and flavor == "stock":
@@ -157,7 +168,7 @@ target = {json.dumps(str(media))}
     with closing(module.audit.open_profile_snapshot(destination)) as db:
         schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
         assert schema == rust_metadata.UPGRADE_FIXTURE_SCHEMA
-        assert db.execute("SELECT count(*) FROM kad_buddy_candidates").fetchone() == (0,)
+        assert db.execute(f"SELECT {buddy_fields} FROM kad_buddy_candidates").fetchall() == expected_hints
         assert db.execute("SELECT stable_schema, nightly_backup_id FROM profile_compatibility").fetchone() == (
             schema, None,
         )
@@ -183,7 +194,9 @@ target = {json.dumps(str(media))}
         assert (backup / settings).read_bytes() == original_settings
         with closing(module.audit.open_profile_snapshot(backup)) as db:
             assert db.execute("SELECT schema_version FROM metadata_schema").fetchone() == (source_schema,)
-            assert not db.execute("PRAGMA table_info(kad_buddy_candidates)").fetchall()
+            assert db.execute(schema_sql).fetchall() == original_schema
+            if expected_hints:
+                assert db.execute(f"SELECT {buddy_fields} FROM kad_buddy_candidates").fetchall() == expected_hints
             assert db.execute("SELECT count(*) FROM known_files").fetchone() == (0,)
             assert db.execute("SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings").fetchone() == (
                 "Before import",
