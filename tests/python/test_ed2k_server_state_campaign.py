@@ -125,6 +125,59 @@ def test_state_machine_failure_keeps_partial_transcript(
 
 
 @pytest.mark.unit
+def test_metadata_check_is_separate_from_the_default_and_login_campaigns():
+    assert not campaign.parse_args([]).search_metadata
+    assert campaign.parse_args(["--search-metadata"]).search_metadata
+    with pytest.raises(SystemExit):
+        campaign.parse_args(["--search-metadata", "--login-preferences"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lose_vote", [False, True])
+def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(lose_vote):
+    votes = [0x64CC, 0x64CC, None if lose_vote else 0x64CC, 0x64FF, 0x64FF, 0x6499, None]
+    files = ["Sample.2.mkv", "Sample.3.mkv", "Sample.Delta.mkv"]
+
+    class Peer:
+        def __init__(self, pages):
+            self.ratings = iter(votes)
+            self.pages = iter(pages)
+            self.offers = []
+
+        def offer_file(self, *, file_hash, name, size, rating=None):
+            if file_hash == campaign.FILE_HASH:
+                self.offers.append(rating)
+
+        def search_encoded(self, payload, *, include_rating=False):
+            if include_rating:
+                assert payload == campaign.ed2k_wire.encode_hash_search(campaign.FILE_HASH)
+                return [{
+                    "hash": campaign.FILE_HASH.hex().upper(), "name": campaign.FILE_NAME,
+                    "size": campaign.FILE_SIZE, "sources": 1, "complete_sources": 1,
+                    "packed_rating": next(self.ratings),
+                }]
+            return [
+                {"name": files[i], "hash": f"{i + 1:02X}" * 16, "size": campaign.FILE_SIZE}
+                for i in next(self.pages)
+            ]
+
+    all_files = [2, 1, 0]
+    publisher = Peer([all_files])
+    observer = Peer([all_files, [2], all_files, [0], [0], [2] if lose_vote else [2, 0]])
+    checks = {}
+    differences = campaign._search_metadata(publisher, observer, checks)
+    assert publisher.offers == [4, 4, 6, 5, 0, 3, None]
+    assert differences == (["rating[3]", "sample AND (delta OR 2)"] if lose_vote else [])
+    assert checks["repeatVotes"][-1]["observer"] is None
+    queries = checks["mixedTerms"]
+    assert len(queries) == 6
+    assert bytes.fromhex(queries['sample "2"']["payload"]) == b'\x01\x0a\x00sample "2"'
+    assert bytes.fromhex(queries["sample AND (delta OR 2)"]["payload"]) == (
+        b"\x00\x00\x01\x06\x00sample\x00\x01\x01\x05\x00delta\x01\x01\x002"
+    )
+
+
+@pytest.mark.unit
 def test_login_comparison_is_explicit_and_structured_records_are_bounded():
     assert not campaign.parse_args([]).login_preferences
     assert campaign.parse_args(["--login-preferences"]).login_preferences

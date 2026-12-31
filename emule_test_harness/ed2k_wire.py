@@ -60,6 +60,7 @@ FT_FILETYPE = 0x03
 FT_SOURCES = 0x15
 FT_COMPLETE_SOURCES = 0x30
 FT_FILESIZE_HI = 0x3A
+FT_FILERATING = 0xF7
 ST_SERVERNAME = 0x01
 ST_DESCRIPTION = 0x0B
 ST_DYNIP = 0x85
@@ -113,6 +114,7 @@ SEARCH_PARAM_BOOLEAN = 0x00
 SEARCH_PARAM_STRING = 0x01
 SEARCH_PARAM_NUMERIC32 = 0x03
 SEARCH_BOOL_AND = 0x00
+SEARCH_BOOL_OR = 0x01
 SEARCH_OP_GREATER_EQUAL = 0x03
 SEARCH_OP_LESS_EQUAL = 0x04
 
@@ -846,8 +848,10 @@ def decode_server_ident(payload: bytes) -> dict[str, object]:
     }
 
 
-def encode_offer_file(*, file_hash: bytes, name: str, size: int) -> bytes:
-    """Builds one complete-file OFFERFILES payload."""
+def encode_offer_file(
+    *, file_hash: bytes, name: str, size: int, rating: int | None = None
+) -> bytes:
+    """Builds one complete-file OFFERFILES payload, omitting the vote only for None."""
 
     if len(file_hash) != 16:
         raise ValueError("file_hash must be 16 bytes")
@@ -860,6 +864,11 @@ def encode_offer_file(*, file_hash: bytes, name: str, size: int) -> bytes:
     size_hi = size >> 32
     if size_hi:
         tags.append(_u32_tag(FT_FILESIZE_HI, size_hi))
+    if rating is not None:
+        # Preserve out-of-range votes such as 0 and 6 for server diagnostics.
+        if not isinstance(rating, int) or isinstance(rating, bool) or not 0 <= rating <= 0xFFFF_FFFF:
+            raise ValueError("rating must fit in u32")
+        tags.append(_u32_tag(FT_FILERATING, rating))
     return (
         struct.pack("<I", 1)
         + file_hash
@@ -1067,25 +1076,32 @@ def decode_offer_files(payload: bytes, *, include_types: bool = False) -> list[d
     return rows
 
 
-def decode_search_results(payload: bytes, *, include_types: bool = False) -> list[dict[str, object]]:
-    """Decodes one SEARCHRESULT page into normalized file rows."""
+def decode_search_results(
+    payload: bytes, *, include_types: bool = False, include_rating: bool = False
+) -> list[dict[str, object]]:
+    """Decodes one SEARCHRESULT page, optionally keeping the packed vote and participation."""
 
     reader = _Reader(payload)
     rows: list[dict[str, object]] = []
     for file_hash, source_id, source_port, tags in _server_file_rows(reader):
         size = int(tags.get(FT_FILESIZE, 0)) | (int(tags.get(FT_FILESIZE_HI, 0)) << 32)
-        rows.append(
-            {
-                "hash": file_hash.hex().upper(),
-                "name": str(tags.get(FT_FILENAME, "")),
-                "size": size,
-                "sources": int(tags.get(FT_SOURCES, 0)),
-                "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
-                "result_source_id": source_id,
-                "result_source_port": source_port,
-                **({"fileType": tags.get(FT_FILETYPE)} if include_types else {}),
-            }
-        )
+        row: dict[str, object] = {
+            "hash": file_hash.hex().upper(),
+            "name": str(tags.get(FT_FILENAME, "")),
+            "size": size,
+            "sources": int(tags.get(FT_SOURCES, 0)),
+            "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
+            "result_source_id": source_id,
+            "result_source_port": source_port,
+        }
+        if include_types:
+            row["fileType"] = tags.get(FT_FILETYPE)
+        if include_rating:
+            rating = tags.get(FT_FILERATING)
+            if rating is not None and (not isinstance(rating, int) or isinstance(rating, bool)):
+                raise Ed2kWireError("SEARCHRESULT FT_FILERATING must be an integer.")
+            row["packed_rating"] = rating
+        rows.append(row)
     if reader.remaining == 1:
         reader.u8()
     if reader.remaining:
@@ -1263,26 +1279,33 @@ class Ed2kWireClient:
             "welcome_opcodes": welcome,
         }
 
-    def offer_file(self, *, file_hash: bytes, name: str, size: int) -> None:
+    def offer_file(
+        self, *, file_hash: bytes, name: str, size: int, rating: int | None = None
+    ) -> None:
         """Publishes one complete file on the current session."""
 
         self.send(
-            OP_OFFERFILES, encode_offer_file(file_hash=file_hash, name=name, size=size)
+            OP_OFFERFILES, encode_offer_file(file_hash=file_hash, name=name, size=size, rating=rating)
         )
+
+    def search_encoded(
+        self, payload: bytes, *, include_rating: bool = False
+    ) -> list[dict[str, object]]:
+        """Sends an encoded SEARCHREQUEST expression and decodes its first result page."""
+
+        self.send(OP_SEARCHREQUEST, payload)
+        frame = self.receive_until({OP_SEARCHRESULT})
+        return decode_search_results(frame.payload, include_rating=include_rating)
 
     def search_hash(self, file_hash: bytes) -> list[dict[str, object]]:
         """Runs one exact hash search and returns its decoded result page."""
 
-        self.send(OP_SEARCHREQUEST, encode_hash_search(file_hash))
-        frame = self.receive_until({OP_SEARCHRESULT})
-        return decode_search_results(frame.payload)
+        return self.search_encoded(encode_hash_search(file_hash))
 
     def search_term(self, term: str) -> list[dict[str, object]]:
         """Runs one keyword search and returns its decoded result page."""
 
-        self.send(OP_SEARCHREQUEST, encode_search_request(term))
-        frame = self.receive_until({OP_SEARCHRESULT})
-        return decode_search_results(frame.payload)
+        return self.search_encoded(encode_search_request(term))
 
     def get_sources(
         self,

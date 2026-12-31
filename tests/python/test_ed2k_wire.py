@@ -91,6 +91,40 @@ def test_native_requested_parts_bound_each_slot_and_match_the_offered_file() -> 
                                              file_hash=digest, file_size=size)
 
 
+@pytest.fixture
+def recording_client(monkeypatch: pytest.MonkeyPatch):
+    """Capture outgoing request payloads without a server connection."""
+    client = ed2k_wire.Ed2kWireClient("127.0.0.1", 4661)
+    sent: list[tuple[int, bytes]] = []
+    monkeypatch.setattr(client, "send", lambda opcode, payload: sent.append((opcode, payload)))
+    return client, sent
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rating", [None, 0, 4, 6])
+def test_offer_preserves_omitted_valid_and_invalid_votes(recording_client, rating: int | None) -> None:
+    client, sent = recording_client
+    digest = bytes(range(16))
+    client.offer_file(file_hash=digest, name="a.bin", size=2**32 + 3, rating=rating)
+
+    vote = b"" if rating is None else b"\x83\xf7" + struct.pack("<I", rating)
+    expected = (
+        struct.pack("<I", 1) + digest + b"\xfb" * 6
+        + struct.pack("<I", 3 if rating is None else 4)
+        + b"\x82\x01\x05\x00a.bin"
+        + bytes.fromhex("8302 03000000 833a 01000000")
+        + vote
+    )
+    assert sent == [(ed2k_wire.OP_OFFERFILES, expected)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rating", [True, -1, 2**32])
+def test_offer_requires_an_unsigned_integer_rating(rating: int) -> None:
+    with pytest.raises(ValueError, match="rating must fit in u32"):
+        ed2k_wire.encode_offer_file(file_hash=bytes(16), name="a.bin", size=1, rating=rating)
+
+
 @pytest.mark.unit
 def test_server_search_request_codec_preserves_keyword_wire_shape() -> None:
     assert ed2k_wire.encode_search_request("fixture") == b"\x01\x07\x00fixture"
@@ -584,6 +618,44 @@ def test_search_result_decoder_preserves_hash_size_and_source_counts() -> None:
             "result_source_port": 4662,
         }
     ]
+
+
+@pytest.mark.unit
+def test_encoded_search_preserves_boolean_expression_and_packed_ratings(recording_client, monkeypatch) -> None:
+    client, sent = recording_client
+    # Compact UINT16, classic UINT32, and an unrated result on the same page.
+    page = (
+        struct.pack("<I", 3)
+        + b"a" * 16 + bytes(6) + bytes.fromhex("01000000 88f7 e542")
+        + b"b" * 16 + bytes(6) + bytes.fromhex("01000000 030100f7 ff640000")
+        + b"c" * 16 + bytes(10)
+        + b"\x00"
+    )
+
+    def reply(opcodes: set[int]) -> ed2k_wire.Ed2kFrame:
+        assert opcodes == {ed2k_wire.OP_SEARCHRESULT}
+        return ed2k_wire.Ed2kFrame(ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_SEARCHRESULT, page)
+
+    monkeypatch.setattr(client, "receive_until", reply)
+    expression = (
+        bytes([ed2k_wire.SEARCH_PARAM_BOOLEAN, ed2k_wire.SEARCH_BOOL_OR])
+        + ed2k_wire.encode_search_request("delta")
+        + ed2k_wire.encode_search_request("2")
+    )
+    rows = client.search_encoded(expression, include_rating=True)
+    assert sent == [(ed2k_wire.OP_SEARCHREQUEST, b"\x00\x01\x01\x05\x00delta\x01\x01\x00\x32")]
+    assert [row["packed_rating"] for row in rows] == [0x42E5, 0x64FF, None]
+    for row in rows:
+        del row["packed_rating"]
+    assert client.search_term("sample") == client.search_hash(b"a" * 16) == rows
+
+
+@pytest.mark.unit
+def test_search_diagnostics_distinguish_non_numeric_ratings_from_missing_votes() -> None:
+    page = struct.pack("<I", 1) + bytes(22) + bytes.fromhex("01000000 85f7 01")
+    assert "packed_rating" not in ed2k_wire.decode_search_results(page)[0]
+    with pytest.raises(ed2k_wire.Ed2kWireError, match="FT_FILERATING"):
+        ed2k_wire.decode_search_results(page, include_rating=True)
 
 
 @pytest.mark.unit
