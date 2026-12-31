@@ -723,9 +723,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         if row != expected:
             raise RuntimeError(f"Category contract differs: expected {expected}, got {row}")
 
-    def validated_read(path: str, contract_path: str) -> dict[str, Any]:
+    def validated_read(path: str, contract_path: str, *, timeout: float = 5.0) -> dict[str, Any]:
         payload = http_json(base_url, path, api_key=package.API_KEY,
-                            timeout_seconds=min(5.0, remaining()))
+                            timeout_seconds=min(timeout, remaining()))
         schema = response_json_schema(openapi_operation_response(document, "GET", contract_path, 200),
                                       f"GET {contract_path} 200")
         validate_openapi_schema(document, schema, payload)
@@ -1138,14 +1138,27 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Created tag did not appear in the name collection")
         missing_hash = "ff" * 16
         tag_hashes = [only_hash, missing_hash, duplicate_hash]
-        outcomes = library_request("POST", "/api/v1/library/files/tags/add", "/library/files/tags/add", 207,
-                               {"tag": "rotate", "hashes": tag_hashes})
+        stage = "persistence-class-latency"
+        latency: dict[str, Any] = {"status": "failed"}
+        report["persistenceClassLatency"] = latency
+        outcomes = prove_persistence_class_latency(
+            database=database,
+            read_diagnostics=lambda: validated_read("/api/v1/diagnostics", "/diagnostics", timeout=1.0)["data"],
+            require_ready=lambda: verify_listener_receipt(profile, base_url),
+            bulk=lambda: library_request("POST", "/api/v1/library/files/tags/add", "/library/files/tags/add",
+                                         207, {"tag": "rotate", "hashes": tag_hashes}),
+            operator=lambda: library_request("POST", "/api/v1/library/tags", "/library/tags",
+                                             201, {"name": "Probe"}),
+            evidence=latency,
+        )
+        library_request("DELETE", "/api/v1/library/tags/probe", "/library/tags/{tagName}", 204)
         if ([row["hash"] for row in outcomes] != tag_hashes
                 or [row["status"] for row in outcomes] != ["accepted", "failed", "accepted"]
                 or outcomes[1]["httpStatus"] != 404):
             raise RuntimeError(f"Ordered per-hash tag outcomes differ: {outcomes}")
         require_file_tags(only_hash, ["Rotate"])
         require_file_tags(duplicate_hash, ["Rotate"])
+        latency["status"] = "passed"
         stage = "library-root-watch-contract"
         root_collection = "/api/v1/library/roots"
         created_root = library_request("POST", root_collection, "/library/roots", 201,
@@ -1549,6 +1562,76 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             admissions=report.get("downloadAdmissions"),
         ) from failure
     return report
+
+
+def prove_persistence_class_latency(*, database: Path, read_diagnostics, require_ready, bulk, operator,
+                                    evidence: dict[str, Any]) -> list[dict[str, Any]]:
+    """Force one bulk SQLite wait and one short command queued behind it on an owned profile."""
+    classes = ("bulk", "operator", "background")
+    fields = ("admitted", "slowAdmission", "slowQueue", "slowService", "slowPublication")
+    initial = read_diagnostics()
+    threshold_ms = initial["persistence"]["slowThresholdMs"]
+
+    def counters(data):
+        owner = data["persistence"]
+        if (data["processId"] != initial["processId"] or owner["available"] is not True
+                or owner["faulted"] is not False or owner["slowThresholdMs"] != threshold_ms):
+            raise RuntimeError("Persistence diagnostics changed owner, health or threshold")
+        # Retain only fixed numeric counters. Process identity is a continuity check, never evidence.
+        return {"busy": owner["busy"], **{kind: {key: owner[kind][key] for key in fields} for kind in classes}}
+
+    before = counters(initial)
+    evidence.update(before=before, slowThresholdMs=threshold_ms)
+
+    def timed(action):
+        start = time.monotonic()
+        result = action()
+        return result, round((time.monotonic() - start) * 1000, 2)
+
+    # Observe each admission before submitting the next command. An arbitrary sleep
+    # before the second POST could count a socket delay as an owner queue wait.
+    uri = database.resolve().as_uri() + "?mode=rw"
+    with ThreadPoolExecutor(max_workers=2) as writes, closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        locked_at = time.monotonic()
+        deadline = locked_at + WRITER_CONTENTION_HOLD_SECONDS
+        pending = {}
+        try:
+            for kind, action in (("bulk", bulk), ("operator", operator)):
+                pending[kind] = writes.submit(timed, action)
+                while True:
+                    current = counters(read_diagnostics())
+                    if kind == "bulk" and current["operator"]["admitted"] != before["operator"]["admitted"]:
+                        raise RuntimeError("Unrelated operator admitted before the controlled short command")
+                    if any(future.done() for future in pending.values()):
+                        raise RuntimeError("Persistence command returned before the controlled lock release")
+                    if time.monotonic() + threshold_ms / 1000 >= deadline:
+                        raise RuntimeError(f"Did not observe {kind} admission within the writer lock budget")
+                    if current[kind]["admitted"] > before[kind]["admitted"]:
+                        break
+                    time.sleep(0.02)
+            admitted_at = time.monotonic()
+            require_ready()
+            evidence["readyUnderLock"] = True
+            # Hold for one full reported threshold *after* the short command is queued.
+            time.sleep(max(0.0, admitted_at + threshold_ms / 1000 - time.monotonic()))
+            if time.monotonic() >= deadline or any(future.done() for future in pending.values()):
+                raise RuntimeError("Persistence commands did not remain pending within the writer lock budget")
+            evidence["lockHeldMs"] = round((time.monotonic() - locked_at) * 1000, 2)
+        finally:
+            blocker.rollback()
+        outcomes, bulk_ms = pending["bulk"].result()
+        _, operator_ms = pending["operator"].result()
+
+    after = counters(read_diagnostics())
+    delta = {kind: {key: after[kind][key] - before[kind][key] for key in fields} for kind in classes}
+    evidence.update(after=after, classDelta=delta, busyDelta=after["busy"] - before["busy"],
+                    requestMs={"bulk": bulk_ms, "operator": operator_ms})
+    if (evidence["busyDelta"] or any(value < 0 for row in delta.values() for value in row.values())
+            or delta["bulk"]["admitted"] != 1 or delta["operator"]["admitted"] != 1
+            or delta["bulk"]["slowService"] != 1 or delta["operator"]["slowQueue"] != 1):
+        raise RuntimeError("Expected one slow bulk service and one queued operator without saturation")
+    return outcomes
 
 
 def friend_database_rows(database: Path) -> list[tuple]:

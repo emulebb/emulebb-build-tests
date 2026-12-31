@@ -690,6 +690,95 @@ def test_main_forwards_registered_stage_selection(tmp_path, monkeypatch):
     assert observed["registered_stage"] is True
 
 
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("out-of-order", "Unrelated operator"),
+    ("unready", "Listener not ready"),
+    ("restarted", "Persistence diagnostics"),
+    ("faulted", "Persistence diagnostics"),
+    ("stale-service", "Expected one slow"),
+    ("stale-queue", "Expected one slow"),
+    ("busy", "Expected one slow"),
+    ("reset", "Expected one slow"),
+    ("extra-admission", "Expected one slow"),
+])
+def test_persistence_class_latency_uses_fresh_ordered_evidence_and_releases_writer(tmp_path, fault, error):
+    from threading import Lock
+
+    module = load_module()
+    database = tmp_path / "metadata.db"
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("CREATE TABLE probe (kind TEXT)")
+
+    observed = []
+    counts_lock = Lock()
+    started = []
+    finished = []
+
+    def write(kind):
+        # The real endpoints increment their admission counters before SQLite dispatch.
+        with closing(sqlite3.connect(database)) as db:
+            with counts_lock:
+                if kind == "operator":
+                    assert "bulk" in observed
+                started.append(kind)
+            with db:
+                db.execute("INSERT INTO probe VALUES (?)", (kind,))
+            with counts_lock:
+                finished.append(kind)
+        return [{"hash": "private-hash"}]
+
+    def require_ready():
+        with closing(sqlite3.connect(database, timeout=0)) as witness:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                witness.execute("BEGIN IMMEDIATE")
+        assert observed == ["bulk", "operator"]
+        if fault == "unready":
+            raise RuntimeError("Listener not ready")
+
+    def read_diagnostics():
+        with counts_lock:
+            if started and started[-1] not in observed:
+                observed.append(started[-1])
+            after = len(finished) == 2
+            owner = {"available": True, "faulted": after and fault == "faulted", "slowThresholdMs": 1,
+                     "busy": 4 + int(after and fault == "busy")}
+            for kind in ("bulk", "operator", "background"):
+                extra = kind == "operator" and (after and fault == "extra-admission"
+                                                or started == ["bulk"] and fault == "out-of-order")
+                owner[kind] = {
+                    "admitted": 20 + int(kind in started) + int(extra),
+                    "slowAdmission": 2, "slowPublication": 1 - int(after and fault == "reset"),
+                    "slowQueue": 3 + int(after and kind == "operator" and fault != "stale-queue"),
+                    "slowService": 5 + int(after and kind == "bulk" and fault != "stale-service"),
+                }
+            return {"processId": 123456 + int(after and fault == "restarted"), "persistence": owner,
+                    "private": "private-endpoint"}
+
+    evidence = {}
+    options = dict(database=database, read_diagnostics=read_diagnostics, require_ready=require_ready,
+                   bulk=lambda: write("bulk"), operator=lambda: write("operator"), evidence=evidence)
+    if fault is None:
+        assert module.prove_persistence_class_latency(**options) == [{"hash": "private-hash"}]
+        assert evidence["readyUnderLock"] is True
+        assert evidence["before"]["bulk"]["slowService"] == 5
+        assert evidence["after"]["operator"]["slowQueue"] == 4
+        assert evidence["classDelta"]["bulk"]["slowService"] == 1
+        assert evidence["classDelta"]["operator"]["slowQueue"] == 1
+        assert evidence["busyDelta"] == 0
+        assert evidence["lockHeldMs"] >= evidence["slowThresholdMs"]
+        assert set(evidence["requestMs"]) == {"bulk", "operator"}
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            module.prove_persistence_class_latency(**options)
+    assert started == (["bulk"] if fault == "out-of-order" else ["bulk", "operator"])
+    assert sorted(finished) == started
+    assert "private" not in json.dumps(evidence)
+    assert "processId" not in json.dumps(evidence)
+    with closing(sqlite3.connect(database, timeout=0)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+
 @pytest.fixture
 def friend_fixture(tmp_path):
     module = load_module()
