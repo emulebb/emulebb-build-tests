@@ -119,6 +119,14 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
     handoff_url = base_url.rstrip("/") + "/downloads#" + urlencode({"ed2k": link})
     from .rust_local_ed2k import request_json
 
+    def reopen_handoff():
+        page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
+        # Cancel leaves the textarea mounted. Only the handoff-specific button
+        # tells us the new fragment has been applied after hashchange.
+        page.get_by_role("button", name="Cancel links", exact=True).wait_for(timeout=timeout)
+        if page.get_by_label("eD2K links", exact=True).input_value() != link:
+            raise RuntimeError("File-link form did not restore the requested link")
+
     try:
         # The public receipt may name the blocked operation, never its URL,
         # API key, field content or Playwright exception.
@@ -144,11 +152,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
             raise RuntimeError("File-link cancellation retained input or queued a transfer")
 
         progress["phase"] = "confirm"
-        page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
-        field = page.get_by_label("eD2K links", exact=True)
-        field.wait_for(timeout=timeout)
-        if field.input_value() != link:
-            raise RuntimeError("File-link form did not restore the requested link")
+        reopen_handoff()
         # Queue only a stopped synthetic fixture: this checks the real POST and
         # persistence without inventing an available P2P source for these bytes.
         page.get_by_label("Stopped", exact=True).check(timeout=timeout)
@@ -159,10 +163,13 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
             page.get_by_role("button", name="Add links", exact=True).click(timeout=timeout)
         created = response.value.json().get("data") if response.value.ok and response.value.status == 201 else None
         candidate_id = created.get("id") if isinstance(created, dict) else None
-        if (posts != [{"source": {"type": "ed2k-link", "link": link}, "intent": "stopped", "redownload": False}]
+        expected = {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped",
+                    "category": None, "redownload": False}
+        if (posts != [expected] or posts[0]["redownload"] is not False
                 or not isinstance(candidate_id, str) or re.fullmatch(r"[1-9][0-9]{0,18}", candidate_id) is None
                 or int(candidate_id) > 9223372036854775807
-                or created.get("hash", "").lower() != file_hash or created.get("sizeBytes") != size_bytes):
+                or created.get("hash", "").lower() != file_hash or created.get("sizeBytes") != size_bytes
+                or created.get("intent") != "stopped" or created.get("category", ...) is not None):
             raise RuntimeError("File-link confirmation did not submit the exact requested stopped download")
         download_id = candidate_id
         page.wait_for_function("location.hash === ''", timeout=timeout)
@@ -172,7 +179,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
             matched = [item for item in items if item.get("id") == download_id]
             if (len(matched) == 1 and matched[0].get("sizeBytes") == size_bytes
                     and matched[0].get("hash", "").lower() == file_hash
-                    and matched[0].get("intent") == "stopped"
+                    and matched[0].get("intent") == "stopped" and matched[0].get("category", ...) is None
                     and identities(items) == sorted(identities(baseline) + [(download_id, file_hash, size_bytes)])):
                 return items
             return None
@@ -180,8 +187,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         progress["phase"] = "verify-persistence"
         _wait_for_api("confirmed file-link transfer", timeout_seconds, confirmed)
         progress["phase"] = "repeat-navigation"
-        page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
-        page.get_by_label("eD2K links", exact=True).wait_for(timeout=timeout)
+        reopen_handoff()
         page.wait_for_timeout(1000)
         if len(posts) != 1 or confirmed() is None:
             raise RuntimeError("Repeated file-link navigation automatically changed the transfer queue")

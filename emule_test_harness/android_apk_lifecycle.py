@@ -124,6 +124,9 @@ APK_FILE_LINK_CASES = frozenset({
     "start-and-repeated-intents-without-enqueue", "native-browser-dispatch-without-enqueue",
     "bundled-webui-confirmation",
 })
+# Share the stopped, source-free fixture with the desktop package smoke.
+FILE_LINK_BROWSER_HASH = "00112233445566778899aabbccddeeff"
+FILE_LINK_BROWSER_LINK = f"ed2k://|file|Android%20Intent%20Sample.bin|1|{FILE_LINK_BROWSER_HASH}|/"
 FILE_LINK_BROWSER_REQUIRED_CHECKS = frozenset({
     "signInPreserved", "cancelWithoutEnqueue", "explicitConfirmation", "repeatedNavigationWithoutEnqueue",
 })
@@ -1426,8 +1429,7 @@ def exercise(command, payload: dict, *, report_dir: Path, soak_seconds: int = 0,
 
         proof = {"schema": "emulebb.android.apk-file-links/1", "status": "failed", "cases": []}
         result["fileLinks"] = proof
-        file_hash = "00112233445566778899aabbccddeeff"
-        link = f"ed2k://|file|Android%20Intent%20Sample.bin|1|{file_hash}|/"
+        file_hash, link = FILE_LINK_BROWSER_HASH, FILE_LINK_BROWSER_LINK
         base = f"http://127.0.0.1:{port}"
 
         def case(name):
