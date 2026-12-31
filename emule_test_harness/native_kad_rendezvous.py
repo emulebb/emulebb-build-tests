@@ -301,12 +301,13 @@ def serving(base: str, key: str, count: int) -> dict | None:
 
 def connected_buddy(waiter: BuddyWaiter, base: str, key: str) -> dict | None:
     """The Rust HELLO can precede aMule recording its accepted Buddy."""
-    if not serving(base, key, 1):
+    expected = 2 if waiter.mixed else 1
+    if not serving(base, key, expected):
         return None
     count = counter(waiter.command(key, "statistics"), "Buddies Connected")
     if count > 1:
         raise ValueError("The native target changed Buddy during attachment")
-    return serving(base, key, 1) if count == 1 else None
+    return serving(base, key, expected) if count == 1 else None
 
 
 def wait_for_stock_target(waiter, base, api_key: str, report):
@@ -345,19 +346,26 @@ def wait_for_stock_target(waiter, base, api_key: str, report):
 
 
 def acquire_target(*, dtt, paths, args, owned, lab, relay, base, report, pair=None, stock_seed=None,
-                   required_bridge=None):
+                   required_bridge=None, mixed=False):
     """Wait through the native search timer, with no direct callback or same-server route."""
+    stock = stock_seed is not None
+    if mixed and (pair or required_bridge or not base):
+        raise ValueError("A mixed pair needs two native LowIDs on the local Rust intermediary")
     # Leave a free spot for the daemon's /24 in aMule's routing bin.
-    hosts = [lab.reader_hosts[0], lab.reader_hosts[1], lab.helpers[4]]
-    share = paths.source_artifacts_dir / "buddy-target-share"
+    if mixed and stock:
+        # Keep reader_hosts[2] free for the independent queued uploader.
+        hosts = [lab.reader_hosts[3], lab.reader_hosts[4], lab.helpers[3]]
+        share = paths.source_artifacts_dir / "buddy-stock-share"
+    else:
+        hosts = [lab.reader_hosts[0], lab.reader_hosts[1], lab.helpers[4]]
+        share = paths.source_artifacts_dir / "buddy-target-share"
     share.mkdir()
     (share / FILE_NAME).write_bytes(PAYLOAD)
     if pair and stock_seed is not None:
         raise ValueError("The translated target must use the paired aMule build")
     if required_bridge is not None and (pair or stock_seed is not None or base is not None):
         raise ValueError("A required Kad-only target uses an independent native Buddy")
-    stock = stock_seed is not None
-    waiter = BuddyWaiter(relay)
+    waiter = BuddyWaiter(relay, mixed=mixed)
     peer = native_kad_interop.start_native_helper(
         owned, dtt=dtt, paths=paths, args=args, identity="stock_emule" if stock else "amule",
         seed_dir=stock_seed, hosts=hosts, crypt_options=7 if required_bridge else 1 if stock else 0,

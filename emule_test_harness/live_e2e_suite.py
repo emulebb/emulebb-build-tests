@@ -263,6 +263,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-kad-buddy-nat-quic",
         "native-kad-buddy-nat-utp",
         "native-kad-buddy-promotion",
+        "native-kad-buddy-mixed-promotion",
         "native-kad-stock-buddy-promotion",
         "native-kad-buddy-fallback",
         "native-kad-stock-buddy-fallback",
@@ -680,6 +681,13 @@ SUITE_SPECS = (
     ),
     SuiteSpec(
         name="native-kad-buddy-promotion",
+        script_name="local-kad-mixed-client-swarm.py",
+        category="protocol",
+        network_scope="lan",
+        default_enabled=False,
+    ),
+    SuiteSpec(
+        name="native-kad-buddy-mixed-promotion",
         script_name="local-kad-mixed-client-swarm.py",
         category="protocol",
         network_scope="lan",
@@ -1772,6 +1780,7 @@ def build_suite_command(
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation",
                        "native-kad-buddy-rendezvous", "native-kad-buddy-promotion", "native-kad-buddy-fallback",
+                       "native-kad-buddy-mixed-promotion",
                        "native-kad-tcp-check-amule", "native-kad-buddy-reask-relay-amule",
                        "native-kad-buddy-crypt-stock", "native-kad-buddy-crypt-amule",
                        "native-kad-buddy-nat", "native-kad-buddy-nat-restricted",
@@ -1864,6 +1873,7 @@ def build_suite_command(
         "native-kad-buddy-nat-quic": "buddy-nat-quic",
         "native-kad-buddy-nat-utp": "buddy-nat-utp",
         "native-kad-buddy-promotion": "buddy-promotion",
+        "native-kad-buddy-mixed-promotion": "buddy-mixed-promotion",
         "native-kad-stock-buddy-promotion": "stock-buddy-promotion",
         "native-kad-buddy-fallback": "buddy-fallback",
         "native-kad-stock-buddy-fallback": "stock-buddy-fallback",

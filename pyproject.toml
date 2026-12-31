@@ -77,6 +77,9 @@ testpaths = [
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
 ]
+"emule_test_harness/buddy_callback_diagnostic_evidence.py" = [
+    "test_native_kad_promotion.py",
+]
 "emule_test_harness/buddy_callback_probe.py" = [
     "test_native_kad_crypt.py",
     "test_native_kad_promotion.py",

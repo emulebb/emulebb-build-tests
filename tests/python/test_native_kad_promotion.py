@@ -210,6 +210,140 @@ def test_promotion_distinguishes_classic_and_extended_findbuddy():
         check(client, relay, True)
 
 
+def test_mixed_promotion_joins_two_distinct_native_attachments_before_a_single_callback():
+    stock = NativeKadPeer("198.51.100.11", 5841, 6841, b"A" * 16, b"S" * 16)
+    endpoint = f"{stock.bind_ip}:6061"
+    buddy = bytes(x ^ 255 for x in stock.node_id)
+    hello = b"\x10" + stock.user_hash + struct.pack("<IH", 7, stock.tcp_port)
+    answer = RELAY.user_hash + socket.inet_aton(RELAY.bind_ip) + struct.pack("<H", RELAY.tcp_port)
+
+    def attached(seq, peer, transport):
+        return {
+            "schema": "diag_event_v2", "family": "kad_event", "event": "buddy_socket", "seq": seq,
+            "keys": {"peer": transport, "peerHash": peer.user_hash.hex()},
+            "body": {"action": "attach", "outcome": "attached", "milestone": "buddy_socket_attached",
+                     "clientHash": peer.user_hash.hex(), "advertisedTcpPort": peer.tcp_port,
+                     "buddyId": proof.relay_case.buddy_id(peer).hex()},
+        }
+    first = [
+        frame(41, "KADEMLIA_FINDBUDDY_REQ", "recv", stock.udp,
+              b"\xe4\x51" + buddy + stock.user_hash + struct.pack("<H", stock.tcp_port), udp=True),
+        frame(42, "KADEMLIA_FINDBUDDY_RES", "send", stock.udp,
+              b"\xe4\x5a" + buddy + RELAY.user_hash + struct.pack("<H", RELAY.tcp_port), udp=True),
+        frame(43, "OP_HELLO", "recv", endpoint, hello),
+        attached(44, stock, endpoint),
+        frame(45, "OP_HELLOANSWER", "send", endpoint, answer),
+    ]
+    client, relay = traces()
+    relay[3]["seq"], relay[4]["seq"] = 56, 57
+    relay[3:3] = [
+        attached(54, TARGET, relay[2]["keys"]["peer"]),
+        frame(55, "OP_HELLOANSWER", "send", relay[2]["keys"]["peer"], answer),
+    ]
+    rows = first + relay
+
+    def check(events, peer=stock, admitted=2, octets=61):
+        return proof.witnessed_promotion(
+            client, events, target=TARGET, relay=RELAY, uploader=UPLOADER, companion=peer,
+            evidence={"rank": 1, "rankSequence": 11, "detached": True, "beforeRelease": 12},
+            upload_hash=UPLOAD, source_hash=SOURCE, active=dict(ACTIVE, admitted=admitted, forwardedBytes=octets),
+        )
+
+    result = check(rows)
+    pair = result["relay"]["pair"]
+    assert pair["stock"]["transportPeer"] == endpoint and pair["stock"]["servedOptions"] is None
+    assert pair["amule"]["hello"] == 53 and pair["amule"]["servedOptions"] == 0xC1
+    assert result["uploader"]["promotedGrant"] == 16 and result["relay"]["written"] == 57
+    for i in range(len(rows)):
+        with pytest.raises(ValueError):
+            check(rows[:i] + rows[i + 1:])
+        with pytest.raises(ValueError):
+            check(rows[:i] + [rows[i]] + rows[i:])
+    for peer in (TARGET, proof.replace(stock, user_hash=UPLOADER.user_hash),
+                 proof.replace(stock, bind_ip=TARGET.bind_ip), proof.replace(stock, node_id=TARGET.node_id)):
+        with pytest.raises(ValueError, match="independent identities"):
+            check(rows, peer=peer)
+    for count in (1, 3):
+        with pytest.raises(ValueError, match="unaccounted"):
+            check(rows, admitted=count)
+    with pytest.raises(ValueError, match="write total"):
+        check(rows, octets=55)
+    for index, change in (
+        (2, {"payloadHex": (hello[:-1] + b"\x00").hex()}), (3, {"outcome": "failed"}),
+        (7, {"payloadHex": hello.hex()}), (8, {"buddyId": buddy.hex()}),
+        (9, {"obfuscated": False}), (9, {"payloadHex": answer[:-1].hex()}),
+    ):
+        altered = deepcopy(rows)
+        altered[index]["body"].update(change)
+        with pytest.raises(ValueError):
+            check(altered)
+    changed = deepcopy(rows)
+    changed[-1]["keys"]["peer"] = endpoint
+    with pytest.raises(ValueError, match="0x99"):
+        check(changed)
+    changed = deepcopy(rows)
+    changed[4]["seq"] = 51
+    with pytest.raises(ValueError):
+        check(changed)
+
+
+def test_mixed_ownership_never_counts_replacements_or_unobserved_background_traffic():
+    def status(active, admitted, delivered):
+        return dict(active=active, admitted=admitted, expired=0, refused=0, limited=0, pending=0, dropped=0,
+                    callbacks=delivered, written=delivered, reasks=0, forwardedBytes=61 * delivered)
+
+    report = {
+        "stock": {"first": status(1, 1, 0), "cleanup": {"ok": True}},
+        "target": {"first": status(2, 2, 0), "cleanup": {"ok": True}},
+        "active": status(2, 2, 1), "retained": status(1, 2, 1), "released": status(0, 2, 1),
+    }
+    proof._check_mixed_lifecycle(report)
+    for role in report:
+        for key in report["active"]:
+            broken = deepcopy(report)
+            broken[role].get("first", broken[role])[key] += 1
+            with pytest.raises(ValueError):
+                proof._check_mixed_lifecycle(broken)
+    for role in ("stock", "target"):
+        broken = deepcopy(report)
+        broken[role]["cleanup"] = {}
+        with pytest.raises(ValueError, match="cleanup"):
+            proof._check_mixed_lifecycle(broken)
+
+
+def test_mixed_disconnect_requires_the_original_stock_socket_and_only_that_socket(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    pair = {"stock": {"transportPeer": "198.51.100.11:6061"}, "amule": {"transportPeer": "198.51.100.8:5050"}}
+    links = []
+
+    def connections(*, kind):
+        assert kind == "tcp4"
+        return links
+
+    def process(pid):
+        assert pid == 123
+        return SimpleNamespace(net_connections=connections)
+
+    def connection(ip, port):
+        return SimpleNamespace(laddr=(RELAY.bind_ip, RELAY.tcp_port), status="ESTABLISHED",
+                               raddr=SimpleNamespace(ip=ip, port=port))
+
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(Process=process, CONN_ESTABLISHED="ESTABLISHED"))
+    stock, amule = connection("198.51.100.11", 6061), connection(TARGET.bind_ip, 5050)
+    links.extend([stock, amule])
+    proof._check_live_pair(123, RELAY, pair, {"stock", "amule"})
+    for wrong in ([amule], [connection(stock.raddr.ip, 6062)], [stock, amule], []):
+        links[:] = wrong
+        with pytest.raises(ValueError):
+            proof._check_live_pair(123, RELAY, pair, {"stock"})
+    links[:] = [stock]
+    proof._check_live_pair(123, RELAY, pair, {"stock"})
+    links.clear()
+    proof._check_live_pair(123, RELAY, pair, set())
+
+
 def test_pair_only_releases_nonempty_replies_after_the_other_query(monkeypatch):
     from threading import Event
 

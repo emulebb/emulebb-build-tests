@@ -100,7 +100,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "disconnect", "keyed-probe", "silent", "recovery", "translation", "buddy",
         "buddy-rotation", "buddy-rendezvous", "buddy-promotion", "buddy-serving", "buddy-capacity", "correlation",
         *native_kad_nat_guest.CASES,
-        "stock-buddy-rotation", "stock-buddy-promotion",
+        "stock-buddy-rotation", "stock-buddy-promotion", "buddy-mixed-promotion",
         "tcp-check-stock", "tcp-check-amule",
         "buddy-crypt-stock", "buddy-crypt-amule",
         "buddy-reask-relay-stock", "buddy-reask-relay-amule", "buddy-reask-requester-stock",
@@ -383,7 +383,8 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
     stock_fallback = args.native_firewall_case == "stock-buddy-fallback"
     fallback = stock_fallback or args.native_firewall_case == "buddy-fallback"
     stock_promotion = args.native_firewall_case == "stock-buddy-promotion"
-    promotion = stock_promotion or args.native_firewall_case == "buddy-promotion"
+    mixed_promotion = args.native_firewall_case == "buddy-mixed-promotion"
+    promotion = stock_promotion or mixed_promotion or args.native_firewall_case == "buddy-promotion"
     adaptive = args.native_firewall_case == "buddy-capacity"
     serving = adaptive or args.native_firewall_case == "buddy-serving"
     stock_requester = args.native_firewall_case == "buddy-reask-requester-stock"
@@ -742,12 +743,18 @@ def observe_native_firewall(paths, args: argparse.Namespace, *, pair=None) -> di
                     if stock_fallback else None,
                 )
             elif promotion:
-                report["promotion"] = native_kad_promotion.observe(
+                scenario = native_kad_promotion.observe_mixed if mixed_promotion else native_kad_promotion.observe
+                report["promotion"] = scenario(
                     dtt=dtt, paths=paths, args=args, lab=lab, relay=identity, base=base, pid=process.pid,
                     rust_repo=rust_repo, exe=executable,
                     stock_seed=harness_cli_common.resolve_profile_seed_dir(paths, args.profile_seed_dir)
-                    if stock_promotion else None,
+                    if stock_promotion or mixed_promotion else None,
                 )
+                if mixed_promotion:
+                    request_json(base, "POST", "/api/v1/app/shutdown", args.api_key, {"confirmShutdown": True})
+                    if process.wait(timeout=60) != 0:
+                        raise RuntimeError("Unclean mixed Buddy relay shutdown")
+                    report["promotion"]["relayShutdown"] = True
             else:
                 report["rendezvous"] = native_kad_rendezvous.observe(
                     pair=pair,
@@ -944,6 +951,8 @@ def observe_outbound_buddy(
 def validate_args(args: argparse.Namespace) -> None:
     """Rejects mixed swarm settings that would not validate cross-client Kad paths."""
 
+    if args.native_firewall_case == "buddy-mixed-promotion" and not args.amule_revision:
+        raise ValueError("Mixed Buddy promotion requires the current aMule revision from Builder.")
     if args.min_contacts_per_emule_client < 1:
         raise ValueError("minimum contacts per eMule-family client must be at least 1.")
     if args.bootstrap_throttle_seconds < 0:

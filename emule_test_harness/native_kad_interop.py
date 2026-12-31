@@ -131,9 +131,15 @@ def hello_evidence(events: list[dict], peer: NativeKadPeer, after: int) -> dict 
     return None
 
 
-def helper_node_id(identity: str) -> bytes:
+def helper_node_id(identity: str, *, shared_relay: NativeKadPeer | None = None) -> bytes:
+    """Keep distinct native identities within the same FINDBUDDY search tolerance when paired."""
     profile_id = multi_client.CLIENT_IDENTITIES[identity].profile_id + "-kad-helper"
-    return hashlib.sha256(profile_id.encode()).digest()[:16]
+    node_id = hashlib.sha256(profile_id.encode()).digest()[:16]
+    if shared_relay is None:
+        return node_id
+    # WHY: both native searches target the complement of their own ID. The
+    # common first word permits one relay while the other three identify each peer.
+    return bytes(255 ^ b for b in shared_relay.node_id[:4]) + node_id[4:]
 
 
 @dataclass
@@ -147,6 +153,7 @@ class BuddyWaiter:
     incoming: Path | None = None
     process: object | None = None
     referred: threading.Event = field(default_factory=threading.Event)
+    mixed: bool = False
 
     def referral(self, peer: NativeKadPeer, target: bytes) -> tuple[NativeKadPeer, ...]:
         """Only the first native FINDBUDDY target gets a route to the Rust intermediary."""
@@ -283,9 +290,10 @@ def start_native_helper(
         helper = required_bridge.reader
         ports.update(required_bridge.probe(buddy.relay.udp_port))
         control = amule_client.WslControl(native.control_executable, config, native_kad_network.READER_DISTRO)
+    shared_relay = buddy.relay if buddy and buddy.mixed else None
     peer = NativeKadPeer(
         helper, ports["client2_tcp"], ports["client2_udp"],
-        reachable.node_id if reachable is not None else helper_node_id(identity), peer_hash,
+        reachable.node_id if reachable is not None else helper_node_id(identity, shared_relay=shared_relay), peer_hash,
     )
     # CPrefs::ReadFile consumes the last address, a reserved port and the
     # native UInt128. Both oracles use this same on-disk word order.
