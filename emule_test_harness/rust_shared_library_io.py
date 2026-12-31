@@ -1729,6 +1729,7 @@ def run_coupled_reload(
     reload_args: dict[str, object], evidence: dict[str, object],
     before_scan: Callable[[], None] | None = None,
     poll_upload_lists: bool = False,
+    measure_webui: bool = False,
     require_hashing_overlap: bool = True,
     kad_publications: CoupledKadPublications | None = None,
     watch_root: Path | None = None,
@@ -1752,7 +1753,7 @@ def run_coupled_reload(
     # A preceding productive phase must not consume the next phase's allowance.
     deadline = math.inf if productive_guest else time.monotonic() + float(reload_args["timeout_seconds"])
     source_process = source_client = source_sampler = None
-    upload_poller = None
+    upload_poller = webui = None
     read_attempts: list[dict] = []
     start_attempts: list[dict] = []
     # A warm, small mutation can hash between the normal scan polls.
@@ -1866,6 +1867,16 @@ def run_coupled_reload(
         job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
         evidence.update(jobId=job_id, hash=file_hash, payloadBytes=payload["sizeBytes"],
                         payloadSha256=payload["sha256"], sourceUploadLimitBytesPerSecond=512 * 1024)
+        if measure_webui:
+            from .rust_webui_live_proof import MixedTransferWebUi
+
+            # Mount the stopped job before the transfer clock starts. Browser work
+            # is opt-in on the host and never runs in the cgroup qualification.
+            webui = MixedTransferWebUi(
+                evidence=evidence.setdefault("webui", {}), sampler=sampler,
+                events=lambda: client.request("GET", "/events/status", timeout_seconds=5, record=False),
+            )
+            webui.start(base_url, API_KEY, job_id)
         if poll_upload_lists:
             upload_poller = UploadListPoller({"source": source_client, "receiver": client})
         delivery_log_offsets = reload_log_offsets(profile_dir)
@@ -1953,6 +1964,8 @@ def run_coupled_reload(
                         "concurrency": resources.get("concurrency")}
             evidence["latest"] = observed
             if 0 < observed["presentBytes"] < payload["sizeBytes"]:
+                if webui is not None:
+                    webui.observe(observed["presentBytes"])
                 sampled_kad = traversed_pages = False
                 if kad_publications is not None:
                     sample = kad_publications.sample()
@@ -2070,6 +2083,7 @@ def run_coupled_reload(
             expected_sha256=payload["sha256"], expected_delivery_path=profile_dir / "incoming" / payload_path.name,
             timeout_seconds=min(300, remaining()),
         )
+        delivered_at = time.monotonic() if webui is not None else None
         evidence["delivery"] = {"state": delivered["state"], "ownership": delivered["deliveryOwnership"],
                                 "verifiedSha256": payload["sha256"]}
         evidence["deliveryIo"] = diagnostic_logs.summarize_rust_delivery_io(
@@ -2083,6 +2097,10 @@ def run_coupled_reload(
             upload_poller = None
         if delivered["deliveryOwnership"] != "owned":
             raise RuntimeError("coupled fixture output is not owned by its download")
+        if webui is not None:
+            webui.finish(delivered_at)
+            webui.close()
+            webui = None
         removed = native.request_document(base_url, "POST", "/api/v1/downloads/remove", API_KEY,
                                            {"ids": [job_id], "deleteData": True}, expected_statuses=(207,))
         outcome = rust_local_ed2k.require_download_batch(removed, job_id)
@@ -2156,6 +2174,8 @@ def run_coupled_reload(
         raise
     finally:
         try:
+            if webui is not None:
+                webui.close()
             if kad_publications is not None:
                 evidence["kadPublications"] = kad_publications.evidence()
             if upload_poller is not None:
@@ -2187,7 +2207,7 @@ def kad_database_work_observed(work: dict) -> bool:
 
 def run_coupled_preflight(
     paths: HarnessPaths, run_root: Path, evidence: dict[str, object], *,
-    poll_upload_lists: bool = False, prove_kad: bool = False,
+    poll_upload_lists: bool = False, prove_kad: bool = False, measure_webui: bool = False,
 ) -> None:
     """Prove native wiring and strict overlap rejection before preparing the library.
 
@@ -2215,6 +2235,7 @@ def run_coupled_preflight(
                 paths=paths, run_root=run_root, profile_dir=profile,
                 client=client, process=process, sampler=sampler, evidence=evidence[transfer_key],
                 poll_upload_lists=poll_upload_lists, require_hashing_overlap=not poll_upload_lists,
+                measure_webui=measure_webui,
                 kad_publications=kad_publications,
                 receiver_log_path=receiver_log,
                 reload_args={"label": "emptyLibraryPreflight", "disk_counter_key": None,
@@ -2263,14 +2284,19 @@ def run_coupled_preflight(
     evidence["status"] = "passed"
 
 
-def run_mixed_transfer(paths: HarnessPaths) -> Path:
+def run_mixed_transfer(paths: HarnessPaths, *, measure_webui: bool = False) -> Path:
     """Exercise transfer, queue polling and loopback Kad without a library scale claim."""
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     report_path = paths.reports_root / f"rust-mixed-transfer-{run_id}.json"
     evidence: dict[str, object] = {"schema": "emulebb.rust-mixed-transfer.v1", "runId": run_id}
     try:
         run_coupled_preflight(paths, paths.runs_root / f"mixed-transfer-{run_id}", evidence,
-                              poll_upload_lists=True, prove_kad=True)
+                              poll_upload_lists=True, prove_kad=True, measure_webui=measure_webui)
+        # A broken observation must fail the requested proof without skipping
+        # delivery, removal, shutdown or independent durable Kad verification.
+        if measure_webui and evidence["transfer"].get("webui", {}).get("status") != "passed":
+            evidence["status"] = "failed"
+            raise RuntimeError("Mixed-transfer WebUI measurement incomplete")
     finally:
         write_json(report_path, evidence)
     return report_path
@@ -6670,7 +6696,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-run-id",
         help="resume a retained run after its accepted cold-scan checkpoint",
     )
-    subparsers.add_parser("mixed-transfer", help="verify transfer, upload polling and Kad persistence on the host")
+    mixed = subparsers.add_parser("mixed-transfer",
+                                  help="verify transfer, upload polling and Kad persistence on the host")
+    mixed.add_argument("--measure-webui", action="store_true",
+                       help="measure the embedded Downloads view with the installed headless Chromium")
     media_describe = subparsers.add_parser(
         "media-describe",
         help="check bounded private media directories using only filesystem metadata",
@@ -6723,7 +6752,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "prepare":
             result = prepare_fixture(paths, allow_non_ssd=args.allow_non_ssd)
         elif args.command == "mixed-transfer":
-            result = {"status": "passed", "reportPath": str(run_mixed_transfer(paths))}
+            report_path = run_mixed_transfer(paths, measure_webui=args.measure_webui)
+            result = {"status": "passed", "reportPath": str(report_path)}
         elif args.command == "run":
             if (
                 args.timeout_seconds <= 0

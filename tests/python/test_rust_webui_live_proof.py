@@ -445,6 +445,148 @@ def test_consumer_nat_status_requires_both_default_mappings(monkeypatch) -> None
     assert status["mappingNames"] == ["ed2k_tcp", "kad_udp"]
 
 
+@pytest.mark.parametrize("health", [204, 503])
+def test_mixed_transfer_webui_checks_health_and_limits_credential_to_owned_origin(monkeypatch, health):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    playwright = Mock()
+    browser = playwright.chromium.launch.return_value
+    context = browser.new_context.return_value
+    context.request.get.return_value.status = health
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "playwright.sync_api",
+                        SimpleNamespace(sync_playwright=lambda: nullcontext(playwright)))
+    origin = "http://127.0.0.1:5555"
+    report = {}
+    observer = rust_webui_live_proof.MixedTransferWebUi(
+        evidence=report, events=lambda: {"epoch": "private-epoch", "latestEventId": 0, "subscriberCount": 0},
+        sampler=None)
+    observer.start(origin, "private-key", "100001")
+    context.request.get.assert_called_once_with(origin + "/healthz", max_redirects=0)
+    blocked = context.route.call_args.args[0]
+    assert blocked.search(origin + "/api/v1/events") is None
+    assert blocked.search(origin + "1/") and blocked.search("https://other.invalid/")
+    if health == 204:
+        assert report["ready"] and context.new_page.call_count == 2
+        page = context.new_page.return_value
+        page.goto.assert_called_with(origin + "/downloads", wait_until="domcontentloaded")
+        script = page.add_init_script.call_args.args[0]
+        assert script.startswith(f'if (location.origin === "{origin}") sessionStorage.setItem(')
+    else:
+        context.new_page.assert_not_called()
+        assert report["status"] == "failed" and report["failurePhase"] == "startup"
+    observer.close()
+    context.close.assert_called_once()
+    browser.close.assert_called_once()
+    assert "private" not in str(report)
+
+
+@pytest.mark.parametrize(("fault", "phase"), [
+    (None, None), ("origin", "startup"), ("subscriber", "startup"), ("capture", "oneVisible"),
+    ("zero-size", "oneVisible"), ("http-error", "oneVisible"), ("reads-hidden", "hidden"),
+    ("epoch", "resumed"), ("lost-subscription", "twoVisible"), ("terminal", "terminal"),
+    ("no-resume", "terminal"), ("cleanup", "cleanup"),
+])
+def test_mixed_transfer_webui_keeps_bounded_same_job_evidence(monkeypatch, fault, phase):
+    import json
+    from types import SimpleNamespace
+
+    now = 1.0
+    report, samples, closed = {}, [], []
+    transitions = [[], []]
+    monkeypatch.setattr(rust_webui_live_proof, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def sample(*, force):
+        assert force
+        samples.append({"cpuSeconds": now / 2, "workingSetBytes": 1000 - len(samples)})
+
+    class Tab:
+        def __init__(self, index):
+            self.index = index
+
+        def evaluate(self, script, value=None):
+            if "visibilitychange" in script:
+                assert script.count("dispatchEvent") == 2
+                self.visible = not value
+                transitions[self.index].append(self.visible)
+            elif "getEntriesByType" in script:
+                assert value == self.visible
+                if fault == "capture":
+                    raise RuntimeError("private-capture")
+                if not self.visible and not (fault == "reads-hidden" and len(transitions[0]) == 2):
+                    return []
+                if fault == "no-resume" and len(transitions[0]) == 3:
+                    return []
+                return [["downloads", 503 if fault == "http-error" else 200, 180],
+                        ["downloads", 200, 200], ["snapshot", 200, 0 if fault == "zero-size" else 48]]
+            else:
+                assert "clearResourceTimings" in script
+
+        def filter(self, *, has_text):
+            assert has_text.fullmatch("completed")
+            return self
+
+        def wait_for(self, *, state):
+            assert state == "visible" and self.visible
+            if fault == "terminal":
+                raise TimeoutError("private-selector")
+
+    def events():
+        stage = len(transitions[0])
+        consumers = sum(tab.visible for tab, _ in observer.pages)
+        if ((fault == "subscriber" and stage == 0)
+                or (fault == "lost-subscription" and stage == 4 and len(samples) == 7)):
+            consumers += 1
+        return {"subscriberCount": consumers, "latestEventId": int(now),
+                "epoch": "private-reset" if fault == "epoch" and stage == 3 else "private-epoch"}
+
+    def close():
+        closed.append(True)
+        if fault == "cleanup":
+            raise RuntimeError("private-context")
+
+    def open_tabs(base_url, key, job_id):
+        assert (base_url, key, job_id) == ("http://127.0.0.1:5555", "private-key", "100001")
+        observer.resources.callback(close)
+        for index in range(2):
+            tab = Tab(index)
+            observer.pages.append((tab, tab))
+
+    observer = rust_webui_live_proof.MixedTransferWebUi(
+        evidence=report, events=events, sampler=SimpleNamespace(samples=samples, maybe_sample=sample))
+    monkeypatch.setattr(observer, "_open", open_tabs)
+    observer.start("http://127.0.0.1:5555@external" if fault == "origin" else "http://127.0.0.1:5555",
+                   "private-key", "100001")
+    for index in range(4):
+        observer.observe(index + 1)
+        now += 13
+        observer.observe(index + 1)  # A long idle interval must not complete the window.
+        assert len(report["windows"]) <= index
+        observer.observe(index + 2)
+    observer.finish(now - 0.25)
+    observer.close()
+    assert closed == ([] if fault in {"subscriber", "origin"} else [True])
+    assert not any(secret in json.dumps(report) for secret in ("private", "100001", "127.0.0.1"))
+    if phase:
+        assert report["status"] == "failed" and report["failurePhase"] == phase
+        return
+    assert transitions == [[True, False, True, True], [False, False, False, True]]
+    assert report["status"] == "passed" and report["epochStable"] and report["ready"]
+    assert report["resume"]["reads"]["snapshot"]["responses"] == 1
+    assert report["bothCompletedObservedAfterDeliveryMs"] == 250
+    assert len(samples) == 8
+    for name, visible in (("oneVisible", 1), ("hidden", 0), ("resumed", 1), ("twoVisible", 2)):
+        window = report["windows"][name]
+        assert window["subscriberCount"] == visible and window["eventIdDelta"] == 13
+        assert window["receiverCpuSecondsDelta"] == 6.5 and window["receiverWorkingSetBytesDelta"] == -1
+        assert window["payloadBytesDelta"] == 1
+        assert sum(tab["downloads"]["responses"] for tab in window["tabs"]) == 2 * visible
+        assert sum(tab["downloads"]["decodedBytes"] for tab in window["tabs"]) == 380 * visible
+
+
 def test_request_recorder_counts_only_same_origin_api_and_static_assets() -> None:
     recorder = rust_webui_live_proof.RequestRecorder("http://192.0.2.10:4731/")
 

@@ -481,6 +481,22 @@ Rust 100k shared-library I/O characterization:
 - The fixture is retained for follow-up disk testing. Only
   `cleanup --confirm-delete` removes its owned fixture/profile tree; reports are
   retained.
+- `mixed-transfer` uses a fresh loopback receiver with 100,000 retained jobs
+  and a separate 64 MiB download capped at 512 KiB/s at the source. It checks
+  both upload lists, delivery, removal and durable Kad writes. The retained
+  jobs provide history and queue load. Only one transfer carries the payload.
+- To observe Downloads in two tabs, install the Harness Playwright dependency
+  and its Chromium build, then run
+  `python -B -m emule_workspace test rust-shared-library-io mixed-transfer --measure-webui`
+  from the registered Builder with the selected workstream. Use a daemon
+  with the WebUI embedded. The browser is optional for other runs.
+  `transfer.webui` records at least 12 seconds of transfer progress per
+  window with one view visible, both hidden, one resumed and both visible.
+  Chromium drives the real UI with simulated visibility changes. Compare
+  subscriber counts, decoded response bytes for the download list and
+  snapshot, and receiver CPU and working set changes. Resume and completion
+  observations include polling delays. The figures describe this workload
+  and exclude transport overhead and browser resource use.
 - `media-describe` and `media-run` extend the same harness to an operator-owned
   `live-wire-emulebb-rust-sharedroots.local.txt`. The file contains one absolute
   existing directory per line and stays ignored. Select up to 16 small,

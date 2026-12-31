@@ -331,7 +331,7 @@ def test_library_read_qualification_keeps_nearest_full_page_to_ninety_percent(mo
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("fault", "low_resource"), [
-    (fault, False) for fault in (None, "activation", "no-hashing", "no-byte-growth", "budget", "scan",
+    (fault, False) for fault in (None, "webui", "activation", "no-hashing", "no-byte-growth", "budget", "scan",
                                  "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown",
                                  "page-timeout", "page-overrun", "page-http-failure", "page-deadline",
                                  "deep-http", "deep-order", "deep-cursor", "deep-empty", "deep-ineligible",
@@ -341,6 +341,9 @@ def test_library_read_qualification_keeps_nearest_full_page_to_ninety_percent(mo
 def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(
     monkeypatch, tmp_path, fault, low_resource,
 ):
+    measure_webui = fault in {"webui", "delivery"}
+    if fault == "webui":
+        fault = None
     native_owner = subject._native_transfer_harness()
     state = {"parts": 0, "removed": False, "hashing": False}
     file_hash, job_id = "31" * 16, "100001"
@@ -559,6 +562,14 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         return {"state": "completed", "deliveryOwnership": "owned"}
     monkeypatch.setattr(subject.rust_local_ed2k, "wait_for_download_completed", deliver)
     evidence = {}
+    if measure_webui:
+        from emule_test_harness import rust_webui_live_proof
+        from unittest.mock import Mock
+
+        browser = Mock()
+        factory = Mock(return_value=browser)
+        monkeypatch.setattr(rust_webui_live_proof, "MixedTransferWebUi", factory)
+
     def mutate():
         assert state["parts"] > 0 and started == [job_id]
         mutations.append("after-payload-progress")
@@ -576,6 +587,7 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             client=receiver, process=object(), sampler=sample, evidence=evidence,
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
+            measure_webui=measure_webui,
             watch_root=tmp_path if not low_resource and (fault is None or fault.startswith(("page-", "deep-"))) else None,
             page_pair=pair,
             reload_args={"label": "onePercentMutation", "timeout_seconds": 2.0 if fault == "page-deadline" else 60.0,
@@ -688,6 +700,14 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert state["removed"] and not incoming.exists()
         assert scans == [("POST", "/library/scan", {})]
         assert started == [job_id]
+    if measure_webui:
+        assert factory.call_args.kwargs["evidence"] is evidence["webui"]
+        browser.start.assert_called_once_with("http://receiver", subject.API_KEY, job_id)
+        assert browser.observe.called and all(0 < call.args[0] < 10 for call in browser.observe.call_args_list)
+        assert browser.finish.call_count == int(fault is None)
+        browser.close.assert_called_once()
+    else:
+        assert "webui" not in evidence
     assert stopped == [source_process]
     assert evidence["sourceProcess"]["sampleCount"] > 0
     assert source_settings[0]["settings"]["network.kadEnabled"] is False
@@ -706,6 +726,7 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
 
     def coupled(**kwargs):
         assert kwargs["reload_args"]["expected_scanned"] == 0
+        assert not kwargs["measure_webui"]
         assert kwargs["run_root"] == tmp_path / "preflight"
         if fault in {"activation", "delivery", "baseline", "source-shutdown"}:
             raise RuntimeError(fault)
@@ -731,9 +752,24 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
     assert evidence["receiverProcess"]["sampleCount"] == 2
 
 
-@pytest.mark.parametrize("fault", [None, "drain-only", "write", "malformed", "missing", "forced"])
+def test_measure_webui_is_host_mixed_transfer_only(monkeypatch, tmp_path):
+    parser = subject.build_parser()
+    assert not parser.parse_args(["mixed-transfer"]).measure_webui
+    with pytest.raises(SystemExit):
+        parser.parse_args(["run", "--measure-webui"])
+    calls = []
+    monkeypatch.setattr(subject, "resolve_paths", lambda **_: tmp_path)
+    monkeypatch.setattr(subject, "run_mixed_transfer",
+                        lambda paths, *, measure_webui: calls.append((paths, measure_webui)) or tmp_path / "proof.json")
+    assert subject.main(["mixed-transfer", "--measure-webui"]) == 0
+    assert calls == [(tmp_path, True)]
+
+
+@pytest.mark.parametrize("fault", [None, "drain-only", "write", "malformed", "missing", "forced",
+                                   "webui-missing", "webui-failed", "webui-passed"])
 def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, monkeypatch, fault):
     results = []
+    measured = bool(fault and fault.startswith("webui-"))
     stopped = False
     paths = SimpleNamespace(runs_root=tmp_path, reports_root=tmp_path)
     delta = (
@@ -749,6 +785,9 @@ def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, mon
 
     def run(**kwargs):
         assert kwargs["poll_upload_lists"] and not kwargs["require_hashing_overlap"]
+        assert kwargs["measure_webui"] == measured
+        if measured and fault != "webui-missing":
+            kwargs["evidence"]["webui"] = {"status": fault.removeprefix("webui-")}
         assert isinstance(kwargs["kad_publications"], subject.CoupledKadPublications)
         kwargs["receiver_log_path"].write_bytes(b"" if fault == "drain-only" else delta)
 
@@ -771,17 +810,22 @@ def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, mon
         return {"ok": True}
 
     monkeypatch.setattr(subject, "start_daemon", start)
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 53000)
     monkeypatch.setattr(subject, "run_coupled_reload", run)
     monkeypatch.setattr(subject, "stop_daemon", stop)
     monkeypatch.setattr(subject.CoupledKadPublications, "verify_persisted", persisted)
     monkeypatch.setattr(subject.diagnostic_logs, "summarize_download_preparation", lambda *_: {})
     monkeypatch.setattr(subject, "write_json", lambda _, report: results.append(report))
-    if fault:
+    if fault in {"webui-missing", "webui-failed"}:
+        with pytest.raises(RuntimeError, match="WebUI measurement incomplete"):
+            subject.run_mixed_transfer(paths, measure_webui=True)
+        assert stopped and results[0]["kadPersisted"]["ok"] and results[0]["status"] == "failed"
+    elif fault and not measured:
         with pytest.raises(RuntimeError, match="database work|ACKed target|stop gracefully"):
             subject.run_mixed_transfer(paths)
         assert results[0]["status"] == "failed"
     else:
-        subject.run_mixed_transfer(paths)
+        subject.run_mixed_transfer(paths, measure_webui=measured)
         assert results[0]["status"] == "passed" and results[0]["kadPersisted"]["ok"]
         for phase in ("steadyState", "shutdownDrain"):
             assert results[0]["kadDatabaseWork"][phase]["operations"]["delta"]["changes"] == 3

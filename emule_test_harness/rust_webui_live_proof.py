@@ -11,6 +11,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1574,6 +1575,193 @@ def _configure_best_effort_upnp(page, *, base_url: str, api_key: str,
         "writes": int(bool(changes)),
         "configuredThroughRenderedWebui": True,
     }
+
+
+def _mixed_json_reads(page, visible: bool) -> dict[str, dict[str, int]]:
+    """Sum completed list and snapshot responses without collecting URLs, headers or bodies."""
+    rows = page.evaluate("""visible => {
+        if (document.hidden === visible) throw Error("visibility changed");
+        const entries = performance.getEntriesByType("resource");
+        if (entries.length >= 250) throw Error("resource timing buffer full");
+        const reads = [];
+        for (const entry of entries) {
+            if (entry.startTime < window.mixedStart) continue;
+            const url = new URL(entry.name);
+            if (url.origin === location.origin &&
+                ["/api/v1/downloads", "/api/v1/snapshot"].includes(url.pathname))
+                reads.push([url.pathname.slice(8), entry.responseStatus, entry.decodedBodySize]);
+        }
+        return reads;
+    }""", visible)
+    result = {key: {"responses": 0, "decodedBytes": 0} for key in ("downloads", "snapshot")}
+    for key, status, size in rows:
+        if status != 200 or type(size) is not int or size <= 0:
+            raise RuntimeError("Missing successful JSON response size")
+        result[key]["responses"] += 1
+        result[key]["decodedBytes"] += size
+    return result
+
+
+class MixedTransferWebUi:
+    """Observe the same owned transfer across two real tabs without blocking its poll loop."""
+
+    WINDOWS = (("oneVisible", 1), ("hidden", 0), ("resumed", 1), ("twoVisible", 2))
+    WINDOW_SECONDS = 12  # Longer than the 10-second fallback refresh.
+
+    def __init__(self, *, evidence: dict, events: Callable[[], dict], sampler) -> None:
+        self.report = evidence
+        self.report.update(status="running", visibility="simulated document.hidden and visibilitychange",
+                           browser="headless Chromium", byteSource="Resource Timing decodedBodySize",
+                           windows={})
+        self.events = events
+        self.sampler = sampler
+        self.resources = ExitStack()
+        self.pages = []
+        self.start_sample = None
+
+    @contextmanager
+    def _capture(self, phase):
+        # Playwright exceptions can contain selectors, credentials and full responses.
+        # Keep the failure local so the transfer and Kad durability proofs still run.
+        try:
+            yield
+        except Exception as error:
+            if self.report["status"] != "failed":
+                self.report.update(status="failed", failurePhase=phase, errorType=type(error).__name__)
+            if phase != "cleanup":
+                self.close()
+
+    def _event_status(self):
+        events = self.events()
+        counts = (events["subscriberCount"], events["latestEventId"])
+        if (not isinstance(events["epoch"], str) or not events["epoch"]
+                or any(type(count) is not int or count < 0 for count in counts)):
+            raise ValueError("Incomplete download event counters")
+        return events
+
+    def start(self, base_url: str, api_key: str, job_id: str) -> None:
+        with self._capture("startup"):
+            if (not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", base_url)
+                    or not re.fullmatch(r"[1-9][0-9]{0,18}", job_id) or not api_key):
+                raise ValueError("Expected an owned loopback download")
+            initial = self._event_status()
+            if initial["subscriberCount"]:
+                raise RuntimeError("Unowned event subscriber")
+            self.epoch = initial["epoch"]
+            self._open(base_url, api_key, job_id)
+            self.report["ready"] = True
+            self._show(1)
+
+    def _open(self, base_url, api_key, job_id):
+        from playwright.sync_api import sync_playwright
+
+        playwright = self.resources.enter_context(sync_playwright())
+        browser = playwright.chromium.launch(headless=True)
+        self.resources.callback(browser.close)
+        context = browser.new_context(viewport={"width": 1366, "height": 900}, service_workers="block")
+        self.resources.callback(context.close)
+        context.route(re.compile(r"^(?!" + re.escape(base_url) + "/)"), lambda route: route.abort())
+        if context.request.get(base_url + "/healthz", max_redirects=0).status != 204:
+            raise RuntimeError("Receiver not ready")
+        for _ in range(2):
+            page = context.new_page()
+            page.add_init_script(f"if (location.origin === {json.dumps(base_url)}) "
+                                 + browser_api_key_write_script(api_key))
+            page.goto(base_url + "/downloads", wait_until="domcontentloaded")
+            row = page.get_by_role("table", name="Downloads", exact=True).locator("tbody tr").filter(
+                has=page.locator(f'a[href="/downloads/{job_id}"]'))
+            state = row.locator("td:nth-child(2) .status-pill")
+            state.wait_for(state="visible")
+            self.pages.append((page, state))
+
+    def _show(self, count):
+        self.changed_at = time.monotonic()
+        for index, (page, _) in enumerate(self.pages):
+            page.evaluate("""hidden => {
+                performance.clearResourceTimings();
+                window.mixedStart = performance.now();
+                Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+                document.dispatchEvent(new Event("visibilitychange"));
+                document.dispatchEvent(new Event("visibilitychange"));
+            }""", index >= count)
+
+    def _receiver_sample(self):
+        before = len(self.sampler.samples)
+        self.sampler.maybe_sample(force=True)
+        if len(self.sampler.samples) == before:
+            raise RuntimeError("Missing receiver process sample")
+        return self.sampler.samples[-1]
+
+    def observe(self, present: int) -> None:
+        """Called only for partial payloads. Wait for subscriptions to settle before measuring."""
+        windows = self.report["windows"]
+        if self.report["status"] != "running" or len(windows) == len(self.WINDOWS):
+            return
+        label, visible = self.WINDOWS[len(windows)]
+        with self._capture(label):
+            if self.start_sample is not None:
+                started, baseline, event_id, receiver = self.start_sample
+                if time.monotonic() - started < self.WINDOW_SECONDS or present <= baseline:
+                    return
+            events = self._event_status()
+            if events["epoch"] != self.epoch:
+                raise RuntimeError("Download event epoch changed")
+            if self.start_sample is None:
+                if events["subscriberCount"] != visible:
+                    return
+                if label == "resumed":
+                    reads = _mixed_json_reads(self.pages[0][0], True)
+                    if not all(row["responses"] for row in reads.values()):
+                        return
+                    self.report["resume"] = {"firstObservedSeconds": round(time.monotonic() - self.changed_at, 3),
+                                             "reads": reads}
+                for page, _ in self.pages:
+                    page.evaluate("""() => {
+                        performance.clearResourceTimings();
+                        window.mixedStart = performance.now();
+                    }""")
+                self.start_sample = (time.monotonic(), present, events["latestEventId"], self._receiver_sample())
+                return
+
+            if events["subscriberCount"] != visible or events["latestEventId"] < event_id:
+                raise RuntimeError("Unstable event subscription")
+            captures = [_mixed_json_reads(page, index < visible) for index, (page, _) in enumerate(self.pages)]
+            if any(row["responses"] for tab in captures[visible:] for row in tab.values()):
+                raise RuntimeError("Hidden download view continued routine reads")
+            if not all(row["responses"] for tab in captures[:visible] for row in tab.values()):
+                return  # Observe a full refresh cycle even on a busy host.
+            end = self._receiver_sample()
+            windows[label] = {
+                "elapsedSeconds": round(time.monotonic() - started, 3), "payloadBytesDelta": present - baseline,
+                "subscriberCount": events["subscriberCount"], "eventIdDelta": events["latestEventId"] - event_id,
+                "receiverCpuSecondsDelta": round(end["cpuSeconds"] - receiver["cpuSeconds"], 3),
+                "receiverWorkingSetBytesDelta": end["workingSetBytes"] - receiver["workingSetBytes"],
+                "tabs": captures,
+            }
+            self.start_sample = None
+            if len(windows) < len(self.WINDOWS):
+                self._show(self.WINDOWS[len(windows)][1])
+
+    def finish(self, delivered_at: float) -> None:
+        """Bound observation time from verified delivery, including intervening telemetry and drain."""
+        if self.report["status"] != "running":
+            return
+        with self._capture("terminal"):
+            if len(self.report["windows"]) != len(self.WINDOWS):
+                raise RuntimeError("Incomplete active-transfer observation")
+            for _, state in self.pages:
+                state.filter(has_text=re.compile("^completed$", re.I)).wait_for(state="visible")
+            self.report["bothCompletedObservedAfterDeliveryMs"] = round((time.monotonic() - delivered_at) * 1000)
+            events = self._event_status()
+            if events["epoch"] != self.epoch or events["subscriberCount"] != 2:
+                raise RuntimeError("Terminal subscription differs")
+            self.report.update(status="passed", epochStable=True)
+
+    def close(self) -> None:
+        with self._capture("cleanup"):
+            self.resources.close()
+        if self.report["status"] == "running":
+            self.report.update(status="failed", failurePhase="interrupted")
 
 
 class RequestRecorder:
