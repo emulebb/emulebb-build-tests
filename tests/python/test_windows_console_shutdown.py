@@ -261,7 +261,7 @@ def test_close_rejects_an_unrelated_graceful_request():
         controls._close_outcome(smoke, None, {})
 
 
-@pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", "settling", None])
+@pytest.mark.parametrize("fault", ["foreign", "late", "missing", "orphan", "settling", "slow", "timeout", None])
 def test_surviving_parent_requires_independent_exit_and_close_evidence(tmp_path, monkeypatch, fault):
     (tmp_path / "ready.json").write_text("[42, 123, 20017]", encoding="ascii")
     closed = []
@@ -285,10 +285,20 @@ def test_surviving_parent_requires_independent_exit_and_close_evidence(tmp_path,
     for name, module in dict(api=api, process=process, event=event, job=job,
                              con=SimpleNamespace(DUPLICATE_SAME_ACCESS=2)).items():
         monkeypatch.setitem(sys.modules, "win32" + name, module)
-    worker = SimpleNamespace(_handle=22, poll=lambda: None, wait=lambda timeout: 9,
+    def wait(*, timeout):
+        if fault in ("slow", "timeout"):
+            assert 0 < timeout <= 1
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired("worker", timeout)
+        return 9
+
+    if fault in ("slow", "timeout"):
+        ticks = iter([0, 29, 29, 29, 29])
+        monkeypatch.setattr(controls, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    worker = SimpleNamespace(_handle=22, poll=lambda: None, wait=wait,
                              stdout=io.BytesIO(b"" if fault == "missing" else b"CTRL_CLOSE_EVENT"))
     result = {}
-    if fault not in (None, "settling"):
+    if fault not in (None, "settling", "slow"):
         with pytest.raises(controls.ConsoleFailure):
             controls._observe_close(worker, object(), tmp_path, result, 30)
     else:

@@ -345,7 +345,11 @@ def _observe_close(worker, job, output, result, timeout):
             raise ConsoleFailure("Late console daemon exit")
     finally:
         child.Close()
-    result["workerExitCode"] = worker.wait(timeout=10)
+    try:
+        remaining = max(0.0, timeout - (time.monotonic() - started))
+        result["workerExitCode"] = worker.wait(timeout=min(10, remaining))
+    except subprocess.TimeoutExpired as error:
+        raise ConsoleFailure("Private console worker missed its exit deadline") from error
     # The process handles can signal before job accounting catches up. Keep
     # the original close deadline and never read a pipe still held by a child.
     def empty():
