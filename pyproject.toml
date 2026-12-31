@@ -410,6 +410,11 @@ testpaths = [
     "test_nat_lease_campaign.py",
     "test_native_kad_translation.py",
 ]
+"emule_test_harness/rust_webui_live_proof.py" = [
+    "test_android_apk_lifecycle.py",
+    "test_android_emulator.py",
+    "test_smoke_rust_release_package.py",
+]
 "emule_test_harness/scripted_actions.py" = [
     "test_native_kad_crypt.py",
 ]
