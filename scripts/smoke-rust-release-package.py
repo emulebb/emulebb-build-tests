@@ -1804,7 +1804,10 @@ def _smoke_binary(
             **parallel_evidence,
             "profile": "fresh-local-only",
             "renderedWebui": bool(rendered_webui),
-            **({"webuiSettings": rendered_webui["checks"]["settingsForm"]} if rendered_webui else {}),
+            **({
+                "webuiSettings": rendered_webui["checks"]["settingsForm"],
+                "webuiEventStreamNavigationClosures": rendered_webui["checks"]["eventStreamNavigationClosures"],
+            } if rendered_webui else {}),
             **({"webuiCategories": rendered_webui["checks"]["categoryEdits"]} if category_proof else {}),
             **({"publicWebuiCapture": rendered_webui["checks"]["publicCapture"]}
                if public_capture_path is not None else {}),
