@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
+import stat
 import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -16,6 +18,12 @@ from .rust_native_fingerprint import encode_fingerprint, windows_native_fingerpr
 
 FIXTURE_SCHEMA = "emulebb.rust-shared-library-fixture.v2"
 MIB = 1024 * 1024
+# Unlike the generated SSD fixture, existing media is never sampled by handing
+# a large parent to the recursive scanner. Each explicit root must fit in full.
+MEDIA_MAX_ROOTS = 16
+MEDIA_MAX_FILES_PER_DISK = 128
+MEDIA_MAX_BYTES_PER_DISK = 4096 * MIB
+MEDIA_MAX_ENTRIES_PER_DISK = 256
 LONG_PATH_MIN_RELATIVE_CHARS = 300
 LONG_SEGMENT_LENGTH = 60
 WATCHER_FILE_COUNT = 1_000
@@ -87,6 +95,75 @@ LOW_MEMORY_SPEC = FixtureSpec(
     top_directories=50, small_count=40_000, medium_count=7_500, large_count=2_500,
 )
 QUALIFICATION_SPECS = (LOW_MEMORY_SPEC, PRODUCTION_SPEC)
+
+
+def media_path_stat(path: Path) -> os.stat_result:
+    """Check each component before resolving or opening a private path."""
+    if not path.is_absolute() or ".." in path.parts or (os.name == "nt" and path.drive.startswith("\\")):
+        raise RuntimeError("media requires an absolute local path without parent traversal")
+    for component in (*reversed(path.parents), path):
+        info = os.lstat(storage.filesystem_path(component))
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise RuntimeError("media path contains a link or reparse point")
+    return info
+
+
+def _media_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def media_cohort(targets: list[storage.StorageTarget]) -> dict[str, object]:
+    """Bound metadata before hashing. Only aggregate counters and a change token leave this walk."""
+    if not 0 < len(targets) <= MEDIA_MAX_ROOTS:
+        raise RuntimeError("media root count outside budget")
+    totals: dict[str, dict[str, int]] = {}
+    seen: set[tuple[int, int]] = set()
+    stamps: list[bytes] = []
+    for target in targets:
+        key = str(target.counter_key).casefold()
+        usage = totals.setdefault(key, {"files": 0, "bytes": 0, "entries": 0})
+        before = usage["files"]
+        device = media_path_stat(target.root).st_dev
+        pending = [target.root]
+        # Charge entries as they are discovered, before appending or sorting.
+        # An oversized directory costs at most one extra iterator step.
+        usage["entries"] += 1
+        if usage["entries"] > MEDIA_MAX_ENTRIES_PER_DISK:
+            raise RuntimeError("media enumeration exceeds per-disk limit")
+        while pending:
+            path = pending.pop()
+            info = media_path_stat(path)
+            identity = (info.st_dev, info.st_ino)
+            if info.st_dev != device or not info.st_ino or identity in seen:
+                raise RuntimeError("media cohort has an ambiguous identity or nested device")
+            seen.add(identity)
+            stamp = _media_stamp(info)
+            stamps.append(hashlib.sha256(json.dumps([key, str(path), stamp]).encode()).digest())
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(storage.filesystem_path(path)) as entries:
+                    for entry in entries:
+                        usage["entries"] += 1
+                        if usage["entries"] > MEDIA_MAX_ENTRIES_PER_DISK:
+                            raise RuntimeError("media enumeration exceeds per-disk limit")
+                        pending.append(path / entry.name)
+                if _media_stamp(media_path_stat(path)) != stamp:
+                    raise RuntimeError("media directory changed during enumeration")
+            elif (path == target.root or not stat.S_ISREG(info.st_mode)
+                  or info.st_nlink != 1 or info.st_size <= 0):
+                raise RuntimeError("media requires ordinary nonempty files with unique ownership")
+            else:
+                usage["files"] += 1
+                usage["bytes"] += info.st_size
+                if usage["files"] > MEDIA_MAX_FILES_PER_DISK or usage["bytes"] > MEDIA_MAX_BYTES_PER_DISK:
+                    raise RuntimeError("media file or byte count exceeds per-disk limit")
+        if usage["files"] == before:
+            raise RuntimeError("media root contains no files")
+    return {
+        "limitsPerDisk": {"files": MEDIA_MAX_FILES_PER_DISK, "bytes": MEDIA_MAX_BYTES_PER_DISK,
+                          "entries": MEDIA_MAX_ENTRIES_PER_DISK},
+        "perDisk": totals,
+        "metadataFingerprint": hashlib.sha256(b"".join(sorted(stamps))).hexdigest(),
+    }
 
 
 def capacity_tier(file_count: int) -> tuple[FixtureSpec, int]:

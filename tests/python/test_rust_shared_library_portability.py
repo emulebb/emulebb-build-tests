@@ -1,16 +1,95 @@
 from __future__ import annotations
 
+import json
 import mmap
 import os
 import sqlite3
+import stat
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from emule_test_harness import rust_shared_library_fixture as fixture
 from emule_test_harness import rust_shared_library_storage as storage
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("budget", ["FILES", "BYTES", "ENTRIES"])
+def test_media_cohort_counts_complete_trees_against_a_shared_disk_budget(tmp_path, monkeypatch, budget):
+    roots = [tmp_path / name for name in ("private-one", "private-two")]
+    for root in roots:
+        (root / "private-dir").mkdir(parents=True)
+        (root / "private-dir/private-file").write_bytes(b"private-content")
+    targets = [SimpleNamespace(root=root, counter_key="disk1") for root in roots]
+    maximum = {"FILES": 2, "BYTES": 30, "ENTRIES": 6}[budget]
+    key = f"MEDIA_MAX_{budget}_PER_DISK"
+    monkeypatch.setattr(fixture, key, maximum)
+    admitted = fixture.media_cohort(targets)
+    assert admitted["perDisk"] == {"disk1": {"files": 2, "bytes": 30, "entries": 6}}
+    assert admitted == fixture.media_cohort(targets[::-1])
+    assert "private" not in json.dumps(admitted)
+    monkeypatch.setattr(fixture, key, maximum - 1)
+    with pytest.raises(RuntimeError, match="per-disk"):
+        fixture.media_cohort(targets)
+    targets[1].counter_key = "disk2"
+    assert len(fixture.media_cohort(targets)["perDisk"]) == 2
+
+
+@pytest.mark.unit
+def test_media_walk_rejects_a_reparse_ancestor_before_opening_child(tmp_path, monkeypatch):
+    root = tmp_path / "private-parent"
+    child = root / "child"
+    child.mkdir(parents=True)
+    real_lstat = os.lstat
+
+    def reject_parent(path, *args, **kwargs):
+        if storage.logical_path(path) == root:
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        if storage.logical_path(path) == child:
+            pytest.fail("descended through a reparse point")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", reject_parent)
+    with pytest.raises(RuntimeError, match="reparse"):
+        fixture.media_path_stat(child)
+
+
+@pytest.mark.unit
+def test_media_walk_refuses_aliases_and_linked_payloads(tmp_path):
+    root = tmp_path / "private-root"
+    root.mkdir()
+    payload = root / "original"
+    payload.write_bytes(b"data")
+    alias = root / "alias"
+    alias.hardlink_to(payload)
+    with pytest.raises(RuntimeError, match="unique ownership"):
+        fixture.media_cohort([SimpleNamespace(root=root, counter_key="disk1")])
+    alias.unlink()
+    if os.name != "nt":
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(RuntimeError, match="link"):
+            fixture.media_cohort([SimpleNamespace(root=root, counter_key="disk1")])
+
+
+@pytest.mark.unit
+def test_media_enumeration_stops_on_the_first_excess_entry(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def limited(path):
+        def entries():
+            yield SimpleNamespace(name="first")
+            yield SimpleNamespace(name="excess")
+            pytest.fail("continued to enumerate oversized directory")
+        yield entries()
+
+    monkeypatch.setattr(fixture, "MEDIA_MAX_ENTRIES_PER_DISK", 2)
+    monkeypatch.setattr(os, "scandir", limited)
+    with pytest.raises(RuntimeError, match="enumeration"):
+        fixture.media_cohort([SimpleNamespace(root=tmp_path, counter_key="disk1")])
 
 
 @pytest.mark.unit

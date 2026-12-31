@@ -483,11 +483,18 @@ Rust 100k shared-library I/O characterization:
   retained.
 - `media-describe` and `media-run` extend the same harness to an operator-owned
   `live-wire-emulebb-rust-sharedroots.local.txt`. The file contains one absolute
-  existing directory per line and stays ignored. `media-run` is read-only with
-  respect to those directories: it uses a fresh isolated profile, measures the
-  initial hash across distinct physical disks, restarts, and measures a
-  metadata-only no-change reload. Reports fingerprint roots and record
-  per-physical-disk I/O without publishing local media paths.
+  existing directory per line and stays ignored. Select up to 16 small,
+  quiescent local directories. Each physical disk has one combined budget
+  of 128 files, 4 GiB and 256 entries including directories. The metadata
+  check rejects an oversized tree in full, nested roots, links and ambiguous
+  storage. Use immutable inputs when possible. Repeated metadata checks
+  cannot freeze a mutable tree or detect all content changes.
+- `media-run` reads those directories with a fresh isolated profile and
+  reports aggregate I/O without publishing local paths. After the first
+  accepted hash pass and clean shutdown, `--stop-after-initial` preserves a
+  checkpoint. Repeat with `--resume-run-id ID` in place of that flag to
+  verify the same sources, binary, stopped profile and cohort before the
+  metadata-only reload. An interrupted scan can be inspected separately.
 - Multi-HDD acceptance requires at least two resolved disks, concurrent hashing
   across disks, no more than one active hash per disk, complete hash plans,
   intact catalog rows, and a no-change reload with zero planned/read payload

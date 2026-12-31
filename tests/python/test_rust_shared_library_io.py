@@ -3021,58 +3021,234 @@ def test_media_roots_file_is_private_absolute_and_non_overlapping(
 
 
 @pytest.mark.unit
-def test_media_targets_deduplicate_physical_counters(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_media_targets_deduplicate_physical_counters(tmp_path, monkeypatch):
     roots = [tmp_path / name for name in ("one", "two", "three")]
     for root in roots:
         root.mkdir()
-    rows = iter(
-        [
-            {
-                "diskNumber": 1,
-                "counterKey": "physicaldrive1",
-                "mediaType": "HDD",
-                "busType": "SATA",
-                "friendlyName": "one",
-                "mountPath": str(tmp_path),
-            },
-            {
-                "diskNumber": 1,
-                "counterKey": "physicaldrive1",
-                "mediaType": "HDD",
-                "busType": "SATA",
-                "friendlyName": "one",
-                "mountPath": str(tmp_path),
-            },
-            {
-                "diskNumber": 2,
-                "counterKey": "physicaldrive2",
-                "mediaType": "HDD",
-                "busType": "SATA",
-                "friendlyName": "two",
-                "mountPath": str(tmp_path),
-            },
-        ]
-    )
-    monkeypatch.setattr(storage, "target_disk", lambda *_args: next(rows))
-
-    targets = subject.media_storage_targets(roots, [], allow_non_hdd=False)
-
-    assert subject.distinct_counter_keys(targets) == [
-        "physicaldrive1",
-        "physicaldrive2",
+    inventory = [
+        {"diskNumber": i, "counterKey": f"physicaldrive{i}", "mediaType": "HDD",
+         "volumeName": f"volume{i}", "mountPath": str(tmp_path)}
+        for i in (1, 2)
     ]
+    rows = dict(zip(roots, [inventory[0], inventory[0], inventory[1]]))
+    monkeypatch.setattr(storage, "target_disk", lambda root, *_: rows[root])
+    monkeypatch.setattr(storage, "_windows_volume_identity",
+                        lambda root, *, require_single_disk: ("", rows[root]["volumeName"],
+                                                             rows[root]["diskNumber"] if require_single_disk else None))
+    monkeypatch.setattr(subject.fixture, "media_path_stat",
+                        lambda path: SimpleNamespace(st_dev=rows[path]["diskNumber"]))
+    targets = subject.media_storage_targets(roots, inventory, allow_non_hdd=False)
+    assert subject.distinct_counter_keys(targets) == ["physicaldrive1", "physicaldrive2"]
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        subject.media_storage_targets(roots, inventory + inventory, allow_non_hdd=False)
+    monkeypatch.setattr(subject.fixture, "media_path_stat", lambda _: SimpleNamespace(st_dev=1))
+    with pytest.raises(RuntimeError, match="multiple counters"):
+        subject.media_storage_targets(roots, inventory, allow_non_hdd=False)
+
+
+@pytest.fixture
+def media_case(tmp_path, monkeypatch):
+    """Two synthetic disk identities. All launches, topology and counters stay in-process."""
+    paths = harness_paths(tmp_path)
+    roots = [tmp_path / name for name in ("private-b", "private-a")]
+    for root in roots:
+        root.mkdir()
+        (root / "private-file").write_bytes(b"secret")
+    listing = tmp_path / "private-input"
+    listing.write_text("\n".join(map(str, roots)), encoding="utf-8")
+    args = subject.build_parser().parse_args(["media-run", "--roots-file", str(listing), "--stop-after-initial"])
+    actions = []
+    source = {"rustRevision": "a" * 40, "harnessRevision": "b" * 40, "executableSha256": "c" * 64}
+    monkeypatch.setattr(subject, "_media_source", lambda _: source.copy())
+    monkeypatch.setattr(subject, "disk_io_snapshot", lambda _: {
+        "read_count": 0, "write_count": 0, "read_bytes": 0, "write_bytes": 0,
+    })
+    monkeypatch.setattr(subject, "physical_disk_inventory", lambda: [])
+    monkeypatch.setattr(subject, "media_storage_targets", lambda roots, *_, **__: [
+        SimpleNamespace(root=root, counter_key=f"disk{i}", friendly_name="private-disk")
+        for i, root in enumerate(roots)
+    ])
+
+    def start(paths, profile, log, port):
+        actions.append(log.name)
+        if log.name == "initial.log":
+            profile.mkdir(parents=True)
+            (profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE).write_bytes(b"db")
+            (profile / subject.rust_client.RUST_PROFILE_SETTINGS_FILE).write_bytes(b"settings")
+
+        def request(method, path, body=None, **_):
+            if method == "POST":
+                actions.append(path)
+                if path == "/library/roots":
+                    assert Path(body["path"]) in roots and body["watchEnabled"] is False
+            return {"meta": {"total": 2}, "hashingCount": 0}
+        return object(), SimpleNamespace(samples=[], errors=[], request=request), object()
+
+    def phase(*, label, action, counter_keys, checkpoint, **_):
+        actions.append(label)
+        action()
+        cold = label == "multiHddInitial"
+        result = {
+            "label": label, "sharedFilesTotal": 2, "maxActiveHashCount": 2 if cold else 0,
+            "maxPerDiskActiveCount": int(cold), "diskActivityConsistent": True,
+            "progress": {"scannedCount": 2, "plannedHashCount": 2 if cold else 0,
+                         "hashedCount": 2 if cold else 0, "diskCount": 2 if cold else 0,
+                         "running": False, "pending": False, "reusedCount": 0 if cold else 2,
+                         "failedHashCount": 0, "statFailedCount": 0, "skippedFailedCount": 0,
+                         "skippedIntakeCount": 0, "completedReadBytes": 12 if cold else 0,
+                         "plannedReadBytes": 12 if cold else 0},
+            "physicalDiskIoDeltas": {key: {"read_count": 1, "read_bytes": 6, "write_count": 0, "write_bytes": 0}
+                                     for key in counter_keys},
+        }
+        checkpoint(result)
+        return result
+
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 0)
+    monkeypatch.setattr(subject, "start_daemon", start)
+    monkeypatch.setattr(subject, "stop_daemon", lambda *_: {"method": "rest", "exitCode": 0})
+    monkeypatch.setattr(subject, "profile_storage_snapshot", lambda _: {"rowCounts": {
+        "activeShareSources": 2, "activeShareBytes": 12, "invalidActiveShareIntegrity": 0,
+        "scanFailures": 0, "downloadJobs": 0,
+    }})
+    monkeypatch.setattr(subject, "run_dynamic_reload_phase", phase)
+    return paths, args, roots, actions, source
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fault", [None, "id", "source", "executable", "profile", "settings", "cohort",
+                                  "counters", "missing", "shutdown", "partial", "receipt", "serial"])
+def test_media_checkpoint_only_continues_a_matching_accepted_run(media_case, fault, monkeypatch):
+    paths, args, roots, actions, source = media_case
+    description = subject.describe_media_roots(paths, args.roots_file, allow_non_hdd=False)
+    report_path, report = subject.run_media_campaign(paths, args)
+    assert "private" not in json.dumps([description, report])
+    assert "secret" not in report_path.read_text(encoding="utf-8")
+    assert report["status"] == "initialAccepted"
+    assert actions == ["initial.log", "multiHddInitial", "/library/roots", "/library/roots"]
+    actions.clear()
+    args.stop_after_initial = False
+    args.resume_run_id = report["runId"]
+    profile = subject.media_campaign_paths(paths)[0] / "runs" / args.resume_run_id / "profile"
+    if fault == "id":
+        args.resume_run_id = "../bad"
+    elif fault == "source":
+        source["rustRevision"] = "e" * 40
+    elif fault == "executable":
+        source["executableSha256"] = "d" * 64
+    elif fault == "profile":
+        (profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE).write_bytes(b"xx")
+    elif fault == "settings":
+        (profile / subject.rust_client.RUST_PROFILE_SETTINGS_FILE).write_bytes(b"other")
+    elif fault == "missing":
+        monkeypatch.setattr(subject, "disk_io_snapshot", lambda _: None)
+    elif fault == "cohort":
+        (roots[0] / "private-file").rename(roots[0] / "different")
+    elif fault == "shutdown":
+        report["initialShutdown"]["method"] = "forcedFallback"
+    elif fault == "partial":
+        report["status"] = "running"
+    elif fault == "receipt":
+        report["phases"][0]["sharedFilesTotal"] = 1
+    elif fault in ("counters", "serial"):
+        if fault == "serial":
+            report["phases"][0]["maxActiveHashCount"] = 1
+        else:
+            report["phases"][0]["physicalDiskIoDeltas"] = {"disk0": {"read_count": 1}, "other": {"read_count": 2}}
+        # Recompute the checksum so the test also exercises phase revalidation.
+        report["checkpoint"] = subject._media_checkpoint(profile, report)
+    subject.write_json(report_path, report)
+    if fault:
+        with pytest.raises(RuntimeError, match="multi-HDD"):
+            subject.run_media_campaign(paths, args)
+        assert actions == []
+        assert json.loads(report_path.read_text(encoding="utf-8")) == report
+        return
+    resumed_path, resumed = subject.run_media_campaign(paths, args)
+    assert resumed_path == report_path and resumed["status"] == "passed"
+    assert actions == ["restart.log", "multiHddNoChangeReload", "/library/scan"]
+    assert resumed["phases"][0] == report["phases"][0]
+    assert all((root / "private-file").read_bytes() == b"secret" for root in roots)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cold, fault", [
+    (True, "lost-disk"), (True, "unattributed"), (True, "missing-progress"),
+    (False, "missing-progress"), (False, "lost-disk"), (False, "observed-hash"), (False, "missing-db"),
+])
+def test_media_campaign_requires_complete_activity_and_durable_counts(media_case, monkeypatch, cold, fault):
+    paths, args, _, actions, _ = media_case
+    args.stop_after_initial = False
+    phase = subject.run_dynamic_reload_phase
+
+    def incomplete(**kwargs):
+        row = phase(**kwargs)
+        if (row["label"] == "multiHddInitial") == cold:
+            if fault == "lost-disk":
+                row["physicalDiskIoDeltas"]["disk1"] = None
+            elif fault == "unattributed":
+                row["diskActivityConsistent"] = False
+            elif fault == "missing-progress":
+                del row["progress"]["failedHashCount"]
+            elif fault == "observed-hash":
+                row["maxActiveHashCount"] = row["maxPerDiskActiveCount"] = 1
+        return row
+
+    def storage(profile):
+        row = snapshot(profile)
+        if "restart.log" in actions and fault == "missing-db":
+            del row["rowCounts"]["activeShareBytes"]
+        return row
+
+    snapshot = subject.profile_storage_snapshot
+    monkeypatch.setattr(subject, "run_dynamic_reload_phase", incomplete)
+    monkeypatch.setattr(subject, "profile_storage_snapshot", storage)
+    _, report = subject.run_media_campaign(paths, args)
+    assert report["status"] == "failed"
+    assert ("restart.log" in actions) != cold
+
+
+@pytest.mark.unit
+def test_media_cli_does_not_echo_private_topology_errors(monkeypatch, capsys):
+    monkeypatch.setattr(subject, "resolve_paths", lambda **_: object())
+
+    def denied(*args, **kwargs):
+        raise PermissionError("private-directory/secret")
+
+    monkeypatch.setattr(subject, "describe_media_roots", denied)
+    assert subject.main(["media-describe"]) == 1
+    assert capsys.readouterr().err.strip() == "ERROR: PermissionError"
+
+
+@pytest.mark.unit
+def test_media_refuses_oversized_parent_and_rechecks_before_any_root_submission(media_case, monkeypatch):
+    paths, args, roots, actions, _ = media_case
+    monkeypatch.setattr(subject.fixture, "MEDIA_MAX_BYTES_PER_DISK", 5)
+    with pytest.raises(RuntimeError, match="per-disk"):
+        subject.run_media_campaign(paths, args)
+    assert not actions
+    monkeypatch.setattr(subject.fixture, "MEDIA_MAX_BYTES_PER_DISK", 8)
+    start = subject.start_daemon
+
+    def changed(*args):
+        (roots[0] / "private-file").rename(roots[0] / "different")
+        return start(*args)
+
+    monkeypatch.setattr(subject, "start_daemon", changed)
+    with pytest.raises(RuntimeError, match="changed"):
+        subject.run_media_campaign(paths, args)
+    assert "/library/roots" not in actions
 
 
 @pytest.mark.unit
 def test_media_initial_acceptance_requires_cross_disk_serial_hashing() -> None:
+    cohort = {"perDisk": {f"physicaldrive{i}": {"files": files, "bytes": files * 10}
+                          for i, files in enumerate([30, 30, 40])}}
     phase = {
         "sharedFilesTotal": 90,
         "maxActiveHashCount": 3,
-        "maxPerDiskActiveCount": 1,
+        "maxPerDiskActiveCount": 1, "diskActivityConsistent": True,
         "progress": {
-            "scannedCount": 100,
+            "scannedCount": 100, "running": False, "pending": False,
             "plannedHashCount": 100,
             "hashedCount": 100,
             "failedHashCount": 0,
@@ -3082,11 +3258,11 @@ def test_media_initial_acceptance_requires_cross_disk_serial_hashing() -> None:
             "diskCount": 3,
         },
         "physicalDiskIoDeltas": {
-            f"physicaldrive{index}": {"read_count": 1} for index in range(3)
+            f"physicaldrive{index}": {"read_count": 1, "read_bytes": 10, "write_count": 0, "write_bytes": 0} for index in range(3)
         },
         "storage": {
             "rowCounts": {
-                "activeShareSources": 100,
+                "activeShareSources": 100, "activeShareBytes": 1000,
                 "invalidActiveShareIntegrity": 0,
                 "scanFailures": 0,
                 "downloadJobs": 0,
@@ -3094,25 +3270,32 @@ def test_media_initial_acceptance_requires_cross_disk_serial_hashing() -> None:
         },
     }
 
-    assert subject.media_initial_acceptance(phase, expected_disk_count=3)["ok"]
+    assert subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
+    phase["maxPerDiskActiveCount"] = 0
+    assert not subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
+    phase["maxPerDiskActiveCount"] = 1
     del phase["storage"]["rowCounts"]["downloadJobs"]
-    assert not subject.media_initial_acceptance(phase, expected_disk_count=3)["ok"]
+    assert not subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
     phase["storage"]["rowCounts"]["downloadJobs"] = 0
     phase["maxPerDiskActiveCount"] = 2
-    assert not subject.media_initial_acceptance(phase, expected_disk_count=3)["ok"]
+    assert not subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
 
 
 @pytest.mark.unit
 def test_media_no_change_acceptance_requires_zero_payload_reads() -> None:
+    cohort = {"perDisk": {"disk0": {"files": 100, "bytes": 1000}}}
     initial = {
         "sharedFilesTotal": 90,
         "progress": {"scannedCount": 100},
     }
     phase = {
         "sharedFilesTotal": 90,
-        "maxPerDiskActiveCount": 0,
+        "maxPerDiskActiveCount": 0, "maxActiveHashCount": 0, "diskActivityConsistent": True,
+        "storage": {"rowCounts": {"activeShareSources": 100, "activeShareBytes": 1000, "scanFailures": 0,
+                                  "invalidActiveShareIntegrity": 0, "downloadJobs": 0}},
+        "physicalDiskIoDeltas": {"disk0": {"read_count": 1, "read_bytes": 7, "write_count": 1, "write_bytes": 1}},
         "progress": {
-            "scannedCount": 100,
+            "scannedCount": 100, "running": False, "pending": False,
             "plannedHashCount": 0,
             "hashedCount": 0,
             "plannedReadBytes": 0,
@@ -3126,9 +3309,9 @@ def test_media_no_change_acceptance_requires_zero_payload_reads() -> None:
         },
     }
 
-    assert subject.media_no_change_acceptance(phase, initial=initial)["ok"]
+    assert subject.media_no_change_acceptance(phase, initial=initial, cohort=cohort)["ok"]
     phase["progress"]["completedReadBytes"] = 1
-    assert not subject.media_no_change_acceptance(phase, initial=initial)["ok"]
+    assert not subject.media_no_change_acceptance(phase, initial=initial, cohort=cohort)["ok"]
 
 
 @pytest.mark.unit
@@ -3206,6 +3389,21 @@ def test_partial_media_inspector_accepts_duplicate_source_paths(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("end", [None, {}, {"read_count": 4}, {"read_count": False}, {"read_count": "5"}])
+def test_missing_or_reset_media_counters_are_not_zero_activity(end):
+    assert subject.disk_io_deltas({"disk": {"read_count": 5}}, {"disk": end}) == {"disk": None}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("total", "counts", "valid"), [
+    (2, [1, 1], True), (2, [1], False), (1, [1, 1], False), (0, [], True),
+    (None, [], False), (1, [True], False), (0, [None], False), (1, [-1, 2], False),
+])
+def test_media_requires_observed_hash_workers_to_match_disk_counts(total, counts, valid):
+    assert subject._disk_activity_consistent({"activeHashCount": total, "diskActiveCounts": counts}) is valid
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("observe_activity", [True, False])
 def test_dynamic_reload_checkpoints_running_progress(
     monkeypatch: pytest.MonkeyPatch,
@@ -3278,6 +3476,7 @@ def test_dynamic_reload_checkpoints_running_progress(
     )
 
     assert phase["progress"]["scannedCount"] == 8
+    assert phase["diskActivityConsistent"] is True
     assert checkpoints[0]["status"] == "running"
     assert checkpoints[0]["progress"]["scannedCount"] == (4 if observe_activity else 8)
     assert checkpoints[0]["physicalDiskIoDeltas"]["physicaldrive1"] == {"read_count": 1}
