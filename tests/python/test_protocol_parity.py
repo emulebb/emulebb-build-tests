@@ -692,6 +692,62 @@ def test_udp_jsonl_normalizer_builds_compact_opcode_buckets() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "opcode, expected",
+    [
+        ("0x20", "KADEMLIA_REQ_DEPRECATED"),
+        ("0x22", "KADEMLIA2_HELLO_RES_ACK"),
+        ("0x50", "KADEMLIA_FIREWALLED_REQ"),
+        ("0x51", "KADEMLIA_FINDBUDDY_REQ"),
+        ("0x52", "KADEMLIA_CALLBACK_REQ"),
+        ("0x53", "KADEMLIA_FIREWALLED2_REQ"),
+        ("0x58", "KADEMLIA_FIREWALLED_RES"),
+        ("0x59", "KADEMLIA_FIREWALLED_ACK_RES"),
+        ("0x5a", "KADEMLIA_FINDBUDDY_RES"),
+        ("0x60", "KADEMLIA2_PING"),
+        ("0x61", "KADEMLIA2_PONG"),
+        ("0x62", "KADEMLIA2_FIREWALLUDP"),
+    ],
+)
+def test_udp_oracle_and_packet_coverage_share_stock_kad_names(opcode: str, expected: str) -> None:
+    from emule_test_harness import packet_trace_diff
+
+    (record,) = normalize_udp_records([{"family": "kad", "opcode": opcode}], scenario_id="kad.names")
+    event = {
+        "schema": "diag_event_v2",
+        "family": "kad_udp",
+        "keys": {"opcode": int(opcode, 16)},
+        "body": {"direction": "send"},
+    }
+    coverage = packet_trace_diff.kad_opcode_coverage([event], [event])
+    (shared,) = coverage["combined"]["shared"]
+    assert record["opcode"] == shared["opcodeHex"]
+    assert record["opcodeName"] == shared["opcodeName"] == expected
+
+
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({"family": "kad_udp"}, "KADEMLIA2_PING"),
+        ({"family": "kad", "opcode_name": "CLIENT_PING"}, "CLIENT_PING"),
+        ({"family": "ed2k_client_udp", "opcodeName": "CLIENT_PACKET"}, "CLIENT_PACKET"),
+        ({"family": "ed2k_client_udp"}, "UNKNOWN"),
+        ({"family": "ed2k_server_udp"}, "UNKNOWN"),
+        ({"family": "udp"}, "UNKNOWN"),
+        ({}, "UNKNOWN"),
+    ],
+)
+def test_udp_opcode_fallback_respects_family_and_explicit_names(fields: dict, expected: str) -> None:
+    (record,) = normalize_udp_records([{"opcode": 0x60, **fields}], scenario_id="udp.names")
+    assert record["opcodeName"] == expected
+
+
+@pytest.mark.parametrize("opcode", range(0x63, 0x67))
+def test_udp_oracle_leaves_unassigned_kad_opcodes_unnamed(opcode: int) -> None:
+    (record,) = normalize_udp_records([{"family": "kad", "opcode": opcode}], scenario_id="kad.names")
+    assert record["opcodeName"] == "UNKNOWN"
+
+
 def test_ed2k_jsonl_normalizer_preserves_state_machine_shape() -> None:
     records = normalize_ed2k_records(
         [

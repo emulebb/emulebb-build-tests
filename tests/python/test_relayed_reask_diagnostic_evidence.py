@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import socket
 import struct
+from contextlib import ExitStack
+from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -224,7 +227,10 @@ def native_rows():
     rows = records()
     for row in rows:
         row["seq"] += 2
-    rows[-1]["body"]["queueRankApplied"] = True
+    rows[-1]["body"].update(
+        queueRankApplied=True, buddyRankAfter=QUEUE_RANK, sourceRetainedAfter=True,
+        nextReaskScheduled=True, udpTotalAfter=1, udpFailedAfter=0,
+    )
     rows[:0] = [
         {"family": "kad_udp", "event": "packet", "seq": 1, "keys": {"peer": "192.0.2.2:41234"},
          "body": {"direction": "recv", "outcome": "accepted", "decodedHex": search.hex()}},
@@ -235,12 +241,96 @@ def native_rows():
                       indexes=[index], held_payload=held)
 
 
+@pytest.mark.parametrize("reask_first", [False, True])
+@pytest.mark.parametrize("fault", [None, "relay", "identity", "filename", "start", "timeout"])
+def test_native_ack_requires_both_relays_and_a_live_callback(monkeypatch, reask_first, fault):
+    _, args = native_rows()
+    source, peer = args["source"], args["reader"]
+    reader = native.NativeKadPeer(peer.bind_ip, peer.tcp_port, peer.udp_port, b"", b"R" * 16)
+    buddy = bytes.fromhex(args["entry"].buddy_id)
+    held = args["held_payload"]
+    callback = native.callback(reader, buddy, FILE_HASH)[1]
+    encode = native.ed2k_wire.encode_frame
+
+    def mule(opcode, body):
+        return bytes([native.wire.OP_EMULEPROT]) + encode(opcode, body)[1:]
+
+    frames = [mule(native.wire.OP_CALLBACK, callback + (b"!" if fault == "relay" else b"")),
+              mule(native.serving.REASK_TCP, held)]
+    link = MagicMock()
+    relay = BytesIO(b"".join(reversed(frames) if reask_first else frames))
+    # A normal tick can trail the callback by more than the ACK allowance.
+    now = 100.0
+    monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def read_relay(size):
+        nonlocal now
+        if not reask_first and relay.tell() >= len(frames[0]):
+            now = 125.0
+        return relay.read(size)
+
+    link.recv.side_effect = read_relay
+    identity = reader.user_hash + socket.inet_aton(reader.bind_ip) + struct.pack("<H", reader.tcp_port)
+    script = BytesIO(
+        mule(native.ed2k_wire.OP_EMULEINFO, b"")
+        + encode(native.wire.OP_HELLOANSWER, bytes(22) if fault == "identity" else identity)
+        + encode(native.slots.OP_REQUESTFILENAME, FILE_HASH + (b"!" if fault == "filename" else b""))
+        + encode(native.slots.OP_STARTUPLOADREQ, bytes(16) if fault == "start" else FILE_HASH)
+    )
+    stream, udp = MagicMock(), MagicMock()
+    stream.__enter__.return_value = stream
+    stream.recv.side_effect = script.read
+    connect = MagicMock(return_value=stream)
+    monkeypatch.setattr(socket, "create_connection", connect)
+    if fault == "timeout":
+        stream.recv.side_effect = TimeoutError
+
+    def ack(payload, address):
+        assert relay.read() == script.read() == b""
+        stream.__exit__.assert_not_called()
+        assert stream.sendall.call_count == 2
+        assert stream.sendall.call_args_list[0].args == (native.source_hello(source),)
+        name = native.rendezvous.FILE_NAME.encode("ascii")
+        answer = encode(native.slots.OP_REQFILENAMEANSWER, FILE_HASH + struct.pack("<H", len(name)) + name)
+        assert stream.sendall.call_args.args == (answer,)
+        return len(payload)
+
+    udp.sendto.side_effect = ack
+    with ExitStack() as owned:
+        if fault:
+            with pytest.raises(TimeoutError if fault == "timeout" else ValueError):
+                native.receive(owned, link, source, udp, reader, buddy, FILE_HASH)
+            udp.sendto.assert_not_called()
+            if fault == "relay":
+                connect.assert_not_called()
+            return
+        assert native.receive(owned, link, source, udp, reader, buddy, FILE_HASH) == held
+        connect.assert_called_once()
+        assert connect.call_args.args == ((reader.bind_ip, reader.tcp_port),)
+        assert connect.call_args.kwargs["source_address"] == (source.bind_ip, 0)
+        assert 0 < connect.call_args.kwargs["timeout"] <= 20
+        udp.sendto.assert_called_once_with(ACK_RAW, (reader.bind_ip, reader.udp_port))
+    stream.__exit__.assert_called_once()
+
+
 def test_native_reask_requires_correlated_file_relay_and_application():
     rows, args = native_rows()
     proof = native.evidence(rows, **args)
     assert proof["queueRank"] == QUEUE_RANK
     assert proof["sequences"]["applied"] == 9
+    assert proof["waiter"]["buddyRankAfter"] == QUEUE_RANK
     assert proof["heldReaskHex"] == args["held_payload"].hex()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("buddyRankAfter", native.INITIAL_RANK), ("sourceRetainedAfter", False), ("nextReaskScheduled", False),
+    ("udpTotalAfter", 2), ("udpTotalAfter", True), ("udpFailedAfter", 1), ("udpFailedAfter", False),
+])
+def test_native_reask_requires_the_same_retained_waiter(field, value):
+    rows, args = native_rows()
+    rows[-1]["body"][field] = value
+    with pytest.raises(ValueError, match="retained Buddy"):
+        native.evidence(rows, **args)
 
 
 @pytest.mark.parametrize("fault", ["publication", "index", "kad", "wrong-order", "other-id", "endpoint",
