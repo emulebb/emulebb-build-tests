@@ -255,6 +255,7 @@ def _write_profile(
     runtime_server_endpoint: str,
     p2p_ip: str,
     openapi_contract: Path | None = None,
+    historical_schema: int | None = None,
 ) -> None:
     settings = {
         'storage.incomingDirectory': str(incoming),
@@ -284,6 +285,7 @@ def _write_profile(
         local_only_discovery=True,
         use_system_route=use_system_route,
         settings=settings,
+        **({"historical_schema": historical_schema} if historical_schema is not None else {}),
         **({"openapi_contract": openapi_contract} if openapi_contract else {}),
     )
 
@@ -2254,7 +2256,8 @@ def _smoke_portable_upgrade(
     record_stage("candidate-seeder-identity")
     _verify_cli_identity(sender, expected_identity)
     # The baseline executable initializes its own SQLite schema before the
-    # isolated fixture writer configures settings and local-only discovery.
+    # fixture writer configures its controlled server list. A historical
+    # receiver can still make public STUN requests on manual connection.
     nickname = "Sample Upgrade Client"
     record_stage("baseline-profile-init")
     subprocess.run([str(binary), "--profile", str(receiver), "settings", "set", "network.nickname", nickname],
@@ -2265,8 +2268,10 @@ def _smoke_portable_upgrade(
         port = _available_unique_port(reserved)
         tcp = _available_unique_port(reserved, host=p2p_ip)
         udp = _available_unique_port(reserved, host=p2p_ip, socket_type=socket.SOCK_DGRAM)
+        historical = root == receiver and expected_source_schema in (147, 150)
         _write_profile(root, rust_repo=source, incoming=root / "incoming", rest_port=port, ed2k_port=tcp,
-                       kad_port=udp, runtime_server_endpoint=endpoint, p2p_ip=p2p_ip)
+                       kad_port=udp, runtime_server_endpoint=endpoint, p2p_ip=p2p_ip,
+                       historical_schema=expected_source_schema if historical else None)
         urls.append(f"http://127.0.0.1:{port}")
         tcp_ports.append(tcp)
     bootstrap = receiver / rust_client.RUST_PROFILE_SETTINGS_FILE

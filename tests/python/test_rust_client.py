@@ -544,6 +544,63 @@ def test_local_profile_rejects_public_discovery_before_writing(tmp_path, setting
     assert not profile.exists()
 
 
+@pytest.mark.parametrize("absent", ["publicStun", "autoSeedDiscovery"])
+def test_local_discovery_requires_current_switches_before_writing(tmp_path, monkeypatch, absent):
+    repo = rust_repo()
+    data = rust_client.rust_metadata.saved_settings_defaults(repo)
+    del data["network"][absent]
+    monkeypatch.setattr(rust_client.rust_metadata, "saved_settings_defaults", lambda _: data)
+    profile = tmp_path / "profile"
+    with pytest.raises(ValueError, match=f"Local discovery requires network.{absent}"):
+        rust_client.write_rust_profile(
+            profile, rust_repo=repo, rest_addr="127.0.0.1", rest_port=4711, api_key="fixture",
+            local_only_discovery=True, replace_servers=True,
+        )
+    assert not profile.exists()
+
+
+@pytest.mark.parametrize("schema", [136, 147, 150])
+@pytest.mark.parametrize("fault", [None, "other_schema", "auto", "nat", "external", "seed", "owner"])
+def test_historical_profile_permission_stays_with_the_selected_fixture(tmp_path, monkeypatch, schema, fault):
+    repo = rust_repo()
+    retained = schema == 136
+    settings = ({"network.ed2kEnabled": False} if retained else
+                {"network.kadEnabled": False, "network.p2p.bindIp": "192.0.2.10",
+                 "network.p2p.tcpPort": 4662, "network.p2p.udpPort": 4672})
+    if fault == "auto":
+        settings["network.autoConnect"] = True
+    elif fault == "nat":
+        settings["network.nat.enabled"] = True
+    data = rust_client.rust_metadata.saved_settings_defaults(repo)
+    for key in ("autoSeedDiscovery", "publicStun"):
+        del data["network"][key]
+    metadata = rust_client.rust_metadata
+    monkeypatch.setattr(metadata, "saved_settings_defaults", lambda _: data)
+    monkeypatch.setattr(metadata, "_schema_marker", lambda _: ("emulebb.metadata", 160 if fault == "other_schema" else schema))
+    profile = tmp_path / "historical"
+    calls = []
+    # Observe only the normalized settings. Never seed old schemas using current SQL.
+    monkeypatch.setattr(metadata, "create_metadata_db", lambda *_: None)
+    monkeypatch.setattr(metadata, "edit_app_settings", lambda _, path, values, **kw: calls.append(values))
+    for name in ("initialize_local_discovery", "clear_servers", "seed_server"):
+        monkeypatch.setattr(metadata, name, lambda *_: None)
+    options = dict(
+        rust_repo=repo, rest_addr="127.0.0.1", rest_port=4711, api_key="fixture", settings=settings,
+        replace_servers=fault != "owner", local_only_discovery=fault != "external", historical_schema=schema,
+        server_endpoint=None if retained else "192.0.2.10:4661",
+        local_kad_seed=BootstrapContact("127.0.0.1", 24672, 24662) if fault == "seed" else None,
+    )
+    if fault:
+        with pytest.raises(ValueError, match="historical"):
+            rust_client.write_rust_profile(profile, **options)
+        assert not calls and not profile.exists()
+        return
+    rust_client.write_rust_profile(profile, **options)
+    saved, = calls
+    assert saved["network.kadEnabled"] is False and saved["network.autoConnect"] is False
+    assert "network.publicStun" not in saved and "network.autoSeedDiscovery" not in saved
+
+
 def test_write_rust_profile_rejects_implicit_local_kad_enablement(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="network.kadEnabled=true"):
         rust_client.write_rust_profile(

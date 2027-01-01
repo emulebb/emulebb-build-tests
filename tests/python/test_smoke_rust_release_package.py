@@ -1432,6 +1432,21 @@ def test_failed_delivery_retains_download_error_context(monkeypatch, tmp_path):
                                           incoming=tmp_path, expected_size=1, expected_sha256="b" * 64)
 
 
+@pytest.mark.parametrize("system,schema", [("freebsd14", 147), ("win32", 150), ("linux", 150)])
+def test_historical_package_profile_keeps_the_selected_schema_and_route(monkeypatch, tmp_path, system, schema):
+    calls = []
+    monkeypatch.setattr(smoke.sys, "platform", system)
+    monkeypatch.setattr(smoke.rust_client, "write_rust_profile", lambda profile, **kw: calls.append(kw))
+    endpoint = "127.0.0.1:4661" if system == "freebsd14" else "192.0.2.10:4661"
+    smoke._write_profile(tmp_path / "receiver", rust_repo=tmp_path, incoming=tmp_path / "incoming",
+                         rest_port=4711, ed2k_port=4662, kad_port=4672, runtime_server_endpoint=endpoint,
+                         p2p_ip="192.0.2.10", historical_schema=schema)
+    request, = calls
+    assert request["historical_schema"] == schema and request["local_only_discovery"]
+    assert request["use_system_route"] is (system == "freebsd14")
+    assert request["settings"]["network.kadEnabled"] is False
+
+
 def test_write_profile_isolated_before_first_launch(monkeypatch, tmp_path) -> None:
     calls = []
 

@@ -174,7 +174,7 @@ def daemon(args, helpers, binary: Path, run: str, *, source_required: bool):
     port = helpers["_available_port"]()
     key = helpers["API_KEY"]
     rust_client.write_rust_profile(profile, rust_repo=args.rust, rest_addr=PROFILE_BIND, rest_port=port,
-                                  api_key=key, replace_servers=True, local_only_discovery=True,
+                                  api_key=key, replace_servers=True, local_only_discovery=True, historical_schema=136,
                                   settings={"network.ed2kEnabled": False, "sharing.scanOnStartup": False,
                                             "storage.incomingDirectory": str(profile / "incoming"),
                                             "storage.tempDirectory": str(profile / "temp")})

@@ -16,6 +16,18 @@ def rust_repo() -> Path:
     return contract_repository(get_required_emule_workspace_root(), Path(__file__).resolve().parents[2], "emulebb-rust")
 
 
+@pytest.mark.parametrize("expected,selected", [(160, 160), (159, 159), (False, 0), (150.0, 150), (147, 150)])
+def test_historical_schema_accepts_only_registered_fixture_sources(tmp_path, expected, selected):
+    source = tmp_path / "crates/emulebb-metadata/src"
+    source.mkdir(parents=True)
+    (source / "schema.rs").write_text(
+        f'pub const SCHEMA_ID: &str = "emulebb.metadata";\npub const SCHEMA_VERSION: i64 = {selected};\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="historical profile schema"):
+        rust_metadata.require_historical_profile_schema(tmp_path, expected)
+
+
 @pytest.mark.parametrize("source", [149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159])
 def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
     database = tmp_path / "metadata.db"
@@ -57,7 +69,9 @@ def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
             assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='profile_compatibility'").fetchall()
         else:
             assert conn.execute("SELECT stable_schema FROM profile_compatibility").fetchone() == (source,)
-        with pytest.raises(RuntimeError, match="Refresh the upgrade fixture"):
+        with pytest.raises(
+            RuntimeError, match=f"requires schema {rust_metadata.UPGRADE_FIXTURE_SCHEMA}, found {source}"
+        ):
             rust_metadata.prepare_upgrade_fixture(conn, 149)
 
 

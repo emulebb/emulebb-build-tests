@@ -65,6 +65,25 @@ Supported branch:
 
 - `main`
 
+## Rust profile checks
+
+For current local tests, select matching Rust and Harness checkouts. The profile
+writer requires both `network.autoSeedDiscovery` and `network.publicStun` and
+saves them as disabled. A missing switch fails the setup before profile creation.
+The selected schema preflight also checks the upgrade fixtures.
+
+The historical receiver in a desktop upgrade test uses the verified source for
+schema 147 or 150. Its server and file transfer are controlled. Manual connection
+can still trigger public STUN and DNS, including after migration to desktop
+defaults. Use those results for upgrade continuity. A claim of network isolation
+requires independent egress controls on both versions. The separate schema 136
+Linux check runs disconnected in a loopback-only namespace.
+
+For an exact Debian OCI archive, add `--verify-profile-ownership` to Builder's
+`smoke-emulebb-rust-image` command. It checks the live database, lease, second
+owner rejection and unexpected profile files. Use the Compose lifecycle results
+to check retained data through replacement.
+
 ## eMule profile hash import
 
 Use `scripts\export-emule-profile.py` to convert a stopped stock eMule or

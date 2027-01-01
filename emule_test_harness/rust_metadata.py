@@ -50,7 +50,11 @@ def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) ->
         database.execute("BEGIN IMMEDIATE")
         marker = database.execute("SELECT schema_id, schema_version FROM metadata_schema").fetchall()
         if marker != [("emulebb.metadata", UPGRADE_FIXTURE_SCHEMA)]:
-            raise RuntimeError("Refresh the upgrade fixture for the selected Rust schema")
+            found = marker[0][1] if len(marker) == 1 and type(marker[0][1]) is int else "an invalid marker"
+            raise RuntimeError(
+                "Refresh the upgrade fixture or align the Rust checkout. "
+                f"Harness requires schema {UPGRADE_FIXTURE_SCHEMA}, found {found}."
+            )
         # Remove only fields absent from the selected source declaration.
         # An explicit null elsewhere and the edit revision must survive.
         for version, key in (
@@ -110,6 +114,13 @@ def _schema_marker(rust_repo: Path) -> tuple[str, int]:
     if schema_id is None or schema_version is None:
         raise RuntimeError("could not parse SCHEMA_ID/SCHEMA_VERSION from emulebb-metadata schema.rs")
     return schema_id.group(1), int(schema_version.group(1))
+
+
+def require_historical_profile_schema(rust_repo: Path, expected: int) -> None:
+    """Verify the schema of an explicitly selected pre-discovery-control package."""
+    if (type(expected) is not int or expected not in (136, 147, 150)
+            or _schema_marker(rust_repo) != ("emulebb.metadata", expected)):
+        raise ValueError("The selected Rust source does not match the historical profile schema")
 
 
 def _settings_column(marker: tuple[str, int]) -> str:

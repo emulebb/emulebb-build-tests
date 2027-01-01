@@ -184,6 +184,7 @@ def write_rust_profile(
     local_kad_seed: kad_nodes.BootstrapContact | None = None,
     use_system_route: bool = False,
     openapi_contract: Path | None = None,
+    historical_schema: int | None = None,
 ) -> None:
     """Prepare current canonical settings and separately owned discovery resources.
 
@@ -201,9 +202,20 @@ def write_rust_profile(
     values.update(settings or {})
     for key in reset:
         values.pop(key, None)
+    if historical_schema is not None:
+        # Only the retained, disconnected Linux package and the old upgrade
+        # receiver lack these switches. Never infer an exception from a missing key.
+        disconnected = (historical_schema == 136 and server_endpoint is None
+                        and values.get("network.ed2kEnabled") is False)
+        upgrading = (historical_schema in (147, 150) and server_endpoint is not None
+                     and values.get("network.kadEnabled") is False)
+        if (not local_only_discovery or not replace_servers or not (disconnected or upgrading)
+                or server_entry is not None or kad_bootstrap_nodes or local_kad_seed is not None
+                or values.get("network.autoConnect") is not False or values.get("network.nat.enabled") is not False):
+            raise ValueError("Unexpected discovery configuration for a historical Rust profile")
+        rust_metadata.require_historical_profile_schema(rust_repo, historical_schema)
     if local_only_discovery:
-        # Discovery markers suppress the first list import, not address probes.
-        # Older release fixtures predate these settings.
+        # Bootstrap markers suppress list imports. They cannot stop address probes.
         network = rust_metadata.saved_settings_defaults(rust_repo)["network"]
         for name in ("autoSeedDiscovery", "publicStun"):
             key = f"network.{name}"
@@ -211,6 +223,8 @@ def write_rust_profile(
                 raise ValueError(f"Local discovery cannot enable or reset {key}")
             if name in network:
                 values[key] = False
+            elif historical_schema is None:
+                raise ValueError(f"Local discovery requires {key}. Check the selected Rust and Harness revisions.")
         if local_kad_seed is not None:
             if values.get("network.kadEnabled") is not True:
                 raise ValueError("local_kad_seed requires explicit network.kadEnabled=true")
