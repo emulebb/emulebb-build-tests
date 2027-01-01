@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import hashlib
 from ipaddress import IPv4Address
 import json
@@ -30,6 +30,7 @@ from emule_test_harness.rust_local_ed2k import wait_for
 from emule_test_harness.rust_client import container_profile_setup_script
 from emule_test_harness.gluetun_recovery_peer import (
     GATEWAY_LOCAL_PORT, GATEWAY_TARGETS, KAD_ADDRESSES, LEASE_PORTS, NODES_PORT, SERVER_NAME,
+    HAIRPIN, OFF_EXIT, READER_PORT, SHARED_IP, SHARED_READER, SHARED_SOURCES, SHARED_WITNESS, SharedTransfer,
 )
 from emule_test_harness.preloaded_compose_helpers import GLUETUN, read_preloaded_helpers, verify_preloaded_helpers
 from emule_test_harness.rust_metadata import RUST_PROFILE_METADATA_FILE
@@ -49,7 +50,7 @@ API = "http://127.0.0.1:20017/api/v1"
 CAPTURE_IMAGE = "nicolaka/netshoot:v0.13"
 
 
-def request_app(container: str, key: str, path: str, body: dict | None = None) -> dict:
+def request_app(container: str, key: str, path: str, body: dict | None = None) -> dict | list:
     command = ["exec", "--interactive", container, "curl", "--fail-with-body", "--silent",
                "--max-time", "15", "--write-out", "\n%{http_code}", "--header", "@-"]
     if body is not None:
@@ -186,7 +187,8 @@ def daemon_pid(container: str) -> int:
 
 
 @contextmanager
-def peer_observer(server: str, root: Path, *, image: str | None = None, translated: bool = False):
+def peer_observer(server: str, root: Path, *, image: str | None = None, translated: bool = False,
+                  shared_ipv4: bool = False, shared_kad_index: bool = False):
     """Run the same peer fixture in the server namespace, isolated from all client secrets."""
     evidence = root / "peer-events.jsonl"
     evidence.touch(mode=0o600)
@@ -211,6 +213,14 @@ def peer_observer(server: str, root: Path, *, image: str | None = None, translat
                     "--evidence", str(work / evidence.name), "--stop", str(work / stopped.name)])
     if image:
         command.append("--translated" if translated else "--external")
+    if shared_ipv4:
+        if not image or not translated:
+            raise ValueError("Shared IPv4 requires a pinned translated peer")
+        command.append("--shared-ipv4")
+    if shared_kad_index:
+        if not image or not translated or shared_ipv4:
+            raise ValueError("The Kad index requires a separate pinned translated peer")
+        command.append("--shared-kad-index")
     with (root / "peer-fixture.log").open("wb") as log:
         process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
 
@@ -239,11 +249,14 @@ def peer_observer(server: str, root: Path, *, image: str | None = None, translat
 @contextmanager
 def capture_off_tunnel(
     client: str, project: str, carrier: str, cycle: int, *,
-    capture_image: str = CAPTURE_IMAGE, helper_options: tuple[str, ...] = (),
+    capture_image: str = CAPTURE_IMAGE, helper_options: tuple[str, ...] = (), require_clean_sensor: bool = False,
 ):
     """Observe outbound TCP/UDP with only the controlled OpenVPN carrier exempted."""
     name = f"{project}-capture-{cycle}"
     packet_filter = f"ip and (tcp or udp) and not (udp and dst host {carrier} and dst port 1194)"
+    if require_clean_sensor:
+        # Linux may count matching ingress packets before tcpdump applies -Q out.
+        packet_filter += f" and not (udp and src host {carrier} and src port 1194)"
     docker("run", *helper_options, "--detach", "--name", name, "--label", f"com.docker.compose.project={project}",
            "--network", f"container:{client}", "--cap-drop", "ALL", "--cap-add", "NET_RAW",
            capture_image, "tcpdump", "-p", "-nn", "-Q", "out", "-i", "eth0", "-c", "1", packet_filter)
@@ -262,15 +275,30 @@ def capture_off_tunnel(
         result = docker("logs", name)
         if not re.search(r"^0 packets captured$", result.stderr, re.MULTILINE):
             raise RuntimeError("Peer or discovery traffic was observed on the physical interface")
+        if require_clean_sensor and not {"0 packets received by filter", "0 packets dropped by kernel"} <= set(
+            result.stderr.splitlines()
+        ):
+            raise RuntimeError("Cannot exclude missed packets on the physical interface")
     finally:
         docker("rm", "--force", name, check=False)
 
 
-def configure_client(private: Path, endpoint: str) -> None:
+def configure_client(private: Path, endpoint: str, *, shared_ipv4: bool = False,
+                     shared_kad_index: bool = False) -> None:
     lines = ("client\nproto udp4\ndev tun\n", f"remote {endpoint} 1194\n", "nobind\nremote-cert-tls server\n",
              "ca /gluetun/ca.pem\ntls-auth /gluetun/StaticKey.pem 1\nping 2\nping-restart 8\n")
     with (private / "custom.conf").open("w", encoding="ascii") as stream:
         stream.writelines(lines)
+        if shared_ipv4:
+            # The private server pushes no default route. Put just these
+            # simulated public addresses behind its existing tunnel gateway.
+            for host in (SHARED_IP, OFF_EXIT.host):
+                stream.write(f"route {host} 255.255.255.255 {VPN_IP}\n")
+        if shared_kad_index:
+            from emule_test_harness.gluetun_kad_index import PUBLISHER, READER
+
+            for host in (PUBLISHER, READER):
+                stream.write(f"route {host} 255.255.255.255 {VPN_IP}\n")
         for tag, name in (("cert", "client.pem"), ("key", "client.key")):
             stream.write(f"<{tag}>\n{(private / name).read_text(encoding='ascii')}</{tag}>\n")
 
@@ -311,19 +339,229 @@ def fixture_config(config: dict, image: str, test_image: str, private: Path) -> 
     return config
 
 
-def configure_translations(server: str, project: str) -> None:
-    """Translate only packets from our witness to fixed TEST-NET targets in the disposable server."""
+def require_private_gateway(server: str, project: str) -> None:
+    """Never install gateway rules outside the disposable Compose network."""
     instance, = json.loads(docker("inspect", server).stdout)
     if (instance["Config"]["Labels"].get("com.docker.compose.service") != SERVER
             or instance["Config"]["Labels"].get("com.docker.compose.project") != project
             or instance["HostConfig"]["NetworkMode"] != project + "_default"):
         raise RuntimeError("Cannot establish private gateway ownership")
+
+
+def configure_translations(server: str, project: str) -> None:
+    """Translate only packets from our witness to fixed TEST-NET targets in the disposable server."""
+    require_private_gateway(server, project)
     for client, (public, port) in GATEWAY_TARGETS.items():
         docker("exec", server, "ip", "-4", "route", "add", public + "/32", "dev", "tun0", "src", VPN_IP)
         for protocol in ("tcp", "udp"):
             docker("exec", server, "iptables", "-t", "nat", "-A", "OUTPUT", "-o", "tun0",
                    "-s", VPN_IP, "-d", public, "-p", protocol, "--dport", str(port),
                    "-j", "DNAT", "--to-destination", f"{client}:{GATEWAY_LOCAL_PORT}")
+
+
+SHARED_CHAIN = "EMULEBB_SHARED"
+INDEX_CHAIN = "EMULEBB_KAD_INDEX"
+INDEX_DATABASE = f"/config/emulebb-rust/{RUST_PROFILE_METADATA_FILE}"
+
+
+def configure_kad_index(server: str, project: str) -> None:
+    """Only the two TEST-NET aliases in the owned gateway can reach this translation."""
+    from emule_test_harness.gluetun_kad_index import PUBLISHER, READER
+
+    require_private_gateway(server, project)
+    command = ("exec", server, "iptables")
+    for alias in (PUBLISHER, READER):
+        docker("exec", server, "ip", "-4", "address", "add", alias + "/32", "dev", "tun0")
+        docker(*command, "-t", "nat", "-A", "OUTPUT", "-o", "tun0", "-s", alias, "-d", SHARED_IP,
+               "-p", "udp", "--dport", str(READER_PORT), "-j", "DNAT",
+               "--to-destination", f"{SHARED_READER}:{GATEWAY_LOCAL_PORT}")
+    # Reject publisher hairpin and indexer dial-back independently. The reader
+    # connects from its own off-exit alias and never goes through either rule.
+    docker(*command, "-N", INDEX_CHAIN)
+    for source, chain in ((PUBLISHER, "OUTPUT"), (SHARED_READER, "INPUT")):
+        docker(*command, "-A", INDEX_CHAIN, "-s", source, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset")
+        docker(*command, "-I", chain, "-s", source, "-d", PUBLISHER, "-p", "tcp", "--syn", "-j", INDEX_CHAIN)
+
+
+def check_kad_gateway(server: str) -> None:
+    """Require one rejected same-exit probe and zero TCP attempts from the index."""
+    output = docker("exec", server, "iptables", "-n", "-v", "-x", "-L", INDEX_CHAIN, "--line-numbers").stdout
+    rows = [fields for fields in map(str.split, output.splitlines()) if fields and fields[0].isdecimal()]
+    if len(rows) != 2 or any(len(row) < 4 or (row[0], row[1], row[3]) != expected
+                             for row, expected in zip(rows, [("1", "1", "REJECT"), ("2", "0", "REJECT")])):
+        raise RuntimeError("Unexpected Kad publisher hairpin or index dial-back count")
+
+
+@contextmanager
+def capture_refusal(client, project, capture_image, helper_options):
+    """Require the exact unacknowledged third claim on the index's inbound tunnel."""
+    from emule_test_harness.gluetun_kad_index import CHURN, PUBLISHER
+
+    packet = CHURN.publication(False)
+    # tcpdump supports byte, half-word and word loads. Match the complete
+    # datagram so silence on a lost request can never qualify as refusal.
+    predicate = (f"ip and udp and src host {PUBLISHER} and src port {CHURN.sender} and dst host {SHARED_READER}"
+                 f" and dst port {GATEWAY_LOCAL_PORT} and udp[4:2] = {8 + len(packet)}")
+    for offset in range(0, len(packet), 2):
+        value = packet[offset:offset + 2]
+        predicate += f" and udp[{8 + offset}:{len(value)}] = 0x{value.hex()}"
+    name = project + "-index-refusal"
+    docker("run", *helper_options, "--detach", "--name", name, "--label", f"com.docker.compose.project={project}",
+           "--network", f"container:{client}", "--cap-drop", "ALL", "--cap-add", "NET_RAW",
+           capture_image, "tcpdump", "-p", "-nn", "-Q", "in", "-i", "tun0", "-c", "1", predicate)
+    try:
+        wait_until(lambda: "listening on tun0" in docker("logs", name).stderr, 15, "the inbound Kad claim sensor")
+        yield
+        wait_until(lambda: docker("inspect", "--format", "{{.State.Running}}", name).stdout.strip() == "false",
+                   5, "the unacknowledged claim on the index tunnel")
+        if not {"1 packet captured", "0 packets dropped by kernel"} <= set(docker("logs", name).stderr.splitlines()):
+            raise RuntimeError("Missing or incomplete inbound Kad claim capture")
+    finally:
+        docker("rm", "--force", name, check=False)
+
+
+def install_index_copy(compose, app, snapshot):
+    """Install only a standalone copy while the disposable daemon is stopped."""
+    if docker("inspect", "--format", "{{.State.Running}}", app).stdout.strip() != "false":
+        raise RuntimeError("Refusing to change a running index profile")
+    docker("cp", str(snapshot), f"{app}:{INDEX_DATABASE}")
+    compose("run", "--rm", "--no-deps", "--pull", "never", "--entrypoint", "/bin/sh", RUST, "-ec",
+            f"rm -f {INDEX_DATABASE}-wal {INDEX_DATABASE}-shm; chown 1000:1000 {INDEX_DATABASE}; chmod 600 {INDEX_DATABASE}")
+
+
+def prepare_kad_index(compose, app, root):
+    """Seed a fresh offline identity near the file using the existing native replay helper."""
+    from emule_test_harness.gluetun_kad_index import NODE_ID
+    from emule_test_harness.native_kad_source_replay import Index, seed_id
+
+    snapshot = root / "initial-index.db"
+    copy_stopped_snapshot(app, INDEX_DATABASE, snapshot)
+    seed_id(snapshot, Index(SHARED_READER, GATEWAY_LOCAL_PORT, GATEWAY_LOCAL_PORT, NODE_ID))
+    install_index_copy(compose, app, snapshot)
+
+
+def index_ready(status, index, events):
+    """Require a Kad-only fixture with unchanged guard, listeners and translated services."""
+    network = status["network"]
+    binding = network["binding"]
+    guard = network["vpnGuard"]
+    if (status["stats"]["ed2kConnected"] is not False or guard["mode"] != "block"
+            or guard["enabled"] is not True or guard["startupBlocked"] is not False
+            or binding["activeConfiguredAddress"] != SHARED_READER or binding["activeInterfaceId"] != "tun0"
+            or binding["activeInterfaceIndex"] != index or binding["resolveResult"] != "resolved"
+            or any(row["kind"] in ("ed2kLogin", "unexpectedPort", "competingMapping") for row in events)):
+        raise RuntimeError("Kad control lost its isolated binding or contacted an eD2K server")
+    endpoints = {row["role"]: row for row in network["diagnostics"]["endpoints"]}
+    return (status["kad"]["connected"] is True and status["kad"]["running"] is True
+            and set(endpoints) == {"ed2k_peer_tcp", "kad_udp"} and all(
+                row["localAddress"] == f"{SHARED_READER}:{GATEWAY_LOCAL_PORT}" and row["advertisedPort"] == READER_PORT
+                and (row.get("gatewayGrant") or {}).get("externalAddress") == f"{SHARED_IP}:{READER_PORT}"
+                and row["gatewayGrant"]["leaseKind"] == "finite" for row in endpoints.values()))
+
+
+def exercise_kad_index(compose, app, client, server, project, root, events, webui_ready, verify_runtime, request,
+                       report, *, capture_image, helper_options):
+    """Check live rows, exact cold replay, independent expiry and reversed type-4 admission."""
+    from emule_test_harness.gluetun_kad_index import PHASES, check_phase, check_rows
+
+    tunnel = tunnel_identity(client)
+    if not tunnel or tunnel[1] != SHARED_READER:
+        raise RuntimeError("Expected the isolated index tunnel")
+    proof = report["sharedKadIndex"] = {
+        "readerKind": "scripted", "phases": [], "interfaceIndex": tunnel[0],
+        "acceptedIncludesRefresh": True, "refusalEvidence": "inbound datagram, no ACK and unchanged lookup",
+    }
+    pids = set()
+    for phase in PHASES:
+        if pids:
+            compose("start", RUST)
+            wait_until(webui_ready, 75, "REST after the Kad checkpoint")
+            verify_runtime()
+        pid = daemon_pid(app)
+        if pid in pids or tunnel_identity(client) != tunnel:
+            raise RuntimeError("Expected a new index process on the original tunnel")
+        pids.add(pid)
+        # WHY: The package creates its shared TCP/UDP runtime through a server
+        # connect plan. Use an unbound fixture port and retire the plan before
+        # any publication. No eD2K service is present in this mode.
+        if phase == "publish":
+            request("/servers", {"address": VPN_IP, "port": 4661})
+        request("/servers/operations/connect", {})
+        request("/kad/operations/start", {})
+        request("/servers/operations/disconnect", {})
+        if phase == "publish":
+            request("/kad/operations/import-nodes-url", {"url": f"http://{VPN_IP}:{NODES_PORT}/nodes.dat"})
+        wait_until(lambda: index_ready(request("/status"), tunnel[0], events()), 90, "the isolated translated Kad index")
+        sensor = (capture_refusal(client, project, capture_image, helper_options) if phase == "replay"
+                  else nullcontext())
+        with sensor:
+            (root / ("index-" + phase)).touch(exist_ok=False)
+
+            def completed():
+                return [row for row in events() if row["kind"] == "indexPhase" and row["phase"] == phase]
+
+            wait_until(completed, 60, "the bounded Kad " + phase + " control")
+            observation, = completed()
+        proof["phases"].append(observation)
+        check_phase(observation, phase)
+        if observation["index"] != [SHARED_IP, READER_PORT]:
+            raise RuntimeError("Kad publication reached an unexpected translation")
+        if (daemon_pid(app) != pid or tunnel_identity(client) != tunnel
+                or "-P OUTPUT DROP" not in docker("exec", client, "iptables", "-S", "OUTPUT").stdout
+                or not index_ready(request("/status"), tunnel[0], events()) or request("/bans?limit=1") != []):
+            raise RuntimeError("Kad control changed process, guard, tunnel, assignments or bans")
+        compose("stop", "--timeout", "25", RUST)
+        snapshot = root.parent / f"index-{phase}.db"
+        copy_stopped_snapshot(app, INDEX_DATABASE, snapshot)
+        aged = root.parent / "index-aged.db" if phase == "replay" else None
+        observation["savedRows"] = check_rows(snapshot, phase, aged_copy=aged)
+        if aged:
+            install_index_copy(compose, app, aged)
+            proof["agedPublisher"] = "A"
+    check_kad_gateway(server)
+    proof.update(hairpinSynRejected=1, indexerDialBackSyn=0, thirdClaimCaptured=True)
+
+
+def shared_syn_rule(target, *, refuse: bool = False) -> tuple[str, ...]:
+    """Match the actual post-DNAT socket and its original public destination."""
+    action = ("REJECT", "--reject-with", "tcp-reset") if refuse else ("RETURN",)
+    return ("-p", "tcp", "--dport", str(target.private_port), "-m", "conntrack", "--ctproto", "tcp",
+            "--ctorigdst", target.host, "--ctorigdstport", str(target.port), "-j", *action)
+
+
+def configure_shared_exit(server: str, project: str) -> None:
+    """Reflect reader TCP into fixed private listeners through real kernel conntrack."""
+    require_private_gateway(server, project)
+    docker("exec", server, "ip", "-4", "address", "add", SHARED_WITNESS + "/32", "dev", "tun0")
+    command = ("exec", server, "iptables")
+    incoming = ("-i", "tun0", "-s", SHARED_READER, "-p", "tcp")
+    docker(*command, "-N", SHARED_CHAIN)
+    for target in SHARED_SOURCES:
+        docker(*command, "-t", "nat", "-A", "PREROUTING", *incoming, "-d", target.host,
+               "--dport", str(target.port), "-j", "DNAT", "--to-destination", f"{SHARED_WITNESS}:{target.private_port}")
+        # These listeners are local to the router namespace. INPUT is the
+        # source NAT hook for local delivery. The reader must appear as its
+        # assigned exit address even to the off-exit control.
+        docker(*command, "-t", "nat", "-A", "INPUT", *incoming, "-d", SHARED_WITNESS,
+               "--dport", str(target.private_port), "-j", "SNAT", "--to-source", SHARED_IP)
+        docker(*command, "-A", SHARED_CHAIN, *shared_syn_rule(target))
+    # A direct connection to the private address has no matching public
+    # destination. Count it separately and never let it deliver a block.
+    docker(*command, "-A", SHARED_CHAIN, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset")
+    docker(*command, "-I", "INPUT", *incoming, "-d", SHARED_WITNESS, "--syn", "-j", SHARED_CHAIN)
+
+
+def shared_syn_counts(server: str, *, refused: bool) -> list[int]:
+    """Read one SYN count per public listener, followed by the direct-address trap."""
+    output = docker("exec", server, "iptables", "-n", "-v", "-x", "-L", SHARED_CHAIN, "--line-numbers").stdout
+    rows = [fields for fields in map(str.split, output.splitlines()) if fields and fields[0].isdecimal()]
+    actions = ["REJECT" if refused else "RETURN", "RETURN", "RETURN", "REJECT"]
+    if len(rows) != len(actions) or any(
+        len(row) < 4 or row[0] != str(index) or not row[1].isdecimal() or row[3] != action
+        for index, (row, action) in enumerate(zip(rows, actions), 1)
+    ):
+        raise RuntimeError("Missing or inconsistent shared gateway SYN counters")
+    return [int(row[1]) for row in rows]
 
 
 def gateway_ready(address: str, status: dict, events: list[dict], report: dict) -> bool:
@@ -364,6 +602,72 @@ def gateway_ready(address: str, status: dict, events: list[dict], report: dict) 
         return False
     report["assignments"].append(observation)
     return True
+
+
+def shared_reader(request, events, index: int) -> tuple[str, int]:
+    """Check the original server assignment, tunnel, translations and ban store together."""
+    rows = events()
+    status = request("/status")
+    network = status["network"]
+    server = status["servers"].get("currentServer") or {}
+    observed = network["diagnostics"]["egress"]["ed2kServer"] or {}
+    guard = network["vpnGuard"]
+    if (not gateway_ready(SHARED_READER, status, rows, {"assignments": []})
+            or network["binding"]["activeInterfaceIndex"] != index
+            or network["binding"]["resolveResult"] != "resolved"
+            or guard["mode"] != "block" or guard["enabled"] is not True or guard["startupBlocked"] is not False
+            or status["servers"]["ed2kIdState"] != "high" or server.get("address") not in (SERVER_NAME, VPN_IP)
+            or server.get("port") != 4661 or observed.get("source") != "ed2k_server"
+            or observed.get("publicIp") != SHARED_IP or READER_PORT == GATEWAY_LOCAL_PORT
+            or sum(row["kind"] == "ed2kLogin" for row in rows) != 1
+            or any(row["kind"] == "sharedError" for row in rows)):
+        raise RuntimeError("Shared reader lost its gateway, VPN binding or original server identity")
+    if request("/bans?limit=1") != []:
+        raise RuntimeError("Shared reader banned a fixture peer or IPv4 address")
+    return server["address"], server["port"]
+
+
+def exercise_shared_exit(server, project, root, index, request, events, digest, report):
+    """Read through a hairpin, reject only that route, then prove two independent paths."""
+    identity = shared_reader(request, events, index)
+    proof = report["sharedIpv4"] = {"server": identity, "publicIp": SHARED_IP, "boundTcp": GATEWAY_LOCAL_PORT,
+                                     "advertisedTcp": READER_PORT, "interfaceIndex": index}
+
+    def check(phase, expected, *, refused):
+        counts = shared_syn_counts(server, refused=refused)
+        proof[phase] = dict(zip(("hairpinSyn", "offExitSyn", "siblingSyn", "directPrivateSyn"), counts))
+        if counts != expected:
+            raise RuntimeError(f"Unexpected TCP attempts in shared IPv4 phase {phase}")
+        if shared_reader(request, events, index) != identity:
+            raise RuntimeError("Shared transfer changed server")
+
+    check("before", [0, 0, 0, 0], refused=False)
+    for target in SHARED_SOURCES:
+        if target == OFF_EXIT:
+            # Replacing just the first rule resets its packet counter.
+            require_private_gateway(server, project)
+            docker("exec", server, "iptables", "-R", SHARED_CHAIN, "1", *shared_syn_rule(HAIRPIN, refuse=True))
+            check("refusalArmed", [0, 0, 0, 0], refused=True)
+        download = SharedTransfer(target, request, events, digest, proof)
+        if target == OFF_EXIT:
+            wait_until(lambda: download.observed(held=True), 90, "the pre-existing off-exit alternative")
+            check("refused", [1, 1, 0, 0], refused=True)
+            # The gateway returns an immediate TCP reset, so a second SYN
+            # during this measured interval is a new attempt, not a timeout.
+            start = time.monotonic()
+            time.sleep(5)
+            if not download.observed(held=True):
+                raise RuntimeError("The held off-exit request disappeared")
+            check("held", [1, 1, 0, 0], refused=True)
+            proof["noRepeatObservationSeconds"] = round(time.monotonic() - start, 3)
+            (root / "release-off-exit").touch(exist_ok=False)
+        wait_until(download.observed, 90, f"verified {target.role} block delivery")
+        if target == HAIRPIN:
+            check("allowed", [1, 0, 0, 0], refused=False)
+        elif target == OFF_EXIT:
+            check("recovered", [1, 1, 0, 0], refused=True)
+        else:
+            check("sameIpControl", [1, 1, 1, 0], refused=True)
 
 
 class LeaseTrial:
@@ -483,14 +787,22 @@ def local_lease_identity(args) -> dict:
                                    "{{json .Descriptor}}", args.test_image).stdout)
     if not isinstance(descriptor, dict) or descriptor.get("digest") != identity["manifestDigest"]:
         raise RuntimeError("The loaded local image differs from the verified archive")
-    docker("pull", "--platform", args.platform, witness)
     schema = "emulebb.rust.local-gluetun-lease/2" if args.local_lease else "emulebb.rust.local-gluetun-nat-pmp/1"
+    if args.shared_ipv4:
+        schema = "emulebb.rust.local-gluetun-shared-ipv4/1"
+    elif args.shared_kad_index:
+        schema = "emulebb.rust.local-gluetun-shared-kad-index/1"
+    else:
+        docker("pull", "--platform", args.platform, witness)
     return {"schema": schema, "publicationEligible": False,
             "imageManifestDigest": identity["manifestDigest"], "imageConfigDigest": identity["configDigest"],
             "archiveSha256": digest, "peerImage": witness, "assignments": []}
 
 
 def prepare_helpers(args: argparse.Namespace, report: dict) -> tuple[str, tuple[str, ...]]:
+    if args.shared_ipv4 or args.shared_kad_index:
+        # Reuse only the lab's local helpers. Compose and the witness already use --pull never.
+        return CAPTURE_IMAGE, ("--pull", "never", "--platform", args.platform)
     if not args.preloaded_helpers:
         image_smoke._pull_nas_image(GLUETUN, args.platform)
         docker("pull", "--platform", args.platform, CAPTURE_IMAGE, timeout=180)
@@ -572,9 +884,14 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             peer_root.mkdir()
             if args.local_nat_pmp:
                 configure_translations(server, project)
+            if args.shared_ipv4:
+                configure_shared_exit(server, project)
+            if args.shared_kad_index:
+                configure_kad_index(server, project)
             events = witnesses.enter_context(peer_observer(server, peer_root, image=report.get("peerImage"),
-                                                          translated=bool(args.local_nat_pmp)))
-            configure_client(private, endpoint)
+                                                          translated=bool(args.local_nat_pmp), shared_ipv4=args.shared_ipv4,
+                                                          shared_kad_index=args.shared_kad_index))
+            configure_client(private, endpoint, shared_ipv4=args.shared_ipv4, shared_kad_index=args.shared_kad_index)
             # Gluetun requires a default gateway to initialize its firewall.
             # This gateway stays inside the isolated bridge with no upstream route.
             fixture["services"]["gluetun"]["entrypoint"] = [
@@ -592,8 +909,15 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 if args.local_nat_pmp:
                     settings.update({"network.p2p.tcpPort": str(GATEWAY_LOCAL_PORT),
                                      "network.p2p.udpPort": str(GATEWAY_LOCAL_PORT)})
+            if args.shared_kad_index:
+                settings.update({"network.autoConnect": "false", "network.ed2kEnabled": "true",
+                                 "network.kadEnabled": "true", "network.autoSeedDiscovery": "false",
+                                 "network.publicStun": "false"})
             compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", RUST, "-ec",
                     container_profile_setup_script(settings))
+            if args.shared_kad_index:
+                compose("up", "--no-start", "--no-deps", "--pull", "never", RUST)
+                prepare_kad_index(compose, container(RUST), root)
             if args.local_lease:
                 # The initializer deliberately refuses a pre-existing profile. Mount the assignment after init.
                 owner = root / "forwarding"
@@ -664,6 +988,16 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
                 report["freshProfileSettings"] = True
             wait_until(tunnel_ready, 30, "authenticated TLS through tun0")
             report["tunnelTraffic"] = True
+            if args.shared_kad_index:
+                with capture_off_tunnel(client, project, endpoint, 732, capture_image=capture_image,
+                                        helper_options=helper_options, require_clean_sensor=True):
+                    exercise_kad_index(
+                        compose, app, client, server, project, peer_root, events, webui_ready, verify_runtime,
+                        lambda path, body=None: request_app(app, secret, path, body), report,
+                        capture_image=capture_image, helper_options=helper_options,
+                    )
+                report["sharedKadIndex"]["offTunnelPeerDnsPackets"] = 0
+                return
             trial = None
             if args.local_lease:
                 trial = LeaseTrial(owner, lambda: request_app(app, secret, "/network"), events, report)
@@ -708,6 +1042,19 @@ def smoke(args: argparse.Namespace, report: dict) -> None:
             initial_tunnel = tunnel_identity(client)
             if initial_tunnel is None or initial_tunnel[1] != "10.77.0.240":
                 raise RuntimeError("The controlled tunnel did not start with the assigned IPv4")
+            if args.shared_ipv4:
+                with capture_off_tunnel(client, project, endpoint, 240, capture_image=capture_image,
+                                        helper_options=helper_options, require_clean_sensor=True):
+                    exercise_shared_exit(
+                        server, project, peer_root, initial_tunnel[0],
+                        lambda path, body=None: request_app(app, secret, path, body), events,
+                        lambda path: docker("exec", app, "sha256sum", path).stdout.split()[0], report,
+                    )
+                    if (tunnel_identity(client) != initial_tunnel or daemon_pid(app) != initial_pid
+                            or "-P OUTPUT DROP" not in docker("exec", client, "iptables", "-S", "OUTPUT").stdout):
+                        raise RuntimeError("Shared transfer lost the original daemon, tunnel or firewall")
+                report["sharedIpv4"].update(offTunnelPeerDnsPackets=0, sameDaemon=True, sameServerSession=True)
+                return
             prior = initial_tunnel
             resets = []
             report["tunnelResets"] = resets
@@ -890,7 +1237,16 @@ def main() -> int:
                        help="Use the local development smoke's exact image to test external port changes only.")
     local.add_argument("--local-nat-pmp", nargs=2, metavar=("ARCHIVE", "PEER_IMAGE"),
                        help="Use a private NAT-PMP gateway with shared listeners and translated ports.")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--shared-ipv4", action="store_true",
+                         help="With --local-nat-pmp and locally available helpers, run only shared-exit TCP transfers.")
+    control.add_argument("--shared-kad-index", action="store_true",
+                         help="With --local-nat-pmp, test only a private Kad index and two shared-IPv4 publishers.")
     args = parser.parse_args()
+    if args.shared_ipv4 and not args.local_nat_pmp:
+        parser.error("--shared-ipv4 requires --local-nat-pmp")
+    if args.shared_kad_index and not args.local_nat_pmp:
+        parser.error("--shared-kad-index requires --local-nat-pmp")
     if re.fullmatch(r"[0-9a-f]{40}", args.expected_source_sha) is None:
         parser.error("--expected-source-sha requires a full source revision")
     if args.compat_prior_nightly and args.expected_channel not in {None, "nightly"}:

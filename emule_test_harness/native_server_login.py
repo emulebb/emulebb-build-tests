@@ -1,16 +1,21 @@
 """Script login assignments for disposable native eD2K client profiles."""
 
+import hashlib
 import math
 import socket
 import struct
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from ipaddress import IPv4Address
 from pathlib import Path
 from select import select
 
 from emule_test_harness import ed2k_wire as wire
+
+OP_RECHECKFIREWALL = 0x27
+TCP_FIREWALL_RECHECK = 0x0080_0000
 
 
 def receive_frame(
@@ -50,20 +55,25 @@ def receive_frame(
     return raw, wire.decode_frame_bytes(raw)
 
 
-def send_assignment(
-    stream: socket.socket, deadline: float, *, expected_user_hash: bytes, flags: int, assigned_id: int | None = None,
-) -> tuple[dict[str, object], bytes]:
-    """Match the selected client before assigning an explicit ID or the socket's HighID."""
+def _receive_login(stream: socket.socket, deadline: float, expected_user_hash: bytes) -> tuple[dict, bytes]:
     if len(expected_user_hash) != 16:
         raise ValueError("Native server fixtures require a 16-byte login hash")
     received = receive_frame(stream, deadline)
     assert received is not None
-    _, login = received
+    raw, login = received
     if login.opcode != wire.OP_LOGINREQUEST:
         raise wire.Ed2kWireError("Expected native server LOGINREQUEST")
     identity = wire.decode_login_request(login.payload)
     if identity["user_hash"] != expected_user_hash.hex().upper():
         raise wire.Ed2kWireError("Native server login did not match the selected client")
+    return identity, raw
+
+
+def send_assignment(
+    stream: socket.socket, deadline: float, *, expected_user_hash: bytes, flags: int, assigned_id: int | None = None,
+) -> tuple[dict[str, object], bytes]:
+    """Match the selected client before assigning an explicit ID or the socket's HighID."""
+    identity, _ = _receive_login(stream, deadline, expected_user_hash)
     if assigned_id is None:
         assigned_id = int.from_bytes(socket.inet_aton(stream.getpeername()[0]), "little")
         if assigned_id < wire.LOW_ID_CEILING:
@@ -75,6 +85,118 @@ def send_assignment(
     stream.settimeout(remaining)
     stream.sendall(frame)
     return identity, frame
+
+
+def firewall_login(stream: socket.socket, deadline: float, *, user_hash: bytes, port: int) -> dict:
+    """Identify one isolated daemon by its actual login, before sending any server flags."""
+    if stream.getpeername()[0] != "127.0.0.1" or stream.getsockname()[0] != "127.0.0.1":
+        raise ValueError("Firewall controls require a loopback server and client")
+    login, raw = _receive_login(stream, deadline, user_hash)
+    if raw[0] != wire.PROTO_EDONKEY or login["tcp_port"] != port:
+        raise wire.Ed2kWireError("Unexpected login protocol or advertised TCP port")
+    return {"loginFrameHex": raw.hex(), "clientEndpoint": stream.getpeername(),
+            "serverEndpoint": stream.getsockname(), "loginPort": port, "priorId": login["client_id"],
+            "recheckFrames": []}
+
+
+def firewall_assignment(stream: socket.socket, *, client_id: int, flags: int, public_ip: str) -> str:
+    """Keep the simulated gateway address and the server's reported client IP in agreement."""
+    payload = struct.pack("<III4s", client_id, flags, 0, IPv4Address(public_ip).packed)
+    frame = wire.encode_frame(wire.OP_IDCHANGE, payload)
+    stream.sendall(frame)
+    return frame.hex()
+
+
+def observe_firewall_frames(
+    stream: socket.socket, deadline: float, session: dict, *, expected_port: int | None = None,
+    expect_eof: bool = False,
+) -> None:
+    """Read through unrelated startup traffic until the request, legacy EOF, or a quiet socket."""
+    while expected_port is not None or expect_eof or select([stream], [], [], 0)[0]:
+        received = receive_frame(stream, deadline, allow_eof=expect_eof)
+        if received is None:
+            session["closedByClient"] = True
+            return
+        raw, frame = received
+        if frame.opcode == wire.OP_LOGINREQUEST:
+            raise wire.Ed2kWireError("Second login on a selected server socket")
+        if frame.opcode != OP_RECHECKFIREWALL:
+            continue
+        session["recheckFrames"].append(raw.hex())
+        # Compare raw bytes so a packed frame, a trailing byte, or the wrong
+        # transport's port cannot pass a decoded-opcode-only assertion.
+        if (expected_port is None or len(session["recheckFrames"]) != 1
+                or raw != wire.encode_frame(OP_RECHECKFIREWALL, struct.pack("<H", expected_port))):
+            raise wire.Ed2kWireError("Unexpected OP_RECHECKFIREWALL or incorrect TCP port")
+        return
+
+
+def _relay_callback(listener: socket.socket, bound_port: int, deadline: float) -> None:
+    """Forward one bounded TCP connection between the translated and bound loopback ports."""
+    listener.settimeout(max(0, deadline - time.monotonic()))
+    callback, source = listener.accept()
+    with callback:
+        if source[0] != "127.0.0.1":
+            raise ValueError("Unexpected callback origin")
+        with socket.create_connection(("127.0.0.1", bound_port), timeout=3) as daemon:
+            budget = 128 * 1024
+            while budget > 0:
+                ready = select([callback, daemon], [], [], max(0, deadline - time.monotonic()))[0]
+                if not ready or time.monotonic() >= deadline:
+                    raise TimeoutError("Translated callback exceeded its deadline")
+                for reader in ready:
+                    data = reader.recv(8192)
+                    if not data:
+                        return
+                    budget -= len(data)
+                    writer = daemon if reader is callback else callback
+                    writer.settimeout(3)
+                    writer.sendall(data)
+            raise wire.Ed2kWireError("Translated callback exceeded its byte budget")
+
+
+def verify_callback_identity(transcript: list[dict], *, user_hash: bytes, client_id: int,
+                             tcp_port: int, server: tuple[str, int]) -> dict:
+    """Bind the inbound HELLOANSWER to the login, ID, translated port and selected server."""
+    answers = [row for row in transcript if row["direction"] == "recv" and row["opcode"] == wire.OP_HELLOANSWER]
+    if len(answers) != 1:
+        raise wire.Ed2kWireError("Expected one callback HELLOANSWER")
+    answer = answers[0]
+    payload = bytes.fromhex(answer["payloadHex"])
+    frame = wire.Ed2kFrame(answer["protocolMarker"], answer["opcode"], payload)
+    advertised, _ = wire.decode_hello_answer_ports(frame)
+    if (payload[:20] != user_hash + struct.pack("<I", client_id) or advertised != tcp_port
+            or payload[-6:] != socket.inet_aton(server[0]) + struct.pack("<H", server[1])):
+        raise wire.Ed2kWireError("Callback HELLOANSWER did not match the selected login")
+    return {"helloAnswer": answer, "advertisedTcpPort": advertised, "clientId": client_id}
+
+
+def observe_translated_callback(
+    listener: socket.socket, *, bound_port: int, user_hash: bytes, client_id: int, session: dict,
+    file_hash: str, payload: bytes, promote: Callable[[], None], timeout_seconds: float,
+) -> None:
+    """Require a real inbound LowID HELLO, then verify file data over that same TCP connection."""
+    from .ed2k_file_observer import Ed2kFilePeerObserver
+
+    host, port = listener.getsockname()
+    if host != "127.0.0.1" or port == bound_port:
+        raise ValueError("Expected an isolated translated TCP listener")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        relay = pool.submit(_relay_callback, listener, bound_port, time.monotonic() + timeout_seconds)
+        with Ed2kFilePeerObserver(host, port, min(5, timeout_seconds)) as peer:
+            session["callback"] = verify_callback_identity(
+                peer.transcript, user_hash=user_hash, client_id=client_id, tcp_port=port,
+                server=session["serverEndpoint"],
+            )
+            promote()
+            if not peer.filename_available(file_hash) or not peer.start_upload(file_hash):
+                raise wire.Ed2kWireError("Callback did not admit the selected file")
+            received = peer.request_range(file_hash, 0, len(payload))
+            if not received or received != payload:
+                raise wire.Ed2kWireError("Callback file bytes did not match the fixture")
+            session["transfer"] = {"fileHash": file_hash, "verifiedBytes": len(received),
+                                   "sha256": hashlib.sha256(received).hexdigest(), "frames": peer.transcript}
+        relay.result()
 
 
 def smart_id_assignments(identity: str, *, pending_zero: bool = True) -> tuple[int | None, ...]:

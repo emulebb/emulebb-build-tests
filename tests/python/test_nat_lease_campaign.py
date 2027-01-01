@@ -1,16 +1,109 @@
 import json
 import socket
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection
 
 import pytest
 
-from emule_test_harness import ed2k_wire
+from emule_test_harness import ed2k_wire, nat_lease_campaign
 from emule_test_harness.external_port_lease import GluetunControl, observed_external_port, write_assignment
 from emule_test_harness.nat_lease_campaign import (
-    accept_server_login, lease_ports, peer_advertisement, require_quiet_server,
+    EXTERNAL_ADDRESS, GATEWAY, LOOPBACK, accept_server_login, check_publication, lease_ports,
+    peer_advertisement, require_quiet_server,
 )
+from emule_test_harness.nat_live_matrix import PCP_BACKEND
+from emule_test_harness.nat_pmp_gateway import NAT_PMP, PCP_V2
+from emule_test_harness.script_modules import load_script_module
+
+
+def test_lease_profile_disables_public_probes_without_disabling_kad(monkeypatch, tmp_path):
+    values = {}
+    initialized = []
+    monkeypatch.setattr(nat_lease_campaign.rust_client, "write_rust_profile",
+                        lambda path, **options: values.update(options))
+    monkeypatch.setattr(nat_lease_campaign, "initialize_local_discovery",
+                        lambda repo, db: initialized.append(db))
+    nat_lease_campaign._write_lease_profile(tmp_path, tmp_path, rest_port=41000, api_key="fixture",
+                                           server_port=41001, local=(41002, 41002))
+    assert initialized == [tmp_path / nat_lease_campaign.rust_client.RUST_PROFILE_METADATA_FILE]
+    assert values["rest_addr"] == LOOPBACK and values["server_endpoint"] == f"{LOOPBACK}:41001"
+    assert values["replace_servers"] is True and values["kad_bootstrap_nodes"] == []
+    settings = values["settings"]
+    assert settings["network.publicStun"] is False and settings["network.autoSeedDiscovery"] is False
+    assert settings["network.kadEnabled"] is True and settings["network.ed2kEnabled"] is True
+    assert settings["network.p2p.bindIp"] == LOOPBACK
+    assert settings["network.nat.backendOrder"] == [PCP_BACKEND] and settings["network.nat.pcpServerIp"] == GATEWAY
+
+
+@pytest.mark.parametrize("selection, expected", [([], [PCP_V2, NAT_PMP]), ([PCP_V2], [PCP_V2]), ([NAT_PMP], [NAT_PMP])])
+def test_restart_is_an_isolated_opt_in_only(monkeypatch, selection, expected):
+    script = load_script_module("nat_lease_smoke", "smoke-rust-nat-lease.py")
+    monkeypatch.setattr(sys, "argv", ["smoke", "--rust-repo", "fixture", "--gateway-restart", *selection])
+    calls = []
+    monkeypatch.setattr(script, "qualify", lambda repo, **options: calls.append(options))
+    monkeypatch.setattr(script, "qualify_external", lambda *args, **kwargs: pytest.fail("Unexpected forwarding lane"))
+    script.main()
+    assert calls == [{"layout": "shared-translated", "restart_protocol": protocol} for protocol in expected]
+
+
+@pytest.mark.parametrize("protocol", [NAT_PMP, PCP_V2])
+@pytest.mark.parametrize("ports", [(42001, 43001), (41000, 43001), (42001, 41000)])
+def test_restart_publication_distinguishes_translated_and_withdrawn_ports(protocol, ports):
+    local = (41000, 41000)
+    listener = f"{LOOPBACK}:41000"
+    rows, endpoints = [], []
+    roles = (("ed2k_tcp", "tcp", "ed2k_peer_tcp"), ("kad_udp", "udp", "kad_udp"))
+    for (name, transport, role), port in zip(roles, ports, strict=True):
+        grant = None
+        if port != 41000:
+            external = f"{EXTERNAL_ADDRESS}:{port}"
+            lease = {"backend": PCP_BACKEND, "leaseKind": "finite", "leaseExpiresInSecs": 8}
+            grant = {**lease, "externalAddress": external}
+            rows.append({**lease, "name": name, "protocol": transport, "localAddr": listener, "externalAddr": external})
+        endpoints.append({"role": role, "localAddress": listener, "advertisedPort": port, "gatewayGrant": grant})
+    nat = {"backend": PCP_BACKEND, "protocol": protocol, "pcpServerIp": GATEWAY, "mappings": rows,
+           "observedExternalAddresses": [EXTERNAL_ADDRESS],
+           "gateway": {"gatewayIp": GATEWAY, "localIp": LOOPBACK, "externalIp": EXTERNAL_ADDRESS}}
+    network = {"diagnostics": {"endpoints": endpoints}}
+    check_publication(nat, network, protocol, local, ports)
+    for item, key, wrong in (
+        (nat, "protocol", "pcp_v1"), (nat["gateway"], "gatewayIp", "127.0.0.3"),
+        (nat, "mappings", rows + [rows[0]]), (nat, "observedExternalAddresses", [EXTERNAL_ADDRESS, "203.0.113.19"]),
+        (rows[0], "externalAddr", f"{EXTERNAL_ADDRESS}:42000"), (rows[0], "protocol", "wrong"),
+        (rows[0], "localAddr", f"{LOOPBACK}:41001"), (rows[0], "leaseKind", "permanent"),
+        (rows[0], "leaseExpiresInSecs", 120), (rows[0], "leaseExpiresInSecs", None),
+        (endpoints[0], "role", "kad_udp"), (endpoints[0], "advertisedPort", 42000),
+        (endpoints[1], "localAddress", f"{LOOPBACK}:42000"),
+        (endpoints[1], "gatewayGrant", {"backend": PCP_BACKEND, "externalAddress": f"{EXTERNAL_ADDRESS}:43000",
+                                         "leaseKind": "finite"}),
+    ):
+        original, item[key] = item[key], wrong
+        with pytest.raises(AssertionError):
+            check_publication(nat, network, protocol, local, ports)
+        item[key] = original
+
+
+@pytest.mark.parametrize("protocol", [NAT_PMP, PCP_V2])
+def test_restart_withdrawal_requires_retiring_old_gateway_observations(protocol):
+    local = (41000, 41000)
+    nat = {"backend": PCP_BACKEND, "protocol": protocol, "pcpServerIp": GATEWAY, "mappings": [],
+           "observedExternalAddresses": [], "gateway": {
+               "gatewayIp": GATEWAY, "localIp": LOOPBACK, "externalIp": None,
+           }}
+    network = {"diagnostics": {"endpoints": [
+        {"role": role, "localAddress": f"{LOOPBACK}:41000", "advertisedPort": 41000, "gatewayGrant": None}
+        for role in ("ed2k_peer_tcp", "kad_udp")
+    ]}}
+    check_publication(nat, network, protocol, local, local)
+    for obj, key, stale in [(nat, "observedExternalAddresses", [EXTERNAL_ADDRESS]),
+                            (nat["gateway"], "externalIp", EXTERNAL_ADDRESS),
+                            (network["diagnostics"]["endpoints"][1], "advertisedPort", 43001)]:
+        previous, obj[key] = obj[key], stale
+        with pytest.raises(AssertionError):
+            check_publication(nat, network, protocol, local, local)
+        obj[key] = previous
 
 
 def test_control_assignment_fixture_only_accepts_its_dedicated_route(tmp_path):

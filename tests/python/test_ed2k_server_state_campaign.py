@@ -37,6 +37,93 @@ def test_default_campaign_uses_builder_and_records_launched_archive(monkeypatch,
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("args", [
+    ["--firewall-recheck"], ["--rust-repo", "rust"],
+    ["--firewall-recheck", "--rust-repo", "rust", "--login-preferences"],
+    ["--firewall-recheck", "--rust-repo", "rust", "--search-metadata"],
+    ["--firewall-recheck", "--rust-repo", "rust", "--ed2k-server-exe", "other"],
+    ["--firewall-recheck", "--rust-repo", "rust", "--ed2k-server-repo", "other"],
+    ["--firewall-recheck", "--rust-repo", "rust", "--timeout-seconds", "nan"],
+])
+def test_firewall_control_requires_one_isolated_registered_target(args):
+    with pytest.raises(SystemExit):
+        campaign.parse_args(args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail", [False, True])
+def test_firewall_control_skips_upstream_and_preserves_partial_results(tmp_path, monkeypatch, fail):
+    assert not campaign.parse_args([]).firewall_recheck
+    output = tmp_path / "output"
+    monkeypatch.setattr(campaign, "get_required_emule_workspace_root", lambda: tmp_path / "root")
+    monkeypatch.setattr(campaign, "get_workspace_output_root", lambda: output)
+    monkeypatch.setattr(campaign, "git_revision", lambda _: "3" * 40)
+    monkeypatch.setattr(campaign, "choose_server_ports", lambda: pytest.fail("Unexpected upstream ports"))
+    monkeypatch.setattr(campaign.ed2k_server, "launch_ed2k_server", lambda **_: pytest.fail("Unexpected server"))
+    state = {"sessions": [{"loginPort": 4662}], "catalogClaims": []}
+    rust = tmp_path / "rust"
+
+    def execute(repo, directory, timeout):
+        assert repo == rust.resolve() and directory.is_relative_to(output) and timeout == 30
+        if fail:
+            raise campaign.StateCampaignFailure(ValueError("no reply"), state)
+        return state
+
+    monkeypatch.setattr(campaign, "execute_firewall_recheck", execute)
+    args = campaign.parse_args(["--firewall-recheck", "--rust-repo", str(rust)])
+    if fail:
+        with pytest.raises(campaign.StateCampaignFailure):
+            campaign.run_campaign(args)
+    else:
+        campaign.run_campaign(args)
+    report_file, = (output / "reports").rglob("report.json")
+    report = campaign.json.loads(report_file.read_text(encoding="utf-8"))
+    assert report["scope"] == "isolated-rust-firewall-recheck"
+    assert report["stateMachine"] == state
+    assert report["status"] == ("failed" if fail else "passed")
+    assert "serverUpstreamRevision" not in report
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fault", ["none", "early", "stale", "server", "moved", "pending", "verdict"])
+def test_firewall_barrier_joins_ordered_marker_to_selected_assignment(fault):
+    frames = []
+    stream = SimpleNamespace(sendall=frames.append, getsockname=lambda: ("127.0.0.1", 4661))
+    selected = {"users": 101, "current": True, "address": "127.0.0.1", "port": 4661}
+    state = {"servers": {"currentServer": selected, "connected": True, "ed2kIdState": "low"},
+             "stats": {"ed2kHighId": False},
+             "network": {"diagnostics": {"ed2kServerVerdict": "low_id", "ed2kCallbackRefreshPending": True}}}
+    if fault == "early":
+        state["stats"]["ed2kHighId"] = True
+    elif fault == "stale":
+        state["servers"]["ed2kIdState"] = "high"
+    elif fault == "server":
+        selected["port"] += 1
+    elif fault == "moved":
+        selected["current"] = False
+    elif fault == "pending":
+        state["network"]["diagnostics"]["ed2kCallbackRefreshPending"] = False
+    elif fault == "verdict":
+        state["network"]["diagnostics"]["ed2kServerVerdict"] = "high_id"
+    # The first sample can straddle packet handling, so trust only the
+    # sample taken after the ordered status marker was observed.
+    samples = iter([{"servers": {"currentServer": selected}}, state])
+
+    def barrier():
+        return campaign._firewall_barrier(stream, lambda: next(samples), users=101,
+                                           high=False, pending=True, timeout=1)
+
+    if fault == "none":
+        assert barrier()["idState"] == "low"
+        marker = campaign.ed2k_wire.decode_frame_bytes(frames[0])
+        assert marker.opcode == campaign.ed2k_wire.OP_SERVERSTATUS
+        assert campaign.ed2k_wire.decode_server_status(marker.payload) == {"users": 101, "files": 1}
+    else:
+        with pytest.raises(RuntimeError, match="selected server assignment"):
+            barrier()
+
+
+@pytest.mark.unit
 def test_published_row_requires_exact_hash_name_size_and_source_state() -> None:
     row = {
         "hash": campaign.FILE_HASH.hex().upper(),

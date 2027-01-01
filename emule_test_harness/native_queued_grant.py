@@ -30,6 +30,44 @@ def start_capture(directory: Path, host: str, ports: dict[str, int]) -> network.
     ).start()
 
 
+def occupy_slots(
+    active: ExitStack, receipt: dict, *, holder_ips: list[str], host: str, ports: dict[str, int],
+    file_hash: str, fixture: Path,
+) -> None:
+    """Hold two real native uploads until the caller releases its stack."""
+    if len(set(holder_ips + [host])) != 3 or len(holder_ips) != 2 or fixture.stat().st_size != 262144:
+        raise ValueError("Need two distinct holders and a 256 KiB fixture")
+    with fixture.open("rb") as stream:
+        prefix = stream.read(1024)
+    receipt["holders"] = []
+    holders = []
+    for slot, address in enumerate(holder_ips):
+        if slot:
+            # Official aMule paces consecutive admissions even with both slots available.
+            time.sleep(1.25)
+        progress = {"host": address, "phase": "connect"}
+        receipt["holders"].append(progress)
+        peer = active.enter_context(Ed2kFilePeerObserver(
+            host, ports["client2_tcp"], timeout_seconds=15, source_host=address,
+            user_hash=hashlib.sha256(address.encode("ascii")).digest()[:16], tcp_port=5101 + slot,
+        ))
+        progress["phase"] = "filename"
+        if not peer.filename_available(file_hash):
+            raise RuntimeError(f"Native holder {slot + 1} could not find the file")
+        progress["phase"] = "grant"
+        if not peer.start_upload(file_hash):
+            raise RuntimeError(f"Native uploader did not grant holder {slot + 1}")
+        progress["phase"] = "payload"
+        if peer.request_range(file_hash, 0, len(prefix)) != prefix:
+            raise RuntimeError(f"Native holder {slot + 1} did not receive the real file")
+        progress.update(phase="verified", verifiedBytes=len(prefix))
+        holders.append(peer)
+    # The first upload can consume the entire 4 KiB/s budget. Verify
+    # both prefixes before asking either peer for a sustained transfer.
+    for peer in holders:
+        peer.send_range_request(file_hash, [(len(prefix), 131072), (131072, 262144)])
+
+
 def queue_and_reask(
     receipt: dict, *, holder_ips: list[str], host: str, ports: dict[str, int], file_hash: str,
     fixture: Path, add, log_dir: Path, process, base_url: str, api_key: str,
@@ -38,38 +76,9 @@ def queue_and_reask(
     reask = load_script_module("native_grant_reask", "emulebb-rust-reask-cross-client.py")
     tcp = f"{host}:{ports['client2_tcp']}"
     endpoint = f"{host}:{ports['client2_udp']}"
-    if len(set(holder_ips + [host])) != 3 or len(holder_ips) != 2 or fixture.stat().st_size != 262144:
-        raise ValueError("Need two distinct holders and a 256 KiB fixture")
-    with fixture.open("rb") as stream:
-        prefix = stream.read(1024)
-    receipt["holders"] = []
-    holders = []
     with ExitStack() as active:
-        for slot, address in enumerate(holder_ips):
-            if slot:
-                # Official aMule paces consecutive admissions even with both slots available.
-                time.sleep(1.25)
-            progress = {"host": address, "phase": "connect"}
-            receipt["holders"].append(progress)
-            peer = active.enter_context(Ed2kFilePeerObserver(
-                host, ports["client2_tcp"], timeout_seconds=15, source_host=address,
-                user_hash=hashlib.sha256(address.encode("ascii")).digest()[:16], tcp_port=5101 + slot,
-            ))
-            progress["phase"] = "filename"
-            if not peer.filename_available(file_hash):
-                raise RuntimeError(f"Native holder {slot + 1} could not find the file")
-            progress["phase"] = "grant"
-            if not peer.start_upload(file_hash):
-                raise RuntimeError(f"Native uploader did not grant holder {slot + 1}")
-            progress["phase"] = "payload"
-            if peer.request_range(file_hash, 0, len(prefix)) != prefix:
-                raise RuntimeError(f"Native holder {slot + 1} did not receive the real file")
-            progress.update(phase="verified", verifiedBytes=len(prefix))
-            holders.append(peer)
-        # The first upload can consume the entire 4 KiB/s budget. Verify
-        # both prefixes before asking either peer for a sustained transfer.
-        for peer in holders:
-            peer.send_range_request(file_hash, [(len(prefix), 131072), (131072, 262144)])
+        occupy_slots(active, receipt, holder_ips=holder_ips, host=host, ports=ports,
+                     file_hash=file_hash, fixture=fixture)
         admission = add()
         match = dict(
             side="rust", file_hash=file_hash, source_tcp_endpoint=tcp,

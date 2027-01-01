@@ -21,6 +21,8 @@ ONLY = {"buddy-nat-quic": "quic", "buddy-nat-utp": "utp"}
 RECEIPT = "nat-observations.json"
 BROWSE = "peer-browse"
 BROWSE_RECEIPT = "browse-observations.json"
+KEEPALIVE = "buddy-keepalive"
+KEEPALIVE_RECEIPT = "keepalive-observations.json"
 
 
 def _sha256(path: Path) -> str:
@@ -38,6 +40,49 @@ def observe_browse(*, dtt, paths, args, rust_repo: Path) -> dict:
     if os.name != "nt" or not args.amule_revision:
         raise ValueError("Native peer browse requires the registered WSL Linux pair")
     return _observe_pair(dtt, paths, args, rust_repo, BROWSE)
+
+
+def _launch_guest(directory: Path, output: Path, label: str, distribution: str, config: dict) -> dict:
+    from . import rust_client, rust_ed2k
+
+    process = rust_ed2k.start_wsl_managed_executable(
+        Path(__file__), [], directory / f"{label}-guest.log", directory / f"{label}-guest.pid",
+        distribution=distribution, stdin=subprocess.PIPE, python_script=True,
+    )
+    try:
+        with process.proxy.stdin as stream:
+            stream.write(json.dumps(config).encode("ascii"))
+        if process.wait() or not output.is_file():
+            raise RuntimeError(f"Isolated {config['case']} fixture failed, see the retained {label}-guest.log")
+    finally:
+        rust_client.stop_process_tree(process)
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def observe_keepalive(rust_repo: Path) -> Path:
+    """Measure Linux TCP over private NATs with scripted peers and no product binaries."""
+    from uuid import uuid4
+
+    from . import native_kad_network, rust_ed2k
+    from .build_provenance import require_clean_git_source
+    from .paths import get_workspace_output_root
+
+    if os.name != "nt" or rust_repo.resolve() != ROOT.parent / "emulebb-rust":
+        raise ValueError("Keepalive comparison requires the registered companion and WSL guest")
+    before = require_clean_git_source(ROOT, label="Harness")
+    directory = get_workspace_output_root() / "reports" / KEEPALIVE / uuid4().hex
+    directory.mkdir(parents=True)
+    output = directory / KEEPALIVE_RECEIPT
+    distribution = native_kad_network.READER_DISTRO
+    config = {"runner": before.revision, "case": KEEPALIVE,
+              "directory": rust_ed2k.wsl_path(directory, distribution)}
+    result = _launch_guest(directory, output, KEEPALIVE, distribution, config)
+    if (result.get("runnerRevision") != before.revision or result.get("case") != KEEPALIVE
+            or result.get("scope") != "scripted-linux-ipv4" or not result.get("measurements")
+            or require_clean_git_source(ROOT, label="Harness") != before):
+        raise RuntimeError("Keepalive report did not match the selected Harness and isolated guest")
+    print(output, flush=True)
+    return output
 
 
 def _observe_pair(dtt, paths, args, rust_repo: Path, case: str) -> dict:
@@ -81,18 +126,7 @@ def _observe_pair(dtt, paths, args, rust_repo: Path, case: str) -> dict:
     if not browse:
         config.update(ready=args.rest_ready_timeout_seconds, kad=args.kad_running_timeout_seconds,
                       swarm=args.swarm_ready_timeout_seconds)
-    process = rust_ed2k.start_wsl_managed_executable(
-        Path(__file__), [], directory / f"{label}-guest.log", directory / f"{label}-guest.pid",
-        distribution=distribution, stdin=subprocess.PIPE, python_script=True,
-    )
-    try:
-        with process.proxy.stdin as stream:
-            stream.write(json.dumps(config).encode("ascii"))
-        if process.wait() or not output.is_file():
-            raise RuntimeError(f"Isolated {case} fixture failed, see the retained {label}-guest.log")
-    finally:
-        rust_client.stop_process_tree(process)
-    result = json.loads(output.read_text(encoding="utf-8"))
+    result = _launch_guest(directory, output, label, distribution, config)
     if (result.get("runnerRevision") != config["runner"] or result.get("sourceRevision") != config["revision"]
             or result.get(label + "Case") != case or result.get("executables") != digests
             or result.get("executableSha256") != digests["emulebb-rust-diagnostics"]
@@ -242,6 +276,17 @@ def _run() -> None:
     config = json.load(sys.stdin)
     directory = Path(config["directory"])
     browse = config["case"] == BROWSE
+    if config["case"] == KEEPALIVE:
+        from emule_test_harness import buddy_keepalive
+
+        output = directory / KEEPALIVE_RECEIPT
+        if not directory.is_dir() or output.exists():
+            raise ValueError("Missing fresh keepalive test output")
+        observations = buddy_keepalive.observe(tuple(sys.argv[1:]), profiles=directory / "profiles")
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump({"case": KEEPALIVE, "runnerRevision": config["runner"], "scope": "scripted-linux-ipv4",
+                       "measurements": observations}, stream, sort_keys=True)
+        return
     output = directory / (BROWSE_RECEIPT if browse else RECEIPT)
     if not directory.is_dir() or output.exists():
         raise ValueError("Missing fresh test output")

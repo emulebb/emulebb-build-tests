@@ -1,14 +1,17 @@
-"""Deterministic upstream-server login, publish, search, source, and withdrawal campaign."""
+"""Deterministic upstream-server campaigns and isolated Rust listener controls."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import os
 import random
+import secrets
 import select
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -17,6 +20,7 @@ from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Any, Callable, Protocol
+from uuid import uuid4
 
 from . import ed2k_server, ed2k_wire
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
@@ -574,8 +578,177 @@ def default_report_path(output_root: Path, run_id: str) -> Path:
     )
 
 
+def _firewall_barrier(stream, status, *, users: int, high: bool, pending: bool, timeout: float) -> dict:
+    """Join an ordered TCP status marker to the selected REST server and its listener verdict."""
+    stream.sendall(ed2k_wire.encode_frame(ed2k_wire.OP_SERVERSTATUS, struct.pack("<II", users, 1)))
+    expected = "high" if high else "low"
+
+    def observed():
+        snapshot = status()
+        selected = snapshot["servers"]["currentServer"]
+        if not selected or selected["users"] != users:
+            return None
+        # WHY: /status samples network and statistics before the server row.
+        # A second snapshot starts after Rust consumed our marker.
+        snapshot = status()
+        selected = snapshot["servers"]["currentServer"]
+        network = snapshot["network"]["diagnostics"]
+        if (not selected or selected["users"] != users
+                or (selected["address"], selected["port"]) != stream.getsockname()
+                or selected["current"] is not True or snapshot["servers"]["connected"] is not True
+                or snapshot["servers"]["ed2kIdState"] != expected or snapshot["stats"]["ed2kHighId"] is not high
+                or network["ed2kServerVerdict"] != expected + "_id"
+                or network["ed2kCallbackRefreshPending"] is not pending):
+            raise RuntimeError(f"Unexpected selected server assignment at TCP status marker {users}")
+        return {"statusUsers": users, "idState": expected, "callbackRefreshPending": pending}
+
+    return wait_for("selected TCP status marker", timeout, observed)
+
+
+def execute_firewall_recheck(rust_repo: Path, directory: Path, timeout: float) -> dict:
+    """Run one registered daemon against a private scripted server, including a fresh legacy login."""
+    from . import native_server_login as witness, rust_client, rust_local_ed2k as rest
+    from .live_profiles import deterministic_user_hash
+    from .nat_lease_campaign import EXTERNAL_ADDRESS, GATEWAY, LOOPBACK, require_quiet_server
+    from .nat_live_matrix import PCP_BACKEND
+    from .nat_pmp_gateway import SERVICE_PORT, TCP_MAPPING, UDP_MAPPING, NatPmpGateway
+    from .rust_metadata import seed_local_user_hash
+    from .rust_upload_soak import free_lan_port, free_lan_port_with_udp_offset, free_lan_udp_port
+    from .scripted_actions import _md4_digest
+
+    report = {"catalogClaims": [], "sessions": [], "publicIp": EXTERNAL_ADDRESS}
+    try:
+        runtime = rust_client.verified_runtime_stage(rust_repo, get_workspace_output_root())
+        report["runtime"] = runtime
+        directory.mkdir(parents=True)
+        profile = directory / "profile"
+        used = set()
+        server_port = free_lan_port_with_udp_offset(LOOPBACK, used)
+        tcp = free_lan_port_with_udp_offset(LOOPBACK, used)
+        udp = free_lan_udp_port(LOOPBACK, used)
+        management = free_lan_port(LOOPBACK, used)
+        base = f"http://{LOOPBACK}:{management}"
+        key = secrets.token_hex(32)
+        user_hash = deterministic_user_hash(f"recheck-{directory.parent.name}")
+        high_id = int.from_bytes(IPv4Address(EXTERNAL_ADDRESS).packed, "little")
+        tcp_key = (TCP_MAPPING, tcp)
+        translations = {tcp_key: tcp, (UDP_MAPPING, udp): udp}
+        gateway = NatPmpGateway(EXTERNAL_ADDRESS, translations, lease_seconds=12)
+
+        def status():
+            return rest.request_json(base, "GET", "/api/v1/status", key, timeout_seconds=min(5, timeout))
+
+        def grant(port):
+            active = gateway.snapshot()[0].get(tcp_key)
+            if not active or active.external_port != port:
+                return None
+            endpoints = status()["network"]["diagnostics"]["endpoints"]
+            for row in endpoints:
+                if (row["role"] == "ed2k_peer_tcp" and row["localAddress"] == f"{LOOPBACK}:{tcp}"
+                        and row["advertisedPort"] == port and row["gatewayGrant"]
+                        and row["gatewayGrant"]["externalAddress"] == f"{EXTERNAL_ADDRESS}:{port}"):
+                    return row
+            return None
+
+        def login(server, port, flags, low_id, *, prior_id):
+            server.settimeout(timeout)
+            stream, _ = server.accept()
+            resources.enter_context(stream)
+            session = witness.firewall_login(stream, time.monotonic() + timeout, user_hash=user_hash, port=port)
+            report["sessions"].append(session)
+            # The next LOGINREQUEST carries the exact previous assignment.
+            # REST exposes only its class, so check the numeric ID on the wire.
+            if session["priorId"] != prior_id:
+                raise RuntimeError("The new login lost the previous selected server ID")
+            session["lowAssignment"] = witness.firewall_assignment(
+                stream, client_id=low_id, flags=flags, public_ip=EXTERNAL_ADDRESS,
+            )
+            session["initial"] = _firewall_barrier(stream, status, users=low_id, high=False,
+                                                    pending=False, timeout=timeout)
+            require_quiet_server(server)
+            witness.observe_firewall_frames(stream, time.monotonic() + timeout, session)
+            return stream, session
+
+        with ExitStack() as resources:
+            log_path = directory / "daemon.log"
+            log = resources.enter_context(log_path.open("x", encoding="utf-8"))
+            resources.enter_context(gateway.serve((GATEWAY, SERVICE_PORT), client=LOOPBACK))
+            server = resources.enter_context(socket.create_server((LOOPBACK, server_port)))
+            server_udp = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            server_udp.bind((LOOPBACK, server_port + 4))
+            translated = resources.enter_context(socket.create_server((LOOPBACK, free_lan_port(LOOPBACK, used))))
+            mapped = translated.getsockname()[1]
+            report.update(boundTcp=tcp, boundUdp=udp, mappedTcp=mapped)
+            rust_client.write_rust_profile(
+                profile, rust_repo=rust_repo, rest_addr=LOOPBACK, rest_port=management, api_key=key,
+                server_endpoint=f"{LOOPBACK}:{server_port}", replace_servers=True, local_only_discovery=True,
+                settings={
+                    "network.ed2kEnabled": True, "network.servers.autoReconnect": True,
+                    "network.p2p.bindIp": LOOPBACK, "network.p2p.tcpPort": tcp, "network.p2p.udpPort": udp,
+                    "network.nat.enabled": True, "network.nat.requireInitialMapping": True,
+                    "network.nat.backendOrder": [PCP_BACKEND], "network.nat.pcpServerIp": GATEWAY,
+                    "security.obfuscationEnabled": False, "security.vpnGuard.mode": "off",
+                    "sharing.scanOnStartup": False,
+                },
+            )
+            seed_local_user_hash(profile / rust_client.RUST_PROFILE_METADATA_FILE, user_hash)
+            process = rust_client.spawn_rust_daemon(Path(runtime["executable"]), profile, output_handle=log)
+            resources.callback(rust_client.stop_process_tree, process)
+            rest.wait_for_rest_ready(base, process, log_path, key, timeout)
+            share = directory / "share"
+            share.mkdir()
+            payload = hashlib.shake_256(b"server firewall recheck").digest(1024)
+            (share / FILE_NAME).write_bytes(payload)
+            digest = _md4_digest(payload).hex()
+            shared = rest.publish_shared_tree(base, key, root=share, file_name=FILE_NAME, timeout_seconds=timeout)
+            if shared["sharedFiles"]["matched"]["hash"].lower() != digest:
+                raise RuntimeError("Unexpected shared fixture identity")
+            rest.request_json(base, "POST", "/api/v1/servers/operations/connect", key, {})
+            report["initialGrant"] = wait_for("initial TCP grant", timeout, lambda: grant(tcp))
+            flags = witness.TCP_FIREWALL_RECHECK
+            stream, negotiated = login(server, tcp, flags, 73, prior_id=0)
+            gateway.replace_assignment(EXTERNAL_ADDRESS, {**translations, tcp_key: mapped})
+            witness.observe_firewall_frames(stream, time.monotonic() + timeout, negotiated, expected_port=mapped)
+            negotiated["grant"] = wait_for("translated TCP grant", timeout, lambda: grant(mapped))
+
+            def promote():
+                negotiated["zeroAssignment"] = witness.firewall_assignment(
+                    stream, client_id=0, flags=flags, public_ip=EXTERNAL_ADDRESS,
+                )
+                negotiated["afterCallbackAndZero"] = _firewall_barrier(
+                    stream, status, users=101, high=False, pending=True, timeout=timeout,
+                )
+                negotiated["highAssignment"] = witness.firewall_assignment(
+                    stream, client_id=high_id, flags=flags, public_ip=EXTERNAL_ADDRESS,
+                )
+                negotiated["afterAssignment"] = _firewall_barrier(
+                    stream, status, users=102, high=True, pending=False, timeout=timeout,
+                )
+
+            witness.observe_translated_callback(
+                translated, bound_port=tcp, user_hash=user_hash, client_id=73, session=negotiated,
+                file_hash=digest, payload=payload, promote=promote, timeout_seconds=timeout,
+            )
+            require_quiet_server(server)
+            witness.observe_firewall_frames(stream, time.monotonic() + timeout, negotiated)
+            stream.close()
+            # The next accepted login lacks the TCP bit. Observe the entire
+            # socket through EOF, then require a fresh login for the new port.
+            legacy, unsupported = login(server, mapped, 0, 74, prior_id=high_id)
+            gateway.replace_assignment(EXTERNAL_ADDRESS, translations)
+            witness.observe_firewall_frames(legacy, time.monotonic() + timeout, unsupported, expect_eof=True)
+            unsupported["grant"] = wait_for("restored TCP grant", timeout, lambda: grant(tcp))
+            login(server, tcp, 0, 75, prior_id=74)
+            rest.request_json(base, "POST", "/api/v1/app/shutdown", key, {"confirmShutdown": True})
+            if process.wait(timeout=timeout) != 0:
+                raise RuntimeError("Unsuccessful daemon exit after firewall recheck")
+        return report
+    except Exception as exc:
+        raise StateCampaignFailure(exc, report) from exc
+
+
 def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
-    """Launches the managed upstream server and writes one deterministic receipt."""
+    """Run the managed server by default, or the explicitly selected loopback fixture."""
 
     if args.login_preferences and sys.platform != "win32":
         raise RuntimeError("The login preference witness needs the managed Windows/WSL test bridge")
@@ -583,6 +756,8 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
     output_root = get_workspace_output_root()
     tests_repo = Path(__file__).resolve().parents[1]
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if args.firewall_recheck or args.server_admission:
+        run_id += "-" + uuid4().hex[:12]
     report_path = (
         Path(args.report).resolve()
         if args.report
@@ -591,7 +766,6 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
     server_dir = (
         output_root / "artifacts" / "ed2k-server-state-campaign" / run_id / "server"
     )
-    tcp_port, admin_port = choose_server_ports()
     launch = None
     report: dict[str, object] = {
         "schema": SCHEMA,
@@ -601,6 +775,21 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
         "runnerRevision": _clean_revision(tests_repo) if args.search_metadata else git_revision(tests_repo),
     }
     try:
+        if args.server_admission:
+            from .server_admission_campaign import execute_server_admission
+
+            report["scope"] = "isolated-rust-server-admission"
+            report["stateMachine"] = execute_server_admission(
+                args.rust_repo.resolve(), server_dir, args.timeout_seconds, args.server_revision,
+            )
+            report["status"] = "passed"
+            return report, report_path
+        if args.firewall_recheck:
+            report["scope"] = "isolated-rust-firewall-recheck"
+            report["stateMachine"] = execute_firewall_recheck(args.rust_repo.resolve(), server_dir, args.timeout_seconds)
+            report["status"] = "passed"
+            return report, report_path
+        tcp_port, admin_port = choose_server_ports()
         launch = ed2k_server.launch_ed2k_server(
             workspace_root=workspace_root,
             server_dir=server_dir,
@@ -668,10 +857,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                           help="Check TCP and UDP votes, mixed terms and media text against the managed server.")
     scenario.add_argument("--login-preferences", action="store_true",
                         help="Compare peer preferences with two managed TEST-NET HighIDs on Windows/WSL.")
+    scenario.add_argument("--firewall-recheck", action="store_true",
+                          help="Exercise negotiated and legacy rechecks with a loopback server and NAT-PMP fixture.")
+    scenario.add_argument("--server-admission", action="store_true",
+                          help="Compare identity probes below and at the peer cap with staged binaries on Windows/WSL.")
+    parser.add_argument("--server-revision", help="Full upstream commit of the staged admission server.")
+    parser.add_argument("--rust-repo", type=Path, help="Registered Rust checkout for the selected listener control.")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
     args = parser.parse_args(argv)
-    if args.timeout_seconds <= 0:
-        parser.error("--timeout-seconds must be greater than zero")
+    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be finite and greater than zero")
+    if (args.firewall_recheck or args.server_admission) != (args.rust_repo is not None):
+        parser.error("--rust-repo requires either --firewall-recheck or --server-admission and vice versa")
+    if args.server_admission != (args.server_revision is not None):
+        parser.error("--server-admission requires --server-revision and vice versa")
+    if args.server_admission and (args.ed2k_server_repo or args.ed2k_server_exe):
+        parser.error("--server-admission requires the verified workspace server stage")
+    if args.firewall_recheck and (args.ed2k_server_repo or args.ed2k_server_exe):
+        parser.error("--firewall-recheck uses only the scripted loopback server")
+    if (args.firewall_recheck or args.server_admission) and args.report and not Path(args.report).resolve().is_relative_to(
+            get_workspace_output_root().resolve()):
+        parser.error("The listener receipt must remain below the workspace output root")
     return args
 
 

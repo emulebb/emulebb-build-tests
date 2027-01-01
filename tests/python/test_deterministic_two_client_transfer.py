@@ -1940,6 +1940,24 @@ def test_native_identity_requires_an_independent_fresh_peer(peer) -> None:
 
 
 @pytest.mark.parametrize("peer", ["stock_emule", "amule"])
+@pytest.mark.parametrize("case", ["control", "high"])
+def test_native_id_change_requires_a_dedicated_current_reader(peer, case) -> None:
+    module = load_suite_module()
+    argv = ["--lan-bind-addr", "192.0.2.5", "--verify-native-id-change", case,
+            "--client2-identity", peer, "--fixture-size-bytes", "262144"]
+    args = module.parse_args(argv)
+    module.validate_args(args)
+    assert not module.historical_server_allowed(args)
+    for extra in (
+        ["--client2-identity", "mfc_oracle"], ["--verify-queued-grant"], ["--verify-native-identity"],
+        ["--fixture-size-bytes", "16"], ["--ed2k-server-repo", "archive"],
+        ["--ed2k-server-connect-address", "192.0.2.9"], ["--verify-peer-browse"],
+    ):
+        with pytest.raises(ValueError, match="ID change"):
+            module.validate_args(module.parse_args([*argv, *extra]))
+
+
+@pytest.mark.parametrize("peer", ["stock_emule", "amule"])
 def test_native_queued_grant_requires_an_independent_fresh_peer(peer) -> None:
     module = load_suite_module()
     base = [

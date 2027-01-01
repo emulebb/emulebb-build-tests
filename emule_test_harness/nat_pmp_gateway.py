@@ -1,4 +1,4 @@
-"""A controllable NAT-PMP router fixture for isolated daemon qualification."""
+"""A controllable NAT-PMP or PCP v2 router for isolated daemon qualification."""
 
 from __future__ import annotations
 
@@ -15,15 +15,21 @@ TCP_MAPPING = 2
 SERVICE_PORT = 5351
 OUT_OF_RESOURCES = 4
 UNSUPPORTED_VERSION = 1
+NAT_PMP = "nat_pmp_v0"
+PCP_V2 = "pcp_v2"
+_NOT_AUTHORIZED = 2
 _MAPPING_REQUEST = struct.Struct("!BBHHHI")
 _RESPONSE_HEADER = struct.Struct("!BBHI")
 _MAPPING_REPLY = struct.Struct("!HHI")
+_PCP_HEADER = struct.Struct("!BBxBII12x")
+_PCP_MAP = struct.Struct("!12sB3xHH16s")
 
 
 @dataclass(frozen=True)
 class Grant:
     external_port: int
     expires_at: float
+    nonce: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,10 @@ class MappingOperation:
     internal_port: int
     action: str
     elapsed_seconds: float
+    epoch: int
+    external_port: int = 0
+    lifetime: int = 0
+    result_code: int = 0
 
 
 class NatPmpGateway:
@@ -43,19 +53,27 @@ class NatPmpGateway:
         translations: dict[tuple[int, int], int],
         *,
         lease_seconds: int = 6,
+        udp_lease_seconds: int | None = None,
+        protocol: str = NAT_PMP,
+        initial_epoch: int = 0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.external_ipv4 = ipaddress.IPv4Address(external_ipv4)
         self.translations = dict(translations)
-        if not 1 <= lease_seconds <= 60 or any(
+        if protocol not in (NAT_PMP, PCP_V2) or not 0 <= initial_epoch <= 0xFFFF_FFFF:
+            raise ValueError("Expected a supported gateway protocol and initial epoch")
+        self.protocol = protocol
+        self.lease_seconds = lease_seconds
+        self.udp_lease_seconds = lease_seconds if udp_lease_seconds is None else udp_lease_seconds
+        if not (1 <= lease_seconds <= 60 and 1 <= self.udp_lease_seconds <= 60) or any(
             opcode not in (TCP_MAPPING, UDP_MAPPING)
             or not 1 <= internal <= 65535 or not 1 <= external <= 65535
             for (opcode, internal), external in translations.items()
         ):
-            raise ValueError("NAT-PMP fixture requires valid translation ports and short finite grants")
-        self.lease_seconds = lease_seconds
+            raise ValueError("Gateway fixture requires valid translation ports and short finite grants")
         self.clock = clock
         self._started = clock()
+        self._booted = self._started - initial_epoch
         self._lock = threading.Lock()
         self._refused: set[int] = set()
         self._grants: dict[tuple[int, int], Grant] = {}
@@ -84,64 +102,110 @@ class NatPmpGateway:
         """Change the next grant on the same gateway without extending a lease."""
         ip = ipaddress.IPv4Address(address)
         with self._lock:
-            if translations.keys() != self.translations.keys() or not all(
-                1 <= port <= 65535 for port in translations.values()
-            ):
-                raise ValueError("Replacement must keep both transport identities and valid ports")
-            self.translations = dict(translations)
+            self._replace_ports(translations)
             self.external_ipv4 = ip
+
+    def _replace_ports(self, translations: dict[tuple[int, int], int]) -> None:
+        if translations.keys() != self.translations.keys() or not all(
+            1 <= port <= 65535 for port in translations.values()
+        ):
+            raise ValueError("Replacement must keep both transport identities and valid ports")
+        self.translations = dict(translations)
+
+    def restart(self, translations: dict[tuple[int, int], int], *, refuse: int) -> None:
+        """Lose all mappings and reset uptime atomically, preserving both router addresses."""
+        if refuse not in (TCP_MAPPING, UDP_MAPPING):
+            raise ValueError("Select the transport refused after restart")
+        with self._lock:
+            self._replace_ports(translations)
+            self._grants.clear()
+            self._refused = {refuse}
+            self._booted = self.clock()
+            self._events.append(MappingOperation(0, 0, "restart", self._booted - self._started, 0))
 
     def snapshot(self) -> tuple[dict[tuple[int, int], Grant], tuple[MappingOperation, ...]]:
         with self._lock:
             self._expire(self.clock())
             return self._grants.copy(), tuple(self._events)
 
+    def _epoch(self, now: float) -> int:
+        return int(now - self._booted) & 0xFFFF_FFFF
+
     def _expire(self, now: float) -> None:
         expired = [key for key, grant in self._grants.items() if grant.expires_at <= now]
         for opcode, internal in expired:
-            del self._grants[opcode, internal]
-            self._events.append(MappingOperation(opcode, internal, "expire", now - self._started))
+            grant = self._grants.pop((opcode, internal))
+            self._events.append(MappingOperation(opcode, internal, "expire", now - self._started,
+                                                 self._epoch(now), grant.external_port))
 
     def reply(self, request: bytes) -> bytes | None:
-        """Apply one request and return the exact NAT-PMP response to send."""
-        now = self.clock()
-        epoch = int(now - self._started)
-        if request == b"\x00\x00":
-            with self._lock:
+        """Build a response using one consistent snapshot of assignments and uptime."""
+        if len(request) < 2 or request[1] & 128:
+            return None
+        with self._lock:
+            now = self.clock()
+            epoch = self._epoch(now)
+            self._expire(now)
+            if self.protocol == PCP_V2:
+                return self._pcp_reply(request, now, epoch)
+            if request == b"\x00\x00":
+                self._events.append(MappingOperation(0, 0, "address", now - self._started, epoch))
                 return _RESPONSE_HEADER.pack(0, 128, 0, epoch) + self.external_ipv4.packed
-        if not request or len(request) < 2 or request[1] & 128:
+            if request[0] != 0:
+                return _RESPONSE_HEADER.pack(0, request[1] | 128, UNSUPPORTED_VERSION, epoch)
+            if len(request) != _MAPPING_REQUEST.size or request[1] not in (UDP_MAPPING, TCP_MAPPING):
+                return None
+            _, opcode, reserved, internal, _, lifetime = _MAPPING_REQUEST.unpack(request)
+            if reserved:
+                return None
+            status, external, granted = self._map(opcode, internal, lifetime, now, epoch)
+            return _RESPONSE_HEADER.pack(0, opcode | 128, status, epoch) + _MAPPING_REPLY.pack(
+                internal, external, granted,
+            )
+
+    def _pcp_reply(self, request: bytes, now: float, epoch: int) -> bytes | None:
+        # RFC 6887 MAP uses IP protocol numbers and a 96-bit mapping nonce.
+        if request[:2] != b"\x02\x01" or len(request) != _PCP_HEADER.size + _PCP_MAP.size:
             return None
-        if request[0] != 0:
-            return _RESPONSE_HEADER.pack(0, request[1] | 128, UNSUPPORTED_VERSION, epoch)
-        if len(request) != _MAPPING_REQUEST.size or request[1] not in (UDP_MAPPING, TCP_MAPPING):
+        nonce, transport, internal, suggested, _ = _PCP_MAP.unpack_from(request, _PCP_HEADER.size)
+        opcode = {socket.IPPROTO_TCP: TCP_MAPPING, socket.IPPROTO_UDP: UDP_MAPPING}.get(transport)
+        if opcode is None or not internal:
             return None
-        _, opcode, reserved, internal, _, lifetime = _MAPPING_REQUEST.unpack(request)
-        if reserved:
-            return None
+        lifetime = int.from_bytes(request[4:8], "big")
+        status, external, granted = self._map(opcode, internal, lifetime, now, epoch, nonce)
+        if status:
+            return _PCP_HEADER.pack(2, 129, status, 1800, epoch) + request[_PCP_HEADER.size:]
+        address = ipaddress.IPv6Address(f"::ffff:{self.external_ipv4}").packed
+        return _PCP_HEADER.pack(2, 129, 0, granted, epoch) + _PCP_MAP.pack(
+            nonce, transport, internal, external or suggested, address,
+        )
+
+    def _map(self, opcode: int, internal: int, lifetime: int, now: float, epoch: int,
+             nonce: bytes | None = None) -> tuple[int, int, int]:
         key = (opcode, internal)
         status = 0
         external = 0
         granted = 0
-        with self._lock:
-            self._expire(now)
-            if lifetime == 0:
-                if internal == 0:
-                    self._grants = {pair: grant for pair, grant in self._grants.items() if pair[0] != opcode}
-                else:
-                    self._grants.pop(key, None)
-                action = "delete"
-            elif opcode in self._refused or key not in self.translations:
-                status = OUT_OF_RESOURCES
-                action = "refuse"
+        if nonce is not None and key in self._grants and self._grants[key].nonce != nonce:
+            status = _NOT_AUTHORIZED
+            action = "refuse"
+        elif lifetime == 0:
+            if internal == 0:
+                self._grants = {pair: grant for pair, grant in self._grants.items() if pair[0] != opcode}
             else:
-                external = self.translations[key]
-                granted = min(lifetime, self.lease_seconds)
-                action = "renew" if key in self._grants else "grant"
-                self._grants[key] = Grant(external, now + granted)
-            self._events.append(MappingOperation(opcode, internal, action, now - self._started))
-        return _RESPONSE_HEADER.pack(0, opcode | 128, status, epoch) + _MAPPING_REPLY.pack(
-            internal, external, granted,
-        )
+                self._grants.pop(key, None)
+            action = "delete"
+        elif opcode in self._refused or key not in self.translations:
+            status = _NOT_AUTHORIZED if nonce is not None else OUT_OF_RESOURCES
+            action = "refuse"
+        else:
+            external = self.translations[key]
+            granted = min(lifetime, self.udp_lease_seconds if opcode == UDP_MAPPING else self.lease_seconds)
+            action = "renew" if key in self._grants else "grant"
+            self._grants[key] = Grant(external, now + granted, nonce)
+        self._events.append(MappingOperation(opcode, internal, action, now - self._started,
+                                             epoch, external, granted, status))
+        return status, external, granted
 
     def serve(self, endpoint: tuple[str, int], *, client: str) -> GatewayServer:
         """Bind a UDP service, admitting only the isolated fixture client IP."""

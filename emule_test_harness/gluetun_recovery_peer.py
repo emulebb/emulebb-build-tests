@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass
 from ipaddress import IPv4Address
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -37,6 +38,156 @@ KAD_ADDRESSES = tuple(f"10.77.0.{suffix}" for suffix in range(2, 12))
 TRANSFER_NAME = "vpn-recovery.bin"
 TRANSFER_PORT = 4680
 TRANSFER_HOSTS = {"10.77.0.240": LEASE_PORTS[1], "10.77.0.241": LEASE_PORTS[2]}
+
+# Only the disposable OpenVPN gateway owns these addresses. The reader
+# receives public hints only. Each translated destination has a private socket.
+SHARED_READER = "10.77.0.240"
+SHARED_IP, READER_PORT = GATEWAY_TARGETS[SHARED_READER]
+SHARED_WITNESS = "10.77.0.12"
+
+
+@dataclass(frozen=True)
+class SharedSource:
+    """One listener, the identity it must prove and a distinct single-block file."""
+
+    role: str
+    host: str
+    port: int
+    private_port: int
+    user_hash: bytes
+    variant: int
+
+    @property
+    def hint(self) -> str:
+        # aMule bit 7 declares the following hash. The fixture offers clear TCP.
+        return f"{self.host}:{self.port}:128:{self.user_hash.hex()}"
+
+    @property
+    def name(self) -> str:
+        return f"shared-{self.role}.bin"
+
+
+HAIRPIN = SharedSource("hairpin", SHARED_IP, GATEWAY_LOCAL_PORT, 4680, b"shared-exit-peer", 1)
+OFF_EXIT = SharedSource("off-exit", "203.0.113.20", GATEWAY_LOCAL_PORT, 4681, HAIRPIN.user_hash, 2)
+SIBLING = SharedSource("sibling", SHARED_IP, 45681, 4682, b"other-exit-peer!", 3)
+SHARED_SOURCES = (HAIRPIN, OFF_EXIT, SIBLING)
+
+
+def _empty_source_replies(incoming, outgoing) -> None:
+    """Keep discovery responsive without introducing alternatives to the link hints."""
+    replies = {ed2k_wire.OP_GETSOURCES: ed2k_wire.OP_FOUNDSOURCES,
+               ed2k_wire.OP_GETSOURCES_OBFU: ed2k_wire.OP_FOUNDSOURCES_OBFU}
+    while header := incoming.read(5):
+        length = int.from_bytes(header[1:], "little")
+        if len(header) != 5 or not 1 <= length <= ed2k_wire.MAX_FRAME_BYTES:
+            raise ed2k_wire.Ed2kWireError("Invalid shared server frame length")
+        frame = ed2k_wire.decode_frame_bytes(header + incoming.read(length))
+        if frame.opcode in replies:
+            if len(frame.payload) < 16:
+                raise ed2k_wire.Ed2kWireError("Missing shared source request hash")
+            outgoing.write(ed2k_wire.encode_frame(replies[frame.opcode], frame.payload[:16] + b"\0"))
+
+
+def _serve_shared(stream, target: SharedSource, downloader: bytes | None, record, release: Path) -> None:
+    """Require a translated reader, its login identity and a whole, requested block."""
+    from . import native_slot_recycle as slots
+    from .docker_ed2k_source_publisher import encode_hello_answer
+
+    if stream.getpeername()[0] != SHARED_IP or stream.getsockname() != (SHARED_WITNESS, target.private_port):
+        raise ed2k_wire.Ed2kWireError("Shared listener reached outside its translation")
+    deadline = time.monotonic() + 45
+
+    def receive():
+        return slots._receive(stream, deadline)
+
+    def send(opcode, data=b""):
+        stream.sendall(ed2k_wire.encode_frame(opcode, data))
+
+    hello = receive()
+    if ((hello.marker, hello.opcode) != (ed2k_wire.PROTO_EDONKEY, slots.OP_HELLO)
+            or len(hello.payload) < 23 or hello.payload[0] != 16 or not downloader or downloader == bytes(16)
+            or hello.payload[1:17] != downloader or int.from_bytes(hello.payload[21:23], "little") != READER_PORT):
+        raise ed2k_wire.Ed2kWireError("Shared reader did not preserve its login identity and translated port")
+    stream.sendall(encode_hello_answer(
+        user_hash=target.user_hash, client_id=int.from_bytes(IPv4Address(target.host).packed, "little"),
+        tcp_port=target.port,
+    ))
+    file_hash, _ = slots.fixture_identity(target.variant)
+    payload = bytes([target.variant]) + slots.PAYLOAD[1:]
+    part, = slots.first_grant(stream=stream, receive=receive, send=send, trace=[], file_hash=bytes.fromhex(file_hash),
+                              file_size=len(payload), file_name=target.name)
+    event = {"role": target.role, "hash": file_hash, "reader": SHARED_IP, "readerPort": READER_PORT,
+             "target": f"{target.host}:{target.port}", "privatePort": target.private_port}
+    record(dict(event, kind="sharedRequest"))
+    if target == OFF_EXIT:
+        # Keep this job live until the controller observes the rejected attempt
+        # and checks for a repeat. A quick completion would hide a retry loop.
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Off-exit block was never released")
+            time.sleep(0.1)
+    stream.sendall(part.sending_part(0, payload))
+    record(dict(event, kind="sharedBlock", sentBytes=len(payload)))
+
+
+class SharedTransfer:
+    """Correlate one link admission with the expected listener and delivered bytes."""
+
+    def __init__(self, target: SharedSource, request, events, digest, report):
+        from . import native_slot_recycle as slots
+
+        self.target, self.request, self.events, self.digest = target, request, events, digest
+        self.size = len(slots.PAYLOAD)
+        self.file_hash, self.sha256 = slots.fixture_identity(target.variant)
+        # The second job already has its independent alternative when the first
+        # endpoint fails. Never add another source or restart a waiting job.
+        hints = f"{HAIRPIN.hint},{target.hint}" if target == OFF_EXIT else target.hint
+        link = f"ed2k://|file|{target.name}|{self.size}|{self.file_hash}|/|sources,{hints}|/"
+        job = request("/downloads", {"source": {"type": "ed2k-link", "link": link}, "intent": "started"})
+        self.job = job["id"]
+        if not (isinstance(self.job, str) and self.job.isascii() and self.job.isdecimal()
+                and len(self.job) <= 19 and 0 < int(self.job) < 2**63):
+            raise RuntimeError("Expected a durable shared transfer job")
+        self.proof = report[target.role] = {"jobId": self.job, "fileHash": self.file_hash, "fileBytes": self.size}
+        self._validate(job)
+
+    def _validate(self, job):
+        if job["id"] != self.job or job["hash"].lower() != self.file_hash or job["sizeBytes"] != self.size:
+            raise RuntimeError("Shared transfer changed job identity")
+        self.proof["state"] = job["state"]
+
+    def observed(self, *, held: bool = False) -> bool:
+        """A held block and verified delivery require different, ordered wire evidence."""
+        job = self.request("/downloads/" + self.job)
+        self._validate(job)
+        target = self.target
+        rows = self.events()
+        if any(row["kind"] == "sharedError" for row in rows):
+            raise RuntimeError("Unexpected shared listener activity or server disconnect")
+        legs = [row for row in rows if row.get("role") == target.role]
+        self.proof["wire"] = legs
+        kinds = [row["kind"] for row in legs]
+        if kinds != ["sharedRequest", "sharedBlock"][:len(legs)] or any(
+            row["hash"] != self.file_hash or row["reader"] != SHARED_IP or row["readerPort"] != READER_PORT
+            or row["target"] != f"{target.host}:{target.port}" or row["privatePort"] != target.private_port
+            for row in legs
+        ):
+            raise RuntimeError("Unexpected request order or translated endpoint")
+        if held:
+            if len(legs) > 1 or job["state"] == "completed" or job["payloadVerified"] is not False:
+                raise RuntimeError("Off-exit data reached the job before release")
+            return len(legs) == 1
+        if len(legs) != 2 or job["state"] != "completed":
+            return False
+        delivery = job.get("delivery") or {}
+        if (legs[1]["sentBytes"] != self.size or job["payloadVerified"] is not True
+                or delivery.get("state") != "delivered" or delivery.get("path") != "/data/incoming/" + target.name):
+            raise RuntimeError("Missing verified shared transfer delivery")
+        actual = self.digest(delivery["path"])
+        if actual != self.sha256:
+            raise RuntimeError("Shared transfer delivered different bytes")
+        self.proof["deliveredSha256"] = actual
+        return True
 
 
 def _bootstrap_reply(sender: LocalKadPeer, witnesses: list[LocalKadPeer]) -> bytes:
@@ -182,8 +333,13 @@ def _translated_gateway(address: str) -> NatPmpGateway:
     return NatPmpGateway(public_ip, ports, lease_seconds=30)
 
 
-def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, translated: bool = False) -> None:
+def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, translated: bool = False,
+          shared_ipv4: bool = False, shared_kad_index: bool = False) -> None:
     """Record authenticated fixture logins and finite grants for each tunnel IP."""
+    if shared_ipv4 and (not translated or external):
+        raise ValueError("Shared IPv4 requires the controlled NAT-PMP gateway")
+    if shared_kad_index and (shared_ipv4 or not translated or external):
+        raise ValueError("The Kad index requires its own controlled NAT-PMP gateway")
     clients = {f"10.77.0.{suffix}" for suffix in range(240, 244)}
     ports = {(TCP_MAPPING, 20019): 20019, (UDP_MAPPING, 20020): 20020}
     gateways = {
@@ -191,6 +347,7 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
         for client in clients
     }
     lock = Lock()
+    downloader = None
 
     def record(event: dict) -> None:
         with lock, evidence.open("a", encoding="ascii") as stream:
@@ -198,6 +355,7 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
 
     class Login(socketserver.StreamRequestHandler):
         def handle(self) -> None:
+            nonlocal downloader
             source = self.client_address[0]
             if source not in clients:
                 return
@@ -211,7 +369,8 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
             payload = self.rfile.read(length)
             if len(payload) != length or payload[0] != ed2k_wire.OP_LOGINREQUEST:
                 return
-            port = ed2k_wire.decode_login_request(payload[1:])["tcp_port"]
+            login = ed2k_wire.decode_login_request(payload[1:])
+            port = login["tcp_port"]
             target = GATEWAY_TARGETS[source] if translated else (source, port)
             if external or translated:
                 # Only probe explicitly assigned fixture endpoints, never a caller-selected destination.
@@ -225,14 +384,29 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
                 witness = observe_endpoint_ping(address, *target)
                 record({"source": source, "kind": "inboundPong", "port": port, "witness": witness})
             high_id = int.from_bytes(IPv4Address(target[0]).packed, "little")
+            if shared_ipv4:
+                with lock:
+                    first = downloader is None and source == SHARED_READER
+                    if first:
+                        downloader = bytes.fromhex(login["user_hash"])
+                if not first:
+                    record({"kind": "sharedError", "reason": "Unexpected server login"})
+                    return
             self.wfile.write(ed2k_wire.encode_frame(ed2k_wire.OP_IDCHANGE, struct.pack("<II", high_id, 0)))
             record({"source": source, "kind": "ed2kLogin", "port": port})
-            while not stop.exists():
-                try:
-                    if not self.request.recv(4096):
-                        return
-                except TimeoutError:
-                    continue
+            try:
+                if shared_ipv4:
+                    self.request.settimeout(120)
+                    return _empty_source_replies(self.rfile, self.wfile)
+                while not stop.exists():
+                    try:
+                        if not self.request.recv(4096):
+                            return
+                    except TimeoutError:
+                        continue
+            finally:
+                if shared_ipv4 and not stop.exists():
+                    record({"kind": "sharedError", "reason": "Reader lost the original server session"})
 
     class Gateway(socketserver.BaseRequestHandler):
         def handle(self) -> None:
@@ -273,9 +447,16 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
     class Ed2kFixture(socketserver.ThreadingTCPServer):
         daemon_threads = True
 
-    # Two sockets, one controlled file and one downloader. Keep the user hash in memory only.
+    # Keep the reader's user hash in memory only.
     remaining = dict(TRANSFER_HOSTS)
-    downloader = None
+
+    class SharedFile(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            target = shared_listeners[self.server.server_address]
+            try:
+                _serve_shared(self.request, target, downloader, record, evidence.with_name("release-off-exit"))
+            except (OSError, ed2k_wire.Ed2kWireError, ValueError) as error:
+                record({"kind": "sharedError", "role": target.role, "reason": str(error)[:120]})
 
     class Source(socketserver.StreamRequestHandler):
         def handle(self) -> None:
@@ -330,8 +511,8 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
             self.wfile.write(payload)
             record({"source": self.client_address[0], "kind": "nodesDownload"})
 
-    with (ExitStack() as kad,
-          Ed2kFixture((address, 4661), Login) as ed2k,
+    with (ExitStack() as kad, ExitStack() as shared,
+          (nullcontext() if shared_kad_index else Ed2kFixture((address, 4661), Login)) as ed2k,
           socketserver.UDPServer((address, SERVICE_PORT), Gateway) as nat,
           socketserver.UDPServer((address, 53), Dns) as dns,
           ThreadingHTTPServer((address, NODES_PORT), Nodes) as nodes,
@@ -345,9 +526,17 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
         for peer in witnesses:
             peer.start()
         write_nodes_dat(evidence.with_name("nodes.dat"), peers)
-        servers = (ed2k, nat, dns, nodes)
+        servers = (nat, dns, nodes) if shared_kad_index else (ed2k, nat, dns, nodes)
+        index_phases = []
+        if shared_kad_index:
+            from .gluetun_kad_index import PHASES, run_phase
+
+            index_phases = list(PHASES)
         if external:
             servers += (payload,)
+        if shared_ipv4:
+            shared_listeners = {(SHARED_WITNESS, source.private_port): source for source in SHARED_SOURCES}
+            servers += tuple(shared.enter_context(Ed2kFixture(endpoint, SharedFile)) for endpoint in shared_listeners)
         threads = [Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}) for server in servers]
         for thread in threads:
             thread.start()
@@ -355,6 +544,8 @@ def serve(address: str, evidence: Path, stop: Path, *, external: bool = False, t
             record({"kind": "ready"})
             kad_running = True
             while not stop.exists():
+                if index_phases and evidence.with_name("index-" + index_phases[0]).exists():
+                    run_phase(index_phases.pop(0), (SHARED_IP, READER_PORT), record)
                 if kad_running and evidence.with_name("stop-kad").exists():
                     kad.close()
                     kad_running = False
@@ -375,8 +566,12 @@ def main() -> None:
     owner = parser.add_mutually_exclusive_group()
     owner.add_argument("--external", action="store_true")
     owner.add_argument("--translated", action="store_true")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--shared-ipv4", action="store_true")
+    control.add_argument("--shared-kad-index", action="store_true")
     args = parser.parse_args()
-    serve(args.address, args.evidence, args.stop, external=args.external, translated=args.translated)
+    serve(args.address, args.evidence, args.stop, external=args.external, translated=args.translated,
+          shared_ipv4=args.shared_ipv4, shared_kad_index=args.shared_kad_index)
 
 
 if __name__ == "__main__":

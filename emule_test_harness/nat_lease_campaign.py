@@ -1,7 +1,8 @@
-"""Qualify owned NAT-PMP leases and external port assignments on a registered Rust daemon."""
+"""Qualify owned PCP/NAT-PMP leases and external port assignments on a registered Rust daemon."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import select
@@ -13,13 +14,15 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import ed2k_wire, rust_client
+from .ed2k_file_observer import Ed2kFilePeerObserver
 from .external_port_lease import GluetunControl, observed_external_port, write_assignment
 from .live_profiles import deterministic_user_hash
 from .nat_live_matrix import PCP_BACKEND
+from .nat_pmp_gateway import NAT_PMP, PCP_V2, SERVICE_PORT, TCP_MAPPING, UDP_MAPPING, NatPmpGateway
 from .native_kad_admission import observe_loopback_ping
-from .nat_pmp_gateway import SERVICE_PORT, TCP_MAPPING, UDP_MAPPING, NatPmpGateway
-from .paths import get_workspace_output_root
 from .native_server_login import send_assignment
+from .paths import get_workspace_output_root
+from .rust_local_ed2k import publish_shared_tree
 from .rust_metadata import initialize_local_discovery, seed_local_user_hash
 from .rust_upload_soak import free_lan_port, free_lan_port_with_udp_offset, free_lan_udp_port
 from .vm_guest_profiles import http_json, wait_until
@@ -29,6 +32,7 @@ LOOPBACK = "127.0.0.1"
 # distinct from the daemon so replies cannot land on the router itself.
 GATEWAY = "127.0.0.2"
 EXTERNAL_ADDRESS = "203.0.113.9"
+RESTART_LEASE_SECONDS = {"tcp": 48, "udp": 12}
 
 
 def peer_advertisement(tcp_port: int, peer_hash: bytes) -> tuple[int, int]:
@@ -71,7 +75,178 @@ def lease_ports(layout: str, used: set[int]) -> tuple[tuple[int, int], tuple[int
     return (tcp, udp), (tcp + 20_000, udp + (21_000 if layout == "shared-translated" else 20_000))
 
 
-def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
+def _write_lease_profile(profile, rust_repo, *, rest_port, api_key, server_port, local):
+    """Keep both native listeners active with only the selected loopback server and gateway."""
+    rust_client.write_rust_profile(
+        profile, rust_repo=rust_repo, rest_addr=LOOPBACK, rest_port=rest_port, api_key=api_key,
+        server_endpoint=f"{LOOPBACK}:{server_port}", replace_servers=True, kad_bootstrap_nodes=[],
+        settings={
+            "network.ed2kEnabled": True,
+            "network.kadEnabled": True,
+            # WHY: initialized empty discovery lists alone do not suppress public address probes.
+            "network.publicStun": False,
+            "network.autoSeedDiscovery": False,
+            "network.servers.autoReconnect": False,
+            "network.p2p.bindIp": LOOPBACK,
+            "network.p2p.tcpPort": local[0],
+            "network.p2p.udpPort": local[1],
+            "network.nat.enabled": True,
+            "network.nat.requireInitialMapping": True,
+            "network.nat.backendOrder": [PCP_BACKEND],
+            "network.nat.pcpServerIp": GATEWAY,
+            "security.obfuscationEnabled": False,
+            "security.vpnGuard.mode": "off",
+            "sharing.scanOnStartup": False,
+        },
+    )
+    initialize_local_discovery(rust_repo, profile / rust_client.RUST_PROFILE_METADATA_FILE)
+
+
+def check_publication(nat: dict, network: dict, protocol: str, local: tuple[int, int],
+                      expected: tuple[int, int]) -> None:
+    """Require exact, independent listener, grant and advertisement tuples after a refresh."""
+    router = nat["gateway"]
+    # A failed MAP can prove the old epoch ended without confirming a new external address.
+    external_ip = None if expected == local else EXTERNAL_ADDRESS
+    observations = [] if external_ip is None else [external_ip]
+    if (nat["backend"] != PCP_BACKEND or nat["protocol"] != protocol or nat["pcpServerIp"] != GATEWAY
+            or not router or router["gatewayIp"] != GATEWAY or router["localIp"] != LOOPBACK
+            or router["externalIp"] != external_ip or nat["observedExternalAddresses"] != observations):
+        raise AssertionError("The selected gateway, route or negotiated protocol changed")
+    rows = nat["mappings"]
+    endpoints = network["diagnostics"]["endpoints"]
+    roles = (("ed2k_tcp", "tcp", "ed2k_peer_tcp"), ("kad_udp", "udp", "kad_udp"))
+    if len(rows) != sum(a != b for a, b in zip(local, expected, strict=True)) or len(endpoints) != 2:
+        raise AssertionError("Unexpected or missing grant or listener")
+    for (name, transport, role), internal, port in zip(roles, local, expected, strict=True):
+        listener = f"{LOOPBACK}:{internal}"
+        matches = [endpoint for endpoint in endpoints if endpoint["role"] == role]
+        if (len(matches) != 1 or matches[0]["localAddress"] != listener or matches[0]["advertisedPort"] != port):
+            raise AssertionError(f"Expected {role} on {listener} advertising {port}")
+        grant = matches[0]["gatewayGrant"]
+        mappings = [row for row in rows if row["name"] == name]
+        if internal == port:
+            if grant is not None or mappings:
+                raise AssertionError(f"Stale {transport} grant after withdrawal")
+            continue
+        external = f"{EXTERNAL_ADDRESS}:{port}"
+        if (len(mappings) != 1 or mappings[0]["protocol"] != transport or mappings[0]["localAddr"] != listener
+                or mappings[0]["externalAddr"] != external or not grant or grant["externalAddress"] != external
+                or any(item["backend"] != PCP_BACKEND or item["leaseKind"] != "finite"
+                       or type(item["leaseExpiresInSecs"]) is not int
+                       or not 0 <= item["leaseExpiresInSecs"] <= RESTART_LEASE_SECONDS[transport]
+                       for item in (mappings[0], grant))):
+            raise AssertionError(f"Expected only the current {transport} grant for {listener} at {external}")
+
+
+def _exercise_restart(gateway, local, mapped, api, result, *, directory, base, api_key, unrelated):
+    """Contrast ordinary expiry with an epoch reset while an upload remains connected."""
+    tcp, udp = local
+    tcp_key, udp_key = (TCP_MAPPING, tcp), (UDP_MAPPING, udp)
+    result["restartWitnesses"] = []
+    binding = api("/network")["binding"]
+    peer_hash = secrets.token_bytes(16)
+
+    def witness(phase, expected, *, refresh=True):
+        nat = api("/nat/operations/refresh", body={}) if refresh else api("/nat")
+        network = api("/network")
+        active, events = gateway.snapshot()
+        record = {"phase": phase, "gatewayOperationCount": len(events), "gateway": nat["gateway"],
+                  "protocol": nat["protocol"], "lastError": nat["lastError"], "mappings": nat["mappings"],
+                  "endpoints": network["diagnostics"]["endpoints"]}
+        result["restartWitnesses"].append(record)
+        if network["binding"] != binding:
+            raise AssertionError("The selected interface changed during gateway qualification")
+        check_publication(nat, network, gateway.protocol, local, expected)
+        for key, port in zip((tcp_key, udp_key), expected, strict=True):
+            actual = active[key].external_port if key in active else key[1]
+            if actual != port:
+                raise AssertionError(f"{phase} disagrees with gateway assignment for {key}")
+        record["helloPorts"] = peer_advertisement(tcp, peer_hash)
+        if record["helloPorts"] != expected:
+            raise AssertionError(f"{phase} HELLOANSWER advertised obsolete listener ports")
+        record["pongTo"] = observe_loopback_ping(udp)
+        return active
+
+    share = directory / "share"
+    share.mkdir()
+    file = share / "sample.bin"
+    block = 4096
+    payload = hashlib.shake_256(b"gateway restart").digest(3 * block)
+    file.write_bytes(payload)
+    shared = publish_shared_tree(base, api_key, root=share, file_name=file.name, timeout_seconds=15)
+    digest = shared["sharedFiles"]["matched"]["hash"]
+
+    initial = witness("confirmed", mapped)
+    before = len(gateway.snapshot()[1])
+    gateway.refuse_nonzero_requests(True, opcode=UDP_MAPPING)
+    retained = witness("refusedRenewal", mapped)
+    if retained[udp_key] != initial[udp_key] or retained[tcp_key].expires_at <= initial[tcp_key].expires_at:
+        raise AssertionError("Same-epoch refusal must preserve UDP expiry while TCP renews")
+    wait_until("short UDP grant expired", 20, lambda: udp_key not in gateway.snapshot()[0])
+    udp_events = [event.action for event in gateway.snapshot()[1][before:]
+                  if (event.opcode, event.internal_port) == udp_key]
+    if udp_events != ["refuse", "expire"]:
+        raise AssertionError(f"Expected a refused UDP renewal and natural expiry, observed {udp_events}")
+    witness("udpExpired", (mapped[0], udp), refresh=False)
+    gateway.refuse_nonzero_requests(False)
+
+    with Ed2kFilePeerObserver(LOOPBACK, tcp, tcp_port=5101, timeout_seconds=8) as peer:
+        if not peer.start_upload(digest):
+            raise AssertionError("Unable to start the loopback control upload")
+
+        def verify_block(index):
+            start = index * block
+            if peer.request_range(digest, start, start + block) != payload[start:start + block]:
+                raise AssertionError(f"Wrong control bytes on the original connection at {start}")
+            result["verifiedBytes"] = start + block
+
+        verify_block(0)
+        prior = witness("recovered", mapped)
+        deadline = min(prior[key].expires_at for key in (tcp_key, udp_key))
+        rotated = (mapped[0] - 1, mapped[1] - 1)
+        gateway.restart({tcp_key: rotated[0], udp_key: rotated[1]}, refuse=TCP_MAPPING)
+        for opcode, port in unrelated:
+            gateway.seed_unrelated(opcode, port, port + 1000)
+        # A failed TCP refresh carries the reset (NAT-PMP address reply or
+        # PCP MAP denial). Only the new UDP grant can survive reconciliation.
+        witness("withdrawn", local)
+        result["withdrawalBeforeExpirySeconds"] = deadline - time.monotonic()
+        if result["withdrawalBeforeExpirySeconds"] <= 0:
+            raise AssertionError("Prior grants expired before the epoch withdrawal could be proved")
+
+        def udp_recovered():
+            grants, _ = gateway.snapshot()
+            if udp_key not in grants or grants[udp_key].external_port != rotated[1]:
+                return False
+            # A fresh MAP and publication to listeners are separate events.
+            endpoints = api("/network")["diagnostics"]["endpoints"]
+            return any(row["role"] == "kad_udp" and row["advertisedPort"] == rotated[1] for row in endpoints)
+
+        wait_until("paced UDP acquisition after gateway reset", 12, udp_recovered)
+        witness("restarted", (tcp, rotated[1]), refresh=False)
+        events = gateway.snapshot()[1]
+        restart = next(i for i, event in enumerate(events) if event.action == "restart")
+        trigger = events[restart + 1]
+        expected = ("refuse", TCP_MAPPING) if gateway.protocol == PCP_V2 else ("address", 0)
+        if ((trigger.action, trigger.opcode) != expected or trigger.epoch >= events[restart - 1].epoch
+                or not any(event.opcode == UDP_MAPPING and event.action == "grant"
+                           and event.external_port == rotated[1] for event in events[restart + 1:])):
+            raise AssertionError("Missing gateway epoch rollback or fresh UDP grant")
+        grant = next(event for event in events[restart + 1:]
+                     if event.opcode == UDP_MAPPING and event.action == "grant")
+        result["udpRecreationDelaySeconds"] = grant.elapsed_seconds - trigger.elapsed_seconds
+        if result["udpRecreationDelaySeconds"] < (4 if gateway.protocol == PCP_V2 else 0.25):
+            raise AssertionError("Sibling recreation raced the gateway restart")
+        verify_block(1)
+        gateway.refuse_nonzero_requests(False)
+        witness("replaced", rotated)
+        verify_block(2)
+        result.update(rotatedGatewayPorts=rotated, fileHash=digest, sha256=hashlib.sha256(payload).hexdigest())
+    return rotated
+
+
+def qualify(rust_repo: Path, *, layout: str = "separate", restart_protocol: str | None = None) -> Path:
     """Check gateway state, REST diagnostics, and the peer advertisement across a lease lifecycle."""
     output = get_workspace_output_root()
     runtime = rust_client.verified_runtime_stage(rust_repo, output)
@@ -94,7 +269,11 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
     unrelated = {(TCP_MAPPING, 41000), (UDP_MAPPING, 41001)}
     # Leave enough time after a half-life renewal to observe an unexpired
     # UDP grant in both REST and an independent peer session.
-    gateway = NatPmpGateway(EXTERNAL_ADDRESS, translations, lease_seconds=12)
+    gateway = NatPmpGateway(
+        EXTERNAL_ADDRESS, translations, lease_seconds=RESTART_LEASE_SECONDS["tcp"] if restart_protocol else 12,
+        udp_lease_seconds=RESTART_LEASE_SECONDS["udp"] if restart_protocol else None,
+        protocol=restart_protocol or NAT_PMP, initial_epoch=900 if restart_protocol else 0,
+    )
     for opcode, port in unrelated:
         gateway.seed_unrelated(opcode, port, port + 1000)
 
@@ -133,26 +312,8 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
             server = resources.enter_context(socket.create_server((LOOPBACK, server_port)))
             status = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             status.bind((LOOPBACK, server_port + 4))
-            rust_client.write_rust_profile(
-                profile, rust_repo=rust_repo, rest_addr=LOOPBACK, rest_port=rest_port, api_key=api_key,
-                server_endpoint=f"{LOOPBACK}:{server.getsockname()[1]}", replace_servers=True,
-                settings={
-                    "network.ed2kEnabled": True,
-                    "network.kadEnabled": True,
-                    "network.servers.autoReconnect": False,
-                    "network.p2p.bindIp": LOOPBACK,
-                    "network.p2p.tcpPort": tcp_port,
-                    "network.p2p.udpPort": udp_port,
-                    "network.nat.enabled": True,
-                    "network.nat.requireInitialMapping": True,
-                    "network.nat.backendOrder": [PCP_BACKEND],
-                    "network.nat.pcpServerIp": GATEWAY,
-                    "security.obfuscationEnabled": False,
-                    "security.vpnGuard.mode": "off",
-                    "sharing.scanOnStartup": False,
-                },
-            )
-            initialize_local_discovery(rust_repo, profile / rust_client.RUST_PROFILE_METADATA_FILE)
+            _write_lease_profile(profile, rust_repo, rest_port=rest_port, api_key=api_key,
+                                 server_port=server.getsockname()[1], local=local)
             seed_local_user_hash(profile / rust_client.RUST_PROFILE_METADATA_FILE, user_hash)
             process = rust_client.spawn_rust_daemon(Path(runtime["executable"]), profile, output_handle=daemon_log)
             resources.callback(rust_client.stop_process_tree, process)
@@ -174,6 +335,32 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
             if any(initial.get(key) is None or initial[key].external_port != port for key, port in translations.items()):
                 raise AssertionError("Gateway did not record both translated initial grants")
             expect_peer("initialHelloPorts", mapped)
+
+            def finish():
+                api("/app/shutdown", body={"confirmShutdown": True})
+                if process.wait(timeout=20) != 0:
+                    raise RuntimeError("Rust daemon exited unsuccessfully")
+                active, events = gateway.snapshot()
+                deletes = [(event.opcode, event.internal_port) for event in events if event.action == "delete"]
+                if sorted(deletes) != sorted(translations) or set(active) != unrelated:
+                    raise AssertionError("Gateway cleanup did not delete only the two daemon-owned mappings")
+                result["passed"] = True
+
+            if restart_protocol:
+                result.update(restartProtocol=restart_protocol, gateway=GATEWAY, externalAddress=EXTERNAL_ADDRESS)
+                initial_server.close()
+                wait_until("idle server before gateway restart", 10, lambda: connected() is False)
+                rotated = _exercise_restart(
+                    gateway, local, mapped, api, result, directory=directory,
+                    base=f"http://{LOOPBACK}:{rest_port}", api_key=api_key, unrelated=unrelated,
+                )
+                require_quiet_server(server)
+                api("/servers/operations/connect", body={})
+                accept(rotated[0])
+                require_quiet_server(server)
+                finish()
+                return report
+
             initial_expiry = max(initial[key].expires_at for key in translations)
 
             def renewed():
@@ -305,16 +492,9 @@ def qualify(rust_repo: Path, *, layout: str = "separate") -> Path:
                 if not connected():
                     raise AssertionError("Gateway rotation bypassed active server refresh cooldown")
 
-            api("/app/shutdown", body={"confirmShutdown": True})
-            if process.wait(timeout=20) != 0:
-                raise RuntimeError("Rust daemon exited unsuccessfully")
-            active, events = gateway.snapshot()
-            deletes = [(event.opcode, event.internal_port) for event in events if event.action == "delete"]
-            if sorted(deletes) != sorted(translations) or set(active) != unrelated:
-                raise AssertionError("Gateway cleanup did not delete only the two daemon-owned mappings")
-        result["passed"] = True
+            finish()
     except Exception as error:
-        result["error"] = str(error)
+        result.update(passed=False, error=str(error))
         raise
     finally:
         active, events = gateway.snapshot()

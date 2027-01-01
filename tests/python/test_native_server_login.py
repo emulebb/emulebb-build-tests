@@ -1,4 +1,9 @@
+import socket
 import struct
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from select import select
 
 import pytest
 
@@ -35,6 +40,9 @@ class ScriptedStream:
     def getpeername(self):
         return ("127.0.0.1", 31000)
 
+    def getsockname(self):
+        return ("127.0.0.1", 4661)
+
     def sendall(self, data):
         self.sent.append(data)
 
@@ -68,6 +76,121 @@ class ScriptedListener:
 @pytest.fixture(autouse=True)
 def ready_listener(monkeypatch):
     monkeypatch.setattr(fixture, "select", lambda listeners, *_args: ([listeners[0]], [], []))
+
+
+def test_firewall_login_requires_the_selected_hash_port_and_loopback_socket():
+    stream = ScriptedStream(LOGIN)
+    session = fixture.firewall_login(stream, time.monotonic() + 1, user_hash=USER_HASH, port=4662)
+    assert session["loginFrameHex"] == LOGIN.hex() and session["loginPort"] == 4662
+    assigned = fixture.firewall_assignment(stream, client_id=73, flags=fixture.TCP_FIREWALL_RECHECK,
+                                          public_ip="203.0.113.9")
+    assert stream.sent == [bytes.fromhex(assigned)]
+    assert bytes.fromhex(assigned) == wire.encode_frame(
+        0x40, struct.pack("<III4B", 73, 0x00800000, 0, 203, 0, 113, 9),
+    )
+    for identity, port in [(SHARED_HASH, 4662), (USER_HASH, 4663)]:
+        with pytest.raises(wire.Ed2kWireError):
+            fixture.firewall_login(ScriptedStream(LOGIN), time.monotonic() + 1, user_hash=identity, port=port)
+    stream.getpeername = lambda: ("192.0.2.7", 31000)
+    with pytest.raises(ValueError, match="loopback"):
+        fixture.firewall_login(stream, time.monotonic() + 1, user_hash=USER_HASH, port=4662)
+
+
+@pytest.mark.parametrize("fault", ["none", "bound", "udp", "endian", "extra", "packed", "duplicate", "login", "eof"])
+def test_firewall_recheck_requires_one_exact_plain_mapped_tcp_port(fault):
+    port = 41001
+    expected = b"\xe3\x03\0\0\0\x27\x29\xa0"
+    payload = struct.pack(">H" if fault == "endian" else "<H", {"bound": 4662, "udp": 4672}.get(fault, port))
+    raw = wire.encode_frame(0x27, payload + (b"\0" if fault == "extra" else b""))
+    if fault == "packed":
+        raw = bytes([wire.PROTO_PACKED]) + wire.encode_frame(0x27, zlib.compress(payload))[1:]
+    raw = {"duplicate": raw * 2, "login": LOGIN, "eof": b""}.get(fault, raw)
+    stream = ScriptedStream(OFFER + raw)
+    session = {"recheckFrames": []}
+
+    def observe():
+        fixture.observe_firewall_frames(stream, time.monotonic() + 1, session, expected_port=port)
+        if fault == "duplicate":
+            fixture.observe_firewall_frames(stream, time.monotonic() + 1, session)
+
+    if fault == "none":
+        observe()
+        assert session["recheckFrames"] == [expected.hex()]
+    else:
+        with pytest.raises(wire.Ed2kWireError):
+            observe()
+
+
+@pytest.mark.parametrize("tail", [b"", wire.encode_frame(0x27, b"\x36\x12"), OFFER[:7]])
+def test_firewall_legacy_requires_clean_eof_without_extension(tail):
+    session = {"recheckFrames": []}
+    stream = ScriptedStream(OFFER + tail)
+    if tail:
+        with pytest.raises(wire.Ed2kWireError):
+            fixture.observe_firewall_frames(stream, time.monotonic() + 1, session, expect_eof=True)
+    else:
+        fixture.observe_firewall_frames(stream, time.monotonic() + 1, session, expect_eof=True)
+        assert session == {"closedByClient": True, "recheckFrames": []}
+
+
+def _callback_answer(tcp_port):
+    hello = wire.peer_hello_payload(USER_HASH, 73, tcp_port, ((wire.CT_EMULE_UDPPORTS, 4672 << 16),))
+    return hello[1:-6] + socket.inet_aton("127.0.0.1") + struct.pack("<H", 4661)
+
+
+@pytest.mark.parametrize("offset", [0, 16, 20, 22, -6, -1])
+def test_firewall_callback_cannot_borrow_a_different_login_or_port(offset):
+    answer = bytearray(_callback_answer(41001))
+    answer[offset] ^= 1
+    frame = wire.Ed2kFrame(wire.PROTO_EDONKEY, wire.OP_HELLOANSWER, bytes(answer))
+    with pytest.raises(wire.Ed2kWireError):
+        fixture.verify_callback_identity([frame.evidence("recv")], user_hash=USER_HASH, client_id=73,
+                                         tcp_port=41001, server=("127.0.0.1", 4661))
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_firewall_callback_and_verified_file_are_distinct_evidence(monkeypatch, corrupt):
+    monkeypatch.setattr(fixture, "select", select)
+    session = {"serverEndpoint": ("127.0.0.1", 4661)}
+    payload = b"sample bytes"
+    with (socket.create_server(("127.0.0.1", 0)) as target,
+          socket.create_server(("127.0.0.1", 0)) as mapped, ThreadPoolExecutor(max_workers=1) as pool):
+        target.settimeout(3)
+
+        def daemon():
+            peer, _ = target.accept()
+            with peer:
+                def answer(opcode, response, body):
+                    _, request = fixture.receive_frame(peer, time.monotonic() + 3)
+                    assert request.opcode == opcode
+                    peer.sendall(wire.encode_frame(response, body))
+
+                answer(wire.OP_HELLO, wire.OP_HELLOANSWER, _callback_answer(mapped.getsockname()[1]))
+                answer(wire.OP_REQUESTFILENAME, wire.OP_REQFILENAMEANSWER, SHARED_HASH + b"\x01\0a")
+                answer(0x54, 0x55, b"")
+                data = bytes(len(payload)) if corrupt else payload
+                answer(wire.OP_REQUESTPARTS, wire.OP_SENDINGPART, SHARED_HASH + struct.pack("<II", 0, len(data)) + data)
+
+        def promote():
+            assert session["callback"]["clientId"] == 73 and "transfer" not in session
+            session["promoted"] = True
+
+        def exercise():
+            fixture.observe_translated_callback(
+                mapped, bound_port=target.getsockname()[1], user_hash=USER_HASH, client_id=73, session=session,
+                file_hash=SHARED_HASH.hex(), payload=payload, promote=promote, timeout_seconds=5,
+            )
+
+        worker = pool.submit(daemon)
+        if corrupt:
+            with pytest.raises(wire.Ed2kWireError, match="file bytes"):
+                exercise()
+            assert "transfer" not in session
+        else:
+            exercise()
+            assert session["transfer"]["verifiedBytes"] == len(payload)
+        worker.result(timeout=3)
+        assert session["promoted"] and session["callback"]["advertisedTcpPort"] == mapped.getsockname()[1]
 
 
 def observe(identity, listeners, *, user_hash=USER_HASH, follow_native_order=False):

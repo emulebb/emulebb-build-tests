@@ -44,6 +44,10 @@ def test_translation_is_scoped_to_exclusive_compose_fixture(monkeypatch, wrong_o
     if wrong_owner:
         with pytest.raises(RuntimeError, match="gateway ownership"):
             fixture.configure_translations("private", project)
+        with pytest.raises(RuntimeError, match="gateway ownership"):
+            fixture.configure_shared_exit("private", project)
+        with pytest.raises(RuntimeError, match="gateway ownership"):
+            fixture.configure_kad_index("private", project)
         assert not calls
         return
     fixture.configure_translations("private", project)
@@ -55,6 +59,216 @@ def test_translation_is_scoped_to_exclusive_compose_fixture(monkeypatch, wrong_o
             assert ("exec", "private", "iptables", "-t", "nat", "-A", "OUTPUT", "-o", "tun0",
                     "-s", fixture.VPN_IP, "-d", public, "-p", transport, "--dport", str(port),
                     "-j", "DNAT", "--to-destination", f"{client}:45678") in calls
+    calls.clear()
+    fixture.configure_shared_exit("private", project)
+    assert all(c[:2] == ("exec", "private") for c in calls)
+    incoming = ("-i", "tun0", "-s", fixture.SHARED_READER, "-p", "tcp")
+    prefix = ("exec", "private", "iptables", "-t", "nat", "-A")
+    for source in fixture.SHARED_SOURCES:
+        assert (*prefix, "PREROUTING", *incoming, "-d", source.host, "--dport", str(source.port), "-j", "DNAT",
+                "--to-destination", f"{fixture.SHARED_WITNESS}:{source.private_port}") in calls
+        assert (*prefix, "INPUT", *incoming, "-d", fixture.SHARED_WITNESS, "--dport", str(source.private_port),
+                "-j", "SNAT", "--to-source", fixture.SHARED_IP) in calls
+    assert calls[-1][3:] == ("-I", "INPUT", *incoming, "-d", fixture.SHARED_WITNESS, "--syn",
+                             "-j", fixture.SHARED_CHAIN)
+    calls.clear()
+    fixture.configure_kad_index("private", project)
+    from emule_test_harness.gluetun_kad_index import PUBLISHER, READER
+
+    assert all(c[:2] == ("exec", "private") for c in calls)
+    assert [call for call in calls if "DNAT" in call] == [
+        (*prefix, "OUTPUT", "-o", "tun0", "-s", alias, "-d", fixture.SHARED_IP, "-p", "udp",
+         "--dport", str(fixture.READER_PORT), "-j", "DNAT",
+         "--to-destination", f"{fixture.SHARED_READER}:{fixture.GATEWAY_LOCAL_PORT}")
+        for alias in (PUBLISHER, READER)
+    ]
+    assert not any("SNAT" in call for call in calls)
+    for host, chain in ((PUBLISHER, "OUTPUT"), (fixture.SHARED_READER, "INPUT")):
+        assert ("exec", "private", "iptables", "-I", chain, "-s", host, "-d", PUBLISHER,
+                "-p", "tcp", "--syn", "-j", fixture.INDEX_CHAIN) in calls
+
+
+def test_only_shared_mode_routes_the_two_public_addresses_over_the_private_tunnel(tmp_path):
+    module = load_module("smoke-rust-gluetun-controlled")
+    for name in ("client.pem", "client.key"):
+        (tmp_path / name).write_text("fixture", encoding="ascii")
+    config = tmp_path / "custom.conf"
+    module.configure_client(tmp_path, "10.1.0.3")
+    assert "route " not in config.read_text(encoding="ascii")
+    module.configure_client(tmp_path, "10.1.0.3", shared_ipv4=True)
+    routes = [line for line in config.read_text(encoding="ascii").splitlines() if line.startswith("route ")]
+    assert routes == ["route 198.51.100.7 255.255.255.255 10.77.0.1", "route 203.0.113.20 255.255.255.255 10.77.0.1"]
+    module.configure_client(tmp_path, "10.1.0.3", shared_kad_index=True)
+    routes = [line for line in config.read_text(encoding="ascii").splitlines() if line.startswith("route ")]
+    assert routes == ["route 203.0.113.20 255.255.255.255 10.77.0.1", "route 192.0.2.20 255.255.255.255 10.77.0.1"]
+
+
+@pytest.mark.parametrize("hairpin,back", [(1, 0), (0, 0), (2, 0), (1, 1)])
+def test_kad_gateway_counts_only_the_hairpin_probe(monkeypatch, hairpin, back):
+    module = load_module("smoke-rust-gluetun-controlled")
+    rows = f"1 {hairpin} 60 REJECT tcp --\n2 {back} 0 REJECT tcp --\n"
+    monkeypatch.setattr(module, "docker", lambda *_: SimpleNamespace(stdout=rows))
+    if (hairpin, back) != (1, 0):
+        with pytest.raises(RuntimeError, match="dial-back"):
+            module.check_kad_gateway("private")
+    else:
+        module.check_kad_gateway("private")
+
+
+@pytest.mark.parametrize("captured,dropped", [(1, 0), (0, 0), (1, 1)])
+def test_kad_refusal_needs_an_inbound_packet_not_only_silence(monkeypatch, captured, dropped):
+    from emule_test_harness.gluetun_kad_index import CHURN, PUBLISHER
+
+    module = load_module("smoke-rust-gluetun-controlled")
+    calls = []
+
+    def docker(*args, check=True):
+        assert check is (args[0] != "rm")
+        calls.append(args)
+        return SimpleNamespace(stdout="false",
+                               stderr=f"listening on tun0\n{captured} packet captured\n{dropped} packets dropped by kernel")
+
+    monkeypatch.setattr(module, "docker", docker)
+    sensor = module.capture_refusal("client", "private", "pinned", ("--pull", "never"))
+    if captured != 1 or dropped:
+        with pytest.raises(RuntimeError, match="inbound Kad claim"), sensor:
+            pass
+    else:
+        with sensor:
+            pass
+    command = calls[0]
+    assert calls[-1] == ("rm", "--force", "private-index-refusal")
+    assert command[:3] == ("run", "--pull", "never") and "container:client" in command
+    assert command[-7:-1] == ("-Q", "in", "-i", "tun0", "-c", "1")
+    predicate = command[-1]
+    assert f"src host {PUBLISHER} and src port {CHURN.sender}" in predicate
+    assert f"dst host {module.SHARED_READER} and dst port {module.GATEWAY_LOCAL_PORT}" in predicate
+    datagram = CHURN.publication(False)
+    for offset in range(0, len(datagram), 2):
+        value = datagram[offset:offset + 2]
+        assert f"udp[{offset + 8}:{len(value)}] = 0x{value.hex()}" in predicate
+    assert calls[-1] == ("rm", "--force", "private-index-refusal")
+
+
+def test_kad_index_cannot_use_a_server_or_outdated_vpn_assignment():
+    module = load_module("smoke-rust-gluetun-controlled")
+    endpoints = [dict(role=role, localAddress=f"{module.SHARED_READER}:{module.GATEWAY_LOCAL_PORT}",
+                      advertisedPort=module.READER_PORT, gatewayGrant={
+                          "externalAddress": f"{module.SHARED_IP}:{module.READER_PORT}", "leaseKind": "finite",
+                      }) for role in ("ed2k_peer_tcp", "kad_udp")]
+    binding = dict(activeInterfaceIndex=18, activeConfiguredAddress=module.SHARED_READER,
+                   activeInterfaceId="tun0", resolveResult="resolved")
+    guard = dict(mode="block", enabled=True, startupBlocked=False)
+    status = dict(network=dict(binding=binding, vpnGuard=guard, diagnostics=dict(endpoints=endpoints)),
+                  stats=dict(ed2kConnected=False), kad=dict(connected=True, running=True))
+    assert module.index_ready(status, 18, [])
+    with pytest.raises(RuntimeError):
+        module.index_ready(status, 19, [])
+    with pytest.raises(RuntimeError):
+        module.index_ready(status, 18, [{"kind": "ed2kLogin"}])
+    endpoints[0]["advertisedPort"] = module.GATEWAY_LOCAL_PORT
+    assert not module.index_ready(status, 18, [])
+    guard["mode"] = "off"
+    with pytest.raises(RuntimeError):
+        module.index_ready(status, 18, [])
+
+
+def test_shared_counters_require_the_refusal_and_direct_address_trap(monkeypatch):
+    module = load_module("smoke-rust-gluetun-controlled")
+    rows = ["Chain EMULEBB_SHARED (1 references)", "num pkts bytes target prot opt in out source destination",
+            "1 1 60 REJECT tcp -- * *", "2 2 120 RETURN tcp -- * *",
+            "3 0 0 RETURN tcp -- * *", "4 0 0 REJECT tcp -- * *"]
+    monkeypatch.setattr(module, "docker", lambda *_: SimpleNamespace(stdout="\n".join(rows)))
+    assert module.shared_syn_counts("owned", refused=True) == [1, 2, 0, 0]
+    with pytest.raises(RuntimeError, match="counters"):
+        module.shared_syn_counts("owned", refused=False)
+    rows.pop()
+    with pytest.raises(RuntimeError, match="counters"):
+        module.shared_syn_counts("owned", refused=True)
+
+
+def test_shared_server_never_adds_discovered_sources():
+    from io import BytesIO
+    from emule_test_harness import gluetun_recovery_peer as peer
+
+    wire = peer.ed2k_wire
+    digest = b"1" * 16
+    request = wire.encode_source_request(digest, 32768)
+    stream = BytesIO(wire.encode_frame(wire.OP_GETSOURCES, request) + wire.encode_frame(wire.OP_GETSOURCES_OBFU, request))
+    replies = BytesIO()
+    peer._empty_source_replies(stream, replies)
+    assert replies.getvalue() == (wire.encode_frame(wire.OP_FOUNDSOURCES, digest + b"\0")
+                                  + wire.encode_frame(wire.OP_FOUNDSOURCES_OBFU, digest + b"\0"))
+    with pytest.raises(wire.Ed2kWireError):
+        peer._empty_source_replies(BytesIO(wire.encode_frame(wire.OP_GETSOURCES, b"short")), replies)
+
+
+@pytest.mark.parametrize("received,dropped", [(0, 0), (1, 0), (0, 1)])
+def test_shared_egress_sensor_must_account_for_pending_and_dropped_packets(monkeypatch, received, dropped):
+    module = load_module("smoke-rust-gluetun-controlled")
+    states = iter(("true", "false"))
+    log = (f"listening on eth0\n0 packets captured\n{received} packets received by filter\n"
+           f"{dropped} packets dropped by kernel\n")
+
+    def docker(command, *args, **kwargs):
+        if command == "run":
+            assert "src host 10.1.0.3 and src port 1194" in args[-1]
+            assert "dst host 10.1.0.3 and dst port 1194" in args[-1]
+        return SimpleNamespace(stdout=next(states) if command == "inspect" else "", stderr=log)
+
+    monkeypatch.setattr(module, "docker", docker)
+    sensor = module.capture_off_tunnel("client", "private", "10.1.0.3", 240, require_clean_sensor=True)
+    if received or dropped:
+        with pytest.raises(RuntimeError, match="missed packets"), sensor:
+            pass
+    else:
+        with sensor:
+            pass
+
+
+@pytest.mark.parametrize("fault", [None, "private", "identity", "internal-port", "range"])
+def test_shared_listener_requires_translated_request_and_full_range(monkeypatch, tmp_path, fault):
+    import struct
+    from emule_test_harness import gluetun_recovery_peer as peer, native_slot_recycle as slots
+
+    reader = b"r" * 16
+    wire = peer.ed2k_wire
+    release = tmp_path / "release"
+    for target in peer.SHARED_SOURCES:
+        events, packets = [], []
+        file_hash, digest = slots.fixture_identity(target.variant)
+        port = peer.GATEWAY_LOCAL_PORT if fault == "internal-port" else peer.READER_PORT
+        hello = b"\x10" + reader + struct.pack("<IH", 42, port)
+        frames = [wire.Ed2kFrame(wire.PROTO_EDONKEY, slots.OP_HELLO, hello)]
+        for code in (slots.OP_REQUESTFILENAME, slots.OP_SETREQFILEID, slots.OP_STARTUPLOADREQ):
+            frames.append(wire.Ed2kFrame(wire.PROTO_EDONKEY, code, bytes.fromhex(file_hash)))
+        end = len(slots.PAYLOAD) - (fault == "range")
+        request = bytes.fromhex(file_hash) + struct.pack("<6I", 0, 0, 0, end, 0, 0)
+        frames.append(wire.Ed2kFrame(wire.PROTO_EDONKEY, wire.OP_REQUESTPARTS, request))
+        monkeypatch.setattr(slots, "_receive", lambda *_: frames.pop(0))
+        sock = SimpleNamespace(
+            getpeername=lambda: (peer.SHARED_READER if fault == "private" else peer.SHARED_IP, 12345),
+            getsockname=lambda: (peer.SHARED_WITNESS, target.private_port),
+            sendall=lambda data: packets.append(wire.decode_frame_bytes(data)),
+        )
+        if fault:
+            with pytest.raises(wire.Ed2kWireError):
+                peer._serve_shared(sock, target, None if fault == "identity" else reader, events.append, release)
+            assert not events
+            return
+        if target == peer.OFF_EXIT:
+            def unlock(_):
+                assert [row["kind"] for row in events] == ["sharedRequest"]
+                assert all(packet.opcode != wire.OP_SENDINGPART for packet in packets)
+                release.touch()
+
+            monkeypatch.setattr(peer.time, "sleep", unlock)
+        peer._serve_shared(sock, target, reader, events.append, release)
+        assert [row["kind"] for row in events] == ["sharedRequest", "sharedBlock"]
+        assert packets[0].payload[:16] == target.user_hash
+        assert int.from_bytes(packets[0].payload[20:22], "little") == target.port
+        assert packets[-1].opcode == wire.OP_SENDINGPART
+        assert hashlib.sha256(packets[-1].payload[24:]).hexdigest() == digest
 
 
 def test_gateway_requires_both_mappings_renewals_and_translated_witnesses():
@@ -105,6 +319,116 @@ def test_gateway_requires_both_mappings_renewals_and_translated_witnesses():
     rows.append(dict(kind="unexpectedPort", source=address))
     with pytest.raises(RuntimeError, match="internal port"):
         ready()
+
+
+@pytest.mark.parametrize("fault,reason", [
+    (None, None), ("no-hairpin", "TCP attempts"), ("retry", "TCP attempts"), ("private", "TCP attempts"),
+    ("wrong-peer", "translated endpoint"), ("early", "before release"), ("digest", "different bytes"),
+    ("proof", "verified shared"), ("ban", "banned"), ("session", "server disconnect"),
+    ("guard", "VPN binding"), ("tunnel", "VPN binding"), ("server", "VPN binding"),
+])
+def test_shared_exit_needs_each_route_and_bounded_failure(tmp_path, monkeypatch, fault, reason):
+    from emule_test_harness import gluetun_recovery_peer as peer, native_slot_recycle as slots
+
+    module = load_module("smoke-rust-gluetun-controlled")
+    binding = dict(activeInterfaceIndex=8, resolveResult="resolved")
+    guard = dict(mode="block", enabled=True, startupBlocked=False)
+    authority = dict(publicIp=peer.SHARED_IP, source="ed2k_server")
+    status = dict(network=dict(binding=binding, vpnGuard=guard, diagnostics=dict(egress=dict(ed2kServer=authority))),
+                  servers=dict(ed2kIdState="high", currentServer=dict(address=module.SERVER_NAME, port=4661)))
+    events = [dict(kind="ed2kLogin", source=peer.SHARED_READER, port=peer.READER_PORT)]
+    counts = [0, 0, 0, 0]
+    bans, posts, report = [], [], {}
+    now, blocked = 0, False
+    job, wire = {}, {}
+    release = tmp_path / "release-off-exit"
+
+    def request(path, body=None):
+        if path == "/status":
+            return status
+        if path == "/bans?limit=1":
+            return bans
+        if body:
+            target = peer.SHARED_SOURCES[len(posts)]
+            assert path == "/downloads" and body["intent"] == "started"
+            posts.append(body["source"]["link"])
+            assert posts[-1].endswith(f":128:{target.user_hash.hex()}|/")
+            assert peer.SHARED_WITNESS not in posts[-1]
+            if target == peer.OFF_EXIT:
+                assert blocked and posts[-1].endswith(f"|sources,{peer.HAIRPIN.hint},{target.hint}|/")
+                counts[0] += int(fault != "no-hairpin")
+            counts[len(posts) - 1] += 1
+            file_hash, _ = slots.fixture_identity(target.variant)
+            job.clear()
+            job.update(id=str(len(posts)), hash=file_hash, sizeBytes=len(slots.PAYLOAD),
+                       state="downloading", payloadVerified=False)
+            wire.update(role=target.role, hash=file_hash, reader=peer.SHARED_IP, readerPort=peer.READER_PORT,
+                        target=f"{target.host}:{target.port}", privatePort=target.private_port)
+            events.append(dict(wire, kind="sharedRequest"))
+            if target == peer.OFF_EXIT:
+                if fault == "wrong-peer":
+                    events[-1]["target"] = peer.HAIRPIN.hint
+                if fault == "session":
+                    events.append(dict(kind="sharedError"))
+                if fault == "ban":
+                    bans.append(dict(target=peer.SHARED_IP))
+                if fault == "guard":
+                    guard["mode"] = "off"
+                if fault == "tunnel":
+                    binding["activeInterfaceIndex"] += 1
+                if fault == "server":
+                    authority["publicIp"] = peer.OFF_EXIT.host
+            return job
+        assert path == "/downloads/" + job["id"]
+        target = peer.SHARED_SOURCES[len(posts) - 1]
+        if target != peer.OFF_EXIT or release.exists() or fault == "early":
+            events.append(dict(wire, kind="sharedBlock", sentBytes=len(slots.PAYLOAD)))
+            job.update(state="completed", payloadVerified=fault != "proof",
+                       delivery=dict(state="delivered", path="/data/incoming/" + target.name))
+        return job
+
+    def deny(*command):
+        nonlocal blocked
+        assert command[:6] == ("exec", "private", "iptables", "-R", module.SHARED_CHAIN, "1")
+        assert command[-3:] == ("REJECT", "--reject-with", "tcp-reset")
+        assert command[command.index("--ctorigdstport") + 1] == str(peer.GATEWAY_LOCAL_PORT)
+        blocked = True
+        counts[0] = 0
+
+    def elapsed(seconds):
+        nonlocal now
+        assert blocked and not release.exists()
+        now += seconds
+        counts[0] += int(fault == "retry")
+        counts[3] += int(fault == "private")
+
+    def digest(path):
+        target = peer.SHARED_SOURCES[len(posts) - 1]
+        assert path == "/data/incoming/" + target.name
+        return "0" * 64 if fault == "digest" else slots.fixture_identity(target.variant)[1]
+
+    def wait(probe, *_):
+        assert probe()
+
+    monkeypatch.setattr(module, "docker", deny)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now, sleep=elapsed))
+    monkeypatch.setattr(module, "require_private_gateway", lambda *_: None)
+    monkeypatch.setattr(module, "gateway_ready", lambda *_: True)
+    monkeypatch.setattr(module, "shared_syn_counts", lambda *_, **kw: list(counts))
+    monkeypatch.setattr(module, "wait_until", wait)
+    arguments = ("private", "owned", tmp_path, 8, request, lambda: list(events), digest, report)
+    if reason:
+        with pytest.raises(RuntimeError, match=reason):
+            module.exercise_shared_exit(*arguments)
+        return
+    module.exercise_shared_exit(*arguments)
+    proof = report["sharedIpv4"]
+    assert len(posts) == 3 and counts == [1, 1, 1, 0]
+    assert proof["noRepeatObservationSeconds"] >= 5
+    assert all(proof[target.role]["deliveredSha256"] for target in peer.SHARED_SOURCES)
+    assert peer.HAIRPIN.port == peer.GATEWAY_LOCAL_PORT != peer.READER_PORT
+    assert peer.HAIRPIN.host == peer.SIBLING.host == peer.SHARED_IP != peer.OFF_EXIT.host
+    assert peer.HAIRPIN.user_hash == peer.OFF_EXIT.user_hash != peer.SIBLING.user_hash
 
 
 def test_tunnel_bootstrap_refers_only_other_live_witnesses():
@@ -324,6 +648,7 @@ def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatc
     identity = {"configDigest": "sha256:" + "b" * 64, "manifestDigest": "sha256:" + "c" * 64}
     image = "local/emulebb-rust:0.1.2-debian"
     args = SimpleNamespace(local_lease=(archive, peer if fault != "peer" else "latest"), compat_prior_nightly=False,
+                           shared_ipv4=False, shared_kad_index=False,
                            preloaded_helpers=fault == "helper", expected_channel="stable" if fault == "hosted" else "development",
                            vpn_guard_mode="off" if fault == "mode" else "block", platform=platform, image=image,
                            test_image=image, release_version="0.1.2")
@@ -351,6 +676,38 @@ def test_local_lease_never_substitutes_for_release_evidence(tmp_path, monkeypatc
         args.local_nat_pmp = args.local_lease
         args.local_lease = None
         assert module.local_lease_identity(args)["schema"] == "emulebb.rust.local-gluetun-nat-pmp/1"
+        args.shared_ipv4 = True
+        commands.clear()
+        shared = module.local_lease_identity(args)
+        assert shared["schema"] == "emulebb.rust.local-gluetun-shared-ipv4/1"
+        assert shared["publicationEligible"] is False
+        assert module.prepare_helpers(args, shared) == (module.CAPTURE_IMAGE, ("--pull", "never", "--platform", platform))
+        assert all(call[:2] == ("image", "inspect") for call in commands)
+        args.shared_ipv4, args.shared_kad_index = False, True
+        index = module.local_lease_identity(args)
+        assert index["schema"] == "emulebb.rust.local-gluetun-shared-kad-index/1"
+        assert index["publicationEligible"] is False
+        assert module.prepare_helpers(args, index) == (module.CAPTURE_IMAGE, ("--pull", "never", "--platform", platform))
+        assert all(call[:2] == ("image", "inspect") for call in commands)
+
+
+@pytest.mark.parametrize("option", ["--shared-ipv4", "--shared-kad-index"])
+def test_shared_ipv4_requires_translated_local_gateway_before_start(monkeypatch, capsys, tmp_path, option):
+    module = load_module("smoke-rust-gluetun-controlled")
+    monkeypatch.setattr(sys, "argv", ["controlled", "--bundle", "bundle", "--image", "local", "--test-image", "local",
+                                     "--expected-source-sha", "a" * 40, "--platform", "linux/amd64",
+                                     "--release-version", "0.1.2", "--scratch-root", str(tmp_path),
+                                     "--report-path", str(tmp_path / "unused"),
+                                     option])
+    monkeypatch.setattr(module, "smoke", lambda *_: pytest.fail("Unexpected start"))
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2 and f"{option} requires --local-nat-pmp" in capsys.readouterr().err
+    sys.argv.extend(["--local-nat-pmp", "archive", "witness", "--shared-kad-index" if option == "--shared-ipv4"
+                     else "--shared-ipv4"])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2 and "not allowed" in capsys.readouterr().err
 
 
 def test_controlled_tunnel_identity_requires_one_ipv4(monkeypatch) -> None:
@@ -412,7 +769,8 @@ def test_controlled_helper_acquisition_distinguishes_validated_local_and_default
 
     monkeypatch.setattr(module, "docker", docker)
     monkeypatch.setattr(module.image_smoke, "_pull_nas_image", lambda *args: calls.append(("pull", *args)))
-    args = SimpleNamespace(platform="linux/arm64", preloaded_helpers=None if mode == "default" else [str(path), digest])
+    args = SimpleNamespace(platform="linux/arm64", shared_ipv4=False, shared_kad_index=False,
+                           preloaded_helpers=None if mode == "default" else [str(path), digest])
     if mode == "default":
         assert module.prepare_helpers(args, report) == (module.CAPTURE_IMAGE, ())
         assert calls == [("pull", local_helpers.GLUETUN, "linux/arm64"),
