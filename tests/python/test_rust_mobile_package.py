@@ -160,6 +160,62 @@ def test_routes_reject_unowned_requests(fault):
     assert routes.blocked
 
 
+def _settings_body(revision):
+    return {"expectedRevision": str(revision), "set": {"transfers": {"uploadLimitBytesPerSecond": 1}}}
+
+
+@pytest.mark.parametrize("fault", ["missing", "stale", "unrelated", "malformed", "boolean", "repeat", "nested"])
+def test_phone_settings_allows_one_exact_write_per_save(monkeypatch, fault):
+    routes = mobile._Routes(BASE, [])
+    expected = _settings_body(9)
+    url = BASE + "/api/v1/settings"
+    incoming = {"missing": None, "stale": _settings_body(8),
+                "unrelated": {**expected, "reset": ["network.autoConnect"]},
+                "boolean": {"expectedRevision": "9", "set": {"transfers": {"uploadLimitBytesPerSecond": True}}}}
+    wrong = _route("PATCH", url, incoming.get(fault, expected))
+    if fault == "malformed":
+        class Invalid:
+            method = "PATCH"
+            url = BASE + "/api/v1/settings"
+
+            @property
+            def post_data_json(self):
+                raise ValueError(KEY)
+
+        wrong.request = Invalid()
+
+    def submit(page, body, timeout):
+        assert body == expected
+        if fault == "nested":
+            routes.save_settings(page, body, timeout)
+        if fault == "repeat":
+            first = _route("PATCH", url, expected)
+            routes.intercept(first)
+            first.continue_.assert_called_once()
+        routes.intercept(wrong)
+        return {}
+
+    monkeypatch.setattr(mobile.webui, "_save_settings_form", submit)
+    with pytest.raises(RuntimeError) as failure:
+        routes.save_settings(Mock(), expected, 1)
+    assert KEY not in str(failure.value)
+    if fault != "nested":
+        wrong.abort.assert_called_once()
+    wrong.continue_.assert_not_called()
+    assert routes.edits == int(fault == "repeat") and routes.settings is None
+
+
+def test_phone_aborted_save_cannot_leave_a_write_armed(monkeypatch):
+    routes = mobile._Routes(BASE, [])
+    monkeypatch.setattr(mobile.webui, "_save_settings_form", Mock(side_effect=RuntimeError("cancelled")))
+    with pytest.raises(RuntimeError, match="cancelled"):
+        routes.save_settings(Mock(), _settings_body(9), 1)
+    late = _route("PATCH", BASE + "/api/v1/settings", _settings_body(9))
+    routes.intercept(late)
+    late.abort.assert_called_once()
+    assert routes.edits == 0 and routes.settings is None
+
+
 @pytest.mark.parametrize("fault", [None, "read-error", "not-restored"])
 def test_phone_administration_requires_protected_reads_and_reversible_settings(monkeypatch, fault):
     page = Mock()
@@ -175,14 +231,20 @@ def test_phone_administration_requires_protected_reads_and_reversible_settings(m
         assert predicate(response)
         yield SimpleNamespace(value=response)
 
-    def settings(_, *, navigate, verify_edits, **kwargs):
-        assert navigate is mobile._navigate and verify_edits
-        for _ in range(2):
-            patch = _route("PATCH", BASE + "/api/v1/settings")
-            routes.intercept(patch)
-            patch.continue_.assert_called_once()
+    def submit(_, body, timeout):
+        patch = _route("PATCH", BASE + "/api/v1/settings", body)
+        routes.intercept(patch)
+        patch.continue_.assert_called_once()
+        return {}
+
+    def settings(_, *, navigate, verify_edits, save, **kwargs):
+        assert navigate is mobile._navigate and verify_edits and routes.settings is None
+        for revision in (9, 10):
+            save(page, _settings_body(revision), 1)
+            assert routes.settings is None
         return {"ok": True, "writes": 2, "restored": fault != "not-restored"}
 
+    monkeypatch.setattr(mobile.webui, "_save_settings_form", submit)
     page.expect_response.side_effect = observe
     monkeypatch.setattr(mobile.webui, "_verify_settings_form", settings)
     with (pytest.raises(RuntimeError) if fault else nullcontext()):
@@ -194,7 +256,8 @@ def test_phone_administration_requires_protected_reads_and_reversible_settings(m
         page.get_by_role.assert_any_call("button", name="Friends", exact=True)
 
 
-@pytest.mark.parametrize("fault", [None, "receipt", "wrong-job", "key", "draft", "replay", "retained", "notice"])
+@pytest.mark.parametrize("fault", [None, "receipt", "wrong-job", "key", "draft", "replay", "retained", "notice",
+                                   "remove-error", "read-error", "post-read-error"])
 def test_interrupted_submit_uses_real_create_only_once_and_cleans_only_owned_job(monkeypatch, fault):
     links, digest = mobile._fixtures("webkit", 390)
     routes = mobile._Routes(BASE, links)
@@ -227,19 +290,33 @@ def test_interrupted_submit_uses_real_create_only_once_and_cleans_only_owned_job
         if fault == "replay":
             routes.intercept(_route("POST", receipt.url, routes.expected[0]))
 
+    progress = {}
+
+    def read(*_):
+        if progress.get("phase") == "cleanup" and (
+                (fault == "read-error" and not removed) or (fault == "post-read-error" and removed)):
+            raise RuntimeError("queue unavailable")
+        return queue
+
     def remove(base_url, key, download_id):
         assert (base_url, key, download_id) == (BASE, KEY, "11")
         removed.append(download_id)
+        if fault == "remove-error":
+            raise RuntimeError("delete failed")
         if fault != "retained":
             queue.clear()
 
     page.expect_response.side_effect = submit
     monkeypatch.setattr(mobile.webui, "submit_api_key", sign_in)
-    monkeypatch.setattr(mobile.webui, "_download_rows", lambda *_: queue)
+    monkeypatch.setattr(mobile.webui, "_download_rows", read)
     monkeypatch.setattr(mobile.webui, "remove_confirmed_download", remove)
     with (pytest.raises(RuntimeError) if fault else nullcontext()):
-        mobile._interruption(page, routes, KEY, links, digest, {})
-    assert removed == ([] if fault in {"receipt", "wrong-job"} else ["11"])
+        mobile._interruption(page, routes, KEY, links, digest, progress)
+    assert removed == ([] if fault in {"receipt", "wrong-job", "read-error"} else ["11"])
+    if fault in {"remove-error", "read-error", "post-read-error", "retained", "wrong-job"}:
+        assert progress["phase"] == "cleanup"
+    if fault == "notice":
+        assert progress["phase"] == "session-interruption"
     if not fault:
         assert not queue and not routes.blocked
         page.get_by_label.return_value.fill.assert_called_once_with("\n".join(links))

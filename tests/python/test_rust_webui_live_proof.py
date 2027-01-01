@@ -895,6 +895,42 @@ def test_native_settings_save_requires_one_confirmed_owned_write(fault):
     assert page.listener is None
 
 
+@pytest.mark.parametrize("mode", ["default", "custom"])
+@pytest.mark.parametrize("fault", [None, "saved", "live", "both", "mode", "boolean"])
+def test_settings_form_restores_the_original_upload_limit(monkeypatch, mode, fault):
+    from unittest.mock import Mock
+
+    def snapshot(revision, choice, value, effective):
+        return {"meta": {"settingsRevision": str(revision)}, "data": {
+            "saved": {"transfers": {"uploadLimitBytesPerSecond": {"mode": choice, "value": value}}},
+            "effective": {"transfers": {"uploadLimitBytesPerSecond": effective}}}}
+
+    original = 0 if mode == "default" else 2048
+    surface = {"fields": [{"key": "transfers.uploadLimitBytesPerSecond", "application": "live",
+                           "defaultValue": 0, "rule": {"kind": "integer", "step": 1024, "min": 0, "max": 8192}}]}
+    before = snapshot(7, mode, original, original)
+    changed = snapshot(8, "custom", original + 1024, original + 1024)
+    saved = False if fault == "boolean" else 1024 if fault in {"saved", "both"} else original
+    live = 1024 if fault in {"live", "both"} else original
+    restored = snapshot(9, ("custom" if mode == "default" else "default") if fault == "mode" else mode, saved, live)
+    save = Mock(side_effect=[changed, restored])
+    monkeypatch.setattr(rust_webui_live_proof, "_read_settings_form", Mock(return_value=(surface, before, {})))
+    monkeypatch.setattr(rust_webui_live_proof, "_wait_for_settings_form", Mock())
+    monkeypatch.setattr(rust_webui_live_proof, "_settings_editor", Mock())
+    monkeypatch.setattr(rust_webui_live_proof, "_save_settings_form", save)
+
+    def check():
+        return rust_webui_live_proof._verify_settings_form(
+            Mock(), base_url="http://127.0.0.1", api_key="test", timeout_seconds=1, verify_edits=True)
+
+    if fault:
+        with pytest.raises(RuntimeError, match="restore"):
+            check()
+    else:
+        assert check()["restored"] is True
+    assert [call.args[1]["expectedRevision"] for call in save.call_args_list] == ["7", "8"]
+
+
 @pytest.fixture
 def browser_network_settings(monkeypatch):
     snapshot = {"meta": {"settingsRevision": "17"}, "data": {

@@ -510,13 +510,25 @@ def _settings_editor(page, key: str):
         has=page.locator("code.setting-key").filter(has_text=re.compile("^" + re.escape(key) + "$")))
 
 
+def _matches_settings_request(request, expected: dict) -> bool:
+    """Check the exact JSON shape, keeping booleans distinct from integers."""
+    try:
+        body = request.post_data_json
+        return (isinstance(body, dict)
+                and json.dumps(body, sort_keys=True, allow_nan=False)
+                == json.dumps(expected, sort_keys=True, allow_nan=False))
+    except Exception:
+        # Browser callbacks must never include malformed request data in diagnostics.
+        return False
+
+
 def _save_settings_form(page, expected: dict, timeout_seconds: float) -> dict:
     """Submit once; an unconfirmed response never authorizes a compensating write."""
     writes = []
 
     def observe(request):
         if request.method == "PATCH" and urlparse(request.url).path == "/api/v1/settings":
-            writes.append(request.post_data_json)
+            writes.append(_matches_settings_request(request, expected))
 
     page.on("request", observe)
     try:
@@ -525,7 +537,7 @@ def _save_settings_form(page, expected: dict, timeout_seconds: float) -> dict:
                                   timeout=int(timeout_seconds * 1000)) as observed:
             page.get_by_role("button", name="Save", exact=True).click()
         response = observed.value
-        if response.status != 200 or writes != [expected]:
+        if response.status != 200 or writes != [True]:
             raise RuntimeError("Settings form did not confirm exactly one expected revisioned write")
         snapshot = response.json()
         revision = settings_patch(snapshot, reset=("transfers.uploadLimitBytesPerSecond",))["expectedRevision"]
@@ -638,7 +650,8 @@ def _verify_package_category_edits(page, *, base_url: str, api_key: str, root: P
 
 def _verify_settings_form(page, *, base_url: str, api_key: str,
                           timeout_seconds: float, verify_edits: bool,
-                          navigate: Callable = _click_primary_nav) -> dict:
+                          navigate: Callable = _click_primary_nav,
+                          save: Callable | None = None) -> dict:
     """Read all native fields; optional writes belong only to disposable package profiles."""
     surface, snapshot, result = _read_settings_form(
         page, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds, navigate=navigate)
@@ -646,11 +659,21 @@ def _verify_settings_form(page, *, base_url: str, api_key: str,
     if not verify_edits:
         return result
 
+    if save is None:
+        save = _save_settings_form
+
+    def live_limit(state: dict) -> int:
+        limit = state["data"]["effective"]["transfers"]["uploadLimitBytesPerSecond"]
+        if type(limit) is not int:
+            raise RuntimeError("Cannot verify or restore a non-integer live upload limit")
+        return limit
+
     key = "transfers.uploadLimitBytesPerSecond"
     field = next(item for item in surface["fields"] if item["key"] == key)
     original = _saved_setting(snapshot, key)
+    effective = live_limit(snapshot)
     rule = field["rule"]
-    if field["application"] != "live" or rule["kind"] != "integer":
+    if field["application"] != "live" or rule["kind"] != "integer" or type(original["value"]) is not int:
         raise RuntimeError("Disposable settings proof requires a live integer upload limit")
     step = rule["step"]
     value = original["value"]
@@ -661,24 +684,25 @@ def _verify_settings_form(page, *, base_url: str, api_key: str,
     editor = _settings_editor(page, key)
     editor.locator('input[aria-label^="Use default for "]').uncheck()
     editor.locator("input.form-control").fill(str(temporary))
-    changed = _save_settings_form(page, settings_patch(snapshot, set_values={
+    changed = save(page, settings_patch(snapshot, set_values={
         "transfers": {"uploadLimitBytesPerSecond": temporary}}), timeout_seconds)
     _wait_for_settings_form(page, surface, changed, timeout_seconds)
-    if _saved_setting(changed, key) != {"mode": "custom", "value": temporary}:
+    saved = _saved_setting(changed, key)
+    if type(saved["value"]) is not int or saved != {"mode": "custom", "value": temporary}:
         raise RuntimeError("Temporary upload limit was not saved")
-    if changed["data"]["effective"]["transfers"]["uploadLimitBytesPerSecond"] != temporary:
+    if live_limit(changed) != temporary:
         raise RuntimeError("Temporary live upload limit was not applied")
     restore = restore_settings_patch(changed, {key: original})
     if original["mode"] == "default":
         editor.locator('input[aria-label^="Use default for "]').check()
     else:
         editor.locator("input.form-control").fill(str(value))
-    restored = _save_settings_form(page, restore, timeout_seconds)
+    restored = save(page, restore, timeout_seconds)
     _wait_for_settings_form(page, surface, restored, timeout_seconds)
     leaf = _saved_setting(restored, key)
-    if leaf["mode"] != original["mode"] or (leaf["mode"] == "custom" and leaf["value"] != value):
+    if type(leaf["value"]) is not int or leaf != original:
         raise RuntimeError("Settings form did not restore the original saved mode/value")
-    if restored["data"]["effective"]["transfers"]["uploadLimitBytesPerSecond"] != leaf["value"]:
+    if live_limit(restored) != effective:
         raise RuntimeError("Settings form did not restore the effective live upload limit")
     return {**result, "writes": 2, "restored": True, "key": key}
 

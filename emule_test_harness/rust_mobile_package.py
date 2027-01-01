@@ -70,22 +70,37 @@ class _Routes:
         self.base_url = base_url
         self.expected = [webui.stopped_link_request(link) for link in links[:2]]
         self.posts = []
-        self.settings = False
+        self.settings: dict | None = None
         self.edits = 0
         self.submit = False
         self.blocked = False
+
+    def save_settings(self, page, expected: dict, timeout_seconds: float) -> dict:
+        """Arm one revisioned PATCH only for the duration of its Save action."""
+        if self.settings is not None or self.edits >= 2 or self.blocked:
+            raise RuntimeError("Unexpected phone settings write")
+        self.settings = expected
+        try:
+            result = webui._save_settings_form(page, expected, timeout_seconds)
+            if self.settings is not None or self.blocked:
+                raise RuntimeError("Phone settings write was missing or blocked")
+            return result
+        finally:
+            self.settings = None
 
     def intercept(self, route) -> None:
         request = route.request
         if request.method == "GET" and request.url.startswith(self.base_url + "/"):
             route.continue_()
             return
-        if (self.settings and self.edits < 2 and request.method == "PATCH"
-                and request.url == self.base_url + "/api/v1/settings"):
+        if (not self.blocked and self.settings is not None and request.method == "PATCH"
+                and request.url == self.base_url + "/api/v1/settings"
+                and webui._matches_settings_request(request, self.settings)):
+            self.settings = None
             self.edits += 1
             route.continue_()
             return
-        if (self.submit and len(self.posts) < 2 and request.method == "POST"
+        if (not self.blocked and self.submit and len(self.posts) < 2 and request.method == "POST"
                 and request.url == self.base_url + "/api/v1/downloads"):
             try:
                 body = request.post_data_json
@@ -133,10 +148,9 @@ def _administration(page, routes: _Routes, api_key: str, progress: dict) -> None
         page.get_by_role("heading", name=heading, exact=True).wait_for()
         page.wait_for_function("document.documentElement.scrollWidth <= window.innerWidth + 1")
     progress["phase"] = "settings"
-    routes.settings = True
     result = webui._verify_settings_form(page, base_url=routes.base_url, api_key=api_key,
-                                         timeout_seconds=_TIMEOUT_MS / 1000, verify_edits=True, navigate=_navigate)
-    routes.settings = False
+                                         timeout_seconds=_TIMEOUT_MS / 1000, verify_edits=True,
+                                         navigate=_navigate, save=routes.save_settings)
     if (result.get("ok") is not True or result.get("restored") is not True
             or result.get("writes") != 2 or routes.edits != 2 or routes.blocked):
         raise RuntimeError("Phone settings verification failed")
@@ -195,14 +209,16 @@ def _interruption(page, routes: _Routes, api_key: str, links: list[str], file_ha
             raise RuntimeError("Reauthentication restored a private draft")
         require_single_create()
     finally:
+        routes.submit = False
+        prior = progress["phase"]
+        progress["phase"] = "cleanup"
         # A matching ID alone does not authorize deleting a job.
         if not _owned_job(rows(), download_id, file_hash):
-            progress["phase"] = "cleanup"
             raise RuntimeError("Phone proof lost ownership of the stopped job")
         webui.remove_confirmed_download(base_url, api_key, download_id)
         if rows():
-            progress["phase"] = "cleanup"
             raise RuntimeError("Phone proof did not restore the empty queue")
+        progress["phase"] = prior
 
 
 def _require_phone_input(page, width: int) -> None:
