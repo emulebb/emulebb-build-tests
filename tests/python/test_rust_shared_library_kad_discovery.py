@@ -475,33 +475,46 @@ def test_index_controls_prefer_seeded_pairs_only_for_eligible_keywords(control_d
     assert set(draws("indexControl")) == {(SOURCE, KEYWORD)}
 
 
-def test_index_controls_keep_separate_draws_when_recent_windows_do_not_intersect(control_databases, monkeypatch):
+@pytest.mark.parametrize("newer, paired", [(255, True), (256, False)])
+def test_index_controls_pair_only_inside_the_bounded_receiver_window(control_databases, monkeypatch, newer, paired):
     target, index = control_databases
-    # Push the original eligible pair beyond both recent windows.
-    files = [subject.Probe(bytes([i]) * 16, 1000 + i, f"file-{i:06}.bin") for i in range(100, 228)]
+    # The original pair is the only overlap. Put it at rank 256, then 257.
+    files = [
+        subject.Probe(i.to_bytes(16, "big"), 1000 + i, f"file-{i:06}.bin")
+        for i in range(100, 100 + 2 * newer)
+    ]
+    sources, keywords = files[:newer], files[newer:]
     with closing(sqlite3.connect(target)) as db, db:
         db.executemany("INSERT INTO known_files VALUES(?,?,?)", [(p.file_hash, p.name, p.size) for p in files])
     with closing(sqlite3.connect(index)) as db, db:
         db.executemany("INSERT INTO kad_source_publishes VALUES(NULL,?,1,?,?,?,?)", [
-            (p.file_hash, PEER.publisher, PEER.address, PEER.tcp_port, PEER.udp_port) for p in files[:64]
+            (p.file_hash, PEER.publisher, PEER.address, PEER.tcp_port, PEER.udp_port) for p in sources
         ])
         db.executemany("INSERT INTO kad_keyword_publishes VALUES(NULL,?,1,?)", [
-            (p.file_hash, subject._md4_digest(p.name[5:11].encode("ascii"))) for p in files[64:]
+            (p.file_hash, subject._md4_digest(p.name[5:11].encode("ascii"))) for p in keywords
         ])
 
-    statements = []
+    catalog_reads = []
     connect = sqlite3.connect
 
+    class Trace(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            if "known_files" in sql:
+                catalog_reads.append(len(parameters))
+            return super().execute(sql, parameters)
+
     def trace(*args, **kwargs):
-        connection = connect(*args, **kwargs)
-        connection.set_trace_callback(statements.append)
-        return connection
+        return connect(*args, **kwargs, factory=Trace)
 
     monkeypatch.setattr(subject.sqlite3, "connect", trace)
     source, keyword = subject._conditioned_draws(target, index, PEER, "indexControl", 720)
-    assert source in files[:64]
-    assert replace(keyword, keyword="") in files[64:]
-    assert len([sql for sql in statements if "known_files" in sql]) == 1
+    if paired:
+        assert (source, keyword) == (SOURCE, KEYWORD)
+        assert catalog_reads == [511]
+    else:
+        assert source in sources
+        assert replace(keyword, keyword="") in keywords
+        assert catalog_reads == [512]
 
 
 def _metrics(value):

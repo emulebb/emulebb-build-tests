@@ -34,6 +34,7 @@ from .scripted_actions import _md4_digest
 # Leave headroom below three requests of each family per rolling minute per IP.
 MIN_GAP = 21
 MAX_ROUNDS = 36
+INDEX_CONTROL_ROWS = 256
 REPLY_TIMEOUT = 1.0
 KINDS = ("source", "keyword")
 NUMERIC_NAME = re.compile(r"file-([0-9]{6})\.bin")
@@ -353,15 +354,16 @@ def _conditioned_draws(
             candidates = {
                 "source": index.execute(
                     "SELECT ed2k_hash, '' FROM kad_source_publishes WHERE valid=1 AND publisher_id=? "
-                    "AND source_ip=? AND source_tcp_port=? AND source_udp_port=? ORDER BY id DESC LIMIT 64",
-                    (peer.publisher, peer.address, peer.tcp_port, peer.udp_port),
+                    "AND source_ip=? AND source_tcp_port=? AND source_udp_port=? ORDER BY id DESC LIMIT ?",
+                    (peer.publisher, peer.address, peer.tcp_port, peer.udp_port, INDEX_CONTROL_ROWS),
                 ).fetchall(),
                 "keyword": index.execute(
                     "SELECT ed2k_hash, target_node_id FROM kad_keyword_publishes "
-                    "WHERE valid=1 ORDER BY id DESC LIMIT 64"
+                    "WHERE valid=1 ORDER BY id DESC LIMIT ?", (INDEX_CONTROL_ROWS,),
                 ).fetchall(),
             }
-        # Read at most 128 index candidates or 256 scheduled entries in one catalog query.
+        # Source and keyword inserts can be hundreds of rows apart. Bound the
+        # catalog read to one query with at most 512 index or 256 scheduled hashes.
         hashes = tuple(dict.fromkeys(digest for rows in candidates.values() for digest, _ in rows))
         if not hashes:
             return None, None
