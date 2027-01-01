@@ -133,7 +133,11 @@ def test_metadata_check_is_separate_from_the_default_and_login_campaigns():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("fault", ["none", "tcp", "udp", "udp-hash", "udp-size"])
+@pytest.mark.parametrize("fault", [
+    "none", "tcp", "udp", "udp-hash", "udp-size",
+    "media-tcp-echo", "media-udp-echo", "media-tcp-extra", "media-tcp-name",
+    "media-udp-hash", "media-udp-size",
+])
 def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(fault):
     votes = [0x64CC, 0x64CC, 0x64CC, 0x64FF, 0x64FF, 0x6499, None]
     files = ["Sample.2.mkv", "Sample.3.mkv", "Sample.Delta.mkv"]
@@ -143,12 +147,26 @@ def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(fault):
             self.ratings = iter([*votes[:2], None, *votes[3:]] if fault == channel else votes)
             self.pages = iter(pages)
             self.offers = []
+            self.channel = channel
+            self.media = []
 
         def offer_file(self, *, file_hash, name, size, rating=None):
             if file_hash == campaign.FILE_HASH:
                 self.offers.append(rating)
 
-        def search_encoded(self, payload, *, include_rating=False):
+        def search_encoded(self, payload, *, include_rating=False, include_media_text=False):
+            if include_media_text:
+                self.media.append(payload.hex())
+                row = {"name": files[2], "hash": "03" * 16, "size": campaign.FILE_SIZE, "media_text": {}}
+                if len(self.media) == 2 and fault.startswith(f"media-{self.channel}-"):
+                    field = fault.split("-")[-1]
+                    if field == "echo":
+                        row["media_text"] = {"title": ""}
+                    elif field == "extra":
+                        return [row, row]
+                    else:
+                        row[field] = None
+                return [row]
             if include_rating:
                 assert payload == campaign.ed2k_wire.encode_hash_search(campaign.FILE_HASH)
                 return [{
@@ -167,9 +185,9 @@ def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(fault):
     udp = Peer([all_files, [2], all_files, [0], [0], [2, 1] if fault == "udp" else [2, 0]], "udp")
     requests = []
 
-    def search_udp(tree, count):
+    def search_udp(tree, count, include_media_text=False):
         requests.append((tree.hex(), count))
-        rows = udp.search_encoded(tree, include_rating=len(requests) <= 7)
+        rows = udp.search_encoded(tree, include_rating=len(requests) <= 7, include_media_text=include_media_text)
         if len(requests) == 13 and fault.startswith("udp-"):
             rows[0][fault[4:]] = None
         assert len(rows) == count
@@ -179,14 +197,28 @@ def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(fault):
     differences = campaign._search_metadata(publisher, observer, checks, search_udp)
     assert publisher.offers == [4, 4, 6, 5, 0, 3, None]
     expected = ["rating[3]"] if fault in ("tcp", "udp") else []
-    if fault != "none":
+    if fault.startswith("media-"):
+        expected.append("mediaText.album")
+    elif fault != "none":
         expected.append("sample AND (delta OR 2)")
     assert differences == expected
     assert checks["repeatVotes"][-1]["observer"] is None
     assert checks["repeatVotes"][-1]["udpObserver"] is None
     queries = checks["mixedTerms"]
-    assert len(requests) == 13
-    assert requests[7:] == [(q["payload"], len(q["expected"])) for q in queries.values()]
+    assert len(requests) == 16
+    assert requests[7:13] == [(q["payload"], len(q["expected"])) for q in queries.values()]
+    expressions = [
+        (b"\x00\x00\x01\x06\x00sample\x02\x05\x00delta\x01\x00" + bytes([tag])).hex()
+        for tag in (0xD0, 0xD1, 0xD2)
+    ]
+    assert requests[13:] == [(tree, 1) for tree in expressions]
+    assert observer.media == udp.media == expressions
+    assert list(checks["mediaText"]) == ["artist", "album", "title"]
+    target = {"name": files[2], "hash": "03" * 16, "size": campaign.FILE_SIZE, "media_text": {}}
+    for tree, query in zip(expressions, checks["mediaText"].values()):
+        assert query["payload"] == tree and query["expected"] == target
+        if fault == "none":
+            assert query["tcpRows"] == query["udpRows"] == [target]
     assert queries["sample"]["udpObserved"] == sorted(files)
     assert len(queries) == 6
     assert bytes.fromhex(queries['sample "2"']["payload"]) == b'\x01\x0a\x00sample "2"'
@@ -236,6 +268,7 @@ def test_udp_search_observations_keep_distinct_endpoints_until_the_last_reply(mo
     def compare(_publisher, _observer, _checks, ask):
         for count in (1, 2):
             assert len(ask(bytes.fromhex("01 0100 32"), count)) == count
+        assert ask(bytes.fromhex("01 0100 32"), 1, include_media_text=True)[0]["media_text"] == {}
         return []
 
     def inspect(pending, _write, _error, _timeout):
@@ -251,8 +284,9 @@ def test_udp_search_observations_keep_distinct_endpoints_until_the_last_reply(mo
     checks = {}
     if fault == "none":
         assert campaign._observe_search_metadata(None, observer, checks) == []
-        assert [q["localPort"] for q in checks["udpSearches"]] == [49000, 49001]
-        assert [len(q["rows"]) for q in checks["udpSearches"]] == [1, 2]
+        assert [q["localPort"] for q in checks["udpSearches"]] == [49000, 49001, 49002]
+        assert [len(q["rows"]) for q in checks["udpSearches"]] == [1, 2, 1]
+        assert "media_text" not in checks["udpSearches"][0]["rows"][0]
     elif fault == "silence":
         with pytest.raises(TimeoutError):
             campaign._observe_search_metadata(None, observer, checks)

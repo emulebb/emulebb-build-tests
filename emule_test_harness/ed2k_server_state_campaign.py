@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from . import ed2k_server, ed2k_wire
 from .paths import get_required_emule_workspace_root, get_workspace_output_root
@@ -191,14 +191,14 @@ def _observe_search_metadata(
     else:
         raise RuntimeError("Expected the local search fixture on loopback")
 
-    # UDP results carry no request ID. Retain these 13 sockets to prevent a
+    # UDP results carry no request ID. Retain all sockets to prevent a
     # delayed result for an earlier vote from being credited to a later one.
     with ExitStack() as sockets:
         pending: list[socket.socket] = []
         observations: list[dict[str, object]] = []
         checks["udpSearches"] = observations
 
-        def search_udp(tree: bytes, count: int) -> list[dict[str, object]]:
+        def search_udp(tree: bytes, count: int, *, include_media_text: bool = False) -> list[dict[str, object]]:
             probe = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             probe.bind((local, 0))
             probe.connect((host, port + 4))
@@ -217,7 +217,9 @@ def _observe_search_metadata(
                 if remaining <= 0:
                     raise TimeoutError("Missing local GLOBSEARCHRES datagrams")
                 probe.settimeout(remaining)
-                rows.append(ed2k_wire.decode_server_udp_search_result(probe.recv(65_535)))
+                rows.append(ed2k_wire.decode_server_udp_search_result(
+                    probe.recv(65_535), include_media_text=include_media_text,
+                ))
             return rows
 
         failures = _search_metadata(publisher, observer, checks, search_udp)
@@ -226,13 +228,19 @@ def _observe_search_metadata(
         return failures
 
 
+class _UdpSearch(Protocol):
+    def __call__(
+        self, tree: bytes, count: int, *, include_media_text: bool = False
+    ) -> list[dict[str, object]]: ...
+
+
 def _search_metadata(
     publisher: ed2k_wire.Ed2kWireClient,
     observer: ed2k_wire.Ed2kWireClient,
     checks: dict[str, object],
-    search_udp: Callable[[bytes, int], list[dict[str, object]]],
+    search_udp: _UdpSearch,
 ) -> list[str]:
-    """Check repeat votes and mixed terms against the same server over TCP and UDP."""
+    """Check repeat votes, mixed terms and media text against the same server over TCP and UDP."""
 
     failures: list[str] = []
     votes: list[dict[str, object]] = []
@@ -306,6 +314,23 @@ def _search_metadata(
             for row in (*rows, *udp_rows)
         ):
             failures.append(label)
+
+    # ed2k-server #31 matches media leaves against filename terms. No fixture
+    # offered media tags, so even an empty echoed text tag is unexpected.
+    media: dict[str, object] = {}
+    checks["mediaText"] = media
+    target = {"hash": fixtures[delta].hex().upper(), "name": delta, "size": FILE_SIZE, "media_text": {}}
+    for field in ed2k_wire.MEDIA_TEXT_TAGS:
+        payload = ed2k_wire.encode_media_text_search("sample", field, "delta")
+        rows = observer.search_encoded(payload, include_media_text=True)
+        udp_rows = search_udp(payload, 1, include_media_text=True)
+        media[field] = {
+            "payload": payload.hex(), "expected": target, "tcpRows": rows, "udpRows": udp_rows,
+        }
+        if len(rows) != 1 or len(udp_rows) != 1 or any(
+            row.get(key) != value for row in (*rows, *udp_rows) for key, value in target.items()
+        ):
+            failures.append(f"mediaText.{field}")
     return failures
 
 
@@ -640,7 +665,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--report")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--search-metadata", action="store_true",
-                          help="Check TCP and UDP votes and mixed short-word queries against the managed server.")
+                          help="Check TCP and UDP votes, mixed terms and media text against the managed server.")
     scenario.add_argument("--login-preferences", action="store_true",
                         help="Compare peer preferences with two managed TEST-NET HighIDs on Windows/WSL.")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)

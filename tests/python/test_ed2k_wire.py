@@ -699,6 +699,27 @@ def test_search_diagnostics_distinguish_non_numeric_ratings_from_missing_votes()
 
 
 @pytest.mark.unit
+def test_search_media_text_preserves_present_tags_only_when_requested(recording_client, monkeypatch):
+    client, _ = recording_client
+    # Compact string, classic short string and an empty tag must all count as present.
+    row = bytes(22) + bytes.fromhex("03000000 82d0 0100 61 110100d1 62 82d2 0000")
+    page = struct.pack("<I", 1) + row
+    frame = ed2k_wire.Ed2kFrame(ed2k_wire.PROTO_EDONKEY, ed2k_wire.OP_SEARCHRESULT, page)
+    monkeypatch.setattr(client, "receive_until", lambda _: frame)
+    packet = b"\xe3\x99" + row
+    assert "media_text" not in client.search_term("sample")[0]
+    assert "media_text" not in ed2k_wire.decode_server_udp_search_result(packet)
+    tcp = client.search_encoded(ed2k_wire.encode_search_request("sample"), include_media_text=True)
+    udp = ed2k_wire.decode_server_udp_search_result(packet, include_media_text=True)
+    assert tcp[0]["media_text"] == udp["media_text"] == {"artist": "a", "album": "b", "title": ""}
+    empty = struct.pack("<I", 1) + bytes(26)
+    assert ed2k_wire.decode_search_results(empty, include_media_text=True)[0]["media_text"] == {}
+    malformed = struct.pack("<I", 1) + bytes(22) + bytes.fromhex("01000000 89d0 00")
+    with pytest.raises(ed2k_wire.Ed2kWireError, match="media text"):
+        ed2k_wire.decode_search_results(malformed, include_media_text=True)
+
+
+@pytest.mark.unit
 def test_udp_search_uses_the_same_expression_and_unframed_result_as_tcp():
     expression = ed2k_wire.encode_search_request("sample 2")
     assert ed2k_wire.encode_server_udp_search_request(expression) == (

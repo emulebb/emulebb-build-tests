@@ -67,6 +67,7 @@ FT_FILETYPE = 0x03
 FT_SOURCES = 0x15
 FT_COMPLETE_SOURCES = 0x30
 FT_FILESIZE_HI = 0x3A
+MEDIA_TEXT_TAGS = {"artist": 0xD0, "album": 0xD1, "title": 0xD2}
 FT_FILERATING = 0xF7
 ST_SERVERNAME = 0x01
 ST_DESCRIPTION = 0x0B
@@ -119,6 +120,7 @@ MAX_PART_REQUEST_BYTES = 3 * 180 * 1024  # stock AddReqBlock: three EMBLOCKSIZE 
 
 SEARCH_PARAM_BOOLEAN = 0x00
 SEARCH_PARAM_STRING = 0x01
+SEARCH_PARAM_META = 0x02
 SEARCH_PARAM_NUMERIC32 = 0x03
 SEARCH_BOOL_AND = 0x00
 SEARCH_BOOL_OR = 0x01
@@ -912,16 +914,26 @@ def _fold_search_and(leaves: list[bytes]) -> bytes:
     return folded
 
 
+def _search_string(term: str) -> bytes:
+    encoded = term.encode("utf-8")
+    if not encoded or len(encoded) > 0xFFFF:
+        raise ValueError("search term must encode to 1..65535 bytes")
+    return struct.pack("<H", len(encoded)) + encoded
+
+
+def encode_media_text_search(term: str, field: str, value: str) -> bytes:
+    """Combine a keyword and a string constraint with a one-byte media tag name."""
+    leaf = bytes([SEARCH_PARAM_META]) + _search_string(value) + struct.pack("<HB", 1, MEDIA_TEXT_TAGS[field])
+    return _fold_search_and([encode_search_request(term), leaf])
+
+
 def encode_search_request(
     term: str,
     criteria: ServerSearchCriteria | None = None,
 ) -> bytes:
     """Builds the exact stock SEARCHREQUEST expression for one server search."""
 
-    encoded = term.encode("utf-8")
-    if not encoded or len(encoded) > 0xFFFF:
-        raise ValueError("search term must encode to 1..65535 bytes")
-    keyword = bytes([SEARCH_PARAM_STRING]) + struct.pack("<H", len(encoded)) + encoded
+    keyword = bytes([SEARCH_PARAM_STRING]) + _search_string(term)
     criteria = criteria or ServerSearchCriteria()
     constraints: list[bytes] = []
     if criteria.min_size_bytes is not None:
@@ -1152,7 +1164,9 @@ def decode_offer_files(payload: bytes, *, include_types: bool = False) -> list[d
     return rows
 
 
-def _search_result(reader: _Reader, *, include_types: bool, include_rating: bool) -> dict[str, object]:
+def _search_result(
+    reader: _Reader, *, include_types: bool, include_rating: bool, include_media_text: bool
+) -> dict[str, object]:
     file_hash, source_id, source_port, tags = _server_file_row(reader)
     size = int(tags.get(FT_FILESIZE, 0)) | (int(tags.get(FT_FILESIZE_HI, 0)) << 32)
     row: dict[str, object] = {
@@ -1171,17 +1185,24 @@ def _search_result(reader: _Reader, *, include_types: bool, include_rating: bool
         if rating is not None and (not isinstance(rating, int) or isinstance(rating, bool)):
             raise Ed2kWireError("SEARCHRESULT FT_FILERATING must be an integer.")
         row["packed_rating"] = rating
+    if include_media_text:
+        media = {name: tags[tag] for name, tag in MEDIA_TEXT_TAGS.items() if tag in tags}
+        if any(not isinstance(value, str) for value in media.values()):
+            raise Ed2kWireError("SEARCHRESULT media text tags must be strings.")
+        row["media_text"] = media
     return row
 
 
 def decode_search_results(
-    payload: bytes, *, include_types: bool = False, include_rating: bool = False
+    payload: bytes, *, include_types: bool = False, include_rating: bool = False,
+    include_media_text: bool = False,
 ) -> list[dict[str, object]]:
-    """Decodes one SEARCHRESULT page, optionally keeping the packed vote and participation."""
+    """Decode one SEARCHRESULT page, optionally keeping ratings and media text tags."""
 
     reader = _Reader(payload)
     rows = [
-        _search_result(reader, include_types=include_types, include_rating=include_rating)
+        _search_result(reader, include_types=include_types, include_rating=include_rating,
+                       include_media_text=include_media_text)
         for _ in range(reader.u32())
     ]
     if reader.remaining == 1:
@@ -1199,12 +1220,12 @@ def encode_server_udp_search_request(expression: bytes) -> bytes:
     return bytes((PROTO_EDONKEY, OP_GLOBSEARCHREQ3)) + bytes.fromhex("01000000 89 0e 01") + expression
 
 
-def decode_server_udp_search_result(datagram: bytes) -> dict[str, object]:
+def decode_server_udp_search_result(datagram: bytes, *, include_media_text: bool = False) -> dict[str, object]:
     """Decode the managed server's single result, with no TCP count or continuation byte."""
     reader = _Reader(_server_udp_payload(
         datagram, expected_opcode=OP_GLOBSEARCHRES, message_name="GLOBSEARCHRES"
     ))
-    row = _search_result(reader, include_types=False, include_rating=True)
+    row = _search_result(reader, include_types=False, include_rating=True, include_media_text=include_media_text)
     if reader.remaining:
         raise Ed2kWireError(f"GLOBSEARCHRES has {reader.remaining} trailing bytes.")
     return row
@@ -1390,13 +1411,13 @@ class Ed2kWireClient:
         )
 
     def search_encoded(
-        self, payload: bytes, *, include_rating: bool = False
+        self, payload: bytes, *, include_rating: bool = False, include_media_text: bool = False
     ) -> list[dict[str, object]]:
         """Sends an encoded SEARCHREQUEST expression and decodes its first result page."""
 
         self.send(OP_SEARCHREQUEST, payload)
         frame = self.receive_until({OP_SEARCHRESULT})
-        return decode_search_results(frame.payload, include_rating=include_rating)
+        return decode_search_results(frame.payload, include_rating=include_rating, include_media_text=include_media_text)
 
     def search_hash(self, file_hash: bytes) -> list[dict[str, object]]:
         """Runs one exact hash search and returns its decoded result page."""
