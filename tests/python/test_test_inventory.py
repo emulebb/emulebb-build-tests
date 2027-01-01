@@ -1,6 +1,70 @@
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
 from emule_test_harness import live_e2e_suite, test_inventory
+
+
+def _declared_owners() -> dict[str, list[str]]:
+    with (test_inventory.repo_root() / "pyproject.toml").open("rb") as stream:
+        return tomllib.load(stream)["tool"]["emulebb"]["local-check"]["python-owners"]
+
+
+def _imported_modules(path: Path) -> set[str]:
+    """Collect direct Harness imports without loading any test or live client."""
+    source = path.read_bytes()
+    modules = set()
+    if b"emule_test_harness" not in source:
+        return modules
+    for node in ast.walk(ast.parse(source, filename=str(path))):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            if node.module == "emule_test_harness":
+                modules.update(f"{node.module}.{alias.name}" for alias in node.names)
+            elif node.module:
+                modules.add(node.module)
+    return modules
+
+
+def test_fast_checks_cover_direct_imports_of_declared_modules() -> None:
+    """Builder selects matching stems automatically. Shared modules also need their consumers."""
+    root = test_inventory.repo_root()
+    owners = _declared_owners()
+    declared = {
+        "emule_test_harness." + Path(path).stem: set(tests)
+        for path, tests in owners.items() if path.startswith("emule_test_harness/")
+    }
+    assert declared
+    missing = []
+    for test in sorted((root / "tests/python").glob("test_*.py")):
+        for module in sorted(_imported_modules(test) & declared.keys()):
+            if test.stem != "test_" + module.rsplit(".", 1)[1] and test.name not in declared[module]:
+                missing.append(f"{module} -> {test.name}")
+    assert not missing, "Add these consumers to pyproject.toml python-owners:\n" + "\n".join(missing)
+
+
+def test_fast_checks_cover_release_fixtures_used_through_other_modules() -> None:
+    # These tests reach the helper through a script or another Harness
+    # module. A scan of direct imports cannot see these dependencies.
+    owners = _declared_owners()
+    indirect = {
+        "rust_mobile_package": {"test_smoke_rust_release_package.py"},
+        "rust_shared_library_fixture": {
+            "test_rust_shared_library_io.py", "test_rust_shared_library_kad_discovery.py",
+            "test_rust_shared_library_portability.py",
+        },
+        "rust_webui_live_proof": {"test_rust_mobile_package.py"},
+    }
+    missing = {name: tests.difference(owners.get(f"emule_test_harness/{name}.py", []))
+               for name, tests in indirect.items()}
+    assert not any(missing.values()), missing
 
 
 def test_inventory_has_all_owned_layers() -> None:

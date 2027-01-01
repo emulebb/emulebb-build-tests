@@ -54,11 +54,18 @@ testpaths = [
     "test_android_signed_smoke.py",
 ]
 "emule_test_harness/android_apk_lifecycle.py" = [
+    "test_android_apk.py",
+    "test_android_apk_upgrade.py",
+    "test_android_emulator.py",
     "test_android_signed_smoke.py",
+    "test_rust_webui_live_proof.py",
+    "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/android_apk_peer.py" = [
+    "test_android_apk_device.py",
     "test_android_apk_lifecycle.py",
     "test_android_apk_upgrade.py",
+    "test_android_emulator.py",
     "test_android_signed_smoke.py",
 ]
 "emule_test_harness/android_apk_rollback.py" = [
@@ -67,6 +74,7 @@ testpaths = [
     "test_android_signed_smoke.py",
 ]
 "emule_test_harness/android_apk_upgrade.py" = [
+    "test_android_apk_lifecycle.py",
     "test_android_signed_smoke.py",
 ]
 "emule_test_harness/armv7_package_media.py" = [
@@ -80,28 +88,36 @@ testpaths = [
 ]
 "emule_test_harness/buddy_callback_diagnostic_evidence.py" = [
     "test_native_kad_promotion.py",
+    "test_protocol_evidence_registration.py",
 ]
 "emule_test_harness/buddy_callback_probe.py" = [
+    "test_buddy_callback_diagnostic_evidence.py",
     "test_native_kad_crypt.py",
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
     "test_native_kad_serving.py",
     "test_native_kad_tcp_check.py",
     "test_native_kad_translation.py",
+    "test_rust_shared_library_kad.py",
 ]
 "emule_test_harness/client_udp_diagnostic_evidence.py" = [
     "test_emulebb_rust_reask_cross_client.py",
 ]
 "emule_test_harness/converged_live_wire.py" = [
+    "test_native_direct_callback.py",
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
+    "test_rust_client.py",
 ]
 "emule_test_harness/diagnostic_logs.py" = [
     "test_native_kad_promotion.py",
 ]
 "emule_test_harness/direct_callback_probe.py" = [
+    "test_direct_callback_diagnostic_evidence.py",
     "test_native_kad_source_replay.py",
     "test_native_kad_translation.py",
+    "test_protocol_evidence_registration.py",
 ]
 "emule_test_harness/duplicate_block_evidence.py" = [
     "test_deterministic_two_client_transfer.py",
@@ -109,6 +125,7 @@ testpaths = [
 "emule_test_harness/ed2k_file_observer.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_duplicate_block_evidence.py",
+    "test_native_direct_callback.py",
     "test_native_queued_grant.py",
 ]
 "emule_test_harness/ed2k_server.py" = [
@@ -120,16 +137,24 @@ testpaths = [
     "test_local_ed2k_chaos_mode.py",
     "test_local_ed2k_search_soak.py",
     "test_local_parity_swarm_matrix.py",
+    "test_native_kad_rotation.py",
     "test_radarr_sonarr_emulebb_live.py",
     "test_rust_ed2k_server.py",
 ]
 "emule_test_harness/ed2k_wire.py" = [
+    "test_buddy_callback_probe.py",
     "test_deterministic_two_client_transfer.py",
+    "test_direct_callback_probe.py",
+    "test_docker_ed2k_source_publisher.py",
     "test_ed2k_file_observer.py",
     "test_ed2k_server_state_campaign.py",
+    "test_inbound_kad_publish.py",
     "test_legacy_offer_evidence.py",
+    "test_local_kad_peer.py",
     "test_nat_lease_campaign.py",
+    "test_native_direct_callback.py",
     "test_native_kad_crypt.py",
+    "test_native_kad_interop.py",
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_serving.py",
@@ -142,9 +167,21 @@ testpaths = [
     "test_native_queued_grant.py",
     "test_native_server_login.py",
     "test_protocol_evidence_registration.py",
+    "test_release_transfer_recovery.py",
+    "test_release_windows_offsets.py",
+    "test_rust_ed2k_server.py",
     "test_rust_gluetun_smoke.py",
+    "test_rust_local_ed2k.py",
     "test_rust_rest_openapi_ci.py",
+    "test_scripted_ed2k_udp_source.py",
+    "test_server_callback_diagnostic_evidence.py",
+    "test_server_login_diagnostic_evidence.py",
     "test_server_search_diagnostic_evidence.py",
+    "test_server_source_diagnostic_evidence.py",
+    "test_server_tcp_metadata_diagnostic_evidence.py",
+    "test_server_udp_metadata_diagnostic_evidence.py",
+    "test_server_udp_source_diagnostic_evidence.py",
+    "test_transfer_diagnostic_evidence.py",
 ]
 "emule_test_harness/external_port_lease.py" = [
     "test_nat_lease_campaign.py",
@@ -156,10 +193,17 @@ testpaths = [
 "emule_test_harness/inbound_kad_publish.py" = [
     "test_native_kad_rendezvous.py",
     "test_native_kad_source_replay.py",
+    "test_rust_shared_library_kad.py",
+    "test_rust_shared_library_kad_discovery.py",
 ]
 "emule_test_harness/kad_nodes.py" = [
+    "test_emulebb_rust_local_client.py",
+    "test_local_kad_peer.py",
     "test_native_kad_crypt.py",
+    "test_native_kad_rotation.py",
     "test_native_kad_tcp_check.py",
+    "test_protocol_evidence_registration.py",
+    "test_rust_client.py",
 ]
 "emule_test_harness/kad_opcodes.py" = [
     "test_packet_trace_diff.py",
@@ -168,6 +212,7 @@ testpaths = [
 "emule_test_harness/live_e2e_suite.py" = [
     "test_campaign_scenarios.py",
     "test_live_bind_policy_static.py",
+    "test_release_golden.py",
     "test_run_live_e2e_suite_script.py",
     "test_scenario_matrix.py",
     "test_test_inventory.py",
@@ -179,17 +224,31 @@ testpaths = [
 ]
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_local_client.py",
+    "test_inbound_kad_publish.py",
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_promotion.py",
     "test_native_kad_rendezvous.py",
+    "test_native_kad_rotation.py",
     "test_native_kad_source_replay.py",
     "test_native_kad_tcp_check.py",
     "test_native_kad_translation.py",
+    "test_rust_rest_openapi_ci.py",
+    "test_rust_shared_library_kad_discovery.py",
 ]
 "emule_test_harness/mechanical_guest_volume.py" = [
+    "test_bsd_install_media.py",
+    "test_mechanical_guest_copy.py",
+    "test_mechanical_guest_custody.py",
+    "test_portable_cidata_media.py",
+    "test_portable_guest_replay.py",
+    "test_portable_initramfs_media.py",
+    "test_windows_x86_replay_guest.py",
     "test_windows_x86_replay_media.py",
 ]
 "emule_test_harness/multi_client.py" = [
+    "test_deterministic_two_client_transfer.py",
+    "test_multi_client_p2p_matrix.py",
     "test_native_kad_interop.py",
     "test_native_kad_nat.py",
     "test_native_kad_rendezvous.py",
@@ -315,14 +374,43 @@ testpaths = [
     "test_protocol_parity.py",
 ]
 "emule_test_harness/paths.py" = [
+    "test_armv7_package_media.py",
     "test_bounded_process_output.py",
+    "test_deterministic_two_client_transfer.py",
+    "test_disk_space_guard_live.py",
+    "test_emulebb_rust_local_client.py",
+    "test_emulebb_rust_shared_dir_long_path.py",
+    "test_fast_harness_ci_workflow.py",
+    "test_legacy_http_file_sources.py",
+    "test_loongarch_guest_verification.py",
+    "test_master_source_parity.py",
     "test_persisted_soak_controller.py",
+    "test_preference_inventory.py",
+    "test_preference_schema.py",
+    "test_process_launch_boundaries.py",
+    "test_profile_api_boundaries.py",
+    "test_profile_import_job.py",
+    "test_release_deb.py",
+    "test_release_update_urls.py",
+    "test_resource_ui_smoke.py",
+    "test_rest_api_smoke.py",
+    "test_rust_ed2k_server.py",
+    "test_rust_metadata.py",
+    "test_smoke_rust_release_package.py",
+    "test_startup_directory_regressions.py",
+    "test_vpn_guard_app_static.py",
+    "test_web_http_response_helpers.py",
 ]
 "emule_test_harness/portable_cidata_media.py" = [
     "test_armv7_package_media.py",
+    "test_bsd_install_media.py",
     "test_riscv64_package_media.py",
 ]
 "emule_test_harness/portable_guest_replay.py" = [
+    "test_arm64_kad_replay.py",
+    "test_loongarch_install_guest.py",
+    "test_mechanical_guest_custody.py",
+    "test_portable_initramfs_media.py",
     "test_riscv64_package_media.py",
 ]
 "emule_test_harness/protocol_evidence_registration.py" = [
@@ -361,25 +449,43 @@ testpaths = [
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_client.py" = [
+    "test_android_apk_peer.py",
     "test_deterministic_two_client_transfer.py",
+    "test_emule_profile_import.py",
     "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_local_client.py",
     "test_emulebb_rust_reask_cross_client.py",
+    "test_emulebb_rust_shared_dir_long_path.py",
     "test_local_parity_swarm_matrix.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_nat.py",
     "test_native_peer_browse.py",
+    "test_profile_import_job.py",
+    "test_rust_library_heap_profile.py",
+    "test_smoke_rust_process_shutdown.py",
 ]
 "emule_test_harness/rust_ed2k.py" = [
+    "test_build_provenance.py",
+    "test_deterministic_two_client_transfer.py",
     "test_ed2k_server.py",
     "test_native_kad_nat.py",
+    "test_native_kad_rendezvous.py",
     "test_native_peer_browse.py",
     "test_rust_ed2k_server.py",
 ]
 "emule_test_harness/rust_local_ed2k.py" = [
+    "test_android_apk_device.py",
+    "test_android_apk_lifecycle.py",
+    "test_android_apk_profile.py",
+    "test_android_apk_upgrade.py",
+    "test_bsd_install_media.py",
     "test_deterministic_two_client_transfer.py",
     "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_local_client.py",
     "test_emulebb_rust_reask_cross_client.py",
+    "test_gluetun_profile_init.py",
     "test_local_parity_swarm_matrix.py",
+    "test_loongarch_runtime_fixture.py",
     "test_native_kad_crypt.py",
     "test_native_kad_promotion.py",
     "test_native_kad_serving.py",
@@ -387,26 +493,43 @@ testpaths = [
     "test_native_kad_translation.py",
     "test_native_peer_browse.py",
     "test_rust_shared_library_io.py",
+    "test_rust_webui_live_proof.py",
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_metadata.py" = [
+    "test_emule_profile_import.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
     "test_fast_harness_ci_workflow.py",
+    "test_mfc_known_met_import.py",
     "test_nat_lease_campaign.py",
+    "test_nat_live_matrix.py",
     "test_profile_import_job.py",
-    "test_smoke_android_debug_tv.py",
     "test_rust_rest_openapi_ci.py",
+    "test_rust_soak_control.py",
+    "test_smoke_android_debug_tv.py",
+]
+"emule_test_harness/rust_mobile_package.py" = [
+    "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_openapi_routes.py" = [
     "test_fast_harness_ci_workflow.py",
+    "test_rust_openapi_responses.py",
     "test_rust_rest_openapi_ci.py",
 ]
 "emule_test_harness/rust_openapi_responses.py" = [
     "test_fast_harness_ci_workflow.py",
+    "test_nat_live_matrix.py",
     "test_rust_openapi_routes.py",
 ]
 "emule_test_harness/rust_rest_conformance.py" = [
+    "test_emulebb_rust_local_client.py",
     "test_fast_harness_ci_workflow.py",
     "test_rust_rest_openapi_ci.py",
+]
+"emule_test_harness/rust_shared_library_fixture.py" = [
+    "test_rust_shared_library_io.py",
+    "test_rust_shared_library_kad_discovery.py",
+    "test_rust_shared_library_portability.py",
 ]
 "emule_test_harness/rust_shared_library_kad_discovery.py" = [
     "test_rust_shared_library_io.py",
@@ -414,10 +537,12 @@ testpaths = [
 "emule_test_harness/rust_shared_library_io.py" = [
     "test_profile_import_job.py",
     "test_rust_library_heap_profile.py",
+    "test_rust_shared_library_kad_discovery.py",
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_shared_library_storage.py" = [
     "test_rust_shared_library_io.py",
+    "test_rust_shared_library_portability.py",
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/rust_upload_soak.py" = [
@@ -427,15 +552,22 @@ testpaths = [
     "test_local_parity_swarm_matrix.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_translation.py",
+    "test_profile_import_audit.py",
 ]
 "emule_test_harness/rust_webui_live_proof.py" = [
     "test_android_apk_lifecycle.py",
     "test_android_emulator.py",
+    "test_rust_mobile_package.py",
+    "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",
 ]
 "emule_test_harness/scripted_actions.py" = [
+    "test_deterministic_two_client_transfer.py",
     "test_native_kad_crypt.py",
+    "test_native_large_file_status.py",
+    "test_native_partial_publisher.py",
     "test_native_peer_browse.py",
+    "test_soak_scripted_capture.py",
 ]
 "emule_test_harness/signed_gnu_package_media.py" = [
     "test_riscv64_package_media.py",
@@ -451,16 +583,37 @@ testpaths = [
 "emule_test_harness/transfer_diagnostic_evidence.py" = [
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
+    "test_protocol_evidence_registration.py",
 ]
 "emule_test_harness/vm_guest_profiles.py" = [
+    "test_converged_action_driver.py",
     "test_nat_lease_campaign.py",
+    "test_rust_shared_library_portability.py",
 ]
 "emule_test_harness/windows_x86_replay_receipt.py" = [
     "test_windows_x86_replay_media.py",
 ]
 "emule_test_harness/workspace_layout.py" = [
+    "test_android_signed_smoke.py",
+    "test_emule_profile_import.py",
+    "test_emulebb_rust_emulebb_cross_client.py",
+    "test_emulebb_rust_local_client.py",
+    "test_fast_harness_ci_workflow.py",
+    "test_log_artifact_names.py",
+    "test_mfc_known_met_import.py",
+    "test_nat_live_matrix.py",
+    "test_native_peer_browse.py",
+    "test_profile_import_job.py",
+    "test_rust_client.py",
+    "test_rust_linux_direct_smoke.py",
     "test_rust_metadata.py",
     "test_rust_openapi_routes.py",
+    "test_rust_rest_conformance.py",
+    "test_rust_rest_openapi_ci.py",
+    "test_rust_shared_library_io.py",
+    "test_rust_soak_control.py",
+    "test_smoke_rust_process_shutdown.py",
+    "test_smoke_rust_release_package.py",
 ]
 "scripts/armv7-package-guest.py" = [
     "test_armv7_package_media.py",
