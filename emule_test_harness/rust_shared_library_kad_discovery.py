@@ -21,6 +21,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import diagnostic_logs
 from . import ed2k_wire as wire
 from . import native_kad_network
 from . import rust_shared_library_fixture as fixture
@@ -57,6 +58,8 @@ GATE_REASONS = {
 }
 PROOF_SECONDS = 126 * 60
 PUBLICATION_WINDOW = 5 * 3600
+IDENTITY_LIMIT = 131_072
+MAX_OBSERVATION_SECONDS = 7 * 86400
 
 
 @dataclass
@@ -243,7 +246,7 @@ def start_publication_witnesses(
 
 
 def validate_options(seconds: int, seed: int) -> None:
-    if seconds != 0 and not 300 <= seconds <= 7 * 86400:
+    if seconds != 0 and not 300 <= seconds <= MAX_OBSERVATION_SECONDS:
         raise ValueError("Kad observation requires 300 seconds to seven days, or 0 to disable")
     if not 0 <= seed < 1 << 32:
         raise ValueError("Kad observation seed must be an unsigned 32-bit integer")
@@ -506,6 +509,108 @@ def _status_sample(status: dict, elapsed: float) -> dict:
     if identity not in ("unknown", "low", "high") or udp not in ("unknown", "open", "firewalled"):
         raise ValueError("Invalid status reachability")
     return {**row, "ed2kIdState": identity, "firewallState": udp}
+
+
+def _publication_window(fields: dict) -> dict:
+    def count(key: str, limit: int = IDENTITY_LIMIT) -> int:
+        value = fields.get(key)
+        if type(value) is not int or not 0 <= value <= limit:
+            raise ValueError(key)
+        return value
+
+    index = count("window_index", 2**64 - 1)
+    skipped = count("skipped_windows", 2**64 - 1)
+    truncated = fields.get("counts_truncated")
+    if (not index or index + skipped >= 2**64 - 1
+            or count("window_seconds") != PUBLICATION_WINDOW or type(truncated) is not bool):
+        raise ValueError("Invalid publication window")
+    window = {
+        "windowIndex": index, "windowSeconds": PUBLICATION_WINDOW,
+        "skippedWindows": skipped, "countsTruncated": truncated,
+    }
+    for kind in KINDS:
+        total = {key: count(f"{kind}_{key}") for key in ("attempted", "acknowledged")}
+        refresh = {key: count(f"{kind}_refresh_{key}", total[key]) for key in total}
+        initial = {key: total[key] - refresh[key] for key in total}
+        if any(group["acknowledged"] > group["attempted"] for group in (refresh, initial)):
+            raise ValueError("Invalid acknowledgement cohort")
+        window[kind] = {**total, "initial": initial, "refresh": refresh}
+    if truncated and sum(window[kind]["attempted"] for kind in KINDS) < IDENTITY_LIMIT:
+        raise ValueError("Truncation before reaching the file limit")
+    return window
+
+
+def _first_window_peaks(samples: list[dict]) -> tuple[dict | None, bool]:
+    # WHY: The daemon starts its clock after target launch. Elapsed time alone
+    # cannot assign a sample at or beyond five hours to either side of a reset.
+    if not isinstance(samples, list):
+        raise ValueError("Invalid publication samples")
+    peaks = {}
+    previous = previous_age = 0
+    truncated = False
+    for row in samples:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid publication sample")
+        elapsed = row.get("elapsedSeconds")
+        if type(elapsed) not in (int, float) or not previous <= elapsed < float("inf"):
+            raise ValueError("Invalid publication sample time")
+        previous = elapsed
+        if elapsed >= PUBLICATION_WINDOW:
+            continue
+        # Status reports the current age. Only a completed event carries
+        # the duration. An age reset can mean a new publisher lifetime.
+        age = row.get("windowSeconds")
+        if (type(age) is not int or not previous_age <= age <= elapsed
+                or type(row.get("countsTruncated")) is not bool or (truncated and not row["countsTruncated"])):
+            raise ValueError("Invalid publication clock or truncation flag")
+        previous_age = age
+        truncated = row["countsTruncated"]
+        for kind, suffix in (("source", "Files"), ("keyword", "KeywordFiles")):
+            lane = peaks.setdefault(kind, {})
+            for key in ("attempted", "acknowledged"):
+                value = row.get(key + suffix)
+                if type(value) is not int or not lane.get(key, 0) <= value <= IDENTITY_LIMIT:
+                    raise ValueError("Invalid or regressing publication sample")
+                lane[key] = value
+            if lane["acknowledged"] > lane["attempted"]:
+                raise ValueError("Invalid sampled acknowledgement count")
+    return peaks or None, truncated
+
+
+def completed_publication_windows(logs_dir: Path, report: dict) -> dict:
+    """Read retained aggregates after stopping one fresh target, independently of lookup proof."""
+    windows = []
+    try:
+        for fields in diagnostic_logs.rust_log_fields(
+            logs_dir, {}, target="emulebb_core::kad_publish_capacity",
+            messages=("Kad publication window completed",),
+        ):
+            if len(windows) >= MAX_OBSERVATION_SECONDS // PUBLICATION_WINDOW + 1:
+                return {"status": "overflow", "windows": []}
+            windows.append(_publication_window(fields))
+    except OSError:
+        return {"status": "unreadable", "windows": []}
+    except (ValueError, RecursionError):
+        return {"status": "invalid", "windows": []}
+    if not windows:
+        return {"status": "missing", "windows": []}
+    windows.sort(key=lambda window: window["windowIndex"])
+    expected = 1
+    for window in windows:
+        if window["windowIndex"] != expected:
+            return {"status": "inconsistent", "windows": []}
+        expected += 1 + window["skippedWindows"]
+    try:
+        peaks, truncated = _first_window_peaks(report.get("samples", []))
+    except ValueError:
+        return {"status": "invalidSamples", "windows": windows}
+    windows[0]["sampledPeaks"] = peaks
+    status = "truncated" if any(window["countsTruncated"] for window in windows) else "observed"
+    if (truncated and not windows[0]["countsTruncated"]) or (peaks and any(
+        value > windows[0][kind][key] for kind in KINDS for key, value in peaks[kind].items()
+    )):
+        status = "inconsistent"
+    return {"status": status, "windows": windows}
 
 
 def _open_low_id(row: dict) -> bool:

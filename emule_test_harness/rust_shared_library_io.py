@@ -3188,7 +3188,12 @@ def run_lan_startup_campaign(
                 "seed": stop_daemon(seed_process, seed_client),
             }
         if report.get("status") == "passed" and "kadDiscovery" in report:
-            report["kadDiscovery"]["routingFixtureSources"] = proof.stopped_source_summary()
+            witness = report["kadDiscovery"]
+            witness["routingFixtureSources"] = proof.stopped_source_summary()
+            if graceful_shutdowns(report["shutdown"], ("target", "seed")):
+                witness["completedPublicationWindows"] = discovery.completed_publication_windows(
+                    target_profile / "logs", witness,
+                )
         report["finishedAtUtc"] = utc_now()
         write_json(report_path, report)
     return report_path, report

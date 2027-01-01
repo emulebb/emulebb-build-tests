@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import socket
 import sqlite3
 import struct
@@ -512,6 +513,130 @@ def _metrics(value):
             "gateBlockReason": "", "updatedAt": value, "inspectedCount": 20, "inFlightCount": 1,
             "coverage": coverage, "sourceAckedContactsTotal": value,
             "keywordAckedContactsTotal": 0, "notesAckedContactsTotal": 0}
+
+
+def _window_event(**changes):
+    fields = {
+        "message": "Kad publication window completed", "window_index": 1, "window_seconds": 18000,
+        "skipped_windows": 0, "counts_truncated": False, "source_attempted": 8, "source_acknowledged": 7,
+        "source_refresh_attempted": 3, "source_refresh_acknowledged": 2, "keyword_attempted": 6,
+        "keyword_acknowledged": 4, "keyword_refresh_attempted": 2, "keyword_refresh_acknowledged": 1,
+        "extra": "private",
+    }
+    return json.dumps({"target": "emulebb_core::kad_publish_capacity", "fields": {**fields, **changes}}) + "\n"
+
+
+def _window_sample(elapsed, value):
+    metrics = _metrics(value)
+    metrics["coverage"].update(windowSeconds=int(elapsed) % subject.PUBLICATION_WINDOW,
+                               attemptedFiles=value + 1, acknowledgedFiles=value)
+    return subject._snapshot(metrics, elapsed)
+
+
+def test_completed_window_keeps_final_acks_separate_from_launch_relative_peaks(tmp_path):
+    (tmp_path / "emulebb-rust.jsonl").write_text(_window_event(window_index=4), encoding="utf-8")
+    (tmp_path / "emulebb-rust-1.jsonl").write_text(_window_event(skipped_windows=2), encoding="utf-8")
+    report = {"samples": [_window_sample(100, 1), _window_sample(17999, 3), _window_sample(18000, 11)]}
+    result = subject.completed_publication_windows(tmp_path, report)
+    assert result["status"] == "observed"
+    first, later = result["windows"]
+    assert first["sampledPeaks"] == {
+        "source": {"attempted": 4, "acknowledged": 3}, "keyword": {"attempted": 6, "acknowledged": 3},
+    }
+    assert first["source"] == {
+        "attempted": 8, "acknowledged": 7, "initial": {"attempted": 5, "acknowledged": 5},
+        "refresh": {"attempted": 3, "acknowledged": 2},
+    }
+    assert first["keyword"]["initial"] == {"attempted": 4, "acknowledged": 3}
+    assert first["skippedWindows"] == 2 and later["windowIndex"] == 4
+    assert "sampledPeaks" not in later and "private" not in json.dumps(result)
+
+
+def test_live_age_and_completed_duration_use_different_clocks(tmp_path):
+    # These ages and counts follow the first and post-reset polls in a six-hour LAN run.
+    sample = {**_window_sample(137.404, 0), "windowSeconds": 137, "attemptedKeywordFiles": 150}
+    later = {**_window_sample(209.450, 6), "windowSeconds": 209, "attemptedFiles": 34,
+             "attemptedKeywordFiles": 158, "acknowledgedKeywordFiles": 2}
+    reset = {**_window_sample(18109.929, 0), "windowSeconds": 108, "attemptedFiles": 0}
+    event = _window_event(source_attempted=39, source_acknowledged=8, keyword_attempted=158)
+    (tmp_path / "emulebb-rust.jsonl").write_text(event, encoding="utf-8")
+    result = subject.completed_publication_windows(tmp_path, {"samples": [sample, later, reset]})
+    assert result["status"] == "observed"
+    first, = result["windows"]
+    assert first["sampledPeaks"] == {
+        "source": {"attempted": 34, "acknowledged": 6}, "keyword": {"attempted": 158, "acknowledged": 2},
+    }
+    assert first["windowSeconds"] == 18000
+
+
+def test_sampled_truncation_cannot_disappear_in_final_counts(tmp_path):
+    sample = {**_window_sample(120, 1), "attemptedFiles": subject.IDENTITY_LIMIT, "countsTruncated": True}
+    event = _window_event(source_attempted=subject.IDENTITY_LIMIT)
+    (tmp_path / "emulebb-rust.jsonl").write_text(event, encoding="utf-8")
+    result = subject.completed_publication_windows(tmp_path, {"samples": [sample]})
+    assert result["status"] == "inconsistent"
+
+
+def test_missing_window_never_substitutes_samples_or_incomplete_records(tmp_path):
+    report = {"samples": [_window_sample(100, 1)]}
+    missing = {"status": "missing", "windows": []}
+    assert subject.completed_publication_windows(tmp_path, report) == missing
+    (tmp_path / "emulebb-rust.jsonl").write_text(
+        _window_event().replace("emulebb_core", "other") + _window_event(message="unrelated") + _window_event().strip(),
+        encoding="utf-8",
+    )
+    assert subject.completed_publication_windows(tmp_path, report) == missing
+
+
+@pytest.mark.parametrize("event", [
+    _window_event(window_index=True), _window_event(window_index=0), _window_event(skipped_windows=-1),
+    _window_event(window_seconds=18001), _window_event(counts_truncated=0), _window_event(source_attempted=131073),
+    _window_event(counts_truncated=True), _window_event(skipped_windows=2**64 - 2),
+    _window_event(keyword_acknowledged=False), _window_event(source_refresh_attempted=9),
+    _window_event(source_refresh_acknowledged=1), _window_event(keyword_refresh_acknowledged=3),
+    _window_event().replace("source_attempted", "missing"), "{Kad publication window completed\n",
+])
+def test_invalid_completed_window_does_not_expose_raw_data(tmp_path, event):
+    (tmp_path / "emulebb-rust.jsonl").write_text(event, encoding="utf-8")
+    assert subject.completed_publication_windows(tmp_path, {}) == {"status": "invalid", "windows": []}
+
+
+@pytest.mark.parametrize("index", [1, 3])
+def test_duplicate_or_missing_completed_window_is_inconsistent(tmp_path, index):
+    (tmp_path / "emulebb-rust.jsonl").write_text(_window_event() + _window_event(window_index=index), encoding="utf-8")
+    assert subject.completed_publication_windows(tmp_path, {}) == {"status": "inconsistent", "windows": []}
+
+
+def test_completed_window_flags_insufficient_counts_and_ambiguous_alignment(tmp_path):
+    path = tmp_path / "emulebb-rust.jsonl"
+    path.write_text(_window_event(), encoding="utf-8")
+    report = {"samples": [_window_sample(17000, 4)]}
+    assert subject.completed_publication_windows(tmp_path, report)["status"] == "inconsistent"
+    path.write_text(_window_event(counts_truncated=True, source_attempted=subject.IDENTITY_LIMIT), encoding="utf-8")
+    result = subject.completed_publication_windows(tmp_path, {"samples": [_window_sample(18100, 4)]})
+    assert result["status"] == "truncated"
+    assert result["windows"][0]["sampledPeaks"] is None
+
+
+@pytest.mark.parametrize("samples", [
+    None, [None], [_window_sample(1, 2), _window_sample(2, 1)], [_window_sample(2, 1), _window_sample(1, 2)],
+    [_window_sample(10, 1), {**_window_sample(15, 2), "windowSeconds": 2}],
+    [{**_window_sample(80, 1), "windowSeconds": 18000}],
+    [{**_window_sample(80, 1), "windowSeconds": 81}],
+    [{**_window_sample(80, 1), "windowSeconds": True}],
+    [{**_window_sample(80, 1), "countsTruncated": 1}],
+])
+def test_invalid_samples_cannot_discard_a_retained_window(tmp_path, samples):
+    (tmp_path / "emulebb-rust.jsonl").write_text(_window_event(), encoding="utf-8")
+    result = subject.completed_publication_windows(tmp_path, {"samples": samples})
+    assert result["status"] == "invalidSamples"
+    assert result["windows"][0]["keyword"]["attempted"] == 6
+
+
+def test_completed_window_report_is_bounded_by_observation_limit(tmp_path):
+    events = "".join(_window_event(window_index=index) for index in range(1, 36))
+    (tmp_path / "emulebb-rust.jsonl").write_text(events, encoding="utf-8")
+    assert subject.completed_publication_windows(tmp_path, {}) == {"status": "overflow", "windows": []}
 
 
 def test_invalid_metrics_and_regressing_counters_are_rejected():
