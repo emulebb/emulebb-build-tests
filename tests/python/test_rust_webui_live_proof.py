@@ -327,6 +327,31 @@ def test_file_link_sign_in_reports_only_the_interrupted_operation(monkeypatch, p
     page.remove_listener.assert_called_once()
 
 
+@pytest.mark.parametrize("fault", [None, "size", "redownload", "bad-id", "category", "duplicate"])
+def test_stopped_link_receipt_binds_single_byte_fixture_to_one_confirmed_job(fault):
+    from types import SimpleNamespace
+
+    digest = "b" * 32
+    link = f"ed2k://|file|Sample.bin|1|{digest}|/"
+    request = rust_webui_live_proof.stopped_link_request(link)
+    created = {"id": "1", "hash": digest, "sizeBytes": 1, "intent": "stopped", "category": None}
+    if fault == "size":
+        created["sizeBytes"] = True
+    elif fault == "redownload":
+        request["redownload"] = 0
+    elif fault == "bad-id":
+        created["id"] = "01"
+    elif fault == "category":
+        del created["category"]
+    response = SimpleNamespace(status=201, ok=True, json=lambda: {"data": created})
+    args = response, [request] * (2 if fault == "duplicate" else 1), link, digest, 1
+    if fault:
+        with pytest.raises(RuntimeError, match="exact requested"):
+            rust_webui_live_proof.confirmed_stopped_link(*args)
+    else:
+        assert rust_webui_live_proof.confirmed_stopped_link(*args) == "1"
+
+
 def test_file_link_browser_failure_receipt_never_contains_credentials(tmp_path, monkeypatch):
     import json
     import sys

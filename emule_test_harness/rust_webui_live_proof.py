@@ -90,6 +90,40 @@ class FileLinkBrowserFailure(RuntimeError):
         self.code = code
 
 
+def submit_api_key(page, api_key: str, *, timeout_ms: int, progress: dict) -> None:
+    progress["phase"] = "api-key-input"
+    page.get_by_placeholder("X-API-Key").fill(api_key)
+    progress["phase"] = "connect-submit"
+    page.get_by_role("button", name="Connect", exact=True).click(timeout=timeout_ms)
+
+
+def stopped_link_request(link: str) -> dict:
+    return {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped",
+            "category": None, "redownload": False}
+
+
+def confirmed_stopped_link(response, posts: list, link: str, file_hash: str, size_bytes: int) -> str:
+    """Authorize cleanup only after matching the exact request and creation receipt."""
+    created = response.json().get("data") if response.ok and response.status == 201 else None
+    candidate_id = created.get("id") if isinstance(created, dict) else None
+    if (posts != [stopped_link_request(link)] or posts[0]["redownload"] is not False
+            or not isinstance(candidate_id, str) or re.fullmatch(r"[1-9][0-9]{0,18}", candidate_id) is None
+            or int(candidate_id) > 9223372036854775807
+            or created.get("hash", "").lower() != file_hash
+            or type(created.get("sizeBytes")) is not int or created["sizeBytes"] != size_bytes
+            or created.get("intent") != "stopped" or created.get("category", ...) is not None):
+        raise RuntimeError("File-link confirmation did not submit the exact requested stopped download")
+    return candidate_id
+
+
+def remove_confirmed_download(base_url: str, api_key: str, download_id: str) -> None:
+    from .rust_local_ed2k import request_json
+
+    result = request_json(base_url, "POST", "/api/v1/downloads/remove", api_key,
+                          {"ids": [download_id], "deleteData": True}, expected_status=207)
+    _require_download_batch(result, download_id)
+
+
 def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
                            file_hash: str, size_bytes: int, cleanup_evidence: dict,
                            timeout_seconds: float = 30, progress: dict | None = None) -> dict:
@@ -117,7 +151,6 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         raise RuntimeError("File-link proof requires its own absent transfer hash")
     page.on("request", observe)
     handoff_url = base_url.rstrip("/") + "/downloads#" + urlencode({"ed2k": link})
-    from .rust_local_ed2k import request_json
 
     def reopen_handoff():
         page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
@@ -136,10 +169,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         page.get_by_role("heading", name="Connect to the local daemon").wait_for(timeout=timeout)
         if identities(rows()) != identities(baseline) or posts:
             raise RuntimeError("File-link handoff queued a transfer before authentication")
-        progress["phase"] = "api-key-input"
-        page.get_by_placeholder("X-API-Key").fill(api_key)
-        progress["phase"] = "connect-submit"
-        page.get_by_role("button", name="Connect", exact=True).click(timeout=timeout)
+        submit_api_key(page, api_key, timeout_ms=timeout, progress=progress)
         progress["phase"] = "link-prefill"
         field = page.get_by_label("eD2K links", exact=True)
         field.wait_for(timeout=timeout)
@@ -161,17 +191,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         with page.expect_response(lambda response: response.request.method == "POST"
                                   and urlparse(response.url).path == "/api/v1/downloads", timeout=timeout) as response:
             page.get_by_role("button", name="Add links", exact=True).click(timeout=timeout)
-        created = response.value.json().get("data") if response.value.ok and response.value.status == 201 else None
-        candidate_id = created.get("id") if isinstance(created, dict) else None
-        expected = {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped",
-                    "category": None, "redownload": False}
-        if (posts != [expected] or posts[0]["redownload"] is not False
-                or not isinstance(candidate_id, str) or re.fullmatch(r"[1-9][0-9]{0,18}", candidate_id) is None
-                or int(candidate_id) > 9223372036854775807
-                or created.get("hash", "").lower() != file_hash or created.get("sizeBytes") != size_bytes
-                or created.get("intent") != "stopped" or created.get("category", ...) is not None):
-            raise RuntimeError("File-link confirmation did not submit the exact requested stopped download")
-        download_id = candidate_id
+        download_id = confirmed_stopped_link(response.value, posts, link, file_hash, size_bytes)
         page.wait_for_function("location.hash === ''", timeout=timeout)
 
         def confirmed():
@@ -205,9 +225,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         # Remove only the job created by this disposable proof.
         try:
             if download_id is not None and any(item.get("id") == download_id for item in rows()):
-                result = request_json(base_url, "POST", "/api/v1/downloads/remove", api_key,
-                    {"ids": [download_id], "deleteData": True}, expected_status=207)
-                _require_download_batch(result, download_id)
+                remove_confirmed_download(base_url, api_key, download_id)
             if len(posts) > 1 or download_id is None and identities(rows()) != identities(baseline):
                 raise RuntimeError("File-link proof has an enqueue without a captured creation receipt")
             if identities(rows()) != identities(baseline):
@@ -518,16 +536,17 @@ def _save_settings_form(page, expected: dict, timeout_seconds: float) -> dict:
         page.remove_listener("request", observe)
 
 
-def _read_settings_form(page, *, base_url: str, api_key: str, timeout_seconds: float) -> tuple[dict, dict, dict]:
+def _read_settings_form(page, *, base_url: str, api_key: str, timeout_seconds: float,
+                        navigate: Callable = _click_primary_nav) -> tuple[dict, dict, dict]:
     """Capture a navigation-owned snapshot and prove its complete rendered form."""
     surface = api_data(base_url, "settings/surface", api_key)
     # WHY: Settings can already be selected by another proof step. Navigate from
     # Logs so the captured GET belongs to this load, without an implicit retry.
-    _click_primary_nav(page, "Logs", timeout_ms=int(timeout_seconds * 1000))
+    navigate(page, "Logs", timeout_ms=int(timeout_seconds * 1000))
     with page.expect_response(lambda response: response.request.method == "GET"
                               and urlparse(response.url).path == "/api/v1/settings",
                               timeout=int(timeout_seconds * 1000)) as observed:
-        _click_primary_nav(page, "Settings", timeout_ms=int(timeout_seconds * 1000))
+        navigate(page, "Settings", timeout_ms=int(timeout_seconds * 1000))
     response = observed.value
     if response.status != 200:
         raise RuntimeError("Settings navigation did not load the native snapshot")
@@ -618,10 +637,11 @@ def _verify_package_category_edits(page, *, base_url: str, api_key: str, root: P
 
 
 def _verify_settings_form(page, *, base_url: str, api_key: str,
-                          timeout_seconds: float, verify_edits: bool) -> dict:
+                          timeout_seconds: float, verify_edits: bool,
+                          navigate: Callable = _click_primary_nav) -> dict:
     """Read all native fields; optional writes belong only to disposable package profiles."""
     surface, snapshot, result = _read_settings_form(
-        page, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds)
+        page, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds, navigate=navigate)
     result["writes"] = 0
     if not verify_edits:
         return result

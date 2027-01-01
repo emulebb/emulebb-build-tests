@@ -3247,6 +3247,104 @@ def test_universal2_cli_binds_dmg_and_candidate_before_and_after_execution(monke
         assert result["sourceSha"] == source
 
 
+def _mobile_args(root):
+    return ["smoke-rust-release-package.py", "--release-dir", str(root), "--release-version", "0.1.2",
+            "--rust-repo", str(root), "--target-os", "windows", "--platform", "x64",
+            "--expected-source-sha", "a" * 40, "--expected-channel", "stable", "--verify-profile-ownership",
+            "--render-webui", "--verify-mobile-webui", "--report-path", str(root / "mobile.json")]
+
+
+@pytest.mark.parametrize("fault", ["--render-webui", "--verify-profile-ownership", "--report-path", "existing",
+                                   "channel", "platform", "installed", "linux", "macos", "upgrade", "capture"])
+def test_mobile_package_requires_fresh_strict_stable_portable_smoke(monkeypatch, tmp_path, fault):
+    args = _mobile_args(tmp_path)
+    if fault == "--report-path":
+        del args[-2:]
+    elif fault.startswith("--"):
+        args.remove(fault)
+    elif fault == "existing":
+        (tmp_path / "mobile.json").write_text("keep")
+    elif fault == "channel":
+        args[args.index("stable")] = "candidate"
+    elif fault == "platform":
+        args[args.index("x64")] = "x86"
+    elif fault == "installed":
+        args[args.index("windows")] = "linux"
+        args.extend(["--linux-install", "deb"])
+    elif fault in {"linux", "macos"}:
+        args[args.index("windows")] = fault
+    elif fault == "upgrade":
+        args.extend(["--upgrade-from-windows-zip", str(tmp_path / "old.zip")])
+    else:
+        args.append("--capture-public-webui")
+    monkeypatch.setattr(smoke.sys, "argv", args)
+    monkeypatch.setattr(smoke, "require_clean_git_source", lambda *a, **kw: pytest.fail("validated too late"))
+    with pytest.raises(SystemExit) as failure:
+        smoke.main()
+    assert failure.value.code == 2
+    if fault == "existing":
+        assert (tmp_path / "mobile.json").read_text() == "keep"
+
+
+@pytest.mark.parametrize("libc", [None, "gnu", "musl"])
+@pytest.mark.parametrize("complete", [True, False])
+def test_mobile_package_receipt_requires_all_four_cases(monkeypatch, tmp_path, libc, complete):
+    from emule_test_harness import paths
+
+    args = _mobile_args(tmp_path)
+    if libc:
+        args[args.index("windows")] = "linux"
+        args.extend(["--linux-libc", libc])
+    asset = tmp_path / ("emulebb-rust-v0.1.2-" + (f"linux-amd64-{libc}.tar.zst" if libc else "windows-x64.zip"))
+    asset.write_bytes(b"synthetic")
+    manifest = {"sha256": smoke.file_sha256(asset), "sbomSha256": "d" * 64}
+    asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(manifest))
+    proof = {"status": "passed", "cases": [
+        {"engine": engine, "width": width, "administration": True, "settingsRestored": True,
+         "sessionInterrupted": True, "cleanup": True}
+        for engine in ("chromium", "webkit") for width in (320, 390)]}
+    if not complete:
+        proof["cases"].pop()
+
+    def probe(package, root, **options):
+        assert package == asset and root.is_relative_to(tmp_path)
+        assert options["verify_mobile_webui"] and options["render_webui"] and options["verify_profile_ownership"]
+        assert options["expected_identity"]["channel"] == "stable"
+        return {"status": "passed", "appVersion": "0.1.2", "appBuild": "release", "appPlatform": "x64",
+                "appChannel": "stable", "appSourceRevision": "a" * 40, "webuiMobile": proof}
+
+    monkeypatch.setattr(paths, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(smoke, "_windows_host_identity", lambda: {"nativeMachine": 0x8664})
+    monkeypatch.setattr(smoke, "require_clean_git_source", lambda *a, **kw: SimpleNamespace(revision="a" * 40))
+    monkeypatch.setattr(smoke, "_verify_package_manifest", lambda *_: manifest)
+    monkeypatch.setattr(smoke, "_smoke_portable_archive" if libc else "_smoke_windows", probe)
+    monkeypatch.setattr(smoke.sys, "argv", args)
+    report = tmp_path / "mobile.json"
+    if complete:
+        assert smoke.main() == 0
+        assert json.loads(report.read_text())["results"][0]["webuiMobile"] == proof
+    else:
+        with pytest.raises(smoke.rust_mobile_package.MobileProofFailure, match="evidence"):
+            smoke.main()
+        assert not report.exists()
+
+
+def test_mobile_browser_preflight_precedes_all_package_launches(monkeypatch, tmp_path):
+    binary = tmp_path / "daemon"
+    binary.write_bytes(b"synthetic")
+    (tmp_path / "index.html").write_text("SPA")
+    monkeypatch.setattr(smoke, "_probe_linux_interface_pinning", lambda: pytest.fail("preflight too late"))
+
+    def missing():
+        raise smoke.rust_mobile_package.MobileProofFailure("browser-preflight", "webkit")
+
+    monkeypatch.setattr(smoke.rust_mobile_package, "require_mobile_browsers", missing)
+    with pytest.raises(smoke.rust_mobile_package.MobileProofFailure, match="browser-preflight"):
+        smoke._smoke_binary(binary, tmp_path, tmp_path, rust_repo=tmp_path, render_webui=True,
+                            verify_profile_ownership=True, verify_mobile_webui=True, profile_route="portable",
+                            expected_identity={"channel": "stable"})
+
+
 @pytest.mark.parametrize("missing", ["--render-webui", "--expected-channel", "--report-path"])
 def test_public_capture_requires_explicit_strict_owner_inputs_before_launch(monkeypatch, tmp_path, missing):
     arguments = ["smoke-rust-release-package.py", "--release-dir", str(tmp_path), "--release-version", "0.1.0-beta.2",

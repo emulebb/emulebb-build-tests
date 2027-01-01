@@ -56,6 +56,7 @@ from emule_test_harness.rust_local_ed2k import (  # noqa: E402
     WaitDeadlineExceeded,
     wait_for,
 )
+from emule_test_harness import rust_mobile_package  # noqa: E402
 from emule_test_harness.rust_webui_live_proof import (  # noqa: E402
     FileLinkBrowserFailure, run_file_link_browser_proof, run_webui_live_proof, sanitize_report_text,
 )
@@ -1478,6 +1479,7 @@ def _smoke_binary(
     rust_repo: Path,
     render_webui: bool,
     verify_profile_ownership: bool = False,
+    verify_mobile_webui: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
     verify_packet_exclusion: bool = False,
@@ -1490,6 +1492,11 @@ def _smoke_binary(
 ) -> dict[str, object]:
     if not binary.is_file() or not (webui / "index.html").is_file():
         raise RuntimeError("package is missing its daemon or embedded WebUI")
+    if verify_mobile_webui:
+        if (not render_webui or not verify_profile_ownership or profile_route != "portable"
+                or public_capture_path is not None or (expected_identity or {}).get("channel") != "stable"):
+            raise RuntimeError("Mobile WebUI proof requires a fresh strict Stable portable smoke")
+        rust_mobile_package.require_mobile_browsers()
     _probe_linux_interface_pinning()
     help_result = subprocess.run(
         [str(binary), "--help"], capture_output=True, text=True, timeout=20, check=True
@@ -1587,6 +1594,9 @@ def _smoke_binary(
         if strict_webui:
             # Keep the receiver's job IDs, snapshot counts and restart evidence independent.
             feature_proof["webuiFileLink"] = _verify_packaged_file_link(seeder_base_url, temp_root, expected_identity)
+            if verify_mobile_webui:
+                feature_proof["webuiMobile"] = rust_mobile_package.run_mobile_proof(
+                    base_url=seeder_base_url, api_key=API_KEY, identity=expected_identity)
         request_json(seeder_base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
         request_json(leecher_base_url, "POST", "/api/v1/servers/operations/connect", API_KEY)
         html = _request(seeder_base_url + "/").decode("utf-8")
@@ -1855,7 +1865,7 @@ def _smoke_binary(
     except Exception as error:
         failure = error
         if getattr(error, "package_smoke_diagnostics", {}).get("phase") in (
-            "verified-partial", "verified-partial-stop", "packet-diagnostics", "webui-file-link",
+            "verified-partial", "verified-partial-stop", "packet-diagnostics", "webui-file-link", "webui-mobile",
         ):
             # The check already carries a closed projection. Keep raw logs out of its traceback.
             raise
@@ -2041,6 +2051,7 @@ def _verify_windows_64_payload(archive: zipfile.ZipFile, arch: str) -> None:
 def _smoke_windows(
     asset: Path, temp_root: Path, *, rust_repo: Path, render_webui: bool,
     verify_profile_ownership: bool = False,
+    verify_mobile_webui: bool = False,
     expected_identity: dict[str, str] | None = None,
     public_capture_path: Path | None = None,
     verify_x86: bool = False,
@@ -2062,6 +2073,7 @@ def _smoke_windows(
         rust_repo=rust_repo,
         render_webui=render_webui,
         verify_profile_ownership=verify_profile_ownership,
+        verify_mobile_webui=verify_mobile_webui,
         expected_identity=expected_identity,
         verify_packet_exclusion=not verify_x86,
         large_file_bits=32 if verify_x86 else (64 if arch == "x64" else None),
@@ -2606,6 +2618,7 @@ def _unpack_portable_archive(asset: Path, temp_root: Path) -> None:
 
 def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
                             render_webui: bool, verify_profile_ownership: bool = False,
+                            verify_mobile_webui: bool = False,
                             expected_identity: dict[str, str] | None = None,
                             public_capture_path: Path | None = None,
                             portable_port: tuple[PortablePort, dict] | None = None,
@@ -2621,6 +2634,7 @@ def _smoke_portable_archive(asset: Path, temp_root: Path, *, rust_repo: Path,
     result = _smoke_binary(root / "emulebb-rust", root / "webui", temp_root,
                            rust_repo=rust_repo, render_webui=render_webui,
                            verify_profile_ownership=verify_profile_ownership, expected_identity=expected_identity,
+                           verify_mobile_webui=verify_mobile_webui,
                            public_capture_path=public_capture_path, local_single_transfer=local_single_transfer,
                            profile_route="portable" if portable_port is None else None,
                            **({"armv7_delivery_diagnostics": True} if armv7_delivery_diagnostics else {}))
@@ -3099,6 +3113,8 @@ def main() -> int:
         action="store_true",
         help="Check that the running packaged daemon rejects offline writers to its disposable profile.",
     )
+    parser.add_argument("--verify-mobile-webui", action="store_true",
+                        help="Also exercise phone Chromium and WebKit on a fresh strict Stable ZIP or Linux archive.")
     args = parser.parse_args()
     arch = args.platform.lower()
     windows_upgrade = args.upgrade_from_windows_zip is not None
@@ -3113,6 +3129,15 @@ def main() -> int:
                                             or stable_baseline_schema is None or stable_baseline_schema <= 0)):
         parser.error("Select an exact numbered Stable baseline version and schema together")
     upgrade = any(value is not None for value in (old_package, old_source, old_sha256, stable_baseline_version))
+    if args.verify_mobile_webui and (
+        not args.verify_profile_ownership or not args.render_webui or args.expected_channel != "stable"
+        or args.report_path is None or args.report_path.exists() or args.report_path.is_symlink()
+        or arch not in {"x64", "arm64"} or args.linux_install or args.capture_public_webui or upgrade
+        or args.expected_harness_sha is not None or args.retained_package_sha256 is not None
+        or (args.target_os, args.linux_libc) not in {("windows", None), ("linux", "gnu"), ("linux", "musl")}
+    ):
+        parser.error("--verify-mobile-webui requires fresh strict Stable Windows ZIP or Linux GNU/musl archive "
+                     "smoke with --render-webui, --verify-profile-ownership and a new --report-path")
     if upgrade:
         expected_target_os = "windows" if windows_upgrade else "linux"
         if (windows_upgrade == linux_upgrade or platform.machine().lower() not in {"x86_64", "amd64"}
@@ -3213,7 +3238,7 @@ def main() -> int:
             parser.error("Failure report needs a fresh, separate path under the workspace output root")
     harness_before = require_clean_git_source(REPO_ROOT, label="Package smoke harness")
     verify_rust = (windows_x86 or portable_port is not None or args.full_installed_musl or upgrade
-                   or args.verify_deb_install)
+                   or args.verify_deb_install or args.verify_mobile_webui)
     if verify_rust:
         rust_before = require_clean_git_source(args.rust_repo, label="Package smoke Rust source")
         if rust_before.revision != args.expected_source_sha:
@@ -3350,6 +3375,7 @@ def main() -> int:
                     result = smoke(
                         asset, child, render_webui=args.render_webui,
                         verify_profile_ownership=args.verify_profile_ownership,
+                        **({"verify_mobile_webui": True} if args.verify_mobile_webui else {}),
                         **({"manifest": manifest} if installed_musl or basic_deb else {}),
                         **({"rust_repo": args.rust_repo.resolve()} if not basic_startup else {}),
                         **({"full_installed_musl": True} if args.full_installed_musl else {}),
@@ -3361,6 +3387,8 @@ def main() -> int:
                         **({"expected_identity": expected_identity} if expected_identity is not None else {}),
                         **({"public_capture_path": capture} if capture is not None else {}),
                     )
+                if args.verify_mobile_webui:
+                    rust_mobile_package.require_mobile_evidence(result.get("webuiMobile"))
                 if args.require_large_file_offsets and result.get("largeFileOffsets", {}).get("status") != "passed":
                     reason = result.get("largeFileOffsets", {}).get("reason", "missing evidence")
                     raise RuntimeError(f"Required packaged large-file offset proof unavailable: {reason}")
@@ -3444,7 +3472,8 @@ def main() -> int:
     report_json = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        with args.report_path.open("x" if windows_x86 or portable_port is not None or upgrade else "w", encoding="utf-8") as stream:
+        exclusive = windows_x86 or portable_port is not None or upgrade or args.verify_mobile_webui
+        with args.report_path.open("x" if exclusive else "w", encoding="utf-8") as stream:
             stream.write(report_json)
     print(report_json, end="")
     return 0
