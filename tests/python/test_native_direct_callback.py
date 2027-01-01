@@ -83,6 +83,26 @@ def test_independent_capture_requires_both_controls_and_one_source_port():
             callback.capture_frames(invalid, **kwargs)
 
 
+def test_self_dial_capture_rejects_a_syn_even_without_a_tcp_handshake(monkeypatch, tmp_path):
+    sender, control = "198.51.100.5", "192.0.2.1"
+    rows = [f"{control}\t12\t{b'callback-start'.hex()}", f"{PEER.bind_ip}\t1025\t{EXPECTED.hex()}",
+            f"{control}\t12\t{b'callback-end'.hex()}"]
+
+    def observe(owned, directory, source, witness, selection, fields):
+        assert source == sender and witness == control
+        assert f"udp and src host {sender} and dst host {PEER.bind_ip} and dst port {PEER.udp_port}" in selection
+        assert f"tcp and src host {sender} and dst host {sender} and dst port 4662" in selection
+        assert "tcp[tcpflags] & tcp-syn" in selection and fields[0] == "ip.dst"
+        return lambda: "\n".join(rows)
+
+    monkeypatch.setattr(callback, "observe_lan_frames", observe)
+    finish = callback.start_capture(None, tmp_path, sender, PEER.bind_ip, control, PEER.udp_port, self_tcp_port=4662)
+    assert finish(1025) == [EXPECTED]
+    rows.insert(2, f"{sender}\t\t")
+    with pytest.raises(ValueError, match="TCP self-dial"):
+        finish(1025)
+
+
 def test_source_index_bootstrap_uses_the_advertised_file_range():
     from urllib.request import ProxyHandler, build_opener
 

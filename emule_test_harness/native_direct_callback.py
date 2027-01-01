@@ -193,16 +193,26 @@ def observe_lan_frames(owned: ExitStack, directory: Path, sender: str, control: 
     return finish
 
 
-def start_capture(owned: ExitStack, directory: Path, sender: str, peer: str, control: str, port: int):
-    """Observe only the owned callback endpoint and a private UDP capture control."""
+def start_capture(owned: ExitStack, directory: Path, sender: str, peer: str, control: str, port: int,
+                  *, self_tcp_port: int | None = None):
+    """Witness the callback datagrams and optionally reject even a failed self-connect."""
+    selection = f"udp and src host {sender} and dst host {peer} and dst port {port}"
+    if self_tcp_port is not None:
+        if sender in (peer, control) or not 0 < self_tcp_port <= 65535:
+            raise ValueError("Expected an independent self-dial witness")
+        # A SYN is observable before a TCP handshake, HELLO or obfuscation can fail.
+        selection = (f"({selection}) or (tcp and src host {sender} and dst host {sender} "
+                     f"and dst port {self_tcp_port} and tcp[tcpflags] & tcp-syn != 0)")
     observe = observe_lan_frames(
-        owned, directory, sender, control,
-        f"udp and src host {sender} and dst host {peer} and dst port {port}",
+        owned, directory, sender, control, selection,
         ("ip.dst", "udp.srcport", "udp.payload"),
     )
 
     def finish(source_port: int):
-        return capture_frames(observe(), peer=peer, control=control, source_port=source_port)
+        lines = observe()
+        if self_tcp_port is not None and any(line.startswith(sender + "\t") for line in lines.splitlines()):
+            raise ValueError("Captured a TCP self-dial at the reader's listening port")
+        return capture_frames(lines, peer=peer, control=control, source_port=source_port)
 
     return finish
 
@@ -600,7 +610,7 @@ class CallbackClient:
 
 def start_callback_client(
     owned, *, dtt, args, rust_repo, exe, bind, reporters, directory, enabled, queued, low_id=None,
-    download_limit=None,
+    download_limit=None, ports=None, callback_timeout=None,
 ) -> CallbackClient:
     """Start the registered Rust peer on its own server and local Kad routes."""
     if len(reporters) != 10:
@@ -612,7 +622,8 @@ def start_callback_client(
     output = directory / "rust-direct-callback.out"
     server = _server(owned, bind)
     server_port = server.getsockname()[1]
-    ports = dtt.choose_distinct_ports(bind)
+    if ports is None:
+        ports = dtt.choose_distinct_ports(bind)
     tcp, udp = ports["client1_tcp"], ports["client1_udp"]
     with socket.create_server(("127.0.0.1", 0)) as http:
         rest_port = http.getsockname()[1]
@@ -628,6 +639,8 @@ def start_callback_client(
             "network.p2p.tcpPort": tcp, "network.p2p.udpPort": udp,
             "security.obfuscationEnabled": enabled, "storage.incomingDirectory": str(incoming),
             "network.servers.acceptServerListUpdates": False,
+            **({"network.connections.connectTimeoutSeconds": callback_timeout,
+                "network.connections.callbackTimeoutSeconds": callback_timeout} if callback_timeout else {}),
             **({"transfers.downloadLimitBytesPerSecond": download_limit} if download_limit else {}),
             **({"transfers.upload.baseSlots": 1, "transfers.upload.elasticPercent": 0} if queued else {}),
         },

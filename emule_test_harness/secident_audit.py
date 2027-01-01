@@ -225,10 +225,19 @@ def audit_client_secident(
 
 def verified_native_transfer(
     events, *, peer_hash: bytes, peer_port: int, file_hash: str, upload: bool, expected_ip: str,
+    callback: bool = False,
 ) -> dict[str, Any]:
     """Match one native exchange and its file grant, retaining no raw identity packets."""
+    if callback and upload:
+        raise ValueError("The callback reader must be downloading")
     request_direction, reply_direction = ("recv", "send") if upload else ("send", "recv")
+    # A returning source opens the socket from an ephemeral port. The listener
+    # hands that same socket to the probe and download after the HELLO exchange.
+    inbound = upload or callback
+    hello_direction, answer_direction = ("recv", "send") if inbound else ("send", "recv")
     flows = {"listener"} if upload else {"native_download", "source_probe"}
+    if callback:
+        flows.add("listener")
     session, endpoint = [], None
     for event in events:
         if event.get("family") != "ed2k_tcp" or event.get("event") not in {"packet", "state"}:
@@ -237,7 +246,7 @@ def verified_native_transfer(
         if body.get("flow") not in flows:
             continue
         address = event["keys"].get("peer", "")
-        if address.rpartition(":")[0] != expected_ip or (not upload and address != f"{expected_ip}:{peer_port}"):
+        if address.rpartition(":")[0] != expected_ip or (not inbound and address != f"{expected_ip}:{peer_port}"):
             continue
         direction, operation = body.get("direction"), body.get("opcodeName")
         if event["event"] == "packet":
@@ -245,7 +254,7 @@ def verified_native_transfer(
                 continue
             if body.get("outcome") != ("send_succeeded" if direction == "send" else "accepted"):
                 continue
-        if operation == "OP_HELLO" and direction == request_direction:
+        if operation == "OP_HELLO" and direction == hello_direction:
             if endpoint is not None:
                 raise ValueError("Ambiguous second HELLO during the identity exchange")
             endpoint = address
@@ -273,14 +282,16 @@ def verified_native_transfer(
             raise ValueError(f"Expected exactly one {direction} {name}, got {len(matches)}")
         return matches[0]
 
-    hello = one("OP_HELLO", request_direction)
-    answer = one("OP_HELLOANSWER", reply_direction)
+    hello = one("OP_HELLO", hello_direction)
+    answer = one("OP_HELLOANSWER", answer_direction)
+    if callback and any(row["body"]["flow"] != "listener" for row in (hello, answer)):
+        raise ValueError("Expected the callback greeting on the accepted connection")
     obfuscated = hello["body"].get("obfuscated")
     if not isinstance(obfuscated, bool) or answer["body"].get("obfuscated") is not obfuscated:
         raise ValueError("Missing or inconsistent peer transport on HELLO and reply")
-    native = hello if upload else answer
+    native = hello if inbound else answer
     remote = bytes.fromhex(native["body"]["payloadHex"])
-    if upload:
+    if inbound:
         if remote[:1] != b"\x10":
             raise ValueError("Invalid native HELLO identity length")
         remote = remote[1:]

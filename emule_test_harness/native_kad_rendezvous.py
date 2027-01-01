@@ -88,8 +88,10 @@ def relay_node_id(*, stock: bool = False) -> bytes:
 
 
 def source_entry(peer: NativeKadPeer, relay: NativeKadPeer, digest: bytes, size: int, *,
-                 stock_layout: bool = False, crypt: int = 1):
-    """Offer type 3 only. Preserve the legacy aMule layout for existing compatibility controls."""
+                 stock_layout: bool = False, crypt: int = 1, source_type: int = 3):
+    """Offer a Buddy-only source, preserving the legacy aMule layout for existing controls."""
+    if source_type not in (3, 5):
+        raise ValueError("A Buddy offer requires Kad source type 3 or 5")
     identity = buddy_id(peer)
     if stock_layout:
         # Current AddKadBuddyRouteTags follows stock. The source tag
@@ -97,7 +99,7 @@ def source_entry(peer: NativeKadPeer, relay: NativeKadPeer, digest: bytes, size:
         identity = wire_id(identity, "stock source Buddy ID")
     identity = identity.hex()
     tags = [
-        _kad_tag(wire.TAGTYPE_UINT8, 0xFF, b"\x03"),
+        _kad_tag(wire.TAGTYPE_UINT8, 0xFF, bytes([source_type])),
         _kad_tag(wire.TAGTYPE_UINT32, 0xFE, socket.inet_aton(peer.bind_ip)[::-1]),
         _kad_tag(wire.TAGTYPE_UINT16, 0xFD, struct.pack("<H", peer.tcp_port)),
         _kad_tag(wire.TAGTYPE_UINT16, 0xFC, struct.pack("<H", peer.udp_port)),
