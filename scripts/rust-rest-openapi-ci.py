@@ -3001,13 +3001,15 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
         if os.name == "nt":
             from emule_test_harness.rust_shared_library_fixture import prove_locked_read_recovery
 
+            failure_context: dict[str, object] = {"stage": "setup"}
             try:
                 report["lockedReadRecovery"] = prove_locked_read_recovery(
                     base_url=base_url, api_key=API_KEY,
-                    root=profile_dir / "locked-read", database=metadata_path,
+                    root=profile_dir / "locked-read", database=metadata_path, failure_context=failure_context,
                 )
             except Exception as error:
-                # Only emit a fixed label. SQLite and filesystem errors may include local paths.
+                # Never copy exception text from SQLite or the file system into this report.
+                report["lockedReadRecovery"] = {"status": "failed", **failure_context}
                 raise RuntimeError("Windows locked read recovery failed") from error
         report["status"] = "passed"
     except rust_rest_conformance.RestConformanceError as exc:

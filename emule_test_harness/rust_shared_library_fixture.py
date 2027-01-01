@@ -620,7 +620,7 @@ def _age_locked_failure(db: sqlite3.Connection, path_id: int, fingerprint: bytes
 
 
 def prove_locked_read_recovery(
-    *, base_url: str, api_key: str, root: Path, database: Path
+    *, base_url: str, api_key: str, root: Path, database: Path, failure_context: dict[str, object],
 ) -> dict[str, object]:
     """Exercise ordinary full scans against one fresh unwatched Windows root in a disposable profile."""
     if os.name != "nt":
@@ -639,11 +639,18 @@ def prove_locked_read_recovery(
             return None
         return progress
 
+    # Record only fixture-defined phases and numeric counters. Exceptions may contain paths.
+    failure_context["stage"] = "registration"
     root.mkdir(exist_ok=False)
     registered = request("/library/roots", "POST", {"path": str(root), "watchEnabled": False})["data"]
     if registered["watchEnabled"] is not False or registered["watchState"] != "disabled":
         raise RuntimeError("Locked read root must have watching disabled")
-    wait_until("empty root registration", 15, settled)
+    registration = wait_until("empty root registration", 15, settled)
+    if registration["phase"] != "idle" or registration["errorCode"] is not None:
+        raise RuntimeError("Locked read root registration scan failed")
+    if next(iter_library_files(request, view="shared", limit=1), None) is not None:
+        raise RuntimeError("Locked read recovery requires an empty shared catalog")
+    failure_context["stage"] = "lock"
     path = root / "Synthetic.Locked.Read.bin"
     payload = deterministic_payload(0, 65536, generation="locked-read")
     path.write_bytes(payload)
@@ -652,28 +659,37 @@ def prove_locked_read_recovery(
     passes = {}
 
     def scan(stage: str, *, failed: int = 0, skipped: int = 0, hashed: int = 0,
-             shared: int = 0) -> dict:
+             reused: int = 0) -> dict:
+        failure_context.clear()
+        failure_context["stage"] = stage
         request("/library/scan", "POST")
         progress = wait_until(stage, 15, settled)
-        expected = {"plannedHashCount": failed + hashed, "hashedCount": hashed,
+        expected = {"scannedCount": 1, "newCount": failed + hashed, "changedCount": 0,
+                    "plannedHashCount": failed + hashed, "hashedCount": hashed, "reusedCount": reused,
                     "failedHashCount": failed, "skippedFailedCount": skipped,
-                    "statFailedCount": 0, "missingFingerprintCount": 0}
+                    "statFailedCount": 0, "missingFingerprintCount": 0, "activeHashCount": 0}
         actual = {key: progress[key] for key in expected}
-        if progress["phase"] != "idle" or progress["errorCode"] is not None or actual != expected:
-            raise RuntimeError(f"Unexpected locked read scan at {stage}: {actual}")
+        failure_context["counts"] = {k: v for k, v in actual.items() if type(v) is int}
+        if (progress["phase"] != "idle" or progress["errorCode"] is not None
+                or any(type(value) is not int for value in actual.values()) or actual != expected):
+            raise RuntimeError(f"Unexpected locked read scan at {stage}")
         if windows_native_fingerprint(path) != original:
             raise RuntimeError(f"Locked read fingerprint changed at {stage}")
-        rows = list(iter_library_files(request, view="shared", root_id=str(registered["id"])))
-        if len(rows) != shared or any(row["displayName"] != path.name or row["sizeBytes"] != len(payload)
-                                     or not row["present"] or not row["sharingEnabled"] for row in rows):
+        rows = list(iter_library_files(request, view="shared", root_id=registered["id"]))
+        if len(rows) != hashed + reused or any(
+            row["displayName"] != path.name or row["sizeBytes"] != len(payload)
+            or row["present"] is not True or row["sharingEnabled"] is not True for row in rows
+        ):
             raise RuntimeError(f"Unexpected locked root publication at {stage}")
-        passes[stage] = {**actual, "rootSharedCount": len(rows), "reusedCount": progress["reusedCount"]}
+        passes[stage] = {**actual, "rootSharedCount": len(rows)}
         return rows[0] if rows else {}
 
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as db:
         with _locked_payload(path):
             for stage in ("initial", "lockedRetry"):
-                scan(stage, failed=1)
+                # WHY: the empty catalog bootstraps one failed read. The full
+                # walk then skips that same fingerprint inside its I/O cooldown.
+                scan(stage, failed=1, skipped=1)
                 failures = db.execute(
                     """SELECT f.path_id, p.display_path, f.updated_at_s
                        FROM shared_file_scan_failures f JOIN local_paths p ON p.id=f.path_id
@@ -689,8 +705,8 @@ def prove_locked_read_recovery(
         if path.read_bytes() != payload:
             raise RuntimeError("Locked payload changed after release")
         recovered_hashes = set()
-        for stage, hashed in (("unlockedRetry", 1), ("reuse", 0)):
-            row = scan(stage, hashed=hashed, shared=1)
+        for stage, hashed, reused in (("unlockedRetry", 1, 0), ("reuse", 0, 1)):
+            row = scan(stage, hashed=hashed, reused=reused)
             recovered_hashes.add(row["hash"])
             if db.execute("SELECT 1 FROM shared_file_scan_failures WHERE path_id=? OR source_fingerprint=?",
                           (path_id, fingerprint)).fetchone():
@@ -702,8 +718,8 @@ def prove_locked_read_recovery(
             ).fetchone()
             if verified != (fingerprint,):
                 raise RuntimeError(f"Recovered share lost its native fingerprint at {stage}")
-        if len(recovered_hashes) != 1 or passes["reuse"]["reusedCount"] != passes["initial"]["reusedCount"] + 1:
-            raise RuntimeError("Recovered share was not reused on the next full scan")
+        if len(recovered_hashes) != 1:
+            raise RuntimeError("Recovered share hash changed on the next full scan")
     return {"status": "passed", "controlReadDeniedAfterOpen": True, "watchEnabled": False,
             "fingerprintUnchanged": True, "failureCleared": True, "cooldownBackdateSeconds": 61,
             "passes": passes}
