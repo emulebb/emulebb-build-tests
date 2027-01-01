@@ -235,13 +235,28 @@ def test_image_proves_expected_runtime_release_identity(image_runtime, architect
 @pytest.mark.parametrize("fault", [
     "", "implicit", "different_root", "different_binary", "missing_db", "missing_lock",
     "opened", "other_error", "shadow_settings", "shadow_db", "shadow_lock", "symlink", "missing_file",
+    "no_template", "template_link", "template_mode", "template_uid", "template_gid", "hardlink",
+    "bad_digest", "wrong_digest_path", "extra_output",
 ])
 def test_archive_daemon_owns_only_the_intended_profile(image_runtime, monkeypatch, fault):
     binary, profile = "/usr/lib/emulebb-rust/emulebb-rust", "/config/emulebb-rust"
     files = ["emulebb-rust-settings.toml", "emulebb-rust-metadata.db", ".emulebb-profile.lock"]
+    template = "/usr/lib/emulebb-rust/" + files[0]
     seen, original = [], smoke.docker
 
     def docker(*args, **kwargs):
+        if args[0] == "exec" and args[2] == "stat" and args[-1] == template:
+            assert args[3:] == ("-c", "%u:%g:%a:%h", template)
+            seen.append("template")
+            modes = {"template_mode": "0:0:644:1", "template_uid": "1:0:600:1", "template_gid": "0:1:600:1",
+                     "hardlink": "0:0:600:2"}
+            return SimpleNamespace(stdout=modes.get(fault, "0:0:600:1") + "\n")
+        if args[0] == "exec" and args[2:] == ("sha256sum", template):
+            seen.append("digest")
+            digest = "bad" if fault == "bad_digest" else "e" * 64
+            path = "/tmp/shadow" if fault == "wrong_digest_path" else template
+            extra = " excess" if fault == "extra_output" else ""
+            return SimpleNamespace(stdout=f"{digest}  {path}{extra}\n")
         if args[0] == "exec" and "find" in args:
             assert all(path in args for path in ("/", "/config", "/data", "/tmp", "/run"))
             assert "-xdev" in args and "-printf" in args and all(name in args for name in files)
@@ -251,6 +266,8 @@ def test_archive_daemon_owns_only_the_intended_profile(image_runtime, monkeypatc
                 hits.pop()
             if fault == "symlink":
                 hits[1] = f"l:{profile}/{files[1]}"
+            if fault != "no_template":
+                hits.append(("l:" if fault == "template_link" else "f:") + template)
             if fault.startswith("shadow_"):
                 hits.append({"shadow_settings": "f:/tmp/" + files[0],
                              "shadow_db": "f:/usr/lib/emulebb-rust/" + files[1],
@@ -284,10 +301,10 @@ def test_archive_daemon_owns_only_the_intended_profile(image_runtime, monkeypatc
         assert image_runtime.key not in str(error.value)
         return
     result = run_image_runtime(image_runtime, verify_profile_ownership=True)
-    assert seen == ["args", "open", "contender", "inventory"]
+    assert seen == ["args", "open", "contender", "inventory", "template", "digest"]
     assert result["profileSelection"] == {
         "observedRoot": profile, "databaseOpen": True, "leaseOpen": True, "profileBusy": True,
-        "outsideProfileFiles": False,
+        "outsideProfileFiles": False, "packagedTemplateSha256": "e" * 64,
     }
     assert image_runtime.key not in str(result)
 
@@ -410,6 +427,42 @@ def test_image_rejects_wrong_runtime_release_identity(image_runtime, field, valu
         run_image_runtime(image_runtime, expected_version="1.0.0", expected_channel="stable", expected_source="c" * 40)
     assert image_runtime.calls[-2][0][:2] == ("rm", "--force")
     assert image_runtime.calls[-1][0][:2] == ("network", "rm")
+
+
+@pytest.mark.parametrize("system,machine,server,selected", [
+    ("Linux", "x86_64", "linux/amd64", []),
+    ("Linux", "x86_64", "linux/amd64", ["linux/amd64", "linux/arm64"]),
+    ("Linux", "x86_64", "linux/amd64", ["linux/arm64"]),
+    ("Linux", "aarch64", "linux/amd64", ["linux/arm64"]),
+    ("Linux", "unknown", "linux/arm64", ["linux/arm64"]),
+    ("Darwin", "x86_64", "linux/amd64", ["linux/amd64"]),
+])
+def test_archive_ownership_rejects_non_native_hosts_before_loading(
+        tmp_path, monkeypatch, system, machine, server, selected):
+    archive = tmp_path / "image.oci.tar"
+    archive.write_bytes(b"archive")
+    monkeypatch.setattr(smoke, "oci_platform_identities", lambda _path: {"linux/amd64": {}, "linux/arm64": {}})
+    platforms = [arg for cpu in selected for arg in ("--platform", cpu)]
+    monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--archive", str(archive),
+                                     "--image", "local/test:stable", "--verify-profile-ownership", *platforms])
+    monkeypatch.setattr(smoke.host_platform, "machine", lambda: machine)
+    monkeypatch.setattr(smoke.host_platform, "system", lambda: system)
+
+    def docker(*args, **kwargs):
+        assert args == ("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}")
+        return SimpleNamespace(stdout=server + "\n")
+
+    monkeypatch.setattr(smoke, "docker", docker)
+    with pytest.raises(RuntimeError, match="native"):
+        smoke.main()
+
+
+@pytest.mark.parametrize("machine,platform", [("x86_64", "linux/amd64"), ("aarch64", "linux/arm64")])
+def test_native_profile_host_matches_local_linux_and_docker(monkeypatch, machine, platform):
+    monkeypatch.setattr(smoke.host_platform, "machine", lambda: machine)
+    monkeypatch.setattr(smoke.host_platform, "system", lambda: "Linux")
+    monkeypatch.setattr(smoke, "docker", lambda *args: SimpleNamespace(stdout=platform + "\n"))
+    smoke._require_native_linux(platform, "Profile ownership")
 
 
 def test_archive_cli_binds_expected_runtime_identity_to_the_manifest(tmp_path, monkeypatch):

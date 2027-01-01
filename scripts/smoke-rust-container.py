@@ -327,11 +327,21 @@ def _verify_archive_profile(container: str, pid: str) -> dict[str, object]:
     matches = docker("exec", container, "find", "/", "/config", "/data", "/tmp", "/run",
                      "-xdev", "-ignore_readdir_race", "(", "-name", files[0], "-o", "-name", files[1],
                      "-o", "-name", files[2], ")", "-printf", r"%y:%p\0").stdout
+    # The DEB also installs a bootstrap for direct CLI users. The running
+    # profile's database and lease must stay under the /config mount.
+    template = f"/usr/lib/emulebb-rust/{RUST_PROFILE_SETTINGS_FILE}"
     expected = {f"f:{_PROFILE}/{name}" for name in files}
+    expected.add(f"f:{template}")
     if set(matches.removesuffix("\0").split("\0")) != expected:
         raise RuntimeError("Unexpected or missing profile files in the image")
+    owner_mode = docker("exec", container, "stat", "-c", "%u:%g:%a:%h", template).stdout.strip()
+    if owner_mode != "0:0:600:1":
+        raise RuntimeError("Unexpected profile template owner, permissions or link count")
+    digest = docker("exec", container, "sha256sum", template).stdout.split()
+    if len(digest) != 2 or digest[1] != template or not re.fullmatch(r"[a-f0-9]{64}", digest[0]):
+        raise RuntimeError("Missing or invalid profile template digest")
     return {"observedRoot": _PROFILE, "databaseOpen": True, "leaseOpen": True, "profileBusy": True,
-            "outsideProfileFiles": False}
+            "outsideProfileFiles": False, "packagedTemplateSha256": digest[0]}
 
 
 def _running_owner(container: str, run_id: str) -> str:
@@ -800,15 +810,19 @@ def _nas_finish_transfer(runtime: dict, download_id: str, ed2k_hash: str, digest
         raise RuntimeError("NAS resumed payload differs from the exact fixture size or SHA-256")
 
 
+def _require_native_linux(platform: str, check: str) -> None:
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(host_platform.machine())
+    if (host_platform.system() != "Linux" or platform != f"linux/{architecture}"
+            or docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").stdout.strip() != platform):
+        raise RuntimeError(f"{check} requires Docker and Linux on the selected native CPU")
+
+
 def smoke_compose(compose_file: Path, share_file: Path | None, image: str, platform: str,
                   version: str, scratch_root: Path, report: dict, *, plain: bool = False,
                   test_image: str | None = None, expected_source: str | None = None,
                   expected_channel: str | None = None, require_shutdown_completion: bool = False) -> None:
     """Run the direct or NAS bundle through the same native Compose lifecycle fixture."""
-    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(host_platform.machine())
-    if (host_platform.system() != "Linux" or platform != f"linux/{architecture}"
-            or docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").stdout.strip() != platform):
-        raise RuntimeError("Compose smoke requires Docker and Linux on the selected native CPU")
+    _require_native_linux(platform, "Compose smoke")
     if getproxies().get("http") and not proxy_bypass("127.0.0.1"):
         raise RuntimeError("Compose transfer REST requires a direct loopback connection")
     if test_image is not None:
@@ -1038,7 +1052,7 @@ def main() -> int:
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
     parser.add_argument("--report-path", type=Path)
     parser.add_argument("--verify-profile-ownership", action="store_true",
-                        help="Check the Debian daemon's active profile, database and exclusive lease in the archive.")
+                        help="Check the Debian profile, database and lease on one native Linux --platform.")
     parser.add_argument("--verify-startup-retry", action="store_true",
                         help="Require repeated supervised startup errors and recovery on the same archive container.")
     parser.add_argument("--require-daemon-shutdown-completion", action="store_true",
@@ -1100,6 +1114,12 @@ def main() -> int:
     selected = args.platform or ["linux/amd64", "linux/arm64"]
     if not selected or len(set(selected)) != len(selected) or set(selected) - identities.keys():
         raise RuntimeError("OCI archive does not contain exactly one image for every requested platform")
+    if args.verify_profile_ownership:
+        # Under user-space emulation /proc can identify the interpreter.
+        # Require the native executable before inspecting descriptors.
+        if len(selected) != 1:
+            raise RuntimeError("Profile ownership requires one native platform per invocation")
+        _require_native_linux(selected[0], "Profile ownership")
     with args.archive.open("rb") as stream:
         archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     report = {"schema": "emulebb.rust.image-smoke/5", "status": "failed", "image": args.image,
