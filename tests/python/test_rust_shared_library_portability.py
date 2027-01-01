@@ -4,13 +4,16 @@ import mmap
 import os
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from emule_test_harness import rust_shared_library_fixture as fixture
 from emule_test_harness import rust_shared_library_storage as storage
+from emule_test_harness import vm_guest_profiles
 
 
 @pytest.mark.unit
@@ -46,6 +49,102 @@ def test_locked_failure_age_is_guarded_and_scoped():
         assert db.execute("SELECT updated_at_s FROM shared_file_scan_failures ORDER BY path_id").fetchall() == [
             (39,), (100,), (100,),
         ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("populated", "empty shared catalog"),
+    ("missingSkip", "scan at initial$"),
+    ("extraAttempt", "scan at lockedRetryCooldown$"),
+    ("publishedEarly", "publication at initialCooldown$"),
+    ("unverified", "native fingerprint at unlockedRetry$"),
+    ("missingReuse", "scan at reuse$"),
+])
+def test_locked_read_recovery_requires_exact_scan_sequence(tmp_path, monkeypatch, fault, error):
+    root = tmp_path / "shared"
+    path = root / "Synthetic.Locked.Read.bin"
+    database = tmp_path / "metadata.sqlite"
+    row = {"hash": "ab" * 16, "displayName": path.name, "sizeBytes": 65536,
+           "present": True, "sharingEnabled": True}
+    # Failed, skipped, hashed and reused are independent counters across the two walks.
+    stages = {
+        "initial": (1, 1, 0, 0),
+        "initialCooldown": (0, 1, 0, 0),
+        "lockedRetry": (1, 1, 0, 0),
+        "lockedRetryCooldown": (0, 1, 0, 0),
+        "unlockedRetry": (0, 0, 1, 0),
+        "reuse": (0, 0, 0, 1),
+    }
+    remaining = iter(stages)
+    stage = None
+    monkeypatch.setattr(fixture, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(fixture, "_locked_payload", lambda path: nullcontext())
+    monkeypatch.setattr(fixture, "windows_native_fingerprint", lambda path: b"fixture")
+    monkeypatch.setattr(fixture, "encode_fingerprint", lambda value: value)
+
+    def request(base_url, route, *, method, body, **kwargs):
+        nonlocal stage
+        if route == "/api/v1/library/roots":
+            assert method == "POST" and body == {"path": str(root), "watchEnabled": False}
+            return {"data": {"id": "7", "watchEnabled": False, "watchState": "disabled"}}
+        if route.startswith("/api/v1/library/files?"):
+            query = parse_qs(urlsplit(route).query)
+            assert query["view"] == ["shared"]
+            assert query.get("rootId") == (["7"] if stage else None)
+            visible = (stage in ("unlockedRetry", "reuse") or (not stage and fault == "populated")
+                       or (stage == "initialCooldown" and fault == "publishedEarly"))
+            return {"data": [row] if visible else [], "meta": {"hasMore": False, "nextCursor": None}}
+        assert route == "/api/v1/library/scan"
+        if method == "POST":
+            stage = next(remaining)
+            with db:
+                if stage in ("lockedRetry", "unlockedRetry"):
+                    assert db.execute("SELECT updated_at_s FROM shared_file_scan_failures").fetchall() == [(39,)]
+                if stage in ("initial", "lockedRetry"):
+                    db.execute("INSERT OR REPLACE INTO shared_file_scan_failures VALUES (1, ?, 65536, 100, ?)",
+                               (b"fixture", "ingest I/O failed"))
+                if stage == "unlockedRetry":
+                    db.execute("DELETE FROM shared_file_scan_failures WHERE path_id=1")
+                    if fault != "unverified":
+                        db.execute("INSERT INTO local_file_instances VALUES (1, 2, ?)", (b"fixture",))
+        failed, skipped, hashed, reused = stages.get(stage, (0, 0, 0, 0))
+        progress = {"phase": "idle", "errorCode": None, "running": False, "pending": False,
+                    "scannedCount": int(stage is not None), "newCount": failed + hashed, "changedCount": 0,
+                    "plannedHashCount": failed + hashed, "hashedCount": hashed, "reusedCount": reused,
+                    "failedHashCount": failed, "skippedFailedCount": skipped, "statFailedCount": 0,
+                    "missingFingerprintCount": 0, "activeHashCount": 0}
+        if stage == "initial" and fault == "missingSkip":
+            progress["skippedFailedCount"] = 0
+        if stage == "lockedRetryCooldown" and fault == "extraAttempt":
+            progress.update(plannedHashCount=1, failedHashCount=1, newCount=1)
+        if stage == "reuse" and fault == "missingReuse":
+            progress["reusedCount"] = 0
+        return {"data": {"hashingCount": 0, "reloadProgress": progress}}
+
+    monkeypatch.setattr(vm_guest_profiles, "http_json", request)
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            CREATE TABLE local_paths(id, display_path);
+            CREATE TABLE shared_file_scan_failures(path_id PRIMARY KEY, source_fingerprint, size_bytes,
+                                                   updated_at_s, reason);
+            CREATE TABLE local_file_instances(path_id, known_file_id, verified_fingerprint);
+            CREATE TABLE known_files(id, ed2k_hash);
+        """)
+        with db:
+            db.execute("INSERT INTO local_paths VALUES (1, ?)", (str(path),))
+            db.execute("INSERT INTO known_files VALUES (2, ?)", (bytes.fromhex(row["hash"]),))
+        failure_context = {}
+        with pytest.raises(RuntimeError, match=error) if error else nullcontext():
+            report = fixture.prove_locked_read_recovery(
+                base_url="", api_key="", root=root, database=database, failure_context=failure_context,
+            )
+            assert report["status"] == "passed"
+            assert list(report["passes"]) == list(stages)
+            assert [summary["rootSharedCount"] for summary in report["passes"].values()] == [0, 0, 0, 0, 1, 1]
+        assert failure_context["stage"] == (stage or "registration")
+        assert set(failure_context) <= {"stage", "counts"}
+        assert all(type(v) is int for v in failure_context.get("counts", {}).values())
 
 
 @pytest.mark.unit
