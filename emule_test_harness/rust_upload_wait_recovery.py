@@ -108,18 +108,20 @@ def page(source, queued):
     return rows
 
 
-def session(source, peer, file_hash, *, queued=False, minimum=0, timeout=45):
+def session(source, peer, file_hash, *, queued=False, minimum=0, timeout=45, connected=True, expected_id=None):
     user = peer.user_hash().hex()
 
     def observe():
         rows = page(source, queued)
+        if expected_id is not None and (not rows or rows[0]["id"] != expected_id or rows[0]["userHash"] != user):
+            raise RuntimeError("Original upload session was lost or replaced")
         if not rows or rows[0].get("userHash") != user:
             return None
         row = rows[0]
         if (row["requestedFileHash"].lower() != file_hash or row["address"] != HOST or row["port"] != peer.tcp
                 or not row["id"] or type(row["waitTimeSeconds"]) is not int):
             raise RuntimeError("Upload session has the wrong identity, endpoint, file or wait time")
-        if row["connected"] is not True:
+        if row["connected"] is not connected:
             return None
         if queued:
             if (row["uploadState"] != "queued" or row["queueRank"] != 1 or row["sessionUploadedBytes"] != 0):
@@ -145,6 +147,75 @@ def require_saved(mode, periodic, live, saved):
             or (mode == "kill" and saved != periodic)
             or (mode == "graceful" and not periodic["age"] < live["waitTimeSeconds"] <= saved["age"])):
         raise RuntimeError("Offline checkpoint did not preserve the expected wait")
+
+
+def require_renewed(previous, current, minimum, requested_at=0):
+    """Attribute the durable wait to a newer verified TCP ask from the same peer."""
+    if (not current or current["age"] < minimum or current["keySha256"] != previous["keySha256"]
+            or current["lastAsk"] <= previous["lastAsk"] or current["lastAsk"] < requested_at):
+        raise RuntimeError("Reopened profile did not commit the new verified TCP request")
+
+
+def require_continuous_wait(before, detached, after, shortest, longest):
+    # WHY: REST reports whole seconds. Bracket both reads so a reset, frozen
+    # clock or second application of a saved wait cannot pass as continuity.
+    if (not before <= detached <= after
+            or not math.floor(shortest) <= after - before <= math.ceil(longest)):
+        raise RuntimeError("Returning peer did not retain continuous queue time")
+
+
+def reconnect_waiter(stack, executable, source, holder, waiter, requester, job, evidence):
+    """Restart only the requester while the same seeder and slot holder remain online."""
+    boot, saved, file_hash = evidence["boots"][-1], evidence["saved"], evidence["fileHash"]
+    proof = evidence["reconnect"] = {"processes": {}}
+    user = waiter.user_hash()
+    evidence["stage"] = "checkpoint-before-reconnect"
+
+    def committed():
+        value = checkpoint(source.database, user, file_hash)
+        if not value or value["lastAsk"] == saved["lastAsk"]:
+            return None
+        require_renewed(saved, value, boot["waitSeconds"])
+        return value
+
+    prior = proof["checkpoint"] = wait(committed, "restored waiter's verified request")
+
+    def waiting(connected):
+        return session(source, waiter, file_hash, queued=True, connected=connected, expected_id=boot["waiterSession"])
+
+    started = time.monotonic()
+    before = waiting(True)
+    observed = time.monotonic()
+    if before["waitTimeSeconds"] < prior["age"]:
+        raise RuntimeError("Live wait fell behind the verified checkpoint")
+    evidence["stage"] = "detach-waiter"
+    if package._download_action(waiter.base, "stop", job) != "accepted":
+        raise RuntimeError("Could not stop the queued requester")
+    package._graceful_shutdown(waiter.base, requester)
+    detached = waiting(False)
+    session(source, holder, file_hash, expected_id=boot["holderSession"])
+    evidence["stage"] = "reconnect-waiter"
+    requester = launch(stack, executable, waiter, proof["processes"])
+    if waiter.user_hash() != user:
+        raise RuntimeError("Requester identity changed during reconnect")
+    # The stored ask has one-second precision. Give the new ask a distinct
+    # timestamp even when a local restart takes less than one second.
+    def next_second():
+        now = int(time.time())
+        return now if now > prior["lastAsk"] and time.monotonic() - observed >= 1 else None
+
+    proof["requestedAt"] = wait(next_second, "next TCP request and wait second")
+    if package._download_action(waiter.base, "start", job) != "accepted":
+        raise RuntimeError("Could not resume the queued requester")
+    earliest = time.monotonic() - observed
+    after = waiting(True)
+    latest = time.monotonic() - started
+    session(source, holder, file_hash, expected_id=boot["holderSession"])
+    ages = [sample["waitTimeSeconds"] for sample in (before, detached, after)]
+    require_continuous_wait(*ages, earliest, latest)
+    proof.update(waitSeconds=ages, elapsedBounds=[earliest, latest], waiterSession=after["id"],
+                 holderSession=boot["holderSession"])
+    return requester
 
 
 def kill_after_grant(process):
@@ -226,12 +297,15 @@ def exercise(repo, executable, root, mode, evidence):
                 elapsed = time.monotonic() - requested
                 boot["requestSeconds"] = elapsed
                 require_restored(original, row, saved, elapsed)
+                if mode == "graceful":
+                    requester = reconnect_waiter(stack, executable, source, holder, waiter, requester, job, evidence)
                 evidence["stage"] = "confirm-new-authenticated-ask"
                 package._graceful_shutdown(source.base, seeder)
                 final = checkpoint(source.database, user, file_hash)
-                if (not final or final["age"] < row["waitTimeSeconds"]
-                        or final["lastAsk"] <= saved["lastAsk"] or final["keySha256"] != saved["keySha256"]):
-                    raise RuntimeError("Reopened profile did not commit the new verified TCP request")
+                require_renewed(saved, final, row["waitTimeSeconds"])
+                if mode == "graceful":
+                    proof = evidence["reconnect"]
+                    require_renewed(proof["checkpoint"], final, proof["waitSeconds"][-1], proof["requestedAt"])
                 evidence["renewed"] = final
             else:
                 original = row
