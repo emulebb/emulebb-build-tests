@@ -604,12 +604,38 @@ def test_start_stopped_download_requires_the_accepted_batch_item(
             module.start_stopped_download("http://test", "fixture", "1")
 
 
-def test_reverse_browse_catalog_includes_the_already_shared_transfer(tmp_path: Path, monkeypatch) -> None:
+def test_reverse_browse_without_scale_leaves_identity_fixture_unrated(tmp_path, monkeypatch, reverse_browse_suite):
     from emule_test_harness import rust_rest_contract
+
+    module = reverse_browse_suite
+    canary = {"displayName": "RustBrowseCanary.bin", "sizeBytes": 4096, "hash": "13" * 16}
+
+    def write(path, size, *, seed):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        return "00" * 32
+
+    monkeypatch.setattr(module, "write_fixture_file", write)
+    monkeypatch.setattr(module.rust_local_ed2k, "request_json", lambda *_a, **_kw: pytest.fail("unexpected REST edit"))
+    monkeypatch.setattr(module.rust_local_ed2k, "publish_shared_tree", lambda *_a, **_kw: {
+        "directories": {"id": "test"}, "sharedFiles": {"matched": {"hash": "12" * 16, "ed2kLink": "test"}},
+    })
+    monkeypatch.setattr(rust_rest_contract, "iter_library_files", lambda *_a, **_kw: iter([canary]))
+    fixture = module.publish_reverse_browse_fixture("http://test", "key", tmp_path, host="192.0.2.10", port=4662)
+    assert fixture.canary == canary and fixture.rated is None and fixture.expected_count is None
+    assert not list(tmp_path.rglob("*.mp3"))
+
+
+@pytest.mark.parametrize("before", [0, 1])
+def test_reverse_browse_catalog_includes_the_already_shared_transfer(tmp_path: Path, monkeypatch, before) -> None:
+    from emule_test_harness import rust_rest_contract
+    from emule_test_harness.scripted_actions import file_digests
 
     module = load_suite_module()
     share = tmp_path / "reverse-share"
-    counts = iter([1, 370, 370, 370])
+    counts = iter([before, 370, 370, 370])
+    edits = []
+    media = share / "Canary" / "000001RustBrowseMedia.mp3"
     idle = {"phase": "idle", "running": False, "pending": False}
     scans = iter([
         {**idle, "running": True},
@@ -617,7 +643,17 @@ def test_reverse_browse_catalog_includes_the_already_shared_transfer(tmp_path: P
         idle,
     ])
 
-    def request(_url, method, route, _key):
+    def request(_url, method, route, _key, body=None, *, expected_status=None):
+        if route.startswith("/api/v1/library/files/"):
+            size, digest, _ = file_digests(media)
+            assert route == f"/api/v1/library/files/{digest}"
+            if method == "PATCH":
+                assert body == {"comment": "", "rating": 4} and expected_status == 204
+                edits.append(digest)
+                return {}
+            assert method == "GET" and edits == [digest]
+            return {"hash": digest, "rating": 4, "displayName": media.name, "sizeBytes": size,
+                    "sharingEnabled": True, "present": True}
         assert method == "GET"
         if route == "/api/v1/library/scan":
             return {"hashingCount": 0, "reloadProgress": next(scans)}
@@ -637,13 +673,15 @@ def test_reverse_browse_catalog_includes_the_already_shared_transfer(tmp_path: P
     })
     canary_name = "000000RustBrowseCanary.bin"
     monkeypatch.setattr(rust_rest_contract, "iter_library_files", lambda *_args, **_kwargs: iter([
-        {"displayName": canary_name, "sizeBytes": 4096, "hash": "13" * 16},
+        {"displayName": canary_name, "sizeBytes": 4096, "hash": file_digests(share / "Canary" / canary_name)[1]},
     ]))
 
     fixture = module.publish_reverse_browse_fixture("http://test", "fixture", share, host="192.0.2.10", port=4662, buckets=1)
 
     assert fixture.expected_count == 370
-    assert len(list(share.rglob("*.bin"))) == 369
+    assert len(list(share.rglob("*.bin"))) == 369 - before
+    assert fixture.rated["hash"] == edits[0] == file_digests(media)[1]
+    assert media.read_bytes() == module.native_browse_silent_mp3(reverse=True) != module.native_browse_silent_mp3()
     assert (share / "Canary" / canary_name).stat().st_size == 4096
     assert fixture.anchor_sha256 == module.file_sha256(share / fixture.anchor_name)
 
@@ -668,6 +706,148 @@ def test_reverse_browse_reads_active_anchor_session_bytes(monkeypatch: pytest.Mo
     monkeypatch.setattr(module.rest_smoke, "http_request", request)
     monkeypatch.setattr(module.live_common, "wait_for", wait)
     module.wait_for_reverse_browse_upload("http://test", "fixture", anchor_hash)
+
+
+def _reverse_browse_trace(module, identity, *, fault=None):
+    """Offer the two controls in different, pipelined virtual directories."""
+    native_hash = b"n" * 16
+    anchor, sparse, media = b"a" * 16, b"s" * 16, b"m" * 16
+    size = 137 if identity == "amule" else 4096
+    audio_size = len(module.native_browse_silent_mp3(reverse=True))
+    controls = [
+        {"hash": sparse.hex(), "displayName": "000000RustBrowseCanary.bin", "sizeBytes": size},
+        {"hash": media.hex(), "displayName": "000001RustBrowseMedia.mp3", "sizeBytes": audio_size},
+    ]
+    total = 9964 if fault is None else 3
+    fixture = module.ReverseBrowseFixture(
+        "anchor.bin", anchor.hex(), "00" * 32, 1024, "", controls[0], total, controls[1],
+    )
+    evidence = module.ReverseBrowseEvidence(
+        fixture, identity=identity, host="192.0.2.7", port=4662, user_hash=native_hash,
+    )
+    records = []
+
+    def emit(name, payload, *, received=False):
+        seq = len(records) + 1
+        opcode = getattr(ed2k_wire, name)
+        frame = ed2k_wire.encode_frame(opcode, payload)
+        body = {
+            "direction": "recv" if received else "send", "outcome": "accepted" if received else "send_succeeded",
+            "flow": "listener", "transportMode": "obfuscated", "obfuscated": True,
+            "protocolMarker": 0xE3, "protocolName": "ed2k", "opcode": opcode, "opcodeName": name,
+            "clearFrameLen": len(frame), "clearFrameHex": frame.hex(),
+            "payloadLen": len(payload), "payloadHex": payload.hex(), "payloadHexTruncated": False,
+        }
+        keys = {"peer": "192.0.2.7:51515", "protocolMarker": 0xE3, "opcode": opcode}
+        if name != "OP_HELLO":
+            keys["peerHash"] = native_hash.hex()
+        if name == "OP_SENDINGPART":
+            keys["fileHash"] = anchor.hex()
+        records.append({"schema": "diag_event_v2", "processId": 37, "client": "rust", "family": "ed2k_tcp",
+                        "event": "packet", "ts": "2026-01-01T00:00:01+00:00", "seq": seq,
+                        "body": body, "keys": keys})
+
+    def control(row, rated):
+        tags = [ed2k_wire._short_string_tag(1, row["displayName"])]
+        tags.append(b"\x89\x02" + bytes([size]) if row["sizeBytes"] < 256
+                    else struct.pack("<BBH", 0x88, 2, row["sizeBytes"]))
+        if rated or fault == "sparse":
+            tags.append(b"\x89\xf7" + bytes([4 if fault == "rating" else 204]))
+        if rated and fault != "rating-only":
+            tags.append(b"\x95\x03Audio")
+            numeric = (identity == "amule") != (fault == "branch")
+            for index, (key, value) in enumerate((
+                (b"Artist", b"Example Artist"), (b"Album", b"Example Album"), (b"Title", b"Example Title"),
+                (b"length", 3), (b"bitrate", 128),
+            )):
+                tag_type = 9 if isinstance(value, int) else 0x10 + len(value)
+                prefix = (bytes([0x80 | tag_type, 0xD0 + index]) if numeric
+                          else struct.pack("<BH", tag_type, len(key)) + key)
+                tags.append(prefix + (bytes([value]) if isinstance(value, int) else value))
+        return bytes.fromhex(row["hash"]) + bytes(6) + struct.pack("<I", len(tags)) + b"".join(tags)
+
+    version = 0x03060080 if identity == "amule" else 0x00012000
+    if fault == "software":
+        version ^= 3 << 24
+    hello = ed2k_wire.peer_hello_payload(
+        native_hash if fault != "hash" else b"x" * 16, 0, 4663 if fault == "port" else 4662, ((0xFB, version),),
+    )
+    emit("OP_HELLO", hello, received=True)
+    emit("OP_ASKSHAREDDIRS", b"", received=True)
+    # Exercise the full 27-bucket count without putting fixture paths on the wire.
+    others = [ed2k_wire.encode_offer_file(file_hash=n.to_bytes(16, "little"), name=f"file{n}.bin", size=10)[4:]
+              for n in range(total - 3)]
+    if fault != "count":
+        others.append(ed2k_wire.encode_offer_file(file_hash=anchor, name=fixture.anchor_name, size=1024)[4:])
+    entries = [control(controls[0], False), *others, control(controls[1], True)]
+    width = 512 if fault is None else 1
+    pages = [entries[i:i + width] for i in range(0, len(entries), width)]
+    labels = [b"\x0b\0" + f"Shared {index + 1:04}".encode() for index in range(len(pages))]
+    emit("OP_ASKSHAREDDIRSANS", struct.pack("<I", len(labels)) + b"".join(labels))
+    for index, label in enumerate(labels):
+        if fault != "request" or index:
+            emit("OP_ASKSHAREDFILESDIR", label, received=True)
+    data_hash = anchor if fault != "anchor" else sparse
+    emit("OP_SENDINGPART", data_hash + struct.pack("<II", 0, 50) + bytes(50))
+    for label, page in reversed(list(zip(labels, pages, strict=True))):
+        emit("OP_ASKSHAREDFILESDIRANS", label + struct.pack("<I", len(page)) + b"".join(page))
+    last = records[-1]
+    if fault == "source-port":
+        last["keys"]["peer"] = "192.0.2.7:55555"
+    elif fault == "peer-hash":
+        last["keys"]["peerHash"] = "ab" * 16
+    elif fault == "process":
+        last["processId"] = 50
+    elif fault == "wrong-opcode":
+        last["keys"]["opcode"] = last["body"]["opcode"] = 0x5F
+    elif fault == "truncated":
+        last["body"]["payloadHexTruncated"] = True
+    elif fault == "failed-send":
+        last["body"]["outcome"] = "send_failed"
+    elif fault == "frame":
+        last["body"]["clearFrameHex"] = "c5" + last["body"]["clearFrameHex"][2:]
+    return records, dict(process_id=37, file_hash=anchor.hex(), upload=True, peer=None, reverse=evidence)
+
+
+@pytest.fixture(scope="module")
+def reverse_browse_suite():
+    return load_suite_module()
+
+
+@pytest.mark.parametrize("identity", ["stock_emule", "amule"])
+@pytest.mark.parametrize("fault", [None, "hash", "port", "software", "sparse", "rating", "rating-only", "branch",
+                                  "source-port", "peer-hash", "process", "wrong-opcode", "truncated", "failed-send",
+                                  "frame", "count", "request", "anchor"])
+def test_reverse_browse_proves_native_wire_metadata_in_one_transfer_scan(
+    tmp_path, monkeypatch, identity, fault, reverse_browse_suite,
+):
+    from emule_test_harness import diag_event_runs
+
+    module = reverse_browse_suite
+    records, options = _reverse_browse_trace(module, identity, fault=fault)
+    selected = [tmp_path / "first", tmp_path / "second"]
+    loads = []
+
+    def load(path, *, allow_incomplete_tail):
+        loads.append(path)
+        return records[:3] if path == selected[0] else records[3:]
+
+    monkeypatch.setattr(diag_event_runs, "select_latest_diag_run", lambda *a, **kw: selected)
+    monkeypatch.setattr(diag_event_runs, "load_diag_event_segment", load)
+    if fault:
+        with pytest.raises(RuntimeError):
+            module.require_native_browse_transfer_progress(tmp_path, **options)
+        return
+    result = module.require_native_browse_transfer_progress(tmp_path, **options)
+    assert loads == selected and result["payloadBytesDuringBrowse"] == 50
+    proof = result["reverseMetadata"]
+    assert (proof["identity"], proof["total"], proof["directoryReplies"]) == (identity, 9964, 20)
+    assert proof["controls"]["sparse"]["wireMetadata"] == {}
+    assert proof["controls"]["rated"]["directory"] == "Shared 0020"
+    tags = proof["controls"]["rated"]["wireMetadata"]
+    assert tags["0xf7"] == 204
+    assert tags["0xd0" if identity == "amule" else "Artist"] == "Example Artist"
+    assert tags["0xd4" if identity == "amule" else "bitrate"] == 128
 
 
 def test_stock_login_wait_ignores_pre_reconnect_id_and_handles_rotation(tmp_path: Path) -> None:

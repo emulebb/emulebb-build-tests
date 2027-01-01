@@ -240,9 +240,8 @@ def _connect(owned: ExitStack, endpoint: Endpoint, restricted: bool) -> Connecti
     return Connection(endpoint, router, client)
 
 
-def open_lab(
-    owned: ExitStack, parent: tuple[str, ...], aliases: tuple[str, ...], *, profiles: Path, restricted: bool,
-) -> tuple[Connection, Connection]:
+def _open_private_bridge(parent: tuple[str, ...], aliases: tuple[str, ...], *, profiles: Path) -> None:
+    """Confine local peers to disposable Linux addresses and a private profile mount."""
     _check_isolation(parent)
     _private_profiles(profiles)
     _command("hostname", "localhost")
@@ -257,6 +256,29 @@ def open_lab(
     for net in NETWORKS:
         _command("ip", "route", "add", net, "dev", "lab", "src", RELAY)
     _check_routes(None)
+
+
+def open_peer_lab(owned: ExitStack, parent: tuple[str, ...], *, profiles: Path, publisher: str) -> Namespace:
+    """Link a publisher directly to the isolated bridge, without NAT or a default route."""
+    if (ipaddress.IPv4Address(publisher) not in ipaddress.IPv4Network("198.51.100.0/24")
+            or publisher == RELAY):
+        raise ValueError("The publisher needs a distinct TEST-NET-2 address")
+    _open_private_bridge(parent, (RELAY,), profiles=profiles)
+    peer = _new_namespace(owned)
+    _command("ip", "link", "add", "publisher", "type", "veth", "peer", "name", "client", "netns", str(peer.holder.pid))
+    _command("ip", "link", "set", "publisher", "master", "lab")
+    _command("ip", "link", "set", "publisher", "up")
+    peer.ip("addr", "add", publisher + "/24", "dev", "client")
+    peer.ip("link", "set", "client", "up")
+    _check_routes(peer)
+    _check_routes(None)
+    return peer
+
+
+def open_lab(
+    owned: ExitStack, parent: tuple[str, ...], aliases: tuple[str, ...], *, profiles: Path, restricted: bool,
+) -> tuple[Connection, Connection]:
+    _open_private_bridge(parent, aliases, profiles=profiles)
     first = _connect(owned, TARGET, restricted)
     second = _connect(owned, READER, restricted)
     if len({host.identity for pair in (first, second) for host in (pair.router, pair.client)}) != 4:

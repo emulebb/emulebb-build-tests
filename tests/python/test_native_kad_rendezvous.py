@@ -44,6 +44,44 @@ def test_only_the_native_buddy_lookup_refers_the_relay():
     assert link.referred.is_set()
 
 
+def test_mixed_targets_refer_one_relay_from_separate_native_profiles(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    hosts = [f"198.51.100.{i}" for i in range(10, 16)]
+    helpers = [f"192.0.2.{i}" for i in range(10, 15)]
+    lab = network.NativeKadNetwork(RELAY.bind_ip, [], hosts, helpers)
+    profiles = {}
+    seen = []
+
+    def start(owned, *, identity, buddy, callback_share, hosts, **options):
+        assert buddy.mixed and buddy.relay == RELAY
+        assert (callback_share / proof.FILE_NAME).read_bytes() == proof.PAYLOAD
+        profiles[identity] = (set(hosts), callback_share)
+        buddy.referred.set()
+        buddy.control, buddy.ec_port = "local", 4210
+        return proof.native_kad_interop.helper_node_id(identity, shared_relay=buddy.relay)
+
+    monkeypatch.setattr(proof.native_kad_interop, "start_native_helper", start)
+    monkeypatch.setattr(proof, "wait_for_stock_target", lambda waiter, *_: waiter)
+    monkeypatch.setattr(proof.amule_client, "wait_for_shared_file_hash",
+                        lambda *a, **kw: {"hash": proof._md4_digest(proof.PAYLOAD).hex()})
+    monkeypatch.setattr(proof.rest, "wait_for", lambda check, **kw: check())
+    monkeypatch.setattr(proof, "serving", lambda base, key, count: seen.append(count) or {"active": count})
+    monkeypatch.setattr(proof.BuddyWaiter, "command", lambda _, key, command:
+                        "Buddies Connected: 1" if command == "statistics" else "with LowID\nKad: Connected (firewalled)")
+    args = dict(dtt=None, owned=None, paths=SimpleNamespace(source_artifacts_dir=tmp_path), lab=lab,
+                relay=RELAY, base="base", args=SimpleNamespace(api_key="key"), mixed=True)
+    stock, _ = proof.acquire_target(**args, report={}, stock_seed=tmp_path)
+    target, _ = proof.acquire_target(**args, report={})
+    assert seen == [2, 2]
+    assert stock[4:] != target[4:] and stock[:4] == target[:4] == bytes(255 ^ b for b in RELAY.node_id[:4])
+    assert target == proof.native_kad_interop.helper_node_id("amule")
+    stock_hosts, stock_share = profiles["stock_emule"]
+    amule_hosts, amule_share = profiles["amule"]
+    assert stock_share != amule_share and stock_hosts.isdisjoint(amule_hosts)
+    assert {hosts[2], RELAY.bind_ip, *helpers[:2]}.isdisjoint(stock_hosts | amule_hosts)
+
+
 def test_legacy_source_has_no_direct_or_transport_hint_and_uses_two_address_orders():
     entry = proof.source_entry(TARGET, RELAY, DIGEST, len(proof.PAYLOAD))
     tags = {name: value for name, value, _ in ed2k_wire.decode_tag_sequence(entry.record[17:], entry.record[16])}
@@ -62,7 +100,7 @@ def test_wait_for_both_ends_of_the_same_buddy_attachment(monkeypatch):
 
     polls = iter([None, {"active": 1}, {"active": 1}, None, {"active": 1}, {"active": 1}, {"active": 1}])
     counts = iter([0, 1, 1, 2])
-    waiter = SimpleNamespace(command=lambda *_: f"Buddies Connected: {next(counts)}")
+    waiter = SimpleNamespace(mixed=False, command=lambda *_: f"Buddies Connected: {next(counts)}")
     monkeypatch.setattr(proof, "serving", lambda *_: next(polls))
     assert proof.connected_buddy(waiter, "base", "key") is None
     assert proof.connected_buddy(waiter, "base", "key") is None

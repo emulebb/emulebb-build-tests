@@ -228,7 +228,7 @@ Script inventory:
 | `scripts\compare-protocol-oracle.py` | protocol evidence comparator | maintained | compares normalized protocol oracle manifests |
 | `scripts\stock-protocol-oracle-proof.py` | stock protocol oracle gate | maintained | validates complete binary/state coverage and pinned stock-source anchors; the overnight form also executes all five Rust packages containing cited proof selectors |
 | `scripts\kad-publish-pilot.py` | loopback Kad publication pilot | maintained | sends bounded keyword, source, and note publications to an already ready plaintext Kad receiver and measures matched ACK latency by family |
-| `scripts\local-ed2k-server-state-campaign.py` | upstream server dependency gate | maintained | proves stock LowID login, publish, hash/keyword search, plain/obfuscated source replies, and withdrawal with causal wire transcripts; infrastructure-only, not Rust parity evidence |
+| `scripts\local-ed2k-server-state-campaign.py` | upstream server dependency gate | maintained | proves stock LowID login, publish, hash/keyword search, plain/obfuscated source replies, and withdrawal with causal wire transcripts. Optional `--search-metadata` checks TCP reoffers, packed ratings, quoted terms and mixed AND/OR queries. A mismatch retains the report and fails the check. Both modes test server behavior only. |
 | `scripts\check-rust-openapi-routes.py` | Rust REST contract guard | maintained | compares emulebb-rust route, query, body, Settings section-resource metadata, and section-resource response shapes against the Rust OpenAPI artifact |
 | `scripts\protocol-pcap-capture.py` | optional capture helper | maintained | wraps passive `dumpcap` capture when available; raw pcap stays under workspace test reports |
 | `scripts\native-windows-parity-campaign.py` | native Rust/MFC parity runner | maintained | fresh builds, protocol/state oracle stages, then sequential direct UPnP and forced-firewalled diagnostics captures |
@@ -481,13 +481,36 @@ Rust 100k shared-library I/O characterization:
 - The fixture is retained for follow-up disk testing. Only
   `cleanup --confirm-delete` removes its owned fixture/profile tree; reports are
   retained.
+- `mixed-transfer` uses a fresh loopback receiver with 100,000 retained jobs
+  and a separate 64 MiB download capped at 512 KiB/s at the source. It checks
+  both upload lists, delivery, removal and durable Kad writes. The retained
+  jobs provide history and queue load. Only one transfer carries the payload.
+- To observe Downloads in two tabs, install the Harness Playwright dependency
+  and its Chromium build, then run
+  `python -B -m emule_workspace test rust-shared-library-io mixed-transfer --measure-webui`
+  from the registered Builder with the selected workstream. Use a daemon
+  with the WebUI embedded. The browser is optional for other runs.
+  `transfer.webui` records at least 12 seconds of transfer progress per
+  window with one view visible, both hidden, one resumed and both visible.
+  Chromium drives the real UI with simulated visibility changes. Compare
+  subscriber counts, decoded response bytes for the download list and
+  snapshot, and receiver CPU and working set changes. Resume and completion
+  observations include polling delays. The figures describe this workload
+  and exclude transport overhead and browser resource use.
 - `media-describe` and `media-run` extend the same harness to an operator-owned
   `live-wire-emulebb-rust-sharedroots.local.txt`. The file contains one absolute
-  existing directory per line and stays ignored. `media-run` is read-only with
-  respect to those directories: it uses a fresh isolated profile, measures the
-  initial hash across distinct physical disks, restarts, and measures a
-  metadata-only no-change reload. Reports fingerprint roots and record
-  per-physical-disk I/O without publishing local media paths.
+  existing directory per line and stays ignored. Select up to 16 small,
+  quiescent local directories. Each physical disk has one combined budget
+  of 128 files, 4 GiB and 256 entries including directories. The metadata
+  check rejects an oversized tree in full, nested roots, links and ambiguous
+  storage. Use immutable inputs when possible. Repeated metadata checks
+  cannot freeze a mutable tree or detect all content changes.
+- `media-run` reads those directories with a fresh isolated profile and
+  reports aggregate I/O without publishing local paths. After the first
+  accepted hash pass and clean shutdown, `--stop-after-initial` preserves a
+  checkpoint. Repeat with `--resume-run-id ID` in place of that flag to
+  verify the same sources, binary, stopped profile and cohort before the
+  metadata-only reload. An interrupted scan can be inspected separately.
 - Multi-HDD acceptance requires at least two resolved disks, concurrent hashing
   across disks, no more than one active hash per disk, complete hash plans,
   intact catalog rows, and a no-change reload with zero planned/read payload

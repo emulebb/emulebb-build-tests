@@ -394,7 +394,8 @@ def test_random_draws_are_reproducible_before_any_publication(monkeypatch, tmp_p
     assert len({source.name for source, _ in draws(720)}) == 5
 
 
-def test_seed_controls_exclude_stale_ip_and_port_after_churn(tmp_path):
+@pytest.fixture
+def control_databases(tmp_path):
     target = tmp_path / "target.sqlite"
     index = tmp_path / "seed.sqlite"
     with closing(sqlite3.connect(target)) as db, db:
@@ -415,15 +416,75 @@ def test_seed_controls_exclude_stale_ip_and_port_after_churn(tmp_path):
                    (KEYWORD.file_hash, subject._md4_digest(KEYWORD.keyword.encode("ascii"))))
         db.execute("INSERT INTO kad_source_publishes VALUES(NULL,?,1,?,?,?,?)",
                    (SOURCE.file_hash, PEER.publisher, PEER.address, PEER.tcp_port, PEER.udp_port))
+    return target, index
 
+
+def test_seed_controls_exclude_stale_ip_and_port_after_churn(control_databases):
     def draw(peer, cohort="indexControl"):
-        return subject._conditioned_draws(target, index, peer, cohort, 720)
+        return subject._conditioned_draws(*control_databases, peer, cohort, 720)
 
     assert draw(PEER) == (SOURCE, KEYWORD)
+    assert draw(replace(PEER, publisher=bytes(16))) == (None, KEYWORD)
     assert draw(replace(PEER, address="127.0.0.2")) == (None, KEYWORD)
     assert draw(replace(PEER, udp_port=13000)) == (None, KEYWORD)
     assert draw(replace(PEER, tcp_port=13001)) == (None, KEYWORD)
     assert draw(replace(PEER, address="127.0.0.2"), "scheduled") == (SOURCE, KEYWORD)
+
+
+def test_index_controls_prefer_seeded_pairs_only_for_eligible_keywords(control_databases):
+    target, index = control_databases
+    other = replace(SOURCE, file_hash=b"B" * 16, name="file-000022.bin")
+    common = replace(other, keyword="file")
+    with closing(sqlite3.connect(target)) as db, db:
+        db.execute("INSERT INTO known_files VALUES(?,?,?)", (other.file_hash, other.name, other.size))
+        db.executemany("INSERT INTO kad_outbound_publish_schedule VALUES(?,?,?)",
+                       [(other.file_hash, "source", ""), (other.file_hash, "keyword", common.keyword)])
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("INSERT INTO kad_source_publishes VALUES(NULL,?,1,?,?,?,?)",
+                   (other.file_hash, PEER.publisher, PEER.address, PEER.tcp_port, PEER.udp_port))
+        db.execute("INSERT INTO kad_keyword_publishes VALUES(NULL,?,1,?)",
+                   (other.file_hash, subject._md4_digest(b"file")))
+
+    def draws(cohort):
+        return [subject._conditioned_draws(target, index, PEER, cohort, seed) for seed in range(12)]
+
+    pairs = draws("indexControl")
+    assert pairs == draws("indexControl")
+    assert set(pairs) == {(SOURCE, KEYWORD), (other, common)}
+    assert any(source.file_hash != keyword.file_hash for source, keyword in draws("scheduled"))
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("UPDATE kad_keyword_publishes SET target_node_id=? WHERE ed2k_hash=?",
+                   (subject._md4_digest(b"000021"), other.file_hash))
+    assert set(draws("indexControl")) == {(SOURCE, KEYWORD)}
+
+
+def test_index_controls_keep_separate_draws_when_recent_windows_do_not_intersect(control_databases, monkeypatch):
+    target, index = control_databases
+    # Push the original eligible pair beyond both recent windows.
+    files = [subject.Probe(bytes([i]) * 16, 1000 + i, f"file-{i:06}.bin") for i in range(100, 228)]
+    with closing(sqlite3.connect(target)) as db, db:
+        db.executemany("INSERT INTO known_files VALUES(?,?,?)", [(p.file_hash, p.name, p.size) for p in files])
+    with closing(sqlite3.connect(index)) as db, db:
+        db.executemany("INSERT INTO kad_source_publishes VALUES(NULL,?,1,?,?,?,?)", [
+            (p.file_hash, PEER.publisher, PEER.address, PEER.tcp_port, PEER.udp_port) for p in files[:64]
+        ])
+        db.executemany("INSERT INTO kad_keyword_publishes VALUES(NULL,?,1,?)", [
+            (p.file_hash, subject._md4_digest(p.name[5:11].encode("ascii"))) for p in files[64:]
+        ])
+
+    statements = []
+    connect = sqlite3.connect
+
+    def trace(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(subject.sqlite3, "connect", trace)
+    source, keyword = subject._conditioned_draws(target, index, PEER, "indexControl", 720)
+    assert source in files[:64]
+    assert replace(keyword, keyword="") in files[64:]
+    assert len([sql for sql in statements if "known_files" in sql]) == 1
 
 
 def _metrics(value):
@@ -532,6 +593,7 @@ def test_index_controls_cannot_prove_random_coverage_or_hide_truncated_counts():
     ]}
     subject._summarize(report)
     assert report["witnessed"]
+    assert report["pairedIndexControlMatches"] == 0
     assert not report["randomFixtureWitnessed"]
     assert report["window"]["countsTruncatedObserved"]
     assert report["window"]["limitingFactors"] == ["host"]
@@ -541,7 +603,41 @@ def test_index_controls_cannot_prove_random_coverage_or_hide_truncated_counts():
         assert result["byCohort"]["randomFixture"]["distinctFilesMatched"] == 0
 
 
-@pytest.mark.parametrize("seconds,answers", [(300, False), (300, True), (86400, True)])
+def test_paired_index_control_count_requires_same_turn_hash_and_two_wire_replies():
+    def exchange(keyword=KEYWORD, *, source_answer=True, keyword_answer=True):
+        replies = []
+        if source_answer:
+            replies.append((_reply(SOURCE), ENDPOINT))
+        if keyword_answer:
+            replies.append((_reply(keyword), ENDPOINT))
+        udp = Socket(*replies)
+        rows = subject._exchange(udp, PEER, (SOURCE, keyword), negative=False)
+        assert len(udp.sent) == 2
+        return {"cohort": "indexControl", **rows}
+
+    pair = exchange()
+    different = exchange(replace(KEYWORD, file_hash=b"B" * 16, name="file-000022.bin", keyword="000022"))
+    report = {"samples": [subject._snapshot(_metrics(1), 0)], "queries": [
+        different, exchange(source_answer=False), exchange(keyword_answer=False),
+        {**pair, "keyword": {**pair["keyword"], "replySha256": pair["source"]["replySha256"]}},
+        {**pair, "cohort": "scheduled"}, {**pair, "cohort": "randomFixture"},
+        {**pair, **{kind: {**pair[kind], "fileHash": ""} for kind in subject.KINDS}},
+    ]}
+    for kind in subject.KINDS:
+        for invalid in (None, "", "a" * 63, "z" * 64):
+            report["queries"].append({**pair, kind: {**pair[kind], "replySha256": invalid}})
+    subject._summarize(report)
+    assert report["witnessed"] and report["randomFixtureWitnessed"]
+    assert report["pairedIndexControlMatches"] == 0
+    report["queries"] = [pair, exchange()]
+    subject._summarize(report)
+    assert report["pairedIndexControlMatches"] == 2
+    assert report["witnessed"] and not report["randomFixtureWitnessed"]
+    for result in report["independentResults"].values():
+        assert result["byCohort"]["indexControl"]["distinctFilesMatched"] == 1
+
+
+@pytest.mark.parametrize("seconds,answers", [(300, False), (300, True), (21600, True), (86400, True)])
 def test_bounded_observer_preserves_pacing_and_requires_both_queries(
     tmp_path, monkeypatch, seconds, answers,
 ):
@@ -590,6 +686,14 @@ def test_bounded_observer_preserves_pacing_and_requires_both_queries(
     assert len(report["samples"]) <= 602
     assert report["witnessed"] is answers
     assert report["randomFixtureWitnessed"] is answers
+    assert report["pairedIndexControlMatches"] == sum(
+        row["cohort"] == "indexControl" and answers for row in report["queries"]
+    )
+    if seconds == 21600:
+        cohorts = [row["cohort"] for row in report["queries"]]
+        assert cohorts == ["negative"] + ["randomFixture", "scheduled", "indexControl"] * 11 + [
+            "randomFixture", "scheduled",
+        ]
     assert report["window"]["datagramsPerAckedStore"] == 3
     assert report["independentResults"]["source"]["distinctFilesMatched"] == 1
     assert report["independentResults"]["keyword"]["distinctFilesMatched"] == int(answers)

@@ -286,7 +286,11 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
         with pytest.raises(RuntimeError):
             subject.prove_library_reads(fetch, spec=spec, sample=lambda: samples.append(1))
         return
-    report = subject.prove_library_reads(fetch, spec=spec, sample=lambda: samples.append(1))
+    pair = subject.LibraryPagePair()
+    report = subject.prove_library_reads(fetch, spec=spec, sample=lambda: samples.append(1), page_pair=pair)
+    assert pair.depth == 2 and pair.boundary == ("file-000001.bin", f"{2:032x}")
+    assert pair.deep == pair.first + "&cursor=2"
+    assert "cursor=" not in json.dumps(report) and "cursor=" not in repr(pair)
     assert report["ok"] is True
     assert len(report["traversals"]) == 25
     for traversal in report["traversals"][:20]:
@@ -302,15 +306,44 @@ def test_library_read_qualification_checks_late_pages_and_literal_filters(fault)
 
 
 @pytest.mark.unit
+def test_library_read_qualification_keeps_nearest_full_page_to_ninety_percent(monkeypatch):
+    monkeypatch.setattr(subject, "LIBRARY_FILE_SORTS", ("displayName",))
+    monkeypatch.setattr(subject, "LIBRARY_SUBSTRING_PROBES", ())
+    pair = subject.LibraryPagePair()
+    paths = []
+
+    def fetch(path):
+        query = parse_qs(urlsplit(path).query)
+        offset = int(query.get("cursor", ["0"])[0])
+        if query["order"] == ["asc"]:
+            paths.append(path)
+        indices = range(4001) if query["order"] == ["asc"] else range(4000, -1, -1)
+        rows = [{"displayName": f"{i:04d}", "hash": f"{i:032x}", "present": True, "sharingEnabled": True}
+                for i in indices[offset:offset + 200]]
+        more = offset + len(rows) < len(indices)
+        return {"data": rows, "meta": {"hasMore": more, "nextCursor": str(offset + 200) if more else None}}
+
+    subject.prove_library_reads(fetch, spec=SimpleNamespace(file_count=4001), sample=lambda: None, page_pair=pair)
+    assert len(paths) == 21 and pair.first == paths[0] and pair.deep == paths[18]
+    assert pair.depth == 3600 and pair.rows == 200
+    assert pair.boundary == ("3599", f"{3599:032x}")
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(("fault", "low_resource"), [
-    (fault, False) for fault in (None, "activation", "no-hashing", "no-byte-growth", "budget", "scan",
+    (fault, False) for fault in (None, "webui", "activation", "no-hashing", "no-byte-growth", "budget", "scan",
                                  "delivery", "cleanup", "library-presence", "library-shape", "baseline", "shutdown",
-                                 "page-timeout", "page-overrun", "page-http-failure", "page-deadline")
+                                 "page-timeout", "page-overrun", "page-http-failure", "page-deadline",
+                                 "deep-http", "deep-order", "deep-cursor", "deep-empty", "deep-ineligible",
+                                 "deep-short", "deep-miss", "deep-unverified", "deep-late", "deep-static")
 ] + [(fault, True) for fault in (None, "disabled-after-restart", "restart-detail-timeout",
                                   "restart-detail-deadline", "restart-detail-rest-error", "restart-parts-timeout")])
 def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_cohort(
     monkeypatch, tmp_path, fault, low_resource,
 ):
+    measure_webui = fault in {"webui", "delivery"}
+    if fault == "webui":
+        fault = None
     native_owner = subject._native_transfer_harness()
     state = {"parts": 0, "removed": False, "hashing": False}
     file_hash, job_id = "31" * 16, "100001"
@@ -318,6 +351,12 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
     incoming = profile / "incoming" / "Foundation.Coupled.Payload.bin"
     started, stopped, scans, source_settings, mutations = [], [], [], [], []
     paging_cursors = []
+    pair = subject.LibraryPagePair(
+        first="/library/files?view=shared&limit=200&sort=displayName&order=asc",
+        deep="/library/files?view=shared&limit=200&sort=displayName&order=asc&cursor=opaque%2Btoken",
+        depth=1800, rows=200, boundary=("1799", f"{1799:032x}"),
+    )
+    comparison_reads = []
     page_timeouts = []
     clock = 100.0
     source_process = object()
@@ -405,8 +444,30 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert parsed.path == "/api/v1/library/files"
         assert request.get_method() == "GET" and request.get_header("X-api-key") == subject.API_KEY
         query = parse_qs(parsed.query)
-        assert query["view"] == ["shared"] and query["limit"] == ["50"]
+        assert query["view"] == ["shared"]
         cursor = query.get("cursor", [None])[0]
+        if query["limit"] == ["200"]:
+            assert timeout == 10
+            comparison_reads.append(parsed.path.removeprefix("/api/v1") + "?" + parsed.query)
+            assert cursor in (None, "opaque+token")
+            if cursor and fault == "deep-http":
+                raise HTTPError(request.full_url, 500, "error", {}, io.BytesIO(b'{"error":{"code":"INTERNAL"}}'))
+            if cursor and fault == "deep-miss":
+                state["hashing"] = False
+            clock += 0.25 if cursor else 0.125
+            offset = (0 if fault == "deep-order" else 1800) if cursor else 0
+            rows = [{"hash": f"{i:032x}", "displayName": f"{i:04d}", "present": True,
+                     "sharingEnabled": not (cursor and fault == "deep-ineligible")}
+                    for i in range(offset, offset + 200)]
+            if cursor and fault == "deep-short":
+                rows.pop()
+            document = {"data": [] if cursor and fault == "deep-empty" else rows,
+                        "meta": {"apiVersion": "v1", "hasMore": not cursor or fault == "deep-cursor",
+                                 "nextCursor": "another" if not cursor else cursor if fault == "deep-cursor" else None}}
+            response = io.BytesIO(json.dumps(document).encode())
+            response.status = 200
+            return response
+        assert query["limit"] == ["50"]
         assert cursor in (None, "next")
         paging_cursors.append(cursor)
         page_timeouts.append(timeout)
@@ -452,6 +513,10 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             raise TimeoutError("adjacent route socket timeout")
         state["parts"] += 1
         count = state["parts"]
+        if count in (3, 4, 5) and (fault is None or fault.startswith("deep-")) and not low_resource:
+            current = min(count, 4) if fault == "deep-static" else count
+            return {"partCount": 1, "presentBytes": 10 if fault == "deep-late" else current,
+                    "verifiedBytes": 0 if fault == "deep-unverified" else current - 2}
         present = 1 if fault == "no-byte-growth" and count < 4 else (1, 3, 6, 10)[min(count - 1, 3)]
         return {"partCount": 1, "presentBytes": present, "verifiedBytes": 10 if present == 10 else 0}
 
@@ -497,6 +562,14 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         return {"state": "completed", "deliveryOwnership": "owned"}
     monkeypatch.setattr(subject.rust_local_ed2k, "wait_for_download_completed", deliver)
     evidence = {}
+    if measure_webui:
+        from emule_test_harness import rust_webui_live_proof
+        from unittest.mock import Mock
+
+        browser = Mock()
+        factory = Mock(return_value=browser)
+        monkeypatch.setattr(rust_webui_live_proof, "MixedTransferWebUi", factory)
+
     def mutate():
         assert state["parts"] > 0 and started == [job_id]
         mutations.append("after-payload-progress")
@@ -514,12 +587,14 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             client=receiver, process=object(), sampler=sample, evidence=evidence,
             receiver_log_path=tmp_path / "receiver.log",
             before_scan=mutate,
-            watch_root=tmp_path if not low_resource and (fault is None or fault.startswith("page-")) else None,
+            measure_webui=measure_webui,
+            watch_root=tmp_path if not low_resource and (fault is None or fault.startswith(("page-", "deep-"))) else None,
+            page_pair=pair,
             reload_args={"label": "onePercentMutation", "timeout_seconds": 2.0 if fault == "page-deadline" else 60.0,
                          "poll_seconds": 2.0},
             require_hashing_overlap=not low_resource, low_resource_restart=restart if low_resource else None,
         )
-    if fault and fault != "restart-detail-timeout":
+    if fault and fault not in ("restart-detail-timeout", "deep-miss", "deep-unverified", "deep-late", "deep-static"):
         expected_error = (subject.rust_local_ed2k.RustRestFailure if fault == "page-http-failure" else
                           TimeoutError if fault.startswith("page-") or fault == "restart-parts-timeout" else
                           jsonschema.ValidationError if fault == "activation" else
@@ -527,6 +602,11 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         with pytest.raises(expected_error) as failure:
             run()
         assert evidence["status"] == "failed"
+        if fault.startswith("deep-"):
+            assert comparison_reads == [pair.first, pair.deep]
+            assert "opaque" not in json.dumps(evidence) and "opaque" not in str(failure.value)
+            assert evidence["libraryPaging"]["comparison"]["pairsDuringHashing"] == 0
+            assert "deep" in evidence["libraryPaging"]["comparison"]["samples"][0]
         if fault == "restart-detail-deadline":
             assert isinstance(failure.value, subject.rust_local_ed2k.WaitDeadlineExceeded)
             assert evidence["postRestartCompletionDetail"]["attemptCount"] == 1
@@ -563,6 +643,12 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
             assert evidence["activeHashObservations"] == (0 if fault == "no-hashing" else 2)
             assert evidence["baselineRestored"]["ok"] and evidence["sourceShutdown"]["exitCode"] == 0
             assert evidence["delivery"]["ownership"] == "owned"
+    elif fault == "deep-late":
+        assert run()["label"] == "onePercentMutation"
+        comparison = evidence["libraryPaging"]["comparison"]
+        assert comparison["status"] == "not-observed" and comparison["completedPairs"] == 0
+        assert comparison["samples"][0]["before"]["presentBytes"] == 10
+        assert not comparison_reads
     elif low_resource:
         assert run() == {}
         assert evidence["activationServer"] == evidence["activationServerAfterRestart"]
@@ -584,6 +670,27 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert evidence["activeHashObservations"] == 2
         assert evidence["libraryPaging"]["completedTraversals"] == 2
         assert evidence["libraryPaging"]["duringHashing"] == 1
+        comparison = evidence["libraryPaging"]["comparison"]
+        assert comparison_reads == [pair.first, pair.deep]
+        assert comparison["baselineRowsBeforeDeep"] == 1800
+        assert comparison["status"] == ("not-observed" if fault == "deep-miss" else "hashing-observed")
+        assert comparison["completedPairs"] == 1
+        assert comparison["pairsWithVerifiedGrowthDuringHashing"] == int(fault in (None, "deep-static"))
+        assert comparison["pairsDuringHashing"] == int(fault != "deep-miss")
+        trial, = comparison["samples"]
+        assert trial["first"]["elapsedSeconds"] == 0.125 and trial["deep"]["elapsedSeconds"] == 0.25
+        assert trial["first"]["rows"] == trial["deep"]["rows"] == 200
+        assert trial["before"]["activeHashCount"] == 1 and trial["after"]["activeHashCount"] == int(fault != "deep-miss")
+        assert trial["first"]["duringHashing"] is True
+        assert trial["deep"]["duringHashing"] is (fault != "deep-miss")
+        growth = int(fault != "deep-static")
+        assert trial["presentBytesDelta"] == 1 + growth
+        assert trial["first"]["presentBytesDelta"] == 1
+        assert trial["deep"]["presentBytesDelta"] == growth
+        assert trial["first"]["verifiedBytesDelta"] == int(fault != "deep-unverified")
+        assert trial["deep"]["verifiedBytesDelta"] == int(fault not in ("deep-static", "deep-unverified"))
+        assert trial["verifiedBytesDelta"] == (0 if fault == "deep-unverified" else 1 + growth)
+        assert "opaque" not in json.dumps(evidence)
         assert paging_cursors[:2] == [None, "next"]
         assert page_timeouts[:2] == [10, 10]
         assert evidence["libraryPaging"]["pageAttempts"] >= 2
@@ -593,6 +700,14 @@ def test_coupled_reload_requires_byte_growth_during_hashing_and_restores_the_coh
         assert state["removed"] and not incoming.exists()
         assert scans == [("POST", "/library/scan", {})]
         assert started == [job_id]
+    if measure_webui:
+        assert factory.call_args.kwargs["evidence"] is evidence["webui"]
+        browser.start.assert_called_once_with("http://receiver", subject.API_KEY, job_id)
+        assert browser.observe.called and all(0 < call.args[0] < 10 for call in browser.observe.call_args_list)
+        assert browser.finish.call_count == int(fault is None)
+        browser.close.assert_called_once()
+    else:
+        assert "webui" not in evidence
     assert stopped == [source_process]
     assert evidence["sourceProcess"]["sampleCount"] > 0
     assert source_settings[0]["settings"]["network.kadEnabled"] is False
@@ -611,6 +726,7 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
 
     def coupled(**kwargs):
         assert kwargs["reload_args"]["expected_scanned"] == 0
+        assert not kwargs["measure_webui"]
         assert kwargs["run_root"] == tmp_path / "preflight"
         if fault in {"activation", "delivery", "baseline", "source-shutdown"}:
             raise RuntimeError(fault)
@@ -636,9 +752,24 @@ def test_coupled_preflight_accepts_only_completed_lifecycle_with_missing_overlap
     assert evidence["receiverProcess"]["sampleCount"] == 2
 
 
-@pytest.mark.parametrize("fault", [None, "drain-only", "write", "malformed", "missing", "forced"])
+def test_measure_webui_is_host_mixed_transfer_only(monkeypatch, tmp_path):
+    parser = subject.build_parser()
+    assert not parser.parse_args(["mixed-transfer"]).measure_webui
+    with pytest.raises(SystemExit):
+        parser.parse_args(["run", "--measure-webui"])
+    calls = []
+    monkeypatch.setattr(subject, "resolve_paths", lambda **_: tmp_path)
+    monkeypatch.setattr(subject, "run_mixed_transfer",
+                        lambda paths, *, measure_webui: calls.append((paths, measure_webui)) or tmp_path / "proof.json")
+    assert subject.main(["mixed-transfer", "--measure-webui"]) == 0
+    assert calls == [(tmp_path, True)]
+
+
+@pytest.mark.parametrize("fault", [None, "drain-only", "write", "malformed", "missing", "forced",
+                                   "webui-missing", "webui-failed", "webui-passed"])
 def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, monkeypatch, fault):
     results = []
+    measured = bool(fault and fault.startswith("webui-"))
     stopped = False
     paths = SimpleNamespace(runs_root=tmp_path, reports_root=tmp_path)
     delta = (
@@ -654,6 +785,9 @@ def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, mon
 
     def run(**kwargs):
         assert kwargs["poll_upload_lists"] and not kwargs["require_hashing_overlap"]
+        assert kwargs["measure_webui"] == measured
+        if measured and fault != "webui-missing":
+            kwargs["evidence"]["webui"] = {"status": fault.removeprefix("webui-")}
         assert isinstance(kwargs["kad_publications"], subject.CoupledKadPublications)
         kwargs["receiver_log_path"].write_bytes(b"" if fault == "drain-only" else delta)
 
@@ -676,17 +810,22 @@ def test_mixed_host_requires_steady_kad_work_and_committed_targets(tmp_path, mon
         return {"ok": True}
 
     monkeypatch.setattr(subject, "start_daemon", start)
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 53000)
     monkeypatch.setattr(subject, "run_coupled_reload", run)
     monkeypatch.setattr(subject, "stop_daemon", stop)
     monkeypatch.setattr(subject.CoupledKadPublications, "verify_persisted", persisted)
     monkeypatch.setattr(subject.diagnostic_logs, "summarize_download_preparation", lambda *_: {})
     monkeypatch.setattr(subject, "write_json", lambda _, report: results.append(report))
-    if fault:
+    if fault in {"webui-missing", "webui-failed"}:
+        with pytest.raises(RuntimeError, match="WebUI measurement incomplete"):
+            subject.run_mixed_transfer(paths, measure_webui=True)
+        assert stopped and results[0]["kadPersisted"]["ok"] and results[0]["status"] == "failed"
+    elif fault and not measured:
         with pytest.raises(RuntimeError, match="database work|ACKed target|stop gracefully"):
             subject.run_mixed_transfer(paths)
         assert results[0]["status"] == "failed"
     else:
-        subject.run_mixed_transfer(paths)
+        subject.run_mixed_transfer(paths, measure_webui=measured)
         assert results[0]["status"] == "passed" and results[0]["kadPersisted"]["ok"]
         for phase in ("steadyState", "shutdownDrain"):
             assert results[0]["kadDatabaseWork"][phase]["operations"]["delta"]["changes"] == 3
@@ -2926,58 +3065,234 @@ def test_media_roots_file_is_private_absolute_and_non_overlapping(
 
 
 @pytest.mark.unit
-def test_media_targets_deduplicate_physical_counters(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_media_targets_deduplicate_physical_counters(tmp_path, monkeypatch):
     roots = [tmp_path / name for name in ("one", "two", "three")]
     for root in roots:
         root.mkdir()
-    rows = iter(
-        [
-            {
-                "diskNumber": 1,
-                "counterKey": "physicaldrive1",
-                "mediaType": "HDD",
-                "busType": "SATA",
-                "friendlyName": "one",
-                "mountPath": str(tmp_path),
-            },
-            {
-                "diskNumber": 1,
-                "counterKey": "physicaldrive1",
-                "mediaType": "HDD",
-                "busType": "SATA",
-                "friendlyName": "one",
-                "mountPath": str(tmp_path),
-            },
-            {
-                "diskNumber": 2,
-                "counterKey": "physicaldrive2",
-                "mediaType": "HDD",
-                "busType": "SATA",
-                "friendlyName": "two",
-                "mountPath": str(tmp_path),
-            },
-        ]
-    )
-    monkeypatch.setattr(storage, "target_disk", lambda *_args: next(rows))
-
-    targets = subject.media_storage_targets(roots, [], allow_non_hdd=False)
-
-    assert subject.distinct_counter_keys(targets) == [
-        "physicaldrive1",
-        "physicaldrive2",
+    inventory = [
+        {"diskNumber": i, "counterKey": f"physicaldrive{i}", "mediaType": "HDD",
+         "volumeName": f"volume{i}", "mountPath": str(tmp_path)}
+        for i in (1, 2)
     ]
+    rows = dict(zip(roots, [inventory[0], inventory[0], inventory[1]]))
+    monkeypatch.setattr(storage, "target_disk", lambda root, *_: rows[root])
+    monkeypatch.setattr(storage, "_windows_volume_identity",
+                        lambda root, *, require_single_disk: ("", rows[root]["volumeName"],
+                                                             rows[root]["diskNumber"] if require_single_disk else None))
+    monkeypatch.setattr(subject.fixture, "media_path_stat",
+                        lambda path: SimpleNamespace(st_dev=rows[path]["diskNumber"]))
+    targets = subject.media_storage_targets(roots, inventory, allow_non_hdd=False)
+    assert subject.distinct_counter_keys(targets) == ["physicaldrive1", "physicaldrive2"]
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        subject.media_storage_targets(roots, inventory + inventory, allow_non_hdd=False)
+    monkeypatch.setattr(subject.fixture, "media_path_stat", lambda _: SimpleNamespace(st_dev=1))
+    with pytest.raises(RuntimeError, match="multiple counters"):
+        subject.media_storage_targets(roots, inventory, allow_non_hdd=False)
+
+
+@pytest.fixture
+def media_case(tmp_path, monkeypatch):
+    """Two synthetic disk identities. All launches, topology and counters stay in-process."""
+    paths = harness_paths(tmp_path)
+    roots = [tmp_path / name for name in ("private-b", "private-a")]
+    for root in roots:
+        root.mkdir()
+        (root / "private-file").write_bytes(b"secret")
+    listing = tmp_path / "private-input"
+    listing.write_text("\n".join(map(str, roots)), encoding="utf-8")
+    args = subject.build_parser().parse_args(["media-run", "--roots-file", str(listing), "--stop-after-initial"])
+    actions = []
+    source = {"rustRevision": "a" * 40, "harnessRevision": "b" * 40, "executableSha256": "c" * 64}
+    monkeypatch.setattr(subject, "_media_source", lambda _: source.copy())
+    monkeypatch.setattr(subject, "disk_io_snapshot", lambda _: {
+        "read_count": 0, "write_count": 0, "read_bytes": 0, "write_bytes": 0,
+    })
+    monkeypatch.setattr(subject, "physical_disk_inventory", lambda: [])
+    monkeypatch.setattr(subject, "media_storage_targets", lambda roots, *_, **__: [
+        SimpleNamespace(root=root, counter_key=f"disk{i}", friendly_name="private-disk")
+        for i, root in enumerate(roots)
+    ])
+
+    def start(paths, profile, log, port):
+        actions.append(log.name)
+        if log.name == "initial.log":
+            profile.mkdir(parents=True)
+            (profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE).write_bytes(b"db")
+            (profile / subject.rust_client.RUST_PROFILE_SETTINGS_FILE).write_bytes(b"settings")
+
+        def request(method, path, body=None, **_):
+            if method == "POST":
+                actions.append(path)
+                if path == "/library/roots":
+                    assert Path(body["path"]) in roots and body["watchEnabled"] is False
+            return {"meta": {"total": 2}, "hashingCount": 0}
+        return object(), SimpleNamespace(samples=[], errors=[], request=request), object()
+
+    def phase(*, label, action, counter_keys, checkpoint, **_):
+        actions.append(label)
+        action()
+        cold = label == "multiHddInitial"
+        result = {
+            "label": label, "sharedFilesTotal": 2, "maxActiveHashCount": 2 if cold else 0,
+            "maxPerDiskActiveCount": int(cold), "diskActivityConsistent": True,
+            "progress": {"scannedCount": 2, "plannedHashCount": 2 if cold else 0,
+                         "hashedCount": 2 if cold else 0, "diskCount": 2 if cold else 0,
+                         "running": False, "pending": False, "reusedCount": 0 if cold else 2,
+                         "failedHashCount": 0, "statFailedCount": 0, "skippedFailedCount": 0,
+                         "skippedIntakeCount": 0, "completedReadBytes": 12 if cold else 0,
+                         "plannedReadBytes": 12 if cold else 0},
+            "physicalDiskIoDeltas": {key: {"read_count": 1, "read_bytes": 6, "write_count": 0, "write_bytes": 0}
+                                     for key in counter_keys},
+        }
+        checkpoint(result)
+        return result
+
+    monkeypatch.setattr(subject, "choose_loopback_port", lambda: 0)
+    monkeypatch.setattr(subject, "start_daemon", start)
+    monkeypatch.setattr(subject, "stop_daemon", lambda *_: {"method": "rest", "exitCode": 0})
+    monkeypatch.setattr(subject, "profile_storage_snapshot", lambda _: {"rowCounts": {
+        "activeShareSources": 2, "activeShareBytes": 12, "invalidActiveShareIntegrity": 0,
+        "scanFailures": 0, "downloadJobs": 0,
+    }})
+    monkeypatch.setattr(subject, "run_dynamic_reload_phase", phase)
+    return paths, args, roots, actions, source
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fault", [None, "id", "source", "executable", "profile", "settings", "cohort",
+                                  "counters", "missing", "shutdown", "partial", "receipt", "serial"])
+def test_media_checkpoint_only_continues_a_matching_accepted_run(media_case, fault, monkeypatch):
+    paths, args, roots, actions, source = media_case
+    description = subject.describe_media_roots(paths, args.roots_file, allow_non_hdd=False)
+    report_path, report = subject.run_media_campaign(paths, args)
+    assert "private" not in json.dumps([description, report])
+    assert "secret" not in report_path.read_text(encoding="utf-8")
+    assert report["status"] == "initialAccepted"
+    assert actions == ["initial.log", "multiHddInitial", "/library/roots", "/library/roots"]
+    actions.clear()
+    args.stop_after_initial = False
+    args.resume_run_id = report["runId"]
+    profile = subject.media_campaign_paths(paths)[0] / "runs" / args.resume_run_id / "profile"
+    if fault == "id":
+        args.resume_run_id = "../bad"
+    elif fault == "source":
+        source["rustRevision"] = "e" * 40
+    elif fault == "executable":
+        source["executableSha256"] = "d" * 64
+    elif fault == "profile":
+        (profile / subject.rust_metadata.RUST_PROFILE_METADATA_FILE).write_bytes(b"xx")
+    elif fault == "settings":
+        (profile / subject.rust_client.RUST_PROFILE_SETTINGS_FILE).write_bytes(b"other")
+    elif fault == "missing":
+        monkeypatch.setattr(subject, "disk_io_snapshot", lambda _: None)
+    elif fault == "cohort":
+        (roots[0] / "private-file").rename(roots[0] / "different")
+    elif fault == "shutdown":
+        report["initialShutdown"]["method"] = "forcedFallback"
+    elif fault == "partial":
+        report["status"] = "running"
+    elif fault == "receipt":
+        report["phases"][0]["sharedFilesTotal"] = 1
+    elif fault in ("counters", "serial"):
+        if fault == "serial":
+            report["phases"][0]["maxActiveHashCount"] = 1
+        else:
+            report["phases"][0]["physicalDiskIoDeltas"] = {"disk0": {"read_count": 1}, "other": {"read_count": 2}}
+        # Recompute the checksum so the test also exercises phase revalidation.
+        report["checkpoint"] = subject._media_checkpoint(profile, report)
+    subject.write_json(report_path, report)
+    if fault:
+        with pytest.raises(RuntimeError, match="multi-HDD"):
+            subject.run_media_campaign(paths, args)
+        assert actions == []
+        assert json.loads(report_path.read_text(encoding="utf-8")) == report
+        return
+    resumed_path, resumed = subject.run_media_campaign(paths, args)
+    assert resumed_path == report_path and resumed["status"] == "passed"
+    assert actions == ["restart.log", "multiHddNoChangeReload", "/library/scan"]
+    assert resumed["phases"][0] == report["phases"][0]
+    assert all((root / "private-file").read_bytes() == b"secret" for root in roots)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cold, fault", [
+    (True, "lost-disk"), (True, "unattributed"), (True, "missing-progress"),
+    (False, "missing-progress"), (False, "lost-disk"), (False, "observed-hash"), (False, "missing-db"),
+])
+def test_media_campaign_requires_complete_activity_and_durable_counts(media_case, monkeypatch, cold, fault):
+    paths, args, _, actions, _ = media_case
+    args.stop_after_initial = False
+    phase = subject.run_dynamic_reload_phase
+
+    def incomplete(**kwargs):
+        row = phase(**kwargs)
+        if (row["label"] == "multiHddInitial") == cold:
+            if fault == "lost-disk":
+                row["physicalDiskIoDeltas"]["disk1"] = None
+            elif fault == "unattributed":
+                row["diskActivityConsistent"] = False
+            elif fault == "missing-progress":
+                del row["progress"]["failedHashCount"]
+            elif fault == "observed-hash":
+                row["maxActiveHashCount"] = row["maxPerDiskActiveCount"] = 1
+        return row
+
+    def storage(profile):
+        row = snapshot(profile)
+        if "restart.log" in actions and fault == "missing-db":
+            del row["rowCounts"]["activeShareBytes"]
+        return row
+
+    snapshot = subject.profile_storage_snapshot
+    monkeypatch.setattr(subject, "run_dynamic_reload_phase", incomplete)
+    monkeypatch.setattr(subject, "profile_storage_snapshot", storage)
+    _, report = subject.run_media_campaign(paths, args)
+    assert report["status"] == "failed"
+    assert ("restart.log" in actions) != cold
+
+
+@pytest.mark.unit
+def test_media_cli_does_not_echo_private_topology_errors(monkeypatch, capsys):
+    monkeypatch.setattr(subject, "resolve_paths", lambda **_: object())
+
+    def denied(*args, **kwargs):
+        raise PermissionError("private-directory/secret")
+
+    monkeypatch.setattr(subject, "describe_media_roots", denied)
+    assert subject.main(["media-describe"]) == 1
+    assert capsys.readouterr().err.strip() == "ERROR: PermissionError"
+
+
+@pytest.mark.unit
+def test_media_refuses_oversized_parent_and_rechecks_before_any_root_submission(media_case, monkeypatch):
+    paths, args, roots, actions, _ = media_case
+    monkeypatch.setattr(subject.fixture, "MEDIA_MAX_BYTES_PER_DISK", 5)
+    with pytest.raises(RuntimeError, match="per-disk"):
+        subject.run_media_campaign(paths, args)
+    assert not actions
+    monkeypatch.setattr(subject.fixture, "MEDIA_MAX_BYTES_PER_DISK", 8)
+    start = subject.start_daemon
+
+    def changed(*args):
+        (roots[0] / "private-file").rename(roots[0] / "different")
+        return start(*args)
+
+    monkeypatch.setattr(subject, "start_daemon", changed)
+    with pytest.raises(RuntimeError, match="changed"):
+        subject.run_media_campaign(paths, args)
+    assert "/library/roots" not in actions
 
 
 @pytest.mark.unit
 def test_media_initial_acceptance_requires_cross_disk_serial_hashing() -> None:
+    cohort = {"perDisk": {f"physicaldrive{i}": {"files": files, "bytes": files * 10}
+                          for i, files in enumerate([30, 30, 40])}}
     phase = {
         "sharedFilesTotal": 90,
         "maxActiveHashCount": 3,
-        "maxPerDiskActiveCount": 1,
+        "maxPerDiskActiveCount": 1, "diskActivityConsistent": True,
         "progress": {
-            "scannedCount": 100,
+            "scannedCount": 100, "running": False, "pending": False,
             "plannedHashCount": 100,
             "hashedCount": 100,
             "failedHashCount": 0,
@@ -2987,11 +3302,11 @@ def test_media_initial_acceptance_requires_cross_disk_serial_hashing() -> None:
             "diskCount": 3,
         },
         "physicalDiskIoDeltas": {
-            f"physicaldrive{index}": {"read_count": 1} for index in range(3)
+            f"physicaldrive{index}": {"read_count": 1, "read_bytes": 10, "write_count": 0, "write_bytes": 0} for index in range(3)
         },
         "storage": {
             "rowCounts": {
-                "activeShareSources": 100,
+                "activeShareSources": 100, "activeShareBytes": 1000,
                 "invalidActiveShareIntegrity": 0,
                 "scanFailures": 0,
                 "downloadJobs": 0,
@@ -2999,25 +3314,32 @@ def test_media_initial_acceptance_requires_cross_disk_serial_hashing() -> None:
         },
     }
 
-    assert subject.media_initial_acceptance(phase, expected_disk_count=3)["ok"]
+    assert subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
+    phase["maxPerDiskActiveCount"] = 0
+    assert not subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
+    phase["maxPerDiskActiveCount"] = 1
     del phase["storage"]["rowCounts"]["downloadJobs"]
-    assert not subject.media_initial_acceptance(phase, expected_disk_count=3)["ok"]
+    assert not subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
     phase["storage"]["rowCounts"]["downloadJobs"] = 0
     phase["maxPerDiskActiveCount"] = 2
-    assert not subject.media_initial_acceptance(phase, expected_disk_count=3)["ok"]
+    assert not subject.media_initial_acceptance(phase, cohort=cohort)["ok"]
 
 
 @pytest.mark.unit
 def test_media_no_change_acceptance_requires_zero_payload_reads() -> None:
+    cohort = {"perDisk": {"disk0": {"files": 100, "bytes": 1000}}}
     initial = {
         "sharedFilesTotal": 90,
         "progress": {"scannedCount": 100},
     }
     phase = {
         "sharedFilesTotal": 90,
-        "maxPerDiskActiveCount": 0,
+        "maxPerDiskActiveCount": 0, "maxActiveHashCount": 0, "diskActivityConsistent": True,
+        "storage": {"rowCounts": {"activeShareSources": 100, "activeShareBytes": 1000, "scanFailures": 0,
+                                  "invalidActiveShareIntegrity": 0, "downloadJobs": 0}},
+        "physicalDiskIoDeltas": {"disk0": {"read_count": 1, "read_bytes": 7, "write_count": 1, "write_bytes": 1}},
         "progress": {
-            "scannedCount": 100,
+            "scannedCount": 100, "running": False, "pending": False,
             "plannedHashCount": 0,
             "hashedCount": 0,
             "plannedReadBytes": 0,
@@ -3031,9 +3353,9 @@ def test_media_no_change_acceptance_requires_zero_payload_reads() -> None:
         },
     }
 
-    assert subject.media_no_change_acceptance(phase, initial=initial)["ok"]
+    assert subject.media_no_change_acceptance(phase, initial=initial, cohort=cohort)["ok"]
     phase["progress"]["completedReadBytes"] = 1
-    assert not subject.media_no_change_acceptance(phase, initial=initial)["ok"]
+    assert not subject.media_no_change_acceptance(phase, initial=initial, cohort=cohort)["ok"]
 
 
 @pytest.mark.unit
@@ -3111,6 +3433,21 @@ def test_partial_media_inspector_accepts_duplicate_source_paths(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("end", [None, {}, {"read_count": 4}, {"read_count": False}, {"read_count": "5"}])
+def test_missing_or_reset_media_counters_are_not_zero_activity(end):
+    assert subject.disk_io_deltas({"disk": {"read_count": 5}}, {"disk": end}) == {"disk": None}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("total", "counts", "valid"), [
+    (2, [1, 1], True), (2, [1], False), (1, [1, 1], False), (0, [], True),
+    (None, [], False), (1, [True], False), (0, [None], False), (1, [-1, 2], False),
+])
+def test_media_requires_observed_hash_workers_to_match_disk_counts(total, counts, valid):
+    assert subject._disk_activity_consistent({"activeHashCount": total, "diskActiveCounts": counts}) is valid
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("observe_activity", [True, False])
 def test_dynamic_reload_checkpoints_running_progress(
     monkeypatch: pytest.MonkeyPatch,
@@ -3183,6 +3520,7 @@ def test_dynamic_reload_checkpoints_running_progress(
     )
 
     assert phase["progress"]["scannedCount"] == 8
+    assert phase["diskActivityConsistent"] is True
     assert checkpoints[0]["status"] == "running"
     assert checkpoints[0]["progress"]["scannedCount"] == (4 if observe_activity else 8)
     assert checkpoints[0]["physicalDiskIoDeltas"]["physicaldrive1"] == {"read_count": 1}

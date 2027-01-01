@@ -11,6 +11,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,6 +91,40 @@ class FileLinkBrowserFailure(RuntimeError):
         self.code = code
 
 
+def submit_api_key(page, api_key: str, *, timeout_ms: int, progress: dict) -> None:
+    progress["phase"] = "api-key-input"
+    page.get_by_placeholder("X-API-Key").fill(api_key)
+    progress["phase"] = "connect-submit"
+    page.get_by_role("button", name="Connect", exact=True).click(timeout=timeout_ms)
+
+
+def stopped_link_request(link: str) -> dict:
+    return {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped",
+            "category": None, "redownload": False}
+
+
+def confirmed_stopped_link(response, posts: list, link: str, file_hash: str, size_bytes: int) -> str:
+    """Authorize cleanup only after matching the exact request and creation receipt."""
+    created = response.json().get("data") if response.ok and response.status == 201 else None
+    candidate_id = created.get("id") if isinstance(created, dict) else None
+    if (posts != [stopped_link_request(link)] or posts[0]["redownload"] is not False
+            or not isinstance(candidate_id, str) or re.fullmatch(r"[1-9][0-9]{0,18}", candidate_id) is None
+            or int(candidate_id) > 9223372036854775807
+            or created.get("hash", "").lower() != file_hash
+            or type(created.get("sizeBytes")) is not int or created["sizeBytes"] != size_bytes
+            or created.get("intent") != "stopped" or created.get("category", ...) is not None):
+        raise RuntimeError("File-link confirmation did not submit the exact requested stopped download")
+    return candidate_id
+
+
+def remove_confirmed_download(base_url: str, api_key: str, download_id: str) -> None:
+    from .rust_local_ed2k import request_json
+
+    result = request_json(base_url, "POST", "/api/v1/downloads/remove", api_key,
+                          {"ids": [download_id], "deleteData": True}, expected_status=207)
+    _require_download_batch(result, download_id)
+
+
 def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
                            file_hash: str, size_bytes: int, cleanup_evidence: dict,
                            timeout_seconds: float = 30, progress: dict | None = None) -> dict:
@@ -117,7 +152,6 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         raise RuntimeError("File-link proof requires its own absent transfer hash")
     page.on("request", observe)
     handoff_url = base_url.rstrip("/") + "/downloads#" + urlencode({"ed2k": link})
-    from .rust_local_ed2k import request_json
 
     def reopen_handoff():
         page.goto(handoff_url, wait_until="domcontentloaded", timeout=timeout)
@@ -136,10 +170,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         page.get_by_role("heading", name="Connect to the local daemon").wait_for(timeout=timeout)
         if identities(rows()) != identities(baseline) or posts:
             raise RuntimeError("File-link handoff queued a transfer before authentication")
-        progress["phase"] = "api-key-input"
-        page.get_by_placeholder("X-API-Key").fill(api_key)
-        progress["phase"] = "connect-submit"
-        page.get_by_role("button", name="Connect", exact=True).click(timeout=timeout)
+        submit_api_key(page, api_key, timeout_ms=timeout, progress=progress)
         progress["phase"] = "link-prefill"
         field = page.get_by_label("eD2K links", exact=True)
         field.wait_for(timeout=timeout)
@@ -161,17 +192,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         with page.expect_response(lambda response: response.request.method == "POST"
                                   and urlparse(response.url).path == "/api/v1/downloads", timeout=timeout) as response:
             page.get_by_role("button", name="Add links", exact=True).click(timeout=timeout)
-        created = response.value.json().get("data") if response.value.ok and response.value.status == 201 else None
-        candidate_id = created.get("id") if isinstance(created, dict) else None
-        expected = {"source": {"type": "ed2k-link", "link": link}, "intent": "stopped",
-                    "category": None, "redownload": False}
-        if (posts != [expected] or posts[0]["redownload"] is not False
-                or not isinstance(candidate_id, str) or re.fullmatch(r"[1-9][0-9]{0,18}", candidate_id) is None
-                or int(candidate_id) > 9223372036854775807
-                or created.get("hash", "").lower() != file_hash or created.get("sizeBytes") != size_bytes
-                or created.get("intent") != "stopped" or created.get("category", ...) is not None):
-            raise RuntimeError("File-link confirmation did not submit the exact requested stopped download")
-        download_id = candidate_id
+        download_id = confirmed_stopped_link(response.value, posts, link, file_hash, size_bytes)
         page.wait_for_function("location.hash === ''", timeout=timeout)
 
         def confirmed():
@@ -205,9 +226,7 @@ def file_link_confirmation(page, *, base_url: str, api_key: str, link: str,
         # Remove only the job created by this disposable proof.
         try:
             if download_id is not None and any(item.get("id") == download_id for item in rows()):
-                result = request_json(base_url, "POST", "/api/v1/downloads/remove", api_key,
-                    {"ids": [download_id], "deleteData": True}, expected_status=207)
-                _require_download_batch(result, download_id)
+                remove_confirmed_download(base_url, api_key, download_id)
             if len(posts) > 1 or download_id is None and identities(rows()) != identities(baseline):
                 raise RuntimeError("File-link proof has an enqueue without a captured creation receipt")
             if identities(rows()) != identities(baseline):
@@ -492,13 +511,25 @@ def _settings_editor(page, key: str):
         has=page.locator("code.setting-key").filter(has_text=re.compile("^" + re.escape(key) + "$")))
 
 
+def _matches_settings_request(request, expected: dict) -> bool:
+    """Check the exact JSON shape, keeping booleans distinct from integers."""
+    try:
+        body = request.post_data_json
+        return (isinstance(body, dict)
+                and json.dumps(body, sort_keys=True, allow_nan=False)
+                == json.dumps(expected, sort_keys=True, allow_nan=False))
+    except Exception:
+        # Browser callbacks must never include malformed request data in diagnostics.
+        return False
+
+
 def _save_settings_form(page, expected: dict, timeout_seconds: float) -> dict:
     """Submit once; an unconfirmed response never authorizes a compensating write."""
     writes = []
 
     def observe(request):
         if request.method == "PATCH" and urlparse(request.url).path == "/api/v1/settings":
-            writes.append(request.post_data_json)
+            writes.append(_matches_settings_request(request, expected))
 
     page.on("request", observe)
     try:
@@ -507,7 +538,7 @@ def _save_settings_form(page, expected: dict, timeout_seconds: float) -> dict:
                                   timeout=int(timeout_seconds * 1000)) as observed:
             page.get_by_role("button", name="Save", exact=True).click()
         response = observed.value
-        if response.status != 200 or writes != [expected]:
+        if response.status != 200 or writes != [True]:
             raise RuntimeError("Settings form did not confirm exactly one expected revisioned write")
         snapshot = response.json()
         revision = settings_patch(snapshot, reset=("transfers.uploadLimitBytesPerSecond",))["expectedRevision"]
@@ -518,16 +549,17 @@ def _save_settings_form(page, expected: dict, timeout_seconds: float) -> dict:
         page.remove_listener("request", observe)
 
 
-def _read_settings_form(page, *, base_url: str, api_key: str, timeout_seconds: float) -> tuple[dict, dict, dict]:
+def _read_settings_form(page, *, base_url: str, api_key: str, timeout_seconds: float,
+                        navigate: Callable = _click_primary_nav) -> tuple[dict, dict, dict]:
     """Capture a navigation-owned snapshot and prove its complete rendered form."""
     surface = api_data(base_url, "settings/surface", api_key)
     # WHY: Settings can already be selected by another proof step. Navigate from
     # Logs so the captured GET belongs to this load, without an implicit retry.
-    _click_primary_nav(page, "Logs", timeout_ms=int(timeout_seconds * 1000))
+    navigate(page, "Logs", timeout_ms=int(timeout_seconds * 1000))
     with page.expect_response(lambda response: response.request.method == "GET"
                               and urlparse(response.url).path == "/api/v1/settings",
                               timeout=int(timeout_seconds * 1000)) as observed:
-        _click_primary_nav(page, "Settings", timeout_ms=int(timeout_seconds * 1000))
+        navigate(page, "Settings", timeout_ms=int(timeout_seconds * 1000))
     response = observed.value
     if response.status != 200:
         raise RuntimeError("Settings navigation did not load the native snapshot")
@@ -618,19 +650,31 @@ def _verify_package_category_edits(page, *, base_url: str, api_key: str, root: P
 
 
 def _verify_settings_form(page, *, base_url: str, api_key: str,
-                          timeout_seconds: float, verify_edits: bool) -> dict:
+                          timeout_seconds: float, verify_edits: bool,
+                          navigate: Callable = _click_primary_nav,
+                          save: Callable | None = None) -> dict:
     """Read all native fields; optional writes belong only to disposable package profiles."""
     surface, snapshot, result = _read_settings_form(
-        page, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds)
+        page, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds, navigate=navigate)
     result["writes"] = 0
     if not verify_edits:
         return result
 
+    if save is None:
+        save = _save_settings_form
+
+    def live_limit(state: dict) -> int:
+        limit = state["data"]["effective"]["transfers"]["uploadLimitBytesPerSecond"]
+        if type(limit) is not int:
+            raise RuntimeError("Cannot verify or restore a non-integer live upload limit")
+        return limit
+
     key = "transfers.uploadLimitBytesPerSecond"
     field = next(item for item in surface["fields"] if item["key"] == key)
     original = _saved_setting(snapshot, key)
+    effective = live_limit(snapshot)
     rule = field["rule"]
-    if field["application"] != "live" or rule["kind"] != "integer":
+    if field["application"] != "live" or rule["kind"] != "integer" or type(original["value"]) is not int:
         raise RuntimeError("Disposable settings proof requires a live integer upload limit")
     step = rule["step"]
     value = original["value"]
@@ -641,24 +685,25 @@ def _verify_settings_form(page, *, base_url: str, api_key: str,
     editor = _settings_editor(page, key)
     editor.locator('input[aria-label^="Use default for "]').uncheck()
     editor.locator("input.form-control").fill(str(temporary))
-    changed = _save_settings_form(page, settings_patch(snapshot, set_values={
+    changed = save(page, settings_patch(snapshot, set_values={
         "transfers": {"uploadLimitBytesPerSecond": temporary}}), timeout_seconds)
     _wait_for_settings_form(page, surface, changed, timeout_seconds)
-    if _saved_setting(changed, key) != {"mode": "custom", "value": temporary}:
+    saved = _saved_setting(changed, key)
+    if type(saved["value"]) is not int or saved != {"mode": "custom", "value": temporary}:
         raise RuntimeError("Temporary upload limit was not saved")
-    if changed["data"]["effective"]["transfers"]["uploadLimitBytesPerSecond"] != temporary:
+    if live_limit(changed) != temporary:
         raise RuntimeError("Temporary live upload limit was not applied")
     restore = restore_settings_patch(changed, {key: original})
     if original["mode"] == "default":
         editor.locator('input[aria-label^="Use default for "]').check()
     else:
         editor.locator("input.form-control").fill(str(value))
-    restored = _save_settings_form(page, restore, timeout_seconds)
+    restored = save(page, restore, timeout_seconds)
     _wait_for_settings_form(page, surface, restored, timeout_seconds)
     leaf = _saved_setting(restored, key)
-    if leaf["mode"] != original["mode"] or (leaf["mode"] == "custom" and leaf["value"] != value):
+    if type(leaf["value"]) is not int or leaf != original:
         raise RuntimeError("Settings form did not restore the original saved mode/value")
-    if restored["data"]["effective"]["transfers"]["uploadLimitBytesPerSecond"] != leaf["value"]:
+    if live_limit(restored) != effective:
         raise RuntimeError("Settings form did not restore the effective live upload limit")
     return {**result, "writes": 2, "restored": True, "key": key}
 
@@ -1580,6 +1625,193 @@ def _configure_best_effort_upnp(page, *, base_url: str, api_key: str,
         "writes": int(bool(changes)),
         "configuredThroughRenderedWebui": True,
     }
+
+
+def _mixed_json_reads(page, visible: bool) -> dict[str, dict[str, int]]:
+    """Sum completed list and snapshot responses without collecting URLs, headers or bodies."""
+    rows = page.evaluate("""visible => {
+        if (document.hidden === visible) throw Error("visibility changed");
+        const entries = performance.getEntriesByType("resource");
+        if (entries.length >= 250) throw Error("resource timing buffer full");
+        const reads = [];
+        for (const entry of entries) {
+            if (entry.startTime < window.mixedStart) continue;
+            const url = new URL(entry.name);
+            if (url.origin === location.origin &&
+                ["/api/v1/downloads", "/api/v1/snapshot"].includes(url.pathname))
+                reads.push([url.pathname.slice(8), entry.responseStatus, entry.decodedBodySize]);
+        }
+        return reads;
+    }""", visible)
+    result = {key: {"responses": 0, "decodedBytes": 0} for key in ("downloads", "snapshot")}
+    for key, status, size in rows:
+        if status != 200 or type(size) is not int or size <= 0:
+            raise RuntimeError("Missing successful JSON response size")
+        result[key]["responses"] += 1
+        result[key]["decodedBytes"] += size
+    return result
+
+
+class MixedTransferWebUi:
+    """Observe the same owned transfer across two real tabs without blocking its poll loop."""
+
+    WINDOWS = (("oneVisible", 1), ("hidden", 0), ("resumed", 1), ("twoVisible", 2))
+    WINDOW_SECONDS = 12  # Longer than the 10-second fallback refresh.
+
+    def __init__(self, *, evidence: dict, events: Callable[[], dict], sampler) -> None:
+        self.report = evidence
+        self.report.update(status="running", visibility="simulated document.hidden and visibilitychange",
+                           browser="headless Chromium", byteSource="Resource Timing decodedBodySize",
+                           windows={})
+        self.events = events
+        self.sampler = sampler
+        self.resources = ExitStack()
+        self.pages = []
+        self.start_sample = None
+
+    @contextmanager
+    def _capture(self, phase):
+        # Playwright exceptions can contain selectors, credentials and full responses.
+        # Keep the failure local so the transfer and Kad durability proofs still run.
+        try:
+            yield
+        except Exception as error:
+            if self.report["status"] != "failed":
+                self.report.update(status="failed", failurePhase=phase, errorType=type(error).__name__)
+            if phase != "cleanup":
+                self.close()
+
+    def _event_status(self):
+        events = self.events()
+        counts = (events["subscriberCount"], events["latestEventId"])
+        if (not isinstance(events["epoch"], str) or not events["epoch"]
+                or any(type(count) is not int or count < 0 for count in counts)):
+            raise ValueError("Incomplete download event counters")
+        return events
+
+    def start(self, base_url: str, api_key: str, job_id: str) -> None:
+        with self._capture("startup"):
+            if (not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", base_url)
+                    or not re.fullmatch(r"[1-9][0-9]{0,18}", job_id) or not api_key):
+                raise ValueError("Expected an owned loopback download")
+            initial = self._event_status()
+            if initial["subscriberCount"]:
+                raise RuntimeError("Unowned event subscriber")
+            self.epoch = initial["epoch"]
+            self._open(base_url, api_key, job_id)
+            self.report["ready"] = True
+            self._show(1)
+
+    def _open(self, base_url, api_key, job_id):
+        from playwright.sync_api import sync_playwright
+
+        playwright = self.resources.enter_context(sync_playwright())
+        browser = playwright.chromium.launch(headless=True)
+        self.resources.callback(browser.close)
+        context = browser.new_context(viewport={"width": 1366, "height": 900}, service_workers="block")
+        self.resources.callback(context.close)
+        context.route(re.compile(r"^(?!" + re.escape(base_url) + "/)"), lambda route: route.abort())
+        if context.request.get(base_url + "/healthz", max_redirects=0).status != 204:
+            raise RuntimeError("Receiver not ready")
+        for _ in range(2):
+            page = context.new_page()
+            page.add_init_script(f"if (location.origin === {json.dumps(base_url)}) "
+                                 + browser_api_key_write_script(api_key))
+            page.goto(base_url + "/downloads", wait_until="domcontentloaded")
+            row = page.get_by_role("table", name="Downloads", exact=True).locator("tbody tr").filter(
+                has=page.locator(f'a[href="/downloads/{job_id}"]'))
+            state = row.locator("td:nth-child(2) .status-pill")
+            state.wait_for(state="visible")
+            self.pages.append((page, state))
+
+    def _show(self, count):
+        self.changed_at = time.monotonic()
+        for index, (page, _) in enumerate(self.pages):
+            page.evaluate("""hidden => {
+                performance.clearResourceTimings();
+                window.mixedStart = performance.now();
+                Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+                document.dispatchEvent(new Event("visibilitychange"));
+                document.dispatchEvent(new Event("visibilitychange"));
+            }""", index >= count)
+
+    def _receiver_sample(self):
+        before = len(self.sampler.samples)
+        self.sampler.maybe_sample(force=True)
+        if len(self.sampler.samples) == before:
+            raise RuntimeError("Missing receiver process sample")
+        return self.sampler.samples[-1]
+
+    def observe(self, present: int) -> None:
+        """Called only for partial payloads. Wait for subscriptions to settle before measuring."""
+        windows = self.report["windows"]
+        if self.report["status"] != "running" or len(windows) == len(self.WINDOWS):
+            return
+        label, visible = self.WINDOWS[len(windows)]
+        with self._capture(label):
+            if self.start_sample is not None:
+                started, baseline, event_id, receiver = self.start_sample
+                if time.monotonic() - started < self.WINDOW_SECONDS or present <= baseline:
+                    return
+            events = self._event_status()
+            if events["epoch"] != self.epoch:
+                raise RuntimeError("Download event epoch changed")
+            if self.start_sample is None:
+                if events["subscriberCount"] != visible:
+                    return
+                if label == "resumed":
+                    reads = _mixed_json_reads(self.pages[0][0], True)
+                    if not all(row["responses"] for row in reads.values()):
+                        return
+                    self.report["resume"] = {"firstObservedSeconds": round(time.monotonic() - self.changed_at, 3),
+                                             "reads": reads}
+                for page, _ in self.pages:
+                    page.evaluate("""() => {
+                        performance.clearResourceTimings();
+                        window.mixedStart = performance.now();
+                    }""")
+                self.start_sample = (time.monotonic(), present, events["latestEventId"], self._receiver_sample())
+                return
+
+            if events["subscriberCount"] != visible or events["latestEventId"] < event_id:
+                raise RuntimeError("Unstable event subscription")
+            captures = [_mixed_json_reads(page, index < visible) for index, (page, _) in enumerate(self.pages)]
+            if any(row["responses"] for tab in captures[visible:] for row in tab.values()):
+                raise RuntimeError("Hidden download view continued routine reads")
+            if not all(row["responses"] for tab in captures[:visible] for row in tab.values()):
+                return  # Observe a full refresh cycle even on a busy host.
+            end = self._receiver_sample()
+            windows[label] = {
+                "elapsedSeconds": round(time.monotonic() - started, 3), "payloadBytesDelta": present - baseline,
+                "subscriberCount": events["subscriberCount"], "eventIdDelta": events["latestEventId"] - event_id,
+                "receiverCpuSecondsDelta": round(end["cpuSeconds"] - receiver["cpuSeconds"], 3),
+                "receiverWorkingSetBytesDelta": end["workingSetBytes"] - receiver["workingSetBytes"],
+                "tabs": captures,
+            }
+            self.start_sample = None
+            if len(windows) < len(self.WINDOWS):
+                self._show(self.WINDOWS[len(windows)][1])
+
+    def finish(self, delivered_at: float) -> None:
+        """Bound observation time from verified delivery, including intervening telemetry and drain."""
+        if self.report["status"] != "running":
+            return
+        with self._capture("terminal"):
+            if len(self.report["windows"]) != len(self.WINDOWS):
+                raise RuntimeError("Incomplete active-transfer observation")
+            for _, state in self.pages:
+                state.filter(has_text=re.compile("^completed$", re.I)).wait_for(state="visible")
+            self.report["bothCompletedObservedAfterDeliveryMs"] = round((time.monotonic() - delivered_at) * 1000)
+            events = self._event_status()
+            if events["epoch"] != self.epoch or events["subscriberCount"] != 2:
+                raise RuntimeError("Terminal subscription differs")
+            self.report.update(status="passed", epochStable=True)
+
+    def close(self) -> None:
+        with self._capture("cleanup"):
+            self.resources.close()
+        if self.report["status"] == "running":
+            self.report.update(status="failed", failurePhase="interrupted")
 
 
 class RequestRecorder:

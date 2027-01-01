@@ -1666,7 +1666,8 @@ def test_native_buddy_controls_do_not_select_amule(tmp_path: Path, case: str) ->
 
 
 @pytest.mark.parametrize("case", ["buddy-rotation", "buddy-rendezvous", "buddy-nat", "buddy-nat-restricted",
-                                  "buddy-nat-quic", "buddy-nat-utp", "buddy-promotion", "buddy-fallback",
+                                  "buddy-nat-quic", "buddy-nat-utp", "buddy-promotion", "buddy-mixed-promotion",
+                                  "buddy-fallback",
                                   "tcp-check-amule", "buddy-crypt-stock", "buddy-crypt-amule",
                                   "buddy-reask-relay-amule"])
 def test_native_buddy_uses_fresh_amule_in_isolation(tmp_path: Path, case: str) -> None:

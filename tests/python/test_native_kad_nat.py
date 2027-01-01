@@ -71,6 +71,7 @@ def test_native_case_selects_exactly_its_verified_pair(monkeypatch, tmp_path, su
         guest.observe(dtt=dtt, paths=paths, args=args, rust_repo=tmp_path)
     dtt.resolve_amule_client.assert_called_once_with(
         tmp_path, expected_revision=args.amule_revision, linux_reader=True, linux_only_transport=expected,
+        require_media_probe=False,
     )
 
 

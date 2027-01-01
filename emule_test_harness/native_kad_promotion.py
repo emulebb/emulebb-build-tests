@@ -15,6 +15,7 @@ from . import (
     native_kad_network, native_kad_reask, native_kad_rendezvous as relay_case, native_kad_rotation,
     native_slot_recycle as slots, rust_local_ed2k as rest,
 )
+from .buddy_callback_diagnostic_evidence import buddy_socket_readiness
 from .buddy_callback_probe import _kad_uint128_wire_bytes as wire_id
 from .local_kad_peer import receive_frame
 from .scripted_actions import _md4_digest
@@ -22,6 +23,7 @@ from .scripted_actions import _md4_digest
 
 def witnessed_relay(
     requester_rows, relay_rows, *, target, relay, requester, source_hash: bytes, stock: bool, active, promotion=False,
+    companion=None,
 ) -> tuple[int, dict]:
     """Bind a single extended 0x52 to a previously admitted 0x99 socket."""
 
@@ -94,20 +96,86 @@ def witnessed_relay(
         if sent["sent"] >= request["seq"]:
             raise ValueError("Late promotion reask")
         proof["reask"] = {"received": incoming["seq"], "written": forwarded["seq"], "sent": sent["sent"]}
-    check_owner(active, reasks=int("reask" in proof))
+    if companion is not None:
+        if stock or not promotion:
+            raise ValueError("Only aMule promotion can accompany the stock LowID")
+        peers = (companion, target, requester, relay)
+        if (len({p.user_hash for p in peers}) != 4 or len({p.bind_ip for p in peers}) != 4
+                or target.node_id == companion.node_id):
+            raise ValueError("The mixed roles need independent identities and addresses")
+        boundary = proof.get("reask", proof)["received"]
+        attached = _mixed_attachment(relay_rows, relay, target, stock=False, before=boundary)
+        if attached["hello"] != held:
+            raise ValueError("The promoted peer did not use its original Buddy connection")
+        proof["pair"] = {
+            "amule": attached,
+            "stock": _mixed_attachment(relay_rows, relay, companion, stock=True, before=offer["request"]),
+        }
+        # The registry charges the complete TCP frames, including each header.
+        octets = len(wire.encode_frame(0x99, bytes.fromhex(written["body"]["payloadHex"])))
+        if "reask" in proof:
+            octets += len(wire.encode_frame(0x9A, bytes.fromhex(forwarded["body"]["payloadHex"])))
+        if not active or active.get("forwardedBytes") != octets:
+            raise ValueError("The two owners' write total differs from the captured callback traffic")
+    check_owner(active, reasks=int("reask" in proof), admitted=2 if companion is not None else 1)
     return request["seq"], proof
 
 
-def check_owner(active, *, reasks: int):
+def _mixed_attachment(rows, relay, peer, *, stock, before):
+    """Join one native FINDBUDDY to the full HELLO exchange on that peer's held socket."""
+    greetings = [
+        r for r in rows if r["family"] == "ed2k_tcp" and r["event"] == "packet"
+        and r["keys"].get("peer", "").startswith(peer.bind_ip + ":")
+        and r["body"].get("opcodeName") in {"OP_HELLO", "OP_HELLOANSWER"}
+    ]
+    if len(greetings) != 2:
+        raise ValueError("Missing or repeated native Buddy greeting")
+    hello, answer = greetings
+    endpoint = hello["keys"]["peer"]
+    request, response = hello["body"], answer["body"]
+    if (not hello["seq"] < answer["seq"] < before or answer["keys"]["peer"] != endpoint
+            or request["opcodeName"] != "OP_HELLO" or response["opcodeName"] != "OP_HELLOANSWER"
+            or request["direction"] != "recv" or request["outcome"] != "accepted"
+            or response["direction"] != "send" or response["outcome"] != "send_succeeded"
+            or not isinstance(request.get("obfuscated"), bool)
+            or response.get("obfuscated") is not request["obfuscated"]
+            or not bytes.fromhex(request["payloadHex"]).startswith(
+                b"\x10" + peer.user_hash + struct.pack("<IH", 7, peer.tcp_port))
+            or not bytes.fromhex(response["payloadHex"]).startswith(
+                relay.user_hash + socket.inet_aton(relay.bind_ip) + struct.pack("<H", relay.tcp_port))):
+        raise ValueError("The original Buddy socket, transport or identity changed")
+    proof = relay_case.attachment_proof(rows, target=peer, relay=relay, before=hello["seq"], stock=stock)
+    assignments = [
+        r for r in rows if r["family"] == "kad_event" and r["event"] == "buddy_socket"
+        and r["keys"].get("peer") == endpoint
+    ]
+    slot = buddy_socket_readiness(
+        assignments, client="rust", buddy_host=peer.bind_ip, buddy_user_hash=peer.user_hash,
+        buddy_id=wire_id(relay_case.buddy_id(peer), "Buddy search ID"), buddy_tcp_port=peer.tcp_port,
+    )
+    if len(assignments) != 1 or not slot or not hello["seq"] < slot["sequence"] < answer["seq"]:
+        raise ValueError("The listener did not attach the enrolled Buddy on its HELLO connection")
+    offers = [
+        r["seq"] for r in rows if r["family"] == "kad_udp" and r["event"] == "packet"
+        and r["keys"].get("peer") == peer.udp
+        and r["body"].get("opcodeName") in {"KADEMLIA_FINDBUDDY_REQ", "KADEMLIA_FINDBUDDY_RES"}
+    ]
+    if offers != [proof["request"], proof["reply"]]:
+        raise ValueError("The mixed client repeated or replaced its Buddy offer")
+    return {**proof, "hello": hello["seq"], "attached": slot["sequence"],
+            "answer": answer["seq"], "transportPeer": endpoint}
+
+
+def check_owner(active, *, reasks: int, admitted: int = 1):
     """The serving registry counts both file reasks and callbacks as completed writes."""
-    expected = {"admitted": 1, "callbacks": 1, "reasks": reasks, "written": 1 + reasks}
+    expected = {"admitted": admitted, "callbacks": 1, "reasks": reasks, "written": 1 + reasks}
     if not active or any(type(active.get(k)) is not int or active[k] != v for k, v in expected.items()):
         raise ValueError("Stale or conflicting callback owner or unaccounted relay write")
 
 
 def witnessed_promotion(
     uploader_rows, relay_rows, *, target, relay, uploader, evidence, upload_hash: bytes, source_hash: bytes,
-    active, stock: bool = False,
+    active, stock: bool = False, companion=None,
 ) -> dict:
     """Compare exact packets across daemons. Sequence numbers are local to each process."""
     if source_hash == upload_hash or not evidence["detached"] or evidence["rank"] != 1:
@@ -117,7 +185,7 @@ def witnessed_promotion(
         raise ValueError("Unexpected direct callback in a Buddy-only promotion")
     request, held = witnessed_relay(
         uploader_rows, relay_rows, target=target, relay=relay, requester=uploader, promotion=True,
-        source_hash=source_hash, stock=stock, active=active,
+        source_hash=source_hash, stock=stock, active=active, companion=companion,
     )
     if not evidence["rankSequence"] <= evidence["beforeRelease"] < request:
         raise ValueError("The callback did not follow the rank and original socket retirement")
@@ -187,10 +255,11 @@ def learn_source(*, dtt, args, client, indexes, digest):
     return {**acquisition, "job": job["jobId"], "indexes": sum(index.returned.is_set() for index in indexes)}
 
 
-def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_seed=None):
+def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_seed=None, companion=None):
     """Keep the uploader, relay, waiter and their local server addresses separate."""
     report = {"target": {}}
     key = args.api_key
+    mixed = companion is not None
     digest = _md4_digest(relay_case.PAYLOAD)
     directory = paths.source_artifacts_dir / "uploader"
     directory.mkdir()
@@ -198,6 +267,7 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_se
         target, waiter = relay_case.acquire_target(
             dtt=dtt, paths=paths, args=args, owned=both, lab=lab,
             relay=relay, base=base, report=report["target"], stock_seed=stock_seed,
+            mixed=mixed,
         )
         address = lab.reader_hosts[2]
         entry = relay_case.source_entry(target, relay, digest, len(relay_case.PAYLOAD))
@@ -239,7 +309,7 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_se
                 raise ValueError("The stock waiter left before delivery")
         elif not relay_case.low_id_status(waiter.command(key, "status")):
             raise ValueError("The native waiter lost its LowID posture")
-        report["active"] = relay_case.serving(base, key, 1)
+        report["active"] = relay_case.serving(base, key, 2 if mixed else 1)
         rest.request_json(client.base, "POST", "/api/v1/app/shutdown", key, {"confirmShutdown": True})
         if client.process.wait(timeout=60) != 0:
             raise RuntimeError("Unclean uploader shutdown")
@@ -251,13 +321,79 @@ def observe(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_se
         report["proof"] = witnessed_promotion(
             local, relay_rows, target=target, relay=relay, uploader=uploader,
             evidence=evidence, active=report["active"], upload_hash=bytes.fromhex(upload_hash),
-            source_hash=digest, stock=stock_seed is not None,
+            source_hash=digest, stock=stock_seed is not None, companion=companion,
         )
+        if mixed:
+            _check_live_pair(pid, relay, report["proof"]["relay"]["pair"], {"stock", "amule"})
         report.update(bytes=delivery["size"], sha256=delivery["sha256"])
     report["released"] = rest.wait_for(
-        lambda: relay_case.serving(base, key, 0), timeout_seconds=20,
+        lambda: relay_case.serving(base, key, 1 if mixed else 0), timeout_seconds=20,
         interval_seconds=0.25, description="release of the promotion target", retry_exceptions=(),
     )
+    return report
+
+
+def _check_live_pair(pid, relay, pair, expected):
+    """Aggregate counts cannot prove which native connection survived its sibling."""
+    import psutil
+
+    observed = [
+        f"{conn.raddr.ip}:{conn.raddr.port}"
+        for conn in psutil.Process(pid).net_connections(kind="tcp4")
+        if conn.laddr == (relay.bind_ip, relay.tcp_port) and conn.status == psutil.CONN_ESTABLISHED
+        and conn.raddr and any(item["transportPeer"].startswith(conn.raddr.ip + ":") for item in pair.values())
+    ]
+    if sorted(observed) != sorted(pair[name]["transportPeer"] for name in expected):
+        raise ValueError("The relay did not retain exactly the expected native Buddy sockets")
+
+
+def _check_mixed_lifecycle(report):
+    """Reject replacement, background relays or losses between the five exact service states."""
+    active = report["active"]
+    steps = (
+        (report["stock"]["first"], 1, 1, False),
+        (report["target"]["first"], 2, 2, False),
+        (active, 2, 2, True),
+        (report["retained"], 1, 2, True),
+        (report["released"], 0, 2, True),
+    )
+    for status, count, admissions, delivered in steps:
+        if (status["active"] != count or status["admitted"] != admissions
+                or any(status[key] for key in ("pending", "refused", "expired", "dropped", "limited"))
+                or any(status[key] != (active[key] if delivered else 0)
+                       for key in ("callbacks", "reasks", "written", "forwardedBytes"))):
+            raise ValueError("Unexpected mixed Buddy admission, release or traffic")
+    if not all(report[role]["cleanup"].get("ok") is True for role in ("target", "stock")):
+        raise ValueError("Incomplete native Buddy cleanup")
+
+
+def observe_mixed(*, dtt, paths, args, lab, relay, base, pid, rust_repo, exe, stock_seed):
+    """Keep the stock LowID attached throughout aMule's independent queued promotion and exit."""
+    if stock_seed is None or not args.amule_revision:
+        raise ValueError("Mixed Buddy promotion needs both native references")
+    key = args.api_key
+    stock = {}
+    with ExitStack() as owned:
+        companion, waiter = relay_case.acquire_target(
+            dtt=dtt, paths=paths, args=args, owned=owned, lab=lab, relay=relay, base=base,
+            report=stock, stock_seed=stock_seed, mixed=True,
+        )
+        report = observe(
+            dtt=dtt, paths=paths, args=args, lab=lab, relay=relay, base=base, pid=pid,
+            rust_repo=rust_repo, exe=exe, companion=companion,
+        )
+        if not waiter.process.is_process_running():
+            raise ValueError("Stock exited before the promoted aMule disconnected")
+        report["stock"] = stock
+        report["retained"] = report.pop("released")
+        pair = report["proof"]["relay"]["pair"]
+        _check_live_pair(pid, relay, pair, {"stock"})
+    report["released"] = rest.wait_for(
+        lambda: relay_case.serving(base, key, 0), timeout_seconds=20,
+        interval_seconds=0.25, description="release of the stock Buddy", retry_exceptions=(),
+    )
+    _check_live_pair(pid, relay, pair, set())
+    _check_mixed_lifecycle(report)
     return report
 
 

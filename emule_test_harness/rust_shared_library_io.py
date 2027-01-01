@@ -10,15 +10,18 @@ import json
 import math
 import os
 import platform
+import re
 import shlex
 import socket
 import sqlite3
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
@@ -62,7 +65,7 @@ RETAINED_DOWNLOAD_EXPECTED = {
     "startedDownloads": 100,
     "stoppedDownloads": 900,
 }
-MEDIA_REPORT_SCHEMA = "emulebb.rust-shared-library-media-io.v3"
+MEDIA_REPORT_SCHEMA = "emulebb.rust-shared-library-media-io.v4"
 LAN_STARTUP_REPORT_SCHEMA = "emulebb.rust-shared-library-lan-startup.v1"
 OFFERFILES_SCALE_REPORT_SCHEMA = "emulebb.rust-offerfiles-scale.v1"
 OWNER_SCHEMA = "emulebb.rust-shared-library-io-owner.v1"
@@ -357,12 +360,17 @@ def target_disk(
 def load_media_roots(path: Path) -> list[Path]:
     """Load private operator roots without publishing their names in reports."""
 
-    if not path.is_file():
-        raise RuntimeError(f"multi-HDD roots file is missing: {path}")
+    path = path.absolute()
+    if not stat.S_ISREG(fixture.media_path_stat(path).st_mode):
+        raise RuntimeError("multi-HDD roots list must be an ordinary file")
+    with storage.open_binary(path, "rb") as stream:
+        contents = stream.read(65537)
+    if len(contents) > 65536:
+        raise RuntimeError("multi-HDD roots list exceeds 64 KiB")
     roots: list[Path] = []
     seen: set[str] = set()
     for line_number, raw_line in enumerate(
-        path.read_text(encoding="utf-8-sig").splitlines(), start=1
+        contents.decode("utf-8-sig").splitlines(), start=1
     ):
         value = raw_line.strip()
         if not value or value.startswith("#"):
@@ -370,7 +378,9 @@ def load_media_roots(path: Path) -> list[Path]:
         candidate = Path(value)
         if not candidate.is_absolute():
             raise RuntimeError(f"multi-HDD root on line {line_number} must be absolute")
-        if not candidate.is_dir():
+        if len(roots) >= fixture.MEDIA_MAX_ROOTS:
+            raise RuntimeError("multi-HDD root count exceeds budget")
+        if candidate == candidate.parent or not stat.S_ISDIR(fixture.media_path_stat(candidate).st_mode):
             raise RuntimeError(
                 f"multi-HDD root on line {line_number} is not an existing directory"
             )
@@ -386,7 +396,7 @@ def load_media_roots(path: Path) -> list[Path]:
         for other in roots[index + 1 :]:
             if path_is_relative_to(root, other) or path_is_relative_to(other, root):
                 raise RuntimeError("multi-HDD roots must not overlap or nest")
-    return roots
+    return sorted(roots, key=os.fsencode)
 
 
 def media_storage_targets(
@@ -395,6 +405,7 @@ def media_storage_targets(
     """Resolve private roots to distinct physical-disk evidence."""
 
     targets: list[storage.StorageTarget] = []
+    devices: dict[int, str] = {}
     for index, root in enumerate(roots):
         target = storage.target_disk(root, Path(root.anchor), inventory)
         media_type = str(target.get("mediaType") or "Unspecified")
@@ -404,10 +415,21 @@ def media_storage_targets(
                 "use --allow-non-hdd only for an intentional mixed-media run"
             )
         counter_key = target.get("counterKey")
-        if counter_key is None:
-            raise RuntimeError(
-                f"multi-HDD root {index + 1} has no physical-disk counter"
-            )
+        if not isinstance(counter_key, str) or not counter_key.strip():
+            raise RuntimeError("multi-HDD root has no physical-disk counter")
+        counter_key = counter_key.casefold()
+        if sum(str(row.get("counterKey")).casefold() == counter_key for row in inventory) != 1:
+            raise RuntimeError("multi-HDD counter mapping is missing or ambiguous")
+        # The general SSD helper permits a first extent. A per-device ceiling
+        # needs proof that a volume belongs to a single physical device.
+        if os.name == "nt":
+            _, volume, number = storage._windows_volume_identity(root, require_single_disk=True)
+            if (number is None or number != target.get("diskNumber") or volume != target.get("volumeName")
+                    or counter_key != f"physicaldrive{number}"):
+                raise RuntimeError("multi-HDD volume has ambiguous physical backing")
+        device = fixture.media_path_stat(root).st_dev
+        if devices.setdefault(device, counter_key) != counter_key:
+            raise RuntimeError("one media device resolved to multiple counters")
         targets.append(
             storage.StorageTarget(
                 role=f"mediaRoot{index + 1}",
@@ -644,7 +666,8 @@ class RestClient:
         except Exception as exc:
             if record:
                 self.errors.append(
-                    {"method": method, "path": path, "errorType": type(exc).__name__}
+                    {"method": method, "path": path.split("?", 1)[0] if "cursor=" in path else path,
+                     "errorType": type(exc).__name__}
                 )
             raise
         finally:
@@ -1109,9 +1132,27 @@ def disk_io_deltas(
     before: dict[str, dict[str, int] | None],
     after: dict[str, dict[str, int] | None],
 ) -> dict[str, dict[str, int] | None]:
-    return {
-        key: counter_delta(snapshot, after.get(key)) for key, snapshot in before.items()
-    }
+    # A reset or partial counter set breaks the interval. Saturating it to
+    # zero could be misread as proof that the no-change pass did no I/O.
+    result = {}
+    for key, start in before.items():
+        end = after.get(key)
+        if not start or not end or start.keys() != end.keys() or any(
+            type(value) is not int or type(end[field]) is not int or not 0 <= value <= end[field]
+            for field, value in start.items()
+        ):
+            result[key] = None
+        else:
+            result[key] = {name: end[name] - value for name, value in start.items()}
+    return result
+
+
+def _disk_activity_consistent(progress: dict) -> bool:
+    """Aggregate and per-disk counters must describe the same active workers at every poll."""
+    active = progress.get("activeHashCount")
+    counts = progress["diskActiveCounts"]
+    return (type(active) is int and all(type(count) is int and count >= 0 for count in counts)
+            and sum(counts) == active)
 
 
 def run_dynamic_reload_phase(
@@ -1130,10 +1171,25 @@ def run_dynamic_reload_phase(
     """Run a reload whose real-media file count is intentionally unknown."""
 
     disk_before = disk_io_snapshots(counter_keys)
+    previous = disk_before
+    lost: set[str] = set()
+
+    def disk_evidence() -> dict[str, dict[str, int] | None]:
+        nonlocal previous
+        current = disk_io_snapshots(counter_keys)
+        lost.update(k for k, delta in disk_io_deltas(previous, current).items() if delta is None)
+        previous = current
+        deltas = disk_io_deltas(disk_before, current)
+        for key in lost:
+            deltas[key] = None
+        return deltas
+
     process_start = len(sampler.samples)
     started = time.monotonic()
     deadline = started + timeout_seconds
     action()
+    disk_activity_consistent = True
+    next_observation = started
     max_active = 0
     max_disk_active = 0
     observations: list[dict[str, object]] = []
@@ -1148,6 +1204,7 @@ def run_dynamic_reload_phase(
             "GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
         )
         progress = compact_progress(data)
+        disk_activity_consistent &= _disk_activity_consistent(progress)
         scanned = int(progress.get("scannedCount") or 0)
         max_active = max(max_active, int(progress.get("activeHashCount") or 0))
         max_disk_active = max(
@@ -1155,13 +1212,11 @@ def run_dynamic_reload_phase(
             *(int(value or 0) for value in progress["diskActiveCounts"]),
             0,
         )
-        captured_observation = (
-            not observations or time.monotonic() - started >= len(observations) * 30
-        )
-        if captured_observation:
+        if time.monotonic() >= next_observation:
+            next_observation = time.monotonic() + 30
             observations.append(progress)
+            del observations[:-20]
             if checkpoint is not None:
-                disk_now = disk_io_snapshots(counter_keys)
                 checkpoint(
                     {
                         "label": label,
@@ -1170,9 +1225,10 @@ def run_dynamic_reload_phase(
                         "progress": progress,
                         "maxActiveHashCount": max_active,
                         "maxPerDiskActiveCount": max_disk_active,
+                        "diskActivityConsistent": disk_activity_consistent,
                         "process": sampler.summary(process_start),
-                        "physicalDiskIoDeltas": disk_io_deltas(disk_before, disk_now),
-                        "observations": observations[-20:],
+                        "physicalDiskIoDeltas": disk_evidence(),
+                        "observations": observations.copy(),
                     }
                 )
         count_ok = expected_scanned is None or scanned == expected_scanned
@@ -1188,7 +1244,7 @@ def run_dynamic_reload_phase(
     if final is None:
         raise TimeoutError(f"{label} did not settle within {timeout_seconds:.0f}s")
     sampler.maybe_sample(force=True)
-    disk_after = disk_io_snapshots(counter_keys)
+    disk_deltas = disk_evidence()
     shared = client.request(
         "GET",
         LIBRARY_FILES_PROBE_PATH,
@@ -1201,9 +1257,10 @@ def run_dynamic_reload_phase(
         "progress": final,
         "maxActiveHashCount": max_active,
         "maxPerDiskActiveCount": max_disk_active,
+        "diskActivityConsistent": disk_activity_consistent,
         "process": sampler.summary(process_start),
-        "physicalDiskIoDeltas": disk_io_deltas(disk_before, disk_after),
-        "observations": observations[-20:],
+        "physicalDiskIoDeltas": disk_deltas,
+        "observations": observations.copy(),
     }
 
 
@@ -1316,9 +1373,27 @@ def retained_download_observation(
     return observed
 
 
+@dataclass
+class LibraryPagePair:
+    """Keep only two matching requests and the deep boundary outside public evidence."""
+
+    first: str = field(default="", repr=False)
+    deep: str = field(default="", repr=False)
+    depth: int = 0
+    rows: int = 0
+    boundary: tuple[str, str] | None = field(default=None, repr=False)
+
+
+def _shared_name_key(row: dict) -> tuple[str, str]:
+    if row.get("present") is not True or row.get("sharingEnabled") is not True:
+        raise RuntimeError("library shared traversal returned an ineligible row")
+    return row["displayName"].lower(), row["hash"]
+
+
 def prove_library_reads(
     fetch_page: Callable[[str], dict], *, spec: FixtureSpec,
     sample: Callable[[], object],
+    page_pair: LibraryPagePair | None = None,
 ) -> dict[str, object]:
     """Stream all sort directions and literal searches, retaining only page summaries.
 
@@ -1343,6 +1418,14 @@ def prove_library_reads(
             latency = time.monotonic() - page_started
             max_page_latency = max(max_page_latency, latency)
             rows = document.get("data", [])
+            if page_pair is not None and (sort, order, search) == ("displayName", "asc", None):
+                target = spec.file_count * 9 // 10
+                if not row_count:
+                    page_pair.first = path
+                    page_pair.rows = len(rows)
+                elif (len(rows) == page_pair.rows
+                      and (not page_pair.deep or abs(row_count - target) < abs(page_pair.depth - target))):
+                    page_pair.deep, page_pair.depth, page_pair.boundary = path, row_count, previous
             summary = {
                 "latencySeconds": round(latency, 6),
                 "rows": len(rows),
@@ -1359,13 +1442,11 @@ def prove_library_reads(
         for row in rust_rest_contract.iter_library_files(
             fetch, view="shared", sort=sort, order=order, search=search,
         ):
-            name = row["displayName"].lower()
-            if row.get("present") is not True or row.get("sharingEnabled") is not True:
-                raise RuntimeError("library shared traversal returned an ineligible row")
+            name, file_hash = _shared_name_key(row)
             if search is not None and search.lower() not in name:
                 raise RuntimeError("library substring traversal returned a nonmatching name")
             if sort == "displayName":
-                key = (name, row["hash"])
+                key = (name, file_hash)
             else:
                 value = row.get(sort)
                 nullable = sort in ("sizeBytes", "lastUploadRequestedAt", "lastUploadedAt")
@@ -1393,6 +1474,71 @@ def prove_library_reads(
             "elapsedSeconds": round(time.monotonic() - started, 3),
         })
     return {"ok": True, "traversals": traversals}
+
+
+def _validate_coupled_page(document: dict, path: str, boundary: tuple[str, str] | None) -> int:
+    """Validate a single replay without following its next cursor over HTTP."""
+    cursor = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("cursor", [None])[0]
+    previous = boundary
+    count = 0
+    # The canonical iterator validates continuation metadata only when resumed.
+    # Terminate locally at that point, after checking that replay also advanced.
+    def page(request: str) -> dict:
+        if "cursor=" not in request:
+            return document
+        if document["meta"]["nextCursor"] == cursor:
+            raise RuntimeError("coupled library cursor did not advance")
+        return {"data": [], "meta": {"hasMore": False, "nextCursor": None}}
+
+    for row in rust_rest_contract.iter_library_files(page, view="shared", sort="displayName"):
+        key = _shared_name_key(row)
+        if previous is not None and key <= previous:
+            raise RuntimeError("coupled library page did not strictly advance")
+        previous = key
+        count += 1
+    if not count:
+        raise RuntimeError("coupled library page was empty")
+    return count
+
+
+def _compare_library_pages(
+    pair: LibraryPagePair, comparison: dict, payload_bytes: int, *,
+    snapshot: Callable[[], dict], read_page: Callable[[str, dict], dict],
+) -> None:
+    """Bracket each request separately. Verification can stop between pages."""
+    before = snapshot()
+    trial = {"before": before}
+    comparison["samples"].append(trial)
+    if before["activeHashCount"] <= 0 or not 0 < before["presentBytes"] < payload_bytes:
+        trial["duringHashing"] = False
+        return
+    for label, path, boundary, prior, following in (
+        ("first", pair.first, None, "before", "between"),
+        ("deep", pair.deep, pair.boundary, "between", "after"),
+    ):
+        metrics = trial[label] = {}
+        started = time.monotonic()
+        try:
+            document = read_page(path, metrics)
+        finally:
+            metrics["elapsedSeconds"] = round(time.monotonic() - started, 6)
+        metrics["rows"] = _validate_coupled_page(document, path, boundary)
+        if metrics["rows"] != pair.rows:
+            raise RuntimeError("coupled library page size differed from the baseline")
+        left, right = trial[prior], snapshot()
+        trial[following] = right
+        metrics["duringHashing"] = left["activeHashCount"] > 0 and right["activeHashCount"] > 0
+        for key in ("presentBytes", "verifiedBytes"):
+            metrics[key + "Delta"] = right[key] - left[key]
+    comparison["completedPairs"] += 1
+    trial["duringHashing"] = trial["first"]["duringHashing"] and trial["deep"]["duringHashing"]
+    for key in ("presentBytes", "verifiedBytes"):
+        trial[key + "Delta"] = trial["after"][key] - before[key]
+    if trial["duringHashing"]:
+        comparison["pairsDuringHashing"] += 1
+        comparison["status"] = "hashing-observed"
+        if trial["verifiedBytesDelta"] > 0:
+            comparison["pairsWithVerifiedGrowthDuringHashing"] += 1
 
 
 class UploadListPoller:
@@ -1583,9 +1729,11 @@ def run_coupled_reload(
     reload_args: dict[str, object], evidence: dict[str, object],
     before_scan: Callable[[], None] | None = None,
     poll_upload_lists: bool = False,
+    measure_webui: bool = False,
     require_hashing_overlap: bool = True,
     kad_publications: CoupledKadPublications | None = None,
     watch_root: Path | None = None,
+    page_pair: LibraryPagePair | None = None,
     low_resource_restart: Callable[..., tuple] | None = None,
     retained_expected: dict[str, int] | None = None,
     low_disk_transfer: Callable[[str, int], None] | None = None,
@@ -1605,7 +1753,7 @@ def run_coupled_reload(
     # A preceding productive phase must not consume the next phase's allowance.
     deadline = math.inf if productive_guest else time.monotonic() + float(reload_args["timeout_seconds"])
     source_process = source_client = source_sampler = None
-    upload_poller = None
+    upload_poller = webui = None
     read_attempts: list[dict] = []
     start_attempts: list[dict] = []
     # A warm, small mutation can hash between the normal scan polls.
@@ -1719,6 +1867,16 @@ def run_coupled_reload(
         job_id = rust_local_ed2k.require_download_id(admission, expected_hash=file_hash)
         evidence.update(jobId=job_id, hash=file_hash, payloadBytes=payload["sizeBytes"],
                         payloadSha256=payload["sha256"], sourceUploadLimitBytesPerSecond=512 * 1024)
+        if measure_webui:
+            from .rust_webui_live_proof import MixedTransferWebUi
+
+            # Mount the stopped job before the transfer clock starts. Browser work
+            # is opt-in on the host and never runs in the cgroup qualification.
+            webui = MixedTransferWebUi(
+                evidence=evidence.setdefault("webui", {}), sampler=sampler,
+                events=lambda: client.request("GET", "/events/status", timeout_seconds=5, record=False),
+            )
+            webui.start(base_url, API_KEY, job_id)
         if poll_upload_lists:
             upload_poller = UploadListPoller({"source": source_client, "receiver": client})
         delivery_log_offsets = reload_log_offsets(profile_dir)
@@ -1729,11 +1887,20 @@ def run_coupled_reload(
         last_library_probe = 0.0
         if watch_root is not None:
             evidence["libraryPaging"] = {"completedTraversals": 0, "duringHashing": 0}
+            if page_pair is not None:
+                evidence["libraryPaging"]["comparison"] = {
+                    "status": "not-observed" if page_pair.deep else "no-comparable-baseline-page",
+                    "sort": "displayName", "order": "asc", "limit": 200,
+                    "baselineRowsBeforeDeep": page_pair.depth,
+                    "samples": [], "completedPairs": 0, "pairsDuringHashing": 0,
+                    "pairsWithVerifiedGrowthDuringHashing": 0,
+                }
         if kad_publications is not None:
             evidence["kadSamplesDuringHashing"] = 0
 
-        def read_library_page(path: str) -> dict:
-            paging = evidence["libraryPaging"]
+        def read_library_page(path: str, paging: dict | None = None) -> dict:
+            if paging is None:
+                paging = evidence["libraryPaging"]
 
             def fetch() -> dict:
                 timeout = min(STATUS_LATENCY_LIMIT_SECONDS, remaining())
@@ -1751,17 +1918,37 @@ def run_coupled_reload(
                     raise TimeoutError("coupled library page exceeded its observation budget")
                 return document
 
-            return native._parallel_read(fetch, read_attempts, path=path)
+            try:
+                return native._parallel_read(fetch, read_attempts, path=path.split("?", 1)[0])
+            except rust_local_ed2k.RustRestFailure as error:
+                # WHY: the native transport includes the full cursor URL in its exception.
+                raise rust_local_ed2k.RustRestFailure(
+                    f"GET /library/files HTTP {error.status}", status=error.status,
+                    detail=json.dumps({"error": {"code": error.response_error.get("code")}}),
+                ) from None
+            except RuntimeError as error:
+                if path in str(error):
+                    raise RuntimeError("unexpected coupled library page response") from None
+                raise
+
+        def part_totals() -> dict:
+            return native._parallel_read(
+                lambda: rust_local_ed2k.download_part_totals(base_url, API_KEY, job_id),
+                read_attempts, path=f"/downloads/{job_id}/parts",
+            )
+
+        def paging_snapshot() -> dict:
+            progress = compact_progress(read("/library/scan"))
+            totals = part_totals()
+            return {"activeHashCount": int(progress.get("activeHashCount") or 0),
+                    "presentBytes": totals["presentBytes"], "verifiedBytes": totals["verifiedBytes"]}
 
         def observe(progress: dict[str, object], *, detail: dict | None = None) -> dict[str, object]:
             nonlocal previous_hashing_bytes, last_print, last_library_probe
             source_sampler.maybe_sample()
             sampler.maybe_sample()
             row = read(f"/downloads/{job_id}") if detail is None else detail
-            totals = native._parallel_read(
-                lambda: rust_local_ed2k.download_part_totals(base_url, API_KEY, job_id),
-                read_attempts, path=f"/downloads/{job_id}/parts",
-            )
+            totals = part_totals()
             resources = read("/stats")["downloadResources"]
             rust_openapi_responses.validate_openapi_schema(openapi, resource_schema, resources)
             resident = resources["residentMemory"]
@@ -1777,6 +1964,8 @@ def run_coupled_reload(
                         "concurrency": resources.get("concurrency")}
             evidence["latest"] = observed
             if 0 < observed["presentBytes"] < payload["sizeBytes"]:
+                if webui is not None:
+                    webui.observe(observed["presentBytes"])
                 sampled_kad = traversed_pages = False
                 if kad_publications is not None:
                     sample = kad_publications.sample()
@@ -1803,6 +1992,14 @@ def run_coupled_reload(
                             evidence["kadSamplesDuringHashing"] += 1
                         if traversed_pages:
                             evidence["libraryPaging"]["duringHashing"] += 1
+                if (watch_root is not None and page_pair is not None and page_pair.deep
+                        and observed["activeHashCount"] > 0):
+                    comparison = evidence["libraryPaging"]["comparison"]
+                    if not comparison["samples"] or (traversed_pages and len(comparison["samples"]) < 3):
+                        _compare_library_pages(
+                            page_pair, comparison, payload["sizeBytes"],
+                            snapshot=paging_snapshot, read_page=read_library_page,
+                        )
             if observed["activeHashCount"] > 0:
                 evidence["activeHashObservations"] += 1
                 if previous_hashing_bytes is not None and observed["presentBytes"] > previous_hashing_bytes:
@@ -1886,6 +2083,7 @@ def run_coupled_reload(
             expected_sha256=payload["sha256"], expected_delivery_path=profile_dir / "incoming" / payload_path.name,
             timeout_seconds=min(300, remaining()),
         )
+        delivered_at = time.monotonic() if webui is not None else None
         evidence["delivery"] = {"state": delivered["state"], "ownership": delivered["deliveryOwnership"],
                                 "verifiedSha256": payload["sha256"]}
         evidence["deliveryIo"] = diagnostic_logs.summarize_rust_delivery_io(
@@ -1899,6 +2097,10 @@ def run_coupled_reload(
             upload_poller = None
         if delivered["deliveryOwnership"] != "owned":
             raise RuntimeError("coupled fixture output is not owned by its download")
+        if webui is not None:
+            webui.finish(delivered_at)
+            webui.close()
+            webui = None
         removed = native.request_document(base_url, "POST", "/api/v1/downloads/remove", API_KEY,
                                            {"ids": [job_id], "deleteData": True}, expected_statuses=(207,))
         outcome = rust_local_ed2k.require_download_batch(removed, job_id)
@@ -1972,6 +2174,8 @@ def run_coupled_reload(
         raise
     finally:
         try:
+            if webui is not None:
+                webui.close()
             if kad_publications is not None:
                 evidence["kadPublications"] = kad_publications.evidence()
             if upload_poller is not None:
@@ -2003,7 +2207,7 @@ def kad_database_work_observed(work: dict) -> bool:
 
 def run_coupled_preflight(
     paths: HarnessPaths, run_root: Path, evidence: dict[str, object], *,
-    poll_upload_lists: bool = False, prove_kad: bool = False,
+    poll_upload_lists: bool = False, prove_kad: bool = False, measure_webui: bool = False,
 ) -> None:
     """Prove native wiring and strict overlap rejection before preparing the library.
 
@@ -2031,6 +2235,7 @@ def run_coupled_preflight(
                 paths=paths, run_root=run_root, profile_dir=profile,
                 client=client, process=process, sampler=sampler, evidence=evidence[transfer_key],
                 poll_upload_lists=poll_upload_lists, require_hashing_overlap=not poll_upload_lists,
+                measure_webui=measure_webui,
                 kad_publications=kad_publications,
                 receiver_log_path=receiver_log,
                 reload_args={"label": "emptyLibraryPreflight", "disk_counter_key": None,
@@ -2079,14 +2284,19 @@ def run_coupled_preflight(
     evidence["status"] = "passed"
 
 
-def run_mixed_transfer(paths: HarnessPaths) -> Path:
+def run_mixed_transfer(paths: HarnessPaths, *, measure_webui: bool = False) -> Path:
     """Exercise transfer, queue polling and loopback Kad without a library scale claim."""
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     report_path = paths.reports_root / f"rust-mixed-transfer-{run_id}.json"
     evidence: dict[str, object] = {"schema": "emulebb.rust-mixed-transfer.v1", "runId": run_id}
     try:
         run_coupled_preflight(paths, paths.runs_root / f"mixed-transfer-{run_id}", evidence,
-                              poll_upload_lists=True, prove_kad=True)
+                              poll_upload_lists=True, prove_kad=True, measure_webui=measure_webui)
+        # A broken observation must fail the requested proof without skipping
+        # delivery, removal, shutdown or independent durable Kad verification.
+        if measure_webui and evidence["transfer"].get("webui", {}).get("status") != "passed":
+            evidence["status"] = "failed"
+            raise RuntimeError("Mixed-transfer WebUI measurement incomplete")
     finally:
         write_json(report_path, evidence)
     return report_path
@@ -3600,87 +3810,69 @@ def warm_reuse_checks(phase: dict, expected_files: int) -> dict[str, bool]:
     }
 
 
-def media_initial_acceptance(
-    phase: dict[str, object], *, expected_disk_count: int
-) -> dict[str, object]:
-    progress = phase.get("progress") if isinstance(phase.get("progress"), dict) else {}
-    storage_snapshot = (
-        phase.get("storage") if isinstance(phase.get("storage"), dict) else {}
-    )
-    counts = (
-        storage_snapshot.get("rowCounts")
-        if isinstance(storage_snapshot.get("rowCounts"), dict)
-        else {}
-    )
-    planned = int(progress.get("plannedHashCount") or 0)
-    hashed = int(progress.get("hashedCount") or 0)
-    failed = int(progress.get("failedHashCount") or 0)
-    shared_total = int(phase.get("sharedFilesTotal") or 0)
-    disk_deltas = (
-        phase.get("physicalDiskIoDeltas")
-        if isinstance(phase.get("physicalDiskIoDeltas"), dict)
-        else {}
-    )
-    checks = {
-        "scannedFiles": int(progress.get("scannedCount") or 0) > 0,
-        "plannedFiles": planned > 0,
-        "hashPlanCompleted": hashed + failed == planned,
-        "hashFailures": failed == 0,
-        "statFailures": int(progress.get("statFailedCount") or 0) == 0,
-        "skippedFailures": int(progress.get("skippedFailedCount") or 0) == 0,
-        "skippedIntake": int(progress.get("skippedIntakeCount") or 0) == 0,
-        "physicalDiskCount": progress.get("diskCount") == expected_disk_count,
-        "crossDiskConcurrency": int(phase.get("maxActiveHashCount") or 0) >= 2,
-        "boundedCrossDiskConcurrency": int(phase.get("maxActiveHashCount") or 0)
-        <= expected_disk_count,
-        "serializedPerDisk": int(phase.get("maxPerDiskActiveCount") or 0) <= 1,
-        "diskCountersAvailable": len(disk_deltas) == expected_disk_count
-        and all(isinstance(value, dict) for value in disk_deltas.values()),
-        "physicalReadsObserved": len(disk_deltas) == expected_disk_count
-        and all(
-            int(value.get("read_count") or 0) > 0
-            for value in disk_deltas.values()
-            if isinstance(value, dict)
-        ),
-        "catalogNonEmpty": shared_total > 0,
-        "databaseHasSources": int(counts.get("activeShareSources") or 0) > 0,
-        "databaseHashIntegrity": int(counts.get("invalidActiveShareIntegrity") or 0)
-        == 0,
-        "databaseScanFailures": int(counts.get("scanFailures") or 0) == 0,
-        "noDownloadJobs": counts.get("downloadJobs") == 0,
+def _media_storage_matches(snapshot: dict, cohort: dict) -> bool:
+    """Each distinct source counts, even when several paths share one hash."""
+    counts = snapshot.get("rowCounts") or {}
+    disks = cohort["perDisk"].values()
+    expected = {
+        "activeShareSources": sum(disk["files"] for disk in disks),
+        "activeShareBytes": sum(disk["bytes"] for disk in disks),
+        "invalidActiveShareIntegrity": 0, "scanFailures": 0, "downloadJobs": 0,
     }
+    return all(type(counts.get(k)) is int and counts[k] == value for k, value in expected.items())
+
+
+def _media_phase_checks(phase: dict, cohort: dict) -> dict[str, bool]:
+    """Require positive observations of inactivity and clean progress, including on restart."""
+    progress = phase.get("progress") or {}
+    disks = cohort["perDisk"]
+    deltas = phase.get("physicalDiskIoDeltas") or {}
+    complete = isinstance(deltas, dict) and deltas.keys() == disks.keys() and all(
+        isinstance(row, dict) and _media_counters_present(row) for row in deltas.values()
+    )
+    return {
+        "settled": progress.get("running") is False and progress.get("pending") is False,
+        "exactCohort": progress.get("scannedCount") == sum(disk["files"] for disk in disks.values()),
+        "catalogIntact": _media_storage_matches(phase.get("storage") or {}, cohort),
+        "diskCountersAvailable": complete,
+        "workersAccountedFor": phase.get("diskActivityConsistent") is True,
+        "noFailures": all(type(progress.get(k)) is int and progress[k] == 0 for k in (
+            "failedHashCount", "statFailedCount", "skippedFailedCount", "skippedIntakeCount"
+        )),
+    }
+
+
+def media_initial_acceptance(phase: dict, *, cohort: dict) -> dict[str, object]:
+    progress = phase.get("progress") or {}
+    disk_count = len(cohort["perDisk"])
+    planned = progress.get("plannedHashCount")
+    peak = phase.get("maxActiveHashCount")
+    shared = phase.get("sharedFilesTotal")
+    checks = _media_phase_checks(phase, cohort)
+    checks.update(
+        hashPlanCompleted=type(planned) is int and planned > 0 and progress.get("hashedCount") == planned,
+        physicalDiskCount=progress.get("diskCount") == disk_count,
+        crossDiskConcurrency=type(peak) is int and 2 <= peak <= disk_count,
+        serializedPerDisk=phase.get("maxPerDiskActiveCount") == 1,
+        physicalReadsObserved=checks["diskCountersAvailable"] and all(
+            row["read_count"] > 0 and row["read_bytes"] > 0 for row in phase["physicalDiskIoDeltas"].values()
+        ),
+        catalogNonEmpty=type(shared) is int and 0 < shared <= sum(row["files"] for row in cohort["perDisk"].values()),
+    )
     return {"ok": all(checks.values()), "checks": checks}
 
 
-def media_no_change_acceptance(
-    phase: dict[str, object], *, initial: dict[str, object]
-) -> dict[str, object]:
-    progress = phase.get("progress") if isinstance(phase.get("progress"), dict) else {}
-    initial_progress = (
-        initial.get("progress") if isinstance(initial.get("progress"), dict) else {}
+def media_no_change_acceptance(phase: dict, *, initial: dict, cohort: dict) -> dict[str, object]:
+    progress = phase.get("progress") or {}
+    checks = _media_phase_checks(phase, cohort)
+    checks.update(
+        catalogStable=phase.get("sharedFilesTotal") == initial.get("sharedFilesTotal"),
+        allReused=progress.get("reusedCount") == progress.get("scannedCount"),
+        noActivity=phase.get("maxActiveHashCount") == phase.get("maxPerDiskActiveCount") == 0,
+        noPayloadWork=all(type(progress.get(k)) is int and progress[k] == 0 for k in (
+            "plannedHashCount", "hashedCount", "plannedReadBytes", "completedReadBytes", "diskCount"
+        )),
     )
-    checks = {
-        "catalogStable": phase.get("sharedFilesTotal")
-        == initial.get("sharedFilesTotal"),
-        "scannedCountStable": progress.get("scannedCount")
-        == initial_progress.get("scannedCount"),
-        "noHashPlan": int(progress.get("plannedHashCount") or 0) == 0,
-        "noHashing": int(progress.get("hashedCount") or 0) == 0,
-        "noPayloadReadPlan": int(progress.get("plannedReadBytes") or 0) == 0,
-        "noPayloadRead": int(progress.get("completedReadBytes") or 0) == 0,
-        "allReused": progress.get("reusedCount") == progress.get("scannedCount"),
-        "noHashDisks": int(progress.get("diskCount") or 0) == 0,
-        "noFailures": all(
-            int(progress.get(field) or 0) == 0
-            for field in (
-                "failedHashCount",
-                "statFailedCount",
-                "skippedFailedCount",
-                "skippedIntakeCount",
-            )
-        ),
-        "serializedPerDisk": int(phase.get("maxPerDiskActiveCount") or 0) <= 1,
-    }
     return {"ok": all(checks.values()), "checks": checks}
 
 
@@ -4556,8 +4748,9 @@ def run_campaign(
             return client.request("GET", path, timeout_seconds=min(120.0, remaining_seconds()))
 
         read_start = len(sampler.samples)
+        page_pair = LibraryPagePair()
         report["libraryReads"] = prove_library_reads(
-            fetch_library_page, spec=spec, sample=sampler.maybe_sample,
+            fetch_library_page, spec=spec, sample=sampler.maybe_sample, page_pair=page_pair,
         )
         report["libraryReads"]["process"] = sampler.summary(read_start)
 
@@ -4792,6 +4985,7 @@ def run_campaign(
             poll_upload_lists=True,
             kad_publications=kad_publications,
             watch_root=watch_root if kad_publications is not None else None,
+            page_pair=page_pair,
             reload_args={"label": "onePercentMutation", "disk_counter_key": target.get("counterKey"),
                          "expected_scanned": spec.file_count, "timeout_seconds": remaining_seconds(),
                          "poll_seconds": args.poll_seconds, "completion_logs": mutation_completion_logs},
@@ -5023,17 +5217,93 @@ def run_campaign(
 
 
 def media_campaign_paths(paths: HarnessPaths) -> tuple[Path, Path]:
-    scenario_root = (
-        paths.output_root / "profiles" / "emulebb-rust-shared-library-media-io"
-    )
-    reports_root = (
-        paths.output_root / "reports" / "emulebb-rust" / "shared-library-media-io"
-    )
-    if not path_is_relative_to(scenario_root, paths.output_root):
-        raise RuntimeError(
-            "multi-HDD profile root escaped EMULEBB_WORKSPACE_OUTPUT_ROOT"
-        )
+    """Preserve the selected workstream's profile and report boundaries."""
+    scenario_root = paths.scenario_root.with_name("emulebb-rust-shared-library-media-io")
+    reports_root = paths.reports_root.with_name("shared-library-media-io")
+    if not all(path_is_relative_to(root, paths.output_root) for root in (scenario_root, reports_root)):
+        raise RuntimeError("multi-HDD campaign escaped EMULEBB_WORKSPACE_OUTPUT_ROOT")
     return scenario_root, reports_root
+
+
+def _select_media(
+    paths: HarnessPaths, roots_file: Path, allow_non_hdd: bool
+) -> tuple[list[storage.StorageTarget], dict]:
+    """Only complete, explicitly listed trees are eligible for a recursive scan."""
+    roots = load_media_roots(roots_file)
+    if any(path_is_relative_to(roots_file, root)
+           or path_is_relative_to(paths.output_root, root)
+           or path_is_relative_to(root, paths.output_root) for root in roots):
+        raise RuntimeError("keep the media input and campaign files separate")
+    targets = media_storage_targets(roots, physical_disk_inventory(), allow_non_hdd=allow_non_hdd)
+    return targets, fixture.media_cohort(targets)
+
+
+def _media_counters_present(counts: dict[str, int] | None) -> bool:
+    return bool(counts) and all(type(counts.get(field)) is int and counts[field] >= 0
+                                for field in ("read_count", "write_count", "read_bytes", "write_bytes"))
+
+
+def _require_media_counters(keys: list[str | int]) -> None:
+    """A retained physical read count cannot stand in for a missing live device."""
+    if not all(_media_counters_present(disk_io_snapshot(key)) for key in keys):
+        raise RuntimeError("multi-HDD disk counters are unavailable")
+
+
+def _media_source(paths: HarnessPaths) -> dict[str, str]:
+    from .build_provenance import require_clean_git_source
+
+    if paths.staged_executable is None or not paths.staged_executable.is_file():
+        raise RuntimeError("missing staged multi-HDD executable")
+    return {
+        "rustRevision": require_clean_git_source(paths.rust_repo, label="Rust").revision,
+        "harnessRevision": require_clean_git_source(Path(__file__).resolve().parents[1], label="Harness").revision,
+        "executableSha256": rust_local_ed2k.file_sha256(paths.staged_executable),
+    }
+
+
+def _media_checkpoint(profile: Path, report: dict) -> str:
+    """Bind initial evidence to the stopped profile, including any retained WAL."""
+    proof = hashlib.sha256()
+    for key in ("runId", "source", "paths", "cohort", "phases", "initialShutdown", "initialRest"):
+        proof.update(json.dumps(report[key], sort_keys=True).encode())
+    database = rust_metadata.RUST_PROFILE_METADATA_FILE
+    for name in (database, rust_client.RUST_PROFILE_SETTINGS_FILE, database + "-wal", database + "-journal"):
+        path = profile / name
+        try:
+            info = fixture.media_path_stat(path)
+        except FileNotFoundError:
+            if name.endswith(("-wal", "-journal")):
+                continue
+            raise RuntimeError("multi-HDD checkpoint lacks the stopped profile") from None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or name.endswith("-journal"):
+            raise RuntimeError("invalid multi-HDD checkpoint profile")
+        proof.update(rust_local_ed2k.file_sha256(path).encode())
+    return proof.hexdigest()
+
+
+def _load_media_checkpoint(report_path: Path, profile: Path, expected: dict) -> dict:
+    """Only resume after a fully accepted initial phase, never a live progress sample."""
+    info = fixture.media_path_stat(report_path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024:
+        raise RuntimeError("invalid multi-HDD checkpoint report")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if (not isinstance(report, dict) or report.get("status") != "initialAccepted"
+            or "inProgressPhase" in report or "emergencyShutdown" in report
+            or "error" in report or "warmRestart" in report
+            or any(report.get(key) != value for key, value in expected.items())
+            or not graceful_shutdowns(report, ("initialShutdown",))
+            or not isinstance(report.get("initialRest"), dict)
+            or report["initialRest"].get("errorCount") != 0
+            or not isinstance(report.get("phases"), list) or len(report["phases"]) != 1
+            or not isinstance(report["phases"][0], dict)
+            or report.get("checkpoint") != _media_checkpoint(profile, report)):
+        raise RuntimeError("multi-HDD checkpoint does not match the accepted initial run")
+    phase = report["phases"][0]
+    acceptance = media_initial_acceptance(phase, cohort=expected["cohort"])
+    if (phase.get("label") != "multiHddInitial" or phase.get("acceptance") != acceptance
+            or not acceptance["ok"]):
+        raise RuntimeError("multi-HDD initial phase was not accepted")
+    return report
 
 
 def run_media_campaign(
@@ -5041,47 +5311,45 @@ def run_media_campaign(
 ) -> tuple[Path, dict[str, object]]:
     """Hash operator-selected media roots without mutating their contents."""
 
-    roots_file = Path(args.roots_file).resolve(strict=True)
-    roots = load_media_roots(roots_file)
-    inventory = physical_disk_inventory()
-    targets = media_storage_targets(
-        roots, inventory, allow_non_hdd=bool(args.allow_non_hdd)
-    )
+    run_id = args.resume_run_id
+    if run_id is None:
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
+    elif not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9]+", run_id):
+        raise RuntimeError("invalid multi-HDD resume run ID")
+    roots_file = Path(args.roots_file).absolute()
+    targets, cohort = _select_media(paths, roots_file, args.allow_non_hdd)
     counter_keys = distinct_counter_keys(targets)
-    if len(counter_keys) < args.minimum_disks:
-        raise RuntimeError(
-            f"multi-HDD run resolved only {len(counter_keys)} physical disks; "
-            f"at least {args.minimum_disks} are required"
-        )
-    if paths.staged_executable is None or not paths.staged_executable.is_file():
-        raise RuntimeError(
-            f"staged emulebb-rust executable is missing: {paths.staged_executable}"
-        )
+    if len(counter_keys) < max(2, args.minimum_disks):
+        raise RuntimeError("multi-HDD run lacks the required independent disks")
+    _require_media_counters(counter_keys)
     scenario_root, reports_root = media_campaign_paths(paths)
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     run_root = scenario_root / "runs" / run_id
     profile_dir = run_root / "profile"
     report_path = reports_root / f"rust-shared-library-media-io-{run_id}.json"
-    if run_root.exists():
-        raise RuntimeError("generated multi-HDD run directory already exists")
-    storage.make_directories(run_root)
-    report: dict[str, object] = {
+    identity = {
         "schema": MEDIA_REPORT_SCHEMA,
-        "status": "running",
         "runId": run_id,
-        "startedAtUtc": utc_now(),
         "mode": "readOnlyExistingMedia",
-        "sourceRootCount": len(roots),
+        "source": _media_source(paths),
+        "sourceRootCount": len(targets),
         "physicalDiskCount": len(counter_keys),
+        "cohort": cohort,
         "paths": {
             "rootsFileFingerprint": path_fingerprint(roots_file),
             "profileFingerprint": path_fingerprint(profile_dir),
             "outputRootFingerprint": path_fingerprint(paths.output_root),
         },
-        "targetRoots": [target.sanitized(path_fingerprint) for target in targets],
-        "diskInventory": sanitized_disk_inventory(inventory),
-        "phases": [],
     }
+    if args.resume_run_id:
+        report = _load_media_checkpoint(report_path, profile_dir, identity)
+        report.update(status="running", resumedAtUtc=utc_now())
+        report.pop("finishedAtUtc", None)
+    else:
+        if report_path.exists() or run_root.exists():
+            raise RuntimeError("generated multi-HDD campaign already exists")
+        run_root.mkdir(parents=True)
+        report = dict(identity, status="running", startedAtUtc=utc_now(), phases=[])
+
     process: subprocess.Popen[str] | None = None
     client: RestClient | None = None
     clients: list[RestClient] = []
@@ -5091,9 +5359,7 @@ def run_media_campaign(
     def remaining_seconds() -> float:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(
-                f"multi-HDD campaign exceeded the {args.timeout_seconds:.0f}s timeout"
-            )
+            raise TimeoutError("multi-HDD campaign exceeded its time budget")
         return remaining
 
     def checkpoint(phase: dict[str, object]) -> None:
@@ -5102,45 +5368,58 @@ def run_media_campaign(
         report["elapsedSeconds"] = round(time.monotonic() - started, 3)
         write_json(report_path, report)
 
+    def verify_cohort() -> None:
+        _, current = _select_media(paths, roots_file, args.allow_non_hdd)
+        if current != cohort:
+            raise RuntimeError("multi-HDD cohort changed after admission")
+        _require_media_counters(counter_keys)
+
+    def create_roots() -> None:
+        for target in targets:
+            # The REST operation admits the whole directory, never a prefix.
+            if fixture.media_cohort(targets) != cohort:
+                raise RuntimeError("multi-HDD cohort changed before root submission")
+            client.request("POST", "/library/roots", {"path": str(target.root), "watchEnabled": False})
+
     write_json(report_path, report)
     try:
-        process, client, sampler = start_daemon(
-            paths, profile_dir, run_root / "initial.log", choose_loopback_port()
-        )
-        clients.append(client)
-        def create_roots() -> None:
-            for root in roots:
-                client.request("POST", "/library/roots", {"path": str(root), "watchEnabled": False})
+        if not args.resume_run_id:
+            process, client, sampler = start_daemon(
+                paths, profile_dir, run_root / "initial.log", choose_loopback_port()
+            )
+            clients.append(client)
+            initial = run_dynamic_reload_phase(
+                label="multiHddInitial", action=create_roots, client=client, process=process,
+                sampler=sampler, counter_keys=counter_keys, timeout_seconds=remaining_seconds(),
+                poll_seconds=args.poll_seconds, checkpoint=checkpoint,
+            )
+            report.pop("inProgressPhase", None)
+            initial["storage"] = profile_storage_snapshot(profile_dir)
+            initial["acceptance"] = media_initial_acceptance(initial, cohort=cohort)
+            report["phases"].append(initial)
+            report["initialShutdown"] = stop_daemon(process, client)
+            process = None
+            client = None
+            report["initialRest"] = rest_summary(clients)
+            verify_cohort()
+            if (not initial["acceptance"]["ok"] or report["initialRest"]["errorCount"]
+                    or not graceful_shutdowns(report, ("initialShutdown",))):
+                report.update(status="failed", acceptance={"ok": False})
+                return report_path, report
+            report.update(status="initialAccepted", checkpoint=_media_checkpoint(profile_dir, report))
+            write_json(report_path, report)
+            if args.stop_after_initial:
+                return report_path, report
+            report["status"] = "running"
 
-        initial = run_dynamic_reload_phase(
-            label="multiHddInitial",
-            action=create_roots,
-            client=client,
-            process=process,
-            sampler=sampler,
-            counter_keys=counter_keys,
-            timeout_seconds=remaining_seconds(),
-            poll_seconds=args.poll_seconds,
-            checkpoint=checkpoint,
-        )
-        report.pop("inProgressPhase", None)
-        initial["storage"] = profile_storage_snapshot(profile_dir)
-        initial["acceptance"] = media_initial_acceptance(
-            initial, expected_disk_count=len(counter_keys)
-        )
-        report["phases"].append(initial)
-        report["initialShutdown"] = stop_daemon(process, client)
-        process = None
-        client = None
-
+        initial = report["phases"][0]
+        verify_cohort()
         process, client, sampler = start_daemon(
             paths, profile_dir, run_root / "restart.log", choose_loopback_port()
         )
         clients.append(client)
         warm_shared = client.request(
-            "GET",
-            LIBRARY_FILES_PROBE_PATH,
-            timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS,
+            "GET", LIBRARY_FILES_PROBE_PATH, timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
         )
         warm_dirs = client.request(
             "GET", "/library/scan", timeout_seconds=STATUS_LATENCY_LIMIT_SECONDS
@@ -5150,46 +5429,39 @@ def run_media_campaign(
             "hashingCount": warm_dirs.get("hashingCount"),
             "storage": profile_storage_snapshot(profile_dir),
         }
+        verify_cohort()
         no_change = run_dynamic_reload_phase(
             label="multiHddNoChangeReload",
-            action=lambda: client.request(
-                "POST", "/library/scan", {}
-            ),
-            client=client,
-            process=process,
-            sampler=sampler,
-            counter_keys=counter_keys,
-            timeout_seconds=remaining_seconds(),
-            poll_seconds=args.poll_seconds,
-            expected_scanned=int(initial["progress"]["scannedCount"]),
-            checkpoint=checkpoint,
+            action=lambda: client.request("POST", "/library/scan", {}),
+            client=client, process=process, sampler=sampler, counter_keys=counter_keys,
+            timeout_seconds=remaining_seconds(), poll_seconds=args.poll_seconds,
+            expected_scanned=int(initial["progress"]["scannedCount"]), checkpoint=checkpoint,
         )
         report.pop("inProgressPhase", None)
         no_change["storage"] = profile_storage_snapshot(profile_dir)
-        no_change["acceptance"] = media_no_change_acceptance(no_change, initial=initial)
+        no_change["acceptance"] = media_no_change_acceptance(no_change, initial=initial, cohort=cohort)
         report["phases"].append(no_change)
         report["finalShutdown"] = stop_daemon(process, client)
         process = None
         client = None
+        verify_cohort()
 
         warm = report["warmRestart"]
         global_checks = {
             "readOnlyMode": report["mode"] == "readOnlyExistingMedia",
             "initialAccepted": initial["acceptance"]["ok"] is True,
-            "warmCatalogStable": warm["sharedFilesTotal"]
-            == initial["sharedFilesTotal"],
-            "warmIdle": int(warm["hashingCount"] or 0) == 0,
+            "warmCatalogStable": warm["sharedFilesTotal"] == initial["sharedFilesTotal"],
+            "warmIdle": warm["hashingCount"] == 0,
+            "warmStorageIntact": _media_storage_matches(warm["storage"], cohort),
             "noChangeAccepted": no_change["acceptance"]["ok"] is True,
             "noRestErrors": rest_summary(clients)["errorCount"] == 0,
+            "gracefulShutdowns": graceful_shutdowns(report, ("initialShutdown", "finalShutdown")),
             "withinTimeout": time.monotonic() - started <= args.timeout_seconds,
         }
         report["acceptance"] = {
             "ok": all(global_checks.values()),
             "globalChecks": global_checks,
-            "phaseResults": [
-                initial["acceptance"]["ok"],
-                no_change["acceptance"]["ok"],
-            ],
+            "phaseResults": [initial["acceptance"]["ok"], no_change["acceptance"]["ok"]],
         }
         report["status"] = "passed" if report["acceptance"]["ok"] else "failed"
     except KeyboardInterrupt:
@@ -5212,24 +5484,15 @@ def run_media_campaign(
 def describe_media_roots(
     paths: HarnessPaths, roots_file: Path, *, allow_non_hdd: bool
 ) -> dict[str, object]:
-    roots_file = roots_file.resolve(strict=True)
-    roots = load_media_roots(roots_file)
-    inventory = physical_disk_inventory()
-    targets = media_storage_targets(roots, inventory, allow_non_hdd=allow_non_hdd)
-    counter_keys = distinct_counter_keys(targets)
-    _, reports_root = media_campaign_paths(paths)
+    targets, cohort = _select_media(paths, roots_file.absolute(), allow_non_hdd)
     return {
         "schema": MEDIA_REPORT_SCHEMA,
         "command": "media-describe",
         "mode": "readOnlyExistingMedia",
-        "sourceRootCount": len(roots),
-        "physicalDiskCount": len(counter_keys),
-        "rootsFileFingerprint": path_fingerprint(roots_file),
-        "targetRoots": [target.sanitized(path_fingerprint) for target in targets],
-        "physicalDisks": sanitized_disk_inventory(inventory),
-        "reportDirectory": str(reports_root),
-        "stagedExecutable": str(paths.staged_executable) if paths.staged_executable else None,
-        "commands": {"run": "python scripts/rust-shared-library-io.py media-run"},
+        "sourceRootCount": len(targets),
+        "physicalDiskCount": len(distinct_counter_keys(targets)),
+        "cohort": cohort,
+        "commands": {"run": "python -B scripts/rust-shared-library-io.py media-run"},
     }
 
 
@@ -5292,7 +5555,7 @@ def inspect_partial_media_run(
         candidate = json.loads(retained_report_path.read_text(encoding="utf-8"))
         if (
             isinstance(candidate, dict)
-            and candidate.get("schema") == MEDIA_REPORT_SCHEMA
+            and candidate.get("schema") in {MEDIA_REPORT_SCHEMA, "emulebb.rust-shared-library-media-io.v3"}
             and candidate.get("runId") == resolved_run.name
         ):
             retained_report = candidate
@@ -6441,10 +6704,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-run-id",
         help="resume a retained run after its accepted cold-scan checkpoint",
     )
-    subparsers.add_parser("mixed-transfer", help="verify transfer, upload polling and Kad persistence on the host")
+    mixed = subparsers.add_parser("mixed-transfer",
+                                  help="verify transfer, upload polling and Kad persistence on the host")
+    mixed.add_argument("--measure-webui", action="store_true",
+                       help="measure the embedded Downloads view with the installed headless Chromium")
     media_describe = subparsers.add_parser(
         "media-describe",
-        help="resolve private existing media roots without scanning their contents",
+        help="check bounded private media directories using only filesystem metadata",
     )
     media_describe.add_argument(
         "--roots-file", type=Path, default=DEFAULT_MEDIA_ROOTS_FILE
@@ -6452,13 +6718,17 @@ def build_parser() -> argparse.ArgumentParser:
     media_describe.add_argument("--allow-non-hdd", action="store_true")
     media_run = subparsers.add_parser(
         "media-run",
-        help="run a read-only initial and no-change scan across existing media roots",
+        help="run initial and warm scans of complete, quiescent media directories within per-disk limits",
     )
     media_run.add_argument("--roots-file", type=Path, default=DEFAULT_MEDIA_ROOTS_FILE)
     media_run.add_argument("--timeout-seconds", type=float, default=12 * 60 * 60)
     media_run.add_argument("--poll-seconds", type=float, default=2.0)
     media_run.add_argument("--minimum-disks", type=int, default=2)
     media_run.add_argument("--allow-non-hdd", action="store_true")
+    handoff = media_run.add_mutually_exclusive_group()
+    handoff.add_argument("--stop-after-initial", action="store_true",
+                         help="retain a stopped profile after an accepted initial scan")
+    handoff.add_argument("--resume-run-id", help="run the warm phase of an accepted multi-HDD checkpoint")
     media_inspect = subparsers.add_parser(
         "media-inspect",
         help="inspect durable path-free evidence from an interrupted media run",
@@ -6490,7 +6760,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "prepare":
             result = prepare_fixture(paths, allow_non_ssd=args.allow_non_ssd)
         elif args.command == "mixed-transfer":
-            result = {"status": "passed", "reportPath": str(run_mixed_transfer(paths))}
+            report_path = run_mixed_transfer(paths, measure_webui=args.measure_webui)
+            result = {"status": "passed", "reportPath": str(report_path)}
         elif args.command == "run":
             if (
                 args.timeout_seconds <= 0
@@ -6542,8 +6813,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "media-run":
             if (
-                args.timeout_seconds <= 0
-                or args.poll_seconds <= 0
+                not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0
+                or not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0
                 or args.minimum_disks < 2
             ):
                 raise RuntimeError(
@@ -6552,7 +6823,7 @@ def main(argv: list[str] | None = None) -> int:
             report_path, report = run_media_campaign(paths, args)
             result = {
                 "status": report["status"],
-                "reportPath": str(report_path),
+                "runId": report["runId"],
                 "reportFingerprint": path_fingerprint(report_path),
             }
         elif args.command == "media-inspect":
@@ -6572,7 +6843,9 @@ def main(argv: list[str] | None = None) -> int:
         TimeoutError,
         urllib.error.URLError,
     ) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        # Storage APIs and external topology tools can include private paths.
+        message = type(exc).__name__ if args.command.startswith("media-") else str(exc)
+        print(f"ERROR: {message}", file=sys.stderr)
         return 1
 
 

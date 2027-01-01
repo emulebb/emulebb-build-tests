@@ -26,6 +26,10 @@ OP_SETREQFILEID = 0x4F
 OP_FILESTATUS = 0x50
 OP_REQUESTFILENAME = 0x58
 OP_REQFILENAMEANSWER = 0x59
+OP_ASKSHAREDDIRS = 0x5D
+OP_ASKSHAREDFILESDIR = 0x5E
+OP_ASKSHAREDDIRSANS = 0x5F
+OP_ASKSHAREDFILESDIRANS = 0x60
 OP_OFFERFILES = 0x15
 OP_SEARCHREQUEST = 0x16
 OP_GETSOURCES = 0x19
@@ -54,12 +58,14 @@ CT_NAME = 0x01
 CT_SERVER_FLAGS = 0x20
 CT_EMULE_MISCOPTIONS2 = 0xFE
 CT_EMULE_UDPPORTS = 0xF9
+CT_EMULE_VERSION = 0xFB
 FT_FILENAME = 0x01
 FT_FILESIZE = 0x02
 FT_FILETYPE = 0x03
 FT_SOURCES = 0x15
 FT_COMPLETE_SOURCES = 0x30
 FT_FILESIZE_HI = 0x3A
+FT_FILERATING = 0xF7
 ST_SERVERNAME = 0x01
 ST_DESCRIPTION = 0x0B
 ST_DYNIP = 0x85
@@ -113,6 +119,7 @@ SEARCH_PARAM_BOOLEAN = 0x00
 SEARCH_PARAM_STRING = 0x01
 SEARCH_PARAM_NUMERIC32 = 0x03
 SEARCH_BOOL_AND = 0x00
+SEARCH_BOOL_OR = 0x01
 SEARCH_OP_GREATER_EQUAL = 0x03
 SEARCH_OP_LESS_EQUAL = 0x04
 
@@ -846,8 +853,10 @@ def decode_server_ident(payload: bytes) -> dict[str, object]:
     }
 
 
-def encode_offer_file(*, file_hash: bytes, name: str, size: int) -> bytes:
-    """Builds one complete-file OFFERFILES payload."""
+def encode_offer_file(
+    *, file_hash: bytes, name: str, size: int, rating: int | None = None
+) -> bytes:
+    """Builds one complete-file OFFERFILES payload, omitting the vote only for None."""
 
     if len(file_hash) != 16:
         raise ValueError("file_hash must be 16 bytes")
@@ -860,6 +869,11 @@ def encode_offer_file(*, file_hash: bytes, name: str, size: int) -> bytes:
     size_hi = size >> 32
     if size_hi:
         tags.append(_u32_tag(FT_FILESIZE_HI, size_hi))
+    if rating is not None:
+        # Preserve out-of-range votes such as 0 and 6 for server diagnostics.
+        if not isinstance(rating, int) or isinstance(rating, bool) or not 0 <= rating <= 0xFFFF_FFFF:
+            raise ValueError("rating must fit in u32")
+        tags.append(_u32_tag(FT_FILERATING, rating))
     return (
         struct.pack("<I", 1)
         + file_hash
@@ -1040,6 +1054,71 @@ def decode_tag_sequence(payload: bytes, count: int) -> list[tuple[int | str, Any
     return tags
 
 
+def decode_browse_requester(payload: bytes) -> tuple[bytes, int, int]:
+    """Read the user hash, advertised TCP port and software version from a native HELLO."""
+    if len(payload) < 33 or payload[0] != 16:
+        raise Ed2kWireError("Expected a complete peer HELLO with a 16-byte hash")
+    port, count = struct.unpack_from("<HI", payload, 21)
+    versions = [value for tag, value, _ in decode_tag_sequence(payload[27:-6], count) if tag == CT_EMULE_VERSION]
+    if len(versions) != 1 or type(versions[0]) is not int or not 0 < versions[0] <= 0xFFFF_FFFF:
+        raise Ed2kWireError("Expected one native peer software version")
+    return payload[1:17], port, versions[0]
+
+
+def decode_browse_directories(payload: bytes) -> set[bytes]:
+    """Decode the exact labels announced by the Rust peer, including any incomplete directory."""
+    reader = _Reader(payload)
+    count = reader.u32()
+    if not 1 <= count <= 8192:
+        raise Ed2kWireError("Unexpected Rust browse directory count")
+    labels = {reader.take(reader.u16()) for _ in range(count)}
+    if reader.remaining or b"" in labels or len(labels) != count:
+        raise Ed2kWireError("Duplicate, empty or malformed browse directory label")
+    return labels
+
+
+def decode_browse_directory_request(payload: bytes) -> bytes:
+    """Like Rust's split_browse_directory, compare just the declared label, allowing trailing bytes."""
+    reader = _Reader(payload)
+    return reader.take(reader.u16())
+
+
+def decode_browse_directory_reply(
+    payload: bytes, *, controls: set[bytes],
+) -> tuple[bytes, int, dict[bytes, dict[int | str, tuple[int, Any]]]]:
+    """Check one bounded Rust directory and retain wire tag types only for the selected files."""
+    reader = _Reader(payload)
+    label = reader.take(reader.u16())
+    count = reader.u32()
+    # Rust currently groups complete offers in sets of at most 512.
+    # The dedicated incomplete label is empty in a completed reverse transfer.
+    if not label or count > 512:
+        raise Ed2kWireError("Unexpected Rust browse directory or file count")
+    matches = {}
+    for _ in range(count):
+        digest = reader.take(16)
+        reader.take(6)  # Advertised source ID and TCP port.
+        tag_count = reader.u32()
+        if not 2 <= tag_count <= 255:
+            raise Ed2kWireError("Invalid Rust browse offer tag count")
+        if digest not in controls:
+            for _ in range(tag_count):
+                _decode_tag(reader)
+            continue
+        if digest in matches:
+            raise Ed2kWireError("Duplicate reverse browse control")
+        tags = matches[digest] = {}
+        for _ in range(tag_count):
+            start = reader.offset
+            name, value = _decode_tag(reader)
+            if name in tags:
+                raise Ed2kWireError("Duplicate reverse browse tag")
+            tags[name] = (payload[start], value)
+    if reader.remaining:
+        raise Ed2kWireError("Trailing bytes in the Rust directory response")
+    return label, count, matches
+
+
 def _server_file_rows(reader: _Reader) -> Iterable[tuple[bytes, int, int, dict[int | str, Any]]]:
     for _ in range(reader.u32()):
         digest = reader.take(16)
@@ -1067,25 +1146,32 @@ def decode_offer_files(payload: bytes, *, include_types: bool = False) -> list[d
     return rows
 
 
-def decode_search_results(payload: bytes, *, include_types: bool = False) -> list[dict[str, object]]:
-    """Decodes one SEARCHRESULT page into normalized file rows."""
+def decode_search_results(
+    payload: bytes, *, include_types: bool = False, include_rating: bool = False
+) -> list[dict[str, object]]:
+    """Decodes one SEARCHRESULT page, optionally keeping the packed vote and participation."""
 
     reader = _Reader(payload)
     rows: list[dict[str, object]] = []
     for file_hash, source_id, source_port, tags in _server_file_rows(reader):
         size = int(tags.get(FT_FILESIZE, 0)) | (int(tags.get(FT_FILESIZE_HI, 0)) << 32)
-        rows.append(
-            {
-                "hash": file_hash.hex().upper(),
-                "name": str(tags.get(FT_FILENAME, "")),
-                "size": size,
-                "sources": int(tags.get(FT_SOURCES, 0)),
-                "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
-                "result_source_id": source_id,
-                "result_source_port": source_port,
-                **({"fileType": tags.get(FT_FILETYPE)} if include_types else {}),
-            }
-        )
+        row: dict[str, object] = {
+            "hash": file_hash.hex().upper(),
+            "name": str(tags.get(FT_FILENAME, "")),
+            "size": size,
+            "sources": int(tags.get(FT_SOURCES, 0)),
+            "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
+            "result_source_id": source_id,
+            "result_source_port": source_port,
+        }
+        if include_types:
+            row["fileType"] = tags.get(FT_FILETYPE)
+        if include_rating:
+            rating = tags.get(FT_FILERATING)
+            if rating is not None and (not isinstance(rating, int) or isinstance(rating, bool)):
+                raise Ed2kWireError("SEARCHRESULT FT_FILERATING must be an integer.")
+            row["packed_rating"] = rating
+        rows.append(row)
     if reader.remaining == 1:
         reader.u8()
     if reader.remaining:
@@ -1263,26 +1349,33 @@ class Ed2kWireClient:
             "welcome_opcodes": welcome,
         }
 
-    def offer_file(self, *, file_hash: bytes, name: str, size: int) -> None:
+    def offer_file(
+        self, *, file_hash: bytes, name: str, size: int, rating: int | None = None
+    ) -> None:
         """Publishes one complete file on the current session."""
 
         self.send(
-            OP_OFFERFILES, encode_offer_file(file_hash=file_hash, name=name, size=size)
+            OP_OFFERFILES, encode_offer_file(file_hash=file_hash, name=name, size=size, rating=rating)
         )
+
+    def search_encoded(
+        self, payload: bytes, *, include_rating: bool = False
+    ) -> list[dict[str, object]]:
+        """Sends an encoded SEARCHREQUEST expression and decodes its first result page."""
+
+        self.send(OP_SEARCHREQUEST, payload)
+        frame = self.receive_until({OP_SEARCHRESULT})
+        return decode_search_results(frame.payload, include_rating=include_rating)
 
     def search_hash(self, file_hash: bytes) -> list[dict[str, object]]:
         """Runs one exact hash search and returns its decoded result page."""
 
-        self.send(OP_SEARCHREQUEST, encode_hash_search(file_hash))
-        frame = self.receive_until({OP_SEARCHRESULT})
-        return decode_search_results(frame.payload)
+        return self.search_encoded(encode_hash_search(file_hash))
 
     def search_term(self, term: str) -> list[dict[str, object]]:
         """Runs one keyword search and returns its decoded result page."""
 
-        self.send(OP_SEARCHREQUEST, encode_search_request(term))
-        frame = self.receive_until({OP_SEARCHRESULT})
-        return decode_search_results(frame.payload)
+        return self.search_encoded(encode_search_request(term))
 
     def get_sources(
         self,

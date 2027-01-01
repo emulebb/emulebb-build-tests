@@ -162,11 +162,86 @@ def assert_single_lowid_source(
     return source
 
 
+def _search_metadata(
+    publisher: ed2k_wire.Ed2kWireClient,
+    observer: ed2k_wire.Ed2kWireClient,
+    checks: dict[str, object],
+) -> list[str]:
+    """Check repeat votes and mixed terms against the loopback server over TCP."""
+
+    failures: list[str] = []
+    votes: list[dict[str, object]] = []
+    searches: dict[str, object] = {}
+    checks["repeatVotes"] = votes
+    checks["mixedTerms"] = searches
+    checks["differences"] = failures
+    exact = ed2k_wire.encode_hash_search(FILE_HASH)
+
+    def read_rating(client: ed2k_wire.Ed2kWireClient) -> object:
+        rows = client.search_encoded(exact, include_rating=True)
+        if len(rows) != 1:
+            raise RuntimeError("Expected a single file for the repeat vote check")
+        return assert_published_row(rows[0])["packed_rating"]
+
+    # One source and one vote: 100% participation, 51 points per star.
+    # An absent tag retracts a vote. A present but invalid value should not.
+    for rating, expected in (
+        (4, 0x64CC), (4, 0x64CC), (6, 0x64CC),
+        (5, 0x64FF), (0, 0x64FF), (3, 0x6499), (None, None),
+    ):
+        publisher.offer_file(file_hash=FILE_HASH, name=FILE_NAME, size=FILE_SIZE, rating=rating)
+        # A reply on the offering TCP connection orders the independent read
+        # after the server has handled this offer, even when a vote is unchanged.
+        own = read_rating(publisher)
+        other = read_rating(observer)
+        votes.append({"offered": rating, "expected": expected, "publisher": own, "observer": other})
+        if own != other or other != expected:
+            failures.append(f"rating[{len(votes)}]")
+
+    names = ("Sample.2.mkv", "Sample.3.mkv", "Sample.Delta.mkv")
+    fixtures = {name: bytes([i]) * 16 for i, name in enumerate(names, 1)}
+    for name, file_hash in fixtures.items():
+        publisher.offer_file(file_hash=file_hash, name=name, size=FILE_SIZE)
+    encode = ed2k_wire.encode_search_request
+    sample = encode("sample")
+    if sorted(row["name"] for row in publisher.search_encoded(sample)) != sorted(names):
+        raise RuntimeError("The offering connection did not see the full sample catalog")
+
+    def mixed_or(term: str) -> bytes:
+        prefix = ed2k_wire.SEARCH_PARAM_BOOLEAN
+        return (
+            bytes((prefix, ed2k_wire.SEARCH_BOOL_AND)) + sample
+            + bytes((prefix, ed2k_wire.SEARCH_BOOL_OR)) + encode("delta") + encode(term)
+        )
+
+    two, _, delta = names
+    for label, payload, expected_names in (
+        ("sample", sample, names),
+        ('sample "delta"', encode('sample "delta"'), (delta,)),
+        ("sample AND (delta OR sample)", mixed_or("sample"), names),
+        ("sample 2", encode("sample 2"), (two,)),
+        ('sample "2"', encode('sample "2"'), (two,)),
+        ("sample AND (delta OR 2)", mixed_or("2"), (two, delta)),
+    ):
+        rows = observer.search_encoded(payload)
+        observed = sorted(str(row["name"]) for row in rows)
+        searches[label] = {
+            "payload": payload.hex(), "expected": sorted(expected_names), "observed": observed,
+        }
+        if observed != sorted(expected_names) or any(
+            row["hash"] != fixtures[str(row["name"])].hex().upper() or row["size"] != FILE_SIZE
+            for row in rows
+        ):
+            failures.append(label)
+    return failures
+
+
 def execute_state_machine(
     *,
     host: str,
     port: int,
     timeout_seconds: float,
+    search_metadata: bool = False,
 ) -> dict[str, object]:
     """Executes the isolated server lifecycle and returns causal wire evidence."""
 
@@ -258,6 +333,10 @@ def execute_state_machine(
         checks["obfuscatedSource"] = obfuscated_source
         states.append("obfuscated-source-replied")
 
+        differences = _search_metadata(publisher, observer, checks) if search_metadata else []
+        if search_metadata:
+            states.append("search-metadata-observed")
+
         publisher.close()
         states.append("publisher-disconnected")
         withdrawn_search = wait_for(
@@ -288,6 +367,8 @@ def execute_state_machine(
         )
         checks["withdrawnSources"] = withdrawn_sources
         states.append("file-and-source-withdrawn")
+        if differences:
+            raise RuntimeError("Server search differences: " + ", ".join(differences))
         return evidence
     except Exception as exc:
         evidence["failure"] = {
@@ -306,7 +387,7 @@ PREFERENCE_TEST = "ed2k_server::tests::protocol::login_preferences::managed_peer
 def _clean_revision(repo: Path) -> str:
     """Keep the managed experiment tied to the exact selected sources."""
     if subprocess.check_output(["git", "status", "--porcelain"], cwd=repo):
-        raise RuntimeError(f"Commit the selected {repo.name} inputs before the login comparison")
+        raise RuntimeError(f"Commit the selected {repo.name} inputs before the server comparison")
     return git_revision(repo)
 
 
@@ -422,7 +503,7 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
         "runId": run_id,
         "status": "failed",
         "scope": "managed-rust-login-comparison" if args.login_preferences else "test-infrastructure-only",
-        "runnerRevision": git_revision(tests_repo),
+        "runnerRevision": _clean_revision(tests_repo) if args.search_metadata else git_revision(tests_repo),
     }
     try:
         launch = ed2k_server.launch_ed2k_server(
@@ -454,6 +535,7 @@ def run_campaign(args: argparse.Namespace) -> tuple[dict[str, object], Path]:
                 host=launch.ed2k_host,
                 port=launch.ed2k_port,
                 timeout_seconds=args.timeout_seconds,
+                search_metadata=args.search_metadata,
             )
         report["status"] = "passed"
     except StateCampaignFailure as exc:
@@ -486,7 +568,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ed2k-server-repo")
     parser.add_argument("--ed2k-server-exe")
     parser.add_argument("--report")
-    parser.add_argument("--login-preferences", action="store_true",
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--search-metadata", action="store_true",
+                          help="Check TCP vote changes and mixed short-word queries against the upstream server.")
+    scenario.add_argument("--login-preferences", action="store_true",
                         help="Compare peer preferences with two managed TEST-NET HighIDs on Windows/WSL.")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
     args = parser.parse_args(argv)

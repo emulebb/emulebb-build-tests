@@ -1,14 +1,16 @@
-"""Windows-only multi-client P2P matrix for deterministic local E2E coverage."""
+"""Windows-hosted multi-client P2P matrix, including an isolated Linux peer browse."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -28,6 +30,7 @@ STOCK_EMULE_TRANSFER_SCENARIO_ID = "rust-downloads-from-stock-emule"
 RUST_BIDIRECTIONAL_SCENARIO_ID = "rust-rust-bidirectional-product-integration"
 RUST_EMULEBB_BIDIRECTIONAL_SCENARIO_ID = "rust-mfc-bidirectional-transfer"
 AMULE_TRANSFER_SCENARIO_ID = "rust-downloads-from-amule"
+LINUX_BROWSE_SCENARIO_ID = "rust-browses-linux-amule"
 EMULEAI_TRANSFER_SCENARIO_ID = "rust-downloads-from-emuleai"
 OPTIONAL_SCENARIO_DEFINITIONS = (
     (EMULEAI_TRANSFER_SCENARIO_ID, "emuleai"),
@@ -52,7 +55,22 @@ dtt = load_script_module("deterministic_two_client_transfer_matrix", "determinis
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parses the standalone multi-client matrix arguments."""
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    if "--verify-linux-peer-browse" in argv:
+        # A separate grammar prevents LAN, desktop, server or executable overrides.
+        parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+        parser.add_argument("--verify-linux-peer-browse", action="store_true", required=True)
+        parser.add_argument("--configuration", choices=["Release"], default="Release")
+        parser.add_argument("--amule-revision", required=True)
+        parser.add_argument("--artifacts-dir")
+        args = parser.parse_args(argv)
+        if not re.fullmatch("[0-9a-f]{40}", args.amule_revision):
+            parser.error("Linux peer browse requires an exact official aMule revision")
+        return args
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="Use --verify-linux-peer-browse --help for the private Linux pair.",
+    )
+    parser.set_defaults(verify_linux_peer_browse=False)
     parser.add_argument("--app-root")
     parser.add_argument("--app-exe")
     parser.add_argument("--client2-app-exe")
@@ -502,10 +520,44 @@ def write_reports(paths, report: dict[str, object]) -> None:
     harness_cli_common.write_json_file(paths.source_artifacts_dir / "multi-client-p2p-matrix-result.json", report)
 
 
+def run_linux_peer_browse(args: argparse.Namespace) -> int:
+    """Use the verified Linux pair without desktop setup or an eD2K server."""
+    from emule_test_harness import native_kad_nat_guest
+
+    output = dtt.get_workspace_output_root().resolve(strict=True)
+    stamp = f"{harness_cli_common.utc_run_id()}-linux-publisher-release-{os.getpid()}"
+    directory = (Path(args.artifacts_dir) if args.artifacts_dir else output / "reports" / SUITE_NAME / stamp).resolve()
+    if not directory.is_relative_to(output):
+        raise ValueError("Linux peer browse artifacts must stay under the workspace output root")
+    harness_cli_common.reject_windows_temp_path(directory, "artifacts directory")
+    directory.mkdir(parents=True, exist_ok=False)
+    paths = SimpleNamespace(workspace_root=harness_cli_common.get_default_workspace_root(REPO_ROOT),
+                            source_artifacts_dir=directory)
+    scenario = {"id": LINUX_BROWSE_SCENARIO_ID, "status": "failed"}
+    report = {"suite": SUITE_NAME, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+              "scenarios": [scenario]}
+    try:
+        scenario["evidence"] = native_kad_nat_guest.observe_browse(
+            dtt=dtt, paths=paths, args=args, rust_repo=dtt.resolve_selected_workspace_repo(REPO_ROOT, "emulebb-rust"),
+        )
+        scenario["status"] = "passed"
+        return 0
+    except Exception as exc:
+        report["error"] = {"type": type(exc).__name__, "message": str(exc) or repr(exc)}
+        return 1
+    finally:
+        report["status"] = scenario["status"]
+        report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        write_reports(paths, report)
+        print(directory / "multi-client-p2p-matrix-result.json")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Runs the Windows multi-client P2P matrix."""
 
     args = parse_args(argv)
+    if args.verify_linux_peer_browse:
+        return run_linux_peer_browse(args)
     selected_ids = set(args.require_scenario or ())
     run_all = not selected_ids
     required_scenario_ids = selected_ids or {AMULE_TRANSFER_SCENARIO_ID}

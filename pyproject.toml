@@ -47,6 +47,7 @@ testpaths = [
     "test_native_kad_nat.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
+    "test_native_peer_browse.py",
     "test_native_peer_listener.py",
 ]
 "emule_test_harness/android_apk_device.py" = [
@@ -76,6 +77,9 @@ testpaths = [
     "test_launch_soak.py",
     "test_persisted_soak_controller.py",
     "test_rust_soak_control.py",
+]
+"emule_test_harness/buddy_callback_diagnostic_evidence.py" = [
+    "test_native_kad_promotion.py",
 ]
 "emule_test_harness/buddy_callback_probe.py" = [
     "test_native_kad_crypt.py",
@@ -122,6 +126,8 @@ testpaths = [
 "emule_test_harness/ed2k_wire.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_ed2k_file_observer.py",
+    "test_ed2k_server_state_campaign.py",
+    "test_legacy_offer_evidence.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_crypt.py",
     "test_native_kad_promotion.py",
@@ -131,10 +137,14 @@ testpaths = [
     "test_native_kad_translation.py",
     "test_native_large_file_status.py",
     "test_native_partial_publisher.py",
+    "test_native_peer_browse.py",
     "test_native_peer_listener.py",
     "test_native_queued_grant.py",
     "test_native_server_login.py",
+    "test_protocol_evidence_registration.py",
     "test_rust_gluetun_smoke.py",
+    "test_rust_rest_openapi_ci.py",
+    "test_server_search_diagnostic_evidence.py",
 ]
 "emule_test_harness/external_port_lease.py" = [
     "test_nat_lease_campaign.py",
@@ -183,6 +193,7 @@ testpaths = [
     "test_native_kad_interop.py",
     "test_native_kad_nat.py",
     "test_native_kad_rendezvous.py",
+    "test_native_peer_browse.py",
 ]
 "emule_test_harness/nat_lease_campaign.py" = [
     "test_native_kad_translation.py",
@@ -224,9 +235,13 @@ testpaths = [
     "test_native_kad_rotation.py",
     "test_native_kad_tcp_check.py",
 ]
+"emule_test_harness/native_kad_nat.py" = [
+    "test_native_peer_browse.py",
+]
 "emule_test_harness/native_kad_nat_guest.py" = [
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_nat.py",
+    "test_native_peer_browse.py",
 ]
 "emule_test_harness/native_kad_network.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
@@ -352,10 +367,12 @@ testpaths = [
     "test_local_parity_swarm_matrix.py",
     "test_nat_lease_campaign.py",
     "test_native_kad_nat.py",
+    "test_native_peer_browse.py",
 ]
 "emule_test_harness/rust_ed2k.py" = [
     "test_ed2k_server.py",
     "test_native_kad_nat.py",
+    "test_native_peer_browse.py",
     "test_rust_ed2k_server.py",
 ]
 "emule_test_harness/rust_local_ed2k.py" = [
@@ -368,6 +385,7 @@ testpaths = [
     "test_native_kad_serving.py",
     "test_native_kad_tcp_check.py",
     "test_native_kad_translation.py",
+    "test_native_peer_browse.py",
     "test_rust_shared_library_io.py",
     "test_smoke_rust_release_package.py",
 ]
@@ -417,6 +435,7 @@ testpaths = [
 ]
 "emule_test_harness/scripted_actions.py" = [
     "test_native_kad_crypt.py",
+    "test_native_peer_browse.py",
 ]
 "emule_test_harness/signed_gnu_package_media.py" = [
     "test_riscv64_package_media.py",
@@ -452,6 +471,7 @@ testpaths = [
     "test_local_parity_swarm_matrix.py",
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
+    "test_native_peer_browse.py",
 ]
 "scripts/emulebb-rust-emulebb-cross-client.py" = [
     "test_local_parity_swarm_matrix.py",
@@ -472,6 +492,9 @@ testpaths = [
 ]
 "scripts/local-parity-swarm-matrix.py" = [
     "test_ed2k_server.py",
+]
+"scripts/multi-client-p2p-matrix.py" = [
+    "test_native_peer_browse.py",
 ]
 "scripts/qualify-windows-x86-nightly.py" = [
     "test_windows_x86_replay_media.py",

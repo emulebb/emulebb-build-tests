@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +65,7 @@ WRITER_CONTENTION_UPLOAD_BYTES = 3072
 WRITER_CONTENTION_MIN_PACING_SECONDS = 0.20
 LISTENER_RECEIPT_FILE = ".emulebb-rest-listener.json"
 FRIEND_FAULT_TRIGGERS = tuple(f"harness_friend_failure_{operation}" for operation in ("insert", "update", "delete"))
+SEARCH_STORAGE_FAILURE = "search-finalization-storage-failed"
 
 
 def verify_listener_receipt(profile: Path, base_url: str) -> dict[str, object]:
@@ -722,9 +723,9 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
         if row != expected:
             raise RuntimeError(f"Category contract differs: expected {expected}, got {row}")
 
-    def validated_read(path: str, contract_path: str) -> dict[str, Any]:
+    def validated_read(path: str, contract_path: str, *, timeout: float = 5.0) -> dict[str, Any]:
         payload = http_json(base_url, path, api_key=package.API_KEY,
-                            timeout_seconds=min(5.0, remaining()))
+                            timeout_seconds=min(timeout, remaining()))
         schema = response_json_schema(openapi_operation_response(document, "GET", contract_path, 200),
                                       f"GET {contract_path} 200")
         validate_openapi_schema(document, schema, payload)
@@ -1137,14 +1138,27 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
             raise RuntimeError("Created tag did not appear in the name collection")
         missing_hash = "ff" * 16
         tag_hashes = [only_hash, missing_hash, duplicate_hash]
-        outcomes = library_request("POST", "/api/v1/library/files/tags/add", "/library/files/tags/add", 207,
-                               {"tag": "rotate", "hashes": tag_hashes})
+        stage = "persistence-class-latency"
+        latency: dict[str, Any] = {"status": "failed"}
+        report["persistenceClassLatency"] = latency
+        outcomes = prove_persistence_class_latency(
+            database=database,
+            read_diagnostics=lambda: validated_read("/api/v1/diagnostics", "/diagnostics", timeout=1.0)["data"],
+            require_ready=lambda: verify_listener_receipt(profile, base_url),
+            bulk=lambda: library_request("POST", "/api/v1/library/files/tags/add", "/library/files/tags/add",
+                                         207, {"tag": "rotate", "hashes": tag_hashes}),
+            operator=lambda: library_request("POST", "/api/v1/library/tags", "/library/tags",
+                                             201, {"name": "Probe"}),
+            evidence=latency,
+        )
+        library_request("DELETE", "/api/v1/library/tags/probe", "/library/tags/{tagName}", 204)
         if ([row["hash"] for row in outcomes] != tag_hashes
                 or [row["status"] for row in outcomes] != ["accepted", "failed", "accepted"]
                 or outcomes[1]["httpStatus"] != 404):
             raise RuntimeError(f"Ordered per-hash tag outcomes differ: {outcomes}")
         require_file_tags(only_hash, ["Rotate"])
         require_file_tags(duplicate_hash, ["Rotate"])
+        latency["status"] = "passed"
         stage = "library-root-watch-contract"
         root_collection = "/api/v1/library/roots"
         created_root = library_request("POST", root_collection, "/library/roots", 201,
@@ -1550,6 +1564,76 @@ def run_category_persistence_phase(*, executable: Path, rust_repo: Path, root: P
     return report
 
 
+def prove_persistence_class_latency(*, database: Path, read_diagnostics, require_ready, bulk, operator,
+                                    evidence: dict[str, Any]) -> list[dict[str, Any]]:
+    """Force one bulk SQLite wait and one short command queued behind it on an owned profile."""
+    classes = ("bulk", "operator", "background")
+    fields = ("admitted", "slowAdmission", "slowQueue", "slowService", "slowPublication")
+    initial = read_diagnostics()
+    threshold_ms = initial["persistence"]["slowThresholdMs"]
+
+    def counters(data):
+        owner = data["persistence"]
+        if (data["processId"] != initial["processId"] or owner["available"] is not True
+                or owner["faulted"] is not False or owner["slowThresholdMs"] != threshold_ms):
+            raise RuntimeError("Persistence diagnostics changed owner, health or threshold")
+        # Retain only fixed numeric counters. Process identity is a continuity check, never evidence.
+        return {"busy": owner["busy"], **{kind: {key: owner[kind][key] for key in fields} for kind in classes}}
+
+    before = counters(initial)
+    evidence.update(before=before, slowThresholdMs=threshold_ms)
+
+    def timed(action):
+        start = time.monotonic()
+        result = action()
+        return result, round((time.monotonic() - start) * 1000, 2)
+
+    # Observe each admission before submitting the next command. An arbitrary sleep
+    # before the second POST could count a socket delay as an owner queue wait.
+    uri = database.resolve().as_uri() + "?mode=rw"
+    with ThreadPoolExecutor(max_workers=2) as writes, closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        locked_at = time.monotonic()
+        deadline = locked_at + WRITER_CONTENTION_HOLD_SECONDS
+        pending = {}
+        try:
+            for kind, action in (("bulk", bulk), ("operator", operator)):
+                pending[kind] = writes.submit(timed, action)
+                while True:
+                    current = counters(read_diagnostics())
+                    if kind == "bulk" and current["operator"]["admitted"] != before["operator"]["admitted"]:
+                        raise RuntimeError("Unrelated operator admitted before the controlled short command")
+                    if any(future.done() for future in pending.values()):
+                        raise RuntimeError("Persistence command returned before the controlled lock release")
+                    if time.monotonic() + threshold_ms / 1000 >= deadline:
+                        raise RuntimeError(f"Did not observe {kind} admission within the writer lock budget")
+                    if current[kind]["admitted"] > before[kind]["admitted"]:
+                        break
+                    time.sleep(0.02)
+            admitted_at = time.monotonic()
+            require_ready()
+            evidence["readyUnderLock"] = True
+            # Hold for one full reported threshold *after* the short command is queued.
+            time.sleep(max(0.0, admitted_at + threshold_ms / 1000 - time.monotonic()))
+            if time.monotonic() >= deadline or any(future.done() for future in pending.values()):
+                raise RuntimeError("Persistence commands did not remain pending within the writer lock budget")
+            evidence["lockHeldMs"] = round((time.monotonic() - locked_at) * 1000, 2)
+        finally:
+            blocker.rollback()
+        outcomes, bulk_ms = pending["bulk"].result()
+        _, operator_ms = pending["operator"].result()
+
+    after = counters(read_diagnostics())
+    delta = {kind: {key: after[kind][key] - before[kind][key] for key in fields} for kind in classes}
+    evidence.update(after=after, classDelta=delta, busyDelta=after["busy"] - before["busy"],
+                    requestMs={"bulk": bulk_ms, "operator": operator_ms})
+    if (evidence["busyDelta"] or any(value < 0 for row in delta.values() for value in row.values())
+            or delta["bulk"]["admitted"] != 1 or delta["operator"]["admitted"] != 1
+            or delta["bulk"]["slowService"] != 1 or delta["operator"]["slowQueue"] != 1):
+        raise RuntimeError("Expected one slow bulk service and one queued operator without saturation")
+    return outcomes
+
+
 def friend_database_rows(database: Path) -> list[tuple]:
     """Reopen the disposable database read-only for independent durable evidence."""
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
@@ -1939,6 +2023,32 @@ def run_server_udp_restart(*, executable: Path, rust_repo: Path, root: Path, ope
                 "enabledAdvertisedPort": target.crypt_port, "disabledCryptPackets": 0, "ordinaryHex": packets}
 
 
+@contextmanager
+def _deny_search_completion(database, session):
+    """Reject only this session's completion while allowing observations to commit."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as connection:
+        connection.execute(f"""
+            CREATE TRIGGER harness_search_completion_failure BEFORE UPDATE OF status ON search_sessions
+            WHEN OLD.id = {int(session)} AND OLD.status = 'running' AND NEW.status = 'completed'
+            BEGIN SELECT RAISE(ABORT, 'injected search completion failure'); END
+        """)
+        try:
+            yield
+        finally:
+            connection.execute("DROP TRIGGER harness_search_completion_failure")
+
+
+def _check_failed_search_headers(session, detail, page):
+    """Both endpoints must expose the retired session without inventing settled progress."""
+    if len(page["data"]) != 1:
+        raise RuntimeError("Missing or duplicate failed search in the latest session page")
+    for header in (detail, page["data"][0]):
+        if (header["id"] != session or header["status"] != "error"
+                or header["statusReason"] != SEARCH_STORAGE_FAILURE or header["resultCount"] != 1
+                or header["completedAt"] is not None or header["progress"] is not None):
+            raise RuntimeError("Search header did not expose the finalization storage failure")
+
+
 def prove_search_replacement(*, owned, listener, peer, api_key, remaining, checkpoint):
     """Prove ownership and completion reasons across searches on one server stream."""
     base = peer["base"]
@@ -1974,8 +2084,15 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
         digests = tuple((bytes([value]) * 16).hex() for value in markers)
         snapshot = rust_local_ed2k.read_search_snapshot(base, api_key, session)
         _check_search_snapshot(snapshot, status=status, digests=digests, reason=reason)
-        # Each controlled page here supplies one distinct hit or no entries.
-        _check_candidate_counts(snapshot, observed=len(digests) + filtered, filtered=filtered)
+        if reason == SEARCH_STORAGE_FAILURE:
+            latest = rust_local_ed2k.request_json(base, "GET", f"{root}?limit=1", api_key)
+            _check_failed_search_headers(session, snapshot, latest)
+            # WHY: REST projects an error for the orphan. The failed write
+            # leaves its last committed running header intact on disk.
+            status, reason = "running", None
+        else:
+            # Each controlled page here supplies one distinct hit or no entries.
+            _check_candidate_counts(snapshot, observed=len(digests) + filtered, filtered=filtered)
         for item in snapshot["items"]:
             path = f"{root}/{session}/results/{item['id']}/observations?limit=1"
             page = rust_local_ed2k.request_json(base, "GET", path, api_key)
@@ -2068,11 +2185,28 @@ def prove_search_replacement(*, owned, listener, peer, api_key, remaining, check
     checkpoint("search", "partial-result-ownership", peer["role"])
     verify(a, "completed", (31,), reason="server-continuation-timeout")
     verify(b, "completed", markers, reason="server-page-limit")
+
+    checkpoint("search", "deny-completion", peer["role"])
+    first, second = "amberstorage", "cobaltstorage"
+    a = start(first)
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 20), first)
+    with _deny_search_completion(peer["database"], a):
+        stream.sendall(_search_page(first, second, 39, more=False))
+        await_state(a, "error", 1)
+        verify(a, "error", (39,), reason=SEARCH_STORAGE_FAILURE)
+        _expect_search_silence(stream, 0.075)
+    checkpoint("search", "dispatch-after-storage-failure", peer["role"])
+    b = start(second)
+    _expect_search_command(stream, time.monotonic() + min(remaining(), 20), second)
+    stream.sendall(_search_page(first, second, 40, more=False))
+    await_state(b, "completed", 1)
+    verify(b, "completed", (40,))
+    _expect_search_silence(stream, 0.075)
     return expected, refused
 
 
 def check_reopened_searches(connection, expected):
-    """Check each terminal reason, session membership and occurrence count after shutdown."""
+    """Check committed headers, session membership and occurrence counts after shutdown."""
     for session, (status, reason, digests) in expected.items():
         rows = connection.execute("""
             SELECT s.status, s.status_reason, s.result_count, r.ed2k_hash, o.observation_count
@@ -2217,6 +2351,11 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                 }
                 report["locallyFilteredSearch"] = {
                     "observedCandidates": 1, "locallyFilteredCandidates": 1, "resultCount": 0,
+                }
+                report["searchFinalizationFailure"] = {
+                    "status": "error", "statusReason": SEARCH_STORAGE_FAILURE, "listAndDetail": True,
+                    "results": 1, "observations": 1, "duplicateRequests": 0, "nextSearch": "completed",
+                    "storedStatus": "running", "verifiedAcrossReopen": False,
                 }
                 report["partialSearchPhase"] = {
                     "completed": 2, "lateContinuationIsolated": True, "observationsPerResult": 1,
@@ -2434,13 +2573,15 @@ def run_friend_peer_phase(*, executable: Path, rust_repo: Path, root: Path,
                     with closing(sqlite3.connect(peer["database"].resolve().as_uri() + "?mode=ro", uri=True)) as connection:
                         integrity = connection.execute("PRAGMA quick_check").fetchone()
                         triggers = connection.execute(
-                            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'harness_friend_failure_%'"
+                            "SELECT name FROM sqlite_master WHERE type='trigger' AND "
+                            "(name LIKE 'harness_friend_failure_%' OR name='harness_search_completion_failure')"
                         ).fetchall()
                         if "expectedSearches" in peer:
                             check = "reopen-searches"
                             check_reopened_searches(connection, peer["expectedSearches"])
                             report["lateSearchPhase"]["persistedAcrossReopen"] = True
                             report["partialSearchPhase"]["persistedAcrossReopen"] = True
+                            report["searchFinalizationFailure"]["verifiedAcrossReopen"] = True
                             report["completeSourceSearch"]["persistedAcrossReopen"] = True
                     if integrity != ("ok",) or triggers or (process is not None and process.poll() is None):
                         raise RuntimeError("Local friend fixture teardown or database integrity was incomplete")
@@ -2857,6 +2998,19 @@ def run_campaign(*, ready_timeout_seconds: float = 60.0, rust_repo: Path | None 
             executable=executable, rust_repo=rust_repo, root=profile_dir / "retained-download-scale-phase",
             openapi_contract=openapi_contract or rust_rest_conformance.RUST_OPENAPI_CONTRACT_PATH,
         )
+        if os.name == "nt":
+            from emule_test_harness.rust_shared_library_fixture import prove_locked_read_recovery
+
+            failure_context: dict[str, object] = {"stage": "setup"}
+            try:
+                report["lockedReadRecovery"] = prove_locked_read_recovery(
+                    base_url=base_url, api_key=API_KEY,
+                    root=profile_dir / "locked-read", database=metadata_path, failure_context=failure_context,
+                )
+            except Exception as error:
+                # Never copy exception text from SQLite or the file system into this report.
+                report["lockedReadRecovery"] = {"status": "failed", **failure_context}
+                raise RuntimeError("Windows locked read recovery failed") from error
         report["status"] = "passed"
     except rust_rest_conformance.RestConformanceError as exc:
         report["conformance"] = exc.summary
