@@ -28,7 +28,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from emule_test_harness.openwrt_smoke import _lan_probe, _start_isolated_lan_peer
-from emule_test_harness.rust_client import container_profile_setup_script
+from emule_test_harness.rust_client import (
+    RUST_PROFILE_METADATA_FILE, RUST_PROFILE_SETTINGS_FILE, container_profile_setup_script,
+)
 from emule_test_harness.rust_local_ed2k import (
     download_detail, download_part_totals, ed2k_link_with_source, publish_shared_tree,
     request_json, require_download_batch, require_download_id, wait_for,
@@ -280,7 +282,8 @@ def debian_runtime(container: str, architecture: str) -> dict:
             "caCertificates": int(count[1]), "caCertificatesSha256": digest[0]}
 
 
-_BOOTSTRAP = "/config/emulebb-rust/emulebb-rust-settings.toml"
+_PROFILE = "/config/emulebb-rust"
+_BOOTSTRAP = f"{_PROFILE}/{RUST_PROFILE_SETTINGS_FILE}"
 _SAVED_BOOTSTRAP = f"{_BOOTSTRAP}.startup-control"
 # Only the archive smoke creates these private tmpfs volumes. Preserve the
 # initialized file's original ownership and never include its key in logs.
@@ -291,6 +294,44 @@ mv {_BOOTSTRAP} {_SAVED_BOOTSTRAP}
 (umask 077; printf '%s\\n' '[rest' > {_BOOTSTRAP})
 chown 1234:1235 {_BOOTSTRAP}
 """
+
+
+def _verify_archive_profile(container: str, pid: str) -> dict[str, object]:
+    """Tie the running Debian daemon to the one private profile in this disposable image."""
+    binary = "/usr/lib/emulebb-rust/emulebb-rust"
+    lease = ".emulebb-profile.lock"
+    owner = ("exec", "--user", "1234:1235", container)
+    proc = f"/proc/{pid}"
+    arguments = docker(*owner, "cat", f"{proc}/cmdline").stdout
+    if arguments != f"{binary}\0--profile\0{_PROFILE}\0":
+        raise RuntimeError("The image daemon did not select the expected profile")
+
+    # Match device and inode, including the live executable. A path from
+    # readlink alone would also accept a database replaced after startup.
+    handles = docker(*owner, "sh", "-ec", """
+        test "$1/exe" -ef "$2" || exit 0
+        for fd in "$1"/fd/*; do
+            if test "$fd" -ef "$3"; then echo database; fi
+            if test "$fd" -ef "$4"; then echo lease; fi
+        done
+    """, "check-profile", proc, binary, f"{_PROFILE}/{RUST_PROFILE_METADATA_FILE}", f"{_PROFILE}/{lease}")
+    if set(handles.stdout.splitlines()) != {"database", "lease"}:
+        raise RuntimeError("Expected the running image to own its profile database and lease")
+    other = docker(*owner, binary, "--profile", _PROFILE, "settings", "get", "network.nickname", check=False)
+    if not other.returncode or "profile is already in use:" not in other.stderr:
+        raise RuntimeError("The image profile did not reject the second owner")
+
+    # Stay off virtual filesystems. Inspect the overlay and the separate
+    # fixture mounts explicitly. Do not follow symlinks or retain path lists.
+    files = (RUST_PROFILE_SETTINGS_FILE, RUST_PROFILE_METADATA_FILE, lease)
+    matches = docker("exec", container, "find", "/", "/config", "/data", "/tmp", "/run",
+                     "-xdev", "-ignore_readdir_race", "(", "-name", files[0], "-o", "-name", files[1],
+                     "-o", "-name", files[2], ")", "-printf", r"%y:%p\0").stdout
+    expected = {f"f:{_PROFILE}/{name}" for name in files}
+    if set(matches.removesuffix("\0").split("\0")) != expected:
+        raise RuntimeError("Unexpected or missing profile files in the image")
+    return {"observedRoot": _PROFILE, "databaseOpen": True, "leaseOpen": True, "profileBusy": True,
+            "outsideProfileFiles": False}
 
 
 def _running_owner(container: str, run_id: str) -> str:
@@ -323,7 +364,7 @@ def _restore_after_retries(container: str, run_id: str) -> tuple[str, int]:
 def smoke_platform(image: str, platform: str, expected_identity: dict[str, str], *, run_id: str | None = None,
                    expected_source: str | None = None, expected_channel: str | None = None,
                    expected_version: str | None = None, require_shutdown_completion: bool = False,
-                   verify_startup_retry: bool = False) -> dict[str, object]:
+                   verify_startup_retry: bool = False, verify_profile_ownership: bool = False) -> dict[str, object]:
     architecture = platform.removeprefix("linux/")
     run_id = run_id or uuid4().hex
     container = f"emulebb-rust-image-smoke-{architecture}-{run_id}"
@@ -421,6 +462,10 @@ def smoke_platform(image: str, platform: str, expected_identity: dict[str, str],
                 "failedRetriesBeforeCorrection": rejected - 1, "dockerRestarts": 0,
                 "sameContainer": True, "oneAuthenticatedDaemonAfterCorrection": True,
             }
+        if verify_profile_ownership:
+            if variant != "debian":
+                raise RuntimeError("Archive profile verification requires the Debian image")
+            runtime["profileSelection"] = _verify_archive_profile(container, pid)
         docker("stop", "--time", "30", container)
         shutdown = verify_daemon_shutdown(container, require_completion=require_shutdown_completion)
         return {
@@ -992,12 +1037,16 @@ def main() -> int:
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), action="append")
     parser.add_argument("--report-path", type=Path)
+    parser.add_argument("--verify-profile-ownership", action="store_true",
+                        help="Check the Debian daemon's active profile, database and exclusive lease in the archive.")
     parser.add_argument("--verify-startup-retry", action="store_true",
                         help="Require repeated supervised startup errors and recovery on the same archive container.")
     parser.add_argument("--require-daemon-shutdown-completion", action="store_true",
                         help="Require exact-candidate SIGTERM and a successful daemon teardown marker")
     parser.add_argument("--run-id", default=uuid4().hex, help="Owner token for orchestration cleanup.")
     args = parser.parse_args()
+    if args.verify_profile_ownership and not args.archive:
+        parser.error("--verify-profile-ownership requires an isolated --archive smoke")
     if args.verify_startup_retry and not args.archive:
         parser.error("--verify-startup-retry requires an isolated --archive smoke")
     if not args.nas_compose and (args.nas_share or args.nas_test_image or args.nas_expected_source_sha):
@@ -1066,6 +1115,7 @@ def main() -> int:
                 expected_channel=args.expected_channel, expected_source=args.expected_source_sha,
                 require_shutdown_completion=args.require_daemon_shutdown_completion,
                 **({"verify_startup_retry": True} if args.verify_startup_retry else {}),
+                **({"verify_profile_ownership": True} if args.verify_profile_ownership else {}),
             ))
         report["status"] = "passed"
     except Exception as error:

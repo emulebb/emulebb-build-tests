@@ -232,6 +232,66 @@ def test_image_proves_expected_runtime_release_identity(image_runtime, architect
     )
 
 
+@pytest.mark.parametrize("fault", [
+    "", "implicit", "different_root", "different_binary", "missing_db", "missing_lock",
+    "opened", "other_error", "shadow_settings", "shadow_db", "shadow_lock", "symlink", "missing_file",
+])
+def test_archive_daemon_owns_only_the_intended_profile(image_runtime, monkeypatch, fault):
+    binary, profile = "/usr/lib/emulebb-rust/emulebb-rust", "/config/emulebb-rust"
+    files = ["emulebb-rust-settings.toml", "emulebb-rust-metadata.db", ".emulebb-profile.lock"]
+    seen, original = [], smoke.docker
+
+    def docker(*args, **kwargs):
+        if args[0] == "exec" and "find" in args:
+            assert all(path in args for path in ("/", "/config", "/data", "/tmp", "/run"))
+            assert "-xdev" in args and "-printf" in args and all(name in args for name in files)
+            seen.append("inventory")
+            hits = [f"f:{profile}/{name}" for name in files]
+            if fault == "missing_file":
+                hits.pop()
+            if fault == "symlink":
+                hits[1] = f"l:{profile}/{files[1]}"
+            if fault.startswith("shadow_"):
+                hits.append({"shadow_settings": "f:/tmp/" + files[0],
+                             "shadow_db": "f:/usr/lib/emulebb-rust/" + files[1],
+                             "shadow_lock": "f:/run/service/" + files[2]}[fault])
+            return SimpleNamespace(stdout="\0".join(hits) + "\0")
+        if args[:3] != ("exec", "--user", "1234:1235"):
+            return original(*args, **kwargs)
+        assert args[3].startswith("emulebb-rust-image-smoke-")
+        if args[4:] == ("cat", "/proc/42/cmdline"):
+            seen.append("args")
+            root = "/tmp" if fault == "different_root" else profile
+            cmd = [binary] if fault == "implicit" else [binary, "--profile", root]
+            return SimpleNamespace(stdout="\0".join(cmd) + "\0")
+        if args[4] == "sh":
+            seen.append("open")
+            assert "/proc/42" in args and binary in args and all(f"{profile}/{name}" in args for name in files[1:])
+            script = args[args.index("-ec") + 1]
+            assert "-ef" in script and "/exe" in script and "/fd/" in script
+            markers = {"different_binary": "", "missing_db": "lease", "missing_lock": "database"}
+            return SimpleNamespace(stdout=markers.get(fault, "database\nlease\n"))
+        assert args[4:] == (binary, "--profile", profile, "settings", "get", "network.nickname")
+        seen.append("contender")
+        assert not kwargs["check"]
+        error = "access denied" if fault == "other_error" else "profile is already in use: " + profile
+        return SimpleNamespace(returncode=0 if fault == "opened" else 1, stderr=error)
+
+    monkeypatch.setattr(smoke, "docker", docker)
+    if fault:
+        with pytest.raises(RuntimeError, match="profile") as error:
+            run_image_runtime(image_runtime, verify_profile_ownership=True)
+        assert image_runtime.key not in str(error.value)
+        return
+    result = run_image_runtime(image_runtime, verify_profile_ownership=True)
+    assert seen == ["args", "open", "contender", "inventory"]
+    assert result["profileSelection"] == {
+        "observedRoot": profile, "databaseOpen": True, "leaseOpen": True, "profileBusy": True,
+        "outsideProfileFiles": False,
+    }
+    assert image_runtime.key not in str(result)
+
+
 def test_s6_retries_bad_settings_without_restarting_the_container(image_runtime, monkeypatch):
     token, owner = "d" * 32, "e" * 64
     error = f"Error: failed to parse settings {smoke._BOOTSTRAP}: invalid table header\n"
@@ -286,9 +346,10 @@ def test_supervision_rejects_ownership_change_before_repair(monkeypatch, fault):
         smoke._restore_after_retries("test", token)
 
 
-def test_startup_fault_is_unavailable_in_compose(monkeypatch, capsys):
+@pytest.mark.parametrize("option", ["--verify-startup-retry", "--verify-profile-ownership"])
+def test_archive_checks_are_unavailable_in_compose(monkeypatch, capsys, option):
     monkeypatch.setattr(sys, "argv", ["smoke-rust-container.py", "--plain-compose", "bundle",
-                                     "--image", "local/test:stable", "--verify-startup-retry"])
+                                     "--image", "local/test:stable", option])
     with pytest.raises(SystemExit) as error:
         smoke.main()
     assert error.value.code == 2
