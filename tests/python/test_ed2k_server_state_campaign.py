@@ -133,14 +133,14 @@ def test_metadata_check_is_separate_from_the_default_and_login_campaigns():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("lose_vote", [False, True])
-def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(lose_vote):
-    votes = [0x64CC, 0x64CC, None if lose_vote else 0x64CC, 0x64FF, 0x64FF, 0x6499, None]
+@pytest.mark.parametrize("fault", ["none", "tcp", "udp", "udp-hash", "udp-size"])
+def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(fault):
+    votes = [0x64CC, 0x64CC, 0x64CC, 0x64FF, 0x64FF, 0x6499, None]
     files = ["Sample.2.mkv", "Sample.3.mkv", "Sample.Delta.mkv"]
 
     class Peer:
-        def __init__(self, pages):
-            self.ratings = iter(votes)
+        def __init__(self, pages, channel):
+            self.ratings = iter([*votes[:2], None, *votes[3:]] if fault == channel else votes)
             self.pages = iter(pages)
             self.offers = []
 
@@ -162,19 +162,115 @@ def test_search_comparison_checks_votes_and_keeps_mixed_query_evidence(lose_vote
             ]
 
     all_files = [2, 1, 0]
-    publisher = Peer([all_files])
-    observer = Peer([all_files, [2], all_files, [0], [0], [2] if lose_vote else [2, 0]])
+    publisher = Peer([all_files], "tcp")
+    observer = Peer([all_files, [2], all_files, [0], [0], [2] if fault == "tcp" else [2, 0]], "tcp")
+    udp = Peer([all_files, [2], all_files, [0], [0], [2, 1] if fault == "udp" else [2, 0]], "udp")
+    requests = []
+
+    def search_udp(tree, count):
+        requests.append((tree.hex(), count))
+        rows = udp.search_encoded(tree, include_rating=len(requests) <= 7)
+        if len(requests) == 13 and fault.startswith("udp-"):
+            rows[0][fault[4:]] = None
+        assert len(rows) == count
+        return rows
+
     checks = {}
-    differences = campaign._search_metadata(publisher, observer, checks)
+    differences = campaign._search_metadata(publisher, observer, checks, search_udp)
     assert publisher.offers == [4, 4, 6, 5, 0, 3, None]
-    assert differences == (["rating[3]", "sample AND (delta OR 2)"] if lose_vote else [])
+    expected = ["rating[3]"] if fault in ("tcp", "udp") else []
+    if fault != "none":
+        expected.append("sample AND (delta OR 2)")
+    assert differences == expected
     assert checks["repeatVotes"][-1]["observer"] is None
+    assert checks["repeatVotes"][-1]["udpObserver"] is None
     queries = checks["mixedTerms"]
+    assert len(requests) == 13
+    assert requests[7:] == [(q["payload"], len(q["expected"])) for q in queries.values()]
+    assert queries["sample"]["udpObserved"] == sorted(files)
     assert len(queries) == 6
     assert bytes.fromhex(queries['sample "2"']["payload"]) == b'\x01\x0a\x00sample "2"'
     assert bytes.fromhex(queries["sample AND (delta OR 2)"]["payload"]) == (
         b"\x00\x00\x01\x06\x00sample\x00\x01\x01\x05\x00delta\x01\x01\x002"
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fault", ["none", "silence", "extra"])
+def test_udp_search_observations_keep_distinct_endpoints_until_the_last_reply(monkeypatch, fault):
+    opened = []
+
+    class Probe:
+        closed = False
+
+        def __enter__(self):
+            self.local = ("127.0.0.1", 49000 + len(opened))
+            opened.append(self)
+            return self
+
+        def __exit__(self, *_args):
+            self.closed = True
+
+        def bind(self, address):
+            assert address == ("127.0.0.1", 0)
+
+        def getsockname(self):
+            return self.local
+
+        def connect(self, address):
+            assert address == ("127.0.0.1", 24571)
+
+        def settimeout(self, timeout):
+            assert 0 < timeout <= 10
+
+        def send(self, packet):
+            assert packet == bytes.fromhex("e3 90 01000000 89 0e 01 01 0100 32")
+            return len(packet)
+
+        def recv(self, size):
+            assert not self.closed and size >= 28
+            if fault == "silence":
+                raise TimeoutError("no datagram")
+            return b"\xe3\x99" + bytes(26)
+
+    def compare(_publisher, _observer, _checks, ask):
+        for count in (1, 2):
+            assert len(ask(bytes.fromhex("01 0100 32"), count)) == count
+        return []
+
+    def inspect(pending, _write, _error, _timeout):
+        assert pending == opened and not any(s.closed for s in opened)
+        return (pending[:1] if fault == "extra" else [], [], [])
+
+    monkeypatch.setattr(campaign, "socket", SimpleNamespace(
+        AF_INET=2, SOCK_DGRAM=2, socket=lambda *_args: Probe(),
+    ))
+    monkeypatch.setattr(campaign, "select", SimpleNamespace(select=inspect))
+    monkeypatch.setattr(campaign, "_search_metadata", compare)
+    observer = SimpleNamespace(host="127.0.0.1", port=24567, timeout_seconds=10)
+    checks = {}
+    if fault == "none":
+        assert campaign._observe_search_metadata(None, observer, checks) == []
+        assert [q["localPort"] for q in checks["udpSearches"]] == [49000, 49001]
+        assert [len(q["rows"]) for q in checks["udpSearches"]] == [1, 2]
+    elif fault == "silence":
+        with pytest.raises(TimeoutError):
+            campaign._observe_search_metadata(None, observer, checks)
+        assert checks["udpSearches"][0]["rows"] == []
+    else:
+        with pytest.raises(RuntimeError, match="additional UDP"):
+            campaign._observe_search_metadata(None, observer, checks)
+    assert opened and all(s.closed for s in opened)
+
+
+@pytest.mark.unit
+def test_udp_search_observation_refuses_an_unselected_server_before_opening_a_socket(monkeypatch):
+    monkeypatch.setattr(campaign.ed2k_server, "resolve_managed_server_windows_route",
+                        lambda: ("10.0.0.2", "10.0.0.1"))
+    monkeypatch.setattr(campaign, "socket", SimpleNamespace())
+    for host, port in [("127.0.0.1", 4661), ("192.0.2.8", 24567)]:
+        with pytest.raises(RuntimeError, match="fixture"):
+            campaign._observe_search_metadata(None, SimpleNamespace(host=host, port=port), {})
 
 
 @pytest.mark.unit

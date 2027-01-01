@@ -7,10 +7,12 @@ import hashlib
 import json
 import os
 import random
+import select
 import socket
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
@@ -162,12 +164,75 @@ def assert_single_lowid_source(
     return source
 
 
-def _search_metadata(
+def _managed_bridge(host: str, port: int) -> str:
+    """Require the current managed WSL route before using a non-loopback address."""
+    server, bridge = ed2k_server.resolve_managed_server_windows_route()
+    private = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+    if (host != server or host == bridge or not 20_000 <= port < 44_000
+            or not all(any(IPv4Address(address) in subnet for subnet in private) for address in (host, bridge))):
+        raise RuntimeError("Server is not on the selected private fixture route")
+    return bridge
+
+
+def _observe_search_metadata(
     publisher: ed2k_wire.Ed2kWireClient,
     observer: ed2k_wire.Ed2kWireClient,
     checks: dict[str, object],
 ) -> list[str]:
-    """Check repeat votes and mixed terms against the loopback server over TCP."""
+    """Observe each query on a separate connected UDP socket and the ordered TCP streams."""
+
+    host, port = observer.host, observer.port
+    if not 20_000 <= port < 44_000:
+        raise RuntimeError("Unexpected server port for the local search fixture")
+    if host == "127.0.0.1":
+        local = host
+    elif os.name == "nt":
+        local = _managed_bridge(host, port)
+    else:
+        raise RuntimeError("Expected the local search fixture on loopback")
+
+    # UDP results carry no request ID. Retain these 13 sockets to prevent a
+    # delayed result for an earlier vote from being credited to a later one.
+    with ExitStack() as sockets:
+        pending: list[socket.socket] = []
+        observations: list[dict[str, object]] = []
+        checks["udpSearches"] = observations
+
+        def search_udp(tree: bytes, count: int) -> list[dict[str, object]]:
+            probe = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            probe.bind((local, 0))
+            probe.connect((host, port + 4))
+            pending.append(probe)
+            packet = ed2k_wire.encode_server_udp_search_request(tree)
+            rows: list[dict[str, object]] = []
+            observations.append({
+                "request": packet.hex(), "expectedCount": count,
+                "localPort": probe.getsockname()[1], "rows": rows,
+            })
+            deadline = time.monotonic() + observer.timeout_seconds
+            probe.settimeout(observer.timeout_seconds)
+            probe.send(packet)
+            for _ in range(count):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Missing local GLOBSEARCHRES datagrams")
+                probe.settimeout(remaining)
+                rows.append(ed2k_wire.decode_server_udp_search_result(probe.recv(65_535)))
+            return rows
+
+        failures = _search_metadata(publisher, observer, checks, search_udp)
+        if select.select(pending, [], [], 0)[0]:
+            raise RuntimeError("Unexpected additional UDP search reply")
+        return failures
+
+
+def _search_metadata(
+    publisher: ed2k_wire.Ed2kWireClient,
+    observer: ed2k_wire.Ed2kWireClient,
+    checks: dict[str, object],
+    search_udp: Callable[[bytes, int], list[dict[str, object]]],
+) -> list[str]:
+    """Check repeat votes and mixed terms against the same server over TCP and UDP."""
 
     failures: list[str] = []
     votes: list[dict[str, object]] = []
@@ -194,8 +259,12 @@ def _search_metadata(
         # after the server has handled this offer, even when a vote is unchanged.
         own = read_rating(publisher)
         other = read_rating(observer)
-        votes.append({"offered": rating, "expected": expected, "publisher": own, "observer": other})
-        if own != other or other != expected:
+        udp = assert_published_row(search_udp(exact, 1)[0])["packed_rating"]
+        votes.append({
+            "offered": rating, "expected": expected,
+            "publisher": own, "observer": other, "udpObserver": udp,
+        })
+        if own != expected or other != expected or udp != expected:
             failures.append(f"rating[{len(votes)}]")
 
     names = ("Sample.2.mkv", "Sample.3.mkv", "Sample.Delta.mkv")
@@ -224,13 +293,17 @@ def _search_metadata(
         ("sample AND (delta OR 2)", mixed_or("2"), (two, delta)),
     ):
         rows = observer.search_encoded(payload)
+        udp_rows = search_udp(payload, len(expected_names))
+        expected = sorted(expected_names)
         observed = sorted(str(row["name"]) for row in rows)
+        udp_observed = sorted(str(row["name"]) for row in udp_rows)
         searches[label] = {
-            "payload": payload.hex(), "expected": sorted(expected_names), "observed": observed,
+            "payload": payload.hex(), "expected": expected, "observed": observed,
+            "udpObserved": udp_observed,
         }
-        if observed != sorted(expected_names) or any(
+        if observed != expected or udp_observed != expected or any(
             row["hash"] != fixtures[str(row["name"])].hex().upper() or row["size"] != FILE_SIZE
-            for row in rows
+            for row in (*rows, *udp_rows)
         ):
             failures.append(label)
     return failures
@@ -333,8 +406,9 @@ def execute_state_machine(
         checks["obfuscatedSource"] = obfuscated_source
         states.append("obfuscated-source-replied")
 
-        differences = _search_metadata(publisher, observer, checks) if search_metadata else []
+        differences = []
         if search_metadata:
+            differences = _observe_search_metadata(publisher, observer, checks)
             states.append("search-metadata-observed")
 
         publisher.close()
@@ -444,11 +518,7 @@ def execute_login_preferences(host: str, port: int) -> dict:
         command, repos = _preference_command(Path(__file__).resolve().parents[1])
         before = {name: _clean_revision(repo) for name, repo in repos.items()}
         report["revisions"] = before
-        server, bridge = ed2k_server.resolve_managed_server_windows_route()
-        private = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
-        if (host != server or host == bridge or not 20_000 <= port < 44_000
-                or not all(any(IPv4Address(address) in subnet for subnet in private) for address in (host, bridge))):
-            raise RuntimeError("Server is not on the selected private fixture route")
+        bridge = _managed_bridge(host, port)
         # A private socket is LowID on upstream. Two owned TEST-NET aliases
         # support its inbound reachability probe without a public-network peer.
         with LanIpPool(bridge, prefix_length=32, candidate_network="192.0.2.0/24",
@@ -570,7 +640,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--report")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--search-metadata", action="store_true",
-                          help="Check TCP vote changes and mixed short-word queries against the upstream server.")
+                          help="Check TCP and UDP votes and mixed short-word queries against the managed server.")
     scenario.add_argument("--login-preferences", action="store_true",
                         help="Compare peer preferences with two managed TEST-NET HighIDs on Windows/WSL.")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)

@@ -44,9 +44,11 @@ OP_FOUNDSOURCES = 0x42
 OP_FOUNDSOURCES_OBFU = 0x44
 OP_SENDINGPART = 0x46
 OP_REQUESTPARTS = 0x47
+OP_GLOBSEARCHREQ3 = 0x90
 OP_GLOBGETSOURCES2 = 0x94
 OP_GLOBSERVSTATREQ = 0x96
 OP_GLOBSERVSTATRES = 0x97
+OP_GLOBSEARCHRES = 0x99
 OP_GLOBGETSOURCES = 0x9A
 OP_GLOBFOUNDSOURCES = 0x9B
 OP_SERVER_DESC_REQ = 0xA2
@@ -1119,12 +1121,16 @@ def decode_browse_directory_reply(
     return label, count, matches
 
 
+def _server_file_row(reader: _Reader) -> tuple[bytes, int, int, dict[int | str, Any]]:
+    digest = reader.take(16)
+    source_id, source_port = reader.u32(), reader.u16()
+    tags = dict(_decode_tag(reader) for _ in range(reader.u32()))
+    return digest, source_id, source_port, tags
+
+
 def _server_file_rows(reader: _Reader) -> Iterable[tuple[bytes, int, int, dict[int | str, Any]]]:
     for _ in range(reader.u32()):
-        digest = reader.take(16)
-        source_id, source_port = reader.u32(), reader.u16()
-        tags = dict(_decode_tag(reader) for _ in range(reader.u32()))
-        yield digest, source_id, source_port, tags
+        yield _server_file_row(reader)
 
 
 def decode_offer_files(payload: bytes, *, include_types: bool = False) -> list[dict[str, object]]:
@@ -1146,37 +1152,62 @@ def decode_offer_files(payload: bytes, *, include_types: bool = False) -> list[d
     return rows
 
 
+def _search_result(reader: _Reader, *, include_types: bool, include_rating: bool) -> dict[str, object]:
+    file_hash, source_id, source_port, tags = _server_file_row(reader)
+    size = int(tags.get(FT_FILESIZE, 0)) | (int(tags.get(FT_FILESIZE_HI, 0)) << 32)
+    row: dict[str, object] = {
+        "hash": file_hash.hex().upper(),
+        "name": str(tags.get(FT_FILENAME, "")),
+        "size": size,
+        "sources": int(tags.get(FT_SOURCES, 0)),
+        "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
+        "result_source_id": source_id,
+        "result_source_port": source_port,
+    }
+    if include_types:
+        row["fileType"] = tags.get(FT_FILETYPE)
+    if include_rating:
+        rating = tags.get(FT_FILERATING)
+        if rating is not None and (not isinstance(rating, int) or isinstance(rating, bool)):
+            raise Ed2kWireError("SEARCHRESULT FT_FILERATING must be an integer.")
+        row["packed_rating"] = rating
+    return row
+
+
 def decode_search_results(
     payload: bytes, *, include_types: bool = False, include_rating: bool = False
 ) -> list[dict[str, object]]:
     """Decodes one SEARCHRESULT page, optionally keeping the packed vote and participation."""
 
     reader = _Reader(payload)
-    rows: list[dict[str, object]] = []
-    for file_hash, source_id, source_port, tags in _server_file_rows(reader):
-        size = int(tags.get(FT_FILESIZE, 0)) | (int(tags.get(FT_FILESIZE_HI, 0)) << 32)
-        row: dict[str, object] = {
-            "hash": file_hash.hex().upper(),
-            "name": str(tags.get(FT_FILENAME, "")),
-            "size": size,
-            "sources": int(tags.get(FT_SOURCES, 0)),
-            "complete_sources": int(tags.get(FT_COMPLETE_SOURCES, 0)),
-            "result_source_id": source_id,
-            "result_source_port": source_port,
-        }
-        if include_types:
-            row["fileType"] = tags.get(FT_FILETYPE)
-        if include_rating:
-            rating = tags.get(FT_FILERATING)
-            if rating is not None and (not isinstance(rating, int) or isinstance(rating, bool)):
-                raise Ed2kWireError("SEARCHRESULT FT_FILERATING must be an integer.")
-            row["packed_rating"] = rating
-        rows.append(row)
+    rows = [
+        _search_result(reader, include_types=include_types, include_rating=include_rating)
+        for _ in range(reader.u32())
+    ]
     if reader.remaining == 1:
         reader.u8()
     if reader.remaining:
         raise Ed2kWireError(f"SEARCHRESULT has {reader.remaining} trailing bytes.")
     return rows
+
+
+def encode_server_udp_search_request(expression: bytes) -> bytes:
+    """Send the same search tree with the compact large-file option in GLOBSEARCHREQ3."""
+    if not expression:
+        raise ValueError("GLOBSEARCHREQ3 requires a search expression")
+    # One compact UINT8 option, CT_SERVER_UDPSEARCH_FLAGS with bit zero set.
+    return bytes((PROTO_EDONKEY, OP_GLOBSEARCHREQ3)) + bytes.fromhex("01000000 89 0e 01") + expression
+
+
+def decode_server_udp_search_result(datagram: bytes) -> dict[str, object]:
+    """Decode the managed server's single result, with no TCP count or continuation byte."""
+    reader = _Reader(_server_udp_payload(
+        datagram, expected_opcode=OP_GLOBSEARCHRES, message_name="GLOBSEARCHRES"
+    ))
+    row = _search_result(reader, include_types=False, include_rating=True)
+    if reader.remaining:
+        raise Ed2kWireError(f"GLOBSEARCHRES has {reader.remaining} trailing bytes.")
+    return row
 
 
 def decode_found_sources(payload: bytes, *, obfuscated: bool) -> dict[str, object]:

@@ -699,6 +699,37 @@ def test_search_diagnostics_distinguish_non_numeric_ratings_from_missing_votes()
 
 
 @pytest.mark.unit
+def test_udp_search_uses_the_same_expression_and_unframed_result_as_tcp():
+    expression = ed2k_wire.encode_search_request("sample 2")
+    assert ed2k_wire.encode_server_udp_search_request(expression) == (
+        bytes.fromhex("e3 90 01000000 89 0e 01") + expression
+    )
+    with pytest.raises(ValueError, match="expression"):
+        ed2k_wire.encode_server_udp_search_request(b"")
+    for tags, expected in [
+        ("01000000 88f7 e542", 0x42E5),
+        ("01000000 030100f7 ff640000", 0x64FF),
+        ("00000000", None),
+    ]:
+        row = bytes(range(22)) + bytes.fromhex(tags)
+        udp = ed2k_wire.decode_server_udp_search_result(b"\xe3\x99" + row)
+        assert udp["packed_rating"] == expected
+        tcp = ed2k_wire.decode_search_results(struct.pack("<I", 1) + row + b"\x01", include_rating=True)
+        assert tcp == [udp]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("packet", [
+    b"\xe3", b"\xd4\x99" + bytes(26), b"\xe3\x9b" + bytes(26),
+    b"\xe3\x99" + bytes(25), b"\xe3\x99" + bytes(27),
+    b"\xe3\x99" + bytes(22) + bytes.fromhex("01000000 85f7 01"),
+])
+def test_udp_search_rejects_other_opcodes_truncation_and_tcp_trailers(packet):
+    with pytest.raises(ed2k_wire.Ed2kWireError):
+        ed2k_wire.decode_server_udp_search_result(packet)
+
+
+@pytest.mark.unit
 def test_obfuscated_source_decoder_distinguishes_lowid_and_highid() -> None:
     file_hash = bytes.fromhex("00112233445566778899AABBCCDDEEFF")
     user_hash = bytes.fromhex("FFEEDDCCBBAA99887766554433221100")
