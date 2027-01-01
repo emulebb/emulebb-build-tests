@@ -59,7 +59,39 @@ def test_refuse_nonlocal_mismatched_or_occupied_target(monkeypatch, browsers, fa
     assert failure.value.package_smoke_diagnostics["browserPhase"] == ("baseline" if fault == "occupied" else "identity")
 
 
+@pytest.mark.parametrize("fault", ["width", "mouse", "untrusted", "truthy", "tap"])
+def test_phone_probe_blocks_credentials_on_mismatch(monkeypatch, browsers, fault):
+    browser = browsers.chromium.launch.return_value
+    context = browser.new_context.return_value
+    page = context.new_page.return_value
+    field = page.get_by_placeholder.return_value
+    probe = field.evaluate_handle.return_value
+    sample = {"width": 320, "pointer": True, "touch": True}
+    if fault == "tap":
+        field.tap.side_effect = RuntimeError(KEY)
+    else:
+        sample.update({"width": {"width": 390}, "mouse": {"pointer": False},
+                       "untrusted": {"touch": False}, "truthy": {"touch": 1}}[fault])
+    probe.json_value.return_value = sample
+    submit = Mock(side_effect=AssertionError("Unexpected sign-in"))
+    monkeypatch.setattr(mobile.webui, "submit_api_key", submit)
+
+    with pytest.raises(mobile.MobileProofFailure) as failure:
+        mobile.run_mobile_proof(base_url=BASE, api_key=KEY, identity=IDENTITY)
+    submit.assert_not_called()
+    assert failure.value.package_smoke_diagnostics == {
+        "phase": "webui-mobile", "browserPhase": "phone-input", "engine": "chromium", "width": 320}
+    assert KEY not in str(failure.value)
+    field.tap.assert_called_once()
+    probe.dispose.assert_called_once()
+    context.close.assert_called_once()
+
+
 def test_touch_contexts_are_isolated_and_have_unique_source_free_fixtures(monkeypatch, browsers):
+    for engine in (browsers.chromium, browsers.webkit):
+        page = engine.launch.return_value.new_context.return_value.new_page.return_value
+        probe = page.get_by_placeholder.return_value.evaluate_handle.return_value
+        probe.json_value.side_effect = [{"width": width, "pointer": True, "touch": True} for width in (320, 390)]
     fixtures = []
     monkeypatch.setattr(mobile, "_administration", Mock())
     monkeypatch.setattr(mobile, "_interruption", lambda _, routes, key, links, digest, progress: fixtures.extend(links))

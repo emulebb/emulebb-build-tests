@@ -205,6 +205,30 @@ def _interruption(page, routes: _Routes, api_key: str, links: list[str], file_ha
             raise RuntimeError("Phone proof did not restore the empty queue")
 
 
+def _require_phone_input(page, width: int) -> None:
+    """Verify a real touch on the empty field before submitting any credentials."""
+    # Windows WebKit reports zero maxTouchPoints even when it delivers touch input.
+    field = page.get_by_placeholder("X-API-Key")
+    probe = field.evaluate_handle("""field => {
+        const sample = {width: window.innerWidth, pointer: false, touch: false};
+        field.addEventListener("pointerdown", event => {
+            sample.pointer = event.isTrusted && event.pointerType === "touch";
+        }, {once: true});
+        field.addEventListener("touchstart", event => {
+            sample.touch = event.isTrusted && event.touches.length === 1;
+        }, {once: true, passive: true});
+        return sample;
+    }""")
+    try:
+        field.tap(timeout=_TIMEOUT_MS)
+        sample = probe.json_value()
+    finally:
+        probe.dispose()
+    if (not isinstance(sample, dict) or sample.get("width") != width
+            or sample.get("pointer") is not True or sample.get("touch") is not True):
+        raise RuntimeError("Phone viewport or trusted touch unavailable")
+
+
 def _exercise(browser, engine: str, width: int, base_url: str, api_key: str, progress: dict) -> dict:
     progress["phase"] = "baseline"
     if webui._download_rows(base_url, api_key):
@@ -220,8 +244,8 @@ def _exercise(browser, engine: str, width: int, base_url: str, api_key: str, pro
         progress["phase"] = "sign-in"
         page.goto(base_url + "/downloads", wait_until="domcontentloaded")
         page.get_by_role("heading", name="Connect to the local daemon", exact=True).wait_for()
-        if not page.evaluate("width => window.innerWidth === width && navigator.maxTouchPoints > 0", width):
-            raise RuntimeError("Phone viewport or touch emulation unavailable")
+        progress["phase"] = "phone-input"
+        _require_phone_input(page, width)
         webui.submit_api_key(page, api_key, timeout_ms=_TIMEOUT_MS, progress=progress)
         _administration(page, routes, api_key, progress)
         _interruption(page, routes, api_key, links, file_hash, progress)
