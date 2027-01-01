@@ -86,6 +86,22 @@ class PublicationWitnesses:
     _OFFER_SECONDS = 120
     _REUSE_AFTER = 360
 
+    def stopped_source_summary(self) -> dict[str, int]:
+        """Count reporter-local stores after their threads stop, separately from the queried seed."""
+        accepted = rejects = active = 0
+        targets = set()
+        for reporter in self.reporters:
+            snapshot = reporter.evidence()
+            accepted += snapshot.get("sourcePublishes", 0)
+            rejects += snapshot.get("capacityRejects", 0)
+            shapes = snapshot["sourceShapes"]
+            active += bool(shapes)
+            targets.update(row["target"] for row in shapes)
+        return {
+            "reporters": len(self.reporters), "reportersWithSources": active,
+            "sourcePublishes": accepted, "capacityRejects": rejects, "distinctTargets": len(targets),
+        }
+
     def advertise_index(self, database: Path, udp_port: int, tcp_port: int) -> None:
         """Refer STORE lookups to the real peer, never to the reader or fresh tester."""
         contact = StoreReferral(self.seed_ip, udp_port, tcp_port, _identity(database, "kad-node-id"))
@@ -640,6 +656,8 @@ def observe(
     interval = max(5.0, seconds / 600)
     gap = max(float(MIN_GAP), seconds / MAX_ROUNDS)
     start = next_poll = next_query = time.monotonic()
+    # The first status request can finish after the query clock has started.
+    report["scheduleStartSeconds"] = round(start - launched, 3)
     end = start + seconds
     while True:
         now = time.monotonic()

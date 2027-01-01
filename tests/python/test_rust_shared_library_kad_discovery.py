@@ -69,6 +69,22 @@ class Socket:
         return None
 
 
+def test_stopped_reporter_summary_keeps_repeated_stores_separate_from_distinct_targets():
+    def reporter(publishes, targets, rejects=0):
+        def evidence():
+            return {"sourcePublishes": publishes, "sourceShapes": [{"target": value} for value in targets],
+                    "capacityRejects": rejects, "lastSourceReplyHex": "private"}
+
+        return SimpleNamespace(evidence=evidence)
+
+    reporters = [reporter(3, ["shared", "only-here"]), reporter(1, ["shared"], 2),
+                 SimpleNamespace(evidence=lambda: {"sourceShapes": []})]
+    proof = subject.PublicationWitnesses(PEER.udp_port, None, reporters, PEER.seed_ip, PEER.reader_ip)
+    assert proof.stopped_source_summary() == {
+        "reporters": 3, "reportersWithSources": 2, "sourcePublishes": 4, "capacityRejects": 2, "distinctTargets": 2,
+    }
+
+
 def test_publication_helpers_are_reserved_for_the_selected_node_lookup():
     from emule_test_harness.local_kad_peer import LocalKadPeer
 
@@ -637,12 +653,18 @@ def test_paired_index_control_count_requires_same_turn_hash_and_two_wire_replies
         assert result["byCohort"]["indexControl"]["distinctFilesMatched"] == 1
 
 
-@pytest.mark.parametrize("seconds,answers", [(300, False), (300, True), (21600, True), (86400, True)])
+@pytest.mark.parametrize("seconds,answers", [(300, False), (300, True), (1800, True), (21600, True), (86400, True)])
 def test_bounded_observer_preserves_pacing_and_requires_both_queries(
     tmp_path, monkeypatch, seconds, answers,
 ):
-    now = [0.0]
+    start = 13.0
+    now = [start]
     checkpoints = []
+
+    def fetch():
+        if seconds == 1800 and now[0] == start:
+            now[0] += 0.125
+        return _status(_metrics(int(now[0])))
 
     def sleep(delay):
         now[0] += delay
@@ -671,7 +693,7 @@ def test_bounded_observer_preserves_pacing_and_requires_both_queries(
             seconds=seconds, seed=720, root=tmp_path, target_db=tmp_path / "target", seed_db=tmp_path / "seed",
             address=PEER.address, seed_ip=PEER.seed_ip, reader_ip=PEER.reader_ip,
             target_spec=PEER, seed_spec=SimpleNamespace(udp_port=PEER.seed_port),
-            launched=0, report=report, fetch_status=lambda: _status(_metrics(int(now[0]))),
+            launched=0, report=report, fetch_status=fetch,
             checkpoint=lambda: checkpoints.append(now[0]),
         )
 
@@ -680,7 +702,11 @@ def test_bounded_observer_preserves_pacing_and_requires_both_queries(
     else:
         with pytest.raises(RuntimeError, match="not both observed"):
             run()
-    assert now[0] == seconds
+    assert now[0] == start + seconds
+    if seconds == 1800:
+        assert report["samples"][0]["elapsedSeconds"] == start + 0.125
+        assert report["queries"][1]["elapsedSeconds"] == start + 50
+        assert report["scheduleStartSeconds"] == start
     assert 1 < len(checkpoints) <= subject.MAX_ROUNDS
     assert all(right - left >= 21 for left, right in zip(checkpoints, checkpoints[1:]))
     assert len(report["samples"]) <= 602

@@ -3187,6 +3187,8 @@ def run_lan_startup_campaign(
                 "target": stop_daemon(target_process, target_client),
                 "seed": stop_daemon(seed_process, seed_client),
             }
+        if report.get("status") == "passed" and "kadDiscovery" in report:
+            report["kadDiscovery"]["routingFixtureSources"] = proof.stopped_source_summary()
         report["finishedAtUtc"] = utc_now()
         write_json(report_path, report)
     return report_path, report
