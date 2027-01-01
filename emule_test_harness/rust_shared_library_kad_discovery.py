@@ -320,7 +320,6 @@ def _conditioned_draws(
     target_db: Path, seed_db: Path, peer: Peer, cohort: str, seed: int,
 ) -> tuple[Probe | None, Probe | None]:
     """Separate sender schedule samples from receiver-selected positive controls."""
-    draws: list[Probe | None] = []
     with _reader(target_db) as sender, _reader(seed_db) as index:
         if cohort == "scheduled":
             # A timer marks a start, even when no STORE was acknowledged.
@@ -343,27 +342,42 @@ def _conditioned_draws(
                     "WHERE valid=1 ORDER BY id DESC LIMIT 64"
                 ).fetchall(),
             }
-        rng = random.Random(seed)
-        for kind in KINDS:
-            choices = candidates[kind]
-            rng.shuffle(choices)
-            for digest, term in choices:
-                row = sender.execute(
-                    "SELECT display_name, size_bytes FROM known_files WHERE ed2k_hash=?", (digest,)
-                ).fetchone()
-                if not row or not (match := NUMERIC_NAME.fullmatch(row[0])):
+        # Read at most 128 index candidates or 256 scheduled entries in one catalog query.
+        hashes = tuple(dict.fromkeys(digest for rows in candidates.values() for digest, _ in rows))
+        if not hashes:
+            return None, None
+        placeholders = ",".join("?" for _ in hashes)
+        known = {digest: (name, size) for digest, name, size in sender.execute(
+            f"SELECT ed2k_hash, display_name, size_bytes FROM known_files WHERE ed2k_hash IN ({placeholders})",
+            hashes,
+        )}
+
+    rng = random.Random(seed)
+    eligible: dict[str, dict[bytes, Probe]] = {kind: {} for kind in KINDS}
+    for kind in KINDS:
+        choices = candidates[kind]
+        rng.shuffle(choices)
+        for digest, term in choices:
+            row = known.get(digest)
+            if not row or not (match := NUMERIC_NAME.fullmatch(row[0])):
+                continue
+            if kind == "keyword":
+                terms = ("file", match[1])
+                if isinstance(term, bytes):
+                    term = next((key for key in terms if _md4_digest(key.encode("ascii")) == term), None)
+                if term not in terms:
                     continue
-                if kind == "keyword":
-                    terms = ("file", match[1])
-                    if isinstance(term, bytes):
-                        term = next((key for key in terms if _md4_digest(key.encode("ascii")) == term), None)
-                    if term not in terms:
-                        continue
-                draws.append(Probe(digest, row[1], row[0], term))
+            eligible[kind].setdefault(digest, Probe(digest, row[1], row[0], term))
+            if cohort == "scheduled":
                 break
-            else:
-                draws.append(None)
-    return draws[0], draws[1]
+
+    sources, keywords = eligible["source"], eligible["keyword"]
+    if cohort == "indexControl":
+        # Use the seeded source order, and only pair after validating the keyword target.
+        for digest in sources:
+            if digest in keywords:
+                return sources[digest], keywords[digest]
+    return next(iter(sources.values()), None), next(iter(keywords.values()), None)
 
 
 def _decode(packet: bytes, peer: Peer, probe: Probe) -> tuple[int, bool] | None:
@@ -527,6 +541,22 @@ def publication_continuity(samples: list[dict], proof: dict) -> dict:
     }
 
 
+def _paired_index_match(query: dict) -> bool:
+    """Require both wire matches in one index control, including their packet digests."""
+    if query["cohort"] != "indexControl":
+        return False
+    digest = query["source"].get("fileHash")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{32}", digest):
+        return False
+    for kind in KINDS:
+        row = query[kind]
+        reply = row.get("replySha256")
+        if (row["result"] != "matched" or row.get("fileHash") != digest
+                or not isinstance(reply, str) or not re.fullmatch(r"[0-9a-f]{64}", reply)):
+            return False
+    return query["source"]["replySha256"] != query["keyword"]["replySha256"]
+
+
 def _summarize(report: dict) -> None:
     samples = report["samples"]
     first, last = samples[0], samples[-1]
@@ -568,6 +598,7 @@ def _summarize(report: dict) -> None:
                 row["fileHash"] for row in rows if row["result"] == "matched"
             })
     report["independentResults"] = observed
+    report["pairedIndexControlMatches"] = sum(_paired_index_match(row) for row in report["queries"])
     report["witnessed"] = all(
         value["distinctFilesMatched"] > 0 and not value["byCohort"]["negative"]["unexpected"]
         for value in observed.values()
@@ -598,7 +629,7 @@ def observe(
         selection={
             "randomFixture": "numeric-name files sampled without replacement before checking publication",
             "scheduled": "publisher schedule prefix, including unacknowledged attempts",
-            "indexControl": "positive controls drawn from recent index records",
+            "indexControl": "conditioned on recent index records, preferring one file for both queries when eligible",
             "negative": "absent synthetic hash and keyword, silence alone proves nothing",
         },
         samples=[], queries=[],
