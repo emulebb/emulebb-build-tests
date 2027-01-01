@@ -20,6 +20,15 @@ HASH = bytes(range(16))
 ARGS = ["--server-admission", "--rust-repo", "rust", "--server-revision", "d" * 40]
 
 
+def test_saturated_listener_has_a_valid_independent_upload_limit():
+    limits = campaign.LIMITS
+    assert limits["network.connections.maxConnections"] == campaign.CAP == 2
+    for field in ("network.connections.maxHalfOpenConnections", "transfers.maxParallelDownloadPeers",
+                  "transfers.upload.baseSlots"):
+        assert 0 < limits[field] <= campaign.CAP
+    assert limits["transfers.upload.elasticPercent"] == 0
+
+
 @pytest.mark.parametrize("argv", [
     ARGS[:-2], ARGS[1:], ARGS + ["--ed2k-server-exe", "unverified"],
     ARGS + ["--firewall-recheck"], ARGS + ["--ed2k-server-repo", "other"],

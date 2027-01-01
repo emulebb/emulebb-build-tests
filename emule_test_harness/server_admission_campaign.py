@@ -30,6 +30,15 @@ from .scripted_actions import _md4_digest
 
 
 CAP = 2
+# The daemon validates all three dependent limits against maxConnections.
+# Pin them even when a current default already happens to fit the fixture.
+LIMITS = {
+    "network.connections.maxConnections": CAP,
+    "network.connections.maxHalfOpenConnections": CAP,
+    "transfers.maxParallelDownloadPeers": CAP,
+    "transfers.upload.baseSlots": 1,
+    "transfers.upload.elasticPercent": 0,
+}
 LISTENER = "emulebb_ed2k::ed2k_tcp::listener"
 LOOPBACK = "127.0.0.1"
 
@@ -260,7 +269,7 @@ def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, s
             "network.ed2kEnabled": True, "network.servers.autoReconnect": False,
             "network.p2p.bindIp": route.bridge, "network.p2p.tcpPort": route.tcp,
             "network.p2p.udpPort": free_lan_udp_port(route.bridge, used),
-            "network.connections.maxConnections": CAP, "security.obfuscationEnabled": mode["obfuscation"],
+            **LIMITS, "security.obfuscationEnabled": mode["obfuscation"],
             "security.vpnGuard.mode": "off", "sharing.scanOnStartup": False,
         },
     )
@@ -279,9 +288,12 @@ def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, s
         resources.callback(rust_client.stop_process_tree, process)
         rest.wait_for_rest_ready(base, process, log_path, key, timeout)
         settings = api("GET", "/settings")["effective"]
-        if (settings["network"]["connections"]["maxConnections"] != CAP
-                or settings["security"]["obfuscationEnabled"] is not mode["obfuscation"]):
-            raise RuntimeError("The daemon did not apply the admission fixture settings")
+        for path, expected in {**LIMITS, "security.obfuscationEnabled": mode["obfuscation"]}.items():
+            actual = settings
+            for part in path.split("."):
+                actual = actual[part]
+            if type(actual) is not type(expected) or actual != expected:
+                raise RuntimeError(f"The daemon did not apply the admission fixture setting {path}")
         share = directory / "share"
         share.mkdir()
         payload = hashlib.shake_256(b"admission ordinary peer").digest(1024)
