@@ -74,7 +74,7 @@ class BuddyControls(unittest.TestCase):
             for idle in (0, 120, 240):
                 group = {c.scenario: c for c in cases if c.role == role and c.idle == idle}
                 self.assertEqual(set(group), {"control", "below", "near", "above", "ignore-acks",
-                                              "transient", "extended", "vanished", "stalled"})
+                                              "transient", "extended", "prolonged", "vanished", "stalled"})
                 self.assertEqual(group["control"].slots, 8 if role == "served" else 1)
                 self.assertIsNone(group["control"].expiry)
                 self.assertLess(120, group["below"].expiry)
@@ -86,7 +86,11 @@ class BuddyControls(unittest.TestCase):
         self.assertLess(lab.RECEIVE_SECONDS, lab.TIMEOUT_SECONDS)
         retry_window = lab.RETRY_SECONDS * lab.RETRIES
         self.assertLess(lab.OUTAGES["transient"], retry_window)
-        self.assertGreater(lab.OUTAGES["extended"], retry_window)
+        self.assertEqual(lab.OUTAGES["extended"], 180)
+        self.assertLess(lab.OUTAGES["extended"], retry_window)
+        self.assertGreater(lab.OUTAGES["prolonged"], retry_window)
+        self.assertLess(lab.OUTAGE_START + lab.OUTAGES["prolonged"], lab.PING_SECONDS)
+        self.assertLess(max(lab.IDLES) + retry_window, lab.PING_SECONDS)
 
     def test_unsupported_platform_never_opens_a_lab(self):
         with patch.object(lab.sys, "platform", "win32"), patch.object(nat, "open_lab") as open_lab:

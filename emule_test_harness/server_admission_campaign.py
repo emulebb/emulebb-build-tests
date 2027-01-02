@@ -91,7 +91,20 @@ def _plain_answer(raw: bytes, user_hash: bytes, tcp: int) -> str:
     raise RuntimeError("Peer replied without a complete identity answer")
 
 
-def _forward(listener, route: Route, user_hash: bytes, deadline: float, attempts: list) -> None:
+RELIEF_SECONDS = 0.3
+
+
+def _release_one(peer, holders: list, record: dict) -> None:
+    """The original forward must stay open until one real holder leaves."""
+    started = time.monotonic()
+    if len(holders) != CAP or select([peer], [], [], RELIEF_SECONDS)[0]:
+        raise RuntimeError("Probe replied or closed before one slot was released")
+    holders.pop().client.close()
+    record["heldBeforeReleaseMs"] = round(1000 * (time.monotonic() - started))
+    record["remainingOrdinaryPeers"] = len(holders)
+
+
+def _forward(listener, route: Route, user_hash: bytes, deadline: float, attempts: list, *, release=None) -> None:
     """Forward one upstream callback only to the profile's private bridge endpoint."""
     probe, source = listener.accept()
     with probe:
@@ -107,6 +120,8 @@ def _forward(listener, route: Route, user_hash: bytes, deadline: float, attempts
             try:
                 peer.sendall(opening)
                 record["toDaemon"] = len(opening)
+                if release is not None:
+                    _release_one(peer, release, record)
                 while True:
                     ready, _, _ = select([peer, probe], [], [], max(0, deadline - time.monotonic()))
                     if not ready:
@@ -174,6 +189,11 @@ def _verify_probe(route: Route, trial: dict, obfuscated: bool) -> None:
         wanted.append("plain")
     if transports != wanted or obfuscated != any("sent obfuscated handshake" in line for line in probes):
         raise RuntimeError("Unexpected probe transport or unobserved fallback")
+    if trial["case"] == "transient" and (
+        not high or len(attempts) != 1 or attempts[0].get("remainingOrdinaryPeers") != CAP - 1
+        or attempts[0].get("heldBeforeReleaseMs", 0) < int(1000 * RELIEF_SECONDS) - 1
+    ):
+        raise RuntimeError("Slot release did not recover the original probe")
     verified = any("hairpin: client verified" in line for line in lines)
     if high:
         if (not verified or not trial["helloCompleted"] or not attempts[-1]["fromDaemon"]
@@ -220,7 +240,7 @@ def _check_rejections(profile: Path, trial: dict) -> None:
 def _trial(*, name, route, listener, user_hash, control, server_log, api, timeout, mode, holders, digest, payload):
     trial = {"case": name, "attempts": [], "ordinaryPeers": len(holders)}
     mode["trials"].append(trial)
-    if len(holders) != (CAP if name == "saturated" else 0):
+    if len(holders) != (CAP if name in {"saturated", "transient"} else 0):
         raise RuntimeError("Wrong number of admitted ordinary peers")
     if not all(peer.filename_available(digest) for peer in holders):
         raise RuntimeError("Ordinary peer did not complete its pre-login exchange")
@@ -230,7 +250,8 @@ def _trial(*, name, route, listener, user_hash, control, server_log, api, timeou
 
     def observe():
         if listener and select([listener], [], [], 0.05)[0]:
-            _forward(listener, route, user_hash, deadline, trial["attempts"])
+            _forward(listener, route, user_hash, deadline, trial["attempts"],
+                     release=holders if name == "transient" else None)
             return None
         result = _join_assignment(api("GET", "/status"), control.list_clients(), route)
         if result:
@@ -317,6 +338,9 @@ def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, s
                     user_hash=deterministic_user_hash(f"ordinary-peer-{index}"), tcp_port=4700 + index,
                 )) for index, source in enumerate(sources)]
                 login("saturated", listener, holders)
+                # Keep the second ordinary peer across the next login. Release
+                # the first (already served) peer only after forwarding HELLO.
+                login("transient", listener, holders[::-1])
             login("released", listener)
         login("closed")
         api("POST", "/app/shutdown", {"confirmShutdown": True})
@@ -325,6 +349,7 @@ def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, s
     for trial in mode["trials"]:
         _check_rejections(profile, trial)
     mode["falseLowIdObserved"] = not mode["trials"][1]["highId"]
+    mode["transientPressureRecovered"] = mode["trials"][2]["highId"]
 
 
 def execute_server_admission(rust_repo: Path, directory: Path, timeout: float, revision: str) -> dict:

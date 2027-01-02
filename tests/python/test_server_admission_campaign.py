@@ -129,6 +129,26 @@ def test_high_id_requires_matching_identity_evidence(prior, replacement):
         campaign._verify_probe(ROUTE, trial, True)
 
 
+def test_transient_needs_the_original_probe_to_survive_one_real_slot_release():
+    trial = _trial("transient", True)
+    attempt = trial["attempts"][0]
+    with pytest.raises(RuntimeError, match="Slot release"):
+        campaign._verify_probe(ROUTE, trial, False)
+    attempt.update(heldBeforeReleaseMs=300, remainingOrdinaryPeers=1)
+    campaign._verify_probe(ROUTE, trial, False)
+    attempt["remainingOrdinaryPeers"] = 0
+    with pytest.raises(RuntimeError, match="Slot release"):
+        campaign._verify_probe(ROUTE, trial, False)
+
+
+def test_early_reply_or_close_is_not_a_successful_wait(monkeypatch):
+    holders = [object(), object()]
+    monkeypatch.setattr(campaign, "select", lambda *_: ([object()], [], []))
+    with pytest.raises(RuntimeError, match="before one slot"):
+        campaign._release_one(object(), holders, {})
+    assert len(holders) == 2
+
+
 def test_closed_requires_a_refusal_and_no_accepted_connection():
     trial = _trial("closed", False)
     trial["serverEvents"][1] = 'hairpin: no verified answer reason="connect timeout"'

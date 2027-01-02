@@ -131,6 +131,11 @@ NATIVE_ED2K_BUDDY_CALLBACK_SUITE = "native-ed2k-buddy-callback"
 NATIVE_DUPLICATE_BLOCKS = "native-ed2k-duplicate-blocks"
 NATIVE_SX2_CLOCK = "native-ed2k-sx2-clock-stock"
 NATIVE_LATE_FILES = ("native-ed2k-late-file-stock", "native-ed2k-late-file-amule")
+NATIVE_ID_CHANGE_SUITES = {
+    f"native-ed2k-id-change-{case}-{peer}": (case, identity)
+    for peer, identity in (("stock", "stock_emule"), ("amule", "amule"))
+    for case in ("control", "high")
+}
 NATIVE_QUEUED_CALLBACK_SUITES = tuple(
     f"native-kad-queued-callback-{policy}"
     for policy in (
@@ -152,6 +157,7 @@ ED2K_SERVER_EXE_SUITE_NAMES = {
     "native-ed2k-secure-ident-amule",
     "native-ed2k-queued-grant-stock",
     "native-ed2k-queued-grant-amule",
+    *NATIVE_ID_CHANGE_SUITES,
     NATIVE_SX2_CLOCK,
     *NATIVE_LATE_FILES,
     "native-download-slot-recycle",
@@ -298,6 +304,7 @@ LAN_BIND_ADDR_SUITE_NAMES = frozenset(
         "native-ed2k-secure-ident-amule",
         "native-ed2k-queued-grant-stock",
         "native-ed2k-queued-grant-amule",
+        *NATIVE_ID_CHANGE_SUITES,
         NATIVE_SX2_CLOCK,
         *NATIVE_LATE_FILES,
         "native-download-slot-recycle",
@@ -572,8 +579,16 @@ SUITE_SPECS = (
         network_scope="lan",
         default_enabled=False,
     ),
-    *(SuiteSpec(name=name, script_name="deterministic-two-client-transfer.py", category="protocol",
-                network_scope="lan", default_enabled=False) for name in NATIVE_LATE_FILES),
+    *(
+        SuiteSpec(
+            name=name,
+            script_name="deterministic-two-client-transfer.py",
+            category="protocol",
+            network_scope="lan",
+            default_enabled=False,
+        )
+        for name in (*NATIVE_ID_CHANGE_SUITES, *NATIVE_LATE_FILES)
+    ),
     SuiteSpec(
         name=NATIVE_SX2_CLOCK,
         script_name="deterministic-two-client-transfer.py",
@@ -1777,6 +1792,7 @@ def build_suite_command(
         command.extend(["--ui-download-lifecycle-count", str(search_ui_download_lifecycle_count)])
     if spec.name == "multi-client-p2p-matrix" and multi_client_require_optional_clients:
         command.append("--require-optional-clients")
+    id_change = NATIVE_ID_CHANGE_SUITES.get(spec.name)
     if amule_revision and (
         spec.name in {"multi-client-p2p-matrix", NATIVE_ED2K_FILE_METADATA_SUITE, "native-kad-buddy-rotation",
                        "native-kad-buddy-rendezvous", "native-kad-buddy-promotion", "native-kad-buddy-fallback",
@@ -1786,6 +1802,7 @@ def build_suite_command(
                        "native-kad-buddy-nat", "native-kad-buddy-nat-restricted",
                        "native-kad-buddy-nat-quic", "native-kad-buddy-nat-utp"}
         or spec.name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
+        or (id_change is not None and id_change[1] == "amule")
         or spec.name in {
             "native-ed2k-secure-ident-amule", "native-ed2k-listener-amule", "native-ed2k-queued-grant-amule",
             "native-ed2k-smart-id-amule", "native-ed2k-late-file-amule",
@@ -1842,6 +1859,11 @@ def build_suite_command(
         identity = "stock_emule" if spec.name.endswith("-stock") else "amule"
         command.extend([
             "--client2-identity", identity, "--verify-queued-grant", "--fixture-size-bytes", "262144",
+        ])
+    if id_change is not None:
+        case, identity = id_change
+        command.extend([
+            "--client2-identity", identity, "--verify-native-id-change", case, "--fixture-size-bytes", "262144",
         ])
     if spec.name in NATIVE_LATE_FILES:
         identity = "amule" if spec.name.endswith("-amule") else "stock_emule"

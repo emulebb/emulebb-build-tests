@@ -36,16 +36,19 @@ PING_SECONDS = 600
 RECEIVE_SECONDS = 1500
 CALLBACK_SECONDS = 690
 TIMEOUT_SECONDS = 1800
-RETRY_SECONDS = 15
-RETRIES = 5
+# The first comparison (15 s x 5) disconnected both ends during a
+# recoverable three-minute outage. Preserve the 45 s and 180 s cases and
+# also compare loss beyond this second retry budget in the same run.
+RETRY_SECONDS = 30
+RETRIES = 8
 OUTAGE_START = 220
-OUTAGES = {"transient": 45, "extended": 180}
+OUTAGES = {"transient": 45, "extended": 180, "prolonged": 330}
 REQUESTER = "192.0.2.91"
 PAYLOAD = transfer.PAYLOAD[:BLOCK]
 IDLES = (0, 120, 240)
 SCENARIOS = {
     "control": None, "below": 180, "near": 570, "above": 660, "ignore-acks": 180,
-    "transient": None, "extended": None, "vanished": None, "stalled": None,
+    **dict.fromkeys(OUTAGES), "vanished": None, "stalled": None,
 }
 
 

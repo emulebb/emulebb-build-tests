@@ -1233,6 +1233,40 @@ def test_native_transfer_selected_without_overrides(tmp_path, scenario, peer, id
     assert option_values(command, "--amule-revision") == (["b" * 40] if peer == "amule" else [])
 
 
+@pytest.mark.parametrize("peer, identity", [("stock", "stock_emule"), ("amule", "amule")])
+@pytest.mark.parametrize("case", ["control", "high"])
+def test_native_id_change_isolates_the_selected_queue(tmp_path, peer, identity, case):
+    name = f"native-ed2k-id-change-{case}-{peer}"
+    selected, = live_e2e_suite.resolve_suite_specs([name])
+    assert selected.network_scope == "lan"
+    assert not selected.default_enabled and not selected.uses_live_seed_refresh
+    assert all(name not in names for names in live_e2e_suite.PROFILE_SUITE_NAMES.values())
+    for network in ("offline", "vpn"):
+        included, skipped = live_e2e_suite.filter_suite_specs_for_network((selected,), network)
+        assert not included and [row["name"] for row in skipped] == [name]
+    server = tmp_path / "ed2k-server"
+    command = live_e2e_suite.build_suite_command(
+        spec=selected, scripts_dir=tmp_path / "scripts", python_executable="python",
+        workspace_root=tmp_path / "workspace", configuration="Release", artifacts_dir=tmp_path / "artifacts",
+        lan_bind_addr="192.0.2.5", client2_app_exe=tmp_path / "mfc.exe", ed2k_server_exe=server,
+        amule_revision="b" * 40, p2p_bind_interface_name="Ethernet", p2p_bind_interface_address="192.0.2.5",
+        live_wire_inputs_file=tmp_path / "live.json",
+    )
+    assert script_name(command) == "deterministic-two-client-transfer.py"
+    assert option_values(command, "--artifacts-dir") == [str(tmp_path / "artifacts" / name)]
+    assert option_values(command, "--lan-bind-addr") == ["192.0.2.5"]
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert option_values(command, "--client2-identity") == [identity]
+    assert option_values(command, "--amule-revision") == (["b" * 40] if peer == "amule" else [])
+    assert option_values(command, "--fixture-size-bytes") == ["262144"]
+    assert option_values(command, "--verify-native-id-change") == [case]
+    assert [arg for arg in command if arg.startswith("--verify-")] == ["--verify-native-id-change"]
+    assert not {
+        "--client2-app-exe", "--transfer-scenario", "--protocol-case", "--live-wire-inputs-file",
+        "--p2p-bind-interface-name", "--p2p-bind-interface-address", "--ed2k-server-connect-address",
+    }.intersection(command)
+
+
 def test_native_slot_recycle_uses_frozen_stock_and_owns_peer_binding(tmp_path: Path) -> None:
     mfc = tmp_path / "emulebb.exe"
     server = tmp_path / "server.exe"
