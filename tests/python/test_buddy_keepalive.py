@@ -55,8 +55,9 @@ class Stream:
         self.options[level, key] = value
 
 
-def hold(role="acquired", scenario="control", idle=120):
-    case = next(c for c in lab._cases(role) if c.scenario == scenario and c.idle == idle)
+def hold(role="acquired", scenario="control", idle=120, phase=None):
+    case = next(c for c in lab._cases(role) if c.scenario == scenario and c.idle == idle
+                and (phase is None or c.outage_start == phase))
     peer = lab.serving.Peer(1, nat.TARGET.private, None, b"b" * 16, b"l" * 16, 41000)
     return lab.Link(case, peer, Mock(), nat.TARGET.outside, Mock(), Stream(), Stream())
 
@@ -73,8 +74,15 @@ class BuddyControls(unittest.TestCase):
         for role in ("acquired", "served"):
             for idle in (0, 120, 240):
                 group = {c.scenario: c for c in cases if c.role == role and c.idle == idle}
-                self.assertEqual(set(group), {"control", "below", "near", "above", "ignore-acks",
-                                              "transient", "extended", "prolonged", "vanished", "stalled"})
+                expected = {"control", "below", "near", "above", "ignore-acks",
+                            "transient", "extended", "prolonged", "vanished", "stalled"}
+                if idle != 240:
+                    expected.add("beyond-budget")
+                self.assertEqual(set(group), expected)
+                for scenario in ("extended", "prolonged"):
+                    phases = [c.outage_start for c in cases
+                              if (c.role, c.idle, c.scenario) == (role, idle, scenario)]
+                    self.assertEqual(phases, [220] if idle == 240 else [30, 150, 220])
                 self.assertEqual(group["control"].slots, 8 if role == "served" else 1)
                 self.assertIsNone(group["control"].expiry)
                 self.assertLess(120, group["below"].expiry)
@@ -88,9 +96,37 @@ class BuddyControls(unittest.TestCase):
         self.assertLess(lab.OUTAGES["transient"], retry_window)
         self.assertEqual(lab.OUTAGES["extended"], 180)
         self.assertLess(lab.OUTAGES["extended"], retry_window)
-        self.assertGreater(lab.OUTAGES["prolonged"], retry_window)
-        self.assertLess(lab.OUTAGE_START + lab.OUTAGES["prolonged"], lab.PING_SECONDS)
-        self.assertLess(max(lab.IDLES) + retry_window, lab.PING_SECONDS)
+        self.assertEqual((lab.RETRY_SECONDS, lab.RETRIES), (30, 15))
+        self.assertEqual(lab.OUTAGES["prolonged"], 330)
+        self.assertLess(lab.OUTAGES["prolonged"], retry_window)
+        self.assertGreater(lab.OUTAGES["beyond-budget"], retry_window)
+        for case in cases:
+            if case.scenario in lab.OUTAGES:
+                end = case.outage_start + lab.OUTAGES[case.scenario]
+                self.assertLess(end + 5, lab.PING_SECONDS)
+                if case.scenario == "beyond-budget":
+                    self.assertGreater(end, 120 + retry_window)
+
+    def test_timed_drops_are_batched_and_measured_for_each_translator(self):
+        groups = [(Mock(), lab._cases(role)) for role in ("acquired", "served")]
+        bounds = {}
+        times = [10 + phase + delay for phase in lab.PHASES for delay in (0, 0.25, 0.5, 0.75)]
+        with patch.object(lab, "_wait") as wait, patch.object(lab.time, "monotonic", side_effect=times):
+            lab._schedule_losses(groups, [], None, 10, bounds)
+        self.assertEqual([call.args[-1] for call in wait.call_args_list], [30, 150, 220])
+        for index, (connection, cases) in enumerate(groups):
+            calls = connection.router.run.call_args_list
+            self.assertEqual(len(calls), 3)
+            self.assertLessEqual(sum(c.outage_start is not None or c.scenario == "vanished" for c in cases), 32)
+            for case in cases:
+                if case.outage_start is None:
+                    self.assertNotIn(case.port, bounds)
+                    continue
+                before = case.outage_start + index * 0.5
+                self.assertEqual(bounds[case.port], (before, before + 0.25))
+                for phase, call in zip(lab.PHASES, calls, strict=True):
+                    element = f"{case.port} timeout {lab.OUTAGES[case.scenario]}s"
+                    self.assertEqual(element in call.kwargs["source"], case.outage_start == phase)
 
     def test_unsupported_platform_never_opens_a_lab(self):
         with patch.object(lab.sys, "platform", "win32"), patch.object(nat, "open_lab") as open_lab:
@@ -132,7 +168,9 @@ class BuddyControls(unittest.TestCase):
                 for idle in (0, 120, 240):
                     link = hold(role, idle=idle)
                     legacy = link.high if role == "acquired" else link.low
-                    lab._configure(link.modern, legacy, idle)
+                    effective = lab._configure(link.modern, legacy, idle)
+                    self.assertEqual(effective, {"enabled": True, "idleSeconds": idle, "retrySeconds": 30,
+                                                 "retryCount": 15} if idle else {"enabled": False})
                     self.assertEqual(legacy.options, {})
                     expected = {
                         (socket.SOL_SOCKET, socket.SO_KEEPALIVE): 1, (socket.IPPROTO_TCP, 100): idle,
@@ -143,6 +181,13 @@ class BuddyControls(unittest.TestCase):
                 lab._configure(link.modern, legacy, 120)
             with self.assertRaises(ValueError):
                 lab._configure(Stream(), Stream(), 12)
+            limited = Stream()
+            read = limited.getsockopt
+            limited.getsockopt = lambda level, key: (
+                8 if level == socket.IPPROTO_TCP and key == 102 else read(level, key)
+            )
+            with self.assertRaisesRegex(RuntimeError, "did not apply"):
+                lab._configure(limited, Stream(), 120)
 
     def test_kernel_timeout_is_assigned_before_commit_and_fallback_is_explicit(self):
         connection = SimpleNamespace(peer=nat.TARGET, router=Mock())
@@ -219,7 +264,7 @@ class BuddyControls(unittest.TestCase):
         self.assertEqual(link.high.writes[0][-1], lab.serving.PONG)
 
     def test_failure_detection_uses_socket_readiness_and_the_actual_loss_origin(self):
-        link = hold("acquired", "extended")
+        link = hold("acquired", "extended", phase=220)
         link.low.recv = Mock(side_effect=TimeoutError(errno.ETIMEDOUT, "probe timeout"))
         link.requested = True
         witness = hold("served", "stalled")
@@ -228,8 +273,13 @@ class BuddyControls(unittest.TestCase):
             lab._wait([link, witness], None, 10, 320)
         self.assertEqual(ready.call_args.args[0], [witness.high])
         self.assertEqual(ready.call_args.args[-1], 4)
-        result = lab._evidence(link.case, [link], counts(7, 2, 5), counts(7, 2, 5))["slots"][0]
-        self.assertEqual(result["failureSecondsAfterLoss"], 315.25 - lab.OUTAGE_START)
+        row = lab._evidence(link.case, [link], counts(7, 2, 5), counts(7, 2, 5), (220.25, 220.5))
+        result = row["slots"][0]
+        self.assertEqual(result["failureSecondsAfterLoss"], 315.25 - 220.5)
+        self.assertEqual(result["failureSecondsAfterLossUpper"], 315.25 - 220.25)
+        self.assertEqual(result["failure"], "ETIMEDOUT")
+        self.assertEqual(result["socketErrorObservedAtSeconds"], 315.25)
+        self.assertEqual(row["objectiveFailures"][0]["reasons"], ["missing-original-heartbeat-or-verified-block"])
         self.assertTrue(result["prematureDisconnect"])
         self.assertFalse(result["originalCallback"])
         self.assertFalse(lab._watch([link]))
@@ -237,6 +287,40 @@ class BuddyControls(unittest.TestCase):
         lab._read(link, link.low, None, 301)
         self.assertIsNone(link.failure)
         self.assertEqual(list(lab._watch([link])), [link.high])
+
+    def test_recovery_requires_the_original_block_and_an_observed_treated_drop(self):
+        for role in ("acquired", "served"):
+            for idle in (0, 120):
+                for phase in lab.PHASES:
+                    link = hold(role, "prolonged", idle, phase)
+                    link.requested = link.relayed = link.delivered = True
+                    link.received = link.sent = 1
+                    link.callback_at, link.verified = 691, len(lab.PAYLOAD)
+                    bounds = (phase, phase + 0.25)
+                    traffic = counts(11, 11, 9) if idle else counts()
+                    total = counts(13, 13, 9) if idle else counts(2, 2)
+                    row = lab._evidence(link.case, [link], traffic, total, bounds)
+                    self.assertEqual(row["objectiveFailures"], [])
+                    self.assertEqual(row["slots"][0]["originalVerifiedBytes"], len(lab.PAYLOAD))
+                    if idle:
+                        row = lab._evidence(link.case, [link], counts(4, 4), counts(6, 6), bounds)
+                        self.assertEqual(row["objectiveFailures"][0]["reasons"], ["no-observed-probe-loss"])
+
+    def test_long_loss_and_late_error_are_observations_not_premature_disconnects(self):
+        for scenario, idle, bounds in (("beyond-budget", 120, (30, 30.5)), ("vanished", 240, (-0.2, 0))):
+            link = hold("served", scenario, idle)
+            link.requested = True
+            link.failure, link.detected = "ETIMEDOUT", 694
+            row = lab._evidence(link.case, [link], counts(2, 14, 12), counts(3, 17, 14), bounds)
+            self.assertEqual(row["objectiveFailures"], [])
+            self.assertEqual(row["slots"][0]["socketErrorObservedAtSeconds"], 694)
+            self.assertFalse(row["slots"][0]["prematureDisconnect"])
+        link = hold("acquired", "vanished")
+        link.requested = True
+        lab._expire([link], 1500)
+        row = lab._evidence(link.case, [link], counts(15, 0, 15), counts(18, 0, 18), (-0.5, 0))
+        self.assertIsNone(row["slots"][0]["socketErrorObservedAtSeconds"])
+        self.assertEqual(row["objectiveFailures"][0]["reasons"], ["no-socket-error-before-receive-deadline"])
 
     def test_untreated_expiry_requires_a_real_drop_and_a_separate_application_deadline(self):
         link = hold("served", "near", 0)
@@ -270,11 +354,13 @@ class BuddyControls(unittest.TestCase):
         link.received = 1
         lab._evidence(link.case, [link], counts(4, 4), counts(6, 6))
         for key, value in (("verified", 0), ("verified", 10), ("delivered", False), ("relayed", False),
-                           ("requested", False), ("received", 0), ("failure", "eof")):
+                           ("requested", False), ("failure", "eof")):
             with patch.object(link, key, value), self.assertRaises(ValueError):
                 lab._evidence(link.case, [link], counts(4, 4), counts(6, 6))
         with self.assertRaises(ValueError):
             lab._evidence(link.case, [link], counts(4), counts(6, 6))
+        link.received = 0
+        self.assertTrue(lab._evidence(link.case, [link], counts(4, 4), counts(6, 6))["objectiveFailures"])
 
 
 class CallbackAndBlock(unittest.TestCase):

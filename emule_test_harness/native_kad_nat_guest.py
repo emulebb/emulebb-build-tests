@@ -84,7 +84,16 @@ def observe_keepalive(rust_repo: Path) -> Path:
             or require_clean_git_source(ROOT, label="Harness") != before):
         raise RuntimeError("Keepalive report did not match the selected Harness and isolated guest")
     print(output, flush=True)
+    _require_keepalive_objectives(result["measurements"])
     return output
+
+
+def _require_keepalive_objectives(measured: dict) -> None:
+    """Retain the full comparison even when the proposed policy loses a healthy link."""
+    if (not isinstance(measured, dict) or measured.get("schema") != "emulebb.buddy-keepalive/2"
+            or measured.get("transportObjectives") != "met" or measured.get("objectiveFailures") != []
+            or not measured.get("cases") or any(case.get("objectiveFailures") != [] for case in measured["cases"])):
+        raise RuntimeError("Buddy keepalive comparison did not meet its transport objectives. See the report.")
 
 
 def _linux_reader(resolve, workspace_root: Path, revision: str, case: str):

@@ -36,13 +36,16 @@ PING_SECONDS = 600
 RECEIVE_SECONDS = 1500
 CALLBACK_SECONDS = 690
 TIMEOUT_SECONDS = 1800
-# The first comparison (15 s x 5) disconnected both ends during a
-# recoverable three-minute outage. Preserve the 45 s and 180 s cases and
-# also compare loss beyond this second retry budget in the same run.
+# Previous 5 x 15 and 8 x 30 trials lost recoverable connections. Preserve
+# their 220 s phase and compare loss before and after the first 120 s probe.
 RETRY_SECONDS = 30
-RETRIES = 8
+RETRIES = 15
 OUTAGE_START = 220
-OUTAGES = {"transient": 45, "extended": 180, "prolonged": 330}
+OUTAGES = {"transient": 45, "extended": 180, "prolonged": 330, "beyond-budget": 555}
+PHASES = (30, 150, OUTAGE_START)
+# Windows aliases these to WSA* names in errno.errorcode. Use one vocabulary
+# for both the native unit tests and the controlled Linux observation.
+SOCKET_ERRORS = {errno.ETIMEDOUT: "ETIMEDOUT", errno.ECONNRESET: "ECONNRESET", errno.EPIPE: "EPIPE"}
 REQUESTER = "192.0.2.91"
 PAYLOAD = transfer.PAYLOAD[:BLOCK]
 IDLES = (0, 120, 240)
@@ -58,6 +61,7 @@ class Case:
     idle: int
     scenario: str
     port: int
+    outage_start: int | None = None
 
     @property
     def expiry(self):
@@ -70,8 +74,19 @@ class Case:
 
 def _cases(role: str) -> list[Case]:
     base = {"acquired": 24000, "served": 25000}[role]
-    return [Case(role, idle, name, base + i * len(SCENARIOS) + j)
-            for i, idle in enumerate(IDLES) for j, name in enumerate(SCENARIOS)]
+    cases = []
+    for idle in IDLES:
+        for name in SCENARIOS:
+            starts = (OUTAGE_START,) if name in OUTAGES else (None,)
+            if name == "beyond-budget":
+                # End before the first application write. The 240 s historical
+                # comparator would miss part of the retry window in this phase.
+                starts = () if idle == 240 else (PHASES[0],)
+            elif idle != 240 and name in ("extended", "prolonged"):
+                starts = PHASES
+            for start in starts:
+                cases.append(Case(role, idle, name, base + len(cases), start))
+    return cases
 
 
 def _join_client(namespace: nat.Namespace) -> None:
@@ -90,7 +105,7 @@ def _join_client(namespace: nat.Namespace) -> None:
         raise RuntimeError("The LowID worker did not enter the private client namespace")
 
 
-def _configure(modern, legacy, idle: int) -> None:
+def _configure(modern, legacy, idle: int) -> dict:
     """Apply the treatment after both identities commit, leaving the other end alone."""
     if idle not in IDLES or any(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) for s in (legacy, modern)):
         raise ValueError("Expected an untreated Buddy socket pair and a known idle interval")
@@ -99,10 +114,14 @@ def _configure(modern, legacy, idle: int) -> None:
         for option, value in options:
             modern.setsockopt(socket.IPPROTO_TCP, option, value)
         modern.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        if (any(modern.getsockopt(socket.IPPROTO_TCP, k) != v for k, v in options)
+        effective = tuple(modern.getsockopt(socket.IPPROTO_TCP, key) for key, _ in options)
+        if (effective != (idle, RETRY_SECONDS, RETRIES)
                 or modern.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 1
                 or legacy.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)):
             raise RuntimeError("The kernel did not apply the requested per-socket treatment")
+        return {"enabled": True, "idleSeconds": effective[0], "retrySeconds": effective[1],
+                "retryCount": effective[2]}
+    return {"enabled": False}
 
 
 def _timeouts(connection, cases) -> bool:
@@ -216,6 +235,7 @@ class Link:
     passive_closed: bool = False
     private_port: int = 0
     translated_port: int = 0
+    effective: dict | None = None
 
     @property
     def modern(self):
@@ -350,9 +370,9 @@ def _read(link, stream, requester, elapsed):
             frame = wire._recv_frame(stream)
             reason = None
     except OSError as error:
-        if error.errno not in (errno.ETIMEDOUT, errno.ECONNRESET, errno.EPIPE):
+        if error.errno not in SOCKET_ERRORS:
             raise
-        reason = errno.errorcode[error.errno]
+        reason = SOCKET_ERRORS[error.errno]
     if reason:
         if stream is link.modern:
             link.failure, link.detected = reason, elapsed
@@ -416,7 +436,7 @@ def _expire(links, elapsed):
         link.close()
 
 
-def _evidence(case, members, idle, total):
+def _evidence(case, members, idle, total, loss_bounds=None):
     """Separate observed traffic, original callback, verified payload and modeled lease."""
     if len(members) != case.slots or not all(link.requested for link in members):
         raise ValueError("Missing a committed slot or third-party request")
@@ -430,14 +450,16 @@ def _evidence(case, members, idle, total):
         raise ValueError("The selected end produced no idle probe traffic")
     if case.idle and case.scenario in ("control", "above", "stalled") and min(quiet) < case.slots:
         raise ValueError("Missing bidirectional traffic during the keepalive window")
-    if case.idle and case.scenario in (*OUTAGES, "vanished") and not idle["lost"]["packets"]:
-        raise ValueError("No probe encountered the scheduled loss")
+    losses = case.scenario in (*OUTAGES, "vanished")
+    if losses != (loss_bounds is not None):
+        raise ValueError("Missing or unexpected fault window")
     expired = case.scenario == "ignore-acks" or (
         case.expiry is not None and case.expiry < PING_SECONDS and (not case.idle or case.idle > case.expiry)
     )
-    if (expired or (case.expiry and any(m.failure for m in members))) and not total["stale"]["packets"]:
+    if expired and not total["stale"]["packets"]:
         raise ValueError("No rejection on the expired flow")
     results = []
+    failures = []
     for link in members:
         if (link.delivered != bool(link.verified) or link.verified not in (0, len(PAYLOAD))
                 or (link.delivered and (not link.relayed or link.failure))
@@ -449,15 +471,25 @@ def _evidence(case, members, idle, total):
             raise ValueError("A rejected original mapping was reused")
         if case.scenario == "stalled" and (link.failure != "receive-deadline" or link.last_received):
             raise ValueError("A kernel ACK changed the application lease")
-        if case.scenario in ("control", "above") and (not link.verified or link.received != 1):
-            raise ValueError("No heartbeat and verified block on a positive control")
-        if case.scenario in OUTAGES and not case.idle and not link.verified:
-            raise ValueError("The untreated link did not recover before its first ping")
-        if case.scenario == "vanished" and case.idle and link.detected >= PING_SECONDS:
-            raise ValueError("No kernel failure before the first application frame")
-        start = OUTAGE_START if case.scenario in OUTAGES else 0 if case.scenario == "vanished" else None
-        latency = link.detected - start if start is not None and link.detected is not None else None
-        if latency is not None and latency < 0:
+        # A measured disconnect is a result, even when it disqualifies the
+        # candidate. Keep the full comparison and any later socket error.
+        expect_return = not expired and case.scenario not in ("vanished", "stalled") and (
+            not case.idle or case.scenario != "beyond-budget"
+        )
+        reasons = []
+        if expect_return and (not link.verified or link.received != 1):
+            reasons.append("missing-original-heartbeat-or-verified-block")
+        if case.idle and losses and not idle["lost"]["packets"]:
+            reasons.append("no-observed-probe-loss")
+        socket_error = link.failure in SOCKET_ERRORS.values()
+        if case.scenario == "vanished" and case.idle == 120 and not socket_error:
+            reasons.append("no-socket-error-before-receive-deadline")
+        if reasons:
+            failures.append({"relayPort": case.port, "slot": link.peer.serial, "reasons": reasons})
+        # nft installs each timed set atomically within the recorded bounds.
+        # Use the end of the command for a lower bound on loss latency.
+        latency = link.detected - loss_bounds[1] if losses and link.detected is not None else None
+        if latency is not None and link.detected < loss_bounds[0]:
             raise ValueError("Socket loss preceded its controlled fault")
         results.append({
             "slot": link.peer.serial, "privatePort": link.private_port, "translatedPort": link.translated_port,
@@ -465,13 +497,19 @@ def _evidence(case, members, idle, total):
             "callbackRequested": link.requested, "relayWritten": link.relayed, "originalCallback": link.delivered,
             "originalCallbackAtSeconds": link.callback_at, "originalVerifiedBytes": link.verified,
             "failure": link.failure, "detectedAtSeconds": link.detected,
-            "failureSecondsAfterLoss": latency,
+            "effectiveKeepalive": link.effective,
+            "socketErrorObservedAtSeconds": link.detected if socket_error else None,
+            "failureSecondsAfterLoss": max(0, latency) if latency is not None else None,
+            "failureSecondsAfterLossUpper": link.detected - loss_bounds[0] if latency is not None else None,
             "secondsAfterNominalExpiry": link.detected - case.expiry if expired else None,
-            "prematureDisconnect": bool(link.failure and case.scenario in OUTAGES),
+            "prematureDisconnect": bool(link.failure and case.scenario in OUTAGES and expect_return),
         })
     return {
         "role": case.role, "idleSeconds": case.idle, "scenario": case.scenario, "expirySeconds": case.expiry,
         "relayPort": case.port,
+        "scheduledLossAtSeconds": case.outage_start if case.scenario != "vanished" else 0,
+        "lossStartBoundsSeconds": loss_bounds, "lossDurationSeconds": OUTAGES.get(case.scenario),
+        "objectiveFailures": failures,
         "slots": results, "idleTraffic": idle, "throughCallbackTraffic": total,
     }
 
@@ -481,12 +519,27 @@ def _replacement(owned, connection, old, requester):
     case = replace(old.case, port=old.case.port + 100)
     fresh, = _enroll(owned, connection, old.worker, case, replacement=old.peer)
     other = fresh.high if fresh.modern is fresh.low else fresh.low
-    _configure(fresh.modern, other, case.idle)
+    effective = _configure(fresh.modern, other, case.idle)
     requester.request(fresh)
     requester.receive(fresh, wire._recv_frame(fresh.low).raw)
     fresh.close()
     return {"role": case.role, "idleSeconds": case.idle, "slot": old.peer.serial,
-            "newRelayPort": case.port, "verifiedBytes": fresh.verified}
+            "newRelayPort": case.port, "verifiedBytes": fresh.verified, "effectiveKeepalive": effective}
+
+
+def _schedule_losses(groups, links, requester, start, bounds):
+    """Pause matched ports together per translator without delaying readiness reads between phases."""
+    for phase in PHASES:
+        _wait(links, requester, start, phase)
+        for connection, cases in groups:
+            selected = [case for case in cases if case.outage_start == phase]
+            durations = ", ".join(f"{c.port} timeout {OUTAGES[c.scenario]}s" for c in selected)
+            before = time.monotonic() - start
+            connection.router.run("nft", "--file", "-", source=f"add element ip buddy paused {{ {durations} }}\n")
+            after = time.monotonic() - start
+            if before < phase or after > phase + 5:
+                raise TimeoutError(f"Missed the {phase} s loss phase")
+            bounds.update({c.port: (before, after) for c in selected})
 
 
 def _measure(owned, endpoints):
@@ -508,17 +561,20 @@ def _measure(owned, endpoints):
 
     # Let delayed ACKs from the final HELLO finish before starting idle counters.
     time.sleep(0.5)
+    loss_bounds = {}
     for connection, cases in groups:
+        before = time.monotonic()
         connection.router.run("nft", "--file", "-", source=_rules(connection.peer, cases, modes[cases[0].role]))
+        after = time.monotonic()
+        loss_bounds.update({c.port: (before, after) for c in cases if c.scenario == "vanished"})
     start = time.monotonic()
+    loss_bounds = {port: (lo - start, hi - start) for port, (lo, hi) in loss_bounds.items()}
     if start - began > 15:
         raise TimeoutError("Associations were too far apart to compare their established expiry")
     for link in links:
-        _configure(link.modern, link.high if link.modern is link.low else link.low, link.case.idle)
-    _wait(links, requester, start, OUTAGE_START)
-    for connection, cases in groups:
-        durations = ", ".join(f"{c.port} timeout {OUTAGES[c.scenario]}s" for c in cases if c.scenario in OUTAGES)
-        connection.router.run("nft", "--file", "-", source=f"add element ip buddy paused {{ {durations} }}\n")
+        other = link.high if link.modern is link.low else link.low
+        link.effective = _configure(link.modern, other, link.case.idle)
+    _schedule_losses(groups, links, requester, start, loss_bounds)
 
     _wait(links, requester, start, PING_SECONDS - 10)
     idle = snapshot()
@@ -536,17 +592,21 @@ def _measure(owned, endpoints):
     _ping(links)
     _wait(links, requester, start, RECEIVE_SECONDS)
     _expire(links, time.monotonic() - start)
-    cases = [_evidence(case, [s for s in links if s.case == case], idle[case.port], total[case.port])
+    cases = [_evidence(case, [s for s in links if s.case == case], idle[case.port], total[case.port],
+                       loss_bounds.get(case.port))
              for _, group in groups for case in group]
+    failures = [failure for case in cases for failure in case["objectiveFailures"]]
     replacements = [_replacement(owned, connection, link, requester)
                     for connection, group in groups for link in links
                     if link.case in group and link.case.scenario == "vanished"]
     return {
-        "schema": "emulebb.buddy-keepalive/1", "platform": sys.platform, "kernel": os.uname().release,
+        "schema": "emulebb.buddy-keepalive/2", "platform": sys.platform, "kernel": os.uname().release,
         "participants": "scripted IPv4 peers", "productDefaultChanged": False, "setupSeconds": start - began,
+        "transportObjectives": "failed" if failures else "met", "objectiveFailures": failures,
+        "daemonReacquisitionMeasured": False, "wakeupsMeasured": False,
         "nativeConntrackTimeout": modes, "ignoreAcksControl": "fixed forwarding lease",
         "idleWindowSeconds": PING_SECONDS - 10, "pingSeconds": PING_SECONDS, "receiveSeconds": RECEIVE_SECONDS,
-        "callbackAtSeconds": CALLBACK_SECONDS, "outageAtSeconds": OUTAGE_START, "outageDurations": OUTAGES,
+        "callbackAtSeconds": CALLBACK_SECONDS, "outagePhasesSeconds": PHASES, "outageDurations": OUTAGES,
         "retrySeconds": RETRY_SECONDS, "retryCount": RETRIES, "servedCapacity": CEILING,
         "cases": cases, "scriptedReplacements": replacements,
     }

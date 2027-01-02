@@ -17,6 +17,17 @@ ROLES = ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_ou
 AMULE_PIN = "b" * 40
 
 
+def test_failed_or_incomplete_keepalive_comparison_cannot_go_green():
+    measured = {"schema": "emulebb.buddy-keepalive/2", "transportObjectives": "met",
+                "objectiveFailures": [], "cases": [{"objectiveFailures": []}]}
+    guest._require_keepalive_objectives(measured)
+    for change in ({"schema": "emulebb.buddy-keepalive/1"}, {"transportObjectives": "failed"},
+                   {"objectiveFailures": [{"slot": 3}]}, {"cases": []}, {"cases": [{}]},
+                   {"cases": [{"objectiveFailures": [{"slot": 1}]}]}):
+        with pytest.raises(RuntimeError, match="transport objectives"):
+            guest._require_keepalive_objectives(measured | change)
+
+
 @pytest.mark.parametrize("option,handler", [
     ("--buddy-keepalive", "observe_keepalive"),
     ("--port-restart", "observe_port_restart"),
