@@ -41,6 +41,7 @@ LIMITS = {
 }
 LISTENER = "emulebb_ed2k::ed2k_tcp::listener"
 LOOPBACK = "127.0.0.1"
+SOURCE_CACHE_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -160,10 +161,10 @@ def _probe_lines(path: Path, offset: int) -> list[str]:
         raise RuntimeError("Unexpected upstream log volume for one isolated login")
     lines = re.sub(r"\x1b\[[0-9;]*m", "", chunk.decode("utf-8", "replace")).splitlines()
     return [line for line in lines if any(text in line for text in
-            ("probe_identity:", "hairpin:", "client logged in"))]
+            ("probe_identity:", "hairpin:", "client logged in", "firewall recheck:"))]
 
 
-def _verify_probe(route: Route, trial: dict, obfuscated: bool) -> None:
+def _verify_probe(route: Route, trial: dict, obfuscated: bool, *, advertised_port: int | None = None) -> None:
     """Join this login's private endpoint, identity handshake and actual ID verdict."""
     lines = trial["serverEvents"]
     attempts = trial["attempts"]
@@ -178,7 +179,8 @@ def _verify_probe(route: Route, trial: dict, obfuscated: bool) -> None:
     if (high and assigned != expected) or (not high and not 0 < assigned < wire.LOW_ID_CEILING):
         raise RuntimeError("Wrong numeric ID for the upstream assignment")
     probes = [line for line in lines if "probe_identity:" in line]
-    if not probes or any(f"addr={route.destination}" not in line for line in probes):
+    destination = f"addr={route.forward}:{advertised_port or route.tcp}"
+    if not probes or any(destination not in line.split() for line in probes):
         raise RuntimeError("Missing or misdirected upstream identity probe")
     connected = [line for line in probes if "probe_identity: connected" in line]
     if len(connected) != len(attempts) or any(
@@ -328,7 +330,8 @@ def _admission_daemon(*, directory, rust_repo, runtime, route, used, udp, obfusc
                 raise RuntimeError(f"The daemon did not apply the admission fixture setting {path}")
         share = directory / "share"
         share.mkdir()
-        seed = b"admission promoted peer" if nat else b"admission ordinary peer"
+        # Each mapped session needs its own source list and cold cache on the shared server.
+        seed = f"admission {directory.name}".encode() if nat else b"admission ordinary peer"
         payload = hashlib.shake_256(seed).digest(1024)
         (share / FILE_NAME).write_bytes(payload)
         digest = _md4_digest(payload).hex()
@@ -405,10 +408,14 @@ def execute_server_admission(rust_repo: Path, directory: Path, timeout: float, r
             rust_ed2k.build_server_config(
                 config, ed2k_port=port, admin_port=admin, listen_address=host,
                 advertised_address=alias, hairpin_lan_clients=True, protocol_obfuscation=True,
+                get_sources_cache_seconds=SOURCE_CACHE_SECONDS,
             )
             process = rust_ed2k.start_wsl_managed_executable(
                 exe, ["--config", rust_ed2k.wsl_path(config, distribution)], log, directory / "server.pid",
-                distribution=distribution, rust_log="info,ed2k_server::server::highid_probe=debug,ed2k_server::server::login=debug",
+                distribution=distribution, rust_log=(
+                    "info,ed2k_server::server::highid_probe=debug,ed2k_server::server::login=debug,"
+                    "ed2k_server::server::firewall_recheck=debug"
+                ),
             )
             resources.callback(rust_ed2k.stop_process, process)
             rust_ed2k.wait_for_admin_health(admin_base, process, timeout)
@@ -420,14 +427,20 @@ def execute_server_admission(rust_repo: Path, directory: Path, timeout: float, r
                 _run_mode(directory=directory / name, rust_repo=rust_repo, runtime=runtime,
                           route=route, sources=sources, used=used, control=control, server_log=log,
                           mode=mode, timeout=timeout)
-            from .server_admission_recheck import run_promotion
+            from .server_admission_recheck import run_promotion, run_rotation
 
-            report["promotion"] = {}
-            run_promotion(
-                directory=directory / "promotion", rust_repo=rust_repo, runtime=runtime, used=used,
-                route=Route(host, port, bridge, alias, free_lan_port_with_udp_offset(bridge, used)),
-                reader=sources[0], control=control, server_log=log, timeout=timeout, result=report["promotion"],
-            )
+            for case, run, options in (
+                ("promotion", run_promotion, {}),
+                ("highIdPortChanged", run_rotation, {"accept": True}),
+                ("highIdPortRefused", run_rotation, {"accept": False}),
+            ):
+                report[case] = {}
+                run(
+                    directory=directory / case, rust_repo=rust_repo, runtime=runtime, used=used,
+                    route=Route(host, port, bridge, alias, free_lan_port_with_udp_offset(bridge, used)),
+                    reader=sources[0], control=control, server_log=log, timeout=timeout, result=report[case],
+                    **options,
+                )
         return report
     except Exception as exc:
         raise StateCampaignFailure(exc, report) from exc

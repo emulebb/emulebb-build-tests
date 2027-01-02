@@ -124,6 +124,7 @@ testpaths = [
 ]
 "emule_test_harness/diagnostic_logs.py" = [
     "test_native_kad_promotion.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/direct_callback_probe.py" = [
     "test_direct_callback_diagnostic_evidence.py",
@@ -543,6 +544,7 @@ testpaths = [
     "test_native_kad_rendezvous.py",
     "test_native_peer_browse.py",
     "test_rust_ed2k_server.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/rust_local_ed2k.py" = [
     "test_android_apk_device.py",

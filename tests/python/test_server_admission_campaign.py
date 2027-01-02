@@ -59,7 +59,7 @@ def test_opt_in_does_not_fetch_or_run_scripted_server(monkeypatch, tmp_path):
     assert result["scope"] == "isolated-rust-server-admission"
 
 
-def test_promotion_follows_both_modes_on_one_verified_upstream_stage(monkeypatch, tmp_path):
+def test_rechecks_follow_both_modes_on_one_verified_upstream_stage(monkeypatch, tmp_path):
     calls = []
     revision = "d" * 40
     exe = tmp_path / "stage" / "bin" / "server"
@@ -78,7 +78,11 @@ def test_promotion_follows_both_modes_on_one_verified_upstream_stage(monkeypatch
     aliases = [ROUTE.forward, "192.0.2.242", "192.0.2.243"]
     pool = SimpleNamespace(acquire=lambda count, probe_lan: aliases[:count])
     monkeypatch.setattr(campaign, "LanIpPool", lambda *args, **kwargs: nullcontext(pool))
-    monkeypatch.setattr(server, "build_server_config", lambda *args, **kwargs: None)
+    def config(*args, **kw):
+        assert kw["get_sources_cache_seconds"] == 120
+        assert kw["hairpin_lan_clients"] is True and kw["advertised_address"] == ROUTE.forward
+
+    monkeypatch.setattr(server, "build_server_config", config)
     monkeypatch.setattr(server, "wsl_path", lambda *_: "server.toml")
     monkeypatch.setattr(server, "start_wsl_managed_executable", lambda path, *args, **kw: calls.append(path))
     monkeypatch.setattr(server, "stop_process", lambda *_: calls.append("stop"))
@@ -87,18 +91,22 @@ def test_promotion_follows_both_modes_on_one_verified_upstream_stage(monkeypatch
     monkeypatch.setattr(campaign, "free_lan_port_with_udp_offset", lambda *_: ROUTE.tcp)
     monkeypatch.setattr(campaign, "_run_mode", lambda **kw: calls.append(kw["mode"]["obfuscation"]))
 
-    def promote(**kw):
+    def recheck(**kw):
         assert kw["route"] == ROUTE and kw["reader"] == aliases[1]
-        calls.append("promote")
+        calls.append((kw["directory"].name, kw.get("accept")))
         kw["result"]["verified"] = True
 
-    monkeypatch.setattr(promotion, "run_promotion", promote)
+    monkeypatch.setattr(promotion, "run_promotion", recheck)
+    monkeypatch.setattr(promotion, "run_rotation", recheck)
     with pytest.raises(entry.StateCampaignFailure, match="upstream tip"):
         campaign.execute_server_admission(tmp_path, tmp_path / "wrong", 30, "a" * 40)
     assert calls == []
     report = campaign.execute_server_admission(tmp_path, tmp_path / "run", 30, revision)
-    assert calls == [exe, False, True, "promote", "stop"]
-    assert report["promotion"]["verified"] and report["serverBuild"] == receipt
+    assert calls == [exe, False, True, ("promotion", None), ("highIdPortChanged", True),
+                     ("highIdPortRefused", False), "stop"]
+    assert report["serverBuild"] == receipt and report["catalogClaims"] == []
+    for case in ("promotion", "highIdPortChanged", "highIdPortRefused"):
+        assert report[case]["verified"]
 
 
 def test_plain_opening_and_answer_require_exact_advertised_identity():
@@ -172,6 +180,16 @@ def test_high_id_requires_matching_identity_evidence(prior, replacement):
     trial["serverEvents"] = [line.replace(prior, replacement) for line in trial["serverEvents"]]
     with pytest.raises(RuntimeError):
         campaign._verify_probe(ROUTE, trial, True)
+
+
+def test_initial_probe_of_a_translated_high_id_must_match_the_exact_grant():
+    trial = _trial("below-cap", True)
+    trial["serverEvents"] = [line.replace(ROUTE.destination, f"{ROUTE.forward}:51001")
+                             for line in trial["serverEvents"]]
+    campaign._verify_probe(ROUTE, trial, False, advertised_port=51001)
+    for port in (ROUTE.tcp, 5100, 51002):
+        with pytest.raises(RuntimeError, match="misdirected"):
+            campaign._verify_probe(ROUTE, trial, False, advertised_port=port)
 
 
 def test_transient_needs_the_original_probe_to_survive_one_real_slot_release():
