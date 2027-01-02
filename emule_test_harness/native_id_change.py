@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import socket
 import struct
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
@@ -36,6 +37,121 @@ SX_ROW = struct.Struct("<IH4sH16sB")
 BLOCK_START = 8192
 BLOCK_SIZE = 1024
 RETURN_SECONDS = 20
+
+STOCK_VERSION = 0x00012000
+AMULE_VERSION = 0x03060800
+
+
+def _reader_layout(hello: bytes, version: int) -> None:
+    """Qualify the HELLO shapes that the integrated sender will actually accept."""
+    count, = struct.unpack_from("<I", hello, 23)
+    tags = wire.decode_tag_sequence(hello[27:-6], count)
+    names = [name for name, _, _ in tags]
+    expected = [wire.CT_NAME, 0x11, wire.CT_EMULE_UDPPORTS]
+    if names[3:5] == [0xFC, 0xFD]:
+        expected += [0xFC, 0xFD]
+    if version == STOCK_VERSION:
+        expected += [0xFA, wire.CT_EMULE_MISCOPTIONS2, wire.CT_EMULE_VERSION]
+    elif version == AMULE_VERSION:
+        expected += [wire.CT_EMULE_VERSION, 0xFA, wire.CT_EMULE_MISCOPTIONS2, 0xEF, 0xAA, 0x55]
+    else:
+        raise ValueError(f"Unsupported native reader version {version:#x}")
+    if names != expected:
+        raise ValueError(f"Unrecognized native HELLO layout {names}")
+    for name, value, encoded in tags:
+        kind = wire.TAGTYPE_STRING if name in (wire.CT_NAME, 0x55) else wire.TAGTYPE_UINT32
+        if (encoded[0] & ~wire.TAG_SHORT_NAME != kind or (name == 0x11 and value != 0x3C)
+                or (name == 0x55 and value != "aMule GIT")):
+            raise ValueError(f"Unexpected native HELLO tag {name:#x}")
+
+
+def _reader_greeting(index: int, version: int, listener: int) -> bytes:
+    """Exercise identity and layout, with compression and optional transports disabled."""
+    options = ((0xFA, 0), (wire.CT_EMULE_MISCOPTIONS2, 0))
+    tags = ((0x11, 0x3C), (wire.CT_EMULE_UDPPORTS, 0))
+    if version == AMULE_VERSION:
+        tags += ((wire.CT_EMULE_VERSION, version),) + options + ((0xEF, 1), (0xAA, 0))
+        tail = _kad_text(0x55, b"aMule GIT")
+    else:
+        tags += options + ((wire.CT_EMULE_VERSION, version),)
+        tail = b""
+    identity = deterministic_user_hash(f"client-id-reader-{index}")
+    header = wire.peer_hello_payload(identity, 0x0100007F, listener, tags)
+    return (header[:23] + struct.pack("<I", len(tags) + 1 + bool(tail))
+            + _kad_text(wire.CT_NAME, b"reader") + header[27:-6] + tail + bytes(6))
+
+
+def _verify_sender_trace(trace: list[dict], *, expect_query: bool, expected: bytes | None) -> None:
+    """File replies are barriers. Count controls even when interleaved with other frames."""
+    frames = [(row["protocolMarker"], row["opcode"], bytes.fromhex(row["payloadHex"]))
+              for row in trace if row["direction"] == "recv" and row["opcode"] in (OP_PUBLICIP_REQ, OP_CHANGE_CLIENT_ID)]
+    wanted = [(wire.PROTO_EMULE, OP_PUBLICIP_REQ, b"")] if expect_query else []
+    if expected is not None:
+        wanted.append((wire.PROTO_EDONKEY, OP_CHANGE_CLIENT_ID, expected))
+    if frames != wanted:
+        raise ValueError("Unexpected, repeated or missing address check or client ID change")
+
+
+def observe_sender(
+    report: dict, *, tcp: int, low_id: int, public_ip: str, server: tuple[str, int],
+    user_hash: bytes, file_hash: str, content: bytes, promote: Callable[[], None], timeout: float,
+) -> None:
+    """Cross a selected login on four established loopback connections to the real Rust daemon."""
+    from .ed2k_file_observer import Ed2kFilePeerObserver
+    from .native_server_login import verify_callback_identity
+
+    if server[0] != "127.0.0.1" or len(content) != 1024 or _md4_digest(content).hex() != file_hash:
+        raise ValueError("Sender observation requires the private server and the shared 1 KiB fixture")
+    seen = IPv4Address(public_ip).packed
+    expected = seen + IPv4Address(server[0]).packed
+    different = bytes((*seen[:3], seen[-1] ^ 1))
+    roles = {"stock": STOCK_VERSION, "amule": AMULE_VERSION, "different": STOCK_VERSION, "unknown": STOCK_VERSION + 1}
+    with ExitStack() as stack:
+        sessions = {}
+        listeners = []
+        for index, (name, version) in enumerate(roles.items()):
+            listener = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+            listeners.append(listener)
+            hello = _reader_greeting(index, version, listener.getsockname()[1])
+            observer = sessions[name] = Ed2kFilePeerObserver("127.0.0.1", tcp, min(timeout, 12))
+            peer = stack.enter_context(observer.client)
+            record = report[name] = {"version": version, "frames": peer.transcript}
+            peer.send(wire.OP_HELLO, hello)
+            peer.receive_until({wire.OP_HELLOANSWER})
+            record["identity"] = verify_callback_identity(
+                peer.transcript, user_hash=user_hash, client_id=low_id, tcp_port=tcp, server=server,
+            )
+            if not observer.filename_available(file_hash):
+                raise ValueError("File unavailable before promotion")
+            _verify_sender_trace(peer.transcript, expect_query=False, expected=None)
+
+        active = sessions["stock"]
+        if not active.start_upload(file_hash) or active.request_range(file_hash, 0, 512) != content[:512]:
+            raise ValueError("First half of the upload failed before promotion")
+        report["stock"]["beforeBytes"] = 512
+        promote()
+        for name, observer in sessions.items():
+            peer = observer.client
+            wanted = expected if name in ("stock", "amule") else None
+            if name != "unknown":
+                query = peer.receive()
+                if query != wire.Ed2kFrame(wire.PROTO_EMULE, OP_PUBLICIP_REQ, b""):
+                    raise ValueError("Expected one address check after assignment")
+                peer.send(OP_PUBLICIP_ANSWER, different if name == "different" else seen, marker=wire.PROTO_EMULE)
+                if wanted is not None:
+                    update = peer.receive()
+                    if update != wire.Ed2kFrame(wire.PROTO_EDONKEY, OP_CHANGE_CLIENT_ID, wanted):
+                        raise ValueError("Sender changed the ID, server, order or framing")
+                    report[name]["notificationFrameHex"] = wire.encode_frame(update.opcode, update.payload).hex()
+            if name == "stock":
+                if active.request_range(file_hash, 512, 1024) != content[512:]:
+                    raise ValueError("Second half of the upload failed after promotion")
+                report[name].update(afterBytes=512, verifiedSha256=hashlib.sha256(content).hexdigest())
+            elif not observer.file_status_available(file_hash):
+                raise ValueError("File unavailable after promotion")
+            _verify_sender_trace(peer.transcript, expect_query=name != "unknown", expected=wanted)
+        if select(listeners, [], [], 0)[0]:
+            raise ValueError("Promotion opened an additional connection")
 
 
 def _validate_addresses(host: str, aliases: list[str], server: tuple[str, int]) -> None:
@@ -72,6 +188,7 @@ class _Reader:
         if ((identity, port, hello[-6:]) != (self.user_hash, self.port, self.server)
                 or hello[17:21] != IPv4Address(self.host).packed):
             raise ValueError("Native peer differs from the selected HighID uploader or server")
+        _reader_layout(hello, version)
         return version
 
     def open_file(self, peer: wire.Ed2kWireClient, greeting: bytes) -> int:

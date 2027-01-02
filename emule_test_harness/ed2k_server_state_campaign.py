@@ -738,7 +738,36 @@ def execute_firewall_recheck(rust_repo: Path, directory: Path, timeout: float) -
             gateway.replace_assignment(EXTERNAL_ADDRESS, translations)
             witness.observe_firewall_frames(legacy, time.monotonic() + timeout, unsupported, expect_eof=True)
             unsupported["grant"] = wait_for("restored TCP grant", timeout, lambda: grant(tcp))
-            login(server, tcp, 0, 75, prior_id=74)
+            prior, promotion = login(server, tcp, 0, 75, prior_id=74)
+            from .native_id_change import observe_sender
+
+            def reconnect():
+                # The listener is unchanged. Lose only the selected server
+                # stream and require a fresh login on that same endpoint.
+                prior.close()
+                stream, _ = server.accept()
+                resources.enter_context(stream)
+                deadline = time.monotonic() + timeout
+                fresh = witness.firewall_login(stream, deadline, user_hash=user_hash, port=tcp)
+                report["sessions"].append(fresh)
+                if fresh["priorId"] != 75:
+                    raise RuntimeError("The replacement login did not retain the verified prior ID")
+                fresh["highAssignment"] = witness.firewall_assignment(
+                    stream, client_id=high_id, flags=0, public_ip=EXTERNAL_ADDRESS,
+                )
+                fresh["afterAssignment"] = _firewall_barrier(
+                    stream, status, users=103, high=True, pending=False, timeout=timeout,
+                )
+                witness.observe_firewall_frames(stream, time.monotonic() + timeout, fresh)
+                require_quiet_server(server)
+
+            promotion["establishedReaders"] = {}
+            observe_sender(
+                promotion["establishedReaders"], tcp=tcp, low_id=75, public_ip=EXTERNAL_ADDRESS,
+                server=server.getsockname(), user_hash=user_hash, file_hash=digest, content=payload,
+                promote=reconnect, timeout=timeout,
+            )
+            require_quiet_server(server)
             rest.request_json(base, "POST", "/api/v1/app/shutdown", key, {"confirmShutdown": True})
             if process.wait(timeout=timeout) != 0:
                 raise RuntimeError("Unsuccessful daemon exit after firewall recheck")

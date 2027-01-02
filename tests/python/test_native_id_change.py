@@ -81,7 +81,8 @@ def trial(monkeypatch, tmp_path):
     fixture.write_bytes(CONTENTS)
 
     def run(receipt, *, notify=True, fault=None, version=0x00012000):
-        header = wire.peer_hello_payload(NATIVE, 0xF16433C6, 4662, ((0xFB, version),))[:-6] + TRAILER
+        sample = change._reader_greeting(2, version, 4662)
+        header = b"\x10" + NATIVE + socket.inet_aton(HOST) + sample[21:-6] + TRAILER
         startup = (wire.encode_frame(0x4C, header[1:]) + wire.encode_frame(0x59, DIGEST + b"\x01\x00X")
                    + wire.encode_frame(0x50, DIGEST + bytes(2)))
         address = _extended(0x98, HIGH[::-1] if fault == "observed_ip" else HIGH)
@@ -195,3 +196,38 @@ def test_sx_reply_must_include_only_the_exact_listener_server_and_two_holders(in
 def test_reserved_addresses_are_checked_before_any_connection(host, aliases, server):
     with pytest.raises(ValueError):
         change._validate_addresses(host, aliases, server)
+
+@pytest.mark.parametrize("version", [change.STOCK_VERSION, change.AMULE_VERSION])
+def test_native_hello_must_match_the_observed_reader_layout(version):
+    sample = change._reader_greeting(2, version, 5109)
+    reader = change._Reader(HOST, 5109, NATIVE, TRAILER, DIGEST)
+    valid = b"\x10" + NATIVE + socket.inet_aton(HOST) + sample[21:-6] + TRAILER
+    assert reader.check_greeting(valid) == version
+    with pytest.raises(ValueError, match="layout"):
+        reader.check_greeting(wire.peer_hello_payload(NATIVE, 0xF16433C6, 5109, ((0xFB, version),))[:-6] + TRAILER)
+    with pytest.raises(ValueError, match="tag"):
+        reader.check_greeting(valid.replace(b"\x03\x01\x00\x11\x3c", b"\x03\x01\x00\x11\x3d"))
+    with pytest.raises(ValueError, match="version"):
+        reader.check_greeting(valid.replace(struct.pack("<I", version), struct.pack("<I", version + 1)))
+    if version == change.AMULE_VERSION:
+        with pytest.raises(ValueError, match="tag"):
+            reader.check_greeting(valid.replace(b"aMule GIT", b"aMule Dev"))
+
+
+def test_only_the_matching_stream_has_one_address_check_and_one_exact_change():
+    query = wire.Ed2kFrame(0xC5, 0x97, b"").evidence("recv")
+    expected = HIGH + TRAILER[:4]
+    update = wire.Ed2kFrame(0xE3, 0x4D, expected).evidence("recv")
+    barrier = wire.Ed2kFrame(0xE3, 0x50, DIGEST + bytes(2)).evidence("recv")
+    change._verify_sender_trace([query, update, barrier], expect_query=True, expected=expected)
+    change._verify_sender_trace([query, barrier], expect_query=True, expected=None)
+    change._verify_sender_trace([barrier], expect_query=False, expected=None)
+    for trace in ([update], [query, barrier], [update, query], [query, update, barrier, update],
+                  [query, query, update], [query, dict(update, protocolMarker=0xC5)],
+                  [query, dict(update, payloadHex=expected[::-1].hex())], [query, dict(update, direction="send")]):
+        with pytest.raises(ValueError, match="address check"):
+            change._verify_sender_trace(trace, expect_query=True, expected=expected)
+    with pytest.raises(ValueError, match="address check"):
+        change._verify_sender_trace([query, update], expect_query=True, expected=None)
+    with pytest.raises(ValueError, match="address check"):
+        change._verify_sender_trace([query], expect_query=False, expected=None)

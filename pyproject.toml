@@ -130,6 +130,7 @@ testpaths = [
 "emule_test_harness/ed2k_file_observer.py" = [
     "test_deterministic_two_client_transfer.py",
     "test_duplicate_block_evidence.py",
+    "test_ed2k_server_state_campaign.py",
     "test_gluetun_kad_index.py",
     "test_native_direct_callback.py",
     "test_native_id_change.py",
@@ -151,6 +152,7 @@ testpaths = [
     "test_rust_ed2k_server.py",
 ]
 "emule_test_harness/ed2k_server_state_campaign.py" = [
+    "test_native_id_change.py",
     "test_server_admission_campaign.py",
 ]
 "emule_test_harness/ed2k_wire.py" = [
@@ -291,6 +293,7 @@ testpaths = [
 ]
 "emule_test_harness/native_id_change.py" = [
     "test_deterministic_two_client_transfer.py",
+    "test_ed2k_server_state_campaign.py",
 ]
 "emule_test_harness/native_kad_admission.py" = [
     "test_local_kad_mixed_client_swarm.py",
@@ -389,6 +392,7 @@ testpaths = [
     "test_deterministic_two_client_transfer.py",
     "test_ed2k_server_state_campaign.py",
     "test_nat_lease_campaign.py",
+    "test_native_id_change.py",
     "test_native_kad_promotion.py",
     "test_native_kad_serving.py",
     "test_server_admission_campaign.py",
