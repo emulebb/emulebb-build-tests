@@ -4,10 +4,11 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection
+from types import SimpleNamespace
 
 import pytest
 
-from emule_test_harness import ed2k_wire, nat_lease_campaign
+from emule_test_harness import ed2k_wire, external_port_lease, nat_lease_campaign
 from emule_test_harness.external_port_lease import GluetunControl, observed_external_port, write_assignment
 from emule_test_harness.nat_lease_campaign import (
     EXTERNAL_ADDRESS, GATEWAY, LOOPBACK, accept_server_login, check_publication, lease_ports,
@@ -145,10 +146,32 @@ def test_control_assignment_rejects_a_leaked_fixture_key(tmp_path):
         assert key not in str(caught.value)
 
 
+def test_owner_waits_past_the_route_sample_millisecond(tmp_path, monkeypatch):
+    ticks = iter((60_000_000, 60_999_999, 59_000_000, 63_000_000))
+    sleeps = []
+    monkeypatch.setattr(external_port_lease, "time", SimpleNamespace(time_ns=ticks.__next__, sleep=sleeps.append))
+    grant = write_assignment(tmp_path, 40120, validity_ms=15_000)
+    assert sleeps == [0.001] * 3
+    assert grant == {"port": 40120, "issuedAtUnixMs": 63, "expiresAtUnixMs": 15_063}
+    assert json.loads((tmp_path / "lease.json").read_text(encoding="ascii")) == grant
+
+
+def test_stalled_owner_clock_preserves_the_installed_file(tmp_path, monkeypatch):
+    installed = tmp_path / "lease.json"
+    installed.write_bytes(b"previous lease")
+    ticks = iter([60_000_000] * 33)
+    monkeypatch.setattr(external_port_lease, "time", SimpleNamespace(time_ns=ticks.__next__, sleep=lambda _: None))
+    with pytest.raises(TimeoutError, match="lease clock did not advance"):
+        write_assignment(tmp_path, 40121)
+    assert installed.read_bytes() == b"previous lease"
+    assert not (tmp_path / "owner.tmp").exists()
+
+
 def test_external_owner_replaces_a_bounded_lease_in_the_mounted_directory(tmp_path):
     previous = write_assignment(tmp_path, 40120)
     new = write_assignment(tmp_path, 40121, validity_ms=15_000)
     assert new["port"] != previous["port"]
+    assert new["issuedAtUnixMs"] > previous["issuedAtUnixMs"]
     assert new["expiresAtUnixMs"] == new["issuedAtUnixMs"] + 15_000
     assert json.loads((tmp_path / "lease.json").read_text(encoding="ascii")) == new
     assert not (tmp_path / "owner.tmp").exists()

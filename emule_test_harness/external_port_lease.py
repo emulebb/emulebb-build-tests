@@ -87,9 +87,21 @@ class GluetunControl:
             return self._polls
 
 
+def _fresh_issue_ms() -> int:
+    # A route refresh retires grants through the entire sample millisecond.
+    # Wait for the owner's clock instead of inventing a future issue time.
+    cutoff = time.time_ns() // 1_000_000
+    for _ in range(32):
+        time.sleep(0.001)
+        now = time.time_ns() // 1_000_000
+        if now > cutoff:
+            return now
+    raise TimeoutError("Forwarded lease clock did not advance")
+
+
 def write_assignment(directory: Path, port: int, *, validity_ms: int = 120_000, readable_in_container: bool = False) -> dict:
     """Simulate one atomic update by the external owner."""
-    now = time.time_ns() // 1_000_000
+    now = _fresh_issue_ms()
     lease = {"port": port, "issuedAtUnixMs": now, "expiresAtUnixMs": now + validity_ms}
     temporary = directory / "owner.tmp"
     temporary.write_text(json.dumps(lease), encoding="ascii")
