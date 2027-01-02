@@ -168,6 +168,12 @@ target = {json.dumps(str(media))}
     with closing(module.audit.open_profile_snapshot(destination)) as db:
         schema, = db.execute("SELECT schema_version FROM metadata_schema").fetchone()
         assert schema == rust_metadata.UPGRADE_FIXTURE_SCHEMA
+        assert not db.execute("SELECT 1 FROM nat_port_hints LIMIT 1").fetchone()
+        assert not db.execute(
+            "SELECT 1 FROM download_job_sources WHERE verified_direct_at_s IS NOT NULL LIMIT 1"
+        ).fetchone()
+        indexes = {row[1] for row in db.execute("PRAGMA index_list(download_job_sources)")}
+        assert "download_job_sources_verified_direct_idx" in indexes
         assert db.execute(f"SELECT {buddy_fields} FROM kad_buddy_candidates").fetchall() == expected_hints
         assert db.execute("SELECT stable_schema, nightly_backup_id FROM profile_compatibility").fetchone() == (
             schema, None,

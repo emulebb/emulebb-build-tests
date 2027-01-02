@@ -34,13 +34,13 @@ _FULL_SETTINGS_SCHEMA = ("emulebb.metadata", 122)
 
 # Both the offline importer and Android debug smoke use freshly initialized,
 # disposable profiles. Review these reverse steps with every schema change.
-UPGRADE_FIXTURE_SCHEMA = 160
-UPGRADE_FIXTURE_SOURCES = (159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149)
+UPGRADE_FIXTURE_SCHEMA = 162
+UPGRADE_FIXTURE_SOURCES = (161, 160, 159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149)
 
 
 def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) -> None:
     """Recreate one earlier schema in a fresh, inactive test profile."""
-    if source_schema not in UPGRADE_FIXTURE_SOURCES:
+    if type(source_schema) is not int or source_schema not in UPGRADE_FIXTURE_SOURCES:
         raise ValueError("unsupported source schema in profile upgrade fixture")
     if database.in_transaction:
         raise RuntimeError("The fixture requires an idle, disposable profile")
@@ -55,6 +55,12 @@ def prepare_upgrade_fixture(database: sqlite3.Connection, source_schema: int) ->
                 "Refresh the upgrade fixture or align the Rust checkout. "
                 f"Harness requires schema {UPGRADE_FIXTURE_SCHEMA}, found {found}."
             )
+        if source_schema < 162:
+            database.execute("DROP TABLE nat_port_hints")
+        if source_schema < 161:
+            # Drop the index before its predicate column, and the column before kad_low_id.
+            database.execute("DROP INDEX download_job_sources_verified_direct_idx")
+            database.execute("ALTER TABLE download_job_sources DROP COLUMN verified_direct_at_s")
         # Remove only fields absent from the selected source declaration.
         # An explicit null elsewhere and the edit revision must survive.
         for version, key in (

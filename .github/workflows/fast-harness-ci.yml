@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-rust
-          ref: 1ef1b55b7b58584b1cf6973168c27354f261c535
+          ref: adf19ca50aa21b1a595fe0fbf9ecb4da1c066764
           path: repos/emulebb-rust
 
       - &setup-python
