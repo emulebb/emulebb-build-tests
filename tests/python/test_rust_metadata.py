@@ -16,7 +16,11 @@ def rust_repo() -> Path:
     return contract_repository(get_required_emule_workspace_root(), Path(__file__).resolve().parents[2], "emulebb-rust")
 
 
-@pytest.mark.parametrize("source", [149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159])
+def test_upgrade_fixture_covers_every_reconstructed_import_profile():
+    assert rust_metadata.UPGRADE_FIXTURE_SOURCES == tuple(range(rust_metadata.UPGRADE_FIXTURE_SCHEMA - 1, 148, -1))
+
+
+@pytest.mark.parametrize("source", rust_metadata.UPGRADE_FIXTURE_SOURCES)
 def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
     database = tmp_path / "metadata.db"
     rust_metadata.create_metadata_db(rust_repo(), database)
@@ -36,7 +40,8 @@ def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
             "json_type(overrides_json, '$.network.rememberKadBuddies'), "
             "json_type(overrides_json, '$.network.autoSeedDiscovery'), "
             "json_type(overrides_json, '$.network.autoConnect') FROM app_settings"
-        ).fetchone() == (None, "true" if source >= 159 else None, "false" if source >= 158 else None, "false")
+        ).fetchone() == ("true" if source >= 160 else None, "true" if source >= 159 else None,
+                         "false" if source >= 158 else None, "false")
         controls = conn.execute(
             "SELECT json_extract(overrides_json, '$.sharing.kadBuddyMaxSlots'), "
             "json_extract(overrides_json, '$.sharing.kadPublishMaxPacketsPerSecond'), "
@@ -53,12 +58,26 @@ def test_upgrade_fixture_tracks_selected_rust_schema(tmp_path, source):
         assert route.intersection(route_columns) == (route_columns if source >= 154 else set())
         sources = {row[1] for row in conn.execute("PRAGMA table_info(download_job_sources)")}
         assert ("kad_low_id" in sources) == (source >= 153)
+        assert ("verified_direct_at_s" in sources) == (source >= 161)
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(download_job_sources)")}
+        assert ("download_job_sources_verified_direct_idx" in indexes) == (source >= 161)
+        assert not conn.execute("PRAGMA table_info(nat_port_hints)").fetchall()
         if source == 149:
             assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='profile_compatibility'").fetchall()
         else:
             assert conn.execute("SELECT stable_schema FROM profile_compatibility").fetchone() == (source,)
-        with pytest.raises(RuntimeError, match="Refresh the upgrade fixture"):
+        with pytest.raises(
+            RuntimeError, match=f"requires schema {rust_metadata.UPGRADE_FIXTURE_SCHEMA}, found {source}"
+        ):
             rust_metadata.prepare_upgrade_fixture(conn, 149)
+
+
+@pytest.mark.parametrize("invalid", [148, 160.0, 161.0, 162])
+def test_upgrade_fixture_rejects_invalid_sources_before_writing(invalid):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        with pytest.raises(ValueError, match="unsupported source schema"):
+            rust_metadata.prepare_upgrade_fixture(conn, invalid)
+        assert not conn.in_transaction
 
 
 def test_upgrade_fixture_rolls_back_an_unexpected_schema_shape(tmp_path):
@@ -71,6 +90,10 @@ def test_upgrade_fixture_rolls_back_an_unexpected_schema_shape(tmp_path):
         assert conn.execute("SELECT schema_version FROM metadata_schema").fetchone() == (
             rust_metadata.UPGRADE_FIXTURE_SCHEMA,
         )
+        assert conn.execute("PRAGMA table_info(nat_port_hints)").fetchall()
+        assert "verified_direct_at_s" in {row[1] for row in conn.execute("PRAGMA table_info(download_job_sources)")}
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(download_job_sources)")}
+        assert "download_job_sources_verified_direct_idx" in indexes
         assert conn.execute("PRAGMA table_info(peer_browse_snapshot_metadata)").fetchall()
         assert conn.execute("PRAGMA table_info(kad_buddy_candidates)").fetchall()
         assert "source_route" in {row[1] for row in conn.execute("PRAGMA table_info(kad_outbound_publish_schedule)")}

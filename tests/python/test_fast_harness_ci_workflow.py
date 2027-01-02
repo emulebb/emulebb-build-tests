@@ -143,6 +143,7 @@ def test_fast_harness_ci_runs_rust_openapi_route_drift_check() -> None:
 def test_fast_harness_ci_pinned_api_and_upgrade_inputs(tmp_path: Path) -> None:
     """Exercise the exact checkouts used by hosted preflight before pushing."""
     from emule_test_harness import rust_metadata, rust_openapi_routes, rust_rest_conformance
+    from emule_test_harness.rust_openapi_responses import load_openapi_document
     from emule_test_harness.paths import get_required_emule_workspace_root
     from emule_test_harness.workspace_layout import contract_repository
 
@@ -187,6 +188,12 @@ def test_fast_harness_ci_pinned_api_and_upgrade_inputs(tmp_path: Path) -> None:
         "--settings-surface", str(rust / settings),
         "--openapi", str(tooling / api),
     ]) == 0, "Review the paired fast-harness-ci.yml Rust and Tooling pins"
+    # Matching route names do not catch a stale support-report disclosure.
+    def disclosure(contract: Path | None = None) -> str:
+        schemas = load_openapi_document(contract)["components"]["schemas"]
+        return schemas["SupportReport"]["properties"]["included"]["const"]
+
+    assert disclosure(tooling / api) == disclosure(), "Review the support-report fixture and both CI pins"
     # Route coverage alone cannot prove that every required body has a safe probe.
     smoke = rust_rest_conformance.load_rest_smoke_module(tooling / api)
     coverage = smoke.assert_contract_routes_match_openapi()

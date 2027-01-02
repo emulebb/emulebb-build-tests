@@ -366,7 +366,10 @@ def test_support_report_requires_bounded_closed_projection_and_omission_counts()
     report = {
         "schema": "emulebb.support-diagnostics/2", "capturedAt": 0,
         "build": {"version": "0.1.2", "channel": "development", "sourceRevision": "unknown"},
-        "included": "Bounded timestamp, severity, component, safe event category and OS error summaries only",
+        "included": (
+            "Build and capture details, log limits and counts, event times, severity, components, "
+            "categories and OS error summaries. Slow delivery timings and deferred cleanup counts may appear."
+        ),
         "excluded": ["credentials", "configuration", "paths", "peer identifiers", "content identifiers",
                      "free-form messages"],
         "limits": {"maxReadBytes": 262144, "maxSegments": 2, "maxRecords": 200},
@@ -379,7 +382,17 @@ def test_support_report_requires_bounded_closed_projection_and_omission_counts()
         validate_openapi_operation_response_payload("GET", path, 200, {"data": data, "meta": {"apiVersion": "v1"}})
 
     validate(report)
+    timing = {"dispatchMs": 4, "elapsedMs": 80}
+    delivery = dict(event, eventCode="delivery_io_slow", timing=timing)
+    cleanup = dict(event, eventCode="download_cleanup_capacity_deferred", deferredJobs=3)
+    validate({**report, "recentLogs": [delivery, cleanup]})
     for invalid in (
+        {"included": "Log summaries only"},
+        {"recentLogs": [dict(delivery, timing={"elapsedMs": 80})]},
+        {"recentLogs": [dict(delivery, timing=dict(timing, dispatchMs=-1))]},
+        {"recentLogs": [dict(delivery, timing=dict(timing, path="/private"))]},
+        {"recentLogs": [dict(cleanup, deferredJobs=-1)]},
+        {"recentLogs": [dict(cleanup, deferredJobs=True)]},
         {"apiKey": "private"},
         {"snapshot": {"truncated": False}},
         {"recentLogs": [dict(event, message="private")]},
