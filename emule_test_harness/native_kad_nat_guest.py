@@ -1,4 +1,4 @@
-"""Run the native Buddy and peer browse fixtures in a closed WSL network namespace."""
+"""Run the Buddy, port restart and peer browse fixtures in a closed WSL network namespace."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ BROWSE = "peer-browse"
 BROWSE_RECEIPT = "browse-observations.json"
 KEEPALIVE = "buddy-keepalive"
 KEEPALIVE_RECEIPT = "keepalive-observations.json"
+PORT_RESTART = "port-restart"
+PORT_RECEIPT = "port-restart-observations.json"
 
 
 def _sha256(path: Path) -> str:
@@ -83,6 +85,57 @@ def observe_keepalive(rust_repo: Path) -> Path:
         raise RuntimeError("Keepalive report did not match the selected Harness and isolated guest")
     print(output, flush=True)
     return output
+
+
+def observe_port_restart(rust_repo: Path) -> Path:
+    """Check cached endpoints after real client restarts behind an isolated IGD."""
+    from uuid import uuid4
+
+    from . import native_kad_network, rust_client, rust_ed2k
+    from .build_provenance import require_clean_git_source
+    from .paths import get_workspace_output_root
+    from .workspace_layout import resolve_rust_openapi_contract
+
+    if os.name != "nt" or rust_repo.resolve() != ROOT.parent / "emulebb-rust":
+        raise ValueError("Port restart requires the registered Rust companion and WSL guest")
+    before = require_clean_git_source(ROOT, label="Harness")
+    rust = require_clean_git_source(rust_repo, label="Rust")
+    root = get_workspace_output_root()
+    runtime = rust_client.verified_runtime_stage(rust_repo, root, diagnostics=True, target=TARGET_TRIPLE)
+    if runtime["source"]["revision"] != rust.revision:
+        raise RuntimeError("Unexpected Rust revision for port restart")
+    distribution = native_kad_network.READER_DISTRO
+    directory = root / "reports" / PORT_RESTART / uuid4().hex
+    output = directory / PORT_RECEIPT
+    executable = Path(runtime["executable"])
+    openapi = resolve_rust_openapi_contract()
+    inputs = {"executable": executable, "openapi": openapi}
+    digests = {name: _sha256(path) for name, path in inputs.items()}
+    paths = {**inputs, "directory": directory, "rust": rust_repo}
+    config = {name: rust_ed2k.wsl_path(path, distribution) for name, path in paths.items()}
+    config.update(case=PORT_RESTART, runner=before.revision, revision=rust.revision, sha256=digests)
+    directory.mkdir(parents=True)
+    result = _launch_guest(directory, output, PORT_RESTART, distribution, config)
+    if (result.get("case") != PORT_RESTART or result.get("runnerRevision") != before.revision
+            or result.get("sourceRevision") != rust.revision or result.get("sha256") != digests
+            or not result.get("measurements")
+            or any(_sha256(path) != digests[name] for name, path in inputs.items())
+            or require_clean_git_source(ROOT, label="Harness") != before
+            or require_clean_git_source(rust_repo, label="Rust") != rust):
+        raise RuntimeError("Port restart report did not match the selected daemon and guest")
+    print(output, flush=True)
+    return output
+
+
+def _verify_port_inputs(config: dict) -> None:
+    if (config["case"] != PORT_RESTART or set(config["sha256"]) != {"executable", "openapi"}
+            or Path(config["executable"]).name != "emulebb-rust-diagnostics"
+            or Path(config["rust"]).name != "emulebb-rust"):
+        raise ValueError("Unexpected port restart guest inputs")
+    for name, digest in config["sha256"].items():
+        path = Path(config[name])
+        if not path.is_absolute() or _sha256(path) != digest:
+            raise ValueError(f"Port restart input mismatch for {name}")
 
 
 def _observe_pair(dtt, paths, args, rust_repo: Path, case: str) -> dict:
@@ -276,6 +329,20 @@ def _run() -> None:
     config = json.load(sys.stdin)
     directory = Path(config["directory"])
     browse = config["case"] == BROWSE
+    if config["case"] == PORT_RESTART:
+        from emule_test_harness import port_restart
+
+        output = directory / PORT_RECEIPT
+        if not directory.is_dir() or output.exists():
+            raise ValueError("Missing fresh port restart output")
+        _verify_port_inputs(config)
+        with ExitStack() as owned:
+            observations = port_restart.observe(owned, config, tuple(sys.argv[1:]))
+        _verify_port_inputs(config)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump({"case": PORT_RESTART, "runnerRevision": config["runner"], "sourceRevision": config["revision"],
+                       "sha256": config["sha256"], "measurements": observations}, stream, sort_keys=True)
+        return
     if config["case"] == KEEPALIVE:
         from emule_test_harness import buddy_keepalive
 

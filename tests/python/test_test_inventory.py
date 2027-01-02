@@ -55,6 +55,9 @@ def test_fast_checks_cover_release_fixtures_used_through_other_modules() -> None
     # module. A scan of direct imports cannot see these dependencies.
     owners = _declared_owners()
     indirect = {
+        "port_restart_gateway": {"test_port_restart.py"},
+        "port_restart_igd": {"test_port_restart.py"},
+        "native_kad_nat_guest": {"test_port_restart.py", "test_port_restart_gateway.py"},
         "rust_mobile_package": {"test_smoke_rust_release_package.py"},
         "rust_shared_library_fixture": {
             "test_rust_shared_library_io.py", "test_rust_shared_library_kad_discovery.py",

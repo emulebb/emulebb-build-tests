@@ -103,6 +103,8 @@ testpaths = [
 ]
 "emule_test_harness/buddy_keepalive.py" = [
     "test_native_kad_nat.py",
+    "test_port_restart.py",
+    "test_port_restart_gateway.py",
 ]
 "emule_test_harness/client_udp_diagnostic_evidence.py" = [
     "test_emulebb_rust_reask_cross_client.py",
@@ -319,12 +321,16 @@ testpaths = [
 "emule_test_harness/native_kad_nat.py" = [
     "test_buddy_keepalive.py",
     "test_native_peer_browse.py",
+    "test_port_restart.py",
+    "test_port_restart_gateway.py",
 ]
 "emule_test_harness/native_kad_nat_guest.py" = [
     "test_buddy_keepalive.py",
     "test_local_kad_mixed_client_swarm.py",
     "test_native_kad_nat.py",
     "test_native_peer_browse.py",
+    "test_port_restart.py",
+    "test_port_restart_gateway.py",
 ]
 "emule_test_harness/native_kad_network.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
@@ -426,6 +432,13 @@ testpaths = [
     "test_startup_directory_regressions.py",
     "test_vpn_guard_app_static.py",
     "test_web_http_response_helpers.py",
+]
+"emule_test_harness/port_restart_gateway.py" = [
+    "test_port_restart.py",
+]
+"emule_test_harness/port_restart_igd.py" = [
+    "test_port_restart.py",
+    "test_port_restart_gateway.py",
 ]
 "emule_test_harness/portable_cidata_media.py" = [
     "test_armv7_package_media.py",
@@ -705,4 +718,6 @@ testpaths = [
     "test_nat_lease_campaign.py",
     "test_native_kad_nat.py",
     "test_partial_source_exchange.py",
+    "test_port_restart.py",
+    "test_port_restart_gateway.py",
 ]

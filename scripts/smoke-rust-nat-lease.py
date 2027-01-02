@@ -15,6 +15,8 @@ def main() -> None:
     parser.add_argument("--rust-repo", type=Path, required=True)
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--gluetun-control", action="store_true")
+    scenario.add_argument("--port-restart", action="store_true",
+                          help="Test UPnP restart and cached endpoints inside a private Linux guest")
     scenario.add_argument("--buddy-keepalive", action="store_true",
                           help="Compare kernel probes with scripted Buddy links in the private Linux guest")
     scenario.add_argument("--partial-source-exchange", action="store_true",
@@ -23,6 +25,11 @@ def main() -> None:
                           help="Run only isolated restart and partial lease checks, using both protocols by default")
     options = parser.parse_args()
     repo = options.rust_repo
+    if options.port_restart:
+        from emule_test_harness.native_kad_nat_guest import observe_port_restart
+
+        observe_port_restart(repo)
+        return
     if options.buddy_keepalive:
         from emule_test_harness.native_kad_nat_guest import observe_keepalive
 

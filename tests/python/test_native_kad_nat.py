@@ -15,22 +15,45 @@ from emule_test_harness import amule_client, native_kad_nat as nat, native_kad_n
 ROLES = ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_out", "observed", "remapped")
 
 
-def test_keepalive_experiment_is_separate_from_product_and_lease_fixtures(monkeypatch, tmp_path):
+@pytest.mark.parametrize("option,handler", [
+    ("--buddy-keepalive", "observe_keepalive"),
+    ("--port-restart", "observe_port_restart"),
+])
+def test_guest_scenarios_run_separately_from_lease_fixtures(monkeypatch, tmp_path, option, handler):
     from emule_test_harness import script_modules
 
     entry = script_modules.load_script_module("keepalive_entry", "smoke-rust-nat-lease.py")
     run = Mock()
-    monkeypatch.setattr(guest, "observe_keepalive", run)
+    monkeypatch.setattr(guest, handler, run)
     monkeypatch.setattr(entry, "qualify", lambda *_args, **_kwargs: pytest.fail("unexpected daemon"))
-    argv = ["smoke", "--rust-repo", str(tmp_path), "--buddy-keepalive"]
+    argv = ["smoke", "--rust-repo", str(tmp_path), option]
     monkeypatch.setattr(entry.sys, "argv", argv)
     entry.main()
     run.assert_called_once_with(tmp_path)
-    for conflict in ("--partial-source-exchange", "--gluetun-control", "--gateway-restart"):
+    other = "--port-restart" if option == "--buddy-keepalive" else "--buddy-keepalive"
+    for conflict in (other, "--partial-source-exchange", "--gluetun-control", "--gateway-restart"):
         monkeypatch.setattr(entry.sys, "argv", [*argv, conflict])
         with pytest.raises(SystemExit):
             entry.main()
     run.assert_called_once()
+
+
+@pytest.mark.parametrize("input_name", ["executable", "openapi"])
+def test_port_restart_rejects_changed_guest_inputs(tmp_path, input_name):
+    inputs = {"executable": tmp_path / "emulebb-rust-diagnostics", "openapi": tmp_path / "contract.yaml"}
+    for name, path in inputs.items():
+        path.write_bytes(name.encode("ascii"))
+    config = {
+        "case": guest.PORT_RESTART, "rust": str(tmp_path / "emulebb-rust"),
+        "sha256": {name: guest._sha256(path) for name, path in inputs.items()},
+        **{name: str(path) for name, path in inputs.items()},
+    }
+    guest._verify_port_inputs(config)
+    with pytest.raises(ValueError, match="Unexpected port restart"):
+        guest._verify_port_inputs(dict(config, sha256={}))
+    inputs[input_name].write_bytes(b"superseded")
+    with pytest.raises(ValueError, match=f"mismatch for {input_name}"):
+        guest._verify_port_inputs(config)
 
 
 def test_linux_pair_defers_desktop_imports_for_each_swarm(tmp_path, monkeypatch):
