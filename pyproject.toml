@@ -144,6 +144,7 @@ testpaths = [
     "test_native_queued_grant.py",
     "test_partial_source_exchange.py",
     "test_server_admission_campaign.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/ed2k_server.py" = [
     "test_deterministic_two_client_transfer.py",
@@ -161,6 +162,7 @@ testpaths = [
 "emule_test_harness/ed2k_server_state_campaign.py" = [
     "test_native_id_change.py",
     "test_server_admission_campaign.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/ed2k_wire.py" = [
     "test_buddy_callback_probe.py",
@@ -201,6 +203,7 @@ testpaths = [
     "test_rust_rest_openapi_ci.py",
     "test_scripted_ed2k_udp_source.py",
     "test_server_admission_campaign.py",
+    "test_server_admission_recheck.py",
     "test_server_callback_diagnostic_evidence.py",
     "test_server_login_diagnostic_evidence.py",
     "test_server_search_diagnostic_evidence.py",
@@ -250,6 +253,7 @@ testpaths = [
 "emule_test_harness/live_profiles.py" = [
     "test_nat_lease_campaign.py",
     "test_port_restart_reader.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
@@ -292,6 +296,7 @@ testpaths = [
 "emule_test_harness/nat_pmp_gateway.py" = [
     "test_nat_lease_campaign.py",
     "test_rust_gluetun_smoke.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/native_direct_callback.py" = [
     "test_local_kad_mixed_client_swarm.py",
@@ -408,6 +413,7 @@ testpaths = [
     "test_native_kad_serving.py",
     "test_port_restart_reader.py",
     "test_server_admission_campaign.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/native_slot_recycle.py" = [
     "test_native_kad_promotion.py",
@@ -618,6 +624,7 @@ testpaths = [
     "test_nat_lease_campaign.py",
     "test_native_kad_translation.py",
     "test_profile_import_audit.py",
+    "test_server_admission_recheck.py",
 ]
 "emule_test_harness/rust_webui_live_proof.py" = [
     "test_android_apk_lifecycle.py",
@@ -634,6 +641,12 @@ testpaths = [
     "test_native_peer_browse.py",
     "test_port_restart_reader.py",
     "test_soak_scripted_capture.py",
+]
+"emule_test_harness/server_admission_campaign.py" = [
+    "test_server_admission_recheck.py",
+]
+"emule_test_harness/server_admission_recheck.py" = [
+    "test_server_admission_campaign.py",
 ]
 "emule_test_harness/signed_gnu_package_media.py" = [
     "test_riscv64_package_media.py",

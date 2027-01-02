@@ -8,7 +8,7 @@ import re
 import secrets
 import socket
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -104,6 +104,29 @@ def _release_one(peer, holders: list, record: dict) -> None:
     record["remainingOrdinaryPeers"] = len(holders)
 
 
+def _relay(probe, peer, deadline: float, record: dict, *, reply: bytearray | None = None) -> None:
+    """Relay only the accepted socket pair under one time and byte budget."""
+    while True:
+        ready, _, _ = select([peer, probe], [], [], max(0, deadline - time.monotonic()))
+        if not ready or time.monotonic() >= deadline:
+            raise TimeoutError("Forwarded exchange did not finish")
+        sender = ready[0]
+        chunk = sender.recv(4096)
+        if not chunk:
+            return
+        if record["fromDaemon"] + record["toDaemon"] + len(chunk) > 65536:
+            raise RuntimeError("Oversized forwarded exchange")
+        receiver = probe if sender is peer else peer
+        receiver.settimeout(max(0.001, deadline - time.monotonic()))
+        if sender is peer:
+            if reply is not None:
+                reply.extend(chunk)
+            record["fromDaemon"] += len(chunk)
+        else:
+            record["toDaemon"] += len(chunk)
+        receiver.sendall(chunk)
+
+
 def _forward(listener, route: Route, user_hash: bytes, deadline: float, attempts: list, *, release=None) -> None:
     """Forward one upstream callback only to the profile's private bridge endpoint."""
     probe, source = listener.accept()
@@ -122,27 +145,11 @@ def _forward(listener, route: Route, user_hash: bytes, deadline: float, attempts
                 record["toDaemon"] = len(opening)
                 if release is not None:
                     _release_one(peer, release, record)
-                while True:
-                    ready, _, _ = select([peer, probe], [], [], max(0, deadline - time.monotonic()))
-                    if not ready:
-                        raise TimeoutError("Identity probe did not finish")
-                    sender = ready[0]
-                    chunk = sender.recv(4096)
-                    if not chunk:
-                        break
-                    if len(reply) + record["toDaemon"] + len(chunk) > 65536:
-                        raise RuntimeError("Oversized identity exchange")
-                    if sender is peer:
-                        reply.extend(chunk)
-                        record["fromDaemon"] = len(reply)
-                        probe.sendall(chunk)
-                    else:
-                        peer.sendall(chunk)
-                        record["toDaemon"] += len(chunk)
+                _relay(probe, peer, deadline, record, reply=reply)
             except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
                 record["streamError"] = type(exc).__name__
         if reply and record["transport"] == "plain":
-            record["helloAnswerHex"] = _plain_answer(bytes(reply), user_hash, route.tcp)
+            record["helloAnswerHex"] = _plain_answer(bytes(reply), user_hash, listener.getsockname()[1])
 
 
 def _probe_lines(path: Path, offset: int) -> list[str]:
@@ -275,22 +282,23 @@ def _trial(*, name, route, listener, user_hash, control, server_log, api, timeou
         not api("GET", "/status")["stats"]["ed2kConnected"] and not control.list_clients()) else None)
 
 
-def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, server_log, mode, timeout):
+@contextmanager
+def _admission_daemon(*, directory, rust_repo, runtime, route, used, udp, obfuscated, timeout, nat=None):
+    """Own one isolated listener, authenticated controller and published fixture."""
     directory.mkdir()
     management = free_lan_port(LOOPBACK, used)
     base = f"http://{LOOPBACK}:{management}"
     key = secrets.token_hex(32)
     profile = directory / "profile"
     user_hash = deterministic_user_hash(f"server-admission-{directory.name}")
-    mode.update(listener=f"{route.bridge}:{route.tcp}", forward=route.destination, maxConnections=CAP)
+    required = {**LIMITS, "security.obfuscationEnabled": obfuscated, **(nat or {})}
     rust_client.write_rust_profile(
         profile, rust_repo=rust_repo, rest_addr=LOOPBACK, rest_port=management, api_key=key,
         server_endpoint=f"{route.server}:{route.port}", replace_servers=True, local_only_discovery=True,
         settings={
             "network.ed2kEnabled": True, "network.servers.autoReconnect": False,
             "network.p2p.bindIp": route.bridge, "network.p2p.tcpPort": route.tcp,
-            "network.p2p.udpPort": free_lan_udp_port(route.bridge, used),
-            **LIMITS, "security.obfuscationEnabled": mode["obfuscation"],
+            "network.p2p.udpPort": udp, **required,
             "security.vpnGuard.mode": "off", "sharing.scanOnStartup": False,
         },
     )
@@ -302,14 +310,17 @@ def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, s
     with ExitStack() as resources:
         log_path = directory / "daemon.log"
         log = resources.enter_context(log_path.open("x", encoding="utf-8"))
+        filters = f"info,{LISTENER}=debug"
+        if nat:
+            filters += ",emulebb_ed2k::ed2k_server::packet_handler=debug"
         process = rust_client.spawn_rust_daemon(
             Path(runtime["executable"]), profile, output_handle=log,
-            env=dict(os.environ, RUST_LOG=f"info,{LISTENER}=debug"),
+            env=dict(os.environ, RUST_LOG=filters),
         )
         resources.callback(rust_client.stop_process_tree, process)
         rest.wait_for_rest_ready(base, process, log_path, key, timeout)
         settings = api("GET", "/settings")["effective"]
-        for path, expected in {**LIMITS, "security.obfuscationEnabled": mode["obfuscation"]}.items():
+        for path, expected in required.items():
             actual = settings
             for part in path.split("."):
                 actual = actual[part]
@@ -317,13 +328,26 @@ def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, s
                 raise RuntimeError(f"The daemon did not apply the admission fixture setting {path}")
         share = directory / "share"
         share.mkdir()
-        payload = hashlib.shake_256(b"admission ordinary peer").digest(1024)
+        seed = b"admission promoted peer" if nat else b"admission ordinary peer"
+        payload = hashlib.shake_256(seed).digest(1024)
         (share / FILE_NAME).write_bytes(payload)
         digest = _md4_digest(payload).hex()
         shared = rest.publish_shared_tree(base, key, root=share, file_name=FILE_NAME, timeout_seconds=timeout)
         if shared["sharedFiles"]["matched"]["hash"].lower() != digest:
             raise RuntimeError("Unexpected shared fixture identity")
 
+        yield api, user_hash, digest, payload
+        api("POST", "/app/shutdown", {"confirmShutdown": True})
+        if process.wait(timeout=timeout) != 0:
+            raise RuntimeError("Admission daemon did not shut down cleanly")
+
+
+def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, server_log, mode, timeout):
+    mode.update(listener=f"{route.bridge}:{route.tcp}", forward=route.destination, maxConnections=CAP)
+    with _admission_daemon(
+        directory=directory, rust_repo=rust_repo, runtime=runtime, route=route, used=used,
+        udp=free_lan_udp_port(route.bridge, used), obfuscated=mode["obfuscation"], timeout=timeout,
+    ) as (api, user_hash, digest, payload):
         def login(name, listener=None, holders=()):
             _trial(name=name, route=route, listener=listener, user_hash=user_hash, control=control,
                    server_log=server_log, api=api, timeout=timeout, mode=mode, holders=holders,
@@ -343,11 +367,8 @@ def _run_mode(*, directory, rust_repo, runtime, route, sources, used, control, s
                 login("transient", listener, holders[::-1])
             login("released", listener)
         login("closed")
-        api("POST", "/app/shutdown", {"confirmShutdown": True})
-        if process.wait(timeout=timeout) != 0:
-            raise RuntimeError("Admission daemon did not shut down cleanly")
     for trial in mode["trials"]:
-        _check_rejections(profile, trial)
+        _check_rejections(directory / "profile", trial)
     mode["falseLowIdObserved"] = not mode["trials"][1]["highId"]
     mode["transientPressureRecovered"] = mode["trials"][2]["highId"]
 
@@ -399,6 +420,14 @@ def execute_server_admission(rust_repo: Path, directory: Path, timeout: float, r
                 _run_mode(directory=directory / name, rust_repo=rust_repo, runtime=runtime,
                           route=route, sources=sources, used=used, control=control, server_log=log,
                           mode=mode, timeout=timeout)
+            from .server_admission_recheck import run_promotion
+
+            report["promotion"] = {}
+            run_promotion(
+                directory=directory / "promotion", rust_repo=rust_repo, runtime=runtime, used=used,
+                route=Route(host, port, bridge, alias, free_lan_port_with_udp_offset(bridge, used)),
+                reader=sources[0], control=control, server_log=log, timeout=timeout, result=report["promotion"],
+            )
         return report
     except Exception as exc:
         raise StateCampaignFailure(exc, report) from exc

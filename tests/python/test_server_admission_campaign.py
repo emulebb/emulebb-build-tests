@@ -4,13 +4,16 @@ import json
 import socket
 import struct
 import time
+from contextlib import nullcontext
 from ipaddress import IPv4Address
+from types import SimpleNamespace
 
 import pytest
 
 from emule_test_harness import ed2k_server_state_campaign as entry
 from emule_test_harness import ed2k_wire as wire
 from emule_test_harness import server_admission_campaign as campaign
+from emule_test_harness import server_admission_recheck as promotion
 
 
 pytestmark = pytest.mark.unit
@@ -54,6 +57,48 @@ def test_opt_in_does_not_fetch_or_run_scripted_server(monkeypatch, tmp_path):
     result, path = entry.run_campaign(entry.parse_args(ARGS))
     assert result == json.loads(path.read_text(encoding="utf-8"))
     assert result["scope"] == "isolated-rust-server-admission"
+
+
+def test_promotion_follows_both_modes_on_one_verified_upstream_stage(monkeypatch, tmp_path):
+    calls = []
+    revision = "d" * 40
+    exe = tmp_path / "stage" / "bin" / "server"
+    receipt = {"sourceRevision": revision}
+    server = campaign.rust_ed2k
+    monkeypatch.setattr(campaign, "os", SimpleNamespace(name="nt", environ={}))
+    monkeypatch.setattr(campaign, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(campaign.rust_client, "verified_runtime_stage", lambda *_: {"executable": "daemon"})
+    monkeypatch.setattr(server, "resolve_server_exe", lambda override: exe)
+    monkeypatch.setattr(server, "verify_server_stage", lambda *_: receipt)
+    monkeypatch.setattr(server, "is_current_server_source", lambda value: value is receipt)
+    monkeypatch.setattr(campaign, "choose_server_ports", lambda: (ROUTE.port, 44101))
+    monkeypatch.setattr(campaign.ed2k_server, "resolve_managed_server_windows_route",
+                        lambda: (ROUTE.server, ROUTE.bridge))
+    monkeypatch.setattr(campaign, "_managed_bridge", lambda *_: ROUTE.bridge)
+    aliases = [ROUTE.forward, "192.0.2.242", "192.0.2.243"]
+    pool = SimpleNamespace(acquire=lambda count, probe_lan: aliases[:count])
+    monkeypatch.setattr(campaign, "LanIpPool", lambda *args, **kwargs: nullcontext(pool))
+    monkeypatch.setattr(server, "build_server_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(server, "wsl_path", lambda *_: "server.toml")
+    monkeypatch.setattr(server, "start_wsl_managed_executable", lambda path, *args, **kw: calls.append(path))
+    monkeypatch.setattr(server, "stop_process", lambda *_: calls.append("stop"))
+    monkeypatch.setattr(server, "wait_for_admin_health", lambda *_: None)
+    monkeypatch.setattr(campaign.ed2k_server, "ed2k_server_control", lambda *_: object())
+    monkeypatch.setattr(campaign, "free_lan_port_with_udp_offset", lambda *_: ROUTE.tcp)
+    monkeypatch.setattr(campaign, "_run_mode", lambda **kw: calls.append(kw["mode"]["obfuscation"]))
+
+    def promote(**kw):
+        assert kw["route"] == ROUTE and kw["reader"] == aliases[1]
+        calls.append("promote")
+        kw["result"]["verified"] = True
+
+    monkeypatch.setattr(promotion, "run_promotion", promote)
+    with pytest.raises(entry.StateCampaignFailure, match="upstream tip"):
+        campaign.execute_server_admission(tmp_path, tmp_path / "wrong", 30, "a" * 40)
+    assert calls == []
+    report = campaign.execute_server_admission(tmp_path, tmp_path / "run", 30, revision)
+    assert calls == [exe, False, True, "promote", "stop"]
+    assert report["promotion"]["verified"] and report["serverBuild"] == receipt
 
 
 def test_plain_opening_and_answer_require_exact_advertised_identity():
