@@ -14,11 +14,13 @@ READER = "192.0.2.91"
 _COUNTERS = (
     *(f"{protocol}_{edge}_{direction}" for protocol in ("tcp", "udp")
       for edge in ("lan", "wan") for direction in ("in", "out")),
-    *(f"tcp_wan_{direction}_{port}" for direction in ("in", "out") for port in igd.TCP_PORTS),
+    *(f"tcp_{reader}wan_{direction}_{port}" for reader in ("", "native_")
+      for direction in ("in", "out") for port in igd.TCP_PORTS),
+    "tcp_native_lan_in", "tcp_native_lan_out",
 )
 
 
-def _rules(aliases: tuple[str, ...]) -> str:
+def _rules(aliases: tuple[str, ...], native_reader: str | None = None) -> str:
     """Replace the private Buddy rules before launching the first daemon."""
     if not {nat.RELAY, READER}.issubset(aliases) or any(
         not any(IPv4Address(alias) in IPv4Network(net) for net in nat.NETWORKS) for alias in aliases
@@ -33,12 +35,25 @@ def _rules(aliases: tuple[str, ...]) -> str:
     tcp_in = f"{to_client} tcp dport 4662 ct status dnat ct original proto-dst @tcp_grants"
     tcp_out = f"{from_client} tcp sport 4662 ct status dnat ct original proto-dst @tcp_grants"
     counters = "\n    ".join(f"counter {name} {{ }}" for name in _COUNTERS)
+    readers = {READER: ""}
+    if native_reader is not None:
+        if aliases.count(native_reader) != 1 or native_reader in (READER, nat.RELAY):
+            raise ValueError("The native file reader needs a separate private address")
+        readers[native_reader] = "native_"
+    # An earlier scripted connection can still be draining. Only credit packets
+    # from the selected reader on both sides of the translation.
     by_port_in = "\n        ".join(
-        f"{incoming} ip saddr {READER} tcp dport {port} counter name tcp_wan_in_{port}" for port in igd.TCP_PORTS
+        f"{incoming} ip saddr {ip} tcp dport {port} counter name tcp_{prefix}wan_in_{port}"
+        for ip, prefix in readers.items() for port in igd.TCP_PORTS
     )
     by_port_out = "\n        ".join(
-        f"{outgoing} ip daddr {READER} tcp sport {port} ct status dnat counter name tcp_wan_out_{port}"
-        for port in igd.TCP_PORTS
+        f"{outgoing} ip daddr {ip} tcp sport {port} ct status dnat counter name tcp_{prefix}wan_out_{port}"
+        for ip, prefix in readers.items() for port in igd.TCP_PORTS
+    )
+    by_reader = "\n        ".join(
+        f"{tcp_in} ip saddr {ip} counter name tcp_{prefix}lan_in\n        "
+        f"{tcp_out} ip daddr {ip} counter name tcp_{prefix}lan_out"
+        for ip, prefix in readers.items()
     )
     # WHY: Conntrack can retain translations after a delete. Require a current grant
     # on the forwarding path as well as when creating each new DNAT association.
@@ -67,8 +82,7 @@ table ip buddy {{
     chain route {{
         type filter hook forward priority filter; policy drop;
         ct state invalid drop
-        {tcp_in} ip saddr {READER} counter name tcp_lan_in
-        {tcp_out} ip daddr {READER} counter name tcp_lan_out
+        {by_reader}
         {tcp_in} accept
         {tcp_out} accept
         {to_client} udp dport @udp_grants counter name udp_lan_in accept
@@ -123,9 +137,10 @@ class Gateway(igd.IGD):
 
 def open_gateway(
     owned: ExitStack, parent: tuple[str, ...], *, profiles: Path, aliases: tuple[str, ...],
+    native_reader: str | None = None,
 ) -> Gateway:
     """Create an IGD only inside the verified private unshare guest, with no default route."""
-    rules = _rules(aliases)
+    rules = _rules(aliases, native_reader)
     nat._open_private_bridge(parent, aliases, profiles=profiles)
     connection = nat._connect(owned, nat.TARGET, False)
     router, client = connection.router, connection.client

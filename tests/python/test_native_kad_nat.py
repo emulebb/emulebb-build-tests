@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import ExitStack
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ import pytest
 from emule_test_harness import amule_client, native_kad_nat as nat, native_kad_nat_guest as guest
 
 ROLES = ("attempted", "peer_in", "peer_out", "peer_tcp", "signal_in", "signal_out", "observed", "remapped")
+AMULE_PIN = "b" * 40
 
 
 @pytest.mark.parametrize("option,handler", [
@@ -38,6 +40,33 @@ def test_guest_scenarios_run_separately_from_lease_fixtures(monkeypatch, tmp_pat
     run.assert_called_once()
 
 
+def test_reader_revision_only_selects_port_restart(monkeypatch, tmp_path):
+    from emule_test_harness import partial_source_exchange, script_modules
+
+    entry = script_modules.load_script_module("port_reader_entry", "smoke-rust-nat-lease.py")
+    run = Mock()
+    monkeypatch.setattr(guest, "observe_port_restart", run)
+    reject = Mock(side_effect=AssertionError("unexpected lease scenario"))
+    monkeypatch.setattr(guest, "observe_keepalive", reject)
+    monkeypatch.setattr(entry, "qualify", reject)
+    monkeypatch.setattr(entry, "qualify_external", reject)
+    monkeypatch.setattr(partial_source_exchange, "qualify_partial_source_exchange", reject)
+    base = ["smoke", "--rust-repo", str(tmp_path), "--amule-revision"]
+    monkeypatch.setattr(entry.sys, "argv", [*base, AMULE_PIN, "--port-restart"])
+    entry.main()
+    run.assert_called_once_with(tmp_path, amule_revision=AMULE_PIN)
+    for invalid in ("", AMULE_PIN.upper(), "g" * 40, AMULE_PIN[:-1], AMULE_PIN + "0"):
+        monkeypatch.setattr(entry.sys, "argv", [*base, invalid, "--port-restart"])
+        with pytest.raises(SystemExit):
+            entry.main()
+    for other in ([], ["--buddy-keepalive"], ["--partial-source-exchange"],
+                  ["--gluetun-control"], ["--gateway-restart"]):
+        monkeypatch.setattr(entry.sys, "argv", [*base, AMULE_PIN, *other])
+        with pytest.raises(SystemExit):
+            entry.main()
+    run.assert_called_once()
+
+
 @pytest.mark.parametrize("input_name", ["executable", "openapi"])
 def test_port_restart_rejects_changed_guest_inputs(tmp_path, input_name):
     inputs = {"executable": tmp_path / "emulebb-rust-diagnostics", "openapi": tmp_path / "contract.yaml"}
@@ -54,6 +83,174 @@ def test_port_restart_rejects_changed_guest_inputs(tmp_path, input_name):
     inputs[input_name].write_bytes(b"superseded")
     with pytest.raises(ValueError, match=f"mismatch for {input_name}"):
         guest._verify_port_inputs(config)
+
+
+@pytest.fixture
+def port_run(tmp_path, monkeypatch):
+    """Exercise both sides of the JSON handoff without contacting upstream or starting WSL."""
+    from emule_test_harness import (
+        build_provenance, multi_client, paths, port_restart, rust_client, rust_ed2k, workspace_layout,
+    )
+
+    rust = tmp_path / "emulebb-rust"
+    exe = tmp_path / "emulebb-rust-diagnostics"
+    contract = tmp_path / "openapi.yaml"
+    stage = tmp_path / "tools/amule-linux/bin"
+    stage.mkdir(parents=True)
+    for path in (exe, contract, stage / "amuled", stage / "amulecmd"):
+        path.write_bytes(path.name.encode("ascii"))
+    digests = {name: guest._sha256(stage / name) for name in ("amuled", "amulecmd")}
+    receipt = {"schema": multi_client.AMULE_BUILD_SCHEMA, "target": multi_client.AMULE_LINUX_TARGET,
+               "revision": AMULE_PIN, "source_url": multi_client.AMULE_SOURCE_URL, "binaries": digests}
+    (stage / "amule-build.json").write_text(json.dumps(receipt), encoding="utf-8")
+    revisions = {"Harness": "a" * 40, "Rust": "c" * 40}
+    monkeypatch.setattr(guest, "ROOT", tmp_path / "emulebb-build-tests")
+    monkeypatch.setattr(guest, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(paths, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_required_emule_workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(multi_client, "get_workspace_output_root", lambda: tmp_path)
+    monkeypatch.setattr(multi_client, "workspace_parent_root", lambda path: path)
+    monkeypatch.setattr(multi_client, "_git_repo_value", lambda *args: multi_client.AMULE_SOURCE_URL)
+    upstream = Mock(return_value=AMULE_PIN)
+    monkeypatch.setattr(multi_client, "_official_amule_head", upstream)
+    monkeypatch.setattr(build_provenance, "require_clean_git_source",
+                        lambda path, label: build_provenance.GitSourceState(revisions[label], True))
+    monkeypatch.setattr(rust_client, "verified_runtime_stage", Mock(return_value={
+        "source": {"revision": revisions["Rust"]}, "executable": str(exe),
+    }))
+    monkeypatch.setattr(rust_ed2k, "wsl_path", lambda path, distro: str(path))
+    monkeypatch.setattr(workspace_layout, "resolve_rust_openapi_contract", lambda: contract)
+    parent = ("uts", "net", "user", "mount")
+    observations = {"boots": [{"boot": "cold"}]}
+    observe = Mock(return_value=observations)
+    monkeypatch.setattr(port_restart, "observe", observe)
+
+    def launch(directory, output, label, distribution, config):
+        monkeypatch.setattr(guest, "sys", SimpleNamespace(
+            platform="linux", path=[], argv=["guest", *parent], stdin=StringIO(json.dumps(config)),
+        ))
+        guest._run()
+        return json.loads(output.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(guest, "_launch_guest", launch)
+    return SimpleNamespace(rust=rust, stage=stage, digests=digests, upstream=upstream, revisions=revisions,
+                           observe=observe, observations=observations, parent=parent, launch=launch)
+
+
+def _reader_rows():
+    return [{"boot": boot, "verifiedBytes": 4096, "sourceReplies": 0, "queuedBeforeBoot": boot != "cold"}
+            for boot in ("cold", "clean", "abrupt")]
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_port_restart_keeps_reader_separate_from_rust_inputs(port_run, selected):
+    from emule_test_harness import multi_client
+
+    if selected:
+        port_run.observations["nativeReader"] = _reader_rows()
+        output = guest.observe_port_restart(port_run.rust, amule_revision=AMULE_PIN)
+    else:
+        output = guest.observe_port_restart(port_run.rust)
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["measurements"] == port_run.observations
+    assert set(report["sha256"]) == {"executable", "openapi"}
+    port_run.observe.assert_called_once()
+    _, config, parent = port_run.observe.call_args.args
+    assert parent == port_run.parent
+    if selected:
+        reader = port_run.observe.call_args.kwargs["reader"]
+        assert isinstance(reader, multi_client.ClientAvailability)
+        assert reader.executable == port_run.stage / "amuled"
+        assert reader.control_executable == port_run.stage / "amulecmd"
+        assert reader.source_revision == report["amuleRevision"] == AMULE_PIN
+        assert report["amuleExecutables"] == port_run.digests
+    else:
+        port_run.upstream.assert_not_called()
+        assert "reader" not in config and not port_run.observe.call_args.kwargs
+        assert "amuleRevision" not in report and "amuleExecutables" not in report
+
+
+@pytest.mark.parametrize("fault", ["upstream", "control", "transport", "receipt"])
+def test_port_restart_refuses_an_unverified_stage_before_launch(port_run, fault):
+    if fault == "upstream":
+        port_run.upstream.return_value = "d" * 40
+    elif fault == "control":
+        (port_run.stage / "amulecmd").write_bytes(b"changed control")
+    else:
+        path = port_run.stage / "amule-build.json"
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        receipt.update({"singleTransport": "quic"} if fault == "transport" else {"revision": "e" * 40})
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="aMule"):
+        guest.observe_port_restart(port_run.rust, amule_revision=AMULE_PIN)
+    port_run.observe.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["revision", "control", "missing-control", "transport", "post-run"])
+def test_port_restart_guest_rechecks_reader_inputs(port_run, monkeypatch, tmp_path, fault):
+    def launch(directory, output, label, distribution, config):
+        reader = config["reader"]
+        if fault == "revision":
+            reader["amule"] = "f" * 40
+        elif fault == "control":
+            other = tmp_path / "amulecmd"
+            other.write_bytes((port_run.stage / "amulecmd").read_bytes())
+            reader["executables"]["amulecmd"] = str(other)
+        elif fault in ("transport", "missing-control"):
+            path = port_run.stage / "amule-build.json"
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if fault == "missing-control":
+                del receipt["binaries"]["amulecmd"]
+            else:
+                receipt["singleTransport"] = "utp"
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+        else:
+            port_run.observe.side_effect = lambda *args, **kwargs: (port_run.stage / "amuled").write_bytes(b"drift")
+        return port_run.launch(directory, output, label, distribution, config)
+
+    monkeypatch.setattr(guest, "_launch_guest", launch)
+    with pytest.raises(ValueError, match="receipt disagree|Binary mismatch"):
+        guest.observe_port_restart(port_run.rust, amule_revision=AMULE_PIN)
+    assert port_run.observe.call_count == int(fault == "post-run")
+
+
+@pytest.mark.parametrize("fault", [
+    "amuleRevision", "amuleExecutables", "Harness", "Rust", "control", "restaged", "missing",
+    "wrong-boot", "sourceReplies", "queuedBeforeBoot", "verifiedBytes", "unselected",
+])
+def test_port_restart_rechecks_stage_and_reader_report_on_return(port_run, monkeypatch, fault):
+    def launch(*args):
+        report = port_run.launch(*args)
+        if fault in ("Harness", "Rust"):
+            port_run.revisions[fault] = "d" * 40
+        elif fault in ("control", "restaged"):
+            control = port_run.stage / "amulecmd"
+            control.write_bytes(b"drift")
+            if fault == "restaged":
+                path = port_run.stage / "amule-build.json"
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+                receipt["binaries"]["amulecmd"] = guest._sha256(control)
+                path.write_text(json.dumps(receipt), encoding="utf-8")
+        elif fault in ("amuleRevision", "amuleExecutables"):
+            del report[fault]
+        elif fault == "unselected":
+            report["measurements"]["nativeReader"] = _reader_rows()
+        else:
+            rows = report["measurements"]["nativeReader"]
+            if fault == "missing":
+                rows.pop()
+            elif fault == "wrong-boot":
+                rows.reverse()
+            else:
+                rows[1][fault] = {"sourceReplies": 1, "queuedBeforeBoot": False, "verifiedBytes": 4095}[fault]
+        return report
+
+    monkeypatch.setattr(guest, "_launch_guest", launch)
+    if fault != "unselected":
+        port_run.observations["nativeReader"] = _reader_rows()
+    with pytest.raises(RuntimeError, match="aMule|report|reader evidence"):
+        guest.observe_port_restart(port_run.rust, amule_revision=None if fault == "unselected" else AMULE_PIN)
+    port_run.observe.assert_called_once()
 
 
 def test_linux_pair_defers_desktop_imports_for_each_swarm(tmp_path, monkeypatch):

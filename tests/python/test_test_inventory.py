@@ -56,6 +56,8 @@ def test_fast_checks_cover_release_fixtures_used_through_other_modules() -> None
     owners = _declared_owners()
     indirect = {
         "port_restart_gateway": {"test_port_restart.py"},
+        "port_restart_reader": {"test_native_kad_nat.py", "test_port_restart.py"},
+        "port_restart": {"test_native_kad_nat.py", "test_port_restart_reader.py"},
         "port_restart_igd": {"test_port_restart.py"},
         "native_kad_nat_guest": {"test_port_restart.py", "test_port_restart_gateway.py"},
         "rust_mobile_package": {"test_smoke_rust_release_package.py"},

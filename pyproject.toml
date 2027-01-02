@@ -49,6 +49,7 @@ testpaths = [
     "test_native_kad_rotation.py",
     "test_native_peer_browse.py",
     "test_native_peer_listener.py",
+    "test_port_restart_reader.py",
 ]
 "emule_test_harness/android_apk_device.py" = [
     "test_android_signed_smoke.py",
@@ -105,6 +106,12 @@ testpaths = [
     "test_native_kad_nat.py",
     "test_port_restart.py",
     "test_port_restart_gateway.py",
+]
+"emule_test_harness/build_provenance.py" = [
+    "test_client_udp_diagnostic_evidence.py",
+    "test_emulebb_rust_reask_cross_client.py",
+    "test_native_kad_nat.py",
+    "test_rust_shared_library_io.py",
 ]
 "emule_test_harness/client_udp_diagnostic_evidence.py" = [
     "test_emulebb_rust_reask_cross_client.py",
@@ -184,6 +191,7 @@ testpaths = [
     "test_native_queued_grant.py",
     "test_native_server_login.py",
     "test_partial_source_exchange.py",
+    "test_port_restart_reader.py",
     "test_protocol_evidence_registration.py",
     "test_release_transfer_recovery.py",
     "test_release_windows_offsets.py",
@@ -241,6 +249,7 @@ testpaths = [
 ]
 "emule_test_harness/live_profiles.py" = [
     "test_nat_lease_campaign.py",
+    "test_port_restart_reader.py",
 ]
 "emule_test_harness/local_kad_peer.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
@@ -326,6 +335,7 @@ testpaths = [
     "test_native_peer_browse.py",
     "test_port_restart.py",
     "test_port_restart_gateway.py",
+    "test_port_restart_reader.py",
 ]
 "emule_test_harness/native_kad_nat_guest.py" = [
     "test_buddy_keepalive.py",
@@ -334,6 +344,7 @@ testpaths = [
     "test_native_peer_browse.py",
     "test_port_restart.py",
     "test_port_restart_gateway.py",
+    "test_port_restart_reader.py",
 ]
 "emule_test_harness/native_kad_network.py" = [
     "test_emulebb_rust_emulebb_cross_client.py",
@@ -395,6 +406,7 @@ testpaths = [
     "test_native_id_change.py",
     "test_native_kad_promotion.py",
     "test_native_kad_serving.py",
+    "test_port_restart_reader.py",
     "test_server_admission_campaign.py",
 ]
 "emule_test_harness/native_slot_recycle.py" = [
@@ -420,6 +432,7 @@ testpaths = [
     "test_legacy_http_file_sources.py",
     "test_loongarch_guest_verification.py",
     "test_master_source_parity.py",
+    "test_native_kad_nat.py",
     "test_persisted_soak_controller.py",
     "test_preference_inventory.py",
     "test_preference_schema.py",
@@ -437,12 +450,21 @@ testpaths = [
     "test_vpn_guard_app_static.py",
     "test_web_http_response_helpers.py",
 ]
+"emule_test_harness/port_restart.py" = [
+    "test_native_kad_nat.py",
+    "test_port_restart_reader.py",
+]
 "emule_test_harness/port_restart_gateway.py" = [
     "test_port_restart.py",
 ]
 "emule_test_harness/port_restart_igd.py" = [
     "test_port_restart.py",
     "test_port_restart_gateway.py",
+    "test_port_restart_reader.py",
+]
+"emule_test_harness/port_restart_reader.py" = [
+    "test_native_kad_nat.py",
+    "test_port_restart.py",
 ]
 "emule_test_harness/portable_cidata_media.py" = [
     "test_armv7_package_media.py",
@@ -610,6 +632,7 @@ testpaths = [
     "test_native_large_file_status.py",
     "test_native_partial_publisher.py",
     "test_native_peer_browse.py",
+    "test_port_restart_reader.py",
     "test_soak_scripted_capture.py",
 ]
 "emule_test_harness/signed_gnu_package_media.py" = [
@@ -645,6 +668,7 @@ testpaths = [
     "test_log_artifact_names.py",
     "test_mfc_known_met_import.py",
     "test_nat_live_matrix.py",
+    "test_native_kad_nat.py",
     "test_native_peer_browse.py",
     "test_profile_import_job.py",
     "test_rust_client.py",
@@ -669,6 +693,7 @@ testpaths = [
     "test_native_kad_rendezvous.py",
     "test_native_kad_rotation.py",
     "test_native_peer_browse.py",
+    "test_port_restart_reader.py",
 ]
 "scripts/emulebb-rust-emulebb-cross-client.py" = [
     "test_local_parity_swarm_matrix.py",
@@ -724,4 +749,5 @@ testpaths = [
     "test_partial_source_exchange.py",
     "test_port_restart.py",
     "test_port_restart_gateway.py",
+    "test_port_restart_reader.py",
 ]

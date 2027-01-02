@@ -181,6 +181,66 @@ def test_reader_dials_the_cached_port_and_requires_both_translation_legs(monkeyp
             assert restart._download(router, endpoint, identity, digest)["destination"] == list(endpoint)
 
 
+def _reader_row(i):
+    return {"readerHash": "a" * 32, "boot": restart.BOOTS[i].name, "destination": ["93.184.216.34", 41327],
+            "queuedBeforeBoot": i != 0, "sourceReplies": 0, "verifiedBytes": 4096,
+            "fileHash": str(i) * 32, "sha256": str(i) * 64, "linkSha256": str(i + 3) * 64,
+            **({"nextLinkSha256": str(i + 4) * 64} if i < 2 else {})}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("destination", ["93.184.216.34", 41328]), ("sourceReplies", 1),
+    ("verifiedBytes", 4095), ("queuedBeforeBoot", False),
+])
+def test_restart_needs_original_endpoint_and_no_rediscovery(key, value):
+    row = _reader_row(1)
+    row[key] = value
+    reader = SimpleNamespace(transfer=lambda *_: row)
+    gateway = SimpleNamespace(wan="93.184.216.34", counters=lambda: {})
+    with pytest.raises(ValueError, match="without rediscovery"):
+        restart._native_block(reader, gateway, restart.BOOTS[1], (gateway.wan, 41327))
+    with pytest.raises(ValueError, match="eligible"):
+        restart._native_block(reader, gateway, restart.BOOTS[3], (gateway.wan, 41328))
+
+
+def test_same_reader_must_finish_distinct_work_across_both_restarts():
+    rows = [_reader_row(i) for i in range(3)]
+    restart._reader_history(rows)
+    for changed in (rows[:2], rows[::-1], [*rows[:2], dict(rows[2], readerHash="b" * 32)],
+                    [*rows[:2], dict(rows[2], fileHash=rows[0]["fileHash"])],
+                    [*rows[:2], dict(rows[2], linkSha256="0" * 64)],
+                    [*rows[:2], dict(rows[2], nextLinkSha256="3" * 64)],
+                    [*rows[:2], dict(rows[2], sha256=rows[0]["sha256"])]):
+        with pytest.raises(ValueError, match="same reader"):
+            restart._reader_history(changed)
+
+
+def test_native_reader_requires_its_own_wire_bytes_on_only_the_original_port():
+    def read(boot, cached):
+        assert boot == "abrupt" and cached == ("93.184.216.34", 41327)
+        return _reader_row(2)
+
+    reader = SimpleNamespace(transfer=read)
+    counters = {"tcp_native_lan_in": 60, "tcp_native_lan_out": 4200, "tcp_native_wan_in_41327": 60,
+                "tcp_native_wan_out_41327": 4200, "tcp_native_wan_in_41328": 0}
+    for key in (None, *counters):
+        before = dict.fromkeys(counters, 60)
+        after = {name: before[name] + value for name, value in counters.items()}
+        if key:
+            after[key] = before[key] + (40 if key.endswith("41328") else 0)
+        # Scripted traffic, even a complete block, cannot replace the selected reader's packets.
+        before["tcp_lan_out"] = 0
+        after["tcp_lan_out"] = 8192
+        router = SimpleNamespace(wan="93.184.216.34", counters=iter([before, after]).__next__)
+        if key:
+            with pytest.raises(ValueError, match="traffic|different"):
+                restart._native_block(reader, router, restart.BOOTS[2], (router.wan, 41327))
+        else:
+            row = restart._native_block(reader, router, restart.BOOTS[2], (router.wan, 41327))
+            assert row["ipBytes"] == {k: v for k, v in counters.items() if v}
+            assert row["boot"] == "abrupt" and row["elapsedSeconds"] >= 0
+
+
 def test_publication_needs_matching_server_and_router_observations():
     local, wan = "192.0.2.19", "198.51.100.27"
     nat = {"backend": "upnp", "protocol": "upnp_igd", "igdIp": None, "mappings": [],

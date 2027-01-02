@@ -87,7 +87,33 @@ def observe_keepalive(rust_repo: Path) -> Path:
     return output
 
 
-def observe_port_restart(rust_repo: Path) -> Path:
+def _linux_reader(resolve, workspace_root: Path, revision: str, case: str):
+    """Select the staged Linux daemon and its matching control for this scenario."""
+    oracle = resolve(
+        workspace_root, expected_revision=revision, linux_reader=True,
+        linux_only_transport=ONLY.get(case), require_media_probe=case == BROWSE,
+    )
+    if not oracle.available or not oracle.build_receipt or not oracle.control_executable or not oracle.executable:
+        raise RuntimeError(f"Missing current Linux aMule and control: {oracle.reason}")
+    return oracle
+
+
+def _port_reader(revision: str):
+    from . import multi_client
+    from .build_provenance import GIT_REVISION_PATTERN
+    from .paths import get_required_emule_workspace_root
+
+    if not GIT_REVISION_PATTERN.fullmatch(revision):
+        raise ValueError("Invalid aMule revision for port restart")
+    native = _linux_reader(
+        multi_client.resolve_amule_client, get_required_emule_workspace_root(), revision, PORT_RESTART,
+    )
+    if native.source_revision != revision:
+        raise RuntimeError("Unexpected aMule revision for port restart")
+    return native
+
+
+def observe_port_restart(rust_repo: Path, *, amule_revision: str | None = None) -> Path:
     """Check cached endpoints after real client restarts behind an isolated IGD."""
     from uuid import uuid4
 
@@ -114,12 +140,19 @@ def observe_port_restart(rust_repo: Path) -> Path:
     paths = {**inputs, "directory": directory, "rust": rust_repo}
     config = {name: rust_ed2k.wsl_path(path, distribution) for name, path in paths.items()}
     config.update(case=PORT_RESTART, runner=before.revision, revision=rust.revision, sha256=digests)
+    native = _port_reader(amule_revision) if amule_revision is not None else None
+    if native is not None:
+        binaries = (native.executable, native.control_executable)
+        config["reader"] = {
+            "amule": amule_revision,
+            "executables": {path.name: rust_ed2k.wsl_path(path, distribution) for path in binaries},
+            "sha256": {path.name: native.build_receipt["binaries"][path.name] for path in binaries},
+        }
     directory.mkdir(parents=True)
     result = _launch_guest(directory, output, PORT_RESTART, distribution, config)
-    if (result.get("case") != PORT_RESTART or result.get("runnerRevision") != before.revision
-            or result.get("sourceRevision") != rust.revision or result.get("sha256") != digests
-            or not result.get("measurements")
+    if (not isinstance(result, dict) or result != _port_report(config, result.get("measurements"))
             or any(_sha256(path) != digests[name] for name, path in inputs.items())
+            or (amule_revision is not None and _port_reader(amule_revision) != native)
             or require_clean_git_source(ROOT, label="Harness") != before
             or require_clean_git_source(rust_repo, label="Rust") != rust):
         raise RuntimeError("Port restart report did not match the selected daemon and guest")
@@ -127,7 +160,7 @@ def observe_port_restart(rust_repo: Path) -> Path:
     return output
 
 
-def _verify_port_inputs(config: dict) -> None:
+def _verify_port_inputs(config: dict):
     if (config["case"] != PORT_RESTART or set(config["sha256"]) != {"executable", "openapi"}
             or Path(config["executable"]).name != "emulebb-rust-diagnostics"
             or Path(config["rust"]).name != "emulebb-rust"):
@@ -136,6 +169,35 @@ def _verify_port_inputs(config: dict) -> None:
         path = Path(config[name])
         if not path.is_absolute() or _sha256(path) != digest:
             raise ValueError(f"Port restart input mismatch for {name}")
+    if "reader" in config:
+        reader = config["reader"]
+        if not isinstance(reader, dict) or set(reader) != {"amule", "executables", "sha256"}:
+            raise ValueError("Unexpected port restart reader inputs")
+        return _verified_native(dict(reader, case=PORT_RESTART))
+    return None
+
+
+def _port_report(config: dict, measurements: dict) -> dict:
+    """Bind guest evidence to the selected mode on both sides of the WSL boundary."""
+    if not isinstance(measurements, dict) or not measurements:
+        raise RuntimeError("Missing port restart measurements")
+    result = {"case": PORT_RESTART, "runnerRevision": config["runner"], "sourceRevision": config["revision"],
+              "sha256": config["sha256"], "measurements": measurements}
+    if "reader" not in config:
+        if "nativeReader" in measurements:
+            raise RuntimeError("Unexpected native reader evidence for Rust-only port restart")
+        return result
+    rows = measurements.get("nativeReader")
+    expected = (("cold", False), ("clean", True), ("abrupt", True))
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        raise RuntimeError("Missing native reader evidence across port restarts")
+    for row, (boot, queued) in zip(rows, expected, strict=True):
+        if (not isinstance(row, dict) or row.get("boot") != boot or row.get("queuedBeforeBoot") is not queued
+                or type(row.get("sourceReplies")) is not int or row["sourceReplies"] != 0
+                or type(row.get("verifiedBytes")) is not int or row["verifiedBytes"] != 4096):
+            raise RuntimeError(f"Invalid native reader evidence for {boot} boot")
+    result.update(amuleRevision=config["reader"]["amule"], amuleExecutables=config["reader"]["sha256"])
+    return result
 
 
 def _observe_pair(dtt, paths, args, rust_repo: Path, case: str) -> dict:
@@ -148,12 +210,7 @@ def _observe_pair(dtt, paths, args, rust_repo: Path, case: str) -> dict:
     runtime = rust_client.verified_runtime_stage(
         rust_repo, dtt.get_workspace_output_root(), diagnostics=True, target=TARGET_TRIPLE,
     )
-    oracle = dtt.resolve_amule_client(
-        paths.workspace_root, expected_revision=args.amule_revision, linux_reader=True,
-        linux_only_transport=ONLY.get(case), require_media_probe=browse,
-    )
-    if not oracle.available or not oracle.build_receipt or not oracle.control_executable or not oracle.executable:
-        raise RuntimeError(f"Missing current Linux aMule and control: {oracle.reason}")
+    oracle = _linux_reader(dtt.resolve_amule_client, paths.workspace_root, args.amule_revision, case)
     distribution = native_kad_network.READER_DISTRO
     directory = paths.source_artifacts_dir
     output = directory / (BROWSE_RECEIPT if browse else RECEIPT)
@@ -266,13 +323,17 @@ class Pair:
 
 def _verified_native(config: dict):
     from emule_test_harness import multi_client
+    from emule_test_harness.build_provenance import GIT_REVISION_PATTERN
 
     oracle = {"amuled", "amulecmd"}
     if config["case"] == BROWSE:
         oracle.add("amule-media-probe")
-    names = {"emulebb-rust-diagnostics", *oracle}
-    if (config["case"] not in (*CASES, BROWSE) or set(config["executables"]) != names
-            or set(config["sha256"]) != names):
+    names = oracle if config["case"] == PORT_RESTART else {"emulebb-rust-diagnostics", *oracle}
+    if (config["case"] not in (*CASES, BROWSE, PORT_RESTART)
+            or not isinstance(config.get("executables"), dict) or set(config["executables"]) != names
+            or not isinstance(config.get("sha256"), dict) or set(config["sha256"]) != names
+            or not isinstance(config.get("amule"), str)
+            or not GIT_REVISION_PATTERN.fullmatch(config["amule"])):
         raise ValueError("Unexpected guest inputs")
     binaries = {name: Path(path) for name, path in config["executables"].items()}
     for name, binary in binaries.items():
@@ -280,11 +341,12 @@ def _verified_native(config: dict):
             raise ValueError(f"Binary mismatch for {name}")
     amule = binaries["amuled"].parent
     receipt = json.loads((amule / "amule-build.json").read_text(encoding="utf-8"))
-    if (receipt.get("schema") != multi_client.AMULE_BUILD_SCHEMA
-            or receipt["revision"] != config["amule"] or receipt["target"] != multi_client.AMULE_LINUX_TARGET
+    if (not isinstance(receipt, dict) or receipt.get("schema") != multi_client.AMULE_BUILD_SCHEMA
+            or receipt.get("revision") != config["amule"] or receipt.get("target") != multi_client.AMULE_LINUX_TARGET
             or receipt.get("singleTransport") != ONLY.get(config["case"])
-            or receipt["source_url"] != multi_client.AMULE_SOURCE_URL
-            or any(binaries[name].parent != amule or receipt["binaries"][name] != config["sha256"][name]
+            or receipt.get("source_url") != multi_client.AMULE_SOURCE_URL
+            or not isinstance(receipt.get("binaries"), dict)
+            or any(binaries[name].parent != amule or receipt["binaries"].get(name) != config["sha256"][name]
                    for name in oracle)):
         raise ValueError("Linux profile and official build receipt disagree")
     return multi_client.ClientAvailability(
@@ -335,13 +397,18 @@ def _run() -> None:
         output = directory / PORT_RECEIPT
         if not directory.is_dir() or output.exists():
             raise ValueError("Missing fresh port restart output")
-        _verify_port_inputs(config)
+        native = _verify_port_inputs(config)
         with ExitStack() as owned:
-            observations = port_restart.observe(owned, config, tuple(sys.argv[1:]))
-        _verify_port_inputs(config)
+            parent = tuple(sys.argv[1:])
+            if native is None:
+                observations = port_restart.observe(owned, config, parent)
+            else:
+                observations = port_restart.observe(owned, config, parent, reader=native)
+        if _verify_port_inputs(config) != native:
+            raise RuntimeError("Port restart reader changed during the run")
+        result = _port_report(config, observations)
         with output.open("x", encoding="utf-8") as stream:
-            json.dump({"case": PORT_RESTART, "runnerRevision": config["runner"], "sourceRevision": config["revision"],
-                       "sha256": config["sha256"], "measurements": observations}, stream, sort_keys=True)
+            json.dump(result, stream, sort_keys=True)
         return
     if config["case"] == KEEPALIVE:
         from emule_test_harness import buddy_keepalive

@@ -182,6 +182,22 @@ def test_only_private_bridge_can_install_the_wan_and_start_lan_services(monkeypa
     assert check.call_args_list == [call(router), call(client), call(None)]
 
 
+def test_native_translation_cannot_use_the_scripted_reader_counters():
+    native = "192.0.2.92"
+    assert f"ip saddr {native} " not in gateway._rules(ALIASES)
+    for address in (gateway.READER, nat.RELAY, native):
+        with pytest.raises(ValueError, match="separate private address"):
+            gateway._rules(ALIASES, address)
+    rules = gateway._rules((*ALIASES, native), native)
+    for address, prefix in ((native, "native_"), (gateway.READER, "")):
+        for port in igd.TCP_PORTS:
+            assert f"ip saddr {address} tcp dport {port} counter name tcp_{prefix}wan_in_{port}\n" in rules
+            reply = f"ip daddr {address} tcp sport {port} ct status dnat counter name tcp_{prefix}wan_out_{port}"
+            assert reply + "\n" in rules
+        assert f"ip saddr {address} counter name tcp_{prefix}lan_in\n" in rules
+        assert f"ip daddr {address} counter name tcp_{prefix}lan_out\n" in rules
+
+
 def test_kernel_evidence_is_bound_to_the_two_edges_and_only_current_grants():
     with pytest.raises(ValueError):
         gateway._rules((*ALIASES, igd.WAN))

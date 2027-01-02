@@ -16,6 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 from . import (
@@ -218,6 +219,41 @@ def _download(gateway, destination: tuple[str, int], identity: bytes, digest: st
     return {**result, "destination": [host, port], "helloPorts": list(advertised), "ipBytes": delta}
 
 
+def _native_block(reader, gateway: Gateway, boot: Boot, cached: tuple[str, int]) -> dict:
+    """The official reader knows only the first endpoint. Measure its own translated traffic."""
+    if boot not in BOOTS[:3] or cached != (gateway.wan, FIRST) or boot.port != FIRST:
+        raise ValueError("Only the cold grant and its two verified renewals are eligible")
+    before = gateway.counters()
+    start = time.monotonic()
+    row = reader.transfer(boot.name, cached)
+    elapsed = time.monotonic() - start
+    after = gateway.counters()
+    if (row["destination"] != list(cached) or row["sourceReplies"] != 0
+            or row["verifiedBytes"] != 4096 or row["queuedBeforeBoot"] is not (boot.name != "cold")):
+        raise ValueError("The native reader must use the cached endpoint without rediscovery")
+    delta = {key: after[key] - value for key, value in before.items() if key.startswith("tcp_native_")}
+    for edge in ("lan", "wan"):
+        suffix = f"_{FIRST}" if edge == "wan" else ""
+        if (delta[f"tcp_native_{edge}_in{suffix}"] <= 0
+                or delta[f"tcp_native_{edge}_out{suffix}"] < row["verifiedBytes"]):
+            raise ValueError("Missing native reader traffic across the confirmed translation")
+    if any(value for name, value in delta.items() if "_wan_" in name and not name.endswith(f"_{FIRST}")):
+        raise ValueError("The native reader also contacted a different external port")
+    return {**row, "boot": boot.name, "elapsedSeconds": elapsed,
+            "ipBytes": {name: value for name, value in delta.items() if value}}
+
+
+def _reader_history(rows: list[dict]) -> None:
+    """Reject a new reader or a previously completed job after a restart."""
+    if ([row["boot"] for row in rows] != [boot.name for boot in BOOTS[:3]]
+            or len({row["readerHash"] for row in rows}) != 1
+            or len({row["fileHash"] for row in rows}) != len(rows)
+            or len({row["sha256"] for row in rows}) != len(rows)
+            or any(prev["nextLinkSha256"] != row["linkSha256"] for prev, row in pairwise(rows))
+            or "nextLinkSha256" in rows[-1]):
+        raise ValueError("Expected the same reader and three distinct completed files")
+
+
 def _profile(config, profile, private, seed, key, identity):
     (profile / "incoming").mkdir(parents=True)
     rust_client.write_rust_profile(
@@ -355,7 +391,7 @@ class _Campaign:
                 "probeIpBytes": routed, "endpoints": network["endpoints"], "kadTcpVerdict": network["kadTcpVerdict"],
                 "serverVerdict": network["ed2kServerVerdict"]}
 
-    def run(self, boot: Boot) -> dict:
+    def run(self, boot: Boot, reader=None) -> dict:
         directory = self.directory / boot.name
         directory.mkdir()
         diagnostics = directory / "diagnostics"
@@ -367,6 +403,7 @@ class _Campaign:
             reporter.confirmed = False
         with ExitStack() as resources:
             output = directory / "daemon.log"
+            started = time.monotonic()
             process = rust_client.spawn_rust_daemon(
                 self.executable, self.profile, output_handle=resources.enter_context(output.open("x", encoding="utf-8")),
                 env=env, command_prefix=tuple(self.gateway.connection.client.client_prefix()),
@@ -379,11 +416,17 @@ class _Campaign:
                 if shared["sharedFiles"]["matched"]["hash"].lower() != self.digest:
                     raise ValueError("The daemon shared a different test file")
             login = self.login(resources, boot)
-            proof = self.verify(boot, daemon, diagnostics, process.pid)
+            login_elapsed = time.monotonic() - started
             # The two same-router restarts dial only the endpoint learned on the first login.
             cached = boot.name in ("clean", "abrupt")
             if cached and login != self.cached:
                 raise ValueError("The cached endpoint was not recovered")
+            external = {}
+            if reader is not None and (cached or boot.name == "cold"):
+                # Run before starting Kad or opening the scripted peer. Neither
+                # the Rust login nor its latest port is an input to this reader.
+                external["reader"] = _native_block(reader, self.gateway, boot, self.cached)
+            proof = self.verify(boot, daemon, diagnostics, process.pid)
             transfer = _download(self.gateway, self.cached if cached else login, self.identity, self.digest)
             if boot.kill:
                 process.kill()
@@ -394,17 +437,25 @@ class _Campaign:
                 _, code = self.client(
                     rust_client.shutdown_via_rest, process, BASE, self.key, request_json=rest.request_json,
                 )
-        return {**proof, "boot": boot.name, "exitCode": code, "login": list(login),
+        return {**proof, **external, "boot": boot.name, "exitCode": code, "login": list(login),
+                "startupToLoginSeconds": login_elapsed,
                 "usedCachedEndpoint": cached, "transfer": transfer}
 
 
-def observe(owned: ExitStack, config: dict, parent: tuple[str, ...]) -> dict:
+def observe(owned: ExitStack, config: dict, parent: tuple[str, ...], *, reader=None) -> dict:
     """Exercise one real profile, including clean release, crash, new router and occupied hint."""
     from .buddy_keepalive import _join_client
 
     directory = Path(config["directory"])
     profiles = directory / "private-profiles"
-    gateway = open_gateway(owned, parent, profiles=profiles, aliases=(nat.RELAY, *REPORTERS, READER))
+    aliases = (nat.RELAY, *REPORTERS, READER)
+    address = None
+    if reader is not None:
+        from .port_restart_reader import ADDRESS, CachedReader
+
+        address = ADDRESS
+        aliases += (address,)
+    gateway = open_gateway(owned, parent, profiles=profiles, aliases=aliases, native_reader=address)
     worker = owned.enter_context(ThreadPoolExecutor(1, initializer=_join_client, initargs=(gateway.connection.client,)))
     server = owned.enter_context(socket.create_server((nat.RELAY, 4661)))
     server.settimeout(20)
@@ -417,7 +468,8 @@ def observe(owned: ExitStack, config: dict, parent: tuple[str, ...]) -> dict:
     run = _Campaign(directory, Path(config["executable"]), profiles / "rust", worker, secrets.token_hex(32),
                     deterministic_user_hash("upnp-restart"), _md4_digest(PAYLOAD).hex(), server, gateway, peers)
     _profile(config, run.profile, gateway.connection.peer.private, seed, run.key, run.identity)
-    results, grants = [], []
+    cached_reader = CachedReader(reader, profiles, share) if reader is not None else None
+    results, grants, reads = [], [], []
     for boot in BOOTS:
         if boot.name == "abrupt":
             gateway.expire()
@@ -426,7 +478,9 @@ def observe(owned: ExitStack, config: dict, parent: tuple[str, ...]) -> dict:
         elif boot.name == "occupied":
             gateway.expire(udp_only=True)
         index = len(gateway.events)
-        result = run.run(boot)
+        result = run.run(boot, cached_reader)
+        if "reader" in result:
+            reads.append(result.pop("reader"))
         grant = _grants(boot, gateway.events[index:], grants)
         if results and (result["hint"]["scope"] != results[-1]["hint"]["scope"]) != (boot.name == "changed-router"):
             raise ValueError("TCP preference scope did not follow the IGD identity")
@@ -435,5 +489,9 @@ def observe(owned: ExitStack, config: dict, parent: tuple[str, ...]) -> dict:
     gateway.expire()
     if len({row["runId"] for row in results}) != len(BOOTS):
         raise ValueError("Duplicate diagnostic run identity across restarts")
-    return {"boots": results, "catalogClaims": [], "boundTcp": TCP, "boundUdp": UDP,
-            "cachedEndpoint": list(run.cached), "userHash": run.identity.hex()}
+    report = {"boots": results, "catalogClaims": [], "boundTcp": TCP, "boundUdp": UDP,
+              "cachedEndpoint": list(run.cached), "userHash": run.identity.hex()}
+    if reader is not None:
+        _reader_history(reads)
+        report["nativeReader"] = reads
+    return report
