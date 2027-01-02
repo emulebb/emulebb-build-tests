@@ -9,6 +9,51 @@ from emule_test_harness import ed2k_server_state_campaign as campaign
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("fault", ["none", "stale-tcp", "udp-missing", "no-refusal", "no-reset", "too-close", "early-tcp"])
+def test_same_port_restart_requires_the_gateway_and_daemon_to_agree(fault):
+    import struct
+
+    from emule_test_harness.nat_lease_campaign import EXTERNAL_ADDRESS, LOOPBACK
+    from emule_test_harness.nat_pmp_gateway import TCP_MAPPING, UDP_MAPPING, NatPmpGateway
+
+    tcp, udp = 4662, 4672
+    ports = {(TCP_MAPPING, tcp): tcp, (UDP_MAPPING, udp): udp}
+    gateway = NatPmpGateway(EXTERNAL_ADDRESS, ports, initial_epoch={"no-reset": 0, "too-close": 2}.get(fault, 900),
+                            clock=lambda: 100.0)
+
+    def request(opcode, port):
+        gateway.reply(struct.pack("!BBHHHI", 0, opcode, 0, port, port, 12))
+
+    request(TCP_MAPPING, tcp)
+    request(UDP_MAPPING, udp)
+    gateway.restart(ports, refuse=TCP_MAPPING)
+    if fault != "no-refusal":
+        request(TCP_MAPPING, tcp)
+    if fault != "udp-missing":
+        request(UDP_MAPPING, udp)
+    if fault == "early-tcp":
+        gateway.refuse_nonzero_requests(False)
+        request(TCP_MAPPING, tcp)
+    listener = {"role": "ed2k_peer_tcp", "localAddress": f"{LOOPBACK}:{tcp}", "advertisedPort": tcp,
+                "gatewayGrant": {"externalAddress": f"{EXTERNAL_ADDRESS}:{tcp}"} if fault == "stale-tcp" else None}
+    datagram = {"role": "kad_udp", "localAddress": f"{LOOPBACK}:{udp}", "advertisedPort": udp,
+                "gatewayGrant": {"externalAddress": f"{EXTERNAL_ADDRESS}:{udp}"}}
+
+    def observe():
+        return campaign._udp_only_after_restart(
+            gateway, tcp, udp, lambda: {"network": {"diagnostics": {"endpoints": [listener, datagram]}}},
+        )
+
+    if fault in ("early-tcp", "no-reset", "too-close"):
+        with pytest.raises(RuntimeError, match="epoch rollback|UDP-only"):
+            observe()
+    elif fault == "none":
+        assert observe() == {"tcp": listener, "udp": datagram}
+    else:
+        assert observe() is None
+
+
+@pytest.mark.unit
 def test_default_campaign_uses_builder_and_records_launched_archive(monkeypatch, tmp_path: Path) -> None:
     exe = tmp_path / "bin" / "ed2k-server"
     exe.parent.mkdir()

@@ -605,6 +605,37 @@ def _firewall_barrier(stream, status, *, users: int, high: bool, pending: bool, 
     return wait_for("selected TCP status marker", timeout, observed)
 
 
+def _udp_only_after_restart(gateway, tcp, udp, status):
+    """Require a real epoch rollback and a published UDP grant while TCP is refused."""
+    from .nat_lease_campaign import EXTERNAL_ADDRESS, LOOPBACK
+    from .nat_pmp_gateway import TCP_MAPPING, UDP_MAPPING
+
+    grants, events = gateway.snapshot()
+    restart = max(i for i, op in enumerate(events) if op.action == "restart")
+    after = events[restart + 1:]
+    if not after:
+        return None
+    if not restart or after[0].epoch + 2 >= events[restart - 1].epoch:
+        raise RuntimeError("Gateway did not report an epoch rollback")
+    if (TCP_MAPPING, tcp) in grants:
+        raise RuntimeError("TCP was granted during the UDP-only control")
+    if ((UDP_MAPPING, udp) not in grants or not any(
+            op.action == "refuse" and (op.opcode, op.internal_port) == (TCP_MAPPING, tcp) for op in after)):
+        return None
+    rows = status()["network"]["diagnostics"]["endpoints"]
+    listeners = [row for row in rows if row["role"] == "ed2k_peer_tcp"]
+    datagrams = [row for row in rows if row["role"] == "kad_udp"]
+    if len(listeners) != 1 or len(datagrams) != 1:
+        return None
+    listener, datagram = listeners[0], datagrams[0]
+    if (listener["localAddress"] != f"{LOOPBACK}:{tcp}" or listener["advertisedPort"] != tcp
+            or listener["gatewayGrant"] is not None or datagram["localAddress"] != f"{LOOPBACK}:{udp}"
+            or datagram["advertisedPort"] != udp or not datagram["gatewayGrant"]
+            or datagram["gatewayGrant"]["externalAddress"] != f"{EXTERNAL_ADDRESS}:{udp}"):
+        return None
+    return {"tcp": listener, "udp": datagram}
+
+
 def execute_firewall_recheck(rust_repo: Path, directory: Path, timeout: float) -> dict:
     """Run one registered daemon against a private scripted server, including a fresh legacy login."""
     from . import native_server_login as witness, rust_client, rust_local_ed2k as rest
@@ -633,7 +664,7 @@ def execute_firewall_recheck(rust_repo: Path, directory: Path, timeout: float) -
         high_id = int.from_bytes(IPv4Address(EXTERNAL_ADDRESS).packed, "little")
         tcp_key = (TCP_MAPPING, tcp)
         translations = {tcp_key: tcp, (UDP_MAPPING, udp): udp}
-        gateway = NatPmpGateway(EXTERNAL_ADDRESS, translations, lease_seconds=12)
+        gateway = NatPmpGateway(EXTERNAL_ADDRESS, translations, lease_seconds=12, initial_epoch=900)
 
         def status():
             return rest.request_json(base, "GET", "/api/v1/status", key, timeout_seconds=min(5, timeout))
@@ -668,6 +699,67 @@ def execute_firewall_recheck(rust_repo: Path, directory: Path, timeout: float) -
             require_quiet_server(server)
             witness.observe_firewall_frames(stream, time.monotonic() + timeout, session)
             return stream, session
+
+        def restart_mapping(stream, session, *, capable, marker):
+            """Keep the selected LowID through a normal renewal, loss and same-port recovery."""
+            from dataclasses import asdict
+
+            def refresh():
+                rest.request_json(base, "POST", "/api/v1/nat/operations/refresh", key, {}, timeout_seconds=timeout)
+
+            start = len(gateway.snapshot()[1])
+            recovery = session["samePortRestart"] = {}
+
+            def renewal():
+                for op in gateway.snapshot()[1][start:]:
+                    # A second restart can follow the first quickly. Require an
+                    # epoch outside RFC 6886's two-second tolerance.
+                    if ((op.opcode, op.internal_port) == tcp_key and op.action == "renew"
+                            and op.external_port == tcp and op.epoch >= 4):
+                        return asdict(op)
+                return None
+
+            refresh()
+            recovery["renewal"] = wait_for("unchanged TCP renewal", timeout, renewal)
+            recovery["before"] = _firewall_barrier(
+                stream, status, users=marker, high=False, pending=False, timeout=timeout,
+            )
+            witness.observe_firewall_frames(stream, time.monotonic() + timeout, session)
+            require_quiet_server(server)
+            expires = gateway.snapshot()[0][tcp_key].expires_at
+            gateway.restart(translations, refuse=TCP_MAPPING)
+            refresh()
+            recovery["udpOnly"] = wait_for(
+                "UDP-only restart", timeout, lambda: _udp_only_after_restart(gateway, tcp, udp, status),
+            )
+            recovery["withdrawalBeforeExpirySeconds"] = expires - time.monotonic()
+            if recovery["withdrawalBeforeExpirySeconds"] <= 0:
+                raise RuntimeError("Cannot distinguish gateway loss from TCP lease expiry")
+            recovery["withdrawn"] = _firewall_barrier(
+                stream, status, users=marker + 1, high=False, pending=True, timeout=timeout,
+            )
+            witness.observe_firewall_frames(stream, time.monotonic() + timeout, session)
+            require_quiet_server(server)
+            gateway.refuse_nonzero_requests(False, opcode=TCP_MAPPING)
+            refresh()
+            recovery["restored"] = wait_for("same TCP grant", timeout, lambda: grant(tcp))
+
+            if capable:
+                witness.observe_firewall_frames(stream, time.monotonic() + timeout, session, expected_port=tcp)
+            recovery["beforeReply"] = _firewall_barrier(
+                stream, status, users=marker + 2, high=False, pending=True, timeout=timeout,
+            )
+            if capable:
+                session["highAssignment"] = witness.firewall_assignment(
+                    stream, client_id=high_id, flags=flags, public_ip=EXTERNAL_ADDRESS,
+                )
+            recovery["after"] = _firewall_barrier(
+                stream, status, users=marker + 3, high=capable, pending=not capable, timeout=timeout,
+            )
+            refresh()
+            recovery["operations"] = [asdict(op) for op in gateway.snapshot()[1][start:]]
+            witness.observe_firewall_frames(stream, time.monotonic() + timeout, session)
+            require_quiet_server(server)
 
         with ExitStack() as resources:
             log_path = directory / "daemon.log"
@@ -706,7 +798,10 @@ def execute_firewall_recheck(rust_repo: Path, directory: Path, timeout: float) -
             rest.request_json(base, "POST", "/api/v1/servers/operations/connect", key, {})
             report["initialGrant"] = wait_for("initial TCP grant", timeout, lambda: grant(tcp))
             flags = witness.TCP_FIREWALL_RECHECK
-            stream, negotiated = login(server, tcp, flags, 73, prior_id=0)
+            original, remapped = login(server, tcp, flags, 72, prior_id=0)
+            restart_mapping(original, remapped, capable=True, marker=110)
+            original.close()
+            stream, negotiated = login(server, tcp, flags, 73, prior_id=high_id)
             gateway.replace_assignment(EXTERNAL_ADDRESS, {**translations, tcp_key: mapped})
             witness.observe_firewall_frames(stream, time.monotonic() + timeout, negotiated, expected_port=mapped)
             negotiated["grant"] = wait_for("translated TCP grant", timeout, lambda: grant(mapped))
@@ -739,6 +834,9 @@ def execute_firewall_recheck(rust_repo: Path, directory: Path, timeout: float) -
             witness.observe_firewall_frames(legacy, time.monotonic() + timeout, unsupported, expect_eof=True)
             unsupported["grant"] = wait_for("restored TCP grant", timeout, lambda: grant(tcp))
             prior, promotion = login(server, tcp, 0, 75, prior_id=74)
+            # The prior legacy recovery consumed the bounded relogin. During
+            # cooldown this new, unnegotiated session must remain selected.
+            restart_mapping(prior, promotion, capable=False, marker=120)
             from .native_id_change import observe_sender
 
             def reconnect():

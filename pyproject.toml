@@ -295,6 +295,7 @@ testpaths = [
     "test_native_kad_translation.py",
 ]
 "emule_test_harness/nat_pmp_gateway.py" = [
+    "test_ed2k_server_state_campaign.py",
     "test_nat_lease_campaign.py",
     "test_rust_gluetun_smoke.py",
     "test_server_admission_recheck.py",
